@@ -87,9 +87,10 @@ where
     S::Error: std::fmt::Debug,
 {
     fn new(store: Arc<ItemStore<S>>) -> Self {
+        let domain = ItemsMws::new(store.clone());
         Rig {
-            domain: ItemsMws::new(store.clone()),
-            journal: DiscJournal::new(store.clone()),
+            journal: domain.journal(),
+            domain,
             holds: DiscHolds::new(store.clone(), 900_000, 4),
             store,
         }
@@ -1256,7 +1257,7 @@ fn a_concurrent_link_that_closes_a_loop_is_refused_though_every_read_is_unchange
     let mid = snapshot(&r.store);
     let err = r.commit(&a, 22, "ka", &a_steps, reads).unwrap_err();
     assert!(
-        matches!(err, JournalError::Conflict { ref target, .. } if target == "T-2"),
+        matches!(err, JournalError::Conflict { ref target, current: None, .. } if target == "T-2 (cycle via blocks)"),
         "{err:?}"
     );
     assert_eq!(mid, snapshot(&r.store));
@@ -1305,7 +1306,7 @@ fn a_concurrent_move_that_closes_a_parent_loop_is_refused_too() {
     let mid = snapshot(&r.store);
     let err = r.commit(&a, 7, "ka", &a_steps, reads).unwrap_err();
     assert!(
-        matches!(err, JournalError::Conflict { ref target, .. } if target == "T-1"),
+        matches!(err, JournalError::Conflict { ref target, current: None, .. } if target == "T-1 (cycle via parent)"),
         "{err:?}"
     );
     assert_eq!(mid, snapshot(&r.store));
@@ -1500,4 +1501,186 @@ fn records_with_a_zero_limit_return_one() {
     )
     .unwrap();
     assert_eq!(r.journal.records(1, 0).unwrap().len(), 1);
+}
+
+#[test]
+fn interleaved_batches_from_one_writer_are_refused_never_silently_committed() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    let ctx = Ctx {
+        principal: &p,
+        now_ms: 50,
+    };
+    let empty = StagedMap::default();
+    let ut = |id: &str, title: &str| {
+        at(
+            step("item.update", Some(id), json!({"set": {"title": title}})),
+            "v:1",
+        )
+    };
+    let prep = |r: &Rig<Mem>, index: usize, s: &Step| {
+        r.domain
+            .prepare(
+                &ctx,
+                &Resolved {
+                    index,
+                    step: s.clone(),
+                },
+                &empty,
+            )
+            .unwrap()
+    };
+    // batch X = [T-2 -> x0, T-2 priority], batch Y = [T-3 -> y0], interleaved
+    let x0 = ut("T-2", "x0");
+    let x1 = at(
+        step("item.update", Some("T-2"), json!({"set": {"priority": 1}})),
+        "v:1",
+    );
+    let y0 = ut("T-3", "y0");
+    let px0 = prep(&r, 0, &x0);
+    let _py0 = prep(&r, 0, &y0); // starts over for this writer
+    let px1 = prep(&r, 1, &x1); // continues "the" batch, which is now Y's
+    let before = snapshot(&r.store);
+    let batch = |effects: Vec<Vec<Value>>| AtomicBatch {
+        intent: Intent {
+            principal: p.clone(),
+            idempotency_key: "k".into(),
+            request_digest: "d".into(),
+            plan_id: None,
+            steps: vec![],
+            at_ms: 50,
+        },
+        outcome: Outcome {
+            intent: None,
+            receipt: json!({}),
+            before: vec![None; effects.len()],
+        },
+        effects,
+        expect: Expect {
+            principal: p.clone(),
+            now_ms: 50,
+            versions: vec![
+                ("T-2".into(), Version("v:1".into())),
+                ("T-3".into(), Version("v:1".into())),
+            ],
+            fences: vec![],
+        },
+    };
+    // X's effects are not what the writer's table holds
+    let err = r
+        .journal
+        .commit_atomic(&batch(vec![px0.records.clone(), px1.records.clone()]))
+        .unwrap_err();
+    assert!(
+        matches!(err, JournalError::Unavailable(ref m) if m.contains("not the batch this writer prepared")),
+        "{err:?}"
+    );
+    assert_eq!(before, snapshot(&r.store));
+    // the refusal ended the entry: nothing left to commit either
+    assert!(r.domain.batches().is_empty());
+    let err = r
+        .journal
+        .commit_atomic(&batch(vec![px0.records]))
+        .unwrap_err();
+    assert!(matches!(err, JournalError::Unavailable(_)));
+    assert_eq!(before, snapshot(&r.store));
+    // a well-ordered batch from the same writer still commits
+    let steps = [x0, x1];
+    r.commit(
+        &p,
+        60,
+        "ok",
+        &steps,
+        vec![("T-2".into(), Version("v:1".into()))],
+    )
+    .unwrap();
+    assert!(r.domain.batches().is_empty(), "a commit ends the entry");
+}
+
+#[test]
+fn prepared_batches_are_bounded_and_idle_ones_expire() {
+    let r = Rig::new(open(Mem::new()));
+    let empty = StagedMap::default();
+    let c = create(None, "epic", json!({"title": "x"}), None);
+    for n in 0..(mws_engine_max() + 10) {
+        let p = Principal {
+            agent: format!("w{n}"),
+            session: "s".into(),
+            assurance: Assurance::SelfAsserted,
+        };
+        let ctx = Ctx {
+            principal: &p,
+            now_ms: 1_000 + n as u64,
+        };
+        r.domain
+            .prepare(
+                &ctx,
+                &Resolved {
+                    index: 0,
+                    step: c.clone(),
+                },
+                &empty,
+            )
+            .unwrap();
+    }
+    assert!(r.domain.batches().len() <= mws_engine_max());
+    // a new batch much later drops every idle entry
+    let p = who("late");
+    let ctx = Ctx {
+        principal: &p,
+        now_ms: 10_000_000,
+    };
+    r.domain
+        .prepare(&ctx, &Resolved { index: 0, step: c }, &empty)
+        .unwrap();
+    assert_eq!(r.domain.batches().len(), 1);
+}
+
+fn mws_engine_max() -> usize {
+    flynnos_mws::batch::MAX_WRITERS
+}
+
+#[test]
+fn an_interim_claim_is_not_opened_by_principal_and_fence() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let a = who("a");
+    let a_actor = flynnos_items::Actor {
+        agent: "a".into(),
+        session: "a-s1".into(),
+    };
+    r.store
+        .claim(&a_actor, &[2], 10_000, None, json!({}))
+        .unwrap();
+    let now = r.store.now_ms() as u64;
+    // the holder's own principal, presenting the claim's generation, no token
+    let hold = r.holds.on("T-2", now).unwrap();
+    assert_eq!(hold.holder.plan_scope(), a.plan_scope());
+    assert_eq!(
+        r.holds.check(&a, "T-2", Some(hold.fence), now),
+        Err(HoldRefusal::Locked {
+            held_by: Some("a".into())
+        })
+    );
+    let mut u = at(
+        step(
+            "item.update",
+            Some("T-2"),
+            json!({"set": {"status": "doing"}}),
+        ),
+        "v:1",
+    );
+    u.fences.insert("T-2".into(), hold.fence);
+    let reads = r.plan(&a, now, std::slice::from_ref(&u)).unwrap();
+    let before = snapshot(&r.store);
+    let err = r.commit(&a, now, "k", &[u], reads).unwrap_err();
+    assert_eq!(
+        err,
+        JournalError::Fenced {
+            target: "T-2".into(),
+            held_by: Some("a".into())
+        }
+    );
+    assert_eq!(before, snapshot(&r.store));
 }

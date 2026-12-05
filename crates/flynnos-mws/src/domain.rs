@@ -18,6 +18,7 @@
 //! Holds are the engine's job (the journal compares fences inside the commit),
 //! so the planner's own claim gate is off for these steps.
 
+use crate::batch::Batches;
 use crate::{actor_of, ms, version_of};
 use flynnos_items::model::{Closed, ItemState, Link, View};
 use flynnos_items::plan::{
@@ -33,7 +34,7 @@ use mws_engine::step::{Step, is_handle};
 use mws_engine::version::Version;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// The vocabulary's id; the part after the slash is bumped when a step kind
 /// or argument changes.
@@ -49,9 +50,6 @@ const KINDS: [&str; 7] = [
     "item.update",
 ];
 
-/// Per writer (agent, session): steps prepared so far and their records.
-type Scratch = BTreeMap<(String, String), (usize, Vec<WriteRec>)>;
-
 /// Items as an `mws-engine` domain.
 pub struct ItemsMws<S: disc::Store>
 where
@@ -60,7 +58,7 @@ where
     store: Arc<ItemStore<S>>,
     /// Per writer: how many steps of the batch being prepared are done, and
     /// their records (see `prepare`).
-    scratch: Mutex<Scratch>,
+    batches: Arc<Batches>,
 }
 
 impl<S: disc::Store> ItemsMws<S>
@@ -71,8 +69,19 @@ where
     pub fn new(store: Arc<ItemStore<S>>) -> Self {
         Self {
             store,
-            scratch: Mutex::new(BTreeMap::new()),
+            batches: Arc::new(Batches::default()),
         }
+    }
+
+    /// The table of batches in preparation, shared with the journal.
+    pub fn batches(&self) -> Arc<Batches> {
+        self.batches.clone()
+    }
+
+    /// A journal over the same store that checks its commits against this
+    /// domain's prepared batches.
+    pub fn journal(&self) -> crate::DiscJournal<S> {
+        crate::DiscJournal::new(self.store.clone(), self.batches.clone())
     }
 
     fn schema(&self) -> &dyn Schema {
@@ -610,21 +619,14 @@ where
         // Prepare does not trust the staged view for them: ids and `before`
         // values are folded from the records themselves over the live state.
         let key = (ctx.principal.agent.clone(), ctx.principal.session.clone());
-        let earlier: Vec<WriteRec> = {
-            let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-            let e = sc.entry(key.clone()).or_default();
-            if i == 0 {
-                *e = (0, Vec::new());
-            } else if e.0 != i {
-                return Err(problem(
-                    i,
-                    "",
-                    "internal_error",
-                    "prepare was called out of order for this batch; nothing was written",
-                ));
-            }
-            e.1.clone()
-        };
+        let earlier = self.batches.earlier(&key, i, ctx.now_ms).map_err(|_| {
+            problem(
+                i,
+                "",
+                "internal_error",
+                "prepare was called out of order for this batch; nothing was written",
+            )
+        })?;
         let out = self.store.read(|view, _| {
             let name_of = |id: u64| name_after(schema, view, &earlier, id);
             let id_arg = |at: &str, v: Option<&Value>| -> Result<Option<u64>, Problem> {
@@ -805,10 +807,7 @@ where
             .iter()
             .map(|r| serde_json::to_value(r).expect("records serialize"))
             .collect();
-        let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let e = sc.entry(key).or_default();
-        e.0 = i + 1;
-        e.1.extend(recs);
+        self.batches.done(&key, i, &recs, ctx.now_ms);
         Ok(Prepared {
             target: Some(target_name),
             before,

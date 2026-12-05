@@ -21,7 +21,7 @@
 
 use crate::{actor_of, ms};
 use flynnos_items::plan::{fmt_id, parse_id};
-use flynnos_items::store::{HoldErr, HoldInfo};
+use flynnos_items::store::{HoldErr, HoldInfo, is_engine_hold};
 use flynnos_items::{Actor, ItemStore};
 use mws_engine::config::EngineConfig;
 use mws_engine::hold::{Fence, Hold, HoldRefusal, HoldStore};
@@ -182,6 +182,40 @@ where
 
     fn release(&mut self, who: &Principal, hold_id: &str, now_ms: u64) -> Result<(), HoldRefusal> {
         self.try_release(who, hold_id, now_ms).map_err(refusal)
+    }
+
+    /// An interim claim is never open to a principal and a fence: it is
+    /// guarded by a token the engine does not have. (`on` still shows it, so
+    /// a caller can see who holds the item.)
+    fn check(
+        &self,
+        who: &Principal,
+        target: &str,
+        fence: Option<Fence>,
+        now_ms: u64,
+    ) -> Result<(), HoldRefusal> {
+        if let Some(item) = self.item(target) {
+            let interim = self.store.read(|v, _| {
+                v.live_claim(item, ms(now_ms))
+                    .filter(|c| !is_engine_hold(c))
+                    .map(|c| c.holder.agent.clone())
+            });
+            if let Some(held_by) = interim {
+                return Err(HoldRefusal::Locked {
+                    held_by: Some(held_by),
+                });
+            }
+        }
+        match self.on(target, now_ms) {
+            None if fence.is_some() => Err(HoldRefusal::Locked { held_by: None }),
+            None => Ok(()),
+            Some(h) if h.holder.plan_scope() == who.plan_scope() && fence == Some(h.fence) => {
+                Ok(())
+            }
+            Some(h) => Err(HoldRefusal::Locked {
+                held_by: Some(h.holder.agent),
+            }),
+        }
     }
 
     fn on(&self, target: &str, now_ms: u64) -> Option<Hold> {

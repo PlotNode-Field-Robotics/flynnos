@@ -28,11 +28,12 @@
 //! records written by the interim server or by holds carry no tag and are
 //! skipped by [`Journal::records`].
 
+use crate::batch::Batches;
 use crate::{actor_of, ms, version_of};
 use flynnos_items::model::View;
 use flynnos_items::plan::{fmt_id_kind, parse_id};
 use flynnos_items::rec::{WriteRec, check_acyclic};
-use flynnos_items::store::CommitErr;
+use flynnos_items::store::{CommitErr, is_engine_hold};
 use flynnos_items::{Actor, ItemStore};
 use mws_engine::hold::Fence;
 use mws_engine::journal::{
@@ -55,15 +56,17 @@ where
     S::Error: std::fmt::Debug,
 {
     store: Arc<ItemStore<S>>,
+    batches: Arc<Batches>,
 }
 
 impl<S: disc::Store> DiscJournal<S>
 where
     S::Error: std::fmt::Debug,
 {
-    /// A journal over `store`.
-    pub fn new(store: Arc<ItemStore<S>>) -> Self {
-        Self { store }
+    /// A journal over `store`, checking each commit against the batches the
+    /// domain prepared (`ItemsMws::batches`; `ItemsMws::journal` does this).
+    pub fn new(store: Arc<ItemStore<S>>, batches: Arc<Batches>) -> Self {
+        Self { store, batches }
     }
 
     fn id(&self, target: &str) -> Option<u64> {
@@ -94,7 +97,9 @@ where
                 None => {}
                 Some(c) => {
                     let current = c.items.get(&id).map(|g| Fence(u64::from(*g)));
-                    if c.holder != me || f.presented != current {
+                    // An interim claim is guarded by its token, which the
+                    // engine never sees: no principal and fence open it.
+                    if !is_engine_hold(c) || c.holder != me || f.presented != current {
                         return Err(refuse(Some(c.holder.agent.clone())));
                     }
                 }
@@ -118,13 +123,12 @@ where
         // edges of items it never records as reads, so a writer that closed a
         // loop since the plan leaves every read version unchanged. Check the
         // records themselves against the live edges, here under the lock.
-        check_acyclic(&**self.store.schema(), view, recs).map_err(|c| {
-            let item = view.items.get(&c.item);
-            JournalError::Conflict {
-                target: name_of(c.item),
-                current: item.map(|i| version_of(i.version)),
-                changed_by: item.map(|i| i.updated.agent.clone()),
-            }
+        // `Conflict` has no reason field, so the target says what happened and
+        // there is no current version to echo.
+        check_acyclic(&**self.store.schema(), view, recs).map_err(|c| JournalError::Conflict {
+            target: format!("{} (cycle via {})", name_of(c.item), c.edge),
+            current: None,
+            changed_by: None,
         })
     }
 
@@ -179,6 +183,21 @@ where
                     unavailable(format!("step {i}: not an item effect record: {e}"))
                 })?;
                 recs.push(r);
+            }
+        }
+        // The effects must be exactly what this writer's prepare calls
+        // produced; anything else (another batch of the same writer in
+        // between, steps out of order) is refused. The entry ends here.
+        let key = (
+            batch.expect.principal.agent.clone(),
+            batch.expect.principal.session.clone(),
+        );
+        match self.batches.take(&key) {
+            Some((steps, prepared)) if steps == batch.effects.len() && prepared == recs => {}
+            _ => {
+                return Err(unavailable(
+                    "the effects are not the batch this writer prepared (another batch was prepared in between, or steps were prepared out of order); nothing was written",
+                ));
             }
         }
         let names = self.names(&recs);

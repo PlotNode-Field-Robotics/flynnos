@@ -44,11 +44,13 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::result_large_err)]
 
+pub mod batch;
 pub mod domain;
 pub mod holds;
 pub mod journal;
 pub mod principal;
 
+pub use batch::Batches;
 pub use domain::{ItemsMws, VOCABULARY_ID};
 pub use holds::{DiscHolds, HoldFailure};
 pub use journal::{ATOMIC_TAG, DiscJournal, OUTCOME_UNKNOWN};
