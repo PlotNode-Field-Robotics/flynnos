@@ -9,8 +9,8 @@
 //! shapes. It validates item operations ([`crate::plan`]), checks versions and
 //! claim fences, and commits.
 //!
-//! Known limit: `disc::append` clones the whole ledger state on every write
-//! (O(n)); the DISC Store design replaces that later.
+//! Writes append in place (`disc::append_in_place`) and persist only the new
+//! tail (`disc::persist_new`): the cost of a write is the size of the batch.
 
 use crate::canon::{hex, sha256_hex};
 use crate::model::{
@@ -260,14 +260,20 @@ where
         presented: Option<&Presented>,
         ops: &Value,
     ) -> Result<Planned, Refused> {
+        // Parse and expand templates first, without the lock: only the
+        // simulation needs the read model.
+        let parsed = plan::parse_ops(&*self.schema, ops).map_err(|problems| Refused {
+            problems,
+            ..Default::default()
+        })?;
         let g = self.lock();
-        plan::plan(
+        plan::plan_parsed(
             &*self.schema,
             &g.view,
             self.clock.now_ms(),
             actor,
             presented,
-            ops,
+            parsed,
         )
     }
 
@@ -303,6 +309,14 @@ where
                 if cur != *v0 {
                     conflicts.push(drift_conflict(&g.view, *id, *v0, cur));
                 }
+            }
+            if conflicts.is_empty() {
+                // the read sets differ but no item moved: that is our bug, not
+                // the caller's conflict
+                return Err(Failure::new(
+                    "internal_error",
+                    "the plan and the live check disagree about what was read, but no item changed; nothing was written",
+                ));
             }
             let problems: Vec<Problem> = conflicts
                 .iter()
@@ -659,12 +673,32 @@ where
         &self,
         actor: &Actor,
         claim: u64,
-        token: &str,
+        token: Option<&str>,
         journal: Value,
     ) -> Result<Committed, Failure> {
         let mut g = self.lock();
         let now = self.clock.now_ms();
-        let c = self.own_claim(&g, claim, token)?;
+        let c = match token {
+            Some(t) => self.own_claim(&g, claim, t)?,
+            // No token (it was lost, e.g. at a restart): the holder may still
+            // give its own lease back. Identity is self-asserted until there
+            // is per-agent auth, so this is as strong as the token is not.
+            None => {
+                let c = g.view.claims.get(&claim).ok_or_else(|| {
+                    Failure::new(
+                        "claim_not_found",
+                        format!("claim cl-{claim} does not exist"),
+                    )
+                })?;
+                if c.holder.agent != actor.agent {
+                    return Err(Failure::new(
+                        "not_permitted",
+                        "without the token only the agent that took the claim may release it",
+                    ));
+                }
+                c
+            }
+        };
         if c.released {
             return Err(Failure::new(
                 "illegal_state",
@@ -762,50 +796,53 @@ where
             &mut ver,
             &mut drafts,
         );
+        if drafts.len() > 255 {
+            // `Ctx::steps` is a u8; the plan limits keep real batches far below this
+            return Err(Failure::new(
+                "internal_error",
+                format!(
+                    "a batch of {} records is over the 255-record limit; nothing was written",
+                    drafts.len()
+                ),
+            ));
+        }
         let ctx = Ctx {
             t_src: now,
             tsrc: 1,
             ceiling: LABEL_AI_GUESS,
             rules: [0; 32],
-            steps: drafts.len().min(255) as u8,
+            steps: drafts.len() as u8,
             signer: 0,
         };
-        let after = match disc::append(&g.state, &drafts, &ctx, &Sha256Digest) {
-            Ok(s) => s,
-            Err(r) => {
-                return Err(Failure::new(
-                    "internal_error",
-                    format!("the ledger refused the batch: {r:?}; nothing was written"),
-                ));
-            }
-        };
-        if let Err(e) = disc::persist(&mut g.store, &g.state, &after) {
+        if let Err(r) = disc::append_in_place(&mut g.state, &drafts, &ctx, &Sha256Digest) {
+            // a refused append leaves the state exactly as it was
+            return Err(Failure::new(
+                "internal_error",
+                format!("the ledger refused the batch: {r:?}; nothing was written"),
+            ));
+        }
+        if let Err(e) = disc::persist_new(&mut g.store, &g.state) {
             use disc::StoreFault::*;
             let why = format!("{e:?}");
+            // The in-memory ledger now holds a batch the store may not. Stop
+            // writing; a restart replays what the store really has.
+            g.poisoned = Some(why.clone());
             return Err(match e {
-                OutOfStep | Format(_) | Verify(_) => {
-                    g.poisoned = Some(why.clone());
-                    Failure::new(
-                        "internal_error",
-                        format!("storage out of step ({why}); nothing was written"),
-                    )
-                }
-                Store(_) => {
-                    // The store promises all or nothing on a failed append, but a
-                    // failed sync leaves it unknown. Stop writing.
-                    g.poisoned = Some(why.clone());
-                    Failure {
-                        code: "unavailable",
-                        message: format!(
-                            "storage failed ({why}); it is not known whether this write is durable. Restart the server, then read the item or look the key up"
-                        ),
-                        unknown: true,
-                        ..Default::default()
-                    }
-                }
+                OutOfStep | Diverged | Format(_) | Verify(_) => Failure::new(
+                    "internal_error",
+                    format!("storage out of step ({why}); nothing was written"),
+                ),
+                Store(_) => Failure {
+                    code: "unavailable",
+                    message: format!(
+                        "storage failed ({why}); it is not known whether this write is durable. Restart the server, then look the key up"
+                    ),
+                    unknown: true,
+                    ..Default::default()
+                },
             });
         }
-        let entries: Vec<Entry> = after.records()[first_seq as usize..]
+        let entries: Vec<Entry> = g.state.records()[first_seq as usize..]
             .iter()
             .filter(|r| r.header.kind != disc::SEAL_KIND)
             .map(entry_of)
@@ -822,8 +859,7 @@ where
             });
         }
         g.stream_ver = ver;
-        let head = after.head().map(|h| hex(&h.h)).unwrap_or_default();
-        g.state = after;
+        let head = g.state.head().map(|h| hex(&h.h)).unwrap_or_default();
         Ok(Committed {
             no,
             created: vec![],

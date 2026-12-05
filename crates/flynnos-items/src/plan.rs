@@ -21,6 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_OPS: usize = 200;
 pub const MAX_CREATES: usize = 50;
 pub const MAX_LINKS: usize = 100;
+/// Largest for_each template (serialized bytes) and longest substituted value.
+pub const MAX_TEMPLATE_BYTES: usize = 8 * 1024;
+pub const MAX_VALUE_CHARS: usize = 200;
 pub const DUPLICATE_THRESHOLD: f64 = 0.6;
 
 /// A target: an existing item or one created earlier in the same batch.
@@ -695,6 +698,18 @@ pub fn parse_ops(schema: &dyn Schema, ops: &Value) -> Result<Vec<SrcOp>, Vec<Pro
                     continue;
                 }
             };
+            // Refuse before expanding anything: a huge values list must not
+            // cost memory or time first.
+            if out.len() + values.len() > MAX_OPS {
+                p.bad(
+                    &format!("{path}/values"),
+                    format!(
+                        "this for_each would expand to {} operations in a batch of at most {MAX_OPS}; split the batch",
+                        out.len() + values.len()
+                    ),
+                );
+                break;
+            }
             let Some(tmpl) = o.get("template") else {
                 p.bad(
                     &format!("{path}/template"),
@@ -702,6 +717,13 @@ pub fn parse_ops(schema: &dyn Schema, ops: &Value) -> Result<Vec<SrcOp>, Vec<Pro
                 );
                 continue;
             };
+            if tmpl.to_string().len() > MAX_TEMPLATE_BYTES {
+                p.bad(
+                    &format!("{path}/template"),
+                    format!("template is larger than {MAX_TEMPLATE_BYTES} bytes"),
+                );
+                continue;
+            }
             if tmpl.get("op").and_then(Value::as_str) == Some("for_each") {
                 p.bad(&format!("{path}/template"), "templates do not nest");
                 continue;
@@ -709,6 +731,13 @@ pub fn parse_ops(schema: &dyn Schema, ops: &Value) -> Result<Vec<SrcOp>, Vec<Pro
             let mut prev = String::new();
             for (k, val) in values.iter().enumerate() {
                 let sval = match val {
+                    Value::String(s) if s.chars().count() > MAX_VALUE_CHARS => {
+                        p.bad(
+                            &format!("{path}/values/{k}"),
+                            format!("a value is longer than {MAX_VALUE_CHARS} characters"),
+                        );
+                        continue;
+                    }
                     Value::String(s) => s.clone(),
                     Value::Number(n) => n.to_string(),
                     _ => {

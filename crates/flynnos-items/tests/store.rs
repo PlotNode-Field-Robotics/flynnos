@@ -191,7 +191,8 @@ fn claims_fence_writes_lease_expiry_and_generation() {
         .unwrap_err();
     assert_eq!(f.code, "stale_generation");
     // B releases; the item is free again
-    s.release(&b, g2.claim, &g2.token, Value::Null).unwrap();
+    s.release(&b, g2.claim, Some(&g2.token), Value::Null)
+        .unwrap();
     let p = s.plan(&a, None, &upd(2)).unwrap();
     s.commit(&a, None, &p, Value::Null).unwrap();
     // the token is stored only as a hash
