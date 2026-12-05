@@ -38,3 +38,11 @@ Two weaknesses follow, both accepted for now:
 - Anyone who also knows another agent's claim key can replay it to get that agent's claim token.
 
 Per-agent authentication is required before any listener opens to the LAN (stage 2, ARCADE).
+
+## F-008 (2026-12-05): assets
+- The name is "asset". Assets are first-class FlynnOS items with IDs, types, nesting, details, append-only meter readings, lifecycle, and links (tickets.md 4.6).
+- The rule for what becomes an asset is agreed, explicitly including phones, cameras (Ring), generators (Honda, Champion), the fridge and freezers. These carry manuals and may have sensors.
+- Where an asset is: a location on the asset, chosen from a list of places (Kitchen, Garage, ...). See tickets.md 4.6.
+- Claude suggests assets but never creates one quietly. Imports (Home Assistant, Eero, Victron/Solar Assistant) all arrive unconfirmed. Claude does a first pass and confirms what it can, each with a confidence score. Joshua approves the rest.
+- FlynnOS's own hardware is tracked as assets from day one.
+- Later: readings pushed by the devices themselves (issue filed), for example ESP32 LoRa units in the vehicles.
