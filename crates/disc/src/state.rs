@@ -7,11 +7,11 @@
 //! `t`, b2 and epoch per batch, and a sealed basis for label `joshua`. What it
 //! cannot see (the ceiling, the caller's `t_src`) it does not check.
 
-use crate::digest::{payload_hash, Digest};
+use crate::digest::{Digest, payload_hash};
 use crate::header::{
-    FormatError, Record, FLAG_CLAMPED, FLAG_CREDENTIAL, LABEL_JOSHUA, LABEL_OUTSIDE,
+    FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, LABEL_JOSHUA, LABEL_OUTSIDE, Record,
 };
-use crate::seal::{Seal, SEAL_KIND, SEAL_SV};
+use crate::seal::{SEAL_KIND, SEAL_SV, Seal};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
@@ -258,9 +258,9 @@ pub fn decode_all(mut b: &[u8]) -> Result<Vec<Record>, FormatError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::append::{append, Ctx};
-    use crate::header::{Header, FLAG_BASIS};
-    use crate::testutil::{ctx, draft, rechain, Sha};
+    use crate::append::{Ctx, append};
+    use crate::header::{FLAG_BASIS, Header};
+    use crate::testutil::{Sha, ctx, draft, rechain};
 
     /// Three batches: two records, then one clamped, then one `joshua` record
     /// whose basis is the phash of record 0. Seven records, seqs 0..=6.

@@ -1,4 +1,4 @@
-//! DISC storage behind the core's [`disc::Store`] trait (D-024, stage 3 slice S2).
+//! DISC storage behind the core's [`disc::Store`] trait .
 //!
 //! The store keeps opaque byte records in order. A record's number (`seq`) is
 //! its position: the first record ever appended is 0, then 1, with no gaps.
@@ -7,8 +7,8 @@
 //! crash can lose a whole batch but never keep half of one.
 //!
 //! Two stores implement the trait here: [`MemStore`] (tests, no disk) and
-//! [`FileStore`] (one append-only file). The SQLite store comes in stage 4
-//! and implements the same trait; nothing in the trait is file-shaped.
+//! [`FileStore`] (one append-only file). A SQLite store may follow later
+//! and would implement the same trait; nothing in the trait is file-shaped.
 //!
 //! Both implement the core's byte-level [`disc::Store`] (`len`, `read`,
 //! `append_batch`, `sync`) with `Error = StoreError`.
@@ -49,7 +49,7 @@
 //! drops that whole frame, a batch that may have been written fully; use
 //! `Refuse` and look first when that matters.
 //!
-//! One writer at a time: there is no file lock here (TRON holds the lock, D-024).
+//! One writer at a time: there is no file lock here (the kernel's single writer holds the lock).
 
 #![forbid(unsafe_code)]
 

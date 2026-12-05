@@ -19,7 +19,7 @@ fn unhex(s: &str) -> [u8; 32] {
 /// Test vectors shared with `lora::sha256` (RT-16.b): the SHA-256 of `n`
 /// bytes of b'a', for every length around the 55/56/63/64/65 padding
 /// boundaries and the second-block boundaries. The first five rows are
-/// copied from LORA's `sha256_padding_boundaries`; the rest were produced
+/// taken from an independent implementation's padding-boundary test; the rest were produced
 /// with an independent implementation. The two crates share these rows by
 /// value, never by code.
 const SHARED_A_VECTORS: [(usize, &str); 17] = [
@@ -207,9 +207,9 @@ fn default_hasher_is_a_fresh_hasher() {
     assert_eq!(h.finalize(), unhex(ABC));
 }
 
-/// Pseudo-random vectors for the RT-16.b cross-check with `lora::sha256`:
+/// Pseudo-random vectors for cross-checking an independent implementation:
 /// input `i` has `(i*37) % 260` bytes, byte `j` is `(i*131 + j*31 + (j*j)%251) % 256`.
-/// Digests were made with python hashlib; LORA's test can carry the same table.
+/// Digests were made with python hashlib.
 const PSEUDO_RANDOM: [&str; 64] = [
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "2c6437da6422615c448cfa283ac679e5c650ac8e73e349504b31d187e3dbcdaa",

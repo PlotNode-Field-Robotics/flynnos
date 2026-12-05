@@ -1,0 +1,83 @@
+#!/bin/bash
+# ARCADE twin driver (arm64 runner): starts several twin containers IN PARALLEL on
+# one runner, each with its own job, each capped like ARCADE (2 GB, no swap beyond
+# it) with the runner's CPUs split fairly. Shell, not Rust: it only orchestrates
+# `docker run`.
+# Env: TWINS (space list of a b c d), BASE (trixie|bookworm), IMG_trixie,
+#      IMG_bookworm (built images), BIN_DIR (tests/ and soak), OUT (result dir),
+#      BUDGET_KB (per-case RSS budget), SOAK_SECONDS, LEG (label for the summary).
+set -u
+: "${TWINS:?}" "${BASE:?}" "${IMG_trixie:?}" "${IMG_bookworm:?}" "${BIN_DIR:?}" "${OUT:?}"
+: "${BUDGET_KB:=262144}" "${LEG:=leg}" "${SOAK_SECONDS:=120}"
+here=$(cd "$(dirname "$0")" && pwd)
+n=$(wc -w <<<"$TWINS")
+CPUS_EACH=${CPUS_EACH:-$(awk -v n="$n" 'BEGIN{printf "%.2f", 4/n}')}
+mkdir -p "$OUT"
+
+. "$here/parse-res.sh"
+
+img() { [ "$1" = bookworm ] && echo "$IMG_bookworm" || echo "$IMG_trixie"; }
+job_of() { case $1 in a) echo "smoke.sh";; b) echo "soak.sh";; c) echo "pressure.sh";; d) echo "kill9.sh";; esac; }
+
+run_twin() { # twin letter
+  local t=$1 d="$OUT/twin-$1" s
+  mkdir -p "$d"
+  s=$(date +%s.%N)
+  # Fair CPU split; memory identical to ARCADE; no network; read-only root.
+  docker run --rm -i --name "twin-$t" --memory 2g --memory-swap 2g --cpus "$CPUS_EACH" \
+    --network none --pids-limit 256 --read-only --tmpfs /tmp:rw,size=256m \
+    -e SOAK_SECONDS="$SOAK_SECONDS" \
+    -v "$BIN_DIR:/opt/bin:ro" -v "$here:/twin:ro" -v "$d:/out" \
+    "$(img "$BASE")" "/twin/$(job_of "$t")" >"$d/job.log" 2>&1
+  echo $? >"$d/job.rc"
+  echo "base=$BASE cpus=$CPUS_EACH wall=$(awk -v s="$s" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}')s" >"$d/meta"
+}
+start=$(date +%s)
+for t in $TWINS; do run_twin "$t" & done
+wait
+total=$(( $(date +%s) - start ))
+
+fail=0
+{
+  echo "## ARCADE twins: $LEG ($n twins in parallel, ${total}s wall, 2 GB each, $CPUS_EACH cpus each, RSS budget $BUDGET_KB KB)"
+  echo '| twin | job | base | case | rc (want) | peak RSS KB | elapsed | verdict |'
+  echo '|---|---|---|---|---|---|---|---|'
+} >"$OUT/summary.md"
+for t in $TWINS; do
+  d="$OUT/twin-$t"
+  . "$d/meta"
+  [ "$(cat "$d/job.rc" 2>/dev/null)" = 0 ] || { echo "| $t | $(job_of "$t") | $base | (container) | | | | FAIL container rc $(cat "$d/job.rc") |" >>"$OUT/summary.md"; fail=1; }
+  [ -e "$d/FAIL" ] && { echo "| $t | | | FAIL file | | | | $(tr '\n' ';' <"$d/FAIL") |" >>"$OUT/summary.md"; fail=1; }
+  for f in "$d"/*.res; do
+    [ -e "$f" ] || continue
+    # The .res is written next to code under test: parse it as data, never eval it.
+    if ! parse_res "$f"; then
+      fail=1
+      echo "| $t | $(job_of "$t") | $base | $(basename "$f" | tr -c 'A-Za-z0-9._-' '?') | | | | FAIL malformed .res |" >>"$OUT/summary.md"
+      continue
+    fi
+    v=ok
+    [ "$rc" = "$expect" ] || v="FAIL rc"
+    case $name in *cap-control) ;; *) [ "$rss_kb" -le "$BUDGET_KB" ] || v="FAIL over budget"; [ "$rss_kb" -gt 0 ] || v="FAIL no measurement";; esac
+    if [ "$v" != ok ]; then fail=1; { echo "--- $t $name stderr:"; head -n 8 "$d/$name.err" 2>/dev/null; } >&2; fi
+    echo "| $t | $(job_of "$t") | $base | $name | $rc ($expect) | $rss_kb | $elapsed | $v |" >>"$OUT/summary.md"
+  done
+  if [ "$t" = d ]; then
+    grep -q '^PASS$' "$d/job.log" || { echo "| d | kill9 | | | | | | FAIL no PASS |" >>"$OUT/summary.md"; fail=1; }
+  fi
+  echo "| $t | wall | $base | twin total | | | $(sed 's/.*wall=//' "$d/meta") | |" >>"$OUT/summary.md"
+done
+# Every test executable must have produced a case (a missing one is a failure).
+ntests=$(ls "$BIN_DIR/tests" | wc -l)
+for t in $TWINS; do
+  want=0; case $t in a) want=$((ntests + 1));; b) want=1;; c) want=$ntests;; esac
+  got=$(ls "$OUT/twin-$t"/*.res 2>/dev/null | wc -l)
+  [ "$got" -eq "$want" ] || { echo "twin $t: expected $want cases, got $got" >>"$OUT/summary.md"; fail=1; }
+done
+for t in b c d; do
+  if [ -f "$OUT/twin-$t/job.log" ]; then
+    { echo; echo "### twin $t ($(job_of "$t"))"; echo '```'; tail -n 25 "$OUT/twin-$t/job.log"; echo '```'; } >>"$OUT/summary.md"
+  fi
+done
+cat "$OUT/summary.md"
+exit "$fail"

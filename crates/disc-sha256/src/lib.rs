@@ -1,11 +1,11 @@
-//! The shipped SHA-256 for DISC (D-072, ledger-envelope section 7).
+//! The shipped SHA-256 for DISC .
 //!
 //! FIPS 180-4, written out in plain Rust: no dependency, no `std`, no heap,
 //! no unsafe code. DISC itself is generic over an injected [`Digest`]; this
 //! crate is the one it ships with. Correctness is shown by known-answer tests
-//! (including every padding boundary) and by test vectors shared with LORA's
-//! own `lora::sha256`, which is a second, independent implementation
-//! (RT-16.b). The two crates share vectors, never code.
+//! (including every padding boundary) and by test vectors that were also checked
+//! against a second, independent implementation. Vectors are shared by value,
+//! never code.
 //!
 //! [`Sha256Digest`] implements the core's [`disc::Digest`]: it hashes the
 //! concatenation of the parts by streaming them through [`Sha256`], so no

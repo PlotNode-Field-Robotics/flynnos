@@ -4,7 +4,7 @@
 //! when flag b0 is set, a basis for labels `document` and `joshua`, epoch at
 //! least 1. Anything else is refused on encode and on decode.
 
-use crate::digest::{chain_hash, Digest};
+use crate::digest::{Digest, chain_hash};
 use alloc::vec::Vec;
 
 /// Format version 1 (SHA-256).
@@ -22,7 +22,7 @@ pub const FLAG_CLAMPED: u8 = 4;
 /// The flags this version defines; every other bit is reserved.
 const FLAG_MASK: u8 = FLAG_BASIS | FLAG_CREDENTIAL | FLAG_CLAMPED;
 
-/// Provenance labels, lowest first (D-068, D-090).
+/// Provenance labels, lowest first.
 pub const LABEL_OUTSIDE: u8 = 0;
 pub const LABEL_AI_GUESS: u8 = 1;
 pub const LABEL_RESEARCH: u8 = 2;
@@ -207,7 +207,7 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{hex, unhex, unhex32, Sha};
+    use crate::testutil::{Sha, hex, unhex, unhex32};
 
     const A_HEX: &str = "010000000000000000000100000000000003e8000100010000000000000007000000000100000000057399169b7ac3dce8f879cf00ba60b8ede40c27f8d4c7738d72f9595154a42b520000000000000000000000000000000000000000000000000000000000000000";
     const B_HEX: &str = "0100000000000000030001fffffffffffffffb0102030401020304050607080a0b0c0d04070000000027f0e75d4f0dd39d20ca458aaad8cc01e525e614c675cd45a1ca600f88572c94aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -556,12 +556,11 @@ mod tests {
         assert_eq!(Record::decode(&huge), Err(FormatError::Short));
     }
 
-    /// Acceptance vector: the first three records of RAM (branch wip/s10-ram,
-    /// ram/000000..000002, header fields from docs/ram.md section 3) give RAM's
-    /// own chain hashes: each next `prev` and `ram/HEAD`. Reproduced with python3
+    /// Acceptance vector: the headers of three fixed seed records give known
+    /// chain hashes (each next `prev`, then the head). Reproduced with python3
     /// hashlib from the record files before it was written here.
     #[test]
-    fn ram_seed_headers_give_rams_chain_hashes() {
+    fn seed_headers_give_known_chain_hashes() {
         // (seq, kind, stream, sver, plen, phash, expected chain hash)
         let rows: [(u64, u16, u64, u32, u32, &str, &str); 3] = [
             (

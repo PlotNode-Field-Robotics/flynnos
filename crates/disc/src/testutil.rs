@@ -1,9 +1,9 @@
 //! Test doubles: a small SHA-256 (checked against FIPS 180-4 vectors in the
 //! tests below) behind the `Digest` trait, and hex helpers. Compiled for tests
-//! only; the shipped hash lives in a separate crate (S2).
+//! only; the shipped hash lives in a separate crate (`disc-sha256`).
 
 use crate::append::{Ctx, Draft};
-use crate::digest::{payload_hash, Digest};
+use crate::digest::{Digest, payload_hash};
 use crate::header::Record;
 use alloc::string::String;
 use alloc::vec::Vec;

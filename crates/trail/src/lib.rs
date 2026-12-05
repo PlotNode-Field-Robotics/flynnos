@@ -1,4 +1,4 @@
-//! TRAIL: the event log kept forever, read through upcasters (D-021 item 36).
+//! TRAIL: the event log kept forever, read through upcasters.
 //!
 //! This crate sits outside the kernel. It never writes the ledger. It takes
 //! records as the DISC core hands them over (the small [`Entry`] seam below),
@@ -7,42 +7,26 @@
 //!
 //! Three parts:
 //! * an upcaster registry: one pure function per `(kind, sv)` step, never
-//!   deleted (modular-grid section 6.1);
+//!   deleted;
 //! * a projection fold, so a state can be rebuilt from nothing;
-//! * a harness that checks "rebuild from empty equals incremental"
-//!   (modular-grid section 6.3).
+//! * a harness that checks "rebuild from empty equals incremental".
 //!
-//! Seam note: the DISC core crate is built in parallel. [`Entry`] holds only
-//! the header fields TRAIL needs (`seq`, `kind`, `sv`, `stream`) and the
-//! payload bytes. When the core lands, a one-line conversion from its record
-//! type is all that is needed.
+//! Seam note: [`Entry`] holds only the header fields TRAIL needs (`seq`,
+//! `kind`, `sv`, `stream`) and the payload bytes, so a one-line conversion
+//! from the DISC record type is all that is needed.
 
 use std::collections::BTreeMap;
 
 /// Kind number of the batch seal record (ledger envelope section 2).
 pub const KIND_SEAL: u16 = 0;
-/// RAM kind: an idea.
-pub const KIND_IDEA: u16 = 1;
-/// RAM kind: a requirement.
-pub const KIND_REQ: u16 = 2;
-/// RAM kind: a card.
-pub const KIND_CARD: u16 = 3;
-/// RAM kind: a test.
-pub const KIND_TEST: u16 = 4;
-/// RAM kind: a register entry.
-pub const KIND_REG: u16 = 5;
-/// Reserved now so the DISC freeze covers it: the closed-segment record
-/// (ledger envelope section 5). No upcaster yet; there are no sensors before
-/// stage 10.
+/// Reserved so the DISC format covers it: the closed-segment record.
+/// No upcaster yet; there are no sensors to segment.
 pub const KIND_SEGMENT: u16 = 6;
-/// Reserved now so the DISC freeze covers it: the redaction tombstone
-/// (ledger envelope section 6). No upcaster yet.
+/// Reserved so the DISC format covers it: the redaction tombstone.
+/// No upcaster yet.
 pub const KIND_REDACT: u16 = 7;
 
-/// The five RAM kinds, each of which has an identity upcaster at sv 1.
-pub const RAM_KINDS: [u16; 5] = [KIND_IDEA, KIND_REQ, KIND_CARD, KIND_TEST, KIND_REG];
-
-/// The payload version every RAM kind starts at.
+/// The first payload version of a kind.
 pub const SV_1: u16 = 1;
 
 /// One record as TRAIL sees it.
@@ -99,25 +83,16 @@ impl Registry {
         Self::default()
     }
 
-    /// The registry for stage 3: each RAM kind is current at sv 1.
-    pub fn stage3() -> Self {
-        let mut reg = Self::new();
-        for kind in RAM_KINDS {
-            reg.current.insert(kind, SV_1);
-        }
-        reg
-    }
-
     /// Declare `sv` the current version of `kind`. It may stay the same or
     /// rise, never fall.
     pub fn set_current(&mut self, kind: u16, sv: u16) -> Result<(), TrailError> {
         if kind == KIND_SEAL {
             return Err(TrailError::SealHasNoUpcaster);
         }
-        if let Some(&now) = self.current.get(&kind) {
-            if sv < now {
-                return Err(TrailError::CurrentLowered { kind, now, sv });
-            }
+        if let Some(&now) = self.current.get(&kind)
+            && sv < now
+        {
+            return Err(TrailError::CurrentLowered { kind, now, sv });
         }
         self.current.insert(kind, sv);
         Ok(())
@@ -265,7 +240,7 @@ pub enum RebuildError {
 }
 
 /// Check that applying entries one at a time gives, after every entry, the
-/// same state as rebuilding from empty (modular-grid section 6.3).
+/// same state as rebuilding from empty
 pub fn check_rebuild_equals_incremental<P: Projection>(
     registry: &Registry,
     entries: &[Entry],
@@ -285,6 +260,23 @@ pub fn check_rebuild_equals_incremental<P: Projection>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Generic kinds for the tests; the registry itself knows no kinds.
+    const KIND_A: u16 = 1;
+    const KIND_B: u16 = 2;
+    const KIND_C: u16 = 3;
+    const KIND_D: u16 = 4;
+    const KIND_E: u16 = 5;
+    const TEST_KINDS: [u16; 5] = [KIND_A, KIND_B, KIND_C, KIND_D, KIND_E];
+
+    /// A registry with every test kind current at sv 1.
+    fn seeded() -> Registry {
+        let mut reg = Registry::new();
+        for kind in TEST_KINDS {
+            reg.set_current(kind, SV_1).unwrap();
+        }
+        reg
+    }
 
     fn entry(seq: u64, kind: u16, sv: u16, payload: &[u8]) -> Entry {
         Entry {
@@ -350,37 +342,22 @@ mod tests {
 
     fn corpus() -> Vec<Entry> {
         vec![
-            entry(0, KIND_IDEA, 1, b"alpha"),
+            entry(0, KIND_A, 1, b"alpha"),
             entry(1, KIND_SEAL, 1, b"seal"),
-            entry(2, KIND_REQ, 1, b"bb"),
-            entry(3, KIND_CARD, 1, b"c"),
-            entry(4, KIND_TEST, 1, b""),
-            entry(5, KIND_REG, 1, b"eeeee"),
-            entry(6, KIND_IDEA, 1, b"zz"),
+            entry(2, KIND_B, 1, b"bb"),
+            entry(3, KIND_C, 1, b"c"),
+            entry(4, KIND_D, 1, b""),
+            entry(5, KIND_E, 1, b"eeeee"),
+            entry(6, KIND_A, 1, b"zz"),
         ]
     }
 
     #[test]
     fn kind_numbers_are_fixed() {
         assert_eq!(KIND_SEAL, 0);
-        assert_eq!(RAM_KINDS, [1, 2, 3, 4, 5]);
         assert_eq!(KIND_SEGMENT, 6);
         assert_eq!(KIND_REDACT, 7);
         assert_eq!(SV_1, 1);
-    }
-
-    #[test]
-    fn stage3_is_current_at_sv_1_for_kinds_1_to_5_only() {
-        let reg = Registry::stage3();
-        assert_eq!(reg.len(), 5);
-        assert!(!reg.is_empty());
-        for kind in 1..=5u16 {
-            assert!(reg.has(kind, 1));
-            assert!(!reg.has(kind, 2));
-        }
-        assert!(!reg.has(KIND_SEAL, 1));
-        assert!(!reg.has(KIND_SEGMENT, 1));
-        assert!(!reg.has(KIND_REDACT, 1));
     }
 
     #[test]
@@ -391,9 +368,23 @@ mod tests {
     }
 
     #[test]
+    fn seeded_registry_is_current_at_sv_1_for_the_test_kinds_only() {
+        let reg = seeded();
+        assert_eq!(reg.len(), 5);
+        assert!(!reg.is_empty());
+        for kind in TEST_KINDS {
+            assert!(reg.has(kind, 1));
+            assert!(!reg.has(kind, 2));
+        }
+        assert!(!reg.has(KIND_SEAL, 1));
+        assert!(!reg.has(KIND_SEGMENT, 1));
+        assert!(!reg.has(KIND_REDACT, 1));
+    }
+
+    #[test]
     fn identity_upgrade_returns_the_entry_unchanged() {
-        let reg = Registry::stage3();
-        for kind in RAM_KINDS {
+        let reg = seeded();
+        for kind in TEST_KINDS {
             let e = entry(9, kind, 1, b"payload");
             assert_eq!(reg.upgrade(&e), Ok(e));
         }
@@ -401,20 +392,20 @@ mod tests {
 
     #[test]
     fn unknown_kind_or_version_is_refused() {
-        let reg = Registry::stage3();
+        let reg = seeded();
         assert_eq!(
             reg.upgrade(&entry(0, KIND_SEGMENT, 1, b"x")),
             Err(TrailError::NoUpcaster { kind: 6, sv: 1 })
         );
         assert_eq!(
-            reg.upgrade(&entry(0, KIND_IDEA, 9, b"x")),
+            reg.upgrade(&entry(0, KIND_A, 9, b"x")),
             Err(TrailError::NoUpcaster { kind: 1, sv: 9 })
         );
     }
 
     #[test]
     fn seal_cannot_be_upgraded_or_registered() {
-        let mut reg = Registry::stage3();
+        let mut reg = seeded();
         assert_eq!(
             reg.upgrade(&entry(0, KIND_SEAL, 1, b"")),
             Err(TrailError::SealHasNoUpcaster)
@@ -431,21 +422,21 @@ mod tests {
 
     #[test]
     fn steps_chain_to_the_current_version() {
-        let mut reg = Registry::stage3();
-        reg.add_step(KIND_REQ, 1, 2, prepend_one).unwrap();
-        reg.add_step(KIND_REQ, 2, 3, prepend_two).unwrap();
-        assert_eq!(reg.current(KIND_REQ), Some(3));
+        let mut reg = seeded();
+        reg.add_step(KIND_B, 1, 2, prepend_one).unwrap();
+        reg.add_step(KIND_B, 2, 3, prepend_two).unwrap();
+        assert_eq!(reg.current(KIND_B), Some(3));
         // sv 1 -> 2 -> 3
-        let up = reg.upgrade(&entry(4, KIND_REQ, 1, b"ab")).unwrap();
+        let up = reg.upgrade(&entry(4, KIND_B, 1, b"ab")).unwrap();
         assert_eq!(up.sv, 3);
         assert_eq!(up.payload, vec![2, 1, b'a', b'b']);
-        assert_eq!((up.seq, up.kind, up.stream), (4, KIND_REQ, 104));
+        assert_eq!((up.seq, up.kind, up.stream), (4, KIND_B, 104));
         // sv 2 -> 3 only
-        let up = reg.upgrade(&entry(4, KIND_REQ, 2, b"ab")).unwrap();
+        let up = reg.upgrade(&entry(4, KIND_B, 2, b"ab")).unwrap();
         assert_eq!(up.sv, 3);
         assert_eq!(up.payload, vec![2, b'a', b'b']);
         // sv 3 is current
-        let up = reg.upgrade(&entry(4, KIND_REQ, 3, b"ab")).unwrap();
+        let up = reg.upgrade(&entry(4, KIND_B, 3, b"ab")).unwrap();
         assert_eq!(up.sv, 3);
         assert_eq!(up.payload, b"ab".to_vec());
     }
@@ -454,78 +445,78 @@ mod tests {
     fn unreadable_versions_are_refused() {
         // Unknown kind.
         assert_eq!(
-            Registry::new().upgrade(&entry(0, KIND_IDEA, 1, b"x")),
+            Registry::new().upgrade(&entry(0, KIND_A, 1, b"x")),
             Err(TrailError::NoUpcaster { kind: 1, sv: 1 })
         );
         let mut reg = Registry::new();
-        reg.add_step(KIND_IDEA, 2, 3, prepend_one).unwrap();
+        reg.add_step(KIND_A, 2, 3, prepend_one).unwrap();
         // Below current with no step starting there.
         assert_eq!(
-            reg.upgrade(&entry(0, KIND_IDEA, 1, b"x")),
+            reg.upgrade(&entry(0, KIND_A, 1, b"x")),
             Err(TrailError::NoUpcaster { kind: 1, sv: 1 })
         );
         // Above current.
         assert_eq!(
-            reg.upgrade(&entry(0, KIND_IDEA, 4, b"x")),
+            reg.upgrade(&entry(0, KIND_A, 4, b"x")),
             Err(TrailError::NoUpcaster { kind: 1, sv: 4 })
         );
         // Readable.
-        assert!(reg.upgrade(&entry(0, KIND_IDEA, 2, b"x")).is_ok());
-        assert!(reg.upgrade(&entry(0, KIND_IDEA, 3, b"x")).is_ok());
+        assert!(reg.upgrade(&entry(0, KIND_A, 2, b"x")).is_ok());
+        assert!(reg.upgrade(&entry(0, KIND_A, 3, b"x")).is_ok());
     }
 
     #[test]
-    fn a_ram_kind_can_get_a_step_from_sv_1() {
-        let mut reg = Registry::stage3();
-        assert_eq!(reg.current(KIND_CARD), Some(1));
-        reg.add_step(KIND_CARD, 1, 2, prepend_one).unwrap();
-        assert_eq!(reg.current(KIND_CARD), Some(2));
-        assert_eq!(reg.current(KIND_TEST), Some(1));
-        assert!(reg.has(KIND_CARD, 1));
-        assert!(reg.has(KIND_CARD, 2));
-        let up = reg.upgrade(&entry(0, KIND_CARD, 1, b"z")).unwrap();
+    fn a_kind_can_get_a_step_from_sv_1() {
+        let mut reg = seeded();
+        assert_eq!(reg.current(KIND_C), Some(1));
+        reg.add_step(KIND_C, 1, 2, prepend_one).unwrap();
+        assert_eq!(reg.current(KIND_C), Some(2));
+        assert_eq!(reg.current(KIND_D), Some(1));
+        assert!(reg.has(KIND_C, 1));
+        assert!(reg.has(KIND_C, 2));
+        let up = reg.upgrade(&entry(0, KIND_C, 1, b"z")).unwrap();
         assert_eq!((up.sv, up.payload), (2, vec![1, b'z']));
     }
 
     #[test]
     fn current_version_can_rise_but_never_fall() {
-        let mut reg = Registry::stage3();
-        assert_eq!(reg.set_current(KIND_REG, 1), Ok(()));
-        assert_eq!(reg.set_current(KIND_REG, 4), Ok(()));
-        assert_eq!(reg.current(KIND_REG), Some(4));
+        let mut reg = seeded();
+        assert_eq!(reg.set_current(KIND_E, 1), Ok(()));
+        assert_eq!(reg.set_current(KIND_E, 4), Ok(()));
+        assert_eq!(reg.current(KIND_E), Some(4));
         assert_eq!(
-            reg.set_current(KIND_REG, 3),
+            reg.set_current(KIND_E, 3),
             Err(TrailError::CurrentLowered {
                 kind: 5,
                 now: 4,
                 sv: 3
             })
         );
-        assert_eq!(reg.current(KIND_REG), Some(4));
+        assert_eq!(reg.current(KIND_E), Some(4));
         assert_eq!(reg.current(KIND_SEGMENT), None);
     }
 
     #[test]
     fn a_refusing_upcaster_surfaces_its_error() {
         let mut reg = Registry::new();
-        reg.add_step(KIND_REQ, 1, 2, refuse).unwrap();
+        reg.add_step(KIND_B, 1, 2, refuse).unwrap();
         assert_eq!(
-            reg.upgrade(&entry(0, KIND_REQ, 1, b"x")),
+            reg.upgrade(&entry(0, KIND_B, 1, b"x")),
             Err(TrailError::BadPayload { kind: 2, sv: 1 })
         );
     }
 
     #[test]
     fn registration_refuses_duplicates_and_backward_steps() {
-        let mut reg = Registry::stage3();
-        assert_eq!(reg.add_step(KIND_IDEA, 1, 2, prepend_one), Ok(()));
+        let mut reg = seeded();
+        assert_eq!(reg.add_step(KIND_A, 1, 2, prepend_one), Ok(()));
         assert_eq!(reg.len(), 6);
         assert_eq!(
-            reg.add_step(KIND_IDEA, 1, 3, prepend_two),
+            reg.add_step(KIND_A, 1, 3, prepend_two),
             Err(TrailError::Duplicate { kind: 1, sv: 1 })
         );
         assert_eq!(
-            reg.add_step(KIND_IDEA, 2, 2, prepend_one),
+            reg.add_step(KIND_A, 2, 2, prepend_one),
             Err(TrailError::NotForward {
                 kind: 1,
                 from: 2,
@@ -533,7 +524,7 @@ mod tests {
             })
         );
         assert_eq!(
-            reg.add_step(KIND_IDEA, 3, 2, prepend_one),
+            reg.add_step(KIND_A, 3, 2, prepend_one),
             Err(TrailError::NotForward {
                 kind: 1,
                 from: 3,
@@ -541,61 +532,48 @@ mod tests {
             })
         );
         assert_eq!(reg.len(), 6);
-        assert_eq!(reg.add_step(KIND_IDEA, 2, 3, prepend_one), Ok(()));
+        assert_eq!(reg.add_step(KIND_A, 2, 3, prepend_one), Ok(()));
         assert_eq!(reg.len(), 7);
     }
 
     #[test]
     fn an_upcaster_can_be_added_but_a_missing_one_is_reported() {
-        let old = Registry::stage3();
-        let mut grown = Registry::stage3();
-        grown.add_step(KIND_CARD, 1, 2, prepend_one).unwrap();
+        let old = seeded();
+        let mut grown = seeded();
+        grown.add_step(KIND_C, 1, 2, prepend_one).unwrap();
         // Growing loses nothing.
         assert_eq!(grown.missing_from(&old), Vec::<(u16, u16)>::new());
         // A registry that lost one is caught, and the report names it.
         let mut shrunk = Registry::new();
-        for kind in [KIND_IDEA, KIND_REQ, KIND_TEST, KIND_REG] {
+        for kind in [KIND_A, KIND_B, KIND_D, KIND_E] {
             shrunk.set_current(kind, 1).unwrap();
         }
-        assert_eq!(shrunk.missing_from(&old), vec![(KIND_CARD, 1)]);
+        assert_eq!(shrunk.missing_from(&old), vec![(KIND_C, 1)]);
         // And the old one is missing what grew.
         // The reverse is a loss: the step and the lower current version.
-        assert_eq!(
-            old.missing_from(&grown),
-            vec![(KIND_CARD, 1), (KIND_CARD, 2)]
-        );
+        assert_eq!(old.missing_from(&grown), vec![(KIND_C, 1), (KIND_C, 2)]);
         assert_eq!(Registry::new().missing_from(&old).len(), 5);
     }
 
     #[test]
-    fn stage3_registry_keeps_every_pinned_step() {
-        // The pinned list: once a step is here it may never leave.
-        let mut pinned = Registry::new();
-        for kind in RAM_KINDS {
-            pinned.set_current(kind, SV_1).unwrap();
-        }
-        assert_eq!(Registry::stage3().missing_from(&pinned), vec![]);
-    }
-
-    #[test]
     fn rebuild_skips_seals_and_folds_the_rest() {
-        let reg = Registry::stage3();
+        let reg = seeded();
         let state = rebuild::<Tally>(&reg, &corpus()).unwrap();
         let mut want = BTreeMap::new();
-        want.insert(KIND_IDEA, (2, 7));
-        want.insert(KIND_REQ, (1, 2));
-        want.insert(KIND_CARD, (1, 1));
-        want.insert(KIND_TEST, (1, 0));
-        want.insert(KIND_REG, (1, 5));
+        want.insert(KIND_A, (2, 7));
+        want.insert(KIND_B, (1, 2));
+        want.insert(KIND_C, (1, 1));
+        want.insert(KIND_D, (1, 0));
+        want.insert(KIND_E, (1, 5));
         assert_eq!(state, want);
         assert_eq!(rebuild::<Tally>(&reg, &[]).unwrap(), BTreeMap::new());
     }
 
     #[test]
     fn rebuild_reports_an_unreadable_entry() {
-        let reg = Registry::stage3();
+        let reg = seeded();
         let mut bad = corpus();
-        bad.push(entry(7, KIND_IDEA, 5, b"x"));
+        bad.push(entry(7, KIND_A, 5, b"x"));
         assert_eq!(
             rebuild::<Tally>(&reg, &bad),
             Err(TrailError::NoUpcaster { kind: 1, sv: 5 })
@@ -604,7 +582,7 @@ mod tests {
 
     #[test]
     fn fold_into_continues_from_a_given_state() {
-        let reg = Registry::stage3();
+        let reg = seeded();
         let all = corpus();
         let mut state = rebuild::<Tally>(&reg, &all[..3]).unwrap();
         fold_into::<Tally>(&reg, &mut state, &all[3..]).unwrap();
@@ -613,16 +591,16 @@ mod tests {
 
     #[test]
     fn upgrades_apply_before_the_projection_sees_an_entry() {
-        let mut reg = Registry::stage3();
-        reg.add_step(KIND_IDEA, 1, 2, prepend_one).unwrap();
-        let state = rebuild::<Tally>(&reg, &[entry(0, KIND_IDEA, 1, b"abc")]).unwrap();
+        let mut reg = seeded();
+        reg.add_step(KIND_A, 1, 2, prepend_one).unwrap();
+        let state = rebuild::<Tally>(&reg, &[entry(0, KIND_A, 1, b"abc")]).unwrap();
         // Length 4 means the projection saw the upgraded payload.
-        assert_eq!(state.get(&KIND_IDEA), Some(&(1, 4)));
+        assert_eq!(state.get(&KIND_A), Some(&(1, 4)));
     }
 
     #[test]
     fn synthetic_corpus_rebuild_equals_incremental() {
-        let reg = Registry::stage3();
+        let reg = seeded();
         assert_eq!(
             check_rebuild_equals_incremental::<Tally>(&reg, &corpus()),
             Ok(())
@@ -638,12 +616,12 @@ mod tests {
     fn corpus_replay_survives_a_later_upgrade() {
         // The same history, read before and after a new step is added:
         // old entries still read, and the harness still passes.
-        let mut reg = Registry::stage3();
+        let mut reg = seeded();
         let before = rebuild::<Tally>(&reg, &corpus()).unwrap();
-        reg.add_step(KIND_TEST, 1, 2, prepend_one).unwrap();
+        reg.add_step(KIND_D, 1, 2, prepend_one).unwrap();
         let after = rebuild::<Tally>(&reg, &corpus()).unwrap();
-        assert_eq!(before.get(&KIND_TEST), Some(&(1, 0)));
-        assert_eq!(after.get(&KIND_TEST), Some(&(1, 1)));
+        assert_eq!(before.get(&KIND_D), Some(&(1, 0)));
+        assert_eq!(after.get(&KIND_D), Some(&(1, 1)));
         assert_eq!(
             check_rebuild_equals_incremental::<Tally>(&reg, &corpus()),
             Ok(())
@@ -652,11 +630,11 @@ mod tests {
 
     #[test]
     fn an_order_dependent_pure_fold_passes() {
-        let reg = Registry::stage3();
+        let reg = seeded();
         let entries = vec![
-            entry(1, KIND_IDEA, 1, b"a"),
-            entry(2, KIND_IDEA, 1, b"b"),
-            entry(3, KIND_IDEA, 1, b"c"),
+            entry(1, KIND_A, 1, b"a"),
+            entry(2, KIND_A, 1, b"b"),
+            entry(3, KIND_A, 1, b"c"),
         ];
         // Order matters to this fold, but it is pure, so the check passes.
         assert_eq!(
@@ -668,8 +646,8 @@ mod tests {
 
     #[test]
     fn the_harness_reports_read_errors() {
-        let reg = Registry::stage3();
-        let entries = vec![entry(0, KIND_IDEA, 1, b"a"), entry(1, KIND_IDEA, 4, b"b")];
+        let reg = seeded();
+        let entries = vec![entry(0, KIND_A, 1, b"a"), entry(1, KIND_A, 4, b"b")];
         assert_eq!(
             check_rebuild_equals_incremental::<Tally>(&reg, &entries),
             Err(RebuildError::Read(TrailError::NoUpcaster {
@@ -698,8 +676,8 @@ mod tests {
 
     #[test]
     fn a_mismatch_is_flagged_with_its_position() {
-        let reg = Registry::stage3();
-        let entries = vec![entry(1, KIND_IDEA, 1, b"a"), entry(2, KIND_IDEA, 1, b"b")];
+        let reg = seeded();
+        let entries = vec![entry(1, KIND_A, 1, b"a"), entry(2, KIND_A, 1, b"b")];
         assert_eq!(
             check_rebuild_equals_incremental::<Odd>(&reg, &entries),
             Err(RebuildError::Mismatch { after: 1 })
