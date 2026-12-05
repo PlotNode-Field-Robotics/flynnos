@@ -53,13 +53,13 @@ fn rule() -> impl Strategy<Value = CalendarRule> {
             r.time = TimeOfDay { hour: h, minute: m };
             match freq {
                 Freq::Day => {}
-                Freq::Week => r.by_weekday = wds.into_iter().map(ByDay::every).collect(),
+                Freq::Week => r.by_day = wds.into_iter().map(ByDay::every).collect(),
                 Freq::Month | Freq::Year => {
                     if mds.is_empty() {
-                        r.by_weekday = wds.into_iter().map(|w| ByDay { nth, weekday: w }).collect();
+                        r.by_day = wds.into_iter().map(|w| ByDay { nth, weekday: w }).collect();
                     } else {
                         r.by_month_day = mds;
-                        r.by_weekday = wds.into_iter().map(ByDay::every).collect();
+                        r.by_day = wds.into_iter().map(ByDay::every).collect();
                     }
                     if freq == Freq::Year {
                         r.by_month = months;
@@ -81,6 +81,8 @@ fn interval() -> impl Strategy<Value = Interval> {
 fn meter() -> impl Strategy<Value = MeterTrigger> {
     (1.0_f64..10_000.0, prop::sample::select(vec![0_u32, 7, 90])).prop_map(
         |(every, rate_window_days)| MeterTrigger {
+            asset: None,
+            dip_tolerance: 0.0,
             meter: "m".into(),
             every,
             rate_window_days,
@@ -98,39 +100,33 @@ fn trigger() -> impl Strategy<Value = Trigger> {
 
 fn missed() -> impl Strategy<Value = Missed> {
     prop_oneof![
-        Just(Missed::StayOverdue),
-        Just(Missed::SkipToNext),
-        (0_u32..12).prop_map(|max| Missed::CatchUp { max }),
+        Just(Missed::Keep),
+        Just(Missed::CatchUp),
+        Just(Missed::Skip),
     ]
 }
 
-fn anchor() -> impl Strategy<Value = Anchor> {
-    prop::sample::select(vec![Anchor::Completion, Anchor::Scheduled])
+fn basis() -> impl Strategy<Value = Basis> {
+    prop::sample::select(vec![Basis::Completion, Basis::Scheduled])
 }
 
 fn series_strategy() -> impl Strategy<Value = Series> {
     (
         prop::collection::vec(trigger(), 1..4),
-        anchor(),
+        basis(),
         missed(),
         (0_u32..30, 0.0_f64..500.0),
         secs(),
         prop::sample::select(ZONES.to_vec()),
     )
-        .prop_map(
-            |(triggers, anchor, missed, (days, units), start, tz)| Series {
-                triggers,
-                anchor,
-                missed,
-                warning: Warning {
-                    days,
-                    meter_units: units,
-                },
-                end: End::Never,
-                start: ts(start),
-                tz: tz.to_string(),
-            },
-        )
+        .prop_map(|(triggers, basis, missed, (days, units), start, tz)| {
+            let mut s = Series::new(triggers, ts(start), tz);
+            s.basis = basis;
+            s.missed = missed;
+            s.warning = Warning { days, units };
+            s
+        })
+        .prop_filter("valid series", |s| validate(s).is_ok())
 }
 
 /// A state after one completion, with a few readings of meter "m".
@@ -147,9 +143,11 @@ fn state_strategy(start: i64) -> impl Strategy<Value = (State, i64)> {
             let readings = rs
                 .into_iter()
                 .map(|(dt, v)| Reading {
+                    asset: None,
                     meter: "m".into(),
                     at: ts(completed + dt),
                     value: base + v,
+                    reset: false,
                 })
                 .collect();
             let st = State {
@@ -157,10 +155,12 @@ fn state_strategy(start: i64) -> impl Strategy<Value = (State, i64)> {
                 last_completed: Some(ts(completed)),
                 closed_count: 1,
                 baselines: vec![Baseline {
+                    asset: None,
                     meter: "m".into(),
                     value: base,
                 }],
                 readings,
+                ..State::default()
             };
             (st, completed + now_off)
         })
@@ -183,19 +183,19 @@ proptest! {
     }
 
     /// The next due date is never before the last completion, except for the
-    /// StayOverdue style, which keeps the old calendar date by design.
+    /// Keep style on the scheduled basis, which keeps the old date by design.
     #[test]
     fn next_due_never_before_last_completion((s, st, now) in case()) {
         let plan = plan_next(&s, &st, ts(now)).unwrap();
         let c = st.last_completed.unwrap();
-        let stay = s.anchor == Anchor::Scheduled && s.missed == Missed::StayOverdue;
+        let stay = s.basis == Basis::Scheduled && s.missed == Missed::Keep;
         for f in plan.next.iter().flat_map(|n| n.fires.iter()) {
             if stay && f.kind == TriggerKind::Calendar {
                 continue;
             }
             prop_assert!(f.at >= c, "{:?} before completion {c}", f);
         }
-        for m in &plan.missed {
+        for m in &plan.skipped {
             prop_assert!(*m > st.last_scheduled.unwrap());
         }
     }
@@ -227,6 +227,7 @@ proptest! {
     fn extra_trigger_never_delays((s, st, now) in case(), extra in trigger()) {
         let mut more = s.clone();
         more.triggers.push(extra);
+        prop_assume!(validate(&more).is_ok());
         let a = plan_next(&s, &st, ts(now)).unwrap().next.unwrap();
         let b = plan_next(&more, &st, ts(now)).unwrap().next.unwrap();
         if let Some(da) = a.due {
@@ -247,16 +248,35 @@ proptest! {
         }
     }
 
-    /// Catch-up is capped, ordered and between the old date and now.
+    /// Catch-up and skip open one instance on or after now; skipped dates are
+    /// ordered and lie between the old date and then.
     #[test]
-    fn catch_up_respects_the_cap((mut s, st, now) in case(), max in 0_u32..8) {
-        s.anchor = Anchor::Scheduled;
-        s.missed = Missed::CatchUp { max };
+    fn catch_up_and_skip_land_on_or_after_now((mut s, st, now) in case(), skip in any::<bool>()) {
+        s.basis = Basis::Scheduled;
+        s.missed = if skip { Missed::Skip } else { Missed::CatchUp };
         let plan = plan_next(&s, &st, ts(now)).unwrap();
-        prop_assert!(plan.missed.len() <= max as usize);
-        prop_assert!(plan.missed.windows(2).all(|w| w[0] < w[1]));
         let ceiling = st.last_completed.unwrap().max(ts(now));
-        prop_assert!(plan.missed.iter().all(|m| *m <= ceiling));
+        prop_assert!(plan.skipped.windows(2).all(|w| w[0] < w[1]));
+        prop_assert!(plan.skipped.iter().all(|m| *m < ceiling));
+        prop_assert!(skip || plan.skipped.is_empty());
+        for f in plan.next.iter().flat_map(|n| n.fires.iter()).filter(|f| f.kind == TriggerKind::Calendar) {
+            prop_assert!(f.at >= ceiling.min(st.last_scheduled.unwrap().max(ceiling)));
+            prop_assert!(f.at > st.last_scheduled.unwrap());
+            prop_assert!(plan.skipped.iter().all(|m| *m < f.at));
+        }
+    }
+
+    /// Completing early never respawns the occurrence just closed, on either basis.
+    #[test]
+    fn early_completion_never_respawns((mut s, mut st, now) in case(), completion in any::<bool>()) {
+        s.basis = if completion { Basis::Completion } else { Basis::Scheduled };
+        // Completed before the scheduled date.
+        let sched = st.last_completed.unwrap().as_second() + 3600;
+        st.last_scheduled = Some(ts(sched));
+        let plan = plan_next(&s, &st, ts(now.min(sched - 1))).unwrap();
+        for f in plan.next.iter().flat_map(|n| n.fires.iter()).filter(|f| f.kind == TriggerKind::Calendar) {
+            prop_assert!(f.at > ts(sched));
+        }
     }
 
     /// The count end condition is never exceeded.
@@ -265,22 +285,15 @@ proptest! {
         s.end = End::AfterCount(n);
         st.closed_count = n.saturating_sub(1);
         let plan = plan_next(&s, &st, ts(now)).unwrap();
-        prop_assert!(plan.missed.len() + usize::from(plan.next.is_some()) <= 1);
+        prop_assert!(plan.next.is_none() || st.closed_count < n);
     }
 
     /// Calendar dates over successive on-time completions strictly increase and
     /// land on the rule's local time of day (DST gaps aside).
     #[test]
     fn calendar_runs_strictly_increase(rule in rule(), start in secs(), tz in prop::sample::select(ZONES.to_vec())) {
-        let s = Series {
-            triggers: vec![Trigger::Calendar(rule)],
-            anchor: Anchor::Scheduled,
-            missed: Missed::StayOverdue,
-            warning: Warning::default(),
-            end: End::Never,
-            start: ts(start),
-            tz: tz.to_string(),
-        };
+        let s = Series::new(vec![Trigger::Calendar(rule)], ts(start), tz);
+        prop_assume!(validate(&s).is_ok());
         let mut st = State::default();
         let mut now = s.start;
         let mut last: Option<Timestamp> = None;
@@ -295,7 +308,7 @@ proptest! {
             }
             last = Some(due.at);
             now = due.at;
-            st = close(&st, &OpenInstance::from_next(&next, now), now, vec![]);
+            st = close(&st, &OpenInstance::from_next(&next, now), Resolution::Done { at: now, baselines: vec![] });
         }
     }
 
@@ -305,15 +318,7 @@ proptest! {
     fn monthly_follows_start_day(start in secs(), tz in prop::sample::select(ZONES.to_vec())) {
         let mut r = CalendarRule::every(1, Freq::Month);
         r.time = TimeOfDay { hour: 12, minute: 0 };
-        let s = Series {
-            triggers: vec![Trigger::Calendar(r)],
-            anchor: Anchor::Scheduled,
-            missed: Missed::StayOverdue,
-            warning: Warning::default(),
-            end: End::Never,
-            start: ts(start),
-            tz: tz.to_string(),
-        };
+        let s = Series::new(vec![Trigger::Calendar(r)], ts(start), tz);
         let zone = TimeZone::get(tz).unwrap();
         let start_day = zone.to_datetime(s.start).date().day();
         let mut st = State::default();
@@ -324,7 +329,7 @@ proptest! {
             let d = zone.to_datetime(due).date();
             prop_assert_eq!(d.day(), start_day.min(d.days_in_month()));
             now = due;
-            st = close(&st, &OpenInstance::from_next(&next, now), now, vec![]);
+            st = close(&st, &OpenInstance::from_next(&next, now), Resolution::Done { at: now, baselines: vec![] });
         }
     }
 }

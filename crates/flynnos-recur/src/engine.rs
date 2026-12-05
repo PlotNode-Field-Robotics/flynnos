@@ -8,8 +8,8 @@ use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use jiff::{Span, Timestamp};
 
-/// Scan ceiling for missed occurrences, so a huge gap cannot stall the engine.
-const MAX_SCAN: usize = 10_000;
+/// Most skipped occurrences returned for the series to record.
+const MAX_SKIPPED: usize = 1000;
 
 /// Check a series. Every other function checks too; call this to reject a bad
 /// series when it is saved.
@@ -18,10 +18,13 @@ pub fn validate(series: &Series) -> Result<(), Error> {
 }
 
 fn resolve_tz(series: &Series) -> Result<TimeZone, Error> {
+    if series.v > SCHEMA_VERSION {
+        return Err(Error::UnknownVersion(series.v));
+    }
     if series.triggers.is_empty() {
         return Err(Error::NoTriggers);
     }
-    if !series.warning.meter_units.is_finite() || series.warning.meter_units < 0.0 {
+    if !series.warning.units.is_finite() || series.warning.units < 0.0 {
         return Err(Error::BadMeterValue);
     }
     for t in &series.triggers {
@@ -53,14 +56,45 @@ fn add_interval(tz: &TimeZone, from: Timestamp, i: Interval) -> Result<Timestamp
         .map_err(|_| Error::OutOfRange)
 }
 
-fn after(
+fn occ<'a>(
     series: &Series,
-    tz: &TimeZone,
-    rule: &CalendarRule,
+    tz: &'a TimeZone,
+    rule: &'a CalendarRule,
     lower: Timestamp,
     inclusive: bool,
+) -> Occurrences<'a> {
+    Occurrences::new(rule, tz, series.start, lower, inclusive)
+}
+
+/// The occurrence a calendar trigger gives, per basis and missed style.
+fn calendar_next(
+    series: &Series,
+    state: &State,
+    tz: &TimeZone,
+    rule: &CalendarRule,
+    floor_at: Timestamp,
 ) -> Option<Timestamp> {
-    Occurrences::new(rule, tz, series.start, lower, inclusive).next()
+    let first = |lower, inclusive| occ(series, tz, rule, lower, inclusive).next();
+    match (state.last_scheduled, state.last_completed) {
+        (None, None) => first(series.start, true),
+        (None, Some(c)) => first(c, false),
+        (Some(b), c) => match series.basis {
+            // Never before the previous anchor date, so finishing early does
+            // not respawn the same occurrence.
+            Basis::Completion => first(c.map_or(b, |c| c.max(b)), false),
+            Basis::Scheduled => match series.missed {
+                Missed::Keep => first(b, false),
+                Missed::CatchUp | Missed::Skip => {
+                    let floor = c.unwrap_or(b).max(floor_at);
+                    if floor > b {
+                        first(floor, true)
+                    } else {
+                        first(b, false)
+                    }
+                }
+            },
+        },
+    }
 }
 
 struct Core {
@@ -79,67 +113,41 @@ fn fires(
     floor_at: Timestamp,
 ) -> Result<Core, Error> {
     let since = state.last_completed.unwrap_or(series.start);
-    let scheduled_mode = series.anchor == Anchor::Scheduled && state.last_scheduled.is_some();
     let mut core = Core {
         fires: Vec::new(),
         unresolved: Vec::new(),
         near: false,
     };
     for (idx, trig) in series.triggers.iter().enumerate() {
-        match trig {
-            Trigger::Calendar(rule) => {
-                let found = if scheduled_mode {
-                    let base = state.last_scheduled.unwrap_or(since);
-                    match (series.missed, state.last_completed) {
-                        (Missed::StayOverdue, _) | (_, None) => {
-                            after(series, tz, rule, base, false)
-                        }
-                        (_, Some(c)) => {
-                            let floor = c.max(floor_at).max(base);
-                            after(series, tz, rule, floor, false)
-                        }
-                    }
-                } else {
-                    match state.last_completed {
-                        Some(c) => after(series, tz, rule, c, false),
-                        None => after(series, tz, rule, series.start, true),
-                    }
-                };
-                match found {
-                    Some(at) => core.fires.push(Fire {
-                        trigger: idx,
-                        kind: TriggerKind::Calendar,
-                        at,
-                        estimated: false,
-                    }),
-                    None => core.unresolved.push(idx),
-                }
-            }
-            Trigger::SinceDone(i) => core.fires.push(Fire {
-                trigger: idx,
-                kind: TriggerKind::SinceDone,
-                at: add_interval(tz, since, *i)?,
-                estimated: false,
-            }),
+        let (kind, found, estimated) = match trig {
+            Trigger::Calendar(rule) => (
+                TriggerKind::Calendar,
+                calendar_next(series, state, tz, rule, floor_at),
+                false,
+            ),
+            Trigger::SinceDone(i) => (
+                TriggerKind::SinceDone,
+                Some(add_interval(tz, since, *i)?),
+                false,
+            ),
             Trigger::Meter(m) => {
-                let out = meter::eval(m, state, since, now, series.warning.meter_units)?;
+                let out = meter::eval(m, state, since, now, series.warning.units)?;
                 core.near |= out.near;
                 match out.eval {
-                    Eval::Reached(at) => core.fires.push(Fire {
-                        trigger: idx,
-                        kind: TriggerKind::Meter,
-                        at,
-                        estimated: false,
-                    }),
-                    Eval::Projected(at) => core.fires.push(Fire {
-                        trigger: idx,
-                        kind: TriggerKind::Meter,
-                        at,
-                        estimated: true,
-                    }),
-                    Eval::NoBaseline | Eval::NoRate => core.unresolved.push(idx),
+                    Eval::Reached(at) => (TriggerKind::Meter, Some(at), false),
+                    Eval::Projected(at) => (TriggerKind::Meter, Some(at), true),
+                    Eval::NoBaseline | Eval::NoRate => (TriggerKind::Meter, None, false),
                 }
             }
+        };
+        match found {
+            Some(at) => core.fires.push(Fire {
+                trigger: idx,
+                kind,
+                at,
+                estimated,
+            }),
+            None => core.unresolved.push(idx),
         }
     }
     Ok(core)
@@ -150,11 +158,19 @@ fn earliest<'a>(it: impl Iterator<Item = &'a Fire>) -> Option<Fire> {
     it.min_by_key(|f| (f.at, f.estimated, f.trigger)).cloned()
 }
 
-fn build_next(series: &Series, core: Core, now: Timestamp) -> Next {
+/// `at` minus whole local calendar days, so a DST change does not move the
+/// window by an hour.
+fn minus_days(tz: &TimeZone, at: Timestamp, days: u32) -> Timestamp {
+    let back = Span::new().try_days(-i64::from(days)).ok();
+    back.and_then(|span| tz.to_datetime(at).checked_add(span).ok())
+        .and_then(|dt| tz.to_timestamp(dt).ok())
+        .unwrap_or(Timestamp::MIN)
+}
+
+fn build_next(series: &Series, tz: &TimeZone, core: Core, now: Timestamp) -> Next {
     let due = earliest(core.fires.iter());
     let hard_due = earliest(core.fires.iter().filter(|f| !f.estimated));
-    let lead = i64::from(series.warning.days) * 86_400;
-    let soon = |f: &Fire| f.at.as_second().saturating_sub(lead) <= now.as_second();
+    let soon = |f: &Fire| minus_days(tz, f.at, series.warning.days) <= now;
     let status = if core.fires.iter().any(|f| !f.estimated && f.at <= now) {
         Status::Overdue
     } else if core.near || core.fires.iter().any(soon) {
@@ -163,6 +179,7 @@ fn build_next(series: &Series, core: Core, now: Timestamp) -> Next {
         Status::NotYet
     };
     Next {
+        anchor: series.anchor,
         fires: core.fires,
         due,
         hard_due,
@@ -176,8 +193,7 @@ fn build_next(series: &Series, core: Core, now: Timestamp) -> Next {
 /// `state` is the history at the moment the instance was opened (plus any
 /// readings logged since), and `opened_at` is when that was. Calendar dates
 /// are fixed by `opened_at`; meter estimates and the status follow `now`. Does
-/// not apply the end condition or the missed list; use [`plan_next`] when an
-/// instance closes.
+/// not apply the end condition; use [`plan_next`] when an instance closes.
 pub fn refresh(
     series: &Series,
     state: &State,
@@ -186,112 +202,73 @@ pub fn refresh(
 ) -> Result<Next, Error> {
     let tz = resolve_tz(series)?;
     let core = fires(series, state, &tz, now, opened_at)?;
-    Ok(build_next(series, core, now))
+    Ok(build_next(series, &tz, core, now))
 }
 
-/// The instances to open now. Call at series creation (default `State`) and
+/// The one instance to open now. Call at series creation (default `State`) and
 /// whenever an instance closes.
 ///
-/// Rules:
-/// * Calendar dates come after the completion ([`Anchor::Completion`]) or after
-///   the previous scheduled date ([`Anchor::Scheduled`]); the first instance
-///   starts at the series start, inclusive.
-/// * With `Scheduled`, occurrences that passed (up to the later of the
-///   completion and `now`) follow the [`Missed`] style.
+/// * Calendar dates come after the previous anchor date (`state.last_scheduled`);
+///   the first instance starts at the series start, inclusive. With
+///   [`Basis::Completion`] they come after the later of that and the completion,
+///   so completing early never respawns the same occurrence.
+/// * [`Missed::Keep`] gives the next occurrence even if past (overdue);
+///   `CatchUp` the first one on or after `now`; `Skip` the same, and returns the
+///   passed-over occurrences in `Plan::skipped`.
 /// * Since-done and meter dates are measured from the last completion (or the
-///   series start), so they are never earlier than it. Calendar dates are never
-///   earlier than the completion either, except under `Missed::StayOverdue`,
-///   which exists to keep the old date.
-/// * The end condition counts missed instances too.
+///   series start), so they are never earlier than it.
+/// * The end condition: `AfterCount` stops after n instances; `Until` stops
+///   when the hard due date is past the limit. Estimates alone never end a
+///   series.
 pub fn plan_next(series: &Series, state: &State, now: Timestamp) -> Result<Plan, Error> {
     let tz = resolve_tz(series)?;
-    let slots = match series.end {
-        End::AfterCount(n) => n.saturating_sub(state.closed_count),
-        _ => u32::MAX,
-    };
-    let ended_plan = |reason| Plan {
-        missed: Vec::new(),
-        missed_truncated: false,
+    let ended = |reason| Plan {
+        skipped: Vec::new(),
+        skipped_truncated: false,
         next: None,
         ended: Some(reason),
     };
-    if slots == 0 {
-        return Ok(ended_plan(EndReason::CountReached));
-    }
-
-    let mut missed: Vec<Timestamp> = Vec::new();
-    let mut truncated = false;
-    if let (Anchor::Scheduled, Missed::CatchUp { max }, Some(base), Some(c)) = (
-        series.anchor,
-        series.missed,
-        state.last_scheduled,
-        state.last_completed,
-    ) {
-        let floor = c.max(now);
-        let cap = max as usize;
-        for trig in &series.triggers {
-            if let Trigger::Calendar(rule) = trig {
-                missed.extend(
-                    Occurrences::new(rule, &tz, series.start, base, false)
-                        .take(MAX_SCAN)
-                        .take_while(|t| *t <= floor)
-                        .take(cap + 1),
-                );
-            }
-        }
-        missed.sort();
-        missed.dedup();
-        if missed.len() > cap {
-            missed.truncate(cap);
-            truncated = true;
-        }
-    }
-    if let End::Until(u) = series.end {
-        missed.retain(|t| *t <= u);
-    }
-    if missed.len() >= slots as usize {
-        missed.truncate(slots as usize);
-        return Ok(Plan {
-            missed,
-            missed_truncated: truncated,
-            next: None,
-            ended: Some(EndReason::CountReached),
-        });
+    if let End::AfterCount(n) = series.end
+        && state.closed_count >= n
+    {
+        return Ok(ended(EndReason::CountReached));
     }
 
     let core = fires(series, state, &tz, now, now)?;
-    let next = build_next(series, core, now);
-    if let (End::Until(u), Some(due)) = (series.end, &next.due)
+    let next = build_next(series, &tz, core, now);
+    if let (End::Until(u), Some(hard), Some(due)) = (series.end, &next.hard_due, &next.due)
+        && hard.at > u
         && due.at > u
     {
-        return Ok(Plan {
-            missed,
-            missed_truncated: truncated,
-            next: None,
-            ended: Some(EndReason::UntilPassed),
-        });
+        return Ok(ended(EndReason::UntilPassed));
+    }
+
+    let mut skipped: Vec<Timestamp> = Vec::new();
+    let mut truncated = false;
+    if let (Basis::Scheduled, Missed::Skip, Some(base)) =
+        (series.basis, series.missed, state.last_scheduled)
+    {
+        let floor = state.last_completed.unwrap_or(base).max(now);
+        for trig in &series.triggers {
+            if let Trigger::Calendar(rule) = trig {
+                skipped.extend(
+                    occ(series, &tz, rule, base, false)
+                        .take_while(|t| *t < floor)
+                        .take(MAX_SKIPPED + 1),
+                );
+            }
+        }
+        skipped.sort();
+        skipped.dedup();
+        if skipped.len() > MAX_SKIPPED {
+            skipped.truncate(MAX_SKIPPED);
+            truncated = true;
+        }
     }
     Ok(Plan {
-        missed,
-        missed_truncated: truncated,
+        skipped,
+        skipped_truncated: truncated,
         next: Some(next),
         ended: None,
     })
-}
-
-/// The earliest calendar occurrence at or after `from`, over all calendar
-/// triggers, for a series whose start is already set.
-pub(crate) fn first_calendar_from(
-    series: &Series,
-    from: Timestamp,
-) -> Result<Option<Timestamp>, Error> {
-    let tz = resolve_tz(series)?;
-    Ok(series
-        .triggers
-        .iter()
-        .filter_map(|t| match t {
-            Trigger::Calendar(rule) => after(series, &tz, rule, from, true),
-            _ => None,
-        })
-        .min())
 }

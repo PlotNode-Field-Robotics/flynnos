@@ -1,6 +1,6 @@
 //! Meter triggers: reached targets and rate projection.
 
-use crate::types::{Error, MeterTrigger, State};
+use crate::types::{Error, MeterTrigger, Reading, State};
 use jiff::Timestamp;
 
 /// Projections further out than this are not credible and are left unresolved.
@@ -25,10 +25,18 @@ pub(crate) struct Out {
 }
 
 pub(crate) fn check(t: &MeterTrigger) -> Result<(), Error> {
-    if !t.every.is_finite() || t.every <= 0.0 {
+    if !t.every.is_finite()
+        || t.every <= 0.0
+        || !t.dip_tolerance.is_finite()
+        || t.dip_tolerance < 0.0
+    {
         return Err(Error::BadMeterValue);
     }
     Ok(())
+}
+
+pub(crate) fn matches(asset: &Option<String>, meter: &str, t: &MeterTrigger) -> bool {
+    asset == &t.asset && meter == t.meter
 }
 
 pub(crate) fn eval(
@@ -39,7 +47,11 @@ pub(crate) fn eval(
     warn_units: f64,
 ) -> Result<Out, Error> {
     check(t)?;
-    let Some(base) = state.baselines.iter().find(|b| b.meter == t.meter) else {
+    let Some(base) = state
+        .baselines
+        .iter()
+        .find(|b| matches(&b.asset, &b.meter, t))
+    else {
         return Ok(Out {
             eval: Eval::NoBaseline,
             near: false,
@@ -48,47 +60,52 @@ pub(crate) fn eval(
     if !base.value.is_finite() {
         return Err(Error::BadMeterValue);
     }
-    let target = base.value + t.every;
 
-    let mut readings: Vec<(Timestamp, f64)> = Vec::new();
-    for r in state.readings.iter().filter(|r| r.meter == t.meter) {
+    let mut readings: Vec<&Reading> = Vec::new();
+    for r in state
+        .readings
+        .iter()
+        .filter(|r| matches(&r.asset, &r.meter, t))
+    {
         if !r.value.is_finite() {
             return Err(Error::BadMeterValue);
         }
         if r.at >= since {
-            readings.push((r.at, r.value));
+            readings.push(r);
         }
     }
-    readings.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    readings.sort_by(|a, b| a.at.cmp(&b.at).then(a.value.total_cmp(&b.value)));
 
-    // A drop means the meter was replaced or reset: only readings after the
-    // last drop are comparable with each other, and the baseline no longer is.
-    let mut start = 0;
-    for i in 1..readings.len() {
-        if readings[i].1 < readings[i - 1].1 {
-            start = i;
+    // Walk the readings in time order. `seg` holds the points of the current
+    // meter (since the last reset); `target` is where it must read to be due.
+    let mut target = base.value + t.every;
+    let mut seg: Vec<(Timestamp, f64)> = vec![(since, base.value)];
+    let mut prev = base.value;
+    for r in readings {
+        let dropped = r.value < prev - t.dip_tolerance;
+        if r.reset || dropped {
+            // The meter was replaced or reset: carry the remaining distance
+            // over to the new meter.
+            let remaining = (target - prev).max(0.0);
+            target = r.value + remaining;
+            seg = vec![(r.at, r.value)];
+            prev = r.value;
+        } else if r.value < prev {
+            // A small dip: noise, ignore it.
+            continue;
+        } else {
+            seg.push((r.at, r.value));
+            prev = r.value;
+        }
+        if prev >= target {
+            return Ok(Out {
+                eval: Eval::Reached(r.at),
+                near: false,
+            });
         }
     }
-    let reset = start > 0;
-    let kept = &readings[start..];
-
-    if let Some(&(at, _)) = kept.iter().find(|(_, v)| *v >= target) {
-        return Ok(Out {
-            eval: Eval::Reached(at),
-            near: false,
-        });
-    }
-    let near = kept
-        .last()
-        .is_some_and(|&(_, v)| warn_units > 0.0 && v >= target - warn_units);
-
-    let mut points: Vec<(Timestamp, f64)> = Vec::with_capacity(kept.len() + 1);
-    if !reset {
-        points.push((since, base.value));
-    }
-    points.extend_from_slice(kept);
-
-    let eval = project(t, &points, target, now);
+    let near = warn_units > 0.0 && prev >= target - warn_units;
+    let eval = project(t, &seg, target, now);
     Ok(Out { eval, near })
 }
 

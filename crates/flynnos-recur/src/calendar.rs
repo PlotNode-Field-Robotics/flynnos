@@ -79,7 +79,24 @@ pub(crate) fn validate(rule: &CalendarRule) -> Result<(), Error> {
             return Err(Error::BadMonth(*m));
         }
     }
-    for b in &rule.by_weekday {
+    // A day that no selected month has (Feb 30) can never occur.
+    if rule.freq == Freq::Year && !rule.by_month.is_empty() {
+        let longest = |m: u8| match m {
+            2 => 29,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        for md in &rule.by_month_day {
+            if let MonthDay::Day(d) = md
+                && !rule.by_month.iter().any(|m| *d <= longest(*m))
+            {
+                return Err(Error::Unsupported(
+                    "that day of the month never occurs in the chosen months",
+                ));
+            }
+        }
+    }
+    for b in &rule.by_day {
         if let Some(n) = b.nth {
             if n == 0 || n.unsigned_abs() > 5 {
                 return Err(Error::BadNth(n));
@@ -97,7 +114,7 @@ pub(crate) fn validate(rule: &CalendarRule) -> Result<(), Error> {
         }
     }
     match rule.freq {
-        Freq::Day if !rule.by_weekday.is_empty() || !rule.by_month_day.is_empty() => Err(
+        Freq::Day if !rule.by_day.is_empty() || !rule.by_month_day.is_empty() => Err(
             Error::Unsupported("a daily rule takes no weekday or month-day list"),
         ),
         Freq::Week if !rule.by_month_day.is_empty() => {
@@ -118,10 +135,10 @@ fn period_dates(rule: &CalendarRule, start: Date, k: i64) -> Vec<Date> {
         Freq::Day => out.extend(add_days(start, step)),
         Freq::Week => {
             if let Some(monday) = monday_of(start).and_then(|m| add_days(m, step * 7)) {
-                if rule.by_weekday.is_empty() {
+                if rule.by_day.is_empty() {
                     out.extend(add_days(monday, weekday_of(start).index()));
                 } else {
-                    for b in &rule.by_weekday {
+                    for b in &rule.by_day {
                         out.extend(add_days(monday, b.weekday.index()));
                     }
                 }
@@ -157,14 +174,15 @@ fn month_dates(rule: &CalendarRule, start: Date, y: i64, m: i64, out: &mut Vec<D
     let Some(dim) = days_in_month(y, m) else {
         return;
     };
-    let by_wd = !rule.by_weekday.is_empty();
+    let by_wd = !rule.by_day.is_empty();
     let by_md = !rule.by_month_day.is_empty();
     let md_days = |out: &mut Vec<i64>| {
         for md in &rule.by_month_day {
-            out.push(match md {
-                MonthDay::Day(d) => i64::from(*d).min(dim),
-                MonthDay::Last => dim,
-            });
+            match md {
+                MonthDay::Day(d) if i64::from(*d) <= dim => out.push(i64::from(*d)),
+                MonthDay::Day(_) => {}
+                MonthDay::Last => out.push(dim),
+            }
         }
     };
     let mut days: Vec<i64> = Vec::new();
@@ -173,11 +191,11 @@ fn month_dates(rule: &CalendarRule, start: Date, y: i64, m: i64, out: &mut Vec<D
         if by_wd {
             days.retain(|&d| {
                 date(y, m, d)
-                    .is_some_and(|dt| rule.by_weekday.iter().any(|b| b.weekday == weekday_of(dt)))
+                    .is_some_and(|dt| rule.by_day.iter().any(|b| b.weekday == weekday_of(dt)))
             });
         }
     } else if by_wd {
-        for b in &rule.by_weekday {
+        for b in &rule.by_day {
             days.extend(weekday_days(y, m, dim, *b));
         }
     } else {
@@ -227,8 +245,8 @@ pub(crate) struct Occurrences<'a> {
 
 impl<'a> Occurrences<'a> {
     /// Occurrences strictly after `lower`, or at/after it when `inclusive`.
-    /// The phase of the rule comes from `series_start`'s date in `tz`; nothing
-    /// is produced before that date.
+    /// The phase of the rule comes from the rule's own start, else
+    /// `series_start`, as a date in `tz`; nothing is produced before that date.
     pub(crate) fn new(
         rule: &'a CalendarRule,
         tz: &'a TimeZone,
@@ -236,7 +254,7 @@ impl<'a> Occurrences<'a> {
         lower: Timestamp,
         inclusive: bool,
     ) -> Self {
-        let start = tz.to_datetime(series_start).date();
+        let start = tz.to_datetime(rule.dtstart.unwrap_or(series_start)).date();
         let lower_date = tz.to_datetime(lower).date();
         let gap = match rule.freq {
             Freq::Day => days_between(start, lower_date),

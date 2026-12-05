@@ -8,7 +8,13 @@
 //!
 //! No I/O and no clock: every function takes `now` as an argument. Time zones
 //! use `jiff` with its bundled database, so nothing is read from disk. Plain
-//! structs; the `serde` feature derives (de)serialization.
+//! structs; the `serde` feature derives (de)serialization in the stored format
+//! frozen by `docs/design/tickets-spec.md` section 7 (`"daily"`, `"P6M"`,
+//! `"SA"`), with a `v` version tag, defaults for missing fields and unknown
+//! fields ignored.
+//!
+//! One instance is open at a time: closing it yields exactly one next instance
+//! (spec 7 rule 1); the missed styles only choose which date it gets.
 //!
 //! Limits, documented rather than hidden:
 //! * Meter dates are projections from the rate between readings and are marked
@@ -27,6 +33,6 @@ mod engine;
 mod meter;
 mod types;
 
-pub use edit::{Edit, Edited, OpenInstance, Scope, apply_edit, close};
+pub use edit::{Edit, Edited, EffectiveDue, OpenInstance, Resolution, Scope, apply_edit, close};
 pub use engine::{plan_next, refresh, validate};
 pub use types::*;

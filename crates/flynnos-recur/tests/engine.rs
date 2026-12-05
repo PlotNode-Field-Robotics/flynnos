@@ -17,14 +17,23 @@ fn local(tz: &str, s: &str) -> Timestamp {
 }
 
 fn series(tz: &str, start: Timestamp, triggers: Vec<Trigger>) -> Series {
-    Series {
-        triggers,
-        anchor: Anchor::Scheduled,
-        missed: Missed::StayOverdue,
-        warning: Warning::default(),
-        end: End::Never,
-        start,
-        tz: tz.to_string(),
+    Series::new(triggers, start, tz)
+}
+
+fn mt(meter: &str, every: f64, rate_window_days: u32) -> MeterTrigger {
+    MeterTrigger {
+        asset: None,
+        meter: meter.into(),
+        every,
+        dip_tolerance: 0.0,
+        rate_window_days,
+    }
+}
+
+fn done(at: Timestamp) -> Resolution {
+    Resolution::Done {
+        at,
+        baselines: vec![],
     }
 }
 
@@ -48,7 +57,7 @@ fn run(s: &Series, n: usize) -> Vec<Timestamp> {
         out.push(due);
         now = due;
         let open = OpenInstance::from_next(&next, now);
-        state = close(&state, &open, now, vec![]);
+        state = close(&state, &open, done(now));
     }
     out
 }
@@ -74,9 +83,9 @@ fn daily_every_three_days() {
 }
 
 #[test]
-fn weekly_by_weekday_every_two_weeks() {
+fn weekly_by_day_every_two_weeks() {
     let mut r = CalendarRule::every(2, Freq::Week);
-    r.by_weekday = vec![ByDay::every(Weekday::Mon), ByDay::every(Weekday::Thu)];
+    r.by_day = vec![ByDay::every(Weekday::Mon), ByDay::every(Weekday::Thu)];
     // 2025-01-01 is a Wednesday.
     let s = series("UTC", utc("2025-01-01T00:00:00Z"), vec![cal(r)]);
     assert_eq!(
@@ -125,7 +134,7 @@ fn monthly_last_day_including_leap_february() {
 #[test]
 fn monthly_first_saturday_and_last_friday() {
     let mut r = CalendarRule::every(1, Freq::Month);
-    r.by_weekday = vec![ByDay::nth(1, Weekday::Sat), ByDay::nth(-1, Weekday::Fri)];
+    r.by_day = vec![ByDay::nth(1, Weekday::Sat), ByDay::nth(-1, Weekday::Fri)];
     let s = series("UTC", utc("2025-01-01T00:00:00Z"), vec![cal(r)]);
     assert_eq!(
         local_strs("UTC", &run(&s, 4)),
@@ -142,7 +151,7 @@ fn monthly_first_saturday_and_last_friday() {
 fn friday_the_thirteenth_intersects_lists() {
     let mut r = CalendarRule::every(1, Freq::Month);
     r.by_month_day = vec![MonthDay::Day(13)];
-    r.by_weekday = vec![ByDay::every(Weekday::Fri)];
+    r.by_day = vec![ByDay::every(Weekday::Fri)];
     let s = series("UTC", utc("2025-01-01T00:00:00Z"), vec![cal(r)]);
     assert_eq!(
         local_strs("UTC", &run(&s, 3)),
@@ -320,7 +329,7 @@ fn since_done_counts_from_completion_not_schedule() {
             unit: Unit::Month,
         })],
     );
-    s.anchor = Anchor::Completion;
+    s.basis = Basis::Completion;
     let st = State {
         last_completed: Some(utc("2025-03-15T12:00:00Z")),
         closed_count: 1,
@@ -338,30 +347,28 @@ fn oil_series(start: Timestamp) -> Series {
         "America/Phoenix",
         start,
         vec![
-            Trigger::Meter(MeterTrigger {
-                meter: "odometer".into(),
-                every: 5000.0,
-                rate_window_days: 90,
-            }),
+            Trigger::Meter(mt("odometer", 5000.0, 90)),
             Trigger::SinceDone(Interval {
                 amount: 6,
                 unit: Unit::Month,
             }),
         ],
     );
-    s.anchor = Anchor::Completion;
+    s.basis = Basis::Completion;
     s.warning = Warning {
         days: 14,
-        meter_units: 300.0,
+        units: 300.0,
     };
     s
 }
 
 fn reading(at: &str, value: f64) -> Reading {
     Reading {
+        asset: None,
         meter: "odometer".into(),
         at: utc(at),
         value,
+        reset: false,
     }
 }
 
@@ -370,6 +377,7 @@ fn oil_state(readings: Vec<Reading>) -> State {
         last_completed: Some(utc("2025-01-01T00:00:00Z")),
         closed_count: 1,
         baselines: vec![Baseline {
+            asset: None,
             meter: "odometer".into(),
             value: 40_000.0,
         }],
@@ -561,9 +569,11 @@ fn readings_before_completion_and_other_meters_are_ignored() {
     let st = oil_state(vec![
         reading("2024-06-01T00:00:00Z", 99_999.0),
         Reading {
+            asset: None,
             meter: "hours".into(),
             at: utc("2025-02-01T00:00:00Z"),
             value: 1e9,
+            reset: false,
         },
     ]);
     let next = plan_next(&s, &st, utc("2025-02-02T00:00:00Z"))
@@ -571,29 +581,6 @@ fn readings_before_completion_and_other_meters_are_ignored() {
         .next
         .unwrap();
     assert!(next.unresolved.contains(&0));
-}
-
-#[test]
-fn a_meter_reset_discards_older_readings() {
-    let mut s = oil_series(utc("2025-01-01T00:00:00Z"));
-    s.triggers.remove(1);
-    let st = oil_state(vec![
-        reading("2025-02-01T00:00:00Z", 44_000.0),
-        // Instrument cluster replaced: counts from zero again.
-        reading("2025-03-01T00:00:00Z", 10.0),
-        reading("2025-03-11T00:00:00Z", 110.0),
-    ]);
-    let next = plan_next(&s, &st, utc("2025-03-11T00:00:00Z"))
-        .unwrap()
-        .next
-        .unwrap();
-    // Post-reset rate is 100 per 10 days; target 45000 is far off or beyond the
-    // projection ceiling, but the old 44000 reading must not produce a date.
-    assert!(
-        next.fires
-            .iter()
-            .all(|f| f.at >= utc("2025-03-11T00:00:00Z"))
-    );
 }
 
 #[test]
@@ -605,11 +592,7 @@ fn bad_meter_values_are_errors() {
         Err(Error::BadMeterValue)
     );
     let mut s2 = s.clone();
-    s2.triggers = vec![Trigger::Meter(MeterTrigger {
-        meter: "m".into(),
-        every: 0.0,
-        rate_window_days: 0,
-    })];
+    s2.triggers = vec![Trigger::Meter(mt("m", 0.0, 0))];
     assert_eq!(validate(&s2), Err(Error::BadMeterValue));
 }
 
@@ -627,7 +610,7 @@ fn whichever_first_across_calendar_and_since_done() {
             }),
         ],
     );
-    s.anchor = Anchor::Completion;
+    s.basis = Basis::Completion;
     let st = State {
         last_completed: Some(utc("2025-02-01T09:00:00Z")),
         closed_count: 1,
@@ -663,20 +646,26 @@ fn weekly_missed(missed: Missed) -> (Series, State) {
 }
 
 #[test]
-fn missed_stay_overdue_gives_one_overdue_instance() {
-    let (s, st) = weekly_missed(Missed::StayOverdue);
+fn missed_keep_gives_one_overdue_instance() {
+    let (s, st) = weekly_missed(Missed::Keep);
     let plan = plan_next(&s, &st, utc("2025-01-27T12:00:00Z")).unwrap();
-    assert!(plan.missed.is_empty());
+    assert!(plan.skipped.is_empty());
     let next = plan.next.unwrap();
     assert_eq!(next.due.unwrap().at, utc("2025-01-13T09:00:00Z"));
     assert_eq!(next.status, Status::Overdue);
 }
 
 #[test]
-fn missed_skip_to_next_opens_the_next_future_one() {
-    let (s, st) = weekly_missed(Missed::SkipToNext);
+fn missed_catch_up_opens_one_instance_on_or_after_now() {
+    let (s, st) = weekly_missed(Missed::CatchUp);
     let plan = plan_next(&s, &st, utc("2025-01-27T12:00:00Z")).unwrap();
-    assert!(plan.missed.is_empty());
+    assert!(plan.skipped.is_empty());
+    assert_eq!(
+        plan.next.unwrap().due.unwrap().at,
+        utc("2025-02-03T09:00:00Z")
+    );
+    // An occurrence exactly at now counts ("on or after").
+    let plan = plan_next(&s, &st, utc("2025-02-03T09:00:00Z")).unwrap();
     assert_eq!(
         plan.next.unwrap().due.unwrap().at,
         utc("2025-02-03T09:00:00Z")
@@ -684,18 +673,18 @@ fn missed_skip_to_next_opens_the_next_future_one() {
 }
 
 #[test]
-fn missed_catch_up_generates_each_missed_then_the_next() {
-    let (s, st) = weekly_missed(Missed::CatchUp { max: 10 });
+fn missed_skip_records_each_skipped_occurrence() {
+    let (s, st) = weekly_missed(Missed::Skip);
     let plan = plan_next(&s, &st, utc("2025-01-27T12:00:00Z")).unwrap();
     assert_eq!(
-        plan.missed,
+        plan.skipped,
         [
             utc("2025-01-13T09:00:00Z"),
             utc("2025-01-20T09:00:00Z"),
             utc("2025-01-27T09:00:00Z")
         ]
     );
-    assert!(!plan.missed_truncated);
+    assert!(!plan.skipped_truncated);
     assert_eq!(
         plan.next.unwrap().due.unwrap().at,
         utc("2025-02-03T09:00:00Z")
@@ -703,29 +692,13 @@ fn missed_catch_up_generates_each_missed_then_the_next() {
 }
 
 #[test]
-fn catch_up_is_capped_and_says_so() {
-    let (s, st) = weekly_missed(Missed::CatchUp { max: 2 });
-    let plan = plan_next(&s, &st, utc("2025-01-27T12:00:00Z")).unwrap();
-    assert_eq!(
-        plan.missed,
-        [utc("2025-01-13T09:00:00Z"), utc("2025-01-20T09:00:00Z")]
-    );
-    assert!(plan.missed_truncated);
-    // The next one is still the next future date.
-    assert_eq!(
-        plan.next.unwrap().due.unwrap().at,
-        utc("2025-02-03T09:00:00Z")
-    );
-}
-
-#[test]
-fn catch_up_over_years_stays_bounded() {
+fn skip_over_decades_is_capped_and_says_so() {
     let mut s = series(
         "UTC",
         utc("2000-01-01T00:00:00Z"),
         vec![cal(CalendarRule::every(1, Freq::Day))],
     );
-    s.missed = Missed::CatchUp { max: 5 };
+    s.missed = Missed::Skip;
     let st = State {
         last_scheduled: Some(utc("2000-01-01T09:00:00Z")),
         last_completed: Some(utc("2025-01-01T00:00:00Z")),
@@ -733,26 +706,61 @@ fn catch_up_over_years_stays_bounded() {
         ..State::default()
     };
     let plan = plan_next(&s, &st, utc("2025-01-01T00:00:00Z")).unwrap();
-    assert_eq!(plan.missed.len(), 5);
-    assert!(plan.missed_truncated);
-}
-
-#[test]
-fn completing_early_misses_nothing() {
-    let (s, mut st) = weekly_missed(Missed::CatchUp { max: 10 });
-    st.last_completed = Some(utc("2025-01-02T00:00:00Z"));
-    let plan = plan_next(&s, &st, utc("2025-01-02T00:00:00Z")).unwrap();
-    assert!(plan.missed.is_empty());
+    assert_eq!(plan.skipped.len(), 1000);
+    assert!(plan.skipped_truncated);
     assert_eq!(
         plan.next.unwrap().due.unwrap().at,
-        utc("2025-01-13T09:00:00Z")
+        utc("2025-01-01T09:00:00Z")
     );
 }
 
 #[test]
+fn completing_early_misses_nothing() {
+    for missed in [Missed::Keep, Missed::CatchUp, Missed::Skip] {
+        let (s, mut st) = weekly_missed(missed);
+        st.last_completed = Some(utc("2025-01-02T00:00:00Z"));
+        let plan = plan_next(&s, &st, utc("2025-01-02T00:00:00Z")).unwrap();
+        assert!(plan.skipped.is_empty());
+        assert_eq!(
+            plan.next.unwrap().due.unwrap().at,
+            utc("2025-01-13T09:00:00Z")
+        );
+    }
+}
+
+#[test]
+fn completion_basis_early_does_not_respawn_the_same_occurrence() {
+    // Daily at 09:00, instance due 09:00 completed at 08:00 the same day.
+    let mut s = series(
+        "UTC",
+        utc("2025-01-01T00:00:00Z"),
+        vec![cal(CalendarRule::every(1, Freq::Day))],
+    );
+    s.basis = Basis::Completion;
+    let st = State {
+        last_scheduled: Some(utc("2025-01-05T09:00:00Z")),
+        last_completed: Some(utc("2025-01-05T08:00:00Z")),
+        closed_count: 1,
+        ..State::default()
+    };
+    let next = plan_next(&s, &st, utc("2025-01-05T08:00:00Z"))
+        .unwrap()
+        .next
+        .unwrap();
+    assert_eq!(next.due.unwrap().at, utc("2025-01-06T09:00:00Z"));
+    // Scheduled basis agrees.
+    s.basis = Basis::Scheduled;
+    let next = plan_next(&s, &st, utc("2025-01-05T08:00:00Z"))
+        .unwrap()
+        .next
+        .unwrap();
+    assert_eq!(next.due.unwrap().at, utc("2025-01-06T09:00:00Z"));
+}
+
+#[test]
 fn completion_anchor_counts_from_completion() {
-    let (mut s, st) = weekly_missed(Missed::StayOverdue);
-    s.anchor = Anchor::Completion;
+    let (mut s, st) = weekly_missed(Missed::Keep);
+    s.basis = Basis::Completion;
     let plan = plan_next(&s, &st, utc("2025-01-27T12:00:00Z")).unwrap();
     // Completed Mon Jan 27 at 12:00, after that day's 09:00 slot.
     assert_eq!(
@@ -780,17 +788,6 @@ fn end_after_count() {
     let p = plan_next(&s, &st, s.start).unwrap();
     assert_eq!(p.ended, Some(EndReason::CountReached));
     assert!(p.next.is_none());
-}
-
-#[test]
-fn end_after_count_includes_catch_up_instances() {
-    let (mut s, mut st) = weekly_missed(Missed::CatchUp { max: 10 });
-    s.end = End::AfterCount(3); // one closed, so two slots left
-    st.closed_count = 1;
-    let plan = plan_next(&s, &st, utc("2025-01-27T12:00:00Z")).unwrap();
-    assert_eq!(plan.missed.len(), 2);
-    assert!(plan.next.is_none());
-    assert_eq!(plan.ended, Some(EndReason::CountReached));
 }
 
 #[test]
@@ -824,7 +821,7 @@ fn run_until(s: &Series) -> Vec<Timestamp> {
         let due = next.due.clone().unwrap().at;
         out.push(due);
         now = due;
-        state = close(&state, &OpenInstance::from_next(&next, now), now, vec![]);
+        state = close(&state, &OpenInstance::from_next(&next, now), done(now));
     }
     out
 }
@@ -855,10 +852,13 @@ fn this_instance_only_keeps_the_rhythm() {
     assert_eq!(moved.open.override_due, Some(utc("2025-01-09T09:00:00Z")));
     assert_eq!(
         moved.open.effective_due(&next),
-        Some(utc("2025-01-09T09:00:00Z"))
+        Some(EffectiveDue {
+            at: utc("2025-01-09T09:00:00Z"),
+            estimated: false
+        })
     );
     // Closing it on Jan 9: the next one is still Monday Jan 13.
-    let st2 = close(&st, &moved.open, utc("2025-01-09T10:00:00Z"), vec![]);
+    let st2 = close(&st, &moved.open, done(utc("2025-01-09T10:00:00Z")));
     let plan = plan_next(&s, &st2, utc("2025-01-09T10:00:00Z")).unwrap();
     assert_eq!(
         plan.next.unwrap().due.unwrap().at,
@@ -888,12 +888,12 @@ fn from_now_move_shifts_the_rhythm() {
     )
     .unwrap();
     assert!(e.open.override_due.is_none());
-    let st2 = close(&st, &e.open, utc("2025-01-09T10:00:00Z"), vec![]);
+    let st2 = close(&st, &e.open, done(utc("2025-01-09T10:00:00Z")));
     let plan = plan_next(&e.series, &st2, utc("2025-01-09T10:00:00Z")).unwrap();
-    // Weeks now start from Thursday: next is Thursday Jan 16.
+    // The rule now lands on Thursday 00:00 exactly: next is Thursday Jan 16.
     assert_eq!(
         plan.next.unwrap().due.unwrap().at,
-        utc("2025-01-16T09:00:00Z")
+        utc("2025-01-16T00:00:00Z")
     );
 }
 
@@ -936,8 +936,8 @@ fn replacing_the_rule_recomputes_the_open_instance() {
 fn refresh_keeps_calendar_date_but_updates_estimate_and_status() {
     let mut s = oil_series(utc("2025-01-01T00:00:00Z"));
     s.triggers.push(cal(CalendarRule::every(3, Freq::Month)));
-    s.anchor = Anchor::Scheduled;
-    s.missed = Missed::SkipToNext;
+    s.basis = Basis::Scheduled;
+    s.missed = Missed::CatchUp;
     let st = oil_state(vec![reading("2025-01-31T00:00:00Z", 41_000.0)]);
     let opened = utc("2025-01-01T00:00:00Z");
     let a = refresh(&s, &st, opened, utc("2025-01-31T00:00:00Z")).unwrap();
@@ -979,12 +979,12 @@ fn invalid_series_are_rejected() {
     s.triggers = vec![cal(r)];
     assert_eq!(validate(&s), Err(Error::BadMonthDay(32)));
     let mut r = CalendarRule::every(1, Freq::Week);
-    r.by_weekday = vec![ByDay::nth(1, Weekday::Mon)];
+    r.by_day = vec![ByDay::nth(1, Weekday::Mon)];
     let mut s = base.clone();
     s.triggers = vec![cal(r)];
     assert!(matches!(validate(&s), Err(Error::Unsupported(_))));
     let mut r = CalendarRule::every(1, Freq::Month);
-    r.by_weekday = vec![ByDay::nth(0, Weekday::Mon)];
+    r.by_day = vec![ByDay::nth(0, Weekday::Mon)];
     let mut s = base.clone();
     s.triggers = vec![cal(r)];
     assert_eq!(validate(&s), Err(Error::BadNth(0)));
@@ -1007,7 +1007,7 @@ fn rule_that_never_matches_returns_unresolved_not_a_hang() {
     // found within the search bound.
     let mut r = CalendarRule::every(100, Freq::Year);
     r.by_month = vec![2];
-    r.by_weekday = vec![ByDay::nth(5, Weekday::Mon)];
+    r.by_day = vec![ByDay::nth(5, Weekday::Mon)];
     let s = series("UTC", utc("2025-01-01T00:00:00Z"), vec![cal(r)]);
     let next = plan_next(&s, &State::default(), s.start)
         .unwrap()
@@ -1024,7 +1024,7 @@ fn far_future_start_and_far_past_lower_bound_are_fast() {
         utc("1971-01-01T00:00:00Z"),
         vec![cal(CalendarRule::every(1, Freq::Day))],
     );
-    s.anchor = Anchor::Completion;
+    s.basis = Basis::Completion;
     let st = State {
         last_completed: Some(utc("2090-06-15T00:00:00Z")),
         closed_count: 1,
@@ -1035,4 +1035,446 @@ fn far_future_start_and_far_past_lower_bound_are_fast() {
         .next
         .unwrap();
     assert_eq!(next.due.unwrap().at, utc("2090-06-15T09:00:00Z"));
+}
+
+// ---- end: until uses hard dates ----
+
+#[test]
+fn until_does_not_end_a_meter_only_series_with_only_estimates() {
+    let mut s = series(
+        "UTC",
+        utc("2025-01-01T00:00:00Z"),
+        vec![Trigger::Meter(mt("odometer", 5000.0, 90))],
+    );
+    s.end = End::Until(utc("2025-03-01T00:00:00Z"));
+    let st = oil_state(vec![reading("2025-01-10T00:00:00Z", 40_100.0)]);
+    let plan = plan_next(&s, &st, utc("2025-01-10T00:00:00Z")).unwrap();
+    assert_eq!(plan.ended, None);
+    let next = plan.next.unwrap();
+    assert!(next.due.unwrap().estimated);
+    assert!(next.hard_due.is_none());
+}
+
+#[test]
+fn until_ends_when_the_hard_date_and_everything_else_is_past_it() {
+    let mut s = series(
+        "UTC",
+        utc("2025-01-01T00:00:00Z"),
+        vec![Trigger::SinceDone(Interval {
+            amount: 6,
+            unit: Unit::Month,
+        })],
+    );
+    s.end = End::Until(utc("2025-03-01T00:00:00Z"));
+    let plan = plan_next(&s, &State::default(), s.start).unwrap();
+    assert_eq!(plan.ended, Some(EndReason::UntilPassed));
+}
+
+// ---- meters: dips and resets ----
+
+fn meter_only(tolerance: f64) -> Series {
+    let mut m = mt("odometer", 5000.0, 90);
+    m.dip_tolerance = tolerance;
+    series("UTC", utc("2025-01-01T00:00:00Z"), vec![Trigger::Meter(m)])
+}
+
+#[test]
+fn a_small_dip_is_noise_when_within_tolerance() {
+    let s = meter_only(1.0);
+    let st = oil_state(vec![
+        reading("2025-01-11T00:00:00Z", 40_500.0),
+        reading("2025-01-12T00:00:00Z", 40_499.9),
+        reading("2025-01-21T00:00:00Z", 41_000.0),
+    ]);
+    let next = plan_next(&s, &st, utc("2025-01-21T00:00:00Z"))
+        .unwrap()
+        .next
+        .unwrap();
+    // 1000 mi in 20 days: 5000 mi at 100 days.
+    assert_eq!(next.due.unwrap().at, utc("2025-04-11T00:00:00Z"));
+}
+
+#[test]
+fn an_unmarked_odometer_replacement_carries_the_remaining_distance() {
+    let s = meter_only(1.0);
+    // 40000 -> 42000, then the new odometer reads 0 and climbs 1000 in 10 days.
+    // 3000 miles were left at the swap, so the new target is 3000.
+    let st = oil_state(vec![
+        reading("2025-02-01T00:00:00Z", 42_000.0),
+        reading("2025-03-01T00:00:00Z", 0.0),
+        reading("2025-03-11T00:00:00Z", 1_000.0),
+    ]);
+    let next = plan_next(&s, &st, utc("2025-03-11T00:00:00Z"))
+        .unwrap()
+        .next
+        .unwrap();
+    let f = next.due.unwrap();
+    assert!(f.estimated);
+    // 100 mi/day, 2000 left: 20 days.
+    assert_eq!(f.at, utc("2025-03-31T00:00:00Z"));
+}
+
+#[test]
+fn a_100000_to_zero_rollover_is_a_reset() {
+    let s = meter_only(1.0);
+    let mut st = oil_state(vec![
+        reading("2025-02-01T00:00:00Z", 99_000.0),
+        reading("2025-02-11T00:00:00Z", 100_000.0),
+        reading("2025-02-12T00:00:00Z", 50.0),
+        reading("2025-02-22T00:00:00Z", 1_050.0),
+    ]);
+    st.baselines[0].value = 98_000.0;
+    // Target 103000; at the swap 3000 left; new meter target 3050; 2000 left, 20 days.
+    let next = plan_next(&s, &st, utc("2025-02-22T00:00:00Z"))
+        .unwrap()
+        .next
+        .unwrap();
+    assert_eq!(next.due.unwrap().at, utc("2025-03-14T00:00:00Z"));
+}
+
+#[test]
+fn a_marked_reset_counts_even_without_a_big_drop() {
+    let s = meter_only(1.0);
+    let mut r = reading("2025-02-01T00:00:00Z", 42_000.0);
+    r.reset = true; // hour meter swapped for one that happens to read about the same
+    let st = oil_state(vec![
+        reading("2025-01-15T00:00:00Z", 42_001.0),
+        r,
+        reading("2025-02-11T00:00:00Z", 43_000.0),
+    ]);
+    let next = plan_next(&s, &st, utc("2025-02-11T00:00:00Z"))
+        .unwrap()
+        .next
+        .unwrap();
+    // Remaining at swap was 40000+5000-42001 = 2999; new target 44999; 1999 left at 100/day.
+    let f = next.due.unwrap();
+    assert_eq!(
+        f.at.as_second(),
+        utc("2025-02-11T00:00:00Z").as_second()
+            + (1999.0_f64 / (1000.0 / (10.0 * 86_400.0))).ceil() as i64
+    );
+}
+
+#[test]
+fn a_reading_crossing_the_target_after_a_reset_is_reached() {
+    let s = meter_only(1.0);
+    let st = oil_state(vec![
+        reading("2025-02-01T00:00:00Z", 44_000.0),
+        reading("2025-02-02T00:00:00Z", 0.0),
+        reading("2025-03-01T00:00:00Z", 1_200.0),
+    ]);
+    // 1000 left at the swap; the new target is 1000, passed on Mar 1.
+    let next = plan_next(&s, &st, utc("2025-03-02T00:00:00Z"))
+        .unwrap()
+        .next
+        .unwrap();
+    let f = next.due.unwrap();
+    assert!(!f.estimated);
+    assert_eq!(f.at, utc("2025-03-01T00:00:00Z"));
+}
+
+#[test]
+fn meters_are_keyed_by_asset_too() {
+    let mut m = mt("odometer", 5000.0, 90);
+    m.asset = Some("AS-7".into());
+    let s = series("UTC", utc("2025-01-01T00:00:00Z"), vec![Trigger::Meter(m)]);
+    // oil_state's baseline and readings have no asset: they do not match.
+    let st = oil_state(vec![reading("2025-02-01T00:00:00Z", 42_000.0)]);
+    let next = plan_next(&s, &st, utc("2025-02-02T00:00:00Z"))
+        .unwrap()
+        .next
+        .unwrap();
+    assert_eq!(next.unresolved, vec![0]);
+}
+
+// ---- close resolutions ----
+
+#[test]
+fn wont_do_keeps_last_done_and_baselines_but_moves_the_schedule() {
+    let s = series(
+        "UTC",
+        utc("2025-01-06T00:00:00Z"),
+        vec![cal(CalendarRule::every(1, Freq::Week))],
+    );
+    let mut st = State {
+        last_scheduled: Some(utc("2025-01-06T09:00:00Z")),
+        last_completed: Some(utc("2025-01-05T00:00:00Z")),
+        closed_count: 1,
+        baselines: vec![Baseline {
+            asset: None,
+            meter: "odometer".into(),
+            value: 1.0,
+        }],
+        ..State::default()
+    };
+    let next = plan_next(&s, &st, utc("2025-01-06T00:00:00Z"))
+        .unwrap()
+        .next
+        .unwrap();
+    let open = OpenInstance::from_next(&next, utc("2025-01-06T00:00:00Z"));
+    st = close(&st, &open, Resolution::WontDo);
+    assert_eq!(st.last_completed, Some(utc("2025-01-05T00:00:00Z")));
+    assert_eq!(st.baselines[0].value, 1.0);
+    assert_eq!(st.closed_count, 2);
+    assert_eq!(st.last_scheduled, open.rule_due);
+    let plan = plan_next(&s, &st, utc("2025-01-14T00:00:00Z")).unwrap();
+    assert_eq!(
+        plan.next.unwrap().due.unwrap().at,
+        utc("2025-01-20T09:00:00Z")
+    );
+}
+
+#[test]
+fn done_moves_last_done_and_baselines() {
+    let st = State::default();
+    let open = OpenInstance {
+        opened_at: utc("2025-01-01T00:00:00Z"),
+        rule_due: Some(utc("2025-01-02T09:00:00Z")),
+        override_due: None,
+    };
+    let b = vec![Baseline {
+        asset: None,
+        meter: "odometer".into(),
+        value: 7.0,
+    }];
+    let st = close(
+        &st,
+        &open,
+        Resolution::Done {
+            at: utc("2025-01-03T00:00:00Z"),
+            baselines: b.clone(),
+        },
+    );
+    assert_eq!(st.last_completed, Some(utc("2025-01-03T00:00:00Z")));
+    assert_eq!(st.baselines, b);
+}
+
+#[test]
+fn effective_due_never_hands_back_an_estimate_as_a_plain_date() {
+    let mut s = oil_series(utc("2025-01-01T00:00:00Z"));
+    s.basis = Basis::Completion;
+    let st = oil_state(vec![reading("2025-01-31T00:00:00Z", 41_000.0)]);
+    let now = utc("2025-01-31T00:00:00Z");
+    let next = plan_next(&s, &st, now).unwrap().next.unwrap();
+    let open = OpenInstance::from_next(&next, now);
+    // The estimate (May 31) is earlier than the hard since-done date (Jul 1);
+    // the hard date is what comes back, unflagged.
+    let e = open.effective_due(&next).unwrap();
+    assert_eq!(
+        e,
+        EffectiveDue {
+            at: utc("2025-07-01T00:00:00Z"),
+            estimated: false
+        }
+    );
+    // Meter only: the estimate comes back flagged.
+    s.triggers.remove(1);
+    let next = plan_next(&s, &st, now).unwrap().next.unwrap();
+    let e = open.effective_due(&next).unwrap();
+    assert!(e.estimated);
+    // A hand-set override is a plain date.
+    let moved = apply_edit(
+        &s,
+        &st,
+        &open,
+        Edit::MoveDue(utc("2025-02-02T00:00:00Z")),
+        Scope::ThisInstance,
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        moved.open.effective_due(&next),
+        Some(EffectiveDue {
+            at: utc("2025-02-02T00:00:00Z"),
+            estimated: false
+        })
+    );
+}
+
+// ---- move from now on ----
+
+#[test]
+fn from_now_move_lands_exactly_and_keeps_since_done_and_readings() {
+    let now = utc("2025-01-06T00:00:00Z");
+    let mut s = oil_series(utc("2025-01-01T00:00:00Z"));
+    s.basis = Basis::Scheduled;
+    s.triggers.push(cal(CalendarRule::every(1, Freq::Week)));
+    // No completion yet: since-done counts from the series start, readings from it.
+    let st = State {
+        baselines: vec![Baseline {
+            asset: None,
+            meter: "odometer".into(),
+            value: 40_000.0,
+        }],
+        readings: vec![reading("2025-01-05T00:00:00Z", 40_500.0)],
+        ..State::default()
+    };
+    let next = plan_next(&s, &st, now).unwrap().next.unwrap();
+    let open = OpenInstance::from_next(&next, now);
+    let target = utc("2025-01-09T15:30:00Z"); // a Thursday
+    let e = apply_edit(&s, &st, &open, Edit::MoveDue(target), Scope::FromNow, now).unwrap();
+    assert_eq!(e.open.rule_due, Some(target));
+    assert_eq!(e.series.start, s.start);
+    assert_eq!(e.series.triggers[0], s.triggers[0]);
+    assert_eq!(e.series.triggers[1], s.triggers[1]);
+    // The rule itself now produces exactly that instant for the open copy.
+    let again = refresh(&e.series, &st, open.opened_at, now).unwrap();
+    let cal_fire = again
+        .fires
+        .iter()
+        .find(|f| f.kind == TriggerKind::Calendar)
+        .unwrap();
+    assert_eq!(cal_fire.at, target);
+    // The since-done date and the meter estimate are unchanged by the edit.
+    let before = next
+        .fires
+        .iter()
+        .filter(|f| f.kind != TriggerKind::Calendar)
+        .cloned()
+        .collect::<Vec<_>>();
+    let after = again
+        .fires
+        .iter()
+        .filter(|f| f.kind != TriggerKind::Calendar)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(before, after);
+    assert!(before.iter().any(|f| f.kind == TriggerKind::Meter));
+    // And the rhythm continues weekly from there.
+    let st2 = close(
+        &st,
+        &e.open,
+        Resolution::Done {
+            at: utc("2025-01-09T16:00:00Z"),
+            baselines: st.baselines.clone(),
+        },
+    );
+    let plan = plan_next(&e.series, &st2, utc("2025-01-09T16:00:00Z")).unwrap();
+    let cal_next = plan
+        .next
+        .unwrap()
+        .fires
+        .into_iter()
+        .find(|f| f.kind == TriggerKind::Calendar)
+        .unwrap();
+    assert_eq!(cal_next.at, utc("2025-01-16T15:30:00Z"));
+}
+
+#[test]
+fn from_now_move_adjusts_monthly_and_yearly_rules() {
+    let now = utc("2025-01-06T00:00:00Z");
+    for (freq, target, next_due) in [
+        (Freq::Month, "2025-02-17T08:00:00Z", "2025-03-17T08:00:00Z"),
+        (Freq::Year, "2025-02-17T08:00:00Z", "2026-02-17T08:00:00Z"),
+    ] {
+        let s = series(
+            "UTC",
+            utc("2025-01-01T00:00:00Z"),
+            vec![cal(CalendarRule::every(1, freq))],
+        );
+        let st = State::default();
+        let next = plan_next(&s, &st, now).unwrap().next.unwrap();
+        let open = OpenInstance::from_next(&next, now);
+        let e = apply_edit(
+            &s,
+            &st,
+            &open,
+            Edit::MoveDue(utc(target)),
+            Scope::FromNow,
+            now,
+        )
+        .unwrap();
+        assert_eq!(e.open.rule_due, Some(utc(target)));
+        let st2 = close(&st, &e.open, done(utc(target)));
+        let plan = plan_next(&e.series, &st2, utc(target)).unwrap();
+        assert_eq!(plan.next.unwrap().due.unwrap().at, utc(next_due));
+    }
+}
+
+#[test]
+fn from_now_move_without_a_calendar_trigger_sets_an_override_and_invents_no_rule_due() {
+    let now = utc("2025-01-06T00:00:00Z");
+    let s = series(
+        "UTC",
+        utc("2025-01-01T00:00:00Z"),
+        vec![Trigger::SinceDone(Interval {
+            amount: 3,
+            unit: Unit::Month,
+        })],
+    );
+    let st = State::default();
+    let next = plan_next(&s, &st, now).unwrap().next.unwrap();
+    let open = OpenInstance::from_next(&next, now);
+    assert_eq!(open.rule_due, None);
+    let t = utc("2025-02-02T10:00:00Z");
+    let e = apply_edit(&s, &st, &open, Edit::MoveDue(t), Scope::FromNow, now).unwrap();
+    assert_eq!(e.series, s);
+    assert_eq!(e.open.rule_due, None);
+    assert_eq!(e.open.override_due, Some(t));
+}
+
+// ---- validation nits ----
+
+#[test]
+fn days_that_never_occur_are_rejected() {
+    let mut r = CalendarRule::every(1, Freq::Year);
+    r.by_month = vec![2];
+    r.by_month_day = vec![MonthDay::Day(30)];
+    let s = series("UTC", utc("2025-01-01T00:00:00Z"), vec![cal(r.clone())]);
+    assert!(matches!(validate(&s), Err(Error::Unsupported(_))));
+    r.by_month = vec![2, 3];
+    let s = series("UTC", utc("2025-01-01T00:00:00Z"), vec![cal(r)]);
+    assert_eq!(validate(&s), Ok(()));
+}
+
+#[test]
+fn explicit_31st_skips_short_months_instead_of_clamping() {
+    let mut r = CalendarRule::every(1, Freq::Month);
+    r.by_month_day = vec![MonthDay::Day(31)];
+    let s = series("UTC", utc("2025-01-01T00:00:00Z"), vec![cal(r)]);
+    assert_eq!(
+        local_strs("UTC", &run(&s, 4)),
+        [
+            "2025-01-31T09:00:00",
+            "2025-03-31T09:00:00",
+            "2025-05-31T09:00:00",
+            "2025-07-31T09:00:00"
+        ]
+    );
+}
+
+#[test]
+fn friday_the_31st_only_on_real_31sts() {
+    let mut r = CalendarRule::every(1, Freq::Month);
+    r.by_month_day = vec![MonthDay::Day(31)];
+    r.by_day = vec![ByDay::every(Weekday::Fri)];
+    let s = series("UTC", utc("2025-01-01T00:00:00Z"), vec![cal(r)]);
+    assert_eq!(
+        local_strs("UTC", &run(&s, 2)),
+        ["2025-01-31T09:00:00", "2025-10-31T09:00:00"]
+    );
+}
+
+#[test]
+fn warning_window_counts_calendar_days_across_dst() {
+    // New York springs forward on 2025-03-09. Due 2025-03-10 09:00 local, warn 2
+    // days: the window opens at 2025-03-08 09:00 local, not 08:00 or 10:00.
+    let tz = "America/New_York";
+    let mut s = series(
+        tz,
+        local(tz, "2025-03-10T00:00"),
+        vec![cal(CalendarRule::every(1, Freq::Week))],
+    );
+    s.warning.days = 2;
+    let st = State::default();
+    let before = plan_next(&s, &st, local(tz, "2025-03-08T08:59"))
+        .unwrap()
+        .next
+        .unwrap();
+    assert_eq!(before.status, Status::NotYet);
+    let at = plan_next(&s, &st, local(tz, "2025-03-08T09:00"))
+        .unwrap()
+        .next
+        .unwrap();
+    assert_eq!(at.status, Status::DueSoon);
 }
