@@ -14,7 +14,7 @@ use crate::header::{
     LABEL_OUTSIDE, Record,
 };
 use crate::seal::{SEAL_KIND, SEAL_SV, Seal, TSRC_MAX};
-use crate::state::State;
+use crate::state::{Checkpoint, State};
 use alloc::vec::Vec;
 
 /// One write a caller asks for. The caller never sets `seq`, `prev`, `t` or
@@ -110,7 +110,8 @@ fn emit<D: Digest>(st: &mut State, d: &D, mut h: Header, payload: Vec<u8>) -> Re
 
 /// Append one all-or-nothing batch: the drafts, then one seal. Pure: `state`
 /// is untouched and a new state is returned. This clones the whole state
-/// (`O(n)`); a writer that owns its state should call [`append_in_place`].
+/// and its indexes (`O(n)`); a writer that owns its state should call
+/// [`append_in_place`].
 pub fn append<D: Digest>(
     state: &State,
     batch: &[Draft],
@@ -133,12 +134,28 @@ pub fn append_in_place<D: Digest>(
     ctx: &Ctx,
     d: &D,
 ) -> Result<(), Refusal> {
-    let cp = st.checkpoint();
-    let r = append_batch(st, batch, ctx, d);
-    if r.is_err() {
-        st.rollback_to(cp);
+    // The guard undoes the batch on any exit but success, a panic in the
+    // injected `Digest` included.
+    let mut guard = Rollback {
+        cp: Some(st.checkpoint()),
+        st,
+    };
+    append_batch(guard.st, batch, ctx, d)?;
+    guard.cp = None;
+    Ok(())
+}
+
+struct Rollback<'a> {
+    st: &'a mut State,
+    cp: Option<Checkpoint>,
+}
+
+impl Drop for Rollback<'_> {
+    fn drop(&mut self) {
+        if let Some(cp) = self.cp.take() {
+            self.st.rollback_to(cp);
+        }
     }
-    r
 }
 
 fn append_batch<D: Digest>(
@@ -845,5 +862,37 @@ mod tests {
         );
         let r = crate::state::replay_owned(s.records().to_vec(), &Sha).unwrap();
         assert_eq!(r, s);
+    }
+
+    /// A hash that panics after `n` calls: the unwind must roll the batch back.
+    struct Bomb(core::cell::Cell<u32>);
+
+    impl crate::digest::Digest for Bomb {
+        fn digest(&self, parts: &[&[u8]]) -> [u8; 32] {
+            let n = self.0.get();
+            assert!(n > 0, "boom");
+            self.0.set(n - 1);
+            Sha.digest(parts)
+        }
+    }
+
+    #[test]
+    fn a_panic_mid_batch_rolls_the_state_back() {
+        extern crate std;
+        let (mut s, _) = pair(100);
+        let before = s.clone();
+        let batch = [draft(1, 7, 4, 1, b"a"), draft(2, 8, 2, 1, b"b")];
+        // each record costs 2 hashes (payload, chain); the seal 2 more: die at every point
+        for fuse in 0..6 {
+            let d = Bomb(core::cell::Cell::new(fuse));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = append_in_place(&mut s, &batch, &ctx(900), &d);
+            }));
+            assert!(r.is_err(), "fuse {fuse} must panic");
+            assert_eq!(s, before, "fuse {fuse}");
+        }
+        // and with a long fuse it succeeds
+        append_in_place(&mut s, &batch, &ctx(900), &Bomb(core::cell::Cell::new(100))).unwrap();
+        assert_eq!(s.len(), before.len() + 3);
     }
 }

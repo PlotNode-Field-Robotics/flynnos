@@ -620,7 +620,7 @@ fn batched_store_recovers_from_a_cut_at_every_byte_of_the_tail() {
 /// takes batched writes, a reopen replays everything and agrees.
 #[test]
 fn a_large_ledger_round_trips_through_a_batched_file_store() {
-    use disc::{Ctx, Draft, State, append_in_place, load, persist_new};
+    use disc::{Ctx, Draft, State, append_in_place, load, persist_new_deferred};
     use disc_sha256::Sha256Digest as D;
     let ctx = |t| Ctx {
         t_src: t,
@@ -647,10 +647,14 @@ fn a_large_ledger_round_trips_through_a_batched_file_store() {
         };
         append_in_place(&mut st, &[d], &ctx(i as i64), &D).unwrap();
         if i % 25 == 24 {
-            persist_new(&mut store, &st).unwrap();
+            persist_new_deferred(&mut store, &st).unwrap();
         }
     }
-    persist_new(&mut store, &st).unwrap();
+    persist_new_deferred(&mut store, &st).unwrap();
+    assert!(
+        store.pending_batches() > 0,
+        "batched: not every write synced"
+    );
     store.sync().unwrap();
     drop(store);
     let store = FileStore::open(&p, SyncPolicy::Always, Recovery::Refuse).unwrap();
@@ -658,4 +662,63 @@ fn a_large_ledger_round_trips_through_a_batched_file_store() {
     let back = load(&store, &D).unwrap();
     assert_eq!(back, st);
     assert_eq!(back.stream_seqs(3).len(), 214);
+}
+
+#[test]
+fn a_poisoned_store_refuses_sync_too() {
+    let dir = TempDir::new();
+    let mut s = open(&dir.file("a.seg")).unwrap();
+    put(&mut s, &[b"one"]).unwrap();
+    s.poisoned = true;
+    assert_eq!(s.sync(), Err(StoreError::Poisoned));
+}
+
+#[test]
+fn opening_an_existing_file_syncs_it() {
+    let dir = TempDir::new();
+    let p = dir.file("a.seg");
+    let mut s = FileStore::open(&p, SyncPolicy::Manual, Recovery::Refuse).unwrap();
+    put(&mut s, &[b"one"]).unwrap();
+    assert_eq!(s.pending_batches(), 1);
+    drop(s);
+    let s = FileStore::open(&p, SyncPolicy::Manual, Recovery::Refuse).unwrap();
+    assert_eq!(s.pending_batches(), 0);
+    assert_eq!(s.len().unwrap(), 1);
+}
+
+#[test]
+fn a_file_store_holding_another_history_is_refused_by_persist_new() {
+    use disc::{Ctx, Draft, State, StoreFault, append_in_place, persist_new};
+    use disc_sha256::Sha256Digest as D;
+    let c = Ctx {
+        t_src: 1,
+        tsrc: 1,
+        ceiling: 1,
+        rules: [0; 32],
+        steps: 1,
+        signer: 0,
+    };
+    let mk = |payload: &[u8]| {
+        let mut st = State::new();
+        let d = Draft {
+            kind: 1,
+            sv: 1,
+            stream: 1,
+            sver: 1,
+            label: 1,
+            credential: false,
+            basis: None,
+            payload: payload.to_vec(),
+        };
+        append_in_place(&mut st, &[d], &c, &D).unwrap();
+        st
+    };
+    let dir = TempDir::new();
+    let mut store = open(&dir.file("a.seg")).unwrap();
+    persist_new(&mut store, &mk(b"one")).unwrap();
+    assert_eq!(
+        persist_new(&mut store, &mk(b"two")),
+        Err(StoreFault::Diverged)
+    );
+    assert_eq!(store.len().unwrap(), 2);
 }

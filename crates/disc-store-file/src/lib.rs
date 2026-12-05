@@ -30,18 +30,28 @@
 //! [`SyncPolicy::Always`] (the default, [`SyncPolicy::default`]) calls
 //! `fdatasync` after every batch, so a batch that `append_batch` reported as
 //! written survives a power cut. [`SyncPolicy::Batched`] trades a bounded
-//! window of loss for speed: it syncs once `max_batches` batches have been
-//! written since the last sync, or when the oldest unsynced batch is
-//! `max_delay` old, whichever comes first (checked on each write: there is no
-//! background thread, so an idle store keeps its last batches unsynced until
-//! the next write, an explicit [`Store::sync`], [`FileStore::open`] of the
-//! file, or drop, which syncs best effort). A power cut may lose at most the
-//! unsynced batches, see [`FileStore::pending_batches`]; the loss is always a
-//! suffix of whole batches or a torn tail, which recovery handles, because
+//! window of loss for speed: it syncs once `max_batches` calls of
+//! `append_batch` (frames) have been written since the last sync, or when the
+//! oldest unsynced frame is `max_delay` old, whichever comes first (checked on
+//! each write: there is no background thread, so an idle store keeps its last
+//! frames unsynced until the next write, an explicit [`Store::sync`], drop
+//! (best effort), or the next [`FileStore::open`] of the file, which syncs what
+//! it finds). A frame is one `append_batch` call, and `disc::persist_new` can
+//! put several DISC batches (each with its own seal) in one call, so the loss
+//! bound is in frames, not in DISC batches. A power cut may lose at most the
+//! unsynced frames, see [`FileStore::pending_batches`]; the loss is always a
+//! suffix of whole frames or a torn tail, which recovery handles, because
 //! the file is only appended to. Caveat: some file systems may write later
 //! pages before earlier ones; then a power cut can leave damage that is not a
 //! clean tail, and open reports it as [`StoreError::Corrupt`] instead of
 //! guessing. Use `Always` when that risk is not acceptable.
+//!
+//! A failed `fdatasync` (under any policy, also from [`Store::sync`]) poisons
+//! the store: after a failed sync the kernel may have dropped the dirty pages,
+//! so a retry that succeeds proves nothing. Frames written but not confirmed
+//! durable stay in the file; under `Batched` that can include earlier frames
+//! whose `append_batch` already returned `Ok`. Reopen, read `len`, and bring
+//! the store back in step with the ledger by `disc::persist_new`.
 //! [`SyncPolicy::Manual`] never syncs by itself: the caller decides when
 //! with [`Store::sync`]; a power cut may then lose the newest batches (and
 //! leave a torn tail, see below). Creating a new file also syncs its parent
@@ -238,7 +248,11 @@ impl FileStore {
             return Ok(store);
         }
         match store.scan(file_len) {
-            Ok(()) => Ok(store),
+            Ok(()) => {
+                // Whatever an earlier run left unsynced is made durable now.
+                store.file.sync_all()?;
+                Ok(store)
+            }
             Err(StoreError::TornTail {
                 valid_len,
                 file_len,
@@ -273,13 +287,17 @@ impl FileStore {
         self.policy = policy;
     }
 
-    /// Batches written but not yet synced (always 0 under `Always`).
+    /// Frames (`append_batch` calls) written but not yet confirmed synced: 0
+    /// right after a successful sync, and not reset by a failed one.
     pub fn pending_batches(&self) -> u32 {
         self.pending
     }
 
     fn sync_now(&mut self) -> io::Result<()> {
-        self.file.sync_data()?;
+        if let Err(e) = self.file.sync_data() {
+            self.poisoned = true;
+            return Err(e);
+        }
         self.pending = 0;
         self.pending_since = None;
         Ok(())
@@ -444,6 +462,9 @@ impl Store for FileStore {
     }
 
     fn sync(&mut self) -> Result<(), StoreError> {
+        if self.poisoned {
+            return Err(StoreError::Poisoned);
+        }
         self.sync_now()?;
         Ok(())
     }

@@ -54,4 +54,4 @@ pub use state::{
     Head, State, VerifyError, VerifyKind, decode_all, encode_all, replay, replay_owned,
     verify_chain,
 };
-pub use store::{Store, StoreFault, load, persist, persist_new};
+pub use store::{Store, StoreFault, load, persist, persist_new, persist_new_deferred};

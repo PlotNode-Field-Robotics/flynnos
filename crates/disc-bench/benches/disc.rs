@@ -9,7 +9,9 @@
 //! - `file_store/*`: append and sync policies on a real file.
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use disc::{Store, append, append_in_place, load, persist_new, replay, replay_owned};
+use disc::{
+    Store, append, append_in_place, load, persist_new, persist_new_deferred, replay, replay_owned,
+};
 use disc_bench::{ctx, draft, ledger};
 use disc_sha256::Sha256Digest as D;
 use disc_store_file::{FileStore, Recovery, SyncPolicy};
@@ -123,7 +125,7 @@ fn bench_file_store(c: &mut Criterion) {
                     let mut st = disc::State::new();
                     for i in 0..200u64 {
                         append_in_place(&mut st, &[draft(i, 64)], &ctx(i as i64), &D).unwrap();
-                        persist_new_no_sync(&mut store, &st);
+                        persist_new_deferred(&mut store, &st).unwrap();
                     }
                     store.sync().unwrap();
                     drop(store);
@@ -148,18 +150,6 @@ fn bench_file_store(c: &mut Criterion) {
     });
     let _ = std::fs::remove_file(&p);
     g.finish();
-}
-
-/// Write the newest batch of `st` the way `persist_new` does, but leave the
-/// syncing to the store's policy (`persist_new` also calls `Store::sync`,
-/// which would hide the policy).
-fn persist_new_no_sync(store: &mut FileStore, st: &disc::State) {
-    let have = store.len().unwrap() as usize;
-    let batch: Vec<Vec<u8>> = st.records()[have..]
-        .iter()
-        .map(|r| r.encode().unwrap())
-        .collect();
-    store.append_batch(&batch).unwrap();
 }
 
 criterion_group!(
