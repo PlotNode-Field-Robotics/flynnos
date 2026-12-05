@@ -1,7 +1,10 @@
 //! `append`: the one function that writes the ledger.
 //!
-//! Pure: it takes a state and a batch and returns a new state, or a typed
-//! refusal and nothing else (the old state is not touched). DISC fills in
+//! Two forms. [`append_in_place`] is the fast one: it extends a `&mut State`
+//! and, on a refusal, rolls the state back to exactly what it was (the cost of
+//! a batch, never of the ledger). [`append`] is the pure form: it takes a state
+//! and returns a new one (or a typed refusal and nothing else), by cloning and
+//! calling the in-place form; use it where the old state must stay usable. DISC fills in
 //! `seq`, `prev`, `t`, flag b2, the stamped label, the payload hash, the chain
 //! hash and the closing seal. It never reads a payload.
 
@@ -11,7 +14,7 @@ use crate::header::{
     LABEL_OUTSIDE, Record,
 };
 use crate::seal::{SEAL_KIND, SEAL_SV, Seal, TSRC_MAX};
-use crate::state::State;
+use crate::state::{Checkpoint, State};
 use alloc::vec::Vec;
 
 /// One write a caller asks for. The caller never sets `seq`, `prev`, `t` or
@@ -105,13 +108,62 @@ fn emit<D: Digest>(st: &mut State, d: &D, mut h: Header, payload: Vec<u8>) -> Re
     Ok(())
 }
 
-/// Append one all-or-nothing batch: the drafts, then one seal.
+/// Append one all-or-nothing batch: the drafts, then one seal. Pure: `state`
+/// is untouched and a new state is returned. This clones the whole state
+/// and its indexes (`O(n)`); a writer that owns its state should call
+/// [`append_in_place`].
 pub fn append<D: Digest>(
     state: &State,
     batch: &[Draft],
     ctx: &Ctx,
     d: &D,
 ) -> Result<State, Refusal> {
+    let mut st = state.clone();
+    append_in_place(&mut st, batch, ctx, d)?;
+    Ok(st)
+}
+
+/// Append one all-or-nothing batch to `st`, without copying the ledger.
+///
+/// On `Ok` the batch and its seal are in `st`. On `Err` `st` is exactly what it
+/// was before the call (every index included): a failed append leaves the
+/// state intact and usable. The cost is the size of the batch.
+pub fn append_in_place<D: Digest>(
+    st: &mut State,
+    batch: &[Draft],
+    ctx: &Ctx,
+    d: &D,
+) -> Result<(), Refusal> {
+    // The guard undoes the batch on any exit but success, a panic in the
+    // injected `Digest` included.
+    let mut guard = Rollback {
+        cp: Some(st.checkpoint()),
+        st,
+    };
+    append_batch(guard.st, batch, ctx, d)?;
+    guard.cp = None;
+    Ok(())
+}
+
+struct Rollback<'a> {
+    st: &'a mut State,
+    cp: Option<Checkpoint>,
+}
+
+impl Drop for Rollback<'_> {
+    fn drop(&mut self) {
+        if let Some(cp) = self.cp.take() {
+            self.st.rollback_to(cp);
+        }
+    }
+}
+
+fn append_batch<D: Digest>(
+    st: &mut State,
+    batch: &[Draft],
+    ctx: &Ctx,
+    d: &D,
+) -> Result<(), Refusal> {
     if batch.is_empty() {
         return Err(Refusal::EmptyBatch);
     }
@@ -123,12 +175,11 @@ pub fn append<D: Digest>(
         return Err(Refusal::Ceiling);
     }
     // Time never goes backwards (the clock never runs backwards).
-    let (t, clamp) = match state.t_prev() {
+    let (t, clamp) = match st.t_prev() {
         Some(p) if ctx.t_src < p => (p, FLAG_CLAMPED),
         _ => (ctx.t_src, 0),
     };
-    let first = state.records().len();
-    let mut st = state.clone();
+    let first = st.records().len();
     for (index, dr) in batch.iter().enumerate() {
         if dr.kind == SEAL_KIND {
             return Err(Refusal::ReservedKind { index });
@@ -143,8 +194,8 @@ pub fn append<D: Digest>(
         if label >= LABEL_DOCUMENT && dr.basis.is_none() {
             return Err(Refusal::BasisRequired { index });
         }
-        // `state`, not `st`: a basis must be in an earlier, sealed batch.
-        if label == LABEL_JOSHUA && !dr.basis.is_some_and(|b| state.is_sealed(&b)) {
+        // A basis must be in an earlier, sealed batch (this batch is sealed last).
+        if label == LABEL_JOSHUA && !dr.basis.is_some_and(|b| st.is_sealed(&b)) {
             return Err(Refusal::BasisNotInLedger { index });
         }
         let current = st.stream_version(dr.stream);
@@ -172,7 +223,7 @@ pub fn append<D: Digest>(
             prev: [0u8; 32],
             basis: dr.basis,
         };
-        emit(&mut st, d, h, dr.payload.clone())?;
+        emit(st, d, h, dr.payload.clone())?;
     }
     let seal = Seal {
         first: first as u64,
@@ -198,9 +249,9 @@ pub fn append<D: Digest>(
         prev: [0u8; 32],
         basis: None,
     };
-    emit(&mut st, d, h, payload)?;
+    emit(st, d, h, payload)?;
     st.commit(first);
-    Ok(st)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -638,5 +689,210 @@ mod tests {
         let s2 = crate::state::replay(&rs, &Sha).unwrap();
         let s3 = append(&s2, &[draft(1, 7, 2, 1, b"x")], &c, &Sha).unwrap();
         assert!(s3.records()[2..].iter().all(|r| r.header.epoch == 2));
+    }
+
+    // ---- in-place append, rollback and indexes ----
+
+    fn pair(t: i64) -> (State, State) {
+        let mut a = State::new();
+        let mut b = State::new();
+        for i in 0..3u32 {
+            let ds = [
+                draft(1, 7, i + 1, 1, b"a"),
+                draft(2, 8 + u64::from(i), 1, 1, b"b"),
+            ];
+            append_in_place(&mut a, &ds, &ctx(t + i64::from(i)), &Sha).unwrap();
+            b = append(&b, &ds, &ctx(t + i64::from(i)), &Sha).unwrap();
+        }
+        (a, b)
+    }
+
+    #[test]
+    fn in_place_and_pure_append_agree_exactly() {
+        let (a, b) = pair(100);
+        assert_eq!(a, b);
+        assert_eq!(a.head(), b.head());
+        assert_eq!(
+            encode_all(a.records()).unwrap(),
+            encode_all(b.records()).unwrap()
+        );
+        assert_eq!(crate::state::replay(a.records(), &Sha).unwrap(), a);
+        assert_eq!(
+            crate::state::replay_owned(a.records().to_vec(), &Sha).unwrap(),
+            a
+        );
+    }
+
+    #[test]
+    fn a_failed_append_leaves_the_state_intact_even_after_pushing_records() {
+        let (mut s, _) = pair(100);
+        let before = s.clone();
+        // draft 0 and 1 are fine and get pushed; draft 2 is stale, so the batch rolls back
+        let bad = [
+            draft(1, 7, 4, 1, b"ok"),
+            draft(5, 99, 1, 1, b"new stream"),
+            draft(1, 7, 4, 1, b"stale: 4 again"),
+        ];
+        let e = append_in_place(&mut s, &bad, &ctx(900), &Sha).unwrap_err();
+        assert_eq!(
+            e,
+            Refusal::StaleVersion {
+                index: 2,
+                current: 4
+            }
+        );
+        assert_eq!(s, before);
+        assert_eq!(s.head(), before.head());
+        assert!(s.stream_seqs(99).is_empty());
+        assert!(s.seqs_of_kind(5).is_empty());
+        assert_eq!(s.stream_version(99), 0);
+        assert_eq!(s.stream_version(7), 3);
+        // clamped time also restored: the next append behaves as if nothing happened
+        let ok = [draft(1, 7, 4, 1, b"ok")];
+        let mut again = before.clone();
+        append_in_place(&mut s, &ok, &ctx(50), &Sha).unwrap();
+        append_in_place(&mut again, &ok, &ctx(50), &Sha).unwrap();
+        assert_eq!(s, again);
+        assert_eq!(crate::state::replay(s.records(), &Sha).unwrap(), s);
+    }
+
+    #[test]
+    fn every_refusal_after_a_good_draft_rolls_back() {
+        let (s0, _) = pair(100);
+        let good = draft(1, 7, 4, 1, b"ok");
+        let cases = [
+            draft(0, 1, 1, 1, b""),  // reserved kind
+            draft(1, 20, 1, 9, b""), // label too high
+            draft(1, 7, 4, 3, b""),  // basis required
+            draft(1, 7, 9, 1, b""),  // stale
+        ];
+        for bad in cases {
+            let mut s = s0.clone();
+            let e = append_in_place(&mut s, &[good.clone(), bad], &ctx(5), &Sha);
+            assert!(e.is_err());
+            assert_eq!(s, s0);
+        }
+        // a bad ctx is refused before anything is pushed
+        let mut s = s0.clone();
+        let c = Ctx { tsrc: 9, ..ctx(5) };
+        assert_eq!(
+            append_in_place(&mut s, &[good], &c, &Sha),
+            Err(Refusal::TimeSource)
+        );
+        assert_eq!(s, s0);
+    }
+
+    #[test]
+    fn the_indexes_find_records_by_seq_hash_kind_stream_and_payload() {
+        let (s, _) = pair(100);
+        assert_eq!(s.len(), 9);
+        assert!(!s.is_empty());
+        assert_eq!(s.record(3), Some(&s.records()[3]));
+        assert_eq!(s.record(9), None);
+        assert_eq!(s.record(u64::MAX), None);
+        for (i, r) in s.records().iter().enumerate() {
+            let h = r.header.chain_hash(&Sha).unwrap();
+            assert_eq!(s.hash_of(i as u64), Some(&h));
+            assert_eq!(s.record_by_hash(&h), Some(r));
+        }
+        assert_eq!(s.hash_of(9), None);
+        assert_eq!(s.record_by_hash(&[0xab; 32]), None);
+        assert_eq!(s.seqs_of_kind(1), &[0, 3, 6]);
+        assert_eq!(s.seqs_of_kind(2), &[1, 4, 7]);
+        assert_eq!(s.seqs_of_kind(SEAL_KIND), &[2, 5, 8]);
+        assert_eq!(s.seqs_of_kind(77), &[] as &[u64]);
+        assert_eq!(s.records_of_kind(2).count(), 3);
+        assert_eq!(s.stream_seqs(7), &[0, 3, 6]);
+        let vers: Vec<u32> = s.stream_records(7).map(|r| r.header.sver).collect();
+        assert_eq!(vers, [1, 2, 3]);
+        assert_eq!(s.stream_seqs(8), &[1]);
+        assert!(s.stream_seqs(1234).is_empty());
+        // the same payload sits in seqs 0, 3 and 6: the first one is indexed
+        let ph = s.records()[3].header.phash;
+        assert_eq!(s.sealed_record(&ph).map(|r| r.header.seq), Some(0));
+        assert_eq!(s.sealed_record(&[0xee; 32]), None);
+    }
+
+    /// A ledger of 3000 batches (12000 records) built in place: the indexes stay
+    /// exact, a refused batch in the middle changes nothing, and replay agrees.
+    #[test]
+    fn a_large_ledger_stays_consistent() {
+        let mut s = State::new();
+        let mut v = [0u32; 10];
+        for i in 0..3000u64 {
+            let (a, b) = ((i % 10) as usize, ((i * 7 + 3) % 10) as usize);
+            let mut ds = Vec::new();
+            v[a] += 1;
+            ds.push(draft(
+                1 + (i % 3) as u16,
+                a as u64,
+                v[a],
+                1,
+                &i.to_be_bytes(),
+            ));
+            if a != b {
+                v[b] += 1;
+                ds.push(draft(1, b as u64, v[b], 1, b"x"));
+            } else {
+                ds.push(draft(2, 50 + a as u64, 1 + (i / 10) as u32, 1, b"y"));
+            }
+            if i % 500 == 250 {
+                let before = s.clone();
+                let mut bad = ds.clone();
+                bad.push(draft(1, 0, 999_999, 1, b"stale"));
+                assert!(append_in_place(&mut s, &bad, &ctx(i as i64), &Sha).is_err());
+                assert_eq!(s, before);
+            }
+            append_in_place(&mut s, &ds, &ctx(i as i64), &Sha).unwrap();
+        }
+        let total = s.len();
+        assert!(total >= 9000);
+        assert_eq!(s.head().unwrap().seq, total as u64 - 1);
+        let sealed = s.seqs_of_kind(SEAL_KIND).len();
+        assert_eq!(sealed, 3000);
+        let per_stream: usize = (0..10).map(|k| s.stream_seqs(k).len()).sum();
+        assert_eq!(per_stream, v.iter().sum::<u32>() as usize);
+        for k in 0..10u64 {
+            assert_eq!(s.stream_version(k), v[k as usize]);
+        }
+        let last = s.records().last().unwrap().header.chain_hash(&Sha).unwrap();
+        assert_eq!(
+            s.record_by_hash(&last).map(|r| r.header.seq),
+            Some(total as u64 - 1)
+        );
+        let r = crate::state::replay_owned(s.records().to_vec(), &Sha).unwrap();
+        assert_eq!(r, s);
+    }
+
+    /// A hash that panics after `n` calls: the unwind must roll the batch back.
+    struct Bomb(core::cell::Cell<u32>);
+
+    impl crate::digest::Digest for Bomb {
+        fn digest(&self, parts: &[&[u8]]) -> [u8; 32] {
+            let n = self.0.get();
+            assert!(n > 0, "boom");
+            self.0.set(n - 1);
+            Sha.digest(parts)
+        }
+    }
+
+    #[test]
+    fn a_panic_mid_batch_rolls_the_state_back() {
+        extern crate std;
+        let (mut s, _) = pair(100);
+        let before = s.clone();
+        let batch = [draft(1, 7, 4, 1, b"a"), draft(2, 8, 2, 1, b"b")];
+        // each record costs 2 hashes (payload, chain); the seal 2 more: die at every point
+        for fuse in 0..6 {
+            let d = Bomb(core::cell::Cell::new(fuse));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = append_in_place(&mut s, &batch, &ctx(900), &d);
+            }));
+            assert!(r.is_err(), "fuse {fuse} must panic");
+            assert_eq!(s, before, "fuse {fuse}");
+        }
+        // and with a long fuse it succeeds
+        append_in_place(&mut s, &batch, &ctx(900), &Bomb(core::cell::Cell::new(100))).unwrap();
+        assert_eq!(s.len(), before.len() + 3);
     }
 }

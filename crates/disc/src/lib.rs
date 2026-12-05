@@ -10,9 +10,10 @@
 //! shipped SHA-256 lives in a separate crate (`disc-sha256`).
 //! DISC never reads payloads, except for the seal it writes itself.
 //!
-//! `append` clones the `State` (O(n) per call). That is fine for now and keeps
-//! `append` a pure function; a later store design replaces the in-memory state
-//! with a head plus indexes.
+//! `append_in_place` extends a `State` without copying it and undoes a refused
+//! batch exactly; `append` is the pure form (clone, then in place). The state
+//! keeps indexes by `seq`, chain hash, kind, stream and sealed payload hash,
+//! updated per record, so a lookup never scans the ledger.
 //!
 //! TODO(stand-in): label `joshua` needs a basis that is
 //! the digest of the signed approval envelope. DISC cannot see envelopes yet, so for now a basis
@@ -42,7 +43,7 @@ mod store;
 #[cfg(test)]
 mod testutil;
 
-pub use append::{Ctx, Draft, Refusal, append};
+pub use append::{Ctx, Draft, Refusal, append, append_in_place};
 pub use digest::{Digest, TAG_CHAIN, TAG_PAYLOAD, chain_hash, payload_hash};
 pub use header::{
     BASE_LEN, BASIS_LEN, FLAG_BASIS, FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, Header,
@@ -50,6 +51,7 @@ pub use header::{
 };
 pub use seal::{SEAL_KIND, SEAL_LEN, SEAL_SV, Seal};
 pub use state::{
-    Head, State, VerifyError, VerifyKind, decode_all, encode_all, replay, verify_chain,
+    Head, State, VerifyError, VerifyKind, decode_all, encode_all, replay, replay_owned,
+    verify_chain,
 };
-pub use store::{Store, StoreFault, load, persist};
+pub use store::{Store, StoreFault, load, persist, persist_new, persist_new_deferred};
