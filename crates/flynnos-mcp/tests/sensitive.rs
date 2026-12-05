@@ -35,6 +35,12 @@ fn core() -> Core<MemStore> {
         fields: vec![
             FieldSpec::new("name", FieldType::Text { max: 50 }, true, ""),
             FieldSpec::new(
+                "keys",
+                FieldType::Sensitive(Box::new(FieldType::Checklist { max_items: 5 })),
+                false,
+                "",
+            ),
+            FieldSpec::new(
                 "serial",
                 FieldType::Sensitive(Box::new(FieldType::Text { max: 40 })),
                 false,
@@ -327,7 +333,7 @@ fn plan_refuses_the_placeholder_and_the_read_mask_with_pointers() {
         json!({"ops":[
             {"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"<sensitive>"}},
             {"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial": mask}},
-            {"op":"for_each","values":["ok", mask],"template":{"op":"create","kind":"asset","fields":{"name":"n","serial":"<sensitive>"},"set":{"serial": mask}}}
+            {"op":"for_each","values":["ok", "<sensitive>"],"template":{"op":"create","kind":"asset","fields":{"name":"n","serial":"<sensitive>"},"set":{"serial": mask}}}
         ]}),
     );
     assert!(err, "{sc}");
@@ -372,4 +378,46 @@ fn brief_more_then_history_returns_the_whole_young_ledger() {
         "{h}"
     );
     assert_eq!(h["entries"][0]["seq"], 0);
+}
+
+#[test]
+fn a_substitution_inside_a_sensitive_compound_gets_no_replan() {
+    let c = core();
+    seed(&c);
+    let (sc, text) = lose_to_rename(
+        &c,
+        json!([
+            {"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"SECRET-9"}},
+            {"op":"for_each","values":["VSECRET"],"template":{"op":"create","kind":"asset","fields":{"name":"n","keys":[{"text":"{value}","done":false}]}}}
+        ]),
+    );
+    assert!(
+        !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
+        "{text}"
+    );
+    assert!(sc["error"]["replan"].is_null(), "{sc}");
+}
+
+#[test]
+fn the_read_mask_is_refused_in_sensitive_fields_only_and_nested() {
+    let c = core();
+    seed(&c);
+    let mask = flynnos_items::schema::MASK;
+    // a normal field may hold bullets
+    let (sc, err, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:1","set":{"name": mask}}]}),
+    );
+    assert!(!err, "{sc}");
+    // a Sensitive compound with a placeholder or the mask inside is refused, with a pointer
+    for bad in ["<sensitive>", mask] {
+        let (sc, err, _) = call(
+            &c,
+            "plan",
+            json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:1","set":{"keys":[{"text": bad,"done":false}]}}]}),
+        );
+        assert!(err, "{sc}");
+        assert!(sc.to_string().contains("/ops/0/set/keys"), "{sc}");
+    }
 }

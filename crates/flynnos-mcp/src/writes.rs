@@ -761,7 +761,7 @@ where
             },
         };
         // a masked re-plan must not be applied as-is: it would write the placeholder
-        let masked = placeholder_at(&args["ops"]);
+        let masked = placeholder_at(&args["ops"], &|k| self.is_sensitive_name(k));
         if !masked.is_empty() {
             let errs: Vec<crate::validate::ArgError> = masked
                 .into_iter()
@@ -955,15 +955,31 @@ where
 /// What a masked re-plan carries where a Sensitive value was.
 const SENSITIVE_PLACEHOLDER: &str = "<sensitive>";
 
-/// Placeholders that stand for a hidden value and must never be written.
+/// Strings that stand for a hidden value and must never be written to a
+/// Sensitive field (the read mask is a legal value elsewhere).
 fn is_placeholder(v: &Value) -> bool {
     matches!(v.as_str(), Some(x) if x == SENSITIVE_PLACEHOLDER || x == flynnos_items::schema::MASK)
 }
 
-/// A string that pulls in a for_each value ({value} or {prev}).
+/// Does anything inside `v` (strings, array items, object keys and values)
+/// pull in a for_each value ({value} or {prev})?
 fn uses_substitution(v: &Value) -> bool {
-    v.as_str()
-        .is_some_and(|x| x.contains("{value}") || x.contains("{prev}"))
+    let hit = |x: &str| x.contains("{value}") || x.contains("{prev}");
+    match v {
+        Value::String(x) => hit(x),
+        Value::Array(a) => a.iter().any(uses_substitution),
+        Value::Object(m) => m.iter().any(|(k, x)| hit(k) || uses_substitution(x)),
+        _ => false,
+    }
+}
+
+/// Is `v`, or anything nested in it, a placeholder or the read mask?
+fn holds_placeholder(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => a.iter().any(holds_placeholder),
+        Value::Object(m) => m.values().any(holds_placeholder),
+        _ => is_placeholder(v),
+    }
 }
 
 /// A JSON pointer with `~` and `/` in each segment escaped (RFC 6901).
@@ -976,7 +992,7 @@ fn pointer(parts: &[String]) -> String {
 
 /// JSON pointers to every `set`/`fields` value (also in a for_each template)
 /// and every for_each `values` entry that is a placeholder or the read mask.
-fn placeholder_at(ops: &Value) -> Vec<String> {
+fn placeholder_at(ops: &Value, sensitive: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut at = Vec::new();
     for (i, o) in ops.as_array().into_iter().flatten().enumerate() {
         let i = i.to_string();
@@ -994,7 +1010,14 @@ fn placeholder_at(ops: &Value) -> Vec<String> {
                     .into_iter()
                     .flatten()
                 {
-                    if is_placeholder(v) {
+                    // "<sensitive>" is refused in any field; the read mask only in a Sensitive
+                    // one (and anywhere nested inside its compound value)
+                    let bad = if sensitive(k) {
+                        holds_placeholder(v)
+                    } else {
+                        v.as_str() == Some(SENSITIVE_PLACEHOLDER)
+                    };
+                    if bad {
                         let mut parts = base.clone();
                         parts.extend([key.to_owned(), k.clone()]);
                         at.push(pointer(&parts));
