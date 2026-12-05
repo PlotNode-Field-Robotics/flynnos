@@ -2857,11 +2857,19 @@ impl<'a> Sim<'a> {
             .filter(|r| r.live() && !self.unlinked.contains(&no))
             .cloned()
         else {
+            // A link that was made and is gone (removed by another writer, or
+            // earlier in this batch) is a conflict, like the same unlink at
+            // commit; a number that never was a link is not found.
+            let was = self.view.links.get(no).is_some() || self.unlinked.contains(&no);
             self.errp(
                 Problem::new(
                     at,
-                    "not_found",
-                    format!("link LK-{no} does not exist or is already removed"),
+                    if was { "conflict" } else { "not_found" },
+                    if was {
+                        format!("link LK-{no} is already removed")
+                    } else {
+                        format!("link LK-{no} does not exist")
+                    },
                 )
                 .fix("read the item with include links to see its LK ids"),
             );

@@ -43,11 +43,17 @@ pub enum WriteRec {
         to: u64,
         #[serde(default, skip_serializing_if = "LinkExtra::is_empty")]
         extra: LinkExtra,
-        /// The `LK-n` (internal id) the writer chose for the record, like a
-        /// create's id: under the lock it must be the next link number and
-        /// the link must not be live yet, or nothing is written
-        /// ([`link_ids_moved`]). `None`: the store numbers it and a link
-        /// that is already live is skipped.
+        /// The `LK-n` (internal id) the writer expects the record to get.
+        /// Under the lock the link must not be live yet, or nothing is
+        /// written ([`link_ids_moved`]); that is the only refusal, so
+        /// unrelated links made since never conflict. The store numbers the
+        /// record itself (the next free number, which may be later than
+        /// this), and a later record of the same batch that names this
+        /// number means this record, not whatever holds the number now. A
+        /// link whose far end is outside the store (`to_ext`) is the
+        /// exception: its undo can name only a number, so it must still be
+        /// the next one. `None`: the store numbers it and a link that is
+        /// already live is skipped.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lk: Option<u64>,
     },
@@ -426,14 +432,20 @@ pub fn events_for(
                 if let Some(p) = pin {
                     let symmetric = table.get(ty).is_some_and(|r| r.symmetric);
                     let f = ref_of_id(*from).ok_or("a link starts at an item")?;
-                    if lk.exists(&f, ty, &to_ref, symmetric) || crate::ids::num_of(*p) != lk.next {
+                    if lk.exists(&f, ty, &to_ref, symmetric)
+                        || (extra.to_ext.is_some() && crate::ids::num_of(*p) != lk.next)
+                    {
                         return Err(format!(
-                            "{} was chosen for this link but is not the next link; nothing was written",
+                            "{} was chosen for this link but it is no longer new; nothing was written",
                             crate::ids::display(*p)
                         ));
                     }
                 }
+                let first = lk.next;
                 lk.add(&mut evs, table, ref_of_id(*from), ty, to_ref, extra)?;
+                if let Some(p) = pin {
+                    lk.pins.insert(*p, (lk.next > first).then_some(first));
+                }
             }
             WriteRec::Unlink { id, ty, to, lk: n } => {
                 lk.remove(&mut evs, view, ref_of_id(*id), ty, *to, *n)?;
@@ -470,6 +482,9 @@ struct LkBatch<'a> {
     next: u64,
     added: Vec<(u64, LinkBody)>,
     removed: BTreeMap<u64, ()>,
+    /// The numbers the batch's link records expected, and what each got
+    /// (`None`: nothing, it was already linked).
+    pins: BTreeMap<u64, Option<u64>>,
 }
 
 impl<'a> LkBatch<'a> {
@@ -479,6 +494,7 @@ impl<'a> LkBatch<'a> {
             next: view.next_number(flynnos_links::LINK_PREFIX),
             added: Vec::new(),
             removed: BTreeMap::new(),
+            pins: BTreeMap::new(),
         }
     }
 
@@ -571,6 +587,16 @@ impl<'a> LkBatch<'a> {
         to: u64,
         named: Option<u64>,
     ) -> Result<Option<(u64, LinkBody)>, String> {
+        // a number an earlier record of this batch expected means that
+        // record, wherever it landed
+        let named = match named {
+            Some(l) => match self.pins.get(&l) {
+                Some(Some(no)) => Some(Self::stream(*no)?),
+                Some(None) => return Ok(None),
+                None => Some(l),
+            },
+            None => None,
+        };
         let gone = |no: &u64| self.removed.contains_key(no);
         let added = |no: u64| {
             self.added
@@ -652,11 +678,15 @@ fn link_to_ref(to: u64, extra: &LinkExtra) -> Result<Ref, String> {
 
 /// What replaying a batch's link records over the live view finds, without
 /// writing: the first unlink of a link that is not live, and the first link
-/// whose chosen `LK-n` is not the one it would get.
+/// record that is no longer new (see [`link_ids_moved`]).
 #[derive(Default)]
 struct LinkReplay {
     missing_unlink: Option<usize>,
     moved: Option<u64>,
+    /// what each expected number got (`None`: the link was already there)
+    pins: BTreeMap<u64, Option<u64>>,
+    /// the link numbers the batch removes again
+    removed: Vec<u64>,
 }
 
 fn replay_links(view: &View, table: &LinkTable, recs: &[WriteRec]) -> LinkReplay {
@@ -691,11 +721,17 @@ fn replay_links(view: &View, table: &LinkTable, recs: &[WriteRec]) -> LinkReplay
                 };
                 if let (Some(p), Some(f), None) = (pin, ref_of_id(*from), out.moved) {
                     let symmetric = table.get(ty).is_some_and(|r| r.symmetric);
-                    if lk.exists(&f, ty, &to_ref, symmetric) || crate::ids::num_of(*p) != lk.next {
+                    if lk.exists(&f, ty, &to_ref, symmetric)
+                        || (extra.to_ext.is_some() && crate::ids::num_of(*p) != lk.next)
+                    {
                         out.moved = Some(*p);
                     }
                 }
+                let first = lk.next;
                 let _ = lk.add(&mut scratch, table, ref_of_id(*from), ty, to_ref, extra);
+                if let Some(p) = pin {
+                    lk.pins.insert(*p, (lk.next > first).then_some(first));
+                }
             }
             WriteRec::Unlink { id, ty, to, lk: n } => {
                 match lk.find_live(view, ref_of_id(*id), ty, *to, *n) {
@@ -710,6 +746,8 @@ fn replay_links(view: &View, table: &LinkTable, recs: &[WriteRec]) -> LinkReplay
             _ => {}
         }
     }
+    out.pins = lk.pins;
+    out.removed = lk.removed.keys().copied().collect();
     out
 }
 
@@ -722,13 +760,38 @@ pub fn first_missing_unlink(view: &View, table: &LinkTable, recs: &[WriteRec]) -
     replay_links(view, table, recs).missing_unlink
 }
 
-/// The first `LK-n` (internal id) a link record chose that it would not get
-/// now: another writer has added a link since (perhaps this very one, which
-/// would make this record a duplicate). Run under the writer lock; like a
+/// The first link record whose link is live now: another writer has made it
+/// since the plan, so this record would be a duplicate. Returns the `LK-n`
+/// (internal id) the record expected. Run under the writer lock; like a
 /// taken create id, nothing is written and the caller prepares again, when
-/// the link that is already there shows as no change.
+/// the link that is already there shows as no change. A link another writer
+/// made that is a different link never refuses (the store numbers the record
+/// itself); only a link whose far end is outside the store, whose undo can
+/// name only a number, is still refused when that number has moved.
 pub fn link_ids_moved(view: &View, table: &LinkTable, recs: &[WriteRec]) -> Option<u64> {
     replay_links(view, table, recs).moved
+}
+
+/// The link numbers the store will give a batch's link records, over `view`
+/// under the writer lock: for each `LK-n` (internal id) a record expected,
+/// the `LK-n` it gets and the version that record's stream ends the batch at
+/// (2 if the batch also removes it). A record whose link is already there
+/// gets none. These are the numbers the journal reports as final, never the
+/// expected ones.
+pub fn link_numbers(
+    view: &View,
+    table: &LinkTable,
+    recs: &[WriteRec],
+) -> BTreeMap<u64, (u64, u32)> {
+    let r = replay_links(view, table, recs);
+    r.pins
+        .into_iter()
+        .filter_map(|(p, n)| {
+            let n = n?;
+            let id = crate::ids::make_id(flynnos_links::LINK_PREFIX, n)?;
+            Some((p, (id, 1 + u32::from(r.removed.contains(&n)))))
+        })
+        .collect()
 }
 
 /// The `LK-n` (internal id) the next link added after `earlier` would get
@@ -899,11 +962,13 @@ pub fn check_live(schema: &dyn crate::schema::Schema, view: &View, recs: &[Write
             }
             WriteRec::Unlink { id, ty, to, lk } => {
                 let ends = match lk {
-                    Some(l) => view
-                        .links
-                        .get(crate::ids::num_of(*l))
-                        .map(|r| (r.from.clone(), r.to.clone()))
-                        .or_else(|| pinned.get(l).cloned()),
+                    // a number an earlier record of the batch expected means
+                    // that record, whatever holds the number now
+                    Some(l) => pinned.get(l).cloned().or_else(|| {
+                        view.links
+                            .get(crate::ids::num_of(*l))
+                            .map(|r| (r.from.clone(), r.to.clone()))
+                    }),
                     None => ref_of_id(*id).zip(ref_of_id(*to)),
                 };
                 if let Some((f, t)) = ends {
