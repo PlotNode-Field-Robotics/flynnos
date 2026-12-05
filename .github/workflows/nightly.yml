@@ -7,7 +7,8 @@
 #            the job summary; a survivor that was not in the last issue is a "new
 #            survivor" and opens or updates the issue "nightly: mutation survivors".
 #   kani     the Kani proof harnesses in crates/disc/kani/disc_kani.rs, Kani pinned.
-#            `chain_tamper_detected` runs as its own slower step (unwind 170).
+#            `chain_tamper_detected` is a separate, opt-in dispatch step (unwind 170): a
+#            run of it timed out after 60 minutes, so it is not in the nightly yet.
 #   report   the only job with issues: write. Files the issues above.
 name: nightly
 
@@ -15,6 +16,11 @@ on:
   schedule:
     - cron: "41 4 * * *"
   workflow_dispatch:
+    inputs:
+      run_state_proofs:
+        description: Also run chain_tamper_detected (unwind 170); it has not finished within 60 minutes yet
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -162,8 +168,9 @@ jobs:
           [ "$allok" -eq 1 ]
 
       - name: Prove chain_tamper_detected (unwind 170, 60 minutes)
-        if: always() && steps.mk.conclusion == 'success'
-        # Known issue: it needs unwind of at least 170 and may still be too slow.
+        if: always() && steps.mk.conclusion == 'success' && inputs.run_state_proofs
+        # Known issue: it needs unwind of at least 170 and is still too slow: the
+        # first run (Kani 0.68.0, ubuntu-24.04) timed out after 60 minutes.
         # The outcome is reported either way; a time-out is a finding, not a pass.
         run: |
           { echo; echo "| state harness | verdict | seconds |"; echo "|---|---|---|"; } >> "$GITHUB_STEP_SUMMARY"

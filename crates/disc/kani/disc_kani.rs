@@ -29,13 +29,14 @@
 //! - `seal_roundtrip`, `seal_refuses_wrong_length`: the 45-byte payload.
 //!
 //! State harnesses (compiled only with `--cfg kani_state`; the nightly workflow
-//! runs `chain_tamper_detected` that way, as a separate and slower job step):
+//! runs `chain_tamper_detected` that way, as a separate step, on request):
 //! - `chain_tamper_detected`: one fixed two-record ledger, 257 exported bytes;
 //!   flipping any bits of any one byte is refused by `decode_all` or
 //!   `verify_chain`, or moves the chain head. Not a claim about every ledger.
 //!   KNOWN ISSUE: with unwind 34 this fails its unwinding assertion; it needs
-//!   an unwind bound of at least 170, which is set below. It may still be too
-//!   slow; the workflow gives it its own time limit and reports the outcome.
+//!   an unwind bound of at least 170, which is set below. At 170 the first
+//!   GitHub run (Kani 0.68.0) did not finish within 60 minutes, so the workflow
+//!   runs it only when asked (a dispatch input) and reports the outcome.
 //! - `append_from_empty`, `append_leaves_input_alone`,
 //!   `replay_reproduces_append`: NOT RUN. They need `State`'s B-trees in
 //!   symbolic execution, which Kani 0.68.0 could not finish in 25 minutes each
