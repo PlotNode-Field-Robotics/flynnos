@@ -329,14 +329,23 @@ where
         presented: Option<&Presented>,
         ops: &Value,
     ) -> Result<Planned, Refused> {
-        // `where` selects from the live state, so parse under the lock.
+        let refused = |problems| Refused {
+            problems,
+            ..Default::default()
+        };
+        // Only a `where` needs the live state to parse; everything else is
+        // parsed and expanded before the lock is taken.
+        let early = if plan::needs_view(ops) {
+            None
+        } else {
+            Some(plan::parse_ops(&*self.schema, ops).map_err(refused)?)
+        };
         let g = self.lock();
-        let parsed = plan::parse_ops_in(&*self.schema, &g.view, self.clock.now_ms(), ops).map_err(
-            |problems| Refused {
-                problems,
-                ..Default::default()
-            },
-        )?;
+        let parsed = match early {
+            Some(p) => p,
+            None => plan::parse_ops_in(&*self.schema, &g.view, self.clock.now_ms(), ops)
+                .map_err(refused)?,
+        };
         plan::plan_parsed(
             &*self.schema,
             &g.view,
@@ -359,6 +368,9 @@ where
     ) -> Result<Committed, Failure> {
         let mut g = self.lock();
         let now = self.clock.now_ms();
+        // a `where` picks its items when planned; if the live state would
+        // pick others now, the plan is stale
+        plan::recheck_bound(&g.view, now, &planned.ops)?;
         let live = plan::plan_parsed(
             &*self.schema,
             &g.view,
@@ -924,6 +936,17 @@ where
                 let prefix = crate::ids::split_id(*id)
                     .map(|(p, _)| p)
                     .unwrap_or_default();
+                // the kind decides the prefix; an id of another prefix is a bug
+                // or a forged record
+                if self.schema.kind(kind).map(|k| k.prefix.as_str()) != Some(prefix.as_str()) {
+                    return Err(CommitErr::Failed(Failure::new(
+                        "invalid_argument",
+                        format!(
+                            "{} is not an id of kind {kind}; nothing was written",
+                            crate::ids::display(*id)
+                        ),
+                    )));
+                }
                 let n = want
                     .entry(prefix.clone())
                     .or_insert_with(|| g.view.next_number(&prefix));

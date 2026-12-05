@@ -35,10 +35,13 @@ pub enum FieldType {
     SlugList {
         max_items: usize,
     },
-    /// `"2026-12-08"` (all day) or `"2026-12-08T09:00-05:00[America/New_York]"`
-    /// (RFC 9557: the offset is required, the zone name optional).
+    /// A bare date, `"2026-12-08"`, is an all-day date in the home time zone
+    /// (F-013); a date-time, `"2026-12-08T09:00-05:00[America/New_York]"`,
+    /// is RFC 9557: the offset is required, the zone name optional.
     When,
-    /// `{"amount":"42.50","currency":"USD"}`
+    /// `{"amount":"42.50","currency":"USD"}`: a canonical decimal string (no
+    /// leading zeros, a leading `-` allowed, never `-0`) with exactly the
+    /// decimals the ISO 4217 currency has (JPY 0, most 2, KWD 3).
     Money,
     /// `[{"text":"at most 200 characters","done":false}]`
     Checklist {
@@ -395,14 +398,35 @@ fn valid_when(s: &str) -> bool {
     }
 }
 
-fn valid_amount(s: &str) -> bool {
-    let (int, frac) = match s.split_once('.') {
+/// Minor-unit digits of an ISO 4217 currency; 2 unless listed.
+pub fn currency_decimals(c: &str) -> usize {
+    match c {
+        "JPY" | "KRW" | "VND" | "CLP" | "ISK" | "UGX" | "XAF" | "XOF" | "XPF" | "PYG" | "RWF"
+        | "KMF" | "GNF" | "DJF" | "VUV" => 0,
+        "BHD" | "KWD" | "OMR" | "JOD" | "TND" | "IQD" | "LYD" => 3,
+        "CLF" | "UYW" => 4,
+        _ => 2,
+    }
+}
+
+/// Canonical decimal: optional `-`, an integer part without leading zeros,
+/// exactly `dec` fraction digits, and no negative zero.
+fn valid_amount(s: &str, dec: usize) -> bool {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let (int, frac) = match body.split_once('.') {
         Some((i, f)) => (i, Some(f)),
-        None => (s, None),
+        None => (body, None),
     };
-    (1..=15).contains(&int.len())
+    let int_ok = (1..=15).contains(&int.len())
         && int.bytes().all(|b| b.is_ascii_digit())
-        && frac.is_none_or(|f| (1..=4).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()))
+        && (int == "0" || !int.starts_with('0'));
+    let frac_ok = match (frac, dec) {
+        (None, 0) => true,
+        (Some(f), d) if d > 0 => f.len() == d && f.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    };
+    let zero = body.bytes().all(|b| b == b'0' || b == b'.');
+    int_ok && frac_ok && !(s.starts_with('-') && zero)
 }
 
 fn valid_ref(s: &str, namespaces: &[String]) -> bool {
@@ -561,24 +585,35 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
                     format!("unknown field {k} in {}", name),
                 ));
             }
+            let cur = o
+                .get("currency")
+                .and_then(Value::as_str)
+                .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()));
+            let dec = cur.map_or(2, currency_decimals);
             match o.get("amount").and_then(Value::as_str) {
-                Some(a) if valid_amount(a) => {}
+                Some(a) if valid_amount(a, dec) => {}
                 _ => out.push(
                     Problem::new(
                         format!("{path}/amount"),
                         "invalid_argument",
-                        format!("{} amount must be a decimal string", name),
+                        format!(
+                            "{name} amount must be a canonical decimal string with {dec} decimals{}: no leading zeros, no -0",
+                            cur.map(|c| format!(" ({c})")).unwrap_or_default()
+                        ),
                     )
-                    .fix("{\"amount\":\"42.50\",\"currency\":\"USD\"}"),
+                    .fix(if dec == 0 {
+                        "{\"amount\":\"1500\",\"currency\":\"JPY\"}".to_owned()
+                    } else {
+                        format!("{{\"amount\":\"42.{}\",\"currency\":\"{}\"}}", "50".repeat(dec).chars().take(dec).collect::<String>(), cur.unwrap_or("USD"))
+                    }),
                 ),
             }
-            match o.get("currency").and_then(Value::as_str) {
-                Some(c) if c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()) => {}
-                _ => out.push(Problem::new(
+            if cur.is_none() {
+                out.push(Problem::new(
                     format!("{path}/currency"),
                     "invalid_argument",
-                    format!("{} currency must be three capital letters", name),
-                )),
+                    format!("{name} currency must be three capital letters"),
+                ));
             }
             out
         }
@@ -889,24 +924,39 @@ mod tests {
     }
 
     #[test]
-    fn money_is_a_decimal_string_and_a_currency() {
-        assert!(ok(
-            FieldType::Money,
-            json!({"amount":"42.50","currency":"USD"})
-        ));
-        assert!(ok(FieldType::Money, json!({"amount":"0","currency":"EUR"})));
+    fn money_is_canonical_with_the_currencys_decimals() {
+        for good in [
+            json!({"amount":"42.50","currency":"USD"}),
+            json!({"amount":"0.00","currency":"EUR"}),
+            json!({"amount":"-5.25","currency":"USD"}),
+            json!({"amount":"1500","currency":"JPY"}),
+            json!({"amount":"-1500","currency":"JPY"}),
+            json!({"amount":"1.500","currency":"KWD"}),
+            json!({"amount":"10.00","currency":"ZZZ"}),
+        ] {
+            assert!(ok(FieldType::Money, good.clone()), "{good}");
+        }
         for bad in [
             json!({"amount":42.5,"currency":"USD"}),
+            json!({"amount":"42","currency":"USD"}),
+            json!({"amount":"42.5","currency":"USD"}),
             json!({"amount":"42.","currency":"USD"}),
-            json!({"amount":".5","currency":"USD"}),
+            json!({"amount":".50","currency":"USD"}),
             json!({"amount":"-1","currency":"USD"}),
-            json!({"amount":"1,000","currency":"USD"}),
-            json!({"amount":"1.23456","currency":"USD"}),
-            json!({"amount":"1","currency":"usd"}),
-            json!({"amount":"1","currency":"US"}),
-            json!({"amount":"1"}),
+            json!({"amount":"007.00","currency":"USD"}),
+            json!({"amount":"00.50","currency":"USD"}),
+            json!({"amount":"-0.00","currency":"USD"}),
+            json!({"amount":"-0","currency":"JPY"}),
+            json!({"amount":"1,000.00","currency":"USD"}),
+            json!({"amount":"1.234","currency":"USD"}),
+            json!({"amount":"1.5","currency":"JPY"}),
+            json!({"amount":"1500.0","currency":"JPY"}),
+            json!({"amount":"1.50","currency":"KWD"}),
+            json!({"amount":"1.00","currency":"usd"}),
+            json!({"amount":"1.00","currency":"US"}),
+            json!({"amount":"1.00"}),
             json!({"currency":"USD"}),
-            json!({"amount":"1","currency":"USD","note":"x"}),
+            json!({"amount":"1.00","currency":"USD","note":"x"}),
             json!("42.50 USD"),
         ] {
             assert!(!ok(FieldType::Money, bad.clone()), "{bad}");
@@ -919,6 +969,9 @@ mod tests {
         );
         let paths: Vec<_> = p.iter().map(|p| p.path.as_str()).collect();
         assert_eq!(paths, ["/cost/amount", "/cost/currency"]);
+        assert_eq!(currency_decimals("JPY"), 0);
+        assert_eq!(currency_decimals("USD"), 2);
+        assert_eq!(currency_decimals("KWD"), 3);
     }
 
     #[test]

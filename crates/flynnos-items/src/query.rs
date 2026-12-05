@@ -27,12 +27,14 @@ pub enum State {
     Any,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Where {
     pub kinds: Option<Vec<String>>,
     pub state: State,
     pub filter: Map<String, Value>,
     pub text: Vec<String>,
+    /// names of fields that are Sensitive in some kind: never searched
+    pub sensitive: Vec<String>,
 }
 
 fn bad(path: &str, msg: impl Into<String>) -> Problem {
@@ -123,8 +125,26 @@ impl Where {
                 }
             }
         }
+        let sensitive: Vec<String> = schema
+            .kinds()
+            .iter()
+            .flat_map(|k| k.fields.iter())
+            .filter(|f| crate::schema::is_sensitive(&f.ty))
+            .map(|f| f.name.clone())
+            .collect();
         for (k, w) in &filter {
             let p = format!("{path}/filter/{k}");
+            if sensitive.contains(k) {
+                errs.push(
+                    Problem::new(
+                        p.clone(),
+                        "not_permitted",
+                        format!("{k} is sensitive and cannot be used in a filter"),
+                    )
+                    .fix("filter on a field that is not sensitive"),
+                );
+                continue;
+            }
             if !known.contains(k) {
                 errs.push(
                     bad(&p, format!("unknown filter key {k}"))
@@ -163,6 +183,7 @@ impl Where {
                 state,
                 filter,
                 text,
+                sensitive,
             })
         } else {
             Err(errs)
@@ -214,7 +235,10 @@ impl Where {
         }
         if !self.text.is_empty() {
             let mut hay = crate::ids::display(it.id).to_lowercase();
-            for x in it.fields.values() {
+            for (name, x) in &it.fields {
+                if self.sensitive.contains(name) {
+                    continue;
+                }
                 match x {
                     Value::String(s) => {
                         hay.push(' ');

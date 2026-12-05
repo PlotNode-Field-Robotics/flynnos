@@ -150,6 +150,32 @@ where
     }
 
     /// The fields object of an item, limited to `sel` (or the summary fields).
+    /// Is a field of this name Sensitive in any kind?
+    pub(crate) fn is_sensitive_name(&self, name: &str) -> bool {
+        self.store.schema().kinds().iter().any(|k| {
+            k.field(name)
+                .is_some_and(|f| flynnos_items::schema::is_sensitive(&f.ty))
+        })
+    }
+
+    /// The value of field `name` as a read may show it: sensitive values are
+    /// always masked for now (an owner-only full view comes later).
+    pub(crate) fn shown(&self, name: &str, v: Value) -> Value {
+        if self.is_sensitive_name(name) {
+            json!(flynnos_items::schema::MASK)
+        } else {
+            v
+        }
+    }
+
+    fn mask_map(&self, m: &Map<String, Value>) -> Value {
+        Value::Object(
+            m.iter()
+                .map(|(k, v)| (k.clone(), self.shown(k, v.clone())))
+                .collect(),
+        )
+    }
+
     fn field_obj(&self, it: &ItemState, sel: &Option<Vec<String>>, all_default: bool) -> Value {
         let mut m = Map::new();
         match sel {
@@ -169,7 +195,7 @@ where
                 }
             }
         }
-        Value::Object(m)
+        self.mask_map(&m)
     }
 
     fn claim_json(&self, v: &View, id: u64, now: i64) -> Value {
@@ -312,11 +338,29 @@ where
         use flynnos_items::model::Event::*;
         match &h.ev {
             Patched { set, unset, before } => {
-                o["to"] = json!(set);
-                o["from"] = json!(before);
+                o["to"] = self.mask_map(set);
+                o["from"] = self.mask_map(before);
                 if !unset.is_empty() {
                     o["unset"] = json!(unset);
                 }
+            }
+            KindChanged {
+                from,
+                to,
+                set,
+                unset,
+                before,
+            } => {
+                o["kind"] = json!({"from": from, "to": to});
+                o["to"] = self.mask_map(set);
+                o["from"] = self.mask_map(before);
+                if !unset.is_empty() {
+                    o["unset"] = json!(unset);
+                }
+            }
+            Tagged { add, remove } => {
+                o["add"] = json!(add);
+                o["remove"] = json!(remove);
             }
             Moved { from, to } => {
                 o["from"] = from

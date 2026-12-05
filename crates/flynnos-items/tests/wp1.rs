@@ -135,20 +135,28 @@ impl Schema for Tix {
 struct Assets(Vec<KindSpec>);
 impl Assets {
     fn new() -> Self {
-        Assets(vec![KindSpec {
-            name: "asset".into(),
-            prefix: "AS".into(),
-            parent_kinds: vec![],
-            fields: vec![
-                text("name", 100, true),
-                FieldSpec::new(
-                    "serial",
-                    FieldType::Sensitive(Box::new(FieldType::Text { max: 40 })),
-                    false,
-                    "",
-                ),
-            ],
-        }])
+        Assets(vec![
+            KindSpec {
+                name: "device".into(),
+                prefix: "AS".into(),
+                parent_kinds: vec![],
+                fields: vec![text("name", 100, true)],
+            },
+            KindSpec {
+                name: "asset".into(),
+                prefix: "AS".into(),
+                parent_kinds: vec![],
+                fields: vec![
+                    text("name", 100, true),
+                    FieldSpec::new(
+                        "serial",
+                        FieldType::Sensitive(Box::new(FieldType::Text { max: 40 })),
+                        false,
+                        "",
+                    ),
+                ],
+            },
+        ])
     }
 }
 impl Schema for Assets {
@@ -685,7 +693,10 @@ fn a_kind_change_moves_unknown_fields_to_extra_and_the_preview_says_so() {
     s.commit(&a, None, &p, Value::Null).unwrap();
     assert_eq!(kind(&s, "FT-1"), "bug");
     let f = fields(&s, "FT-1");
-    assert_eq!(f["extra"], json!({"estimate":5,"body":"long text"}));
+    assert_eq!(
+        f["extra"],
+        json!({"estimate":5,"body":"long text","status":"doing"})
+    );
     assert_eq!(f["status"], "new");
     assert_eq!(f["severity"], "high");
     assert_eq!(f["subject"], "x");
@@ -723,7 +734,8 @@ fn a_kind_change_moves_unknown_fields_to_extra_and_the_preview_says_so() {
         (json!(5), json!("long text"))
     );
     // the bug-only field made the same trip the other way
-    assert_eq!(f["extra"], json!({"severity":"high"}));
+    assert_eq!(f["extra"], json!({"severity":"high","status":"new"}));
+    assert_eq!(f["status"], "doing");
     assert_eq!(kind(&s, "FT-1"), "task");
 }
 
@@ -1050,4 +1062,318 @@ fn sensitive_fields_are_masked_for_mirrors_and_checked_like_their_inner_type() {
         )
         .unwrap_err();
     assert_eq!(e.problems[0].code, "invalid_argument");
+}
+
+fn tagged(s: &ItemStore<MemStore>, n: usize, tags: &[&str]) {
+    let ops: Vec<Value> = (0..n)
+        .map(|i| json!({"op":"create","kind":"task","fields":{"subject":format!("t{i}"),"tags":tags}}))
+        .collect();
+    run(s, "a", Value::Array(ops));
+}
+
+fn stale_close(s: &ItemStore<MemStore>) -> flynnos_items::Planned {
+    s.plan(
+        &actor("a"),
+        None,
+        &json!([{"op":"close","where":{"kinds":["task"],"filter":{"tags":{"contains":"stale"}}}}]),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_stale_where_does_not_close_an_item_that_stopped_matching() {
+    let s = mem();
+    tagged(&s, 2, &["stale"]);
+    let a = actor("a");
+    let plan = stale_close(&s);
+    assert_eq!(plan.effects.len(), 2);
+    // B untags FT-2 (a merge-safe change: the item's version moves, nothing it wants)
+    run(
+        &s,
+        "b",
+        json!([{"op":"untag","id":"FT-2","tags":["stale"]}]),
+    );
+    let e = s.commit(&a, None, &plan, Value::Null).unwrap_err();
+    assert_eq!(e.code, "conflict");
+    assert!(
+        e.problems
+            .iter()
+            .any(|p| p.path == "/ops/0/where" && p.message.contains("FT-2 no longer matches"))
+    );
+    assert!(s.read(|v, _| v.items.values().all(|i| i.closed.is_none())));
+    // planned again from the live state it closes only FT-1
+    let plan = stale_close(&s);
+    s.commit(&a, None, &plan, Value::Null).unwrap();
+    assert_eq!(
+        s.read(|v, _| v.items.values().filter(|i| i.closed.is_some()).count()),
+        1
+    );
+}
+
+#[test]
+fn a_stale_where_does_not_miss_an_item_that_started_matching() {
+    let s = mem();
+    tagged(&s, 1, &["stale"]);
+    tagged(&s, 1, &[]);
+    let plan = stale_close(&s);
+    run(&s, "b", json!([{"op":"tag","id":"FT-2","tags":["stale"]}]));
+    let e = s.commit(&actor("a"), None, &plan, Value::Null).unwrap_err();
+    assert_eq!(e.code, "conflict");
+    assert!(
+        e.problems
+            .iter()
+            .any(|p| p.message.contains("FT-2 now matches"))
+    );
+    assert!(s.read(|v, _| v.items.values().all(|i| i.closed.is_none())));
+}
+
+#[test]
+fn where_ops_get_no_merge_safe_tolerance() {
+    let s = mem();
+    tagged(&s, 2, &["stale"]);
+    let plan = stale_close(&s);
+    // an unrelated tag: the same items still match, but their versions moved
+    run(&s, "b", json!([{"op":"tag","id":"FT-1","tags":["other"]}]));
+    let e = s.commit(&actor("a"), None, &plan, Value::Null).unwrap_err();
+    assert_eq!(e.code, "conflict");
+    // while a single id with the same stale version is tolerated
+    s.plan(
+        &actor("a"),
+        None,
+        &json!([{"op":"close","id":"FT-1","expected_version":"v:1"}]),
+    )
+    .unwrap();
+    // and planning a where from a stale read is impossible: it reads live versions
+    assert!(
+        s.plan(
+            &actor("a"),
+            None,
+            &json!([{"op":"close","where":{"kinds":["task"]},"expected_version":"v:1"}])
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_where_on_other_items_state_is_rechecked_too() {
+    // has_children: another writer's create under an epic changes nothing on the epic
+    let s = mem();
+    run(
+        &s,
+        "a",
+        json!([
+            {"op":"create","kind":"epic","fields":{"subject":"e1"}},
+            {"op":"create","kind":"epic","fields":{"subject":"e2"}},
+        ]),
+    );
+    let w = json!([{"op":"close","where":{"kinds":["epic"],"filter":{"has_children":false}}}]);
+    let plan = s.plan(&actor("a"), None, &w).unwrap();
+    assert_eq!(plan.effects.len(), 2);
+    run(
+        &s,
+        "b",
+        json!([{"op":"create","kind":"task","parent":"FT-2","fields":{"subject":"kid"}}]),
+    );
+    assert_eq!(
+        version(&s, "FT-2"),
+        1,
+        "the parent's own version did not move"
+    );
+    assert_eq!(
+        s.commit(&actor("a"), None, &plan, Value::Null)
+            .unwrap_err()
+            .code,
+        "conflict"
+    );
+
+    // blocked: a link on another item's stream
+    let s = mem();
+    tagged(&s, 3, &[]);
+    let w = json!([{"op":"close","where":{"kinds":["task"],"filter":{"blocked":false}}}]);
+    let plan = s.plan(&actor("a"), None, &w).unwrap();
+    assert_eq!(plan.effects.len(), 3);
+    run(
+        &s,
+        "b",
+        json!([{"op":"link","from":"FT-3","type":"blocks","to":"FT-2"}]),
+    );
+    assert_eq!(version(&s, "FT-2"), 1);
+    assert_eq!(
+        s.commit(&actor("a"), None, &plan, Value::Null)
+            .unwrap_err()
+            .code,
+        "conflict"
+    );
+
+    // claimed: a lease changes no version either
+    let s = mem();
+    tagged(&s, 2, &[]);
+    let w =
+        json!([{"op":"tag","where":{"kinds":["task"],"filter":{"claimed":false}},"tags":["x"]}]);
+    let plan = s.plan(&actor("a"), None, &w).unwrap();
+    s.claim(&actor("b"), &[2], 60_000, None, Value::Null)
+        .unwrap();
+    let e = s.commit(&actor("a"), None, &plan, Value::Null).unwrap_err();
+    assert_eq!(e.code, "conflict");
+}
+
+#[test]
+fn sensitive_values_are_masked_in_previews_and_never_filterable() {
+    let s = mem();
+    let a = actor("a");
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"create","kind":"asset","fields":{"name":"gen","serial":"SECRET-1"}}]),
+        )
+        .unwrap();
+    assert_eq!(
+        p.preview[0]["fields"]["serial"],
+        flynnos_items::schema::MASK
+    );
+    assert!(
+        !serde_json::to_string(&p.preview)
+            .unwrap()
+            .contains("SECRET")
+    );
+    s.commit(&a, None, &p, Value::Null).unwrap();
+    let p = s
+        .plan(&a, None, &json!([{"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"SECRET-2"}}]))
+        .unwrap();
+    let text = serde_json::to_string(&p.preview).unwrap();
+    assert!(!text.contains("SECRET") && text.contains(flynnos_items::schema::MASK));
+    // a where may not filter on it, nor find it by text
+    let e = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"tag","where":{"filter":{"serial":"SECRET-1"}},"tags":["x"]}]),
+        )
+        .unwrap_err();
+    assert_eq!(e.problems[0].code, "not_permitted");
+    let e = s
+        .plan(&a, None, &json!([{"op":"close","where":{"text":"SECRET"}}]))
+        .unwrap_err();
+    assert_eq!(e.problems[0].code, "not_found");
+}
+
+#[test]
+fn a_kind_change_never_moves_a_sensitive_value_into_plain_extra() {
+    let s = mem();
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"asset","fields":{"name":"gen","serial":"SECRET-1"}}]),
+    );
+    let a = actor("a");
+    let e = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"update","id":"AS-1","expected_version":"v:1","set":{"kind":"device"}}]),
+        )
+        .unwrap_err();
+    assert_eq!(e.problems[0].code, "invalid_argument");
+    assert!(e.problems[0].message.contains("serial is sensitive"));
+    assert!(
+        e.problems[0]
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("unset serial")
+    );
+    // erase it first (its old value is masked in the preview), then the change goes through
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"update","id":"AS-1","expected_version":"v:1","unset":["serial"]}]),
+        )
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&p.preview)
+            .unwrap()
+            .contains("SECRET")
+    );
+    s.commit(&a, None, &p, Value::Null).unwrap();
+    run(
+        &s,
+        "a",
+        json!([{"op":"update","id":"AS-1","expected_version":"v:2","set":{"kind":"device"}}]),
+    );
+    assert_eq!(kind(&s, "AS-1"), "device");
+}
+
+#[test]
+fn a_kind_change_keeps_the_old_status_in_extra_and_restores_it_on_the_way_back() {
+    let s = mem();
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"bug","fields":{"subject":"x","status":"fixing"}}]),
+    );
+    run(
+        &s,
+        "a",
+        json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"kind":"task"}}]),
+    );
+    let f = fields(&s, "FT-1");
+    assert_eq!(f["status"], "todo");
+    assert_eq!(f["extra"]["status"], "fixing");
+    let a = actor("a");
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"update","id":"FT-1","expected_version":"v:2","set":{"kind":"bug"}}]),
+        )
+        .unwrap();
+    assert_eq!(p.preview[0]["status"], json!({"from":"todo","to":"fixing"}));
+    s.commit(&a, None, &p, Value::Null).unwrap();
+    let f = fields(&s, "FT-1");
+    assert_eq!(f["status"], "fixing");
+    // what it held in between is kept the same way, so the trip is symmetric
+    assert_eq!(f["extra"]["status"], "todo");
+    // a status valid in both kinds is left alone and nothing is stashed
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"y","status":"done"}}]),
+    );
+    run(
+        &s,
+        "a",
+        json!([{"op":"update","id":"FT-2","expected_version":"v:1","set":{"kind":"epic"}}]),
+    );
+    assert_eq!(fields(&s, "FT-2")["status"], "done");
+    assert!(!fields(&s, "FT-2").contains_key("extra"));
+}
+
+#[test]
+fn commit_checked_refuses_an_id_of_the_wrong_prefix_for_its_kind() {
+    use flynnos_items::rec::WriteRec;
+    let s = mem();
+    let id = flynnos_items::ids::make_id("AS", 1).unwrap();
+    let rec = WriteRec::Create {
+        id,
+        kind: "task".into(),
+        fields: serde_json::Map::new(),
+        parent: None,
+        links: vec![],
+    };
+    let r = s.commit_checked(
+        &actor("a"),
+        1,
+        &[rec],
+        |_| Ok::<(), ()>(()),
+        |_, _| json!({}),
+    );
+    match r {
+        Err(flynnos_items::store::CommitErr::Failed(f)) => {
+            assert!(f.message.contains("not an id of kind task"))
+        }
+        other => panic!("expected a refusal, got {:?}", other.map(|c| c.no)),
+    }
+    assert!(s.read(|v, _| v.items.is_empty()));
 }

@@ -104,6 +104,22 @@ pub enum Ref {
 pub struct SrcOp {
     pub src: String,
     pub op: Op,
+    /// The `where` this op was expanded from, kept so apply can run it again.
+    pub bound: Option<std::sync::Arc<Bound>>,
+}
+
+/// The ops one `targets` or `where` expanded to (source pointer and op
+/// object each), and the `where` they came from.
+type Expanded = (Vec<(String, Value)>, Option<std::sync::Arc<Bound>>);
+
+/// A `where` as the plan resolved it: the selector and what it picked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bound {
+    /// where the op sits in the request, e.g. `/ops/2`
+    pub at: String,
+    pub w: Where,
+    /// every item it picked, with the version it was read at
+    pub picked: Vec<(u64, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -419,7 +435,7 @@ impl<'a> Parser<'a> {
         o: &serde_json::Map<String, Value>,
         name: &str,
         path: &str,
-    ) -> Option<Vec<(String, Value)>> {
+    ) -> Option<Expanded> {
         let (has_id, has_t, has_w) = (
             o.contains_key("id"),
             o.contains_key("targets"),
@@ -450,6 +466,7 @@ impl<'a> Parser<'a> {
             return None;
         }
         let n0 = self.problems.len();
+        let mut bound_w: Option<(Where, Vec<(u64, u32)>)> = None;
         let mut picked: Vec<(u64, String, String, String)> = Vec::new(); // id, key shown, version, src
         if has_t {
             let Some(t) = o["targets"].as_object().filter(|t| !t.is_empty()) else {
@@ -526,10 +543,11 @@ impl<'a> Parser<'a> {
                 );
                 return None;
             }
-            for (k, (id, ver)) in hits.into_iter().enumerate() {
+            for (k, (id, ver)) in hits.iter().copied().enumerate() {
                 let shown = crate::ids::display(id);
                 picked.push((id, shown, format!("v:{ver}"), format!("{path}/where/{k}")));
             }
+            bound_w = Some((w, hits));
         }
         if picked.len() > MAX_TARGETS {
             self.problems.push(
@@ -552,7 +570,14 @@ impl<'a> Parser<'a> {
         for k in ["targets", "where", "all"] {
             base.remove(k);
         }
-        Some(
+        let bound = bound_w.map(|(w, hits)| {
+            std::sync::Arc::new(Bound {
+                at: path.to_owned(),
+                w,
+                picked: hits,
+            })
+        });
+        Some((
             picked
                 .into_iter()
                 .map(|(_, key, ver, src)| {
@@ -562,7 +587,8 @@ impl<'a> Parser<'a> {
                     (src, Value::Object(inst))
                 })
                 .collect(),
-        )
+            bound,
+        ))
     }
 
     fn parse_op(&mut self, v: &Value, path: &str) -> Option<Op> {
@@ -1014,7 +1040,11 @@ fn parse_ops_scoped(
                 }
                 let sp = format!("{path}/values/{k}");
                 if let Some(op) = p.parse_op(&inst, &sp) {
-                    out.push(SrcOp { src: sp, op });
+                    out.push(SrcOp {
+                        src: sp,
+                        op,
+                        bound: None,
+                    });
                 }
             }
         } else if let Some(o) = e.as_object().filter(|o| {
@@ -1024,16 +1054,25 @@ fn parse_ops_scoped(
                 && (o.contains_key("targets") || o.contains_key("where"))
         }) {
             let name = o["op"].as_str().unwrap_or("").to_owned();
-            for (src, inst) in p.expand_bulk(o, &name, &path).unwrap_or_default() {
+            let (insts, bound) = p.expand_bulk(o, &name, &path).unwrap_or_default();
+            for (src, inst) in insts {
                 if let Some(op) = p.parse_op(&inst, &src) {
-                    out.push(SrcOp { src, op });
+                    out.push(SrcOp {
+                        src,
+                        op,
+                        bound: bound.clone(),
+                    });
                 }
                 if out.len() > MAX_OPS {
                     break;
                 }
             }
         } else if let Some(op) = p.parse_op(e, &path) {
-            out.push(SrcOp { src: path, op });
+            out.push(SrcOp {
+                src: path,
+                op,
+                bound: None,
+            });
         }
         if out.len() > MAX_OPS {
             p.bad(
@@ -1093,6 +1132,9 @@ struct Sim<'a> {
     /// Skip the legacy claim gate: the shared engine checks holds itself.
     ungated: bool,
     r: Refused,
+    /// the op being run came from a `where`: no merge-safe tolerance, because
+    /// the set it was picked from is only as fresh as its versions
+    strict: bool,
 }
 
 /// An item created earlier in the batch (not in the view yet).
@@ -1458,7 +1500,8 @@ impl<'a> Sim<'a> {
         // change since it commutes (tags, links) and none touched a pointer
         // this op wants. The plan then relies on the version the caller
         // saw, so a later such change does not disturb the apply either.
-        if !newer.is_empty()
+        if !self.strict
+            && !newer.is_empty()
             && newer.iter().all(|h| h.ev.merge_safe())
             && !overlaps(&changed, &wanted)
         {
@@ -1555,6 +1598,7 @@ impl<'a> Sim<'a> {
     fn run(&mut self, ops: &[SrcOp]) {
         for (i, so) in ops.iter().enumerate() {
             let path = so.src.as_str();
+            self.strict = so.bound.is_some();
             match &so.op {
                 Op::Create {
                     kind,
@@ -1759,7 +1803,7 @@ impl<'a> Sim<'a> {
         self.preview.push(json!({
             "i": i, "op": "create", "at": path, "kind": kind, "handle": handle,
             "parent": ptgt.map(|t| self.name_t(t)),
-            "fields": Value::Object(fields.clone()),
+            "fields": Value::Object(crate::schema::mask_fields(&ks, fields, false)),
             "id": "assigned at apply"
         }));
     }
@@ -1792,6 +1836,7 @@ impl<'a> Sim<'a> {
         let Some(mut ks) = self.schema.kind(&it.kind).cloned() else {
             return;
         };
+        let old_ks = ks.clone();
         let mut base = it.fields.clone();
         let mut kc: Option<KindPlan> = None;
         match &kind_val {
@@ -1864,18 +1909,30 @@ impl<'a> Sim<'a> {
         if self.r.problems.len() > n0 {
             return;
         }
+        // a sensitive value never shows in a preview, whichever kind has it
+        let shown = |k: &str, v: &Value| -> Value {
+            let hide = [&old_ks, &ks].iter().any(|s| {
+                s.field(k)
+                    .is_some_and(|f| crate::schema::is_sensitive(&f.ty))
+            });
+            if hide {
+                json!(crate::schema::MASK)
+            } else {
+                v.clone()
+            }
+        };
         let mut changes = Vec::new();
         let mut eff_set = FieldMap::new();
         for (k, v) in &merged {
             if it.fields.get(k) != Some(v) {
-                changes.push(json!({"field": k, "from": it.fields.get(k).cloned().unwrap_or(Value::Null), "to": v}));
+                changes.push(json!({"field": k, "from": it.fields.get(k).map_or(Value::Null, |x| shown(k, x)), "to": shown(k, v)}));
                 eff_set.insert(k.clone(), v.clone());
             }
         }
         let mut eff_unset = Vec::new();
         for (k, v) in &it.fields {
             if !merged.contains_key(k) {
-                changes.push(json!({"field": k, "from": v, "to": Value::Null}));
+                changes.push(json!({"field": k, "from": shown(k, v), "to": Value::Null}));
                 eff_unset.push(k.clone());
             }
         }
@@ -2010,6 +2067,7 @@ impl<'a> Sim<'a> {
             .cloned()
             .unwrap_or_default();
         let mut status = None;
+        let mut sensitive_stuck: Vec<String> = Vec::new();
         for (k, v) in &it.fields {
             if k == "extra" {
                 continue;
@@ -2019,15 +2077,28 @@ impl<'a> Sim<'a> {
                     fields.insert(k.clone(), v.clone());
                 }
                 Some(spec) if k == "status" => {
-                    // an old status the new kind does not have: its first one
-                    let mapped = v
-                        .as_str()
-                        .and_then(|s| self.schema.map_status(old, &new, s))
-                        .filter(|m| check_value(spec, &Value::String(m.clone()), path).is_empty());
+                    // The old status does not fit. Prefer the status the item
+                    // held under this kind before (kept in extra.status), else
+                    // the kind's mapping (its first status). The old value
+                    // stays in extra.status so a change back can restore it.
+                    let prior = extra
+                        .get("status")
+                        .filter(|x| check_value(spec, x, path).is_empty())
+                        .cloned();
+                    let mapped = prior.or_else(|| {
+                        v.as_str()
+                            .and_then(|s| self.schema.map_status(old, &new, s))
+                            .map(Value::String)
+                            .filter(|m| check_value(spec, m, path).is_empty())
+                    });
                     match mapped {
                         Some(m) => {
-                            status = Some((v.as_str().unwrap_or("").to_owned(), m.clone()));
-                            fields.insert(k.clone(), Value::String(m));
+                            status = Some((
+                                v.as_str().unwrap_or("").to_owned(),
+                                m.as_str().unwrap_or("").to_owned(),
+                            ));
+                            fields.insert(k.clone(), m);
+                            extra.insert("status".into(), v.clone());
                         }
                         None => {
                             moved.insert(k.clone(), v.clone());
@@ -2037,10 +2108,36 @@ impl<'a> Sim<'a> {
                 }
                 // not a field of the new kind, or a value that does not fit it
                 _ => {
+                    // extra is plain: a sensitive value must not land in it
+                    if old
+                        .field(k)
+                        .is_some_and(|f| crate::schema::is_sensitive(&f.ty))
+                    {
+                        sensitive_stuck.push(k.clone());
+                        continue;
+                    }
                     moved.insert(k.clone(), v.clone());
                     extra.insert(k.clone(), v.clone());
                 }
             }
+        }
+        for k in &sensitive_stuck {
+            self.errp(
+                Problem::new(
+                    at.clone(),
+                    "invalid_argument",
+                    format!(
+                        "{k} is sensitive and a {} has no place for it; the change would move it into extra, which is not masked",
+                        new.name
+                    ),
+                )
+                .fix(format!(
+                    "unset {k} in a separate update first (this erases it), or keep a kind that has {k}"
+                )),
+            );
+        }
+        if !sensitive_stuck.is_empty() {
+            return None;
         }
         let mut restored = Vec::new();
         for (k, v) in extra.clone() {
@@ -2610,6 +2707,80 @@ fn bulk_rows(schema: &dyn Schema, ops: &[SrcOp]) -> Vec<Value> {
         .collect()
 }
 
+/// Does any op in `ops` carry a `where`? Only then does parsing need the
+/// live state (and so the store lock).
+pub fn needs_view(ops: &Value) -> bool {
+    ops.as_array().is_some_and(|a| {
+        a.iter()
+            .any(|o| o.as_object().is_some_and(|o| o.contains_key("where")))
+    })
+}
+
+/// Run every `where` of `ops` again against the live `view`. A plan names
+/// the items a `where` picked; if the live state would pick other items now
+/// (one no longer matches, another newly does, whether through its own
+/// fields or through other items' links, children and claims), the plan is
+/// stale and nothing may be written.
+pub fn recheck_bound(view: &View, now: i64, ops: &[SrcOp]) -> Result<(), Refused> {
+    let mut seen: Vec<&std::sync::Arc<Bound>> = Vec::new();
+    let mut r = Refused::default();
+    for so in ops {
+        let Some(b) = &so.bound else { continue };
+        if seen.iter().any(|x| std::sync::Arc::ptr_eq(x, b)) {
+            continue;
+        }
+        seen.push(b);
+        let live = b.w.select(view, now);
+        let picked: BTreeMap<u64, u32> = b.picked.iter().copied().collect();
+        let mut stale: Vec<(u64, u32, u32, &str)> = Vec::new();
+        for (id, v0) in &picked {
+            if !live.iter().any(|(l, _)| l == id) {
+                let cur = view.items.get(id).map_or(0, |i| i.version);
+                stale.push((*id, *v0, cur, "no longer matches"));
+            }
+        }
+        for (id, ver) in &live {
+            if !picked.contains_key(id) {
+                stale.push((*id, 0, *ver, "now matches and was not in the plan"));
+            }
+        }
+        for (id, expected, current, why) in stale {
+            let last = view
+                .items
+                .get(&id)
+                .and_then(|i| i.history.last())
+                .map(|h| json!({"agent": h.meta.agent, "session": h.meta.session, "t": h.meta.t, "receipt": format!("rc-{}", h.meta.rc)}))
+                .unwrap_or(Value::Null);
+            r.problems.push(
+                Problem::new(
+                    format!("{}/where", b.at),
+                    "conflict",
+                    format!(
+                        "{} {why} since the plan was made; nothing was written",
+                        crate::ids::display(id)
+                    ),
+                )
+                .fix("plan again: the where picks its items when the plan is made"),
+            );
+            r.conflicts.push(Conflict {
+                id,
+                path: format!("{}/where", b.at),
+                expected,
+                current,
+                changed_by: last,
+                changed: vec!["/where".into()],
+                wanted: vec![],
+            });
+        }
+    }
+    if r.problems.is_empty() {
+        Ok(())
+    } else {
+        r.lead = Some("conflict");
+        Err(r)
+    }
+}
+
 /// Plan a batch against `view`. Changes nothing.
 pub fn plan(
     schema: &dyn Schema,
@@ -2684,6 +2855,7 @@ fn plan_inner(
         counts: BTreeMap::new(),
         ungated,
         r: Refused::default(),
+        strict: false,
     };
     s.run(&ops);
     if !s.r.problems.is_empty() {
@@ -2892,5 +3064,17 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.len(), 2);
+    }
+
+    #[test]
+    fn only_a_where_needs_the_live_state_to_parse() {
+        assert!(needs_view(&json!([{"op":"close","where":{}}])));
+        assert!(!needs_view(
+            &json!([{"op":"close","targets":{"FT-1":"v:1"}}])
+        ));
+        assert!(!needs_view(
+            &json!([{"op":"create","kind":"task","fields":{}}])
+        ));
+        assert!(!needs_view(&json!("nope")));
     }
 }
