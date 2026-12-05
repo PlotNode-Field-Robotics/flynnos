@@ -37,6 +37,10 @@ on:
       soak_seconds:
         description: Seconds the soak twin runs
         default: "120"
+      simulate_failure:
+        description: Fail the build job on purpose, to prove that a red run files its issue
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -64,6 +68,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Simulated failure (self-test of the issue path)
+        if: inputs.simulate_failure
+        run: |
+          echo "::error::simulate_failure was set"
+          exit 1
 
       - name: Build in the pinned bookworm container
         run: |
