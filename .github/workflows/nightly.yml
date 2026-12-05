@@ -12,6 +12,8 @@
 name: nightly
 
 on:
+  push:
+    branches: [stage0-setup] # TEMPORARY: proves the workflow on the PR branch; removed before merge
   schedule:
     - cron: "41 4 * * *"
   workflow_dispatch:

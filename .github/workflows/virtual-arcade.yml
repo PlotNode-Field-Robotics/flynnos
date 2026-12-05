@@ -28,6 +28,8 @@
 name: virtual-arcade
 
 on:
+  push:
+    branches: [stage0-setup] # TEMPORARY: proves the workflow on the PR branch; removed before merge
   schedule:
     - cron: "23 3 * * *"
   workflow_dispatch:
