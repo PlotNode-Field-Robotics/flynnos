@@ -1,0 +1,185 @@
+//! Headless render path: the view-model drawn into ratatui's TestBackend,
+//! compared with checked-in snapshots. No GPU needed.
+//!
+//! To update the snapshots after an intended change:
+//! `UPDATE_SNAPSHOTS=1 cargo test -p flynnos-ui-tui`.
+
+use std::path::PathBuf;
+
+use flynnos_ui_core::{
+    BootCheck, CheckState, Event, GriddStatus, KeyPress, KeySeq, Model, Role, Theme,
+};
+use flynnos_ui_tui::{RenderInfo, buffer_text, color, render};
+use ratatui_core::backend::TestBackend;
+use ratatui_core::buffer::Buffer;
+use ratatui_core::terminal::Terminal;
+
+fn draw(m: &Model) -> (Buffer, RenderInfo) {
+    let vm = m.view();
+    let theme = Theme::field_kit();
+    let mut term = Terminal::new(TestBackend::new(vm.cols, vm.rows)).unwrap();
+    let mut info = RenderInfo::default();
+    term.draw(|f| info = render(&vm, &theme, f.buffer_mut()))
+        .unwrap();
+    (term.backend().buffer().clone(), info)
+}
+
+fn snapshot(name: &str, buf: &Buffer) {
+    let text = buffer_text(buf).join("\n") + "\n";
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/snapshots")
+        .join(format!("{name}.txt"));
+    if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&path)
+        .unwrap_or_else(|_| panic!("missing snapshot {path:?}; run with UPDATE_SNAPSHOTS=1"));
+    if want != text {
+        panic!(
+            "snapshot {name} differs.\n--- want\n{want}\n--- got\n{text}\nRun with UPDATE_SNAPSHOTS=1 if the change is intended."
+        );
+    }
+}
+
+fn keys(m: &mut Model, seq: &str) {
+    for k in KeySeq::parse(seq).unwrap().keys() {
+        m.update(Event::Key(*k));
+    }
+}
+
+fn boot_model(cols: u16, rows: u16) -> Model {
+    let mut m = Model::new();
+    m.update(Event::Resize { cols, rows });
+    for (id, label, detail, state) in [
+        ("ui", "ui core", "22 actions", CheckState::Ok),
+        ("theme", "theme · field kit", "apca ok", CheckState::Ok),
+        ("font", "font · IBM Plex Mono", "14 pt", CheckState::Ok),
+        ("gridd", "gridd", "connecting", CheckState::Pending),
+    ] {
+        m.update(Event::BootCheck(BootCheck {
+            id: id.into(),
+            label: label.into(),
+            detail: detail.into(),
+            state,
+        }));
+    }
+    m
+}
+
+fn main_model(cols: u16, rows: u16) -> Model {
+    let mut m = boot_model(cols, rows);
+    m.update(Event::Key(KeyPress::parse("esc").unwrap()));
+    m.update(Event::Gridd(GriddStatus::NotConnected));
+    m.update(Event::Clock("14:22 MST".into()));
+    m
+}
+
+#[test]
+fn main_view_skeleton_160x45() {
+    let (buf, _) = draw(&main_model(160, 45));
+    snapshot("main_160x45", &buf);
+}
+
+#[test]
+fn main_view_skeleton_100x30() {
+    let (buf, _) = draw(&main_model(100, 30));
+    snapshot("main_100x30", &buf);
+}
+
+#[test]
+fn main_view_narrow_80x24_stacks() {
+    let (buf, _) = draw(&main_model(80, 24));
+    snapshot("main_80x24", &buf);
+}
+
+#[test]
+fn load_screen_120x36() {
+    let (buf, info) = draw(&boot_model(120, 36));
+    snapshot("boot_120x36", &buf);
+    assert_eq!(info.glow.len(), 2, "the art and the tagline glow");
+    let art = info.glow[0];
+    assert_eq!((art.width, art.height), (63, 6));
+    let lit = buf.cell((art.x, art.y)).unwrap();
+    assert_eq!(lit.symbol(), "█");
+    assert_eq!(lit.fg, color(&Theme::field_kit(), Role::Accent));
+}
+
+#[test]
+fn load_screen_small_falls_back_to_plain_title() {
+    let (buf, info) = draw(&boot_model(50, 16));
+    let text = buffer_text(&buf).join("\n");
+    assert!(text.contains("FLYNN OS"));
+    assert!(text.contains("E N T E R   T H E   G R I D"));
+    assert_eq!(info.glow[0].height, 1);
+}
+
+#[test]
+fn focused_panel_is_heavy_and_cyan() {
+    let m = main_model(160, 45);
+    let (buf, _) = draw(&m);
+    let theme = Theme::field_kit();
+    let rects = m.panel_rects();
+    for (p, r) in rects {
+        let corner = buf.cell((r.x, r.y)).unwrap();
+        if p == m.focus() {
+            assert_eq!(corner.symbol(), "┏", "{p:?}");
+            assert_eq!(corner.fg, color(&theme, Role::LineFocus));
+        } else {
+            assert_eq!(corner.symbol(), "┌", "{p:?}");
+            assert_eq!(corner.fg, color(&theme, Role::Line));
+        }
+    }
+}
+
+#[test]
+fn status_bar_shows_registry_hints() {
+    let m = main_model(160, 45);
+    let (buf, _) = draw(&m);
+    let last = buffer_text(&buf).pop().unwrap();
+    assert!(last.starts_with(" NORMAL "));
+    for h in m.registry().footer() {
+        assert!(
+            last.contains(&format!("{} {}", h.keys, h.label)),
+            "{last:?} lacks {}",
+            h.label
+        );
+    }
+}
+
+#[test]
+fn overlays_draw() {
+    let mut m = main_model(120, 36);
+    keys(&mut m, "cmd-k");
+    for c in "zoom".chars() {
+        m.update(Event::Key(KeyPress::ch(c)));
+    }
+    let (buf, _) = draw(&m);
+    snapshot("palette_120x36", &buf);
+
+    let mut m = main_model(120, 36);
+    keys(&mut m, "space");
+    let text = buffer_text(&draw(&m).0).join("\n");
+    assert!(text.contains("Command palette"));
+
+    let mut m = main_model(120, 36);
+    keys(&mut m, "f");
+    let (buf, _) = draw(&m);
+    snapshot("hints_120x36", &buf);
+}
+
+#[test]
+fn every_size_renders_without_panicking() {
+    for cols in [0u16, 1, 2, 5, 10, 33, 64, 99, 100, 101, 200, 300] {
+        for rows in [0u16, 1, 2, 3, 5, 8, 12, 16, 24, 60] {
+            let mut m = main_model(cols, rows);
+            draw(&m);
+            for seq in ["cmd-k", "esc", "?", "esc", "cmd-`", "esc", "f"] {
+                keys(&mut m, seq);
+                draw(&m);
+            }
+            draw(&boot_model(cols, rows));
+        }
+    }
+}

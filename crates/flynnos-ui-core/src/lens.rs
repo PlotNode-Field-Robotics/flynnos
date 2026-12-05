@@ -1,0 +1,120 @@
+//! Lenses are UI plugins. A lens registers its screens, actions and keys
+//! into the one registry and fills panels with view-model bodies. Leaving a
+//! lens out leaves no trace.
+
+use crate::actions::{Action, ActionId, Registry, RegistryError};
+use crate::layout::PanelId;
+use crate::view::Body;
+
+/// A screen a lens offers (for the palette, the Index lens and GEM).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenSpec {
+    pub id: String,
+    pub title: String,
+    pub lens: &'static str,
+}
+
+/// What a lens's action asks the core to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LensOutcome {
+    /// Show a message (also logged in `:messages`).
+    Message(String),
+    /// Nothing visible.
+    None,
+}
+
+/// A UI plugin.
+pub trait Lens {
+    /// The lens id; every action it registers must start with `id.`.
+    fn id(&self) -> &'static str;
+
+    /// Registers screens and actions.
+    fn register(&self, r: &mut Registrar<'_>) -> Result<(), RegistryError>;
+
+    /// The body for a panel this lens fills, if any.
+    fn panel_body(&self, _panel: PanelId) -> Option<Body> {
+        None
+    }
+
+    /// Runs one of this lens's actions.
+    fn run(&mut self, _action: &ActionId) -> LensOutcome {
+        LensOutcome::None
+    }
+}
+
+/// Handed to [`Lens::register`]: it keeps the lens inside its namespace.
+pub struct Registrar<'a> {
+    lens: &'static str,
+    registry: &'a mut Registry,
+    screens: &'a mut Vec<ScreenSpec>,
+}
+
+impl<'a> Registrar<'a> {
+    pub(crate) fn new(
+        lens: &'static str,
+        registry: &'a mut Registry,
+        screens: &'a mut Vec<ScreenSpec>,
+    ) -> Self {
+        Registrar {
+            lens,
+            registry,
+            screens,
+        }
+    }
+
+    /// Registers an action; its id must be `<lens>.<name>`.
+    pub fn action(&mut self, action: Action) -> Result<(), RegistryError> {
+        if action.id.owner() != self.lens || !action.id.as_str().contains('.') {
+            return Err(RegistryError::WrongNamespace {
+                lens: self.lens.to_string(),
+                id: action.id,
+            });
+        }
+        self.registry.register(action)
+    }
+
+    /// Registers a screen.
+    pub fn screen(&mut self, id: &str, title: &str) {
+        self.screens.push(ScreenSpec {
+            id: format!("{}.{id}", self.lens),
+            title: title.to_string(),
+            lens: self.lens,
+        });
+    }
+}
+
+/// A stub lens that proves the plumbing: one screen, one action, one panel
+/// body. Not installed by the shells.
+#[derive(Debug, Default)]
+pub struct StubLens {
+    pub pings: u32,
+}
+
+impl Lens for StubLens {
+    fn id(&self) -> &'static str {
+        "stub"
+    }
+
+    fn register(&self, r: &mut Registrar<'_>) -> Result<(), RegistryError> {
+        r.screen("hello", "Stub screen");
+        r.action(
+            Action::new("stub.ping", "Ping the stub lens")
+                .key("space s")
+                .gem("stub/1/ping"),
+        )
+    }
+
+    fn panel_body(&self, panel: PanelId) -> Option<Body> {
+        (panel == PanelId::TICKETS)
+            .then(|| Body::Empty(format!("stub lens · {} pings", self.pings)))
+    }
+
+    fn run(&mut self, action: &ActionId) -> LensOutcome {
+        if action.as_str() == "stub.ping" {
+            self.pings += 1;
+            LensOutcome::Message("stub: pong".to_string())
+        } else {
+            LensOutcome::None
+        }
+    }
+}

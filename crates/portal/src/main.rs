@@ -1,0 +1,473 @@
+//! PORTAL: the FlynnOS Mac shell. A native GPU window that draws the
+//! ratatui grid from `flynnos-ui-tui` (screens written once) with
+//! IBM Plex Mono, driven by `flynnos-ui-core` (event -> update -> view).
+//!
+//! ```text
+//! portal                         open the window
+//! portal --screenshot out.ppm    render one frame off-screen and exit
+//!        [--size 1440x900] [--scale 2] [--screen boot|main] [--keys "f"]
+//! ```
+//!
+//! The renderer is our own small wgpu cell renderer (see `gpu.rs`): the
+//! ratatui-wgpu crate pulls rustybuzz and ttf-parser, which carry RustSec
+//! "unmaintained" advisories that `cargo deny` refuses.
+
+mod glyphs;
+mod gpu;
+mod keys;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use flynnos_ui_core::theme::apca_lc;
+use flynnos_ui_core::{
+    BootCheck, CheckState, Effect, Event, GriddStatus, KeySeq, Model, Role, ScreenVm, Theme,
+};
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::Rect;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::ModifiersState;
+use winit::window::{Window, WindowId};
+
+use crate::glyphs::Glyphs;
+use crate::gpu::{Renderer, build_frame};
+
+/// The home zone (F-013) until the config file (F-017) carries it.
+const DEFAULT_ZONE: &str = "America/Phoenix";
+
+fn clock_text() -> String {
+    let name = std::env::var("FLYNNOS_TIME_ZONE").unwrap_or_else(|_| DEFAULT_ZONE.to_string());
+    let tz = jiff::tz::TimeZone::get(&name).unwrap_or(jiff::tz::TimeZone::UTC);
+    jiff::Timestamp::now()
+        .to_zoned_datetime(tz)
+        .strftime("%H:%M %Z")
+        .to_string()
+}
+
+/// The shell's own load-screen checks: honest lines about what is wired.
+fn boot_checks(model: &mut Model, theme: &Theme, glyphs: &Glyphs, gpu: &str) {
+    let lc = apca_lc(theme.color(Role::Text), theme.color(Role::Bg)).abs();
+    let fallbacks = glyphs.fallback_count();
+    let checks = [
+        (
+            "ui",
+            "ui core".to_string(),
+            format!("{} actions", model.registry().len()),
+            CheckState::Ok,
+        ),
+        (
+            "theme",
+            format!("theme · {}", theme.name.to_lowercase()),
+            format!("text Lc {lc:.0}"),
+            CheckState::Ok,
+        ),
+        (
+            "font",
+            "font · IBM Plex Mono".to_string(),
+            format!("{fallbacks} fallback fonts"),
+            CheckState::Ok,
+        ),
+        ("gpu", "gpu".to_string(), gpu.to_lowercase(), CheckState::Ok),
+        (
+            "gridd",
+            "gridd".to_string(),
+            "not wired yet".to_string(),
+            CheckState::Skipped,
+        ),
+    ];
+    for (id, label, detail, state) in checks {
+        model.update(Event::BootCheck(BootCheck {
+            id: id.into(),
+            label,
+            detail,
+            state,
+        }));
+    }
+    model.update(Event::Gridd(GriddStatus::NotConnected));
+    model.update(Event::Clock(clock_text()));
+}
+
+/// Fits the grid to a pixel size: (cols, rows, origin offset).
+fn fit(size: [u32; 2], glyphs: &Glyphs) -> (u16, u16, [f32; 2]) {
+    let c = glyphs.cell;
+    let cols = ((size[0] as f32 / c.w).floor() as u32).min(u32::from(u16::MAX)) as u16;
+    let rows = ((size[1] as f32 / c.h).floor() as u32).min(u32::from(u16::MAX)) as u16;
+    let ox = ((size[0] as f32 - f32::from(cols) * c.w) / 2.0).floor();
+    let oy = ((size[1] as f32 - f32::from(rows) * c.h) / 2.0).floor();
+    (cols, rows, [ox, oy])
+}
+
+/// Draws the model into a buffer and builds the GPU frame.
+fn compose(
+    model: &mut Model,
+    theme: &Theme,
+    glyphs: &mut Glyphs,
+    size: [u32; 2],
+    scale: f32,
+) -> gpu::Frame {
+    let px = f32::from(model.text_size_pt()) * scale;
+    glyphs.set_px(px);
+    let (cols, rows, origin) = fit(size, glyphs);
+    model.update(Event::Resize { cols, rows });
+    // A new text size can change the grid; settle once more.
+    glyphs.set_px(f32::from(model.text_size_pt()) * scale);
+    let vm = model.view();
+    let mut buf = Buffer::empty(Rect::new(0, 0, vm.cols, vm.rows));
+    let info = flynnos_ui_tui::render(&vm, theme, &mut buf);
+    let bg = match vm.screen {
+        ScreenVm::Boot(_) => Role::BootBg,
+        ScreenVm::Main(_) => Role::Bg,
+    };
+    glyphs.reset = false;
+    let frame = build_frame(&buf, &info, theme, bg, glyphs, origin);
+    if glyphs.reset {
+        // The atlas filled and was cleared mid-frame: build again.
+        glyphs.reset = false;
+        return build_frame(&buf, &info, theme, bg, glyphs, origin);
+    }
+    frame
+}
+
+struct Gpu {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    renderer: Renderer,
+}
+
+struct App {
+    model: Model,
+    theme: Theme,
+    glyphs: Glyphs,
+    gpu: Option<Gpu>,
+    mods: ModifiersState,
+    started: Instant,
+    last_clock: Instant,
+}
+
+impl App {
+    fn new() -> App {
+        App {
+            model: Model::new(),
+            theme: Theme::field_kit(),
+            glyphs: Glyphs::new(28.0),
+            gpu: None,
+            mods: ModifiersState::empty(),
+            started: Instant::now(),
+            last_clock: Instant::now(),
+        }
+    }
+
+    fn init_gpu(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let attrs = Window::default_attributes()
+            .with_title("PORTAL · FlynnOS")
+            .with_inner_size(LogicalSize::new(1440.0, 900.0))
+            .with_min_inner_size(LogicalSize::new(480.0, 320.0));
+        let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
+            Box::new(event_loop.owned_display_handle()),
+        ));
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| e.to_string())?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| e.to_string())?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .map_err(|e| e.to_string())?;
+        let caps = surface.get_capabilities(&adapter);
+        // A non-sRGB target: colours blend in sRGB space like the mockups.
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.remove_srgb_suffix() == *f)
+            .or_else(|| caps.formats.first().copied())
+            .ok_or("the surface offers no format")?;
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+            view_formats: vec![],
+        };
+        surface.configure(&device, &config);
+        let renderer = Renderer::new(&device, format);
+        let backend = adapter.get_info().backend.to_string();
+        boot_checks(&mut self.model, &self.theme, &self.glyphs, &backend);
+        self.gpu = Some(Gpu {
+            window,
+            surface,
+            device,
+            queue,
+            config,
+            renderer,
+        });
+        Ok(())
+    }
+
+    fn redraw(&mut self) {
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        let scale = gpu.window.scale_factor() as f32;
+        let size = [gpu.config.width, gpu.config.height];
+        let frame = compose(&mut self.model, &self.theme, &mut self.glyphs, size, scale);
+        gpu.renderer.upload_glyphs(&gpu.queue, &mut self.glyphs);
+        let texture = match gpu.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                gpu.surface.configure(&gpu.device, &gpu.config);
+                gpu.window.request_redraw();
+                return;
+            }
+            _ => return,
+        };
+        let view = texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        gpu.renderer
+            .draw(&gpu.device, &gpu.queue, &mut encoder, &view, size, &frame);
+        gpu.queue.submit([encoder.finish()]);
+        gpu.window.pre_present_notify();
+        gpu.queue.present(texture);
+    }
+
+    fn apply(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        for effect in self.model.update(event) {
+            match effect {
+                Effect::Quit => event_loop.exit(),
+            }
+        }
+        if let Some(gpu) = &self.gpu {
+            gpu.window.request_redraw();
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_none()
+            && let Err(e) = self.init_gpu(event_loop)
+        {
+            eprintln!("portal: cannot open the GPU window: {e}");
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.config.width = size.width.max(1);
+                    gpu.config.height = size.height.max(1);
+                    gpu.surface.configure(&gpu.device, &gpu.config);
+                    gpu.window.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed
+                    && let Some(k) = keys::map(&event, self.mods)
+                {
+                    self.apply(event_loop, Event::Key(k));
+                }
+            }
+            WindowEvent::RedrawRequested => self.redraw(),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        let was_main = self.model.on_main();
+        self.model.update(Event::Tick {
+            elapsed_ms: elapsed,
+        });
+        if self.last_clock.elapsed() >= Duration::from_secs(5) {
+            self.last_clock = Instant::now();
+            self.model.update(Event::Clock(clock_text()));
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
+        if was_main != self.model.on_main()
+            && let Some(gpu) = &self.gpu
+        {
+            gpu.window.request_redraw();
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(250),
+        ));
+    }
+}
+
+/// `--screenshot`: one frame rendered off-screen, written as a PPM.
+fn screenshot(args: &[String]) -> Result<(), String> {
+    let get = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let out = get("--screenshot").ok_or("--screenshot needs a file")?;
+    let (w, h) = get("--size")
+        .and_then(|s| {
+            let (a, b) = s.split_once('x')?;
+            Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+        })
+        .unwrap_or((1440, 900));
+    let scale: f32 = get("--scale").and_then(|s| s.parse().ok()).unwrap_or(2.0);
+    let size = [w * scale as u32, h * scale as u32];
+
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .map_err(|e| e.to_string())?;
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .map_err(|e| e.to_string())?;
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+
+    let theme = Theme::field_kit();
+    let mut glyphs = Glyphs::new(28.0);
+    let mut model = Model::new();
+    let backend = adapter.get_info().backend.to_string();
+    boot_checks(&mut model, &theme, &glyphs, &backend);
+    model.update(Event::Clock("14:22 MST".into()));
+    if get("--screen").as_deref() != Some("boot") {
+        model.update(Event::Tick { elapsed_ms: 10_000 });
+    }
+    if let Some(seq) = get("--keys") {
+        let seq = KeySeq::parse(&seq).map_err(|e| e.to_string())?;
+        for k in seq.keys() {
+            model.update(Event::Key(*k));
+        }
+    }
+
+    let frame = compose(&mut model, &theme, &mut glyphs, size, scale);
+    let mut renderer = Renderer::new(&device, format);
+    renderer.upload_glyphs(&queue, &mut glyphs);
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("screenshot"),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let row = (size[0] * 4).div_ceil(256) * 256;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: u64::from(row) * u64::from(size[1]),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    renderer.draw(&device, &queue, &mut encoder, &view, size, &frame);
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| e.to_string())?;
+    let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
+    let mut ppm = format!("P6\n{} {}\n255\n", size[0], size[1]).into_bytes();
+    for y in 0..size[1] {
+        let start = (y * row) as usize;
+        for x in 0..size[0] as usize {
+            let p = start + x * 4;
+            ppm.extend_from_slice(&data[p..p + 3]);
+        }
+    }
+    std::fs::write(&out, ppm).map_err(|e| e.to_string())?;
+    eprintln!("portal: wrote {out} ({}x{}, {backend})", size[0], size[1]);
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "portal: the FlynnOS Mac shell\n\n  portal                       open the window\n  portal --screenshot F.ppm    render one frame off-screen\n         [--size WxH] [--scale N] [--screen boot|main] [--keys \"KEYS\"]"
+        );
+        return;
+    }
+    if args.iter().any(|a| a == "--screenshot") {
+        if let Err(e) = screenshot(&args) {
+            eprintln!("portal: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let event_loop = match EventLoop::new() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("portal: no window system: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut app = App::new();
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("portal: {e}");
+        std::process::exit(1);
+    }
+}

@@ -1,0 +1,30 @@
+ ┌FLYNNOS┘  INDEX  • arcade  gridd not connected                                  Flynn   14:22 MST
+
+ ┌──────────────────────────┐ ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓ ┌────────────────────────────┐
+ │ SYSTEM · ARCADE      [s] │ ┃ CLAUDE · LIVE             [m] full ┃ │ TICKETS                [t] │
+ │                          │ ┃                                    ┃ │                            │
+ │                          │ ┃                                    ┃ │                            │
+ │                          │ ┃                                    ┃ │                            │
+ │                          │ ┃                                    ┃ │                            │
+ │                          │ ┃                                    ┃ │                            │
+ │                          │ ┃                                    ┃ │                            │
+ │                          │ ┃ no session · the Claude · Live len ┃ │ no tickets lens installed  │
+ │                          │ ┃                                    ┃ │                            │
+ │                          │ ┃                                    ┃ │                            │
+ │                          │ ┃                                    ┃ │                            │
+ │                          │ ┃                                    ┃ │                            │
+ │ no data · gridd not conn │ ┃                                    ┃ │                            │
+ │                          │ ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛ └────────────────────────────┘
+ │                          │
+ │                          │ ┌───────────────────────────────────────────────────────────────────┐
+ │                          │ │ LOGS  I/O TOWER                                               [l] │
+ │                          │ │                                                                   │
+ │                          │ │                                                                   │
+ │                          │ │                                                                   │
+ │                          │ │                          no log feed yet                          │
+ │                          │ │                                                                   │
+ │                          │ │                                                                   │
+ │                          │ │                                                                   │
+ └──────────────────────────┘ └───────────────────────────────────────────────────────────────────┘
+
+ NORMAL  main › claude · live   ⌘K command   f hints   ⌘` terminal   l logs   t tickets        14pt
