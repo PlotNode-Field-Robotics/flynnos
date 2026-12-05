@@ -136,3 +136,70 @@ Joshua's words: everything-app `docs/source/2026-12-05-ui-1.md` (13:55, 14:01, 1
 9. **Every option has a GEM page** showing which config line set it.
 10. **Packaging: one crate, `flynnos-config`** (14:12). It holds the parsing (comments kept), the checks against the real types (plugins register their own settings types), per-device merging (one rule per setting, in Rust), the preview, generations, rollback, `--try`, and error messages. It is reached through the `flynnos` CLI (`apply`, `rollback`, `check`) and MCP tools (read, propose a change, preview); Claude never writes the file directly. TRON records each apply. It is not part of the kernel.
 11. **The landing view is not designed.** It waits for Joshua.
+
+## F-018 (2026-12-05): main view approved, start building it
+Flynn's words: everything-app `docs/source/2026-12-05-ui-2.md` (15:03, 15:23, 15:28). Mockups: `docs/design/mockups/main-view-r1/`.
+1. **Build the Mac main view now.** The UI hold (F-016) is lifted for this screen. Other UI waits until it is designed.
+2. **Layout:** four panels — System · ARCADE, Claude · Live, Tickets, Logs — with a load screen, a full-screen Claude view on `m`, and a pop-up terminal on ⌘\`.
+3. **Claude · Live:** the small panel shows Claude in the centre with tool groups around it. The full screen (Circuit plus Flight recorder) opens on `m`. Every state has a glyph and a line style, never colour alone.
+4. **The pop-up terminal opens a shell on ARCADE.** The `arcade` toolkit takes `--json` and `--dry-run`, and the same commands are MCP tools.
+5. **Logs:** one filtered feed for Flynn and Claude (MCP), showing info and above by default, with tabs per source, ×N for repeats and a visible line for dropped lines.
+6. **Tickets:** "waiting on Flynn" comes first, in amber, then late, blocked, doing and to-do, with number keys to open each list.
+7. **Widgets:** none are on by default.
+8. **The owner is Flynn inside FlynnOS** (UI, prompts, "waiting on Flynn"). Git commits stay under his real name.
+
+## F-019 (2026-12-05): the names of the Grid
+Flynn's words: everything-app `docs/source/2026-12-05-ui-2.md` (15:23, 15:35). Explainer: `docs/design/names/names-of-the-grid.pdf`.
+1. **The naming scheme.** System parts get Tron names and their crates drop the `flynnos-` prefix, like `disc` and `trail`. Plain plumbing keeps plain `flynnos-*` names, and so do the things Flynn uses every day (tickets, assets, projects, knowledge).
+2. **The approved names:**
+   - **GRID** (`gridd`): the service that runs everything. It replaces `flynnosd`.
+   - **TRON**: the single writer.
+   - **DISC**: the sealed record.
+   - **CLU**: the rules layer, formerly SARK/LASER.
+   - **FLYNN KEY**: the owner proof.
+   - **I/O TOWER** (`iotower`): logging, audit and the log feed.
+   - **RECOGNIZER**: the system monitor.
+   - **PORTAL**: the shells, Mac app first.
+   - **LIGHTCYCLE**: the live view of Claude's tool use.
+   - **DEREZ**: the junk-data tester, replacing `flynnos-junk`.
+   - **OUTLANDS**: radios and mesh in the field.
+   - ARCADE and GEM stay as they are.
+3. **Also approved (15:42):** **TRAIL** stays (the views built from DISC). **SENTRY** is the rights and provenance layer: who may do what, and who did what. It replaces USER RIGHTS.
+4. **The owner is Flynn.** Renames of existing code (`flynnosd` → `gridd`, `flynnos-tron` → `tron`, `flynnos-junk` → `derez`) land in one PR once the builds in flight have merged. New crates use the new names from the start.
+
+## F-020 (2026-12-05): tickets view, round 1 approved
+Flynn's words: everything-app `docs/source/2026-12-05-ui-3.md` (15:46, 15:55). Mockups: `docs/design/mockups/tickets-view-r1/`.
+1. **Two views, switched with `v`:**
+   - list on the left with the full ticket on the right, filterable and sortable by every field, with saved views;
+   - status lanes: Ideas, To do, In progress, Blocked, Needs Flynn, Done.
+2. **One lane per ticket.** The order of precedence is Needs Flynn, then Blocked, then the ticket's status lane. Blocked and Needs Flynn are worked out, not statuses: blocked means the ticket has an open blocker; Needs Flynn means it is waiting on Flynn, or it is a question that has been asked.
+3. **Flynn can edit any part of a ticket.** A single-field edit applies at once with undo. A preview shows only when an edit has knock-on effects: closing, unblocking others, spawning the next repeat, or ending Claude's claim. Every change goes through TRON with a receipt.
+4. **Moving a card between lanes changes its status.**
+5. **Attachments open in the shared viewer as an overlay.** The viewer is designed next (#100).
+6. **Before building, the design gets a review for gaps.** Reviewers: Gemini, Grok, ChatGPT and a Claude reviewer. What they find becomes round-2 additions for Flynn to approve.
+
+## F-021 (2026-12-05): tickets view round 2 (after the gap review)
+Flynn's words: everything-app `docs/source/2026-12-05-ui-3.md` (16:06). Reviews: Gemini, Grok, ChatGPT and a Claude spec review (findings kept in the cloud workspace and summarised here).
+1. **Version 1 adds:**
+   - quick capture from anywhere, where pasting several lines makes one idea per line;
+   - `n` asks the kind first, then only the required fields;
+   - a question panel: keys 1–8 pick a choice, Claude's pick is highlighted, with room for a free answer;
+   - editors for each kind's own fields: checklists, money, dates and repeats;
+   - a link and asset picker;
+   - full-text search and jump to an ID;
+   - a "since you last looked" marker showing the changed fields and Claude's reason;
+   - a clash banner;
+   - bulk select (always previewed);
+   - switching between saved views;
+   - ⌘+/− text size;
+   - a full key map in the actions registry.
+2. **Lanes:**
+   - Ideas takes the whole backlog group.
+   - Blocked becomes "Blocked / Waiting", for waiting that isn't on Flynn (parts, weather).
+   - Canceled tickets show dimmed in Done.
+   - Every ticket is in exactly one lane.
+3. **Clashes are per field.** Flynn's edit is refused only if Claude changed the same field. Otherwise it is planned again on top of Claude's change. A side-by-side view appears only on a real clash.
+4. **Questions and claims:**
+   - Answering a question clears "waiting on Flynn" on the ticket it was about.
+   - Flynn can release Claude's claim without the claim token (owner beats claims).
+5. **Undo is built now** on the interim engine, for the operations the tickets view uses. It does not wait for the S.A.W. engine.
