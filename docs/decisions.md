@@ -29,3 +29,12 @@ The nightly private-data check posts only a count publicly. The detailed report 
 
 ## F-006 (2026-12-05): Projects is its own plugin
 Projects is a separate plugin, not part of tickets. It is an AI-first visual playground: flow charts, design layouts, roadmaps, brainstorming, design notes linked to parts of a project (3D prints, plugin designs, circuit boards for S.A.W. or TABLE, ESP32/Pi breadboard wiring). Claude must be able to do anything in it that Joshua can. Tickets and epics link to a project through the shared link model. Amends F-004 #5: the project is a Projects-plugin item, not a ticket-plugin item. Design to follow after research.
+
+## F-007 (2026-12-05): agent identity is self-asserted until stage 2
+The MCP server takes the agent name from the client, either the `--agent` flag or a header. This is accepted while the server listens only on loopback (stage 1, on the Mac).
+
+Two weaknesses follow, both accepted for now:
+- Anyone holding the shared HTTP token can act as another agent and release that agent's claims.
+- Anyone who also knows another agent's claim key can replay it to get that agent's claim token.
+
+Per-agent authentication is required before any listener opens to the LAN (stage 2, ARCADE).
