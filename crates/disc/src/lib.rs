@@ -15,7 +15,7 @@
 //! keeps indexes by `seq`, chain hash, kind, stream and sealed payload hash,
 //! updated per record, so a lookup never scans the ledger.
 //!
-//! TODO(stand-in): label `joshua` needs a basis that is
+//! TODO(stand-in): label `owner` needs a basis that is
 //! the digest of the signed approval envelope. DISC cannot see envelopes yet, so for now a basis
 //! is accepted only if it equals the `phash` of a non-seal record in an
 //! earlier sealed batch. Open question for the Store design: is an envelope a
@@ -47,7 +47,7 @@ pub use append::{Ctx, Draft, Refusal, append, append_in_place};
 pub use digest::{Digest, TAG_CHAIN, TAG_PAYLOAD, chain_hash, payload_hash};
 pub use header::{
     BASE_LEN, BASIS_LEN, FLAG_BASIS, FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, Header,
-    LABEL_AI_GUESS, LABEL_DOCUMENT, LABEL_JOSHUA, LABEL_OUTSIDE, LABEL_RESEARCH, Record, VERSION,
+    LABEL_AI_GUESS, LABEL_DOCUMENT, LABEL_OUTSIDE, LABEL_OWNER, LABEL_RESEARCH, Record, VERSION,
 };
 pub use seal::{SEAL_KIND, SEAL_LEN, SEAL_SV, Seal};
 pub use state::{

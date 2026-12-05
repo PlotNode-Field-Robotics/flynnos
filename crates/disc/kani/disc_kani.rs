@@ -231,7 +231,7 @@ mod proofs {
         kani::assume(buf[36] & 0xF8 == 0);
         kani::assume(buf[35] <= 4);
         kani::assume(buf[9] == 0 && buf[10] == 0);
-        // A document or joshua label needs a basis (refused first); skip it.
+        // A document or owner label needs a basis (refused first); skip it.
         kani::assume(buf[35] < 3 || buf[36] & 1 == 1);
         kani::cover!(true, "the assumptions can be met");
         assert!(Header::decode(&buf) == Err(FormatError::Epoch));

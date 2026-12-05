@@ -58,9 +58,12 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-CI runs exactly these on Linux x86_64, Linux aarch64 and macOS arm64, plus
-`cargo deny check` (licenses, advisories, sources). ARCADE is aarch64 Debian
-and the development machines are arm64 Macs, so both are covered.
+CI (`.github/workflows/ci.yml`) runs these checks: `cargo fmt --all --check` and
+`cargo clippy --workspace --all-targets --locked -- -D warnings` on Linux x86_64
+(the `cargo build` line above is not a separate CI job), `cargo test --workspace
+--locked` on Linux x86_64, Linux aarch64 and macOS arm64, and `cargo deny check`
+(licenses, advisories, sources). ARCADE is aarch64 Debian and the development
+machines are arm64 Macs, so both are covered.
 
 Background testing that never blocks a pull request:
 

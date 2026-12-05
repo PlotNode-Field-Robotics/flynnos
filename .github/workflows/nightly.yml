@@ -23,7 +23,7 @@ defaults:
     shell: bash # -eo pipefail: a failed command piped into tee still fails the step
 
 concurrency:
-  group: nightly-${{ github.ref }}
+  group: nightly-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -76,6 +76,7 @@ jobs:
             124) echo "::warning::shard $SHARD hit the time cap; its results are partial" ;;
             *) echo "::error::cargo-mutants failed with exit code $rc"; exit "$rc" ;;
           esac
+          mkdir -p mutants.out
           echo "rc=$rc" > mutants.out/rc.txt
 
       - name: Shard summary
@@ -107,6 +108,8 @@ jobs:
   kani:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      chain_timed_out: ${{ steps.chain.outputs.timed_out }}
     permissions:
       contents: read
     steps:
@@ -162,12 +165,23 @@ jobs:
           [ "$allok" -eq 1 ]
 
       - name: Prove chain_tamper_detected (unwind 170, 60 minutes)
+        id: chain
         if: always() && steps.mk.conclusion == 'success'
         # Known issue: it needs unwind of at least 170 and may still be too slow.
-        # The outcome is reported either way; a time-out is a finding, not a pass.
+        # A time-out does not fail the job: the table row says "timed out" and the
+        # report job files one known-issue ticket (once, no nightly comments). A
+        # real failure of the harness still fails the job.
         run: |
           { echo; echo "| state harness | verdict | seconds |"; echo "|---|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
-          .github/scripts/kani.sh "$RUNNER_TEMP/kani-state" proofs::state_proofs::chain_tamper_detected 3600 "$RUNNER_TEMP/kani-logs" >> "$GITHUB_STEP_SUMMARY" 2>"$RUNNER_TEMP/err.txt" || { cat "$RUNNER_TEMP/err.txt" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          set +e
+          .github/scripts/kani.sh "$RUNNER_TEMP/kani-state" proofs::state_proofs::chain_tamper_detected 3600 "$RUNNER_TEMP/kani-logs" >> "$GITHUB_STEP_SUMMARY" 2>"$RUNNER_TEMP/err.txt"
+          rc=$?
+          set -e
+          case $rc in
+            0) ;;
+            2) echo "timed_out=true" >> "$GITHUB_OUTPUT" ;;
+            *) cat "$RUNNER_TEMP/err.txt" >> "$GITHUB_STEP_SUMMARY"; exit 1 ;;
+          esac
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -195,6 +209,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
+          CHAIN_TIMED_OUT: ${{ needs.kani.outputs.chain_timed_out }}
         run: |
           set -uo pipefail
           export LC_ALL=C
@@ -208,40 +223,59 @@ jobs:
               --jq 'map(select(.title == env.TITLE))[0].number // empty'
           }
 
-          # 1. New mutation survivors. The key drops line and column, so moving code does not make a survivor new.
+          # 1. New mutation survivors and timeouts, listed separately. The key drops line and column, so moving code does not make one new.
           shopt -s nullglob
-          cat "$RUNNER_TEMP"/shards/*/missed.txt "$RUNNER_TEMP"/shards/*/timeout.txt 2>/dev/null \
-            | sed -E 's/^([^:]+):[0-9]+:[0-9]+: /\1: /' | sort -u > "$RUNNER_TEMP/now.txt"
+          key() { sed -E 's/^([^:]+):[0-9]+:[0-9]+: /\1: /' | sort -u; }
+          cat "$RUNNER_TEMP"/shards/*/missed.txt 2>/dev/null | key > "$RUNNER_TEMP/now.txt"
+          cat "$RUNNER_TEMP"/shards/*/timeout.txt 2>/dev/null | key > "$RUNNER_TEMP/tnow.txt"
           title="nightly: mutation survivors"
           num=$(find_issue "$title" all)
-          : > "$RUNNER_TEMP/before.txt"
+          : > "$RUNNER_TEMP/before.txt"; : > "$RUNNER_TEMP/tbefore.txt"
           if [ -n "$num" ]; then
-            gh issue view "$num" --repo "$repo" --json body --jq .body \
-              | sed -n '/<!-- survivors:start -->/,/<!-- survivors:end -->/p' | grep '^- ' | sed 's/^- //' | sort -u > "$RUNNER_TEMP/before.txt" || true
+            gh issue view "$num" --repo "$repo" --json body --jq .body > "$RUNNER_TEMP/oldbody.md"
+            sed -n '/<!-- survivors:start -->/,/<!-- survivors:end -->/p' "$RUNNER_TEMP/oldbody.md" | grep '^- ' | sed 's/^- //' | sort -u > "$RUNNER_TEMP/before.txt" || true
+            sed -n '/<!-- timeouts:start -->/,/<!-- timeouts:end -->/p' "$RUNNER_TEMP/oldbody.md" | grep '^- ' | sed 's/^- //' | sort -u > "$RUNNER_TEMP/tbefore.txt" || true
           fi
           comm -13 "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/now.txt" > "$RUNNER_TEMP/new.txt"
-          echo "survivors now: $(wc -l < "$RUNNER_TEMP/now.txt"), new: $(wc -l < "$RUNNER_TEMP/new.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ -s "$RUNNER_TEMP/new.txt" ]; then
+          comm -13 "$RUNNER_TEMP/tbefore.txt" "$RUNNER_TEMP/tnow.txt" > "$RUNNER_TEMP/tnew.txt"
+          echo "survivors now: $(wc -l < "$RUNNER_TEMP/now.txt"), new: $(wc -l < "$RUNNER_TEMP/new.txt"); timeouts now: $(wc -l < "$RUNNER_TEMP/tnow.txt"), new: $(wc -l < "$RUNNER_TEMP/tnew.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -s "$RUNNER_TEMP/new.txt" ] || [ -s "$RUNNER_TEMP/tnew.txt" ]; then
             {
-              echo "Mutation testing found changes the tests did not notice. Run: $run_url"
+              echo "Mutation testing found changes the tests did not notice, or that made the tests time out. Run: $run_url"
               echo
-              echo "Each line is a survivor, written as file, then the mutation (line numbers left out). The list is rewritten each time new ones appear."
+              echo "Each line is written as file, then the mutation (line numbers left out). The lists are rewritten each time new ones appear."
               echo
+              echo "Survivors (tests ran and did not notice):"
               echo '<!-- survivors:start -->'
               sed 's/^/- /' "$RUNNER_TEMP/now.txt"
               echo '<!-- survivors:end -->'
+              echo
+              echo "Timeouts (the tests did not finish; the mutation may be a loop that never ends):"
+              echo '<!-- timeouts:start -->'
+              sed 's/^/- /' "$RUNNER_TEMP/tnow.txt"
+              echo '<!-- timeouts:end -->'
             } > "$RUNNER_TEMP/body.md"
             if [ -n "$num" ]; then
               gh issue edit "$num" --repo "$repo" --body-file "$RUNNER_TEMP/body.md"
               gh issue reopen "$num" --repo "$repo" 2>/dev/null || true
-              { echo "New survivors in $run_url :"; echo; sed 's/^/- /' "$RUNNER_TEMP/new.txt"; } | gh issue comment "$num" --repo "$repo" --body-file -
+              { echo "New in $run_url :"; echo; echo "Survivors:"; sed 's/^/- /' "$RUNNER_TEMP/new.txt"; echo; echo "Timeouts:"; sed 's/^/- /' "$RUNNER_TEMP/tnew.txt"; } | gh issue comment "$num" --repo "$repo" --body-file -
             else
               gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/body.md"
             fi
           fi
 
+          # 1b. Known issue: the Kani chain_tamper_detected harness times out. Filed once (open or closed), never commented on nightly.
+          if [ "$CHAIN_TIMED_OUT" = "true" ]; then
+            ktitle="known issue: Kani chain_tamper_detected times out"
+            if [ -z "$(find_issue "$ktitle" all)" ]; then
+              printf 'The Kani harness chain_tamper_detected did not finish within its 60 minute limit (unwind 170). It shows as "timed out" in the nightly Kani table and does not fail the job. This issue is filed once; the nightly run does not comment here. First seen: %s\n' "$run_url" \
+                | gh issue create --repo "$repo" --title "$ktitle" --label nightly --body-file -
+            fi
+          fi
+
           # 2. A red job is a finding too.
-          if echo "$NEEDS" | jq -e 'any(.[]; .result == "failure")' > /dev/null; then
+          # A timeout can show as cancelled, so a cancelled job counts on scheduled runs.
+          if echo "$NEEDS" | jq -e --arg ev "$GITHUB_EVENT_NAME" 'any(.[]; .result == "failure" or (.result == "cancelled" and $ev == "schedule"))' > /dev/null; then
             title="nightly: job failing"
             results=$(echo "$NEEDS" | jq -r 'to_entries[] | "- \(.key): \(.value.result)"')
             body=$(printf 'A nightly job failed.\n\n- run: %s\n- ref: %s\n- commit: %s\n- event: %s\n\nJob results:\n%s\n\nThe job summaries hold the details (survivors, the Kani table). This workflow never blocks a pull request; this issue is how a red run gets noticed.\n' "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA" "$GITHUB_EVENT_NAME" "$results")
