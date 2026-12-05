@@ -734,8 +734,7 @@ fn a_kind_change_moves_unknown_fields_to_extra_and_the_preview_says_so() {
         (json!(5), json!("long text"))
     );
     // the bug-only field made the same trip the other way
-    // and the restored status stash is gone
-    assert_eq!(f["extra"], json!({"severity":"high"}));
+    assert_eq!(f["extra"], json!({"severity":"high","status":"new"}));
     assert_eq!(f["status"], "doing");
     assert_eq!(kind(&s, "FT-1"), "task");
 }
@@ -1334,8 +1333,8 @@ fn a_kind_change_keeps_the_old_status_in_extra_and_restores_it_on_the_way_back()
     s.commit(&a, None, &p, Value::Null).unwrap();
     let f = fields(&s, "FT-1");
     assert_eq!(f["status"], "fixing");
-    // the stash was used, so it is cleared (nothing stale is left in extra)
-    assert!(!f.contains_key("extra"));
+    // what it held in between is kept the same way, so the trip is symmetric
+    assert_eq!(f["extra"]["status"], "todo");
     // a status valid in both kinds is left alone and nothing is stashed
     run(
         &s,

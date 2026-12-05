@@ -99,22 +99,26 @@ where
     }
 
     /// Replace the value of every Sensitive field in the ops' `set` and
-    /// `fields` objects, so a re-plan never echoes a secret back.
-    fn mask_sensitive_sets(&self, ops: &mut Value) {
+    /// `fields` objects, so a re-plan never echoes a secret back. Returns
+    /// JSON pointers to the masked values (the caller must supply them again).
+    fn mask_sensitive_sets(&self, ops: &mut Value) -> Vec<String> {
+        let mut at = Vec::new();
         let Some(list) = ops.as_array_mut() else {
-            return;
+            return at;
         };
-        for o in list {
+        for (i, o) in list.iter_mut().enumerate() {
             for key in ["set", "fields"] {
                 if let Some(m) = o.get_mut(key).and_then(Value::as_object_mut) {
                     for (k, v) in m.iter_mut() {
                         if self.is_sensitive_name(k) {
-                            *v = json!("<sensitive>");
+                            *v = json!(SENSITIVE_PLACEHOLDER);
+                            at.push(format!("/ops/{i}/{key}/{k}"));
                         }
                     }
                 }
             }
         }
+        at
     }
 
     /// A stale write: current state as JSON, who changed it, the read to run,
@@ -177,7 +181,7 @@ where
                 }
             }
             if safe {
-                self.mask_sensitive_sets(&mut patched);
+                let needs_input = self.mask_sensitive_sets(&mut patched);
                 let mut args = json!({"ops": patched});
                 if let Some(p) = presented {
                     args["claim"] = json!({"id": format!("cl-{}", p.claim), "token": p.token});
@@ -187,6 +191,9 @@ where
                     args["claim"]["token"] = json!("<your claim token>");
                 }
                 replan = json!({"tool": "plan", "arguments": args});
+                if !needs_input.is_empty() {
+                    replan["needs_input"] = json!(needs_input);
+                }
             }
         }
         let first = &list[0];
@@ -713,6 +720,20 @@ where
                 }
             },
         };
+        // a masked re-plan must not be applied as-is: it would write the placeholder
+        let masked = placeholder_at(&args["ops"]);
+        if !masked.is_empty() {
+            let errs: Vec<crate::validate::ArgError> = masked
+                .into_iter()
+                .map(|argument| crate::validate::ArgError {
+                    argument,
+                    code: "invalid_argument",
+                    message: "supply the real value; \"<sensitive>\" is a placeholder, not a value"
+                        .into(),
+                })
+                .collect();
+            return arg_refused(self.def(op), &errs);
+        }
         match self.store.plan(&actor, presented.as_ref(), &args["ops"]) {
             Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref()),
             Ok(p) => {
@@ -888,4 +909,22 @@ where
             .find(|t| t.name == name)
             .expect("known tool")
     }
+}
+
+/// What a masked re-plan carries where a Sensitive value was.
+const SENSITIVE_PLACEHOLDER: &str = "<sensitive>";
+
+/// JSON pointers to every `set`/`fields` value that is exactly the placeholder.
+fn placeholder_at(ops: &Value) -> Vec<String> {
+    let mut at = Vec::new();
+    for (i, o) in ops.as_array().into_iter().flatten().enumerate() {
+        for key in ["set", "fields"] {
+            for (k, v) in o.get(key).and_then(Value::as_object).into_iter().flatten() {
+                if v.as_str() == Some(SENSITIVE_PLACEHOLDER) {
+                    at.push(format!("/ops/{i}/{key}/{k}"));
+                }
+            }
+        }
+    }
+    at
 }

@@ -2085,7 +2085,6 @@ impl<'a> Sim<'a> {
                         .get("status")
                         .filter(|x| check_value(spec, x, path).is_empty())
                         .cloned();
-                    let from_stash = prior.is_some();
                     let mapped = prior.or_else(|| {
                         v.as_str()
                             .and_then(|s| self.schema.map_status(old, &new, s))
@@ -2099,12 +2098,7 @@ impl<'a> Sim<'a> {
                                 m.as_str().unwrap_or("").to_owned(),
                             ));
                             fields.insert(k.clone(), m);
-                            if from_stash {
-                                // restored: the stash has done its job, drop it
-                                extra.remove("status");
-                            } else {
-                                extra.insert("status".into(), v.clone());
-                            }
+                            extra.insert("status".into(), v.clone());
                         }
                         None => {
                             moved.insert(k.clone(), v.clone());
