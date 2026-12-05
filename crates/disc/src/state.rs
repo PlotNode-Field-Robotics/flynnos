@@ -458,6 +458,33 @@ mod tests {
     }
 
     #[test]
+    fn is_empty_tells_empty_from_not() {
+        assert!(State::new().is_empty());
+        assert_eq!(State::new().len(), 0);
+        let s = history();
+        assert!(!s.is_empty());
+        assert_eq!(s.len(), 7);
+    }
+
+    #[test]
+    fn rollback_keeps_a_stream_whose_version_is_above_zero() {
+        use crate::append::append_in_place;
+        let mut st = State::new();
+        st.set_stream_version(7, 5);
+        // The first draft is fine (version 6), the second is stale: the whole
+        // batch is undone. The stream was at version 5 before it, and still is.
+        let r = append_in_place(
+            &mut st,
+            &[draft(1, 7, 6, 1, b"ok"), draft(1, 7, 9, 1, b"stale")],
+            &ctx(10),
+            &Sha,
+        );
+        assert!(r.is_err());
+        assert_eq!(st.len(), 0);
+        assert_eq!(st.stream_version(7), 5);
+    }
+
+    #[test]
     fn replay_rebuilds_the_exact_state_and_head() {
         let s = history();
         assert_eq!(s.records().len(), 7);

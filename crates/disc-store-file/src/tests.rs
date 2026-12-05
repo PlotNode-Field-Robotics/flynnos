@@ -722,3 +722,106 @@ fn a_file_store_holding_another_history_is_refused_by_persist_new() {
     );
     assert_eq!(store.len().unwrap(), 2);
 }
+
+#[test]
+fn policy_reports_the_policy_the_store_was_opened_or_set_with() {
+    let dir = TempDir::new();
+    let mut s = FileStore::open(&dir.file("a.seg"), batched(3, 50), Recovery::Refuse).unwrap();
+    assert_eq!(s.policy(), batched(3, 50));
+    s.set_policy(SyncPolicy::Manual);
+    assert_eq!(s.policy(), SyncPolicy::Manual);
+}
+
+#[test]
+fn sync_confirms_pending_batches() {
+    let dir = TempDir::new();
+    let mut s = FileStore::open(&dir.file("a.seg"), SyncPolicy::Manual, Recovery::Refuse).unwrap();
+    put(&mut s, &[b"one"]).unwrap();
+    put(&mut s, &[b"two"]).unwrap();
+    assert_eq!(s.pending_batches(), 2);
+    s.sync().unwrap();
+    assert_eq!(s.pending_batches(), 0);
+    assert!(s.pending_since.is_none());
+}
+
+#[test]
+fn a_file_of_exactly_the_magic_is_an_empty_store_not_a_torn_tail() {
+    let dir = TempDir::new();
+    let p = dir.file("a.seg");
+    fs::write(&p, MAGIC).unwrap();
+    let s = open(&p).unwrap();
+    assert_eq!(s.len().unwrap(), 0);
+    assert_eq!(fs::read(&p).unwrap(), MAGIC);
+}
+
+#[test]
+fn parent_dir_is_the_parent_or_dot_for_a_bare_name() {
+    assert_eq!(parent_dir(Path::new("a.seg")), Path::new("."));
+    assert_eq!(parent_dir(Path::new("d/a.seg")), Path::new("d"));
+    assert_eq!(parent_dir(Path::new("/x/y/a.seg")), Path::new("/x/y"));
+    assert_eq!(parent_dir(Path::new("/a.seg")), Path::new("/"));
+}
+
+#[test]
+fn creating_a_file_syncs_its_directory_and_opening_an_existing_one_does_not() {
+    let dir = TempDir::new();
+    let p = dir.file("a.seg");
+    let _ = hook::take();
+    drop(open(&p).unwrap());
+    assert_eq!(hook::take(), [hook::Event::SyncDir(dir.0.clone())]);
+    // The file exists now: reopening it does not sync the directory again.
+    drop(open(&p).unwrap());
+    assert_eq!(hook::take(), []);
+    // An existing but empty file gets its header written, still no dir sync.
+    let q = dir.file("b.seg");
+    fs::write(&q, b"").unwrap();
+    drop(open(&q).unwrap());
+    assert_eq!(hook::take(), []);
+}
+
+#[test]
+fn sync_parent_syncs_the_directory_of_the_path() {
+    let dir = TempDir::new();
+    let _ = hook::take();
+    sync_parent(&dir.file("x.seg")).unwrap();
+    assert_eq!(hook::take(), [hook::Event::SyncDir(dir.0.clone())]);
+    sync_parent(Path::new("bare.seg")).unwrap();
+    assert_eq!(hook::take(), [hook::Event::SyncDir(PathBuf::from("."))]);
+}
+
+#[test]
+fn drop_syncs_only_when_batches_are_pending_and_the_store_is_healthy() {
+    let dir = TempDir::new();
+    let manual = |name: &str| {
+        FileStore::open(&dir.file(name), SyncPolicy::Manual, Recovery::Refuse).unwrap()
+    };
+    let drops = || {
+        let mut v = hook::take();
+        v.retain(|e| *e == hook::Event::DropSync);
+        v
+    };
+
+    // Nothing written: nothing to sync.
+    drop(manual("a.seg"));
+    assert_eq!(drops(), []);
+
+    // One pending batch: synced on drop.
+    let mut s = manual("b.seg");
+    put(&mut s, &[b"one"]).unwrap();
+    drop(s);
+    assert_eq!(drops(), [hook::Event::DropSync]);
+
+    // Already synced: nothing pending.
+    let mut s = manual("c.seg");
+    put(&mut s, &[b"one"]).unwrap();
+    s.sync().unwrap();
+    drop(s);
+    assert_eq!(drops(), []);
+
+    // Pending but poisoned: left alone.
+    let mut s = manual("d.seg");
+    put(&mut s, &[b"one"]).unwrap();
+    s.poisoned = true;
+    drop(s);
+    assert_eq!(drops(), []);
+}

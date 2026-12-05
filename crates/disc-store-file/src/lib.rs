@@ -480,6 +480,8 @@ impl Drop for FileStore {
     /// when they matter.
     fn drop(&mut self) {
         if self.pending > 0 && !self.poisoned {
+            #[cfg(test)]
+            hook::record(hook::Event::DropSync);
             let _ = self.file.sync_data();
         }
     }
@@ -488,14 +490,50 @@ impl Drop for FileStore {
 /// Sync the directory that holds `path`, so a new file's entry is durable.
 /// Platforms that cannot open a directory skip this.
 fn sync_parent(path: &Path) -> Result<(), StoreError> {
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let dir = parent_dir(path);
+    #[cfg(test)]
+    hook::record(hook::Event::SyncDir(dir.to_path_buf()));
     if let Ok(d) = File::open(dir) {
         d.sync_all()?;
     }
     Ok(())
+}
+
+/// The directory to sync for `path`: its parent, or `.` for a bare file name.
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Test seam: what the OS cannot show a test (a directory fsync, the sync on
+/// drop) is recorded per thread, so tests can see that it was asked for. No
+/// effect outside `cfg(test)`.
+#[cfg(test)]
+mod hook {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::vec::Vec;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum Event {
+        SyncDir(PathBuf),
+        DropSync,
+    }
+
+    std::thread_local! {
+        static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(e: Event) {
+        EVENTS.with(|v| v.borrow_mut().push(e));
+    }
+
+    /// Everything recorded on this thread since the last call.
+    pub(crate) fn take() -> Vec<Event> {
+        EVENTS.with(|v| std::mem::take(&mut *v.borrow_mut()))
+    }
 }
 
 fn frame_crc(count: u32, body_len: u32, body: &[u8]) -> u32 {

@@ -206,6 +206,10 @@ mod tests {
             if self.fail_append {
                 return Err("disk full");
             }
+            // Like the shipped file store: an empty batch is an error.
+            if batch.is_empty() {
+                return Err("empty batch");
+            }
             self.recs.extend_from_slice(batch);
             Ok(())
         }
@@ -248,6 +252,22 @@ mod tests {
         let back = load(&m, &Sha).unwrap();
         assert_eq!(back, s2);
         assert_eq!(back.head(), s2.head());
+    }
+
+    #[test]
+    fn persisting_nothing_new_only_syncs() {
+        let (_, s1, _) = two_batches();
+        let mut m = Mem::default();
+        persist(&mut m, &State::new(), &s1).unwrap();
+        // `before` and `after` are the same: no empty batch is written, but
+        // the store is still synced.
+        persist(&mut m, &s1, &s1).unwrap();
+        assert_eq!(m.len(), Ok(2));
+        assert_eq!(m.syncs, 2);
+        // The same for a writer with no "before" state.
+        persist_new(&mut m, &s1).unwrap();
+        assert_eq!(m.len(), Ok(2));
+        assert_eq!(m.syncs, 3);
     }
 
     #[test]
