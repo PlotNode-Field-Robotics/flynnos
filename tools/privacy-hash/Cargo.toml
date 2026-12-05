@@ -1,0 +1,19 @@
+[package]
+name = "privacy-hash"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Private-data check: privacy-hash turns the owner's list into salted hashes (a GitHub secret); privacy-scan finds those words in the repo without printing them."
+license.workspace = true
+
+[dependencies]
+disc-sha256 = { path = "../../crates/disc-sha256" }
+
+[[bin]]
+name = "privacy-hash"
+path = "src/main.rs"
+
+[[bin]]
+name = "privacy-scan"
+path = "src/bin/privacy-scan.rs"

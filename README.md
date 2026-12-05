@@ -19,6 +19,7 @@ This repository is the OS itself. It is a normal Rust workspace with normal CI.
 | [`disc-sha256`](crates/disc-sha256) | The SHA-256 that DISC ships with (FIPS 180-4). No dependencies, no `std`. |
 | [`disc-store-file`](crates/disc-store-file) | Storage behind the `Store` trait: an in-memory store and an append-only segment file with torn-tail recovery and a configurable fsync policy (every batch, batched, manual). `std` only. Also holds the `soak` example used by background testing. |
 | [`disc-bench`](crates/disc-bench) | Criterion benchmarks for DISC, dev only (keeps criterion out of `disc`). Run by `.github/workflows/bench.yml` on a schedule, never blocking. |
+| [`privacy-hash`](tools/privacy-hash) | Not an OS crate: the private-data check. `privacy-hash` (on the owner's Mac) turns his list into salted hashes; `privacy-scan` (nightly) finds matches in the repository and its GitHub text without printing them. See [Private-data check](#private-data-check). |
 | [`flynnos-junk`](crates/flynnos-junk) | A generator of malformed and adversarial ledger exports and segment files, for fuzz seeds and the Smoke Runner bots. std only. |
 | [`trail`](crates/trail) | The event log read through upcasters (old payload versions are upgraded on read), plus a projection fold and a "rebuild from empty equals incremental" check. |
 | [`flynnos-platform`](crates/flynnos-platform) | Everything that differs between macOS and Linux, in one small crate: data/config/log directories per OS (with overrides), launchd and systemd service install/uninstall/status, the single-instance lock on the data dir, clean shutdown on signals. One dependency (`signal-hook`). |
@@ -73,11 +74,105 @@ Background testing that never blocks a pull request:
   and a QEMU arm64 boot smoke. See `.github/workflows/virtual-arcade.yml`.
 - `nightly`: mutation testing with cargo-mutants and the Kani proof harnesses
   in `crates/disc/kani/`. See `.github/workflows/nightly.yml`.
+- `privacy`: looks for the owner's private data in every branch, every commit
+  message and all pull request and issue text. Nothing public says whether
+  anything matched; the places go to a private issue, never the text.
+  See [Private-data check](#private-data-check).
 
 - `fuzz`: cargo-fuzz targets for DISC decoding, replay and the file store's
   torn-tail recovery. See [Fuzzing](#fuzzing).
 
 A failing background job opens or updates an issue labelled `nightly`.
+
+## Private-data check
+
+The owner's private data (names, addresses, numbers, anything on his list) must
+never be on GitHub in plain text, in any branch, commit, pull request or issue.
+The list stays on his Mac. This repository only ever sees salted hashes of it.
+
+**The tools** (`tools/privacy-hash`, std only plus the repository's own SHA-256):
+
+- `privacy-hash` runs on the Mac. It reads the list (one entry per line), picks
+  a random salt and prints one line, the value for the GitHub secret
+  `PRIVACY_HASHES`. It never prints or writes the entries; warnings name line
+  numbers only.
+- `privacy-scan` runs in the nightly `privacy` workflow. It reads the secret from the
+  environment, walks every ref's commit messages, file names and file contents
+  (all history, text files up to 5 MiB) and the text of pull requests, issues,
+  comments and review bodies, and prints nothing about what matched.
+
+**How matching works.** Text and entries are split into words (letters and
+digits), lowercased, and compared as `SHA-256(salt, words joined by a space)`.
+Punctuation and spacing do not matter: `(555) 123-4567` also finds `555.123.4567`.
+An entry of three words is hashed as a three-word phrase and matches only those
+words together; a one-word entry matches that word anywhere, so entries under 4
+characters warn when you hash them. Unicode is lowercased with std; NFKC is not
+applied (it would need a dependency). A GitHub secret holds 48 KB, about 750 entries.
+
+**What the check cannot find.** It is a safety net, not a guarantee.
+
+- Spelling it does not normalise: camelCase or run-together words (`JohnSmith`),
+  digits without the separators you listed (`5551234567` vs `555-123-4567`; list
+  each form you care about as its own line), zero-width characters and homoglyphs,
+  other encodings (base64, URL-encoding, hex), and hyphenation across a line.
+- Files it cannot read as text: binaries, PDF, zip, images and their EXIF data,
+  UTF-16 files, anything over 5 MiB (all skipped and counted in the report).
+- Places it does not look: branch and tag names, tag messages, author and
+  committer names and emails, paths that contain a newline.
+- GitHub text it does not fetch: commit comments, releases, the wiki, discussions,
+  edit history of issues and comments, comments that were deleted, and commits
+  that were force-pushed away (unless a pull request head still holds them).
+
+**Where results go.** This repository is public, so anything public that depends
+on what matched leaks something. Nothing public does: no issue, no comment, no
+count, no artifact, no job output and no step summary. The places (file and line,
+commit, pull request or issue number; never the text; file names are escaped,
+including bidi and zero-width characters, and a name that itself matches is
+withheld) go to one open issue in the private repo
+`PlotNode-Field-Robotics/everything-app`, titled `privacy check: N places (run <id>)`.
+Each run edits that issue (title and body) instead of opening another. Set the
+repository variable `PRIVACY_REPORT_MODE` to `none` to turn the private report off.
+
+The whole check is one job, `scan`, in the Environment `privacy`, and its last step
+files the issue on every run (it does nothing when nothing matched), so the public
+shape of a run does not change with the result. `PRIVACY_HASHES` is in the
+environment of the scan step only, and `PRIVACY_REPORT_TOKEN` in the environment of
+the filing step only. The report goes from the scanner to that step as a file on
+the runner, not as a job output (step and job env values are printed in the log
+header of a step, and job outputs reach later jobs), and the step's output is
+discarded. The report is cut at 60,000 bytes (GitHub stops at 65,536 characters)
+with a note saying how many places were left out.
+
+`PRIVACY_REPORT_TOKEN` is a fine-grained personal access token with resource owner
+`PlotNode-Field-Robotics`, repository access to `everything-app` only, and the single
+permission Issues: read and write (nothing else). Both secrets live in the
+Environment `privacy` (main only).
+
+**What still leaks.** One bit, at most: if the private repository or the token is
+unusable the filing step fails (a red run), but that happens whether or not
+anything matched, because the token and the issue list are checked first. Run
+timing can differ a little between a clean run and one that files an issue. Nothing
+public says whether anything matched. It never blocks a pull request, and the
+workflow never closes the issue; removing data from history is the owner's call.
+
+**Turn it on.** The secrets live in the GitHub Environment `privacy`. Keep the list outside the
+repository, for example `~/private-list.txt`. Run this from a clone of this
+repository, on a commit you have reviewed (a tagged release or `main` after review:
+the tool reads your list, so do not run unreviewed code on it):
+
+```sh
+set -o pipefail
+blob=$(cargo run --release -q -p privacy-hash -- ~/private-list.txt) \
+  && [ -n "$blob" ] \
+  && printf '%s' "$blob" | gh secret set PRIVACY_HASHES --env privacy --repo PlotNode-Field-Robotics/flynnos
+unset blob
+```
+
+The blob is captured first, so a failed hash never sets an empty or partial
+secret, and it is never printed. Run it again whenever the list changes (a new
+salt each time; the secret is replaced). Without the secret the workflow prints a
+notice and ends green. To test, run the workflow from the Actions tab (`privacy`,
+"Run workflow").
 
 ## Fuzzing
 
