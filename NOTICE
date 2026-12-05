@@ -1,0 +1,13 @@
+FlynnOS product workspace
+
+crates/flynnos-items follows patterns from these Apache-2.0 projects. No source
+text was copied; the design is credited:
+
+- sea-lite (isokron-ai/sea-lite, Apache-2.0): batch-local refs and for_each
+  templates, cycle checks over batch plus existing edges, located errors,
+  generation-fenced claims with leases.
+- sawbones-labs (S.A.W. / T.R.I.A.G.E., Apache-2.0, Copyright 2026 Joshua
+  Bryan): plan with a digest bound to the versions read, refused list gets no
+  plan, conflicts as data.
+- MCP Write-Safety Requirements 0.9 (isokron-ai/mcp-write-safety, spec CC BY
+  4.0, code Apache-2.0): the write-safety checklist the engine seam serves.
