@@ -134,5 +134,5 @@ Joshua's words: everything-app `docs/source/2026-12-05-ui-1.md` (13:55, 14:01, 1
 7. **Per-device sections** (Mac, ARCADE, iPhone) override the base.
 8. **`--try 120`** undoes itself unless confirmed.
 9. **Every option has a GEM page** showing which config line set it.
-10. **Packaging:** all the Rust config work is bundled in one place, not scattered. The exact shape is to be confirmed.
+10. **Packaging: one crate, `flynnos-config`** (14:12). It holds the parsing (comments kept), the checks against the real types (plugins register their own settings types), per-device merging (one rule per setting, in Rust), the preview, generations, rollback, `--try`, and error messages. It is reached through the `flynnos` CLI (`apply`, `rollback`, `check`) and MCP tools (read, propose a change, preview); Claude never writes the file directly. TRON records each apply. It is not part of the kernel.
 11. **The landing view is not designed.** It waits for Joshua.
