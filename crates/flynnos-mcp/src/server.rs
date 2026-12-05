@@ -90,6 +90,7 @@ where
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + MaybeSendFuture + '_ {
         let who = ident_of(&self.core.cfg.default_actor, &context.extensions);
         let core = self.core.clone();
+        let meta = crate::activity::meta_of(&request, &context);
         async move {
             if !core.knows(&request.name) {
                 return Err(ErrorData::invalid_params(
@@ -98,7 +99,7 @@ where
                 ));
             }
             let r = tokio::task::spawn_blocking(move || {
-                core.call(&request.name, request.arguments, &who)
+                core.call_with(&request.name, request.arguments, &who, &meta)
             })
             .await
             .map_err(|e| ErrorData::internal_error(format!("tool task failed: {e}"), None))?;

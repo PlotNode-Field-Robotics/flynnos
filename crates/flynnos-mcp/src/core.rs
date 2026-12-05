@@ -43,6 +43,8 @@ pub struct Core<S: disc::Store> {
     pub tron: Arc<flynnos_tron::Tron<S>>,
     pub cfg: Config,
     pub catalog: Vec<ToolDef>,
+    /// LIGHTCYCLE: every call is recorded here (see `activity`).
+    pub activity: Arc<lightcycle::Feed>,
 }
 
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
@@ -78,6 +80,7 @@ where
             tron,
             cfg,
             catalog: tools::catalog(),
+            activity: Arc::new(lightcycle::Feed::default()),
         }
     }
 
@@ -92,7 +95,18 @@ where
         self.catalog.iter().any(|t| t.name == name)
     }
 
+    /// Every call is recorded on [`Core::activity`]; the transport passes
+    /// its turn key and session through [`Core::call_with`].
     pub fn call(
+        &self,
+        name: &str,
+        args: Option<Map<String, Value>>,
+        who: &Ident,
+    ) -> CallToolResult {
+        self.call_with(name, args, who, &crate::activity::CallMeta::default())
+    }
+
+    pub(crate) fn dispatch(
         &self,
         name: &str,
         args: Option<Map<String, Value>>,
