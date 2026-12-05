@@ -1,0 +1,55 @@
+[Unit]
+Description=FlynnOS service (flynnosd)
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
+After=local-fs.target network.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=flynnos
+Group=flynnos
+ExecStart=/usr/local/bin/flynnosd run --config /etc/flynnos/flynnosd.toml --data-dir /var/lib/flynnos
+WorkingDirectory=/var/lib/flynnos
+Restart=on-failure
+RestartSec=2s
+# Start-up replays the whole hash chain, which grows with the history.
+TimeoutStartSec=infinity
+TimeoutStopSec=30s
+UMask=0077
+
+# Hardening: the service can write its data dir and nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/flynnos
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Loopback only for now (health endpoint). Widen this when the phone/MCP
+# listener arrives and is meant to be reached from the LAN.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+# Resources, for a 2 GB box shared with Home Assistant: throttle at 640 MB,
+# hard stop at 768 MB.
+MemoryHigh=640M
+MemoryMax=768M
+TasksMax=64
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

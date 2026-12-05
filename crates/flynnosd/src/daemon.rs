@@ -1,0 +1,113 @@
+//! `flynnosd run`: the long-running service.
+
+use crate::commands::Ctx;
+use crate::config::Config;
+use crate::health::{self, Status};
+use crate::logging;
+use crate::store;
+use disc_store_file::FileStore;
+use flynnos_platform::{DataLock, Dirs, Shutdown, signals};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// Everything a component of the service can use. Components run on their own
+/// threads, stop when `shutdown` is requested, and are joined at exit.
+pub struct Runtime {
+    /// The DISC file store, single writer: lock it to append.
+    pub store: Arc<Mutex<FileStore>>,
+    pub status: Arc<Status>,
+    pub shutdown: Shutdown,
+    pub config: Arc<Config>,
+    pub dirs: Dirs,
+}
+
+/// Start every component. This is the one place components are added.
+///
+/// MCP: the MCP server lands here as one more component (a thread started
+/// below, given a clone of `rt`, polling `rt.shutdown`), with its own
+/// `[mcp]` table in `config.rs`. Nothing else in the daemon needs to change.
+fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
+    let mut handles = Vec::new();
+    if rt.config.health_enabled {
+        let addr = rt.config.health_listen;
+        let listener = health::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+        if !addr.ip().is_loopback() {
+            logging::warn(
+                "the health endpoint is not on a loopback address; anyone who can reach it can read it",
+                &[("listen", &addr.to_string())],
+            );
+        }
+        logging::info("health endpoint up", &[("listen", &addr.to_string())]);
+        handles.push(health::serve(
+            listener,
+            Arc::clone(&rt.status),
+            rt.shutdown.clone(),
+        ));
+    }
+    Ok(handles)
+}
+
+pub fn run(ctx: &Ctx) -> Result<(), String> {
+    logging::init(ctx.config.log_level, ctx.config.log_format);
+    let shutdown =
+        Shutdown::on_signals().map_err(|e| format!("cannot install signal handlers: {e}"))?;
+    let data = &ctx.dirs.data;
+    logging::info(
+        "starting",
+        &[
+            ("version", env!("CARGO_PKG_VERSION")),
+            ("data_dir", &data.display().to_string()),
+            ("config", &ctx.config_file.display().to_string()),
+        ],
+    );
+    let lock = DataLock::acquire(data).map_err(|e| e.to_string())?;
+    if crate::archive::import_unfinished(data) {
+        return Err(format!(
+            "{} holds an unfinished import (IMPORT-INCOMPLETE); empty the directory and import again",
+            data.display()
+        ));
+    }
+    let opened = store::open(data, &ctx.config).map_err(|e| e.to_string())?;
+    logging::info(
+        "store open",
+        &[
+            ("records", &opened.summary.records.to_string()),
+            ("verified", &opened.summary.verified.to_string()),
+        ],
+    );
+
+    let status = Status::new();
+    status.set_store(opened.summary.records, opened.summary.head_seq);
+    let rt = Runtime {
+        store: Arc::new(Mutex::new(opened.store)),
+        status,
+        shutdown: shutdown.clone(),
+        config: Arc::new(ctx.config.clone()),
+        dirs: ctx.dirs.clone(),
+    };
+    let handles = start_components(&rt)?;
+    rt.status.set_ready(true);
+    signals::notify_ready();
+    logging::info("ready", &[]);
+
+    while !shutdown.sleep(Duration::from_secs(3600)) {}
+
+    signals::notify_stopping();
+    logging::info("stopping", &[]);
+    rt.status.set_ready(false);
+    for h in handles {
+        let _ = h.join();
+    }
+    {
+        use disc::Store;
+        let mut s = rt
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        s.sync().map_err(|e| format!("final sync failed: {e}"))?;
+    }
+    drop(lock);
+    logging::info("stopped", &[]);
+    Ok(())
+}
