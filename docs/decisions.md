@@ -56,3 +56,14 @@ Per-agent authentication is required before any listener opens to the LAN (stage
 
 ## F-010 (2026-12-05): asset location from radio
 Asset location can also come from radio: ESP32 devices, LoRa, Meshtastic and BLE signals. Location readings record where the reading came from (receiver, signal strength, GPS where available), like any other reading. A design for which receivers and decoders to use comes with stage 6 and 8 research.
+
+## F-011 (2026-12-05): ideas, batch everything, where tickets are reachable
+1. **Ideas** are a simple ticket kind, `idea`: subject, a short body, the three dates, tags, what sparked it, and links. Capturing one must be the fastest action in the system.
+2. **Every agent turn is batch and atomic, not just writes.** Every MCP tool where it makes sense takes any number of targets: reads, history, comments, claims, releases, edits, closes, tags. All-or-nothing writes go through plan/apply, as today. Reads come back in one call with a budget. This applies to every FlynnOS plugin's MCP tools.
+   - Gap found in the current server: `history` and `comment` take one item, `release` takes one claim, and `find` takes one query. These get batch forms.
+3. **Reach:**
+   - basic ticket functions on Joshua's iPhone 15 Pro, quick idea capture first;
+   - the full system on the Mac;
+   - a local-only web address reachable from any computer on the home network.
+   Light and dark themes, dark by default; clean, fast, easy to read, with adjustable text size. The look and feel is settled in the FlynnOS-wide UI discussion, which comes next.
+   - Opening it to the LAN needs real per-user and per-agent sign-in first (F-007).
