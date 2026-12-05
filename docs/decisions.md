@@ -136,3 +136,14 @@ Joshua's words: everything-app `docs/source/2026-12-05-ui-1.md` (13:55, 14:01, 1
 9. **Every option has a GEM page** showing which config line set it.
 10. **Packaging: one crate, `flynnos-config`** (14:12). It holds the parsing (comments kept), the checks against the real types (plugins register their own settings types), per-device merging (one rule per setting, in Rust), the preview, generations, rollback, `--try`, and error messages. It is reached through the `flynnos` CLI (`apply`, `rollback`, `check`) and MCP tools (read, propose a change, preview); Claude never writes the file directly. TRON records each apply. It is not part of the kernel.
 11. **The landing view is not designed.** It waits for Joshua.
+
+## F-018 (2026-12-05): main view approved, start building it
+Flynn's words: everything-app `docs/source/2026-12-05-ui-2.md` (15:03, 15:23, 15:28). Mockups: `docs/design/mockups/main-view-r1/`.
+1. **Build the Mac main view now.** The UI hold (F-016) is lifted for this screen. Other UI waits until it is designed.
+2. **Layout:** four panels — System · ARCADE, Claude · Live, Tickets, Logs — with a load screen, a full-screen Claude view on `m`, and a pop-up terminal on ⌘\`.
+3. **Claude · Live:** the small panel shows Claude in the centre with tool groups around it. The full screen (Circuit plus Flight recorder) opens on `m`. Every state has a glyph and a line style, never colour alone.
+4. **The pop-up terminal opens a shell on ARCADE.** The `arcade` toolkit takes `--json` and `--dry-run`, and the same commands are MCP tools.
+5. **Logs:** one filtered feed for Flynn and Claude (MCP), showing info and above by default, with tabs per source, ×N for repeats and a visible line for dropped lines.
+6. **Tickets:** "waiting on Flynn" comes first, in amber, then late, blocked, doing and to-do, with number keys to open each list.
+7. **Widgets:** none are on by default.
+8. **The owner is Flynn inside FlynnOS** (UI, prompts, "waiting on Flynn"). Git commits stay under his real name.
