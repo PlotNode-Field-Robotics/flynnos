@@ -123,21 +123,31 @@ applied (it would need a dependency). A GitHub secret holds 48 KB, about 750 ent
 "what". So nothing public says where a match is. The public issue
 "nightly: private-data check found matches" says only how many places matched.
 The places (file and line, commit, pull request or issue number; never the text;
-file names are escaped, and a name that itself matches is withheld) go to a
-private destination chosen by the repository variable `PRIVACY_REPORT_MODE`:
-
-| Mode | What happens |
-|---|---|
-| `private-issue` | The workflow files an issue in the private repo `PlotNode-Field-Robotics/everything-app` with the fine-grained token secret `PRIVACY_REPORT_TOKEN` (issues: write on that one repo only). |
-| `age` | The report is encrypted with [age](https://age-encryption.org) to the public key in the variable `PRIVACY_REPORT_AGE_RECIPIENT` and uploaded as the artifact `privacy-report-age`. Decrypt it on the Mac with `age -d -i key.txt privacy-report.md.age`. |
-| `none` (the default) | No report, the public count only. |
+file names are escaped, and a name that itself matches is withheld) go to one
+open issue in the private repo `PlotNode-Field-Robotics/everything-app`, titled
+`privacy check: N places (run <id>)`. Each run edits that issue (title and body)
+instead of opening another. Set the repository variable `PRIVACY_REPORT_MODE` to
+`none` to turn the private report off and keep only the public count.
 
 The report is cut at 60,000 bytes (GitHub stops at 65,536 characters) with a note
-saying how many places were left out. It never blocks a pull request, and the
-workflow never closes the issues; removing data from history is the owner's call.
+saying how many places were left out. It reaches the filing job as a job output,
+which is not shown in logs or on the run page; no artifact holds it, because
+artifacts of a public repository can be downloaded. It never blocks a pull
+request, and the workflow never closes the issues; removing data from history is
+the owner's call.
 
-**Turn it on.** The scan job runs in the GitHub Environment `privacy` (restricted
-to `main`), and the secrets live in that environment. Keep the list outside the
+**Two environments, two secrets, never in one job.**
+
+| Environment | Secret | Used by |
+|---|---|---|
+| `privacy` (main only) | `PRIVACY_HASHES` | the `scan` job, which reads the repository |
+| `privacy-report` (main only) | `PRIVACY_REPORT_TOKEN` | the `private_report` job, which files the issue |
+
+`PRIVACY_REPORT_TOKEN` is a fine-grained personal access token with resource owner
+`PlotNode-Field-Robotics`, repository access to `everything-app` only, and the single
+permission Issues: read and write (nothing else).
+
+**Turn it on.** The hashes secret lives in the GitHub Environment `privacy`. Keep the list outside the
 repository, for example `~/private-list.txt`. Run this from a clone of this
 repository, on a commit you have reviewed (a tagged release or `main` after review:
 the tool reads your list, so do not run unreviewed code on it):
