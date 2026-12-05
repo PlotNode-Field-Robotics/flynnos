@@ -1,10 +1,11 @@
-# FlynnOS: one environment file + the Index lens (research and design, v0)
+# FlynnOS: one environment file (config research, v0)
 
 Status: **design only, nothing built** (UI build on hold, Joshua 2026-12-05 13:46).
 Source: everything-app `docs/source/2026-12-05-ui-1.md` (13:46); fdoc `docs/design/ui.md` §6a.
+Scope: config-file research only. The Index lens / landing view is not designed (see §3).
 Date: 2026-12-05.
 
-Asks: **(a)** one NixOS-style file for the whole environment, with rollback; **(b)** an **Index lens** as the landing view.
+Ask: one NixOS-style file for the whole environment, with rollback.
 
 ---
 
@@ -20,7 +21,7 @@ Asks: **(a)** one NixOS-style file for the whole environment, with rollback; **(
 | **Terraform** ([apply](https://developer.hashicorp.com/terraform/cli/commands/apply), [plan](https://developer.hashicorp.com/terraform/tutorials/cli/plan)) | A **saved plan**: apply exactly what was previewed, and refuse if the world changed since. |
 | **Kubernetes** ([controllers](https://kubernetes.io/docs/concepts/architecture/controller/), [kubectl diff / dry-run](https://kubernetes.io/blog/2019/01/14/apiserver-dry-run-and-kubectl-diff/)) | Desired state + **reconcilers** that converge and report status; the server-side dry-run validates for real. |
 | **Helix** ([remapping](https://docs.helix-editor.com/remapping.html)) | Keymaps as plain TOML tables per mode, with nested tables for key sequences. Ideal for our actions registry. |
-| **Zellij** KDL layouts ([layouts](https://zellij.dev/documentation/layouts)), welcome screen ([docs](https://zellij.dev/documentation/welcome-screen-alias)) | Named layouts as a pane tree. A launcher screen at start-up (prior art for the Index). |
+| **Zellij** KDL layouts ([layouts](https://zellij.dev/documentation/layouts)), welcome screen ([docs](https://zellij.dev/documentation/welcome-screen-alias)) | Named layouts as a pane tree. |
 | **WezTerm** Lua ([keys](https://wezterm.org/config/keys.html)), **Hyprland** ([keywords](https://wiki.hypr.land/Configuring/Start/)) | Hot reload; `source =` includes. |
 | **agenix / sops-nix** ([comparison](https://wiki.nixos.org/wiki/Comparison_of_secret_managing_schemes), [agenix](https://github.com/ryantm/agenix)) | Secrets stay out of the readable config; the config holds only a *reference*. |
 
@@ -52,10 +53,9 @@ The logic Nix needs a language for (imports, per-device overrides, plugin option
 
 **In the environment file:**
 - **plugins**, with versions and flags, Doom-style;
-- **lenses**: which are on, pinned ones and their order;
+- **lenses**: which are on;
 - **themes**: the active theme and user overrides;
 - **connectors**: which are on, and *references* to their secrets;
-- **shells**: the landing view per shell (`mac`, `ssh`, `web`, `iphone`);
 - **layouts**: named pane trees;
 - **keymaps**: per mode, bound to action ids;
 - **text size** and fonts;
@@ -93,11 +93,9 @@ generation N (current)
 Example plan output:
 ```
 $ flynnos plan
-env gen 12 → 13 (author: claude, why: "pin assets on index")
-  ~ lens.index.pinned     [tickets, projects] → [tickets, assets, projects]   LIVE
+env gen 12 → 13 (author: claude, why: "raise text size")
   ~ ui.text_size          110% → 120%                                          LIVE
   + plugin knowledge@0.2  bundle sha256:4f1c…  (shelf ✓ sig ✓)                 NEEDS-YES
-  ~ shells.iphone.landing index → capture                                      RESHELL
 plan saved: 7b2e…  ·  apply with: flynnos apply 7b2e
 ```
 
@@ -146,7 +144,7 @@ token = { secret = "github-token" }     # a name, never a value
 | Tool | What it does |
 |---|---|
 | `env.get` | Returns the file, a ~150-token schema card per section, and the current generation. |
-| `env.plan{ops, why}` | `ops` are small path edits (`set ui.text_size 120`, `insert lens.index.pinned 1 "assets"`, `remove plugins.x`). Applied with `toml_edit`, so comments and order survive. Returns the plan above plus the text diff of the file. |
+| `env.plan{ops, why}` | `ops` are small path edits (`set ui.text_size 120`, `insert plugins.assets.flags 0 "x"`, `remove plugins.x`). Applied with `toml_edit`, so comments and order survive. Returns the plan above plus the text diff of the file. |
 | `env.apply{plan_hash}` | Applies a saved plan. LIVE and RESHELL lines can be applied by Claude, with a receipt. Any NEEDS-YES line (plugin or connector install, new network or secret reference, keymap changes on destructive actions, removals) waits for Joshua's yes on screen. |
 
 Claude never writes the file directly; every generation records author, why and MCP session.
@@ -171,80 +169,13 @@ In the UI:
 ### 2.10 Runtime tweaks vs the file (⚠ conflict with ui.md)
 ui.md says ⌘+/⌘- text size is "remembered per screen", while the declarative file says the file is the truth.
 
-**Proposal:** quick tweaks (⌘+, pane resizes, pinning) apply live as **drift** (`◐ drift 2` in the status line); `:env save` turns drift into a plan, `:env reset` drops it. Per-screen zoom stays *state*.
+**Proposal:** quick tweaks (⌘+, pane resizes) apply live as **drift** (`◐ drift 2` in the status line); `:env save` turns drift into a plan, `:env reset` drops it. Per-screen zoom stays *state*.
 
 ---
 
-## 3. The Index lens (default landing view)
+## 3. Landing view / Index lens
 
-### 3.1 What it shows
-1. **Header:** the generation, clean or drift, the device and shell, and the time in the home time zone.
-2. **PINNED:** from config, in order. Keys `1`–`9` open them.
-3. **RECENT:** from ledgered UI state, last 5, clearable.
-4. **ALL LENSES:** grouped by plugin, each shown with:
-   - a hint letter;
-   - the name;
-   - a one-line ELI5, from the lens's GEM card;
-   - a live badge (e.g. `14 open · 1 blocked`).
-5. **Footer:** the key help.
-
-Lenses the current shell can't draw (for example a media-heavy lens on the iPhone) are hidden, with a count shown: `2 hidden on this shell`.
-
-### 3.2 How lenses register
-Each plugin bundle carries a lens manifest, which ui-core loads into its registry:
-```toml
-[[lens]]
-id = "tickets.list"
-title = "Tickets"
-eli5 = "Things to do, who holds them, what's blocked"
-glyph = "▤"
-category = "work"
-shells = ["mac", "ssh", "web", "iphone"]
-summary = "tickets.summary"   # bounded, cached query → the badge; must stay cheap on a 2 GB CM4
-gem = "gem://tickets/7/lens"
-```
-Only config can pin or reorder; badges refresh on ledger events, never by polling.
-
-### 3.3 Keys
-
-| Key | Action |
-|---|---|
-| `j` / `k` | Move. |
-| `⏎` | Open here. |
-| `F` | Open in a new pane. |
-| `f` | Hints. |
-| `1`–`9` | Open a pinned lens. |
-| `/` | Fuzzy filter over name, ELI5 and aliases. `⏎` opens the top match. |
-| `p` | Pin or unpin. This creates drift, saved with `:env save`. |
-| `J` / `K` (in pinned) | Reorder. |
-| `K` (elsewhere) | Open the GEM page. |
-| `space i` | Back to the Index from anywhere. |
-| `?` | Show the keys you can press now. |
-
-### 3.4 Sketch (Field Kit, Mac shell)
-```
- ⌜FLYNNOS⌝  INDEX                     gen 13 · clean · mac/mac           12:04 MST
-
-  ⌜─ PINNED ─────────────────────────────────────────────────────────────────────⌝
-  │ 1 ▤ Tickets      things to do, who holds them              14 open · 1 ▲   │
-  │ 2 ◫ Assets       gear, parts, where they are                 212 items      │
-  │ 3 ◇ Projects     big pieces of work and their stages         4 active       │
-  ⌞──────────────────────────────────────────────────────────────────────────────⌟
-
-  RECENT   tickets › FT-142  ·  assets › Pinecil  ·  gem › flynnos apply
-
-  ALL LENSES · 9                                               2 hidden on this shell
-  ┌─ work ─────────────────────────┐   ┌─ system ──────────────────────────────┐
-  │ [a] ▤ Tickets           14 ●   │   │ [g] ? GEM       guides & manual        │
-  │ [b] ◇ Projects           4     │   │ [h] ◐ Env       generations & drift    │
-  │ [c] ◫ Assets           212     │   │ [i] ◈ Themes    field kit · amber · neon│
-  │ [d] ≡ Knowledge         88     │   │ [j] ⇄ Connectors  github ● ntfy ·      │
-  └────────────────────────────────┘   └────────────────────────────────────────┘
-
-  NORMAL │ index                                       ▲1  ⚠0  ◐ claude: idle  110%
-  1-9 pinned · / filter · ⏎ open · F new pane · p pin · K gem · ? help
-```
-On the iPhone the same core gives a single column: pinned as large rows, then recent, with search on top.
+Landing view / Index lens: not designed yet — waiting on the owner's description.
 
 ---
 
@@ -274,20 +205,6 @@ motion = "subtle"                 # off | subtle | full
 [theme.overrides]
 accent = "#39E6F0"
 
-[lens.index]
-pinned = ["tickets.list", "assets.list", "projects.board"]
-recent = 5
-
-[shells.mac]
-landing = "index"
-layout = "desk"
-
-[shells.ssh]
-landing = "index"
-
-[shells.iphone]
-landing = "tickets.capture"       # quick capture first on the phone
-
 [layouts.desk]                    # pane tree, like a Zellij layout
 split = "h"
 panes = [
@@ -312,7 +229,6 @@ ui.text_size = 130
 `env/keys.toml`:
 ```toml
 [keys.normal]                     # Helix-style; values are action ids from the registry
-"space i" = "index.open"
 "g t"     = "lens.open:tickets.list"
 "C-s"     = "env.save"
 
@@ -331,13 +247,11 @@ External AI review hasn't been run on this doc yet. Their positions get added be
    Claude: **yes.** Nix-style power without a programming language means exact previews and safe AI edits.
 2. **Every change goes plan → apply through TRON, and every apply is a ledgered generation. `flynnos rollback N` can go to *any* generation, and it adds a new one rather than erasing history.**
    Claude: **yes.**
-3. **Claude may apply LIVE and RESHELL changes (pins, layouts, text size, theme) with a receipt. Installs, connectors, secret references, removals and keymaps on destructive actions wait for your yes on screen.**
+3. **Claude may apply LIVE and RESHELL changes (layouts, text size, theme) with a receipt. Installs, connectors, secret references, removals and keymaps on destructive actions wait for your yes on screen.**
    Claude: **yes.** This is the line between taste and power.
-4. **Quick tweaks (⌘+, pinning from the Index) count as "drift" until `:env save`, and per-screen zoom stays state.**
+4. **Quick tweaks (⌘+) count as "drift" until `:env save`, and per-screen zoom stays state.**
    ⚠ This changes ui.md's "remembered per screen". Claude: **yes.**
 5. **The home time zone moves from `flynnosd.toml` into the environment file. `flynnosd.toml` keeps only boot settings (data dir, store, health port).**
    ⚠ This changes today's config. Claude: **yes.**
-6. **The Index shows Pinned (from config), Recent (last 5) and All lenses with live badges. `space i` returns to it from anywhere, and only config can pin.**
-   Claude: **yes.**
-7. **Applying over SSH or to ARCADE uses `--try`: it auto-reverts unless you confirm within 2 minutes.**
+6. **Applying over SSH or to ARCADE uses `--try`: it auto-reverts unless you confirm within 2 minutes.**
    Claude: **yes.**
