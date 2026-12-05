@@ -608,6 +608,37 @@ fn brief_history_and_the_change_feed() {
 }
 
 #[test]
+fn links_are_records_with_ids_and_a_voided_end_is_listed_as_dangling() {
+    let t = t();
+    let a = who("a");
+    t.apply_ops(epic(), "key-links-001", &a); // FT-2 blocks FT-3 is LK-1
+    let g = t.ok("get", json!({"ids": ["FT-2"], "view": "work"}), &a);
+    assert_eq!(g["items"][0]["links"][0]["lk"], "LK-1");
+    assert_eq!(g["items"][0]["links"][0]["says"], "blocks");
+    let g = t.ok("get", json!({"ids": ["FT-3"], "view": "work"}), &a);
+    assert_eq!(g["items"][0]["linked_from"][0]["lk"], "LK-1");
+    assert_eq!(g["items"][0]["linked_from"][0]["says"], "blocked by");
+    assert_eq!(g["items"][0]["blocked_by"], json!(["FT-2"]));
+    assert_eq!(t.ok("brief", json!({}), &a)["dangling_total"], 0);
+    // voiding FT-3 hides it; the link stays stored and is listed until removed
+    t.apply_ops(
+        json!([{"op":"void","id":"FT-3","expected_version":"v:1"}]),
+        "key-links-002",
+        &a,
+    );
+    let b = t.ok("brief", json!({}), &a);
+    assert_eq!(b["dangling_total"], 1);
+    assert_eq!(b["dangling"][0]["link"], "LK-1");
+    assert_eq!(b["dangling"][0]["gone"], "FT-3");
+    assert_eq!(
+        b["dangling"][0]["fix"],
+        json!({"op": "unlink", "link": "LK-1"})
+    );
+    t.apply_ops(json!([{"op":"unlink","link":"LK-1"}]), "key-links-003", &a);
+    assert_eq!(t.ok("brief", json!({}), &a)["dangling_total"], 0);
+}
+
+#[test]
 fn read_only_mode_blocks_every_write_and_identity_is_required() {
     let t = t_with(true);
     let a = who("a");
