@@ -270,7 +270,7 @@ fn a_failure_message_never_carries_tool_text() {
         "argument":"/ops/0/set/SECRET-FIELD/1"}});
     let (code, message) = c.failure_of(Some(&sc));
     assert_eq!(code, "internal_error");
-    assert_eq!(message, "internal error at /ops/0/set/?/1");
+    assert_eq!(message, "internal error at /ops/0/set/?/?");
     let sc = json!({"error":{"code":"conflict","message":"x",
         "problems":[{"path":"ops[2].set.serial","message":"SECRET-3"}]}});
     let (_, message) = c.failure_of(Some(&sc));
@@ -278,6 +278,23 @@ fn a_failure_message_never_carries_tool_text() {
         message,
         "something changed since it was read at /ops/2/set/serial"
     );
+    // digit-only client keys are not indexes outside an array argument
+    for (ptr, want) in [
+        ("/ops/0/fields/482193", "/ops/0/fields/?"),
+        ("/filter/731942", "/filter/?"),
+        ("/482193", "/?"),
+        ("/ops/1/targets/999111", "/ops/1/targets/?"),
+        ("/ids/12", "/ids/12"),
+        ("/queries/3/filter/7", "/queries/3/filter/?"),
+    ] {
+        let sc = json!({"error":{"code":"invalid_argument","message":"x","argument":ptr}});
+        let (_, message) = c.failure_of(Some(&sc));
+        assert_eq!(
+            message,
+            format!("an argument was refused at {want}"),
+            "{ptr}"
+        );
+    }
     let sc = json!({"error":{"code":"SECRET-CODE","message":"x"}});
     assert_eq!(c.failure_of(Some(&sc)).0, "tool_error");
 }

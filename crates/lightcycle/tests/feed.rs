@@ -446,3 +446,32 @@ fn a_dropped_feed_closes_its_subscribers() {
     assert!(sub.is_closed());
     assert!(sub.try_recv().is_none());
 }
+
+#[test]
+fn a_long_lived_turn_whose_first_seq_was_forgotten_is_partial() {
+    let (f, _) = manual(FeedConfig::new(64, TurnConfig::default()));
+    let go = |key: &str| {
+        let a = f.start(CallStart {
+            session: "s",
+            explicit_turn: Some(key),
+            server: "flynnos",
+            group: "items",
+            tool: "find",
+        });
+        let t = a.turn_id();
+        a.finished(String::new(), 0, false);
+        t
+    };
+    let long = go("long");
+    for i in 0..200 {
+        go(&format!("other-{i}"));
+    }
+    assert_eq!(go("long"), long);
+    assert_eq!(f.turn_first_seq(long), None, "forgotten");
+    let t = f.timeline(long);
+    assert_eq!(t.calls.len(), 1);
+    assert!(t.partial);
+    // a recent turn is still whole
+    let fresh = go("fresh");
+    assert!(!f.timeline(fresh).partial);
+}

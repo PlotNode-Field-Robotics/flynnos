@@ -111,6 +111,10 @@ struct Inner {
     /// The seq of each turn's first event (bounded like the ring), so a
     /// timeline knows when the ring cut earlier calls of a turn.
     turn_first: BTreeMap<TurnId, u64>,
+    /// The highest turn whose first seq was dropped from `turn_first`:
+    /// a turn at or below it may have lost events, so its timeline is
+    /// marked partial.
+    forgotten_below: Option<TurnId>,
     next_seq: u64,
     next_call: u64,
     evicted: u64,
@@ -164,6 +168,7 @@ impl Feed {
             inner: Mutex::new(Inner {
                 ring: VecDeque::with_capacity(cfg.capacity.min(4096)),
                 turn_first: BTreeMap::new(),
+                forgotten_below: None,
                 next_seq: 1,
                 next_call: 0,
                 evicted: 0,
@@ -195,7 +200,9 @@ impl Feed {
         if let std::collections::btree_map::Entry::Vacant(v) = g.turn_first.entry(turn_id) {
             v.insert(ev.seq);
             while g.turn_first.len() > self.cfg.capacity.max(64) {
-                g.turn_first.pop_first();
+                if let Some((t, _)) = g.turn_first.pop_first() {
+                    g.forgotten_below = g.forgotten_below.max(Some(t));
+                }
             }
         }
         g.next_seq += 1;
@@ -288,7 +295,14 @@ impl Feed {
                 .filter(|e| e.turn_id == turn)
                 .map(|e| Event::clone(e))
                 .collect();
-            (evs, g.turn_first.get(&turn).copied())
+            let first = match g.turn_first.get(&turn) {
+                Some(f) => Some(*f),
+                // its first seq was forgotten: assume earlier events were
+                // cut (seq starts at 1, so every event counts as later)
+                None if g.forgotten_below.is_some_and(|f| turn <= f) => Some(0),
+                None => None,
+            };
+            (evs, first)
         };
         reconstruct_with(&evs, turn, first)
     }

@@ -45,6 +45,9 @@ pub struct Core<S: disc::Store> {
     pub catalog: Vec<ToolDef>,
     /// LIGHTCYCLE: every call is recorded here (see `activity`).
     pub activity: Arc<lightcycle::Feed>,
+    /// The names the server defines, for LIGHTCYCLE's argument pointers
+    /// (built on first use).
+    pub(crate) known_names: std::sync::OnceLock<std::collections::BTreeSet<String>>,
 }
 
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
@@ -90,6 +93,7 @@ where
             cfg,
             catalog: tools::catalog(),
             activity: Arc::new(lightcycle::Feed::new(activity)),
+            known_names: std::sync::OnceLock::new(),
         }
     }
 

@@ -26,7 +26,6 @@ use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// The MCP server name used in events.
 pub const SERVER: &str = "flynnos";
@@ -62,12 +61,12 @@ fn id_or_unknown(v: Option<&Value>) -> String {
     }
 }
 
+/// FNV-1a, 64 bit: stable across builds and platforms. Only the hash is
+/// kept, never the raw value.
 fn hash_of(s: &str) -> u64 {
-    // SipHash with fixed keys: stable within a build, and only the hash is
-    // kept, never the raw value
-    let mut h = DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// The call metadata from an rmcp request.
@@ -111,8 +110,10 @@ pub fn group_for(tool: &str) -> &str {
     }
 }
 
-/// The turn session key. Length-prefixed names, so `("a/b", "c")` and
-/// `("a", "b/c")` differ; `~anonymous` cannot be produced by a named actor.
+/// The turn session key. The MCP session hash comes first, so cutting the
+/// label for display can never merge two sessions; then length-prefixed
+/// names, so `("a/b", "c")` and `("a", "b/c")` differ; `~anonymous` cannot
+/// be produced by a named actor.
 fn session_key(who: &Ident, meta: &CallMeta) -> String {
     let base = match &who.actor {
         Some(a) => format!(
@@ -125,10 +126,17 @@ fn session_key(who: &Ident, meta: &CallMeta) -> String {
         None => "~anonymous".into(),
     };
     match meta.mcp_session_hash {
-        Some(h) => format!("{base}#{h:016x}"),
+        Some(h) => format!("{h:016x}#{base}"),
         None => base,
     }
 }
+
+/// Arguments and op keys that hold arrays: only right after one of these is
+/// a digit-only pointer segment an index. Anywhere else (a key of
+/// `fields`, `filter`, `targets` or the top level) it is caller text.
+const ARRAY_ARGS: &[&str] = &[
+    "ops", "ids", "queries", "values", "comments", "claims", "kinds", "tags", "links",
+];
 
 /// Plan op keys the server defines (for pointer segments).
 const OP_KEYS: &[&str] = &[
@@ -161,7 +169,11 @@ where
 {
     /// Every name the server defines that may appear in an argument
     /// pointer: tool argument names, plan-op keys, schema field names.
-    fn known_names(&self) -> BTreeSet<String> {
+    fn known_names(&self) -> &BTreeSet<String> {
+        self.known_names.get_or_init(|| self.build_known_names())
+    }
+
+    fn build_known_names(&self) -> BTreeSet<String> {
         fn props(v: &Value, out: &mut BTreeSet<String>) {
             match v {
                 Value::Object(o) => {
@@ -201,10 +213,14 @@ where
             return None;
         }
         let mut out = String::new();
+        let mut prev: Option<&str> = None;
         for s in segs.iter().take(8) {
             out.push('/');
-            let index = s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit());
-            if index || known.contains(*s) {
+            let digits = s.bytes().all(|b| b.is_ascii_digit());
+            let index = digits && s.len() <= 6 && prev.is_some_and(|p| ARRAY_ARGS.contains(&p));
+            let ok = if digits { index } else { known.contains(*s) };
+            prev = Some(s);
+            if ok {
                 out.push_str(s);
             } else {
                 out.push('?');
