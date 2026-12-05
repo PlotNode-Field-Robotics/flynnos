@@ -495,8 +495,11 @@ fn relates_is_stored_once_from_lower_to_higher_and_numbers_are_never_reused() {
         json!([{"op":"link","from":"FT-3","type":"relates","to":"FT-2"}]),
     );
     assert_eq!(flynnos_items::ids::display(c.links[0]), "LK-2");
-    // unlinking a record that is gone is refused
+    // unlinking a record that is gone is a conflict; one that never was is
+    // not found
     let r = refused(&s, json!([{"op":"unlink","link":"LK-1"}]));
+    assert_eq!(at_and_code(&r), [("/ops/0/link".into(), "conflict")]);
+    let r = refused(&s, json!([{"op":"unlink","link":"LK-99"}]));
     assert_eq!(at_and_code(&r), [("/ops/0/link".into(), "not_found")]);
 }
 

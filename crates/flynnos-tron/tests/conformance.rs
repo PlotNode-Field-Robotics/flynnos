@@ -560,17 +560,38 @@ fn inverses_use_before_values() {
         Some("FT-2"),
         json!({"type": "blocks", "to": "FT-3"}),
     );
-    // a link's inverse removes the record it made, and needs to know which
+    // a link's inverse removes the record it made. The number in `before`
+    // is only what the step expected, so a link between two items is undone
+    // by its ends; a link to an outside end, which has none to name, by number
     assert!(r.domain.inverse(&l, None, None).is_none());
-    let made = json!({"link_made": "LK-4"});
+    let made = json!({"link_made": "LK-4", "link_made_by": {"by": "a", "session": "a-s1"}});
     let il = r.domain.inverse(&l, Some(&made), None).unwrap();
+    assert_eq!(il.kind, "item.unlink");
     assert_eq!(
-        (il.kind.as_str(), il.args.clone()),
-        (
-            "item.unlink",
-            json!({"link": "LK-4"}).as_object().unwrap().clone()
-        )
+        Value::Object(il.args.clone()),
+        json!({"type": "blocks", "to": "FT-3",
+            "made": {"floor": "LK-4", "by": "a", "session": "a-s1"}})
     );
+    // no record of who made it: no undo to offer
+    assert!(
+        r.domain
+            .inverse(&l, Some(&json!({"link_made": "LK-4"})), None)
+            .is_none()
+    );
+    let ext = step(
+        "item.link",
+        Some("FT-2"),
+        json!({"type": "references", "to": "url:https://example.com/x"}),
+    );
+    let il = r.domain.inverse(&ext, Some(&made), None).unwrap();
+    assert_eq!(il.args["link"], json!("LK-4"));
+    // neither an item nor a real outside end: nothing to undo by
+    let odd = step(
+        "item.link",
+        Some("FT-2"),
+        json!({"type": "blocks", "to": "nonsense"}),
+    );
+    assert!(r.domain.inverse(&odd, Some(&made), None).is_none());
     // an unlink's inverse puts the link back whole
     let gone = json!({"link_removed": {"link": "LK-4", "from": "FT-2", "type": "blocks",
         "to": "FT-3", "note": "n"}});
@@ -663,6 +684,8 @@ fn a_batch_is_one_disc_append_with_versions_echoed() {
             ("FT-1".to_owned(), Version("v:1".into())),
             ("FT-2".to_owned(), Version("v:1".into())),
             ("FT-3".to_owned(), Version("v:1".into())),
+            // the link record the batch minted, under its real number
+            ("LK-1".to_owned(), Version("v:1".into())),
         ]
     );
     r.store.read(|v, _| {
@@ -2175,8 +2198,8 @@ fn a_link_made_by_another_writer_before_the_lock_is_retaken_and_shows_as_no_chan
         .unwrap();
     r.store.read(|v, _| assert_eq!(v.links.live().count(), 1));
 
-    // Another link taken in between: A prepares again, gets LK-3, and its
-    // inverse removes LK-3 only.
+    // A different link taken in between does not refuse A's: the store
+    // numbers A's record itself, and A's inverse removes that record only.
     let mine = step(
         "item.link",
         Some("FT-1"),
@@ -2195,23 +2218,282 @@ fn a_link_made_by_another_writer_before_the_lock_is_retaken_and_shows_as_no_chan
         )],
     )
     .unwrap();
-    assert!(matches!(
-        r.journal.commit_atomic(&atomic(&a, 18, vec![prep.records])),
-        Err(JournalError::IdTaken { .. })
-    ));
-    let prep = prepare_one(&r, &a, 19, &mine).unwrap();
-    assert_eq!(prep.before.as_ref().unwrap()["link_made"], json!("LK-3"));
     r.journal
-        .commit_atomic(&atomic(&a, 20, vec![prep.records.clone()]))
+        .commit_atomic(&atomic(&a, 18, vec![prep.records.clone()]))
         .unwrap();
+    r.store.read(|v, _| {
+        let live: Vec<(u64, String)> = v
+            .links
+            .live()
+            .map(|l| (l.no, format!("{} {}", l.ty, l.from)))
+            .collect();
+        // B's link took LK-2 first; A's record is LK-3
+        assert_eq!(live.len(), 3, "{live:?}");
+        assert_eq!(live[2].0, 3);
+        assert_eq!(live[2].1, "relates FT-1");
+    });
     let undo = r.domain.inverse(&mine, prep.before.as_ref(), None).unwrap();
     assert_eq!(undo.kind, "item.unlink");
-    assert_eq!(undo.args["link"], json!("LK-3"));
-    r.run(&a, 21, "undo", &[undo]).unwrap();
+    r.run(&a, 19, "undo", &[undo]).unwrap();
     r.store.read(|v, _| {
         let live: Vec<u64> = v.links.live().map(|l| l.no).collect();
         assert_eq!(live, [1, 2]);
     });
+}
+
+#[test]
+fn unrelated_links_prepared_together_all_commit() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let (a, b, c) = (who("a"), who("b"), who("c"));
+    let links = [
+        step(
+            "item.link",
+            Some("FT-1"),
+            json!({"type": "blocks", "to": "FT-2"}),
+        ),
+        step(
+            "item.link",
+            Some("FT-1"),
+            json!({"type": "blocks", "to": "FT-3"}),
+        ),
+        step(
+            "item.link",
+            Some("FT-2"),
+            json!({"type": "blocks", "to": "FT-3"}),
+        ),
+    ];
+    // all three prepare over the same live state: each expects LK-1
+    let preps: Vec<_> = [&a, &b, &c]
+        .iter()
+        .zip(&links)
+        .map(|(p, st)| prepare_one(&r, p, 11, st).unwrap())
+        .collect();
+    for p in &preps {
+        assert_eq!(p.before.as_ref().unwrap()["link_made"], json!("LK-1"));
+    }
+    for (n, (p, prep)) in [&a, &b, &c].iter().zip(&preps).enumerate() {
+        let done = r
+            .journal
+            .commit_atomic(&atomic(p, 12 + n as u64, vec![prep.records.clone()]))
+            .unwrap_or_else(|e| panic!("writer {n}: {e:?}"));
+        // the minted number is reported, not the expected LK-1
+        let lk = format!("LK-{}", n + 1);
+        assert!(
+            done.versions.iter().any(|(t, _)| *t == lk),
+            "{lk} in {:?}",
+            done.versions
+        );
+    }
+    r.store.read(|v, _| {
+        let live: Vec<(u64, String, String)> = v
+            .links
+            .live()
+            .map(|l| (l.no, l.from.to_string(), l.to.to_string()))
+            .collect();
+        assert_eq!(live.len(), 3, "{live:?}");
+        assert_eq!(live.iter().map(|l| l.0).collect::<Vec<_>>(), [1, 2, 3]);
+    });
+    // each undo removes its own link only
+    for (n, st) in links.iter().enumerate().rev() {
+        let undo = r
+            .domain
+            .inverse(st, preps[n].before.as_ref(), None)
+            .unwrap();
+        r.run(&a, 20 + n as u64, "undo", &[undo]).unwrap();
+        r.store.read(|v, _| assert_eq!(v.links.live().count(), n));
+    }
+}
+
+#[test]
+fn the_same_link_made_concurrently_is_one_link_and_the_loser_has_no_inverse() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let (a, b) = (who("a"), who("b"));
+    let blocks = step(
+        "item.link",
+        Some("FT-2"),
+        json!({"type": "blocks", "to": "FT-3"}),
+    );
+    let pa = prepare_one(&r, &a, 11, &blocks).unwrap();
+    let pb = prepare_one(&r, &b, 11, &blocks).unwrap();
+    r.journal
+        .commit_atomic(&atomic(&a, 12, vec![pa.records.clone()]))
+        .unwrap();
+    // B's link is live now: refused, nothing written, prepared again
+    assert!(matches!(
+        r.journal.commit_atomic(&atomic(&b, 13, vec![pb.records])),
+        Err(JournalError::IdTaken { .. })
+    ));
+    let again = prepare_one(&r, &b, 14, &blocks).unwrap();
+    assert!(again.records.is_empty());
+    assert!(again.summary.starts_with("no change"), "{}", again.summary);
+    assert!(
+        r.domain
+            .inverse(&blocks, again.before.as_ref(), None)
+            .is_none()
+    );
+    r.journal
+        .commit_atomic(&atomic(&b, 15, vec![again.records]))
+        .unwrap();
+    r.store.read(|v, _| assert_eq!(v.links.live().count(), 1));
+    // A's undo removes the one link it made
+    let undo = r.domain.inverse(&blocks, pa.before.as_ref(), None).unwrap();
+    r.run(&a, 16, "undo", &[undo]).unwrap();
+    r.store.read(|v, _| assert_eq!(v.links.live().count(), 0));
+}
+
+#[test]
+fn an_undo_refuses_a_link_that_is_not_the_one_it_made() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let (a, b) = (who("a"), who("b"));
+    let blocks = step(
+        "item.link",
+        Some("FT-2"),
+        json!({"type": "blocks", "to": "FT-3"}),
+    );
+    let prep = prepare_one(&r, &a, 11, &blocks).unwrap();
+    r.journal
+        .commit_atomic(&atomic(&a, 12, vec![prep.records.clone()]))
+        .unwrap();
+    // B removes it and makes the same pair again
+    let unlink = step(
+        "item.unlink",
+        Some("FT-2"),
+        json!({"type": "blocks", "to": "FT-3"}),
+    );
+    r.run(&b, 13, "b-unlink", &[unlink]).unwrap();
+    r.run(&b, 14, "b-link", std::slice::from_ref(&blocks))
+        .unwrap();
+    let undo = r
+        .domain
+        .inverse(&blocks, prep.before.as_ref(), None)
+        .unwrap();
+    let refused = r.domain.prepare(
+        &Ctx {
+            principal: &a,
+            now_ms: 15,
+        },
+        &Resolved {
+            index: 0,
+            step: undo,
+        },
+        &[],
+        &StagedMap::default(),
+    );
+    let p = refused.unwrap_err();
+    assert_eq!(p.code, "conflict", "{p:?}");
+    // B's link survives
+    r.store.read(|v, _| {
+        let live: Vec<_> = v.links.live().map(|l| (l.no, l.by.clone())).collect();
+        assert_eq!(live, [(2, "b".to_string())]);
+    });
+}
+
+#[test]
+fn minted_links_are_replayed_as_committed_and_a_made_then_removed_link_has_its_final_version() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    // a link made, and another made and removed in the same batch
+    let res = r
+        .run(
+            &p,
+            11,
+            "k-links",
+            &[
+                step(
+                    "item.link",
+                    Some("FT-1"),
+                    json!({"type": "blocks", "to": "FT-2"}),
+                ),
+                step(
+                    "item.link",
+                    Some("FT-2"),
+                    json!({"type": "blocks", "to": "FT-3"}),
+                ),
+                step(
+                    "item.unlink",
+                    Some("FT-2"),
+                    json!({"type": "blocks", "to": "FT-3"}),
+                ),
+            ],
+        )
+        .unwrap();
+    let lk = |n: &str| {
+        res.versions
+            .iter()
+            .find(|(t, _)| t == n)
+            .map(|(_, v)| v.0.clone())
+    };
+    assert_eq!(lk("LK-1").as_deref(), Some("v:1"), "{:?}", res.versions);
+    assert_eq!(lk("LK-2").as_deref(), Some("v:2"), "{:?}", res.versions);
+    // records() gives back what the commit returned
+    let recs = r.journal.records(res.seq, 1).unwrap();
+    let Record::Atomic(seq, _, _, versions) = &recs[0] else {
+        panic!("not atomic")
+    };
+    assert_eq!(*seq, res.seq);
+    assert_eq!(*versions, res.versions);
+}
+
+#[test]
+fn a_malformed_made_is_an_invalid_argument_at_plan_and_at_prepare() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    let ctx = Ctx {
+        principal: &p,
+        now_ms: 11,
+    };
+    for bad in [
+        json!("LK-1"),
+        json!({"floor": "LK-1"}),
+        json!({"floor": "x", "by": "a", "session": "s"}),
+    ] {
+        let st = step(
+            "item.unlink",
+            Some("FT-2"),
+            json!({"type": "blocks", "to": "FT-3", "made": bad}),
+        );
+        match r.domain.validate(&ctx, 0, &st, &StagedMap::default()) {
+            Check::Refused(ps) => assert_eq!(ps[0].code, "invalid_argument", "{ps:?}"),
+            _ => panic!("planned a malformed made"),
+        }
+        let e = prepare_one(&r, &p, 11, &st).unwrap_err();
+        assert_eq!(e.code, "invalid_argument", "{e:?}");
+    }
+}
+
+#[test]
+fn a_link_to_an_outside_end_still_names_its_number_exactly() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let (a, b) = (who("a"), who("b"));
+    let url = step(
+        "item.link",
+        Some("FT-2"),
+        json!({"type": "references", "to": "url:https://example.com/a"}),
+    );
+    let prep = prepare_one(&r, &a, 11, &url).unwrap();
+    r.run(
+        &b,
+        12,
+        "b",
+        &[step(
+            "item.link",
+            Some("FT-1"),
+            json!({"type": "blocks", "to": "FT-3"}),
+        )],
+    )
+    .unwrap();
+    // its undo can name only a number, so a moved number is refused (and
+    // prepared again), never written under another number
+    assert!(matches!(
+        r.journal.commit_atomic(&atomic(&a, 13, vec![prep.records])),
+        Err(JournalError::IdTaken { .. })
+    ));
 }
 
 #[test]
