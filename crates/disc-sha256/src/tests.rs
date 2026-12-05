@@ -287,3 +287,23 @@ fn pseudo_random_vectors_match_the_independent_implementations() {
         assert_eq!(sha256(&data), unhex(want), "input {i} ({n} bytes)");
     }
 }
+
+/// A hasher whose internal buffer still holds the bytes of an earlier block
+/// (all 0xff) must pad with zeros, not with that stale data. Checked for both
+/// padding shapes: the length fits in the last block (10 bytes left over) and
+/// it does not (60 bytes left over). One-shot hashing, itself pinned by the
+/// known-answer vectors above, gives the expected digest.
+#[test]
+fn padding_ignores_stale_bytes_left_in_the_buffer() {
+    for tail in [0usize, 10, 55, 56, 60, 63] {
+        let mut data = Vec::new();
+        data.extend_from_slice(&[0xff; 64]);
+        data.extend((0..tail).map(|j| b'a' + (j % 26) as u8));
+        let mut h = Sha256::new();
+        // 1 + 63 bytes go through the buffer, so it ends up full of 0xff.
+        h.update(&data[..1]);
+        h.update(&data[1..64]);
+        h.update(&data[64..]);
+        assert_eq!(h.finalize(), sha256(&data), "tail of {tail} bytes");
+    }
+}

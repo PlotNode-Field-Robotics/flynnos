@@ -107,10 +107,18 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     d == 0
 }
 
+/// The lock file for a ledger: the full file name with `.lock` appended, so a
+/// ledger that is itself called `x.lock` gets `x.lock.lock`, never itself.
+fn lock_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    std::path::PathBuf::from(name)
+}
+
 /// Take an advisory OS lock (`flock`) beside the ledger. The kernel drops it
 /// when the process ends however it ends, so a crash leaves nothing stale.
 fn lock_ledger(path: &std::path::Path) -> std::fs::File {
-    let lock = path.with_extension("lock");
+    let lock = lock_path(path);
     let f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -278,5 +286,20 @@ async fn main() {
     };
     if let Err(e) = r {
         die(&format!("{e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lock_path;
+    use std::path::Path;
+
+    #[test]
+    fn lock_path_appends_to_the_full_file_name() {
+        assert_eq!(lock_path(Path::new("items.db")), Path::new("items.db.lock"));
+        assert_eq!(lock_path(Path::new("d/items")), Path::new("d/items.lock"));
+        // A ledger that ends in .lock must not get its own file as the lock.
+        assert_eq!(lock_path(Path::new("x.lock")), Path::new("x.lock.lock"));
+        assert_ne!(lock_path(Path::new("x.lock")), Path::new("x.lock"));
     }
 }
