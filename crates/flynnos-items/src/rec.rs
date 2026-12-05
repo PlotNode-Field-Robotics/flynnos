@@ -517,6 +517,8 @@ struct LinkReplay {
     moved: Option<u64>,
     /// what each expected number got (`None`: the link was already there)
     pins: BTreeMap<u64, Option<u64>>,
+    /// the link numbers the batch removes again
+    removed: Vec<u64>,
 }
 
 fn replay_links(view: &View, table: &LinkTable, recs: &[WriteRec]) -> LinkReplay {
@@ -577,6 +579,7 @@ fn replay_links(view: &View, table: &LinkTable, recs: &[WriteRec]) -> LinkReplay
         }
     }
     out.pins = lk.pins;
+    out.removed = lk.removed.keys().copied().collect();
     out
 }
 
@@ -603,15 +606,22 @@ pub fn link_ids_moved(view: &View, table: &LinkTable, recs: &[WriteRec]) -> Opti
 
 /// The link numbers the store will give a batch's link records, over `view`
 /// under the writer lock: for each `LK-n` (internal id) a record expected,
-/// the `LK-n` it gets. A record whose link is already there gets none. The
-/// numbers the journal reports as final, never the expected ones.
-pub fn link_numbers(view: &View, table: &LinkTable, recs: &[WriteRec]) -> BTreeMap<u64, u64> {
-    replay_links(view, table, recs)
-        .pins
+/// the `LK-n` it gets and the version that record's stream ends the batch at
+/// (2 if the batch also removes it). A record whose link is already there
+/// gets none. These are the numbers the journal reports as final, never the
+/// expected ones.
+pub fn link_numbers(
+    view: &View,
+    table: &LinkTable,
+    recs: &[WriteRec],
+) -> BTreeMap<u64, (u64, u32)> {
+    let r = replay_links(view, table, recs);
+    r.pins
         .into_iter()
         .filter_map(|(p, n)| {
-            n.and_then(|n| crate::ids::make_id(flynnos_links::LINK_PREFIX, n))
-                .map(|n| (p, n))
+            let n = n?;
+            let id = crate::ids::make_id(flynnos_links::LINK_PREFIX, n)?;
+            Some((p, (id, 1 + u32::from(r.removed.contains(&n)))))
         })
         .collect()
 }

@@ -238,10 +238,22 @@ const LINK_MADE: &str = "link_made";
 /// `session`), so its undo can tell that link from a later one between the
 /// same ends.
 const LINK_BY: &str = "link_made_by";
-/// The domain-only argument of an undo's unlink: `{floor, by, session}`. The
-/// link it finds must be numbered at or above `floor` and made by that
-/// writer, or the undo is a conflict.
+/// The argument an undo's unlink carries (a caller can send it too):
+/// `{floor, by, session}`. It can only refuse: the link the unlink finds must
+/// be numbered at or above `floor` and made by that writer, or the step is a
+/// conflict. The planner checks its shape; it takes no part in the plan.
 const MADE: &str = "made";
+
+/// `made` as `(floor, by, session)`; `None` if it is not that shape.
+fn parse_made(m: &Value) -> Option<(u64, &str, &str)> {
+    let floor = m
+        .get("floor")?
+        .as_str()?
+        .strip_prefix("LK-")?
+        .parse::<u64>()
+        .ok()?;
+    Some((floor, m.get("by")?.as_str()?, m.get("session")?.as_str()?))
+}
 
 /// The key an unlink step's `before` carries with the link it removes (its
 /// `LK-n`, ends, type, note, anchor and meta), so its inverse puts it back
@@ -409,8 +421,16 @@ fn step_to_op(index: usize, step: &Step) -> Result<Value, Problem> {
     }
     let mut o = Map::new();
     for (k, x) in &step.args {
-        // `made` is for `prepare` alone (who made the link an undo removes)
+        // `made` only ever refuses (see [`MADE`]): checked here, not sent on
         if k == MADE && v == "unlink" {
+            if parse_made(x).is_none() {
+                return Err(problem(
+                    index,
+                    "/args/made",
+                    "invalid_argument",
+                    "made must be {floor: \"LK-n\", by, session}",
+                ));
+            }
             continue;
         }
         if matches!(k.as_str(), "op" | "id" | "from" | "expected_version" | "as") {
@@ -740,6 +760,14 @@ where
         let i = step.index;
         let s = &step.step;
         let schema = self.schema();
+        if s.kind == "item.unlink" && s.args.get(MADE).is_some_and(|m| parse_made(m).is_none()) {
+            return Err(problem(
+                i,
+                "/args/made",
+                "invalid_argument",
+                "made must be {floor: \"LK-n\", by, session}",
+            ));
+        }
         // The records of the earlier steps of this batch, as the engine hands
         // them back. Prepare does not trust the staged view for them: ids and
         // `before` values are folded from the records themselves over the
@@ -1065,22 +1093,21 @@ where
                                     // another writer or numbered below what this
                                     // batch could have got, is not that link.
                                     if let Some(m) = s.args.get(MADE) {
-                                        let floor = m
-                                            .get("floor")
-                                            .and_then(Value::as_str)
-                                            .and_then(|t| t.strip_prefix("LK-"))
-                                            .and_then(|n| n.parse::<u64>().ok());
-                                        let who = |k: &str| m.get(k).and_then(Value::as_str);
+                                        let (floor, by, se) = parse_made(m).ok_or_else(|| {
+                                            problem(
+                                                i,
+                                                "/args/made",
+                                                "invalid_argument",
+                                                "made must be {floor: \"LK-n\", by, session}",
+                                            )
+                                        })?;
                                         let live = view
                                             .links
                                             .get(flynnos_items::ids::num_of(x.lk))
                                             .filter(|r| r.live());
-                                        let mine = match (floor, who("by"), who("session")) {
-                                            (Some(f), Some(by), Some(se)) => live.is_none_or(|r| {
-                                                r.no >= f && r.by == by && r.session == se
-                                            }),
-                                            _ => false,
-                                        };
+                                        let mine = live.is_none_or(|r| {
+                                            r.no >= floor && r.by == by && r.session == se
+                                        });
                                         if !mine {
                                             return Err(problem(
                                                 i,

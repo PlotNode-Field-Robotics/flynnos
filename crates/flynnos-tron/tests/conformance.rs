@@ -2392,6 +2392,81 @@ fn an_undo_refuses_a_link_that_is_not_the_one_it_made() {
 }
 
 #[test]
+fn minted_links_are_replayed_as_committed_and_a_made_then_removed_link_has_its_final_version() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    // a link made, and another made and removed in the same batch
+    let res = r
+        .run(
+            &p,
+            11,
+            "k-links",
+            &[
+                step(
+                    "item.link",
+                    Some("FT-1"),
+                    json!({"type": "blocks", "to": "FT-2"}),
+                ),
+                step(
+                    "item.link",
+                    Some("FT-2"),
+                    json!({"type": "blocks", "to": "FT-3"}),
+                ),
+                step(
+                    "item.unlink",
+                    Some("FT-2"),
+                    json!({"type": "blocks", "to": "FT-3"}),
+                ),
+            ],
+        )
+        .unwrap();
+    let lk = |n: &str| {
+        res.versions
+            .iter()
+            .find(|(t, _)| t == n)
+            .map(|(_, v)| v.0.clone())
+    };
+    assert_eq!(lk("LK-1").as_deref(), Some("v:1"), "{:?}", res.versions);
+    assert_eq!(lk("LK-2").as_deref(), Some("v:2"), "{:?}", res.versions);
+    // records() gives back what the commit returned
+    let recs = r.journal.records(res.seq, 1).unwrap();
+    let Record::Atomic(seq, _, _, versions) = &recs[0] else {
+        panic!("not atomic")
+    };
+    assert_eq!(*seq, res.seq);
+    assert_eq!(*versions, res.versions);
+}
+
+#[test]
+fn a_malformed_made_is_an_invalid_argument_at_plan_and_at_prepare() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    let ctx = Ctx {
+        principal: &p,
+        now_ms: 11,
+    };
+    for bad in [
+        json!("LK-1"),
+        json!({"floor": "LK-1"}),
+        json!({"floor": "x", "by": "a", "session": "s"}),
+    ] {
+        let st = step(
+            "item.unlink",
+            Some("FT-2"),
+            json!({"type": "blocks", "to": "FT-3", "made": bad}),
+        );
+        match r.domain.validate(&ctx, 0, &st, &StagedMap::default()) {
+            Check::Refused(ps) => assert_eq!(ps[0].code, "invalid_argument", "{ps:?}"),
+            _ => panic!("planned a malformed made"),
+        }
+        let e = prepare_one(&r, &p, 11, &st).unwrap_err();
+        assert_eq!(e.code, "invalid_argument", "{e:?}");
+    }
+}
+
+#[test]
 fn a_link_to_an_outside_end_still_names_its_number_exactly() {
     let mut r = Rig::new(open(Mem::new()));
     seed(&mut r);
