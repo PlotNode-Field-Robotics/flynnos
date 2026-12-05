@@ -518,7 +518,7 @@ impl<'a> Parser<'a> {
                 let quote = m
                     .get("quote")
                     .and_then(Value::as_str)
-                    .filter(|q| !q.is_empty());
+                    .filter(|q| !q.is_empty() && q.chars().count() <= 500);
                 let only = |allowed: &[&str]| m.keys().all(|k| allowed.contains(&k.as_str()));
                 let text = |k: &str| {
                     m.get(k)
