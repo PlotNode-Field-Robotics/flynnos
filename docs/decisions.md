@@ -15,3 +15,14 @@ New list for the `flynnos` repo, started 2026-12-05. Older decisions in the priv
 
 ## F-003 (2026-12-05): one MCP engine with S.A.W.
 FlynnOS and S.A.W. share one write-safety MCP engine. The S.A.W. team is asked to split the generic parts into a shared crate; FlynnOS builds its item store and ticket model on top of it.
+
+## F-004 (2026-12-05): ticket model, round 1
+1. Three optional dates: start (hidden until then), planned, due (hard deadline).
+2. A ticket's kind decides its extra fields and its own statuses; every kind maps its statuses onto shared groups (backlog, todo, active, waiting, done, canceled).
+3. Assets as their own items: agreed in principle, design being worked through (tickets.md 4.6).
+4. Recurring tickets: due by calendar rule, time since last done, or a meter (miles, hours), whichever first; the next copy opens when the last one closes.
+5. An epic is a ticket of kind epic, with children under it through a parent link. A project is its own, larger item that holds many epics and tickets, finishes, and will get more features later.
+6. Subject only; no separate name field. Category is a dropdown, shape to be settled.
+
+## F-005 (2026-12-05): private-data report goes to the private repo
+The nightly private-data check posts only a count publicly. The detailed report (places) is filed as an issue in the private design repo, PlotNode-Field-Robotics/everything-app.
