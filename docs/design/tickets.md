@@ -139,6 +139,49 @@ Source: batch 2 (everything-app `docs/source/2026-12-05-tickets-2.md`). Still be
 - Tickets link to and from items in the other plugins: lists, calendar, reminders, notes, and anything in the knowledge store (documents, files, articles).
 - Links work both ways and are typed, using one link model shared by every plugin. That puts the link graph in the core, not inside tickets.
 
+### 4.6 Assets (draft for discussion)
+An asset is a first-class FlynnOS item for a physical or digital thing Joshua owns or runs. It lives in the core, not inside tickets, so every plugin can link to it.
+
+**Identity**
+- An ID that is never reused (`AS-7`), plus an optional short handle (`kia`, `cc2`, `arcade`).
+- A type from a closed list that can be extended: vehicle, solar/power, appliance, computer, network, phone/tablet, tool, home system (HVAC, water), property/room, software/account.
+- External IDs, so connectors can match it: the Home Assistant device id, the Victron/Solar Assistant device, the S.A.W. instrument, the MAC address, the VIN.
+
+**Where it sits**
+- `part_of`: assets nest. House > Garage > Solar system > Charge controller #2. Kia > Engine.
+- `located_in` points to a place or room asset.
+
+**Details**
+- Make, model, serial, purchase date, price, warranty end, and notes.
+- Serials, VINs and similar stay on the box, never on GitHub.
+- The kind of asset decides its extra fields, the same way the kind of ticket does. A vehicle has a plate and a tire size; a charge controller has a firmware version and a battery profile.
+
+**Meters**
+- Named readings over time: odometer (miles), engine hours, battery cycles, firmware version, and so on.
+- Each reading records its value, unit, time and source: entered by hand, from Home Assistant, from S.A.W., from Victron, or from a photo of the dash.
+- Readings are append-only, so the history is never lost.
+
+**What links to it**
+- Tickets point at it with an `about` link. The asset page becomes its full service log: every oil change, firmware update and repair, in order.
+- Recurring series attach to it ("oil change every 5,000 mi or 6 months"), triggered by its meters.
+- Knowledge store items: manuals, datasheets, receipts, wiring photos.
+- Lists, calendar events and notes link to it like anything else.
+
+**Lifecycle**
+- in service, stored, broken, retired, sold.
+- Retired assets keep their history.
+
+**How far to take it**
+- Make something an asset when at least one of these is true:
+  1. it gets maintained or serviced;
+  2. it has a reading worth tracking;
+  3. it has a warranty, manual or receipt worth finding again;
+  4. tickets are about it more than once.
+- Everything else stays a tag or plain text.
+- Claude suggests making an asset when tickets keep naming the same thing. It never creates one silently.
+- Import from what's already known: Home Assistant's device registry, the Eero client list, Victron/Solar Assistant (stage 6). These come in as "unconfirmed"; Joshua confirms or ignores each one, in bulk.
+- FlynnOS's own hardware (ARCADE, the CM4s, the PiKVM, the Yellow) is tracked as assets from day one.
+
 ## 5. Standards we must build against
 - **MWS (MCP Write Safety, isokron.ai/mws), 0.9 or newer.** Applies to every write; see 2.4.
 - **MCP 2026-07-28, the newest spec.** Applies to everything.
