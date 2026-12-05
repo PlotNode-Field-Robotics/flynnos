@@ -136,6 +136,8 @@ jobs:
           if [ -z "$GH_TOKEN" ]; then
             echo "::error::the secret PRIVACY_REPORT_TOKEN is not set in the Environment privacy"; exit 1
           fi
+          # List first, so a broken token fails every run, not only runs that found something.
+          num=$(gh issue list --repo "$PRIVATE_REPO" --state open --limit 100 --json number,title --jq 'map(select(.title | startswith("privacy check:")))[0].number // empty' 2>/dev/null) || { echo "::error::could not list issues in the private repository"; exit 1; }
           [ "$(cat "$RUNNER_TEMP/priv/status")" = found ] || exit 0
           places=$(cat "$RUNNER_TEMP/priv/places")
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
@@ -149,7 +151,6 @@ jobs:
           } > "$RUNNER_TEMP/priv/issue.md"
           # The report is capped at 60,000 bytes; GitHub stops at 65,536 characters.
           # One open issue is kept: any open issue whose title starts "privacy check:".
-          num=$(gh issue list --repo "$PRIVATE_REPO" --state open --limit 100 --json number,title --jq 'map(select(.title | startswith("privacy check:")))[0].number // empty' 2>/dev/null) || { echo "::error::could not list issues in the private repository"; exit 1; }
           if [ -n "$num" ]; then
             gh issue edit "$num" --repo "$PRIVATE_REPO" --title "$title" --body-file "$RUNNER_TEMP/priv/issue.md" > /dev/null 2>&1
           else
