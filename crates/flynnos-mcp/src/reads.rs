@@ -27,6 +27,10 @@ fn strs(v: Option<&Value>) -> Option<Vec<String>> {
 
 /// The smallest share of the byte budget one query of a batch gets.
 const MIN_QUERY_BYTES: usize = 500;
+/// The smallest share of a history budget one item gets.
+const MIN_ITEM_BYTES: usize = 300;
+/// Bytes kept back from a batch budget for the wrapper and the narrow hint.
+const HEADROOM: usize = 300;
 
 /// A refused query: one query of a batch fails alone, with its own errors.
 struct FindErr {
@@ -160,6 +164,7 @@ where
             args.get("cost_hint")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            true,
         ) {
             Ok(o) => read_ok(o),
             Err(e) => e.into_result(),
@@ -191,17 +196,24 @@ where
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let total_budget = Self::max_bytes(args);
-        let mut remaining = total_budget.saturating_sub(100);
+        // keep room for the wrapper and the one narrow hint
+        let mut remaining = total_budget.saturating_sub(HEADROOM);
         let mut results = Vec::new();
         let mut any_cut = false;
         let mut failed = 0;
+        let mut skipped = Vec::new();
         let n = queries.len();
         for (i, q) in queries.iter().enumerate() {
-            let share = (remaining / (n - i)).max(MIN_QUERY_BYTES);
-            let mut r = match self.find_one(q, share, cost) {
+            if remaining < MIN_QUERY_BYTES {
+                // the budget cannot afford another result: name the query, send no rows
+                any_cut = true;
+                skipped.push(json!(i));
+                continue;
+            }
+            let share = (remaining / (n - i)).max(MIN_QUERY_BYTES).min(remaining);
+            let mut r = match self.find_one(q, share, cost, false) {
                 Ok(o) => {
                     any_cut |= o.get("truncated").is_some();
-                    remaining = remaining.saturating_sub(size_of(&o));
                     o
                 }
                 Err(mut e) => {
@@ -216,20 +228,30 @@ where
             if let Some(l) = q.get("label") {
                 r["label"] = l.clone();
             }
+            remaining = remaining.saturating_sub(size_of(&r) + 1);
             results.push(r);
         }
         let mut o = json!({"results": results, "queries": n});
         if failed > 0 {
             o["failed"] = json!(failed);
         }
+        if !skipped.is_empty() {
+            o["skipped_queries"] = json!(skipped);
+        }
         if any_cut {
             o["truncated"] = json!(true);
-            o["narrow"] = json!({"argument": "max_bytes", "hint": format!("the shared byte budget ({total_budget}) cut at least one query; each cut result has its own next_cursor (send that query again alone with its cursor), or raise max_bytes, use fields or lower limit")});
+            o["narrow"] = json!({"argument": "max_bytes", "hint": "the shared byte budget cut a query; send a cut query or one in skipped_queries again alone (with its next_cursor if it has one), or raise max_bytes"});
         }
         read_ok(o)
     }
 
-    fn find_one(&self, args: &Value, max_bytes: usize, cost: bool) -> Result<Value, FindErr> {
+    fn find_one(
+        &self,
+        args: &Value,
+        max_bytes: usize,
+        cost: bool,
+        first_row_free: bool,
+    ) -> Result<Value, FindErr> {
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
         let state = args.get("state").and_then(Value::as_str).unwrap_or("open");
         let kinds = strs(args.get("kinds"));
@@ -404,7 +426,9 @@ where
             for it in hits.iter().skip(offset).take(limit) {
                 let r = row(it);
                 let n = size_of(&r) + 1;
-                if used + n > max_bytes && !rows.is_empty() {
+                // the single form always sends its first row so a caller can make
+                // progress; in a batch the budget is a hard limit
+                if used + n > max_bytes && (!rows.is_empty() || !first_row_free) {
                     cut = true;
                     break;
                 }
@@ -553,7 +577,8 @@ where
             .enumerate()
         {
             match self.id_arg(x, &format!("/ids/{i}")) {
-                Ok(n) => ids.push(n),
+                Ok(n) if !ids.contains(&n) => ids.push(n),
+                Ok(_) => {} // the same item twice is answered once
                 Err(e) => errs.push(e),
             }
         }
@@ -566,9 +591,10 @@ where
             );
         }
         let out = self.store.read(|v, _| {
-            let mut remaining = max_bytes.saturating_sub(200);
+            let mut remaining = max_bytes.saturating_sub(HEADROOM);
             let mut items = Vec::new();
             let mut missing = Vec::new();
+            let mut omitted = Vec::new();
             let mut cut = false;
             let n = ids.len();
             for (k, id) in ids.iter().enumerate() {
@@ -580,13 +606,19 @@ where
                 let mut all: Vec<(u64, Value)> = it.history.iter().map(|h| (h.seq, self.hist_json_pub(v, it.id, h))).collect();
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
                 let total = all.len();
-                let share = (remaining / (n - k)).max(300);
+                if remaining < MIN_ITEM_BYTES {
+                    // the budget cannot afford this item: name it, ask for it alone
+                    cut = true;
+                    omitted.push(json!(id_str(self, v, it.id)));
+                    continue;
+                }
+                let share = (remaining / (n - k)).max(MIN_ITEM_BYTES).min(remaining);
                 let mut rows = Vec::new();
                 let mut used = 80usize;
                 let mut item_cut = false;
                 for (_, j) in all.into_iter().take(limit) {
                     let sz = size_of(&j) + 1;
-                    if used + sz > share && !rows.is_empty() {
+                    if used + sz > share {
                         item_cut = true;
                         break;
                     }
@@ -594,25 +626,28 @@ where
                     rows.push(j);
                 }
                 item_cut |= total > rows.len();
-                remaining = remaining.saturating_sub(used);
                 let mut o = json!({"id": id_str(self, v, it.id), "total": total, "shown": rows.len(), "entries": rows});
                 if item_cut {
                     o["truncated"] = json!(true);
                     cut = true;
                 }
+                remaining = remaining.saturating_sub(size_of(&o) + 1);
                 items.push(o);
             }
             let mut o = json!({"items": items, "marker": format!("m:{}", v.last_seq)});
             if !missing.is_empty() {
                 o["not_found"] = json!(missing);
             }
+            if !omitted.is_empty() {
+                o["omitted_ids"] = json!(omitted);
+            }
             if cut {
                 o["truncated"] = json!(true);
-                o["narrow"] = json!({"argument": "ids", "hint": format!("the shared byte budget ({max_bytes}) or limit cut at least one item (see its truncated); ask for those ids again alone, lower limit, or raise max_bytes")});
+                o["narrow"] = json!({"argument": "ids", "hint": "the shared byte budget cut an item (see its truncated or omitted_ids); ask for those ids again alone, lower limit, or raise max_bytes"});
             }
             o
         });
-        if out["items"].as_array().is_some_and(Vec::is_empty) {
+        if out["items"].as_array().is_some_and(Vec::is_empty) && out.get("omitted_ids").is_none() {
             return error(
                 "not_found",
                 "none of those items exist",

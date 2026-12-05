@@ -1014,15 +1014,26 @@ fn history_ids_share_one_budget() {
     // the single form is unchanged
     let one = t.ok("history", json!({"id": "T-2"}), &a);
     assert!(one.get("items").is_none() && one["entries"].is_array());
-    // a tiny budget: every item still answers, and the cut ones say so
+    // a small budget: cut items say so, the ones it cannot afford are named in
+    // omitted_ids, and the response stays near max_bytes
     let r = t.ok(
         "history",
-        json!({"ids": ["T-2", "T-3", "E-1"], "max_bytes": 500}),
+        json!({"ids": ["T-2", "T-3", "E-1"], "max_bytes": 900}),
         &a,
     );
-    assert_eq!(r["items"].as_array().unwrap().len(), 3);
+    let omitted = r
+        .get("omitted_ids")
+        .map_or(0, |o| o.as_array().unwrap().len());
+    assert_eq!(r["items"].as_array().unwrap().len() + omitted, 3);
     assert_eq!(r["truncated"], true);
-    assert!(r["items"][0]["shown"].as_u64().unwrap() >= 1);
+    assert!(
+        r.to_string().len() <= 900 + 300,
+        "{} bytes",
+        r.to_string().len()
+    );
+    // the same item twice is answered once
+    let r = t.ok("history", json!({"ids": ["T-2", "T-2"]}), &a);
+    assert_eq!(r["items"].as_array().unwrap().len(), 1);
     // unknown items are named, not fatal
     let r = t.ok("history", json!({"ids": ["T-2", "T-77"]}), &a);
     assert_eq!(r["not_found"].as_array().unwrap().len(), 1);
@@ -1140,4 +1151,67 @@ fn batch_tools_document_batch_examples() {
         let has = d.description.contains(needle) || schema.contains(needle);
         assert!(has, "{name} must document its batch form");
     }
+}
+
+#[test]
+fn batch_reads_stay_within_the_budget() {
+    let (t, a) = seeded();
+    let many: Vec<Value> = (0..30)
+        .map(|i| json!({"op":"create","kind":"task","fields":{"title":format!("Padding task number {i} with a longish title"),"description":"d"}}))
+        .collect();
+    t.apply_ops(json!(many), "key-fq-seed-02", &a);
+    // find: 10 queries at the smallest budget
+    let qs: Vec<Value> = (0..10)
+        .map(|_| json!({"kinds": ["task"], "limit": 40}))
+        .collect();
+    let r = t.ok("find", json!({"queries": qs, "max_bytes": 500}), &a);
+    let n = r.to_string().len();
+    assert!(n <= 500 + 400, "find answered {n} bytes for max_bytes 500");
+    assert_eq!(r["truncated"], true);
+    let res = r["results"].as_array().unwrap();
+    assert_eq!(
+        res.len() + r["skipped_queries"].as_array().unwrap().len(),
+        10
+    );
+    assert!(
+        res.iter().all(|x| x["truncated"] == true),
+        "every answered query says it was cut"
+    );
+    // a bigger budget: rows are cut without sending a row that does not fit
+    let qs: Vec<Value> = (0..3)
+        .map(|_| json!({"kinds": ["task"], "limit": 40}))
+        .collect();
+    let r = t.ok("find", json!({"queries": qs, "max_bytes": 2500}), &a);
+    assert!(r.to_string().len() <= 2500 + 400, "{}", r.to_string().len());
+    // history: 50 ids at the smallest budget
+    let mut ids: Vec<String> = (2..=31).map(|i| format!("T-{i}")).collect();
+    ids.extend((0..2).map(|_| "E-1".to_owned()));
+    let r = t.ok("history", json!({"ids": ids, "max_bytes": 500}), &a);
+    let n = r.to_string().len();
+    assert!(
+        n <= 500 + 400 + 31 * 20,
+        "history answered {n} bytes for max_bytes 500"
+    );
+    assert_eq!(r["truncated"], true);
+    assert!(r["omitted_ids"].as_array().is_some_and(|o| !o.is_empty()));
+}
+
+#[test]
+fn replayed_batch_release_and_comment_name_what_the_first_call_did() {
+    let (t, a) = seeded();
+    let cl = claim_three(&t, &a);
+    let args = json!({"claims": [{"claim": cl[0].0, "token": cl[0].1}, {"claim": cl[2].0, "token": cl[2].1}], "idempotency_key": "key-rbatch-rp1"});
+    let first = t.ok("release", args.clone(), &a);
+    let again = t.ok("release", args, &a);
+    assert_eq!(again["mws"]["replayed"], true);
+    assert_eq!(again["data"]["released"], first["data"]["released"]);
+    assert_eq!(again["mws"]["items"], first["mws"]["items"]);
+    assert_eq!(again["mws"]["items"].as_array().unwrap().len(), 2);
+    let args = json!({"comments": [{"id": "T-2", "body": "a"}, {"id": "T-3", "body": "b"}, {"id": "T-2", "body": "c"}], "idempotency_key": "key-cbatch-rp2"});
+    let first = t.ok("comment", args.clone(), &a);
+    let again = t.ok("comment", args, &a);
+    assert_eq!(again["mws"]["replayed"], true);
+    assert_eq!(again["data"]["comments"], first["data"]["comments"]);
+    assert_eq!(again["data"]["comments"].as_array().unwrap().len(), 3);
+    assert_eq!(again["mws"]["items"], first["mws"]["items"]);
 }

@@ -287,12 +287,13 @@ where
                 drop(im);
                 let (labels, nos): (Vec<String>, Vec<u64>) = self.store.read(|v, _| {
                     let labels = list.iter().map(|(i, _)| id_str(self, v, *i)).collect();
-                    let mut nos: Vec<u64> = v
-                        .comments
-                        .values()
-                        .flat_map(|l| l.iter().filter(|x| x.meta.rc == c.no).map(|x| x.no))
-                        .collect();
-                    nos.sort_unstable();
+                    let nos = v
+                        .journal
+                        .get(&c.no)
+                        .and_then(|j| j.blob.get("comments"))
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                        .unwrap_or_default();
                     (labels, nos)
                 });
                 let ids: Vec<String> = nos.iter().map(|n| format!("cm-{n}")).collect();
@@ -624,6 +625,19 @@ where
                     }
                 }
             }
+            // batch forms: what the first call named is in its journal blob
+            let blob = j.map(|j| &j.blob);
+            let released: Vec<String> = blob.and_then(|b| b.get("claims")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|n| format!("cl-{n}")).collect()).unwrap_or_default();
+            let comments: Vec<String> = blob.and_then(|b| b.get("comments")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|n| format!("cm-{n}")).collect()).unwrap_or_default();
+            for l in &released {
+                items.push(json!({"id": l, "outcome": "applied"}));
+            }
+            if !comments.is_empty() {
+                let mut labels: Vec<String> = blob.and_then(|b| b.get("items")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|i| id_str(self, v, i)).collect()).unwrap_or_default();
+                labels.sort();
+                labels.dedup();
+                items.extend(labels.iter().map(|l| json!({"id": l, "outcome": "applied"})));
+            }
             let live_claim = v.claims.values().any(|c| c.rc == rc && c.live(now));
             let claim = v.claims.values().find(|c| c.rc == rc).map(|c| format!("cl-{}", c.no)).or_else(|| j.and_then(|j| j.blob.get("claim")).and_then(Value::as_u64).map(|n| format!("cl-{n}")));
             let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
@@ -632,6 +646,12 @@ where
             let data = json!({"created": created, "created_ids": created_ids, "claim": claim, "ledger": ledger, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
             let data = {
                 let mut d = data;
+                if !released.is_empty() {
+                    d["released"] = json!(released);
+                }
+                if !comments.is_empty() {
+                    d["comments"] = json!(comments);
+                }
                 if let (true, Some(t)) = (live_claim, token.as_ref()) {
                     d["token"] = json!(t);
                     d["token_note"] = json!("the same token as the first call; the lease is still live");

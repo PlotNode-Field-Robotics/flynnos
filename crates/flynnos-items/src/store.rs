@@ -547,6 +547,16 @@ where
             return Err(batch_failure(problems));
         }
         let first = g.view.next_comment;
+        // the comment numbers go into the journal record, so a replay can name them
+        let mut journal = journal;
+        if let Some(o) = journal.as_object_mut() {
+            o.insert(
+                "comments".into(),
+                (first..first + comments.len() as u64)
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+        }
         let evs: Vec<(u64, Event)> = comments
             .iter()
             .enumerate()
