@@ -5,12 +5,12 @@
 //! `seq`, `prev`, `t`, flag b2, the stamped label, the payload hash, the chain
 //! hash and the closing seal. It never reads a payload.
 
-use crate::digest::{payload_hash, Digest};
+use crate::digest::{Digest, payload_hash};
 use crate::header::{
-    FormatError, Header, Record, FLAG_BASIS, FLAG_CLAMPED, FLAG_CREDENTIAL, LABEL_DOCUMENT,
-    LABEL_JOSHUA, LABEL_OUTSIDE,
+    FLAG_BASIS, FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, Header, LABEL_DOCUMENT, LABEL_JOSHUA,
+    LABEL_OUTSIDE, Record,
 };
-use crate::seal::{Seal, SEAL_KIND, SEAL_SV, TSRC_MAX};
+use crate::seal::{SEAL_KIND, SEAL_SV, Seal, TSRC_MAX};
 use crate::state::State;
 use alloc::vec::Vec;
 
@@ -23,7 +23,7 @@ pub struct Draft {
     pub sv: u16,
     pub stream: u64,
     /// The version this write creates: the stream's current version plus one
-    /// (records are numbered from 1 within a stream, as RAM numbers them).
+    /// (records are numbered from 1 within a stream, as in an event-sourced store).
     /// Anything else is a stale write and is refused (optimistic check).
     pub sver: u32,
     /// The lowest label among the inputs; DISC lowers it to the ceiling.
@@ -44,7 +44,7 @@ pub struct Ctx {
     pub tsrc: u8,
     /// The highest label this caller may stamp.
     pub ceiling: u8,
-    /// LASER rule-set fingerprint (zeros before stage 4).
+    /// Rule-set fingerprint (zeros until a rule layer exists).
     pub rules: [u8; 32],
     /// The caller's step count.
     pub steps: u8,
@@ -122,7 +122,7 @@ pub fn append<D: Digest>(
     if ctx.ceiling > LABEL_JOSHUA {
         return Err(Refusal::Ceiling);
     }
-    // Time never goes backwards (D-071).
+    // Time never goes backwards (the clock never runs backwards).
     let (t, clamp) = match state.t_prev() {
         Some(p) if ctx.t_src < p => (p, FLAG_CLAMPED),
         _ => (ctx.t_src, 0),
@@ -207,11 +207,11 @@ pub fn append<D: Digest>(
 mod tests {
     use super::*;
     use crate::header::{LABEL_AI_GUESS, LABEL_RESEARCH};
-    use crate::state::{encode_all, Head};
-    use crate::testutil::{ctx, draft, hex, unhex32, Sha};
+    use crate::state::{Head, encode_all};
+    use crate::testutil::{Sha, ctx, draft, hex, unhex32};
 
     /// Known answers, derived with python3 hashlib and struct from the
-    /// envelope (ledger-envelope.md section 1, 2): one draft (kind 1, sv 1,
+    /// envelope: one draft (kind 1, sv 1,
     /// stream 7, sver 0, label 1, payload "hello") at t 1000, tsrc 1, rules 0,
     /// steps 1, signer 0, then its seal.
     const EXPORT: &str = "010000000000000000000100000000000003e8000100010000000000000007000000010100000000057399169b7ac3dce8f879cf00ba60b8ede40c27f8d4c7738d72f9595154a42b52000000000000000000000000000000000000000000000000000000000000000068656c6c6f010000000000000001000100000000000003e80000000100000000000000000000000000000000002de645e1d168e167b35c80a52af2b4bc56a345aadeb8fe60bf5fe430922df37b8d54db794a4cfb1cf63980dc008a3df22cfd26592baae191f78face5c5137ca983000000000000000000010000000000000000000000000000000000000000000000000000000000000000010100";
@@ -377,26 +377,30 @@ mod tests {
             ),
             Err(Refusal::Ceiling)
         );
-        assert!(append(
-            &State::new(),
-            &d,
-            &Ctx {
-                ceiling: 4,
-                ..ctx(5)
-            },
-            &Sha
-        )
-        .is_ok());
-        assert!(append(
-            &State::new(),
-            &d,
-            &Ctx {
-                ceiling: 0,
-                ..ctx(5)
-            },
-            &Sha
-        )
-        .is_ok());
+        assert!(
+            append(
+                &State::new(),
+                &d,
+                &Ctx {
+                    ceiling: 4,
+                    ..ctx(5)
+                },
+                &Sha
+            )
+            .is_ok()
+        );
+        assert!(
+            append(
+                &State::new(),
+                &d,
+                &Ctx {
+                    ceiling: 0,
+                    ..ctx(5)
+                },
+                &Sha
+            )
+            .is_ok()
+        );
     }
 
     #[test]

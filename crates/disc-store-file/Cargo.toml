@@ -1,10 +1,11 @@
 [package]
 name = "disc-store-file"
 version = "0.1.0"
-edition = "2021"
-publish = false
-description = "DISC storage behind one Store trait: an in-memory store and an append-only segment file (D-024). Product crate, std only."
-license = "MIT OR Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "DISC storage behind one Store trait: an in-memory store and an append-only segment file. std only."
+license.workspace = true
 
 [dependencies]
 disc = { path = "../disc" }

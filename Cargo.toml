@@ -1,5 +1,11 @@
-# FlynnOS product workspace (D-147). Its own Cargo workspace, excluded from
-# the gate's root workspace. Product crates live in crates/.
+# FlynnOS: one Cargo workspace. The OS crates live in crates/ and are built,
+# linted and tested together. Shared package fields are set once here.
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+publish = false

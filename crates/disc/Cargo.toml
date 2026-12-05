@@ -1,9 +1,10 @@
 [package]
 name = "disc"
 version = "0.1.0"
-edition = "2021"
-publish = false
-description = "FlynnOS DISC kernel core (K0): the ledger envelope, the hash chain, append and replay. Zero dependencies."
-license = "MIT OR Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS DISC: the append-only, hash-chained ledger (record format, chain, append and replay). Zero dependencies."
+license.workspace = true
 
 [dependencies]

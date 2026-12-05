@@ -1,16 +1,16 @@
-//! The `Store` trait: where canonical record bytes live (D-024).
+//! The `Store` trait: where canonical record bytes live.
 //!
 //! Byte level on purpose: a store keeps and returns the canonical bytes of a
 //! record and knows nothing about hashes or rules. DISC holds the rules
 //! (`append`, `replay`); a store holds the bytes. `persist` and `load` join the
 //! two. The segment-file and SQLite stores live outside the kernel.
 //!
-//! TODO(plan S1/S2): the full plan trait also has `head`, `seal_by_idem` (after
-//! owner question Q1) and a blob lookup (`Store::blob`, for approval envelopes).
+//! TODO: the full trait will also have `head`, `seal_by_idem` and a blob
+//! lookup (`Store::blob`, for approval envelopes).
 
 use crate::digest::Digest;
 use crate::header::FormatError;
-use crate::state::{replay, State, VerifyError};
+use crate::state::{State, VerifyError, replay};
 use alloc::vec::Vec;
 
 /// A byte store for the ledger's records, in `seq` order.
@@ -88,7 +88,7 @@ mod tests {
     use super::*;
     use crate::append::append;
     use crate::state::encode_all;
-    use crate::testutil::{ctx, draft, Sha};
+    use crate::testutil::{Sha, ctx, draft};
 
     /// An in-memory byte store that can be told to fail.
     #[derive(Default)]

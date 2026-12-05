@@ -66,7 +66,7 @@ fn read_all(s: &impl Store<Error = StoreError>) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// The same checks run against every store, as SQLite's will in stage 4.
+/// The same checks run against every store, as any later store will.
 fn exercise(s: &mut impl Store<Error = StoreError>) {
     assert!(s.is_empty().unwrap());
     assert_eq!(s.len().unwrap(), 0);
