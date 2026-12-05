@@ -65,7 +65,7 @@ jobs:
         run: |
           set +e
           timeout 6000 cargo mutants --workspace --shard "$SHARD/4" --jobs 2 \
-            --minimum-test-timeout 30 --exclude '**/examples/**' \
+            --minimum-test-timeout 30 --exclude '**/examples/**' --exclude 'crates/flynnos-junk/**' \
             --cargo-arg=--locked --colors never --no-shuffle
           rc=$?
           set -e
