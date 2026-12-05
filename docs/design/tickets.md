@@ -112,13 +112,12 @@ Source: batch 2 (everything-app `docs/source/2026-12-05-tickets-2.md`). Still be
 |---|---|
 | Ticket number | Short readable ID (`FT-21`), never reused. |
 | Subject | One-line summary. |
-| Name | To confirm with Joshua: how this differs from subject, e.g. a short handle or display name. |
 | Date | Created at. |
 | Last edited | Date and time, set by the server. |
 | Status | Closed list, checked by the server. |
 | Due date | Optional, with time and time zone. |
 | Kind | Closed list, extendable, e.g. chore, maintenance, build, bug, idea, question, decision. |
-| Category | To confirm: one category, or a tree. |
+| Category | One value from a dropdown (closed list Joshua can extend); final shape after the research. |
 | Project link | Link to a project. |
 | Epic link | Link to an epic. |
 | Relates to | Typed links to other tickets and to items in other plugins. |
