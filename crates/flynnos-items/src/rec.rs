@@ -15,8 +15,9 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "w", rename_all = "snake_case")]
 pub enum WriteRec {
-    /// A new item. Ids are assigned in creation order from the store's next
-    /// free id; the record carries the id the caller was told.
+    /// A new item. Numbers are assigned per prefix in creation order from
+    /// the store's next free number; the record carries the id the caller
+    /// was told.
     Create {
         id: u64,
         kind: String,
@@ -50,6 +51,21 @@ pub enum WriteRec {
     Reopen {
         id: u64,
     },
+    /// A kind change in place; `set` and `unset` are the whole field result.
+    KindChange {
+        id: u64,
+        to: String,
+        set: FieldMap,
+        unset: Vec<String>,
+    },
+    Tag {
+        id: u64,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    Void {
+        id: u64,
+    },
 }
 
 impl WriteRec {
@@ -61,6 +77,9 @@ impl WriteRec {
             | WriteRec::Move { id, .. }
             | WriteRec::Unlink { id, .. }
             | WriteRec::Close { id, .. }
+            | WriteRec::KindChange { id, .. }
+            | WriteRec::Tag { id, .. }
+            | WriteRec::Void { id }
             | WriteRec::Reopen { id } => *id,
             WriteRec::Link { from, .. } => *from,
         }
@@ -75,6 +94,7 @@ pub fn events_for(view: &View, recs: &[WriteRec]) -> Result<Vec<(u64, Event)>, S
     let mut fields: BTreeMap<u64, FieldMap> = BTreeMap::new();
     let mut parents: BTreeMap<u64, Option<u64>> = BTreeMap::new();
     let mut closed: BTreeMap<u64, Option<String>> = BTreeMap::new();
+    let mut kinds_now: BTreeMap<u64, String> = BTreeMap::new();
     let mut created: BTreeMap<u64, ()> = BTreeMap::new();
     let known = |id: u64, created: &BTreeMap<u64, ()>| {
         view.items.contains_key(&id) || created.contains_key(&id)
@@ -94,10 +114,15 @@ pub fn events_for(view: &View, recs: &[WriteRec]) -> Result<Vec<(u64, Event)>, S
                 created.insert(*id, ());
                 fields.insert(*id, f.clone());
                 parents.insert(*id, *parent);
+                kinds_now.insert(*id, kind.clone());
+                let prefix = crate::ids::split_id(*id)
+                    .map(|(p, _)| p)
+                    .ok_or_else(|| format!("{id} is not an item id"))?;
                 evs.push((
                     *id,
                     Event::Created {
                         kind: kind.clone(),
+                        prefix,
                         fields: f.clone(),
                         parent: *parent,
                         links: links
@@ -138,6 +163,56 @@ pub fn events_for(view: &View, recs: &[WriteRec]) -> Result<Vec<(u64, Event)>, S
                     },
                 ));
             }
+            WriteRec::KindChange { id, to, set, unset } => {
+                let from = kinds_now
+                    .entry(*id)
+                    .or_insert_with(|| {
+                        view.items
+                            .get(id)
+                            .map(|i| i.kind.clone())
+                            .unwrap_or_default()
+                    })
+                    .clone();
+                let cur = fields.entry(*id).or_insert_with(|| {
+                    view.items
+                        .get(id)
+                        .map(|i| i.fields.clone())
+                        .unwrap_or_default()
+                });
+                let mut before = FieldMap::new();
+                for k in set.keys().chain(unset.iter()) {
+                    if let Some(v) = cur.get(k) {
+                        before.insert(k.clone(), v.clone());
+                    }
+                }
+                for (k, v) in set {
+                    cur.insert(k.clone(), v.clone());
+                }
+                for k in unset {
+                    cur.remove(k);
+                }
+                kinds_now.insert(*id, to.clone());
+                evs.push((
+                    *id,
+                    Event::KindChanged {
+                        from,
+                        to: to.clone(),
+                        set: set.clone(),
+                        unset: unset.clone(),
+                        before,
+                    },
+                ));
+            }
+            WriteRec::Tag { id, add, remove } => {
+                evs.push((
+                    *id,
+                    Event::Tagged {
+                        add: add.clone(),
+                        remove: remove.clone(),
+                    },
+                ));
+            }
+            WriteRec::Void { id } => evs.push((*id, Event::Voided {})),
             WriteRec::Move { id, to } => {
                 let from = *parents
                     .entry(*id)
@@ -325,7 +400,12 @@ pub fn check_acyclic(
                 added.remove(&(ty.clone(), *id, *to));
                 removed.insert((ty.clone(), *id, *to));
             }
-            WriteRec::Patch { .. } | WriteRec::Close { .. } | WriteRec::Reopen { .. } => {}
+            WriteRec::Patch { .. }
+            | WriteRec::Close { .. }
+            | WriteRec::Reopen { .. }
+            | WriteRec::KindChange { .. }
+            | WriteRec::Tag { .. }
+            | WriteRec::Void { .. } => {}
         }
     }
     Ok(())

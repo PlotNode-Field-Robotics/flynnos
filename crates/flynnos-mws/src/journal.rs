@@ -137,7 +137,7 @@ where
         })
     }
 
-    /// `T-12` for each id a batch writes (kinds of new items come from the
+    /// `FT-12` for each id a batch writes (kinds of new items come from the
     /// records, the rest from the ledger).
     fn names(&self, recs: &[WriteRec]) -> BTreeMap<u64, String> {
         let schema = self.store.schema();

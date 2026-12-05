@@ -16,7 +16,7 @@ what it is, the crates and the stage table.
    data lives on the owner's own box and backups. Secret scanning and push
    protection are on for this public repo.
 3. **Free GitHub Actions only.** No paid runners, no paid services.
-4. **Rust first.** The DISC crates (`disc*`, `trail`, `flynnos-items`) are pure Rust and use only `std`. The service crates (`flynnos-platform`, `flynnosd`) are pure Rust with a few vetted dependencies (no C, no openssl); every new dependency needs a reason and passes `cargo deny`. Shell is fine only
+4. **Rust first.** The ledger crates (`disc*`, `trail`) are pure Rust and use only `std`. The core crates (`flynnos-items` and the new ones that build on it: links, tickets, assets, projects) are pure Rust and use `std` plus `serde` and `serde_json`, nothing else; any other dependency needs a reason and passes `cargo deny`. The service crates (`flynnos-platform`, `flynnosd`) are pure Rust with a few vetted dependencies (no C, no openssl); every new dependency needs a reason and passes `cargo deny`. Shell is fine only
    where it just drives other tools (Docker, QEMU, CI glue).
 5. **Keep the GitHub Project current** (org project "FlynnOS"): it shows what is
    being worked on now, and every PR is linked to it.

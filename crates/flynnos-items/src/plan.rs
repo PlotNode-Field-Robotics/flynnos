@@ -14,13 +14,18 @@
 
 use crate::canon::hash_value;
 use crate::model::{Actor, FieldMap, ItemState, Link, View};
-use crate::schema::{Problem, Schema, Warning, similarity, validate_fields};
+use crate::query::{State, Where};
+use crate::schema::{
+    FieldType, KindSpec, Problem, Schema, Warning, check_value, similarity, validate_fields,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_OPS: usize = 200;
 pub const MAX_CREATES: usize = 50;
 pub const MAX_LINKS: usize = 100;
+/// The most items one `targets` or `where` may name.
+pub const MAX_TARGETS: usize = 200;
 /// Largest for_each template (serialized bytes) and longest substituted value.
 pub const MAX_TEMPLATE_BYTES: usize = 8 * 1024;
 pub const MAX_VALUE_CHARS: usize = 200;
@@ -74,6 +79,18 @@ pub enum Op {
         id: u64,
         expected: u32,
     },
+    /// Soft delete: the item is hidden, nothing is erased.
+    Void {
+        id: u64,
+        expected: u32,
+    },
+    /// Add (or remove) tags. Takes no version unless the caller sends one.
+    Tag {
+        id: u64,
+        expected: Option<u32>,
+        tags: Vec<String>,
+        remove: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +104,22 @@ pub enum Ref {
 pub struct SrcOp {
     pub src: String,
     pub op: Op,
+    /// The `where` this op was expanded from, kept so apply can run it again.
+    pub bound: Option<std::sync::Arc<Bound>>,
+}
+
+/// The ops one `targets` or `where` expanded to (source pointer and op
+/// object each), and the `where` they came from.
+type Expanded = (Vec<(String, Value)>, Option<std::sync::Arc<Bound>>);
+
+/// A `where` as the plan resolved it: the selector and what it picked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bound {
+    /// where the op sits in the request, e.g. `/ops/2`
+    pub at: String,
+    pub w: Where,
+    /// every item it picked, with the version it was read at
+    pub picked: Vec<(u64, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -122,6 +155,21 @@ pub enum Effect {
         resolution: Option<String>,
     },
     Reopen {
+        id: u64,
+    },
+    /// A kind change in place: the whole field result as a diff.
+    KindChange {
+        id: u64,
+        to: String,
+        set: FieldMap,
+        unset: Vec<String>,
+    },
+    Tag {
+        id: u64,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    Void {
         id: u64,
     },
 }
@@ -177,21 +225,19 @@ impl Refused {
     }
 }
 
-pub fn fmt_id(schema: &dyn Schema, view: &View, id: u64) -> String {
-    match view.items.get(&id).and_then(|i| schema.kind(&i.kind)) {
-        Some(k) => format!("{}-{}", k.prefix, id),
-        None => format!("?-{id}"),
-    }
+/// The display id of an item (`FT-21`). The id carries its own prefix, so
+/// neither the schema nor the view is needed; they stay in the signature so
+/// callers do not change.
+pub fn fmt_id(_schema: &dyn Schema, _view: &View, id: u64) -> String {
+    crate::ids::display(id)
 }
 
-pub fn fmt_id_kind(schema: &dyn Schema, kind: &str, id: u64) -> String {
-    match schema.kind(kind) {
-        Some(k) => format!("{}-{}", k.prefix, id),
-        None => format!("?-{id}"),
-    }
+pub fn fmt_id_kind(_schema: &dyn Schema, _kind: &str, id: u64) -> String {
+    crate::ids::display(id)
 }
 
-/// `T-12` to 12, checking that the prefix is a known kind's.
+/// `FT-12` to the internal id, checking that the prefix is one this schema
+/// numbers under (or an old prefix it still accepts, like `T` for `FT`).
 pub fn parse_id(schema: &dyn Schema, s: &str) -> Result<u64, String> {
     let Some((p, n)) = s.rsplit_once('-') else {
         return Err(format!(
@@ -199,20 +245,27 @@ pub fn parse_id(schema: &dyn Schema, s: &str) -> Result<u64, String> {
             example_id(schema)
         ));
     };
-    if schema.kind_for_prefix(p).is_none() {
+    let prefix = if schema.prefix_known(p) {
+        p.to_owned()
+    } else if let Some(now) = schema.legacy_prefix(p) {
+        now
+    } else {
         return Err(format!(
             "unknown id prefix {p:?} in {s:?}; ids look like {}",
             example_id(schema)
         ));
-    }
-    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || n.len() > 15 {
+    };
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || n.len() > 15 || n.starts_with('0')
+    {
         return Err(format!(
             "{s:?} is not an item id like {}",
             example_id(schema)
         ));
     }
-    n.parse::<u64>()
-        .map_err(|_| format!("{s:?} is not an item id"))
+    let num = n
+        .parse::<u64>()
+        .map_err(|_| format!("{s:?} is not an item id"))?;
+    crate::ids::make_id(&prefix, num).ok_or_else(|| format!("{s:?} is not an item id"))
 }
 
 fn example_id(schema: &dyn Schema) -> String {
@@ -220,7 +273,7 @@ fn example_id(schema: &dyn Schema) -> String {
         .kinds()
         .first()
         .map(|k| format!("{}-12", k.prefix))
-        .unwrap_or_else(|| "T-12".into())
+        .unwrap_or_else(|| "FT-12".into())
 }
 
 fn valid_handle(h: &str) -> bool {
@@ -238,10 +291,17 @@ fn valid_handle(h: &str) -> bool {
 
 struct Parser<'a> {
     schema: &'a dyn Schema,
+    /// the live state a `where` selects from; `None` when parsing alone
+    scope: Option<(&'a View, i64)>,
     problems: Vec<Problem>,
 }
 
-const OP_NAMES: &str = "create, update, move, link, unlink, close, reopen, for_each";
+const OP_NAMES: &str =
+    "create, update, move, link, unlink, close, reopen, void, tag, untag, for_each";
+/// Ops that act on one existing item by `id` and so also take `targets` or `where`.
+const BULK_OPS: [&str; 8] = [
+    "update", "move", "unlink", "close", "reopen", "void", "tag", "untag",
+];
 
 impl<'a> Parser<'a> {
     fn bad(&mut self, path: &str, msg: impl Into<String>) {
@@ -324,7 +384,7 @@ impl<'a> Parser<'a> {
                         "version_required",
                         "expected_version is required: read the item and pass its v",
                     )
-                    .fix("get {\"ids\":[\"T-1\"]} returns v; send it back as expected_version"),
+                    .fix("get {\"ids\":[\"FT-1\"]} returns v; send it back as expected_version"),
                 );
                 None
             }
@@ -365,6 +425,170 @@ impl<'a> Parser<'a> {
             }
             None => FieldMap::new(),
         }
+    }
+
+    /// Expand `targets` or `where` into one op per item, each carrying the
+    /// id and the version it was read at. The expanded ops are what a plan
+    /// stores, so apply checks exactly those versions.
+    fn expand_bulk(
+        &mut self,
+        o: &serde_json::Map<String, Value>,
+        name: &str,
+        path: &str,
+    ) -> Option<Expanded> {
+        let (has_id, has_t, has_w) = (
+            o.contains_key("id"),
+            o.contains_key("targets"),
+            o.contains_key("where"),
+        );
+        if usize::from(has_id) + usize::from(has_t) + usize::from(has_w) != 1 {
+            self.problems.push(
+                Problem::new(
+                    path,
+                    "invalid_argument",
+                    "give exactly one of id, targets or where",
+                )
+                .fix(format!(
+                    "{{\"op\":\"{name}\",\"targets\":{{\"FT-12\":\"v:3\",\"FT-13\":\"v:5\"}}}} or {{\"op\":\"{name}\",\"where\":{{\"filter\":{{\"status\":\"todo\"}}}}}}"
+                )),
+            );
+            return None;
+        }
+        if o.contains_key("expected_version") {
+            self.bad(
+                &format!("{path}/expected_version"),
+                "targets and where carry their own versions; expected_version is for a single id",
+            );
+            return None;
+        }
+        if has_t && o.contains_key("all") {
+            self.bad(&format!("{path}/all"), "all goes with where, not targets");
+            return None;
+        }
+        let n0 = self.problems.len();
+        let mut bound_w: Option<(Where, Vec<(u64, u32)>)> = None;
+        let mut picked: Vec<(u64, String, String, String)> = Vec::new(); // id, key shown, version, src
+        if has_t {
+            let Some(t) = o["targets"].as_object().filter(|t| !t.is_empty()) else {
+                self.bad(
+                    &format!("{path}/targets"),
+                    "targets must be an object of id to version, like {\"FT-12\":\"v:3\"}",
+                );
+                return None;
+            };
+            for (k, ver) in t {
+                match (parse_id(self.schema, k), ver.as_str()) {
+                    (Ok(id), Some(v)) => {
+                        picked.push((id, k.clone(), v.to_owned(), format!("{path}/targets/{k}")))
+                    }
+                    (Err(m), _) => self.bad(&format!("{path}/targets/{k}"), m),
+                    (_, None) => self.bad(
+                        &format!("{path}/targets/{k}"),
+                        "a target's version must be a string like \"v:3\"",
+                    ),
+                }
+            }
+            picked.sort_by_key(|p| p.0);
+        } else {
+            let Some((view, now)) = self.scope else {
+                self.problems.push(Problem::new(
+                    format!("{path}/where"),
+                    "not_supported",
+                    "where selects from the live store and cannot be parsed alone; use targets",
+                ));
+                return None;
+            };
+            let default = if name == "reopen" {
+                State::Closed
+            } else {
+                State::Open
+            };
+            let w = match Where::parse(self.schema, &o["where"], &format!("{path}/where"), default)
+            {
+                Ok(w) => w,
+                Err(ps) => {
+                    self.problems.extend(ps);
+                    return None;
+                }
+            };
+            match o.get("all") {
+                None | Some(Value::Bool(_)) => {}
+                Some(_) => {
+                    self.bad(&format!("{path}/all"), "all must be true or false");
+                    return None;
+                }
+            }
+            if w.is_match_all() && o.get("all") != Some(&Value::Bool(true)) {
+                self.problems.push(
+                    Problem::new(
+                        format!("{path}/where"),
+                        "invalid_argument",
+                        "this where selects every item; say so with \"all\":true or narrow it",
+                    )
+                    .fix(format!(
+                        "{{\"op\":\"{name}\",\"where\":{{...}},\"all\":true}} or add kinds, filter or text"
+                    )),
+                );
+                return None;
+            }
+            let hits = w.select(view, now);
+            if hits.is_empty() {
+                self.problems.push(
+                    Problem::new(
+                        format!("{path}/where"),
+                        "not_found",
+                        "where matched no items; nothing to do",
+                    )
+                    .fix("check the filter with find, or use state any"),
+                );
+                return None;
+            }
+            for (k, (id, ver)) in hits.iter().copied().enumerate() {
+                let shown = crate::ids::display(id);
+                picked.push((id, shown, format!("v:{ver}"), format!("{path}/where/{k}")));
+            }
+            bound_w = Some((w, hits));
+        }
+        if picked.len() > MAX_TARGETS {
+            self.problems.push(
+                Problem::new(
+                    format!("{path}/{}", if has_t { "targets" } else { "where" }),
+                    "too_many",
+                    format!(
+                        "{} items selected; at most {MAX_TARGETS} per op",
+                        picked.len()
+                    ),
+                )
+                .fix("narrow the where, or split the work into several plans"),
+            );
+            return None;
+        }
+        if self.problems.len() > n0 {
+            return None;
+        }
+        let mut base = o.clone();
+        for k in ["targets", "where", "all"] {
+            base.remove(k);
+        }
+        let bound = bound_w.map(|(w, hits)| {
+            std::sync::Arc::new(Bound {
+                at: path.to_owned(),
+                w,
+                picked: hits,
+            })
+        });
+        Some((
+            picked
+                .into_iter()
+                .map(|(_, key, ver, src)| {
+                    let mut inst = base.clone();
+                    inst.insert("id".into(), Value::String(key));
+                    inst.insert("expected_version".into(), Value::String(ver));
+                    (src, Value::Object(inst))
+                })
+                .collect(),
+            bound,
+        ))
     }
 
     fn parse_op(&mut self, v: &Value, path: &str) -> Option<Op> {
@@ -481,7 +705,7 @@ impl<'a> Parser<'a> {
                 if set.is_empty() && unset.is_empty() && self.problems.len() == n0 {
                     self.problems.push(
                         Problem::new(path, "invalid_argument", "an update must set or unset at least one field")
-                            .fix("{\"op\":\"update\",\"id\":\"T-1\",\"expected_version\":\"v:1\",\"set\":{\"status\":\"doing\"}}"),
+                            .fix("{\"op\":\"update\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"set\":{\"status\":\"doing\"}}"),
                     );
                 }
                 if let Some(k) = set.keys().find(|k| unset.contains(k)) {
@@ -554,7 +778,8 @@ impl<'a> Parser<'a> {
                             None
                         }
                     };
-                    let expected = self.expected_of(o, path, matches!(from, Some(Ref::Id(_))));
+                    // a link takes no version: it commutes with other writers
+                    let expected = self.expected_of(o, path, false);
                     if matches!(from, Some(Ref::Handle(_))) && o.contains_key("expected_version") {
                         self.bad(
                             &format!("{path}/expected_version"),
@@ -619,6 +844,47 @@ impl<'a> Parser<'a> {
                     _ => return None,
                 }
             }
+            "void" => {
+                self.only_keys(o, &["op", "id", "expected_version"], path);
+                let id = self.id_of(o, "id", path);
+                let expected = self.expected_of(o, path, true);
+                match (id, expected) {
+                    (Some(id), Some(expected)) => Op::Void { id, expected },
+                    _ => return None,
+                }
+            }
+            "tag" | "untag" => {
+                self.only_keys(o, &["op", "id", "expected_version", "tags"], path);
+                let id = self.id_of(o, "id", path);
+                let expected = self.expected_of(o, path, false);
+                let mut tags = Vec::new();
+                match o.get("tags") {
+                    Some(Value::Array(a)) if !a.is_empty() && a.len() <= 20 => {
+                        for (i, x) in a.iter().enumerate() {
+                            match x.as_str() {
+                                Some(t) => tags.push(t.to_owned()),
+                                None => self.bad(&format!("{path}/tags/{i}"), "a tag is a string"),
+                            }
+                        }
+                    }
+                    _ => self.problems.push(
+                        Problem::new(
+                            format!("{path}/tags"),
+                            "invalid_argument",
+                            "tags must be a list of 1 to 20 tags",
+                        )
+                        .fix(format!(
+                            "{{\"op\":\"{name}\",\"id\":\"FT-1\",\"tags\":[\"home\"]}}"
+                        )),
+                    ),
+                }
+                Op::Tag {
+                    id: id?,
+                    expected,
+                    tags,
+                    remove: name == "untag",
+                }
+            }
             other => {
                 self.problems.push(
                     Problem::new(
@@ -657,10 +923,30 @@ fn subst(v: &Value, i: usize, value: &str, prev: &str) -> Value {
     }
 }
 
-/// Expand templates and parse. Returns every problem found.
+/// Expand templates and parse. Returns every problem found. `where` needs
+/// the live state; use [`parse_ops_in`] for that.
 pub fn parse_ops(schema: &dyn Schema, ops: &Value) -> Result<Vec<SrcOp>, Vec<Problem>> {
+    parse_ops_scoped(schema, None, ops)
+}
+
+/// Like [`parse_ops`], and `where` selects from `view` as of `now`.
+pub fn parse_ops_in(
+    schema: &dyn Schema,
+    view: &View,
+    now: i64,
+    ops: &Value,
+) -> Result<Vec<SrcOp>, Vec<Problem>> {
+    parse_ops_scoped(schema, Some((view, now)), ops)
+}
+
+fn parse_ops_scoped(
+    schema: &dyn Schema,
+    scope: Option<(&View, i64)>,
+    ops: &Value,
+) -> Result<Vec<SrcOp>, Vec<Problem>> {
     let mut p = Parser {
         schema,
+        scope,
         problems: Vec::new(),
     };
     let Some(arr) = ops.as_array() else {
@@ -754,11 +1040,39 @@ pub fn parse_ops(schema: &dyn Schema, ops: &Value) -> Result<Vec<SrcOp>, Vec<Pro
                 }
                 let sp = format!("{path}/values/{k}");
                 if let Some(op) = p.parse_op(&inst, &sp) {
-                    out.push(SrcOp { src: sp, op });
+                    out.push(SrcOp {
+                        src: sp,
+                        op,
+                        bound: None,
+                    });
+                }
+            }
+        } else if let Some(o) = e.as_object().filter(|o| {
+            o.get("op")
+                .and_then(Value::as_str)
+                .is_some_and(|n| BULK_OPS.contains(&n))
+                && (o.contains_key("targets") || o.contains_key("where"))
+        }) {
+            let name = o["op"].as_str().unwrap_or("").to_owned();
+            let (insts, bound) = p.expand_bulk(o, &name, &path).unwrap_or_default();
+            for (src, inst) in insts {
+                if let Some(op) = p.parse_op(&inst, &src) {
+                    out.push(SrcOp {
+                        src,
+                        op,
+                        bound: bound.clone(),
+                    });
+                }
+                if out.len() > MAX_OPS {
+                    break;
                 }
             }
         } else if let Some(op) = p.parse_op(e, &path) {
-            out.push(SrcOp { src: path, op });
+            out.push(SrcOp {
+                src: path,
+                op,
+                bound: None,
+            });
         }
         if out.len() > MAX_OPS {
             p.bad(
@@ -818,6 +1132,9 @@ struct Sim<'a> {
     /// Skip the legacy claim gate: the shared engine checks holds itself.
     ungated: bool,
     r: Refused,
+    /// the op being run came from a `where`: no merge-safe tolerance, because
+    /// the set it was picked from is only as fresh as its versions
+    strict: bool,
 }
 
 /// An item created earlier in the batch (not in the view yet).
@@ -848,6 +1165,29 @@ pub struct Stepped {
     pub cur: BTreeMap<u64, ItemState>,
 }
 
+/// The outcome of planning a kind change.
+struct KindPlan {
+    spec: KindSpec,
+    /// the whole field map the item has under the new kind
+    fields: FieldMap,
+    moved: FieldMap,
+    restored: Vec<String>,
+    status: Option<(String, String)>,
+}
+
+/// Do two sets of JSON Pointers touch the same place? One touches the
+/// other's place when they are equal or one contains the other.
+fn overlaps(a: &[String], b: &[String]) -> bool {
+    let inside = |outer: &str, inner: &str| {
+        outer == inner
+            || inner
+                .strip_prefix(outer)
+                .is_some_and(|r| r.starts_with('/'))
+    };
+    a.iter()
+        .any(|x| b.iter().any(|y| inside(x, y) || inside(y, x)))
+}
+
 impl<'a> Sim<'a> {
     fn err(&mut self, path: impl Into<String>, code: &'static str, msg: impl Into<String>) {
         self.r.problems.push(Problem::new(path, code, msg));
@@ -870,6 +1210,21 @@ impl<'a> Sim<'a> {
 
     /// Existing, not voided. Records the read.
     fn exists(&mut self, id: u64, path: &str) -> bool {
+        self.exists_r(id, path, true)
+    }
+
+    /// Existing, not voided; records the read only when `record` is set. An
+    /// op that takes no version (a tag, a link) depends on the item being
+    /// there, not on what version it is at.
+    fn exists_r(&mut self, id: u64, path: &str, record: bool) -> bool {
+        if self.cur.get(&id).is_some_and(|c| c.voided) {
+            self.err(
+                path,
+                "not_found",
+                format!("{} was voided earlier in this plan", self.id_s(id)),
+            );
+            return false;
+        }
         let Some(it) = self.view.items.get(&id) else {
             self.errp(
                 Problem::new(
@@ -889,14 +1244,20 @@ impl<'a> Sim<'a> {
             );
             return false;
         }
-        self.reads.insert(id, it.version);
+        if record {
+            self.reads.insert(id, it.version);
+        }
         true
     }
 
     fn resolve(&mut self, r: &Ref, path: &str, before: usize) -> Option<Tgt> {
+        self.resolve_r(r, path, before, true)
+    }
+
+    fn resolve_r(&mut self, r: &Ref, path: &str, before: usize, record: bool) -> Option<Tgt> {
         match r {
             Ref::Id(id) => {
-                if self.exists(*id, path) {
+                if self.exists_r(*id, path, record) {
                     Some(Tgt::Item(*id))
                 } else {
                     None
@@ -1135,6 +1496,18 @@ impl<'a> Sim<'a> {
         let mut changed: Vec<String> = newer.iter().flat_map(|h| h.ev.changed()).collect();
         changed.sort();
         changed.dedup();
+        // Merge-safe rule: a stale version is not a conflict when every
+        // change since it commutes (tags, links) and none touched a pointer
+        // this op wants. The plan then relies on the version the caller
+        // saw, so a later such change does not disturb the apply either.
+        if !self.strict
+            && !newer.is_empty()
+            && newer.iter().all(|h| h.ev.merge_safe())
+            && !overlaps(&changed, &wanted)
+        {
+            self.reads.insert(id, expected);
+            return true;
+        }
         let last = newer.last().map(|h| &h.meta).unwrap_or(&it.updated);
         let changed_by = json!({
             "agent": last.agent, "session": last.session, "t": last.t, "receipt": format!("rc-{}", last.rc),
@@ -1162,6 +1535,22 @@ impl<'a> Sim<'a> {
         });
         self.r.lead = Some("conflict");
         false
+    }
+
+    /// Guard for an op that takes no version: exists, writable, nothing read.
+    fn target_free(&mut self, id: u64, path: &str, allow_closed: bool) -> bool {
+        if !self.exists_r(id, &format!("{path}/id"), false) {
+            return false;
+        }
+        let _ = self.state(id);
+        if !allow_closed && self.closed(id) {
+            self.errp(
+                Problem::new(format!("{path}/id"), "illegal_state", format!("{} is closed and cannot be changed", self.id_s(id)))
+                    .fix("reopen it first: {\"op\":\"reopen\",\"id\":\"..\",\"expected_version\":\"..\"}"),
+            );
+            return false;
+        }
+        self.gate(id, &format!("{path}/id"))
     }
 
     /// Standard guard for ops on an existing item: exists, fresh, writable.
@@ -1209,6 +1598,7 @@ impl<'a> Sim<'a> {
     fn run(&mut self, ops: &[SrcOp]) {
         for (i, so) in ops.iter().enumerate() {
             let path = so.src.as_str();
+            self.strict = so.bound.is_some();
             match &so.op {
                 Op::Create {
                     kind,
@@ -1246,6 +1636,13 @@ impl<'a> Sim<'a> {
                     resolution,
                 } => self.close(i, path, *id, *expected, resolution),
                 Op::Reopen { id, expected } => self.reopen(i, path, *id, *expected),
+                Op::Void { id, expected } => self.void(i, path, *id, *expected),
+                Op::Tag {
+                    id,
+                    expected,
+                    tags,
+                    remove,
+                } => self.tag(i, path, *id, *expected, tags, *remove),
             }
         }
     }
@@ -1406,7 +1803,7 @@ impl<'a> Sim<'a> {
         self.preview.push(json!({
             "i": i, "op": "create", "at": path, "kind": kind, "handle": handle,
             "parent": ptgt.map(|t| self.name_t(t)),
-            "fields": Value::Object(fields.clone()),
+            "fields": Value::Object(crate::schema::mask_fields(&ks, fields, false)),
             "id": "assigned at apply"
         }));
     }
@@ -1417,25 +1814,54 @@ impl<'a> Sim<'a> {
         path: &str,
         id: u64,
         expected: u32,
-        set: &FieldMap,
+        set_in: &FieldMap,
         unset: &[String],
     ) {
         self.add_count("update");
-        let wanted: Vec<String> = set
+        let mut set = set_in.clone();
+        let kind_val = set.remove("kind");
+        let mut wanted: Vec<String> = set
             .keys()
             .chain(unset.iter())
             .map(|k| format!("/fields/{k}"))
             .collect();
+        if kind_val.is_some() {
+            wanted.push("/kind".into());
+            wanted.push("/fields".into());
+        }
         if !self.target(id, expected, path, wanted, false) {
             return;
         }
         let it = self.state(id).cloned().unwrap();
-        let Some(ks) = self.schema.kind(&it.kind).cloned() else {
+        let Some(mut ks) = self.schema.kind(&it.kind).cloned() else {
             return;
         };
+        let old_ks = ks.clone();
+        let mut base = it.fields.clone();
+        let mut kc: Option<KindPlan> = None;
+        match &kind_val {
+            None => {}
+            Some(Value::String(k)) if *k == it.kind => {}
+            Some(Value::String(k)) => {
+                let Some(p) = self.plan_kind_change(path, &it, &ks, k) else {
+                    return;
+                };
+                ks = p.spec.clone();
+                base = p.fields.clone();
+                kc = Some(p);
+            }
+            Some(_) => {
+                self.err(
+                    format!("{path}/set/kind"),
+                    "invalid_argument",
+                    "kind must be a kind name",
+                );
+                return;
+            }
+        }
         let n0 = self.r.problems.len();
         // type-check only what is being set; required fields may not be unset
-        let probs = validate_fields(self.schema, &ks, set, &format!("{path}/set"), false);
+        let probs = validate_fields(self.schema, &ks, &set, &format!("{path}/set"), false);
         self.r.problems.extend(probs);
         for u in unset {
             match ks.field(u) {
@@ -1452,12 +1878,29 @@ impl<'a> Sim<'a> {
                 _ => {}
             }
         }
-        let mut merged = it.fields.clone();
-        for (k, v) in set {
+        let mut merged = base.clone();
+        for (k, v) in &set {
             merged.insert(k.clone(), v.clone());
         }
         for u in unset {
             merged.remove(u);
+        }
+        if kc.is_some() {
+            for f in ks.fields.iter().filter(|f| f.required) {
+                if !merged.contains_key(&f.name) {
+                    self.errp(
+                        Problem::new(
+                            format!("{path}/set/{}", f.name),
+                            "invalid_argument",
+                            format!("{} is required for kind {}", f.name, ks.name),
+                        )
+                        .fix(format!(
+                            "set {} in the same update as the kind change",
+                            f.name
+                        )),
+                    );
+                }
+            }
         }
         if self.r.problems.len() == n0 {
             let probs = self.schema.validate(&ks, &merged, &format!("{path}/set"));
@@ -1466,22 +1909,34 @@ impl<'a> Sim<'a> {
         if self.r.problems.len() > n0 {
             return;
         }
+        // a sensitive value never shows in a preview, whichever kind has it
+        let shown = |k: &str, v: &Value| -> Value {
+            let hide = [&old_ks, &ks].iter().any(|s| {
+                s.field(k)
+                    .is_some_and(|f| crate::schema::is_sensitive(&f.ty))
+            });
+            if hide {
+                json!(crate::schema::MASK)
+            } else {
+                v.clone()
+            }
+        };
         let mut changes = Vec::new();
         let mut eff_set = FieldMap::new();
-        for (k, v) in set {
+        for (k, v) in &merged {
             if it.fields.get(k) != Some(v) {
-                changes.push(json!({"field": k, "from": it.fields.get(k).cloned().unwrap_or(Value::Null), "to": v}));
+                changes.push(json!({"field": k, "from": it.fields.get(k).map_or(Value::Null, |x| shown(k, x)), "to": shown(k, v)}));
                 eff_set.insert(k.clone(), v.clone());
             }
         }
         let mut eff_unset = Vec::new();
-        for u in unset {
-            if it.fields.contains_key(u) {
-                changes.push(json!({"field": u, "from": it.fields[u], "to": Value::Null}));
-                eff_unset.push(u.clone());
+        for (k, v) in &it.fields {
+            if !merged.contains_key(k) {
+                changes.push(json!({"field": k, "from": shown(k, v), "to": Value::Null}));
+                eff_unset.push(k.clone());
             }
         }
-        if changes.is_empty() {
+        if changes.is_empty() && kc.is_none() {
             self.warnings.push(Warning {
                 path: path.to_owned(),
                 code: "no_change",
@@ -1497,18 +1952,353 @@ impl<'a> Sim<'a> {
             return;
         }
         let c = self.cur.get_mut(&id).unwrap();
-        for (k, v) in &eff_set {
-            c.fields.insert(k.clone(), v.clone());
+        c.fields = merged;
+        if let Some(p) = &kc {
+            c.kind = p.spec.name.clone();
+            self.effects.push(Effect::KindChange {
+                id,
+                to: p.spec.name.clone(),
+                set: eff_set,
+                unset: eff_unset,
+            });
+            self.preview.push(json!({
+                "i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{expected}"),
+                "kind": {"from": it.kind, "to": p.spec.name},
+                "moved_to_extra": Value::Object(p.moved.clone()),
+                "restored_from_extra": p.restored,
+                "status": p.status.as_ref().map(|(a, b)| json!({"from": a, "to": b})),
+                "changes": changes
+            }));
+        } else {
+            self.effects.push(Effect::Patch {
+                id,
+                set: eff_set,
+                unset: eff_unset,
+            });
+            self.preview.push(json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{expected}"), "changes": changes}));
         }
-        for u in &eff_unset {
-            c.fields.remove(u);
+    }
+
+    /// Work out a kind change: which fields stay, which move to `extra`,
+    /// which come back from it, and the status the new kind starts in.
+    fn plan_kind_change(
+        &mut self,
+        path: &str,
+        it: &ItemState,
+        old: &KindSpec,
+        to: &str,
+    ) -> Option<KindPlan> {
+        let at = format!("{path}/set/kind");
+        let Some(new) = self.schema.kind(to).cloned() else {
+            let ks: Vec<&str> = self
+                .schema
+                .kinds()
+                .iter()
+                .map(|k| k.name.as_str())
+                .collect();
+            self.errp(
+                Problem::new(at, "invalid_argument", format!("unknown kind {to:?}"))
+                    .fix(format!("kinds: {}", ks.join(", "))),
+            );
+            return None;
+        };
+        if new.prefix != old.prefix {
+            self.errp(
+                Problem::new(
+                    at,
+                    "invalid_argument",
+                    format!(
+                        "{} is {}-n and {} is {}-n: a kind change stays within one id prefix",
+                        old.name, old.prefix, new.name, new.prefix
+                    ),
+                )
+                .fix("create the new item and link it instead"),
+            );
+            return None;
         }
-        self.effects.push(Effect::Patch {
-            id,
-            set: eff_set,
-            unset: eff_unset,
+        let n0 = self.r.problems.len();
+        if let Some(p) = it.parent {
+            let pk = self.kind_of(Tgt::Item(p));
+            if !new.parent_kinds.contains(&pk) {
+                self.err(
+                    at.clone(),
+                    "invalid_argument",
+                    format!(
+                        "{} sits under a {pk}, which a {} cannot; move it first",
+                        self.id_s(it.id),
+                        new.name
+                    ),
+                );
+            }
+        }
+        let kids: Vec<u64> = self
+            .view
+            .children
+            .get(&it.id)
+            .map(|c| c.iter().copied().collect())
+            .unwrap_or_default();
+        for c in kids {
+            let ck = self.kind_of(Tgt::Item(c));
+            let ok = self
+                .schema
+                .kind(&ck)
+                .is_some_and(|k| k.parent_kinds.contains(&new.name));
+            if !ok {
+                self.err(
+                    at.clone(),
+                    "invalid_argument",
+                    format!(
+                        "child {} is a {ck}, which cannot sit under a {}; move it first",
+                        self.id_s(c),
+                        new.name
+                    ),
+                );
+            }
+        }
+        if self.r.problems.len() > n0 {
+            return None;
+        }
+        let mut fields = FieldMap::new();
+        let mut moved = FieldMap::new();
+        let mut extra: FieldMap = it
+            .fields
+            .get("extra")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut status = None;
+        let mut sensitive_stuck: Vec<String> = Vec::new();
+        for (k, v) in &it.fields {
+            if k == "extra" {
+                continue;
+            }
+            match new.field(k) {
+                Some(spec) if check_value(spec, v, path).is_empty() => {
+                    fields.insert(k.clone(), v.clone());
+                }
+                Some(spec) if k == "status" => {
+                    // The old status does not fit. Prefer the status the item
+                    // held under this kind before (kept in extra.status), else
+                    // the kind's mapping (its first status). The old value
+                    // stays in extra.status so a change back can restore it.
+                    let prior = extra
+                        .get("status")
+                        .filter(|x| check_value(spec, x, path).is_empty())
+                        .cloned();
+                    let mapped = prior.or_else(|| {
+                        v.as_str()
+                            .and_then(|s| self.schema.map_status(old, &new, s))
+                            .map(Value::String)
+                            .filter(|m| check_value(spec, m, path).is_empty())
+                    });
+                    match mapped {
+                        Some(m) => {
+                            status = Some((
+                                v.as_str().unwrap_or("").to_owned(),
+                                m.as_str().unwrap_or("").to_owned(),
+                            ));
+                            fields.insert(k.clone(), m);
+                            extra.insert("status".into(), v.clone());
+                        }
+                        None => {
+                            moved.insert(k.clone(), v.clone());
+                            extra.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                // not a field of the new kind, or a value that does not fit it
+                _ => {
+                    // extra is plain: a sensitive value must not land in it
+                    if old
+                        .field(k)
+                        .is_some_and(|f| crate::schema::is_sensitive(&f.ty))
+                    {
+                        sensitive_stuck.push(k.clone());
+                        continue;
+                    }
+                    moved.insert(k.clone(), v.clone());
+                    extra.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        for k in &sensitive_stuck {
+            self.errp(
+                Problem::new(
+                    at.clone(),
+                    "invalid_argument",
+                    format!(
+                        "{k} is sensitive and a {} has no place for it; the change would move it into extra, which is not masked",
+                        new.name
+                    ),
+                )
+                .fix(format!(
+                    "unset {k} in a separate update first (this erases it), or keep a kind that has {k}"
+                )),
+            );
+        }
+        if !sensitive_stuck.is_empty() {
+            return None;
+        }
+        let mut restored = Vec::new();
+        for (k, v) in extra.clone() {
+            if let Some(spec) = new.field(&k)
+                && !fields.contains_key(&k)
+                && check_value(spec, &v, path).is_empty()
+            {
+                fields.insert(k.clone(), v);
+                extra.remove(&k);
+                restored.push(k);
+            }
+        }
+        if !extra.is_empty() {
+            fields.insert("extra".into(), Value::Object(extra));
+        }
+        Some(KindPlan {
+            spec: new,
+            fields,
+            moved,
+            restored,
+            status,
+        })
+    }
+
+    fn void(&mut self, i: usize, path: &str, id: u64, expected: u32) {
+        self.add_count("void");
+        if !self.target(id, expected, path, vec!["/voided".into()], true) {
+            return;
+        }
+        let open_children: Vec<String> = self
+            .view
+            .children
+            .get(&id)
+            .map(|s| {
+                s.iter()
+                    .filter(|c| {
+                        self.view.is_open(**c) && !self.cur.get(c).is_some_and(|x| x.voided)
+                    })
+                    .map(|c| self.id_s(*c))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !open_children.is_empty() {
+            self.warnings.push(Warning {
+                path: path.to_owned(),
+                code: "open_children",
+                message: format!(
+                    "{} has {} open children ({}); they stay, hidden parent",
+                    self.id_s(id),
+                    open_children.len(),
+                    open_children
+                        .iter()
+                        .take(5)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                score: None,
+            });
+        }
+        self.cur.get_mut(&id).unwrap().voided = true;
+        self.effects.push(Effect::Void { id });
+        self.preview.push(json!({"i": i, "op": "void", "at": path, "id": self.id_s(id), "open_children": open_children, "note": "hidden, not erased; its links stay stored"}));
+    }
+
+    fn tag(
+        &mut self,
+        i: usize,
+        path: &str,
+        id: u64,
+        expected: Option<u32>,
+        tags: &[String],
+        remove: bool,
+    ) {
+        let op = if remove { "untag" } else { "tag" };
+        self.add_count(op);
+        let ok = match expected {
+            Some(e) => self.target(id, e, path, vec!["/fields/tags".into()], true),
+            None => self.target_free(id, path, true),
+        };
+        if !ok {
+            return;
+        }
+        let it = self.state(id).cloned().unwrap();
+        let Some(ks) = self.schema.kind(&it.kind).cloned() else {
+            return;
+        };
+        let spec = ks.field("tags").filter(|f| {
+            let mut t = &f.ty;
+            while let FieldType::Sensitive(inner) = t {
+                t = inner;
+            }
+            matches!(t, FieldType::TextList { .. } | FieldType::SlugList { .. })
         });
-        self.preview.push(json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{expected}"), "changes": changes}));
+        let Some(spec) = spec else {
+            self.errp(
+                Problem::new(
+                    format!("{path}/id"),
+                    "invalid_argument",
+                    format!("kind {} has no tags field", ks.name),
+                )
+                .fix("tags go on kinds that define a tags list"),
+            );
+            return;
+        };
+        let have: Vec<Value> = it
+            .fields
+            .get("tags")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let (mut add, mut rem) = (Vec::new(), Vec::new());
+        let mut merged = have.clone();
+        if remove {
+            for t in tags {
+                if merged.iter().any(|x| x.as_str() == Some(t.as_str())) && !rem.contains(t) {
+                    rem.push(t.clone());
+                }
+            }
+            merged.retain(|x| !x.as_str().is_some_and(|s| rem.iter().any(|r| r == s)));
+        } else {
+            for t in tags {
+                if !merged.iter().any(|x| x.as_str() == Some(t.as_str())) {
+                    merged.push(Value::String(t.clone()));
+                    add.push(t.clone());
+                }
+            }
+        }
+        if add.is_empty() && rem.is_empty() {
+            self.warnings.push(Warning {
+                path: path.to_owned(),
+                code: "no_change",
+                message: format!("{} already has this tag set", self.id_s(id)),
+                score: None,
+            });
+            self.preview.push(
+                json!({"i": i, "op": op, "at": path, "id": self.id_s(id), "no_change": true}),
+            );
+            return;
+        }
+        if !merged.is_empty() {
+            let probs = check_value(spec, &Value::Array(merged.clone()), &format!("{path}/tags"));
+            if !probs.is_empty() {
+                self.r.problems.extend(probs);
+                return;
+            }
+        }
+        let c = self.cur.get_mut(&id).unwrap();
+        if merged.is_empty() {
+            c.fields.remove("tags");
+        } else {
+            c.fields.insert("tags".into(), Value::Array(merged));
+        }
+        self.effects.push(Effect::Tag {
+            id,
+            add: add.clone(),
+            remove: rem.clone(),
+        });
+        self.preview.push(
+            json!({"i": i, "op": op, "at": path, "id": self.id_s(id), "add": add, "remove": rem}),
+        );
     }
 
     fn mv(&mut self, i: usize, path: &str, id: u64, expected: u32, parent: &Option<Ref>) {
@@ -1632,18 +2422,16 @@ impl<'a> Sim<'a> {
         let n0 = self.r.problems.len();
         let f = match from {
             Ref::Id(id) => {
-                let ok = self.target(
-                    *id,
-                    expected.unwrap_or(0),
-                    path,
-                    vec!["/links".into()],
-                    false,
-                );
+                let ok = match expected {
+                    Some(e) => self.target(*id, e, path, vec!["/links".into()], false),
+                    None => self.target_free(*id, path, false),
+                };
                 if ok { Some(Tgt::Item(*id)) } else { None }
             }
             Ref::Handle(_) => self.resolve(from, &format!("{path}/from"), i),
         };
-        let t = self.resolve(to, &format!("{path}/to"), i);
+        // the target of a link is referenced, not changed: its version is not read
+        let t = self.resolve_r(to, &format!("{path}/to"), i, false);
         let (Some(f), Some(t)) = (f, t) else { return };
         if self.r.problems.len() > n0 {
             return;
@@ -1866,6 +2654,130 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             resolution,
         } => json!({"op":"close","id":id,"v":expected,"resolution":resolution}),
         Op::Reopen { id, expected } => json!({"op":"reopen","id":id,"v":expected}),
+        Op::Void { id, expected } => json!({"op":"void","id":id,"v":expected}),
+        Op::Tag {
+            id,
+            expected,
+            tags,
+            remove,
+        } => json!({"op": if *remove {"untag"} else {"tag"},"id":id,"v":expected,"tags":tags}),
+    }
+}
+
+/// One preview row per `targets` or `where` op: what it expanded to, with
+/// the version each item was read at (the versions apply will check).
+fn bulk_rows(schema: &dyn Schema, ops: &[SrcOp]) -> Vec<Value> {
+    type Row = (String, &'static str, Vec<(String, String)>);
+    let mut rows: Vec<Row> = Vec::new();
+    for so in ops {
+        let Some((at, rest)) = so
+            .src
+            .split_once("/targets/")
+            .map(|(a, r)| (a, ("targets", r)))
+            .or_else(|| so.src.split_once("/where/").map(|(a, r)| (a, ("where", r))))
+        else {
+            continue;
+        };
+        let (id, ver) = match &so.op {
+            Op::Update { id, expected, .. }
+            | Op::Move { id, expected, .. }
+            | Op::Unlink { id, expected, .. }
+            | Op::Close { id, expected, .. }
+            | Op::Reopen { id, expected }
+            | Op::Void { id, expected } => (*id, Some(*expected)),
+            Op::Tag { id, expected, .. } => (*id, *expected),
+            _ => continue,
+        };
+        let entry = (
+            fmt_id_kind(schema, "", id),
+            ver.map(|v| format!("v:{v}")).unwrap_or_default(),
+        );
+        match rows.iter_mut().find(|r| r.0 == at) {
+            Some(r) => r.2.push(entry),
+            None => rows.push((at.to_owned(), rest.0, vec![entry])),
+        }
+    }
+    rows.into_iter()
+        .map(|(at, via, items)| {
+            json!({
+                "op": "bulk", "at": at, "via": via, "count": items.len(),
+                "targets": Value::Object(items.into_iter().map(|(k, v)| (k, Value::String(v))).collect())
+            })
+        })
+        .collect()
+}
+
+/// Does any op in `ops` carry a `where`? Only then does parsing need the
+/// live state (and so the store lock).
+pub fn needs_view(ops: &Value) -> bool {
+    ops.as_array().is_some_and(|a| {
+        a.iter()
+            .any(|o| o.as_object().is_some_and(|o| o.contains_key("where")))
+    })
+}
+
+/// Run every `where` of `ops` again against the live `view`. A plan names
+/// the items a `where` picked; if the live state would pick other items now
+/// (one no longer matches, another newly does, whether through its own
+/// fields or through other items' links, children and claims), the plan is
+/// stale and nothing may be written.
+pub fn recheck_bound(view: &View, now: i64, ops: &[SrcOp]) -> Result<(), Refused> {
+    let mut seen: Vec<&std::sync::Arc<Bound>> = Vec::new();
+    let mut r = Refused::default();
+    for so in ops {
+        let Some(b) = &so.bound else { continue };
+        if seen.iter().any(|x| std::sync::Arc::ptr_eq(x, b)) {
+            continue;
+        }
+        seen.push(b);
+        let live = b.w.select(view, now);
+        let picked: BTreeMap<u64, u32> = b.picked.iter().copied().collect();
+        let mut stale: Vec<(u64, u32, u32, &str)> = Vec::new();
+        for (id, v0) in &picked {
+            if !live.iter().any(|(l, _)| l == id) {
+                let cur = view.items.get(id).map_or(0, |i| i.version);
+                stale.push((*id, *v0, cur, "no longer matches"));
+            }
+        }
+        for (id, ver) in &live {
+            if !picked.contains_key(id) {
+                stale.push((*id, 0, *ver, "now matches and was not in the plan"));
+            }
+        }
+        for (id, expected, current, why) in stale {
+            let last = view
+                .items
+                .get(&id)
+                .and_then(|i| i.history.last())
+                .map(|h| json!({"agent": h.meta.agent, "session": h.meta.session, "t": h.meta.t, "receipt": format!("rc-{}", h.meta.rc)}))
+                .unwrap_or(Value::Null);
+            r.problems.push(
+                Problem::new(
+                    format!("{}/where", b.at),
+                    "conflict",
+                    format!(
+                        "{} {why} since the plan was made; nothing was written",
+                        crate::ids::display(id)
+                    ),
+                )
+                .fix("plan again: the where picks its items when the plan is made"),
+            );
+            r.conflicts.push(Conflict {
+                id,
+                path: format!("{}/where", b.at),
+                expected,
+                current,
+                changed_by: last,
+                changed: vec!["/where".into()],
+                wanted: vec![],
+            });
+        }
+    }
+    if r.problems.is_empty() {
+        Ok(())
+    } else {
+        r.lead = Some("conflict");
+        Err(r)
     }
 }
 
@@ -1943,6 +2855,7 @@ fn plan_inner(
         counts: BTreeMap::new(),
         ungated,
         r: Refused::default(),
+        strict: false,
     };
     s.run(&ops);
     if !s.r.problems.is_empty() {
@@ -1955,11 +2868,13 @@ fn plan_inner(
         "reads": s.reads.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
     }));
     let created_kinds = s.new.iter().map(|n| n.kind.clone()).collect();
+    let mut preview = bulk_rows(schema, &ops);
+    preview.extend(s.preview);
     let planned = Planned {
         ops,
         reads: s.reads,
         effects: s.effects,
-        preview: s.preview,
+        preview,
         warnings: s.warnings,
         counts: s.counts,
         digest,
@@ -1994,7 +2909,7 @@ mod tests {
             &s,
             &json!([
                 {"op":"create","kind":"nope","fields":{}},
-                {"op":"update","id":"T-1","set":{"status":"done"}},
+                {"op":"update","id":"FT-1","set":{"status":"done"}},
                 {"op":"update","id":"X-1","expected_version":"v:1","set":{}},
                 {"op":"frob"},
                 {"op":"create","kind":"task","extra":1,"fields":{"title":"x"}}
@@ -2082,5 +2997,84 @@ mod tests {
             agent: "a".into(),
             session: "s".into(),
         }
+    }
+
+    #[test]
+    fn ids_parse_with_old_prefixes_and_refuse_nonsense() {
+        let s = TestSchema::default();
+        assert_eq!(parse_id(&s, "FT-12"), parse_id(&s, "T-12"));
+        assert_eq!(parse_id(&s, "FT-12"), parse_id(&s, "E-12"));
+        assert_eq!(parse_id(&s, "FT-12"), Ok(12));
+        for bad in [
+            "",
+            "FT",
+            "FT-",
+            "FT-0",
+            "FT-012",
+            "FT-1x",
+            "AS-1",
+            "ft-1",
+            "FT--1",
+            "FT-9999999999999999",
+        ] {
+            assert!(parse_id(&s, bad).is_err(), "{bad}");
+        }
+        assert_eq!(fmt_id_kind(&s, "task", 12), "FT-12");
+    }
+
+    #[test]
+    fn bulk_parse_alone_expands_targets_but_not_where() {
+        let s = TestSchema::default();
+        let ops = parse_ops(
+            &s,
+            &json!([{"op":"close","targets":{"FT-10":"v:2","FT-2":"v:1"}}]),
+        )
+        .unwrap();
+        // in id order, each with its own version and its place
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].src, "/ops/0/targets/FT-2");
+        assert!(matches!(
+            ops[0].op,
+            Op::Close {
+                id: 2,
+                expected: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ops[1].op,
+            Op::Close {
+                id: 10,
+                expected: 2,
+                ..
+            }
+        ));
+        let e = parse_ops(&s, &json!([{"op":"close","where":{"kinds":["task"]}}])).unwrap_err();
+        assert_eq!(e[0].code, "not_supported");
+        // targets over the cap
+        let many: serde_json::Map<String, Value> = (1..=201)
+            .map(|i| (format!("FT-{i}"), json!("v:1")))
+            .collect();
+        let e = parse_ops(&s, &json!([{"op":"close","targets":many}])).unwrap_err();
+        assert_eq!(e[0].code, "too_many");
+        // bad entries are each located
+        let e = parse_ops(
+            &s,
+            &json!([{"op":"close","targets":{"nope":"v:1","FT-1":3}}]),
+        )
+        .unwrap_err();
+        assert_eq!(e.len(), 2);
+    }
+
+    #[test]
+    fn only_a_where_needs_the_live_state_to_parse() {
+        assert!(needs_view(&json!([{"op":"close","where":{}}])));
+        assert!(!needs_view(
+            &json!([{"op":"close","targets":{"FT-1":"v:1"}}])
+        ));
+        assert!(!needs_view(
+            &json!([{"op":"create","kind":"task","fields":{}}])
+        ));
+        assert!(!needs_view(&json!("nope")));
     }
 }

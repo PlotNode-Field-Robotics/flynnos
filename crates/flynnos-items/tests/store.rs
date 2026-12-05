@@ -77,8 +77,8 @@ fn refused_batch_reports_all_problems_and_writes_nothing() {
             None,
             &json!([
                 {"op":"create","kind":"task","fields":{"title":5}},
-                {"op":"create","kind":"task","parent":"E-9","fields":{"title":"x"}},
-                {"op":"update","id":"T-1","expected_version":"v:1","set":{"status":"nope"}}
+                {"op":"create","kind":"task","parent":"FT-9","fields":{"title":"x"}},
+                {"op":"update","id":"FT-1","expected_version":"v:1","set":{"status":"nope"}}
             ]),
         )
         .unwrap_err();
@@ -95,9 +95,9 @@ fn concurrent_agents_second_writer_gets_a_conflict_as_data() {
         &a,
         &json!([{"op":"create","kind":"task","fields":{"title":"X","description":"d"}}]),
     );
-    let upd = |who: &str, status: &str| json!([{"op":"update","id":"T-1","expected_version":"v:1","set":{"status":status}, "who": who}]);
+    let upd = |who: &str, status: &str| json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"status":status}, "who": who}]);
     // strip the unknown key: ops are strict
-    let mk = |status: &str| json!([{"op":"update","id":"T-1","expected_version":"v:1","set":{"status":status}}]);
+    let mk = |status: &str| json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"status":status}}]);
     let _ = upd;
     let pa = s.plan(&a, None, &mk("doing")).unwrap();
     let pb = s.plan(&b, None, &mk("done")).unwrap();
@@ -123,14 +123,14 @@ fn a_dependency_changing_invalidates_the_plan() {
     let (s, _) = mem();
     let a = actor("a");
     commit(&s, &a, &epic_ops());
-    // plan a new child under E-1 (reads E-1 at v:1)
-    let p = s.plan(&a, None, &json!([{"op":"create","kind":"task","parent":"E-1","fields":{"title":"late","description":"d"}}])).unwrap();
+    // plan a new child under FT-1 (reads FT-1 at v:1)
+    let p = s.plan(&a, None, &json!([{"op":"create","kind":"task","parent":"FT-1","fields":{"title":"late","description":"d"}}])).unwrap();
     assert_eq!(p.reads.len(), 1);
-    // someone edits E-1
+    // someone edits FT-1
     let c = commit(
         &s,
         &a,
-        &json!([{"op":"update","id":"E-1","expected_version":"v:1","set":{"priority":1}}]),
+        &json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"priority":1}}]),
     );
     assert_eq!(c.touched[&1], 2);
     let f = s.commit(&a, None, &p, Value::Null).unwrap_err();
@@ -149,7 +149,7 @@ fn claims_fence_writes_lease_expiry_and_generation() {
     );
     let g1 = s.claim(&a, &[1], 60_000, None, Value::Null).unwrap();
     assert_eq!(g1.items[&1], 1);
-    let upd = |v: u32| json!([{"op":"update","id":"T-1","expected_version":format!("v:{v}"),"set":{"priority":2}}]);
+    let upd = |v: u32| json!([{"op":"update","id":"FT-1","expected_version":format!("v:{v}"),"set":{"priority":2}}]);
     // B is locked out, and told who holds it
     let r = s.plan(&b, None, &upd(1)).unwrap_err();
     assert_eq!(r.problems[0].code, "locked");
@@ -242,35 +242,35 @@ fn close_move_reopen_and_cycles() {
     let a = actor("a");
     commit(&s, &a, &epic_ops());
     // a blocks cycle is refused, located
-    let r = s.plan(&a, None, &json!([{"op":"link","from":"T-4","expected_version":"v:1","type":"blocks","to":"T-2"}])).unwrap_err();
+    let r = s.plan(&a, None, &json!([{"op":"link","from":"FT-4","expected_version":"v:1","type":"blocks","to":"FT-2"}])).unwrap_err();
     assert!(r.problems.iter().any(|p| p.code == "cycle"));
-    // closing T-2 shows what it unblocks and the epic warns about open children
+    // closing FT-2 shows what it unblocks and the epic warns about open children
     let p = s
         .plan(
             &a,
             None,
             &json!([
-                {"op":"close","id":"E-1","expected_version":"v:1","resolution":"cut"},
-                {"op":"close","id":"T-2","expected_version":"v:2","resolution":"done"}
+                {"op":"close","id":"FT-1","expected_version":"v:1","resolution":"cut"},
+                {"op":"close","id":"FT-2","expected_version":"v:2","resolution":"done"}
             ]),
         )
         .unwrap();
     assert!(p.warnings.iter().any(|w| w.code == "open_children"));
-    assert_eq!(p.preview[1]["unblocks"], json!(["T-3"]));
+    assert_eq!(p.preview[1]["unblocks"], json!(["FT-3"]));
     s.commit(&a, None, &p, Value::Null).unwrap();
     // closed items are frozen until reopened
     let r = s
         .plan(
             &a,
             None,
-            &json!([{"op":"update","id":"T-2","expected_version":"v:3","set":{"priority":1}}]),
+            &json!([{"op":"update","id":"FT-2","expected_version":"v:3","set":{"priority":1}}]),
         )
         .unwrap_err();
     assert_eq!(r.problems[0].code, "illegal_state");
     commit(
         &s,
         &a,
-        &json!([{"op":"reopen","id":"T-2","expected_version":"v:3"},{"op":"move","id":"T-3","expected_version":"v:2","parent":null}]),
+        &json!([{"op":"reopen","id":"FT-2","expected_version":"v:3"},{"op":"move","id":"FT-3","expected_version":"v:2","parent":null}]),
     );
     s.read(|v, _| {
         assert!(v.items[&2].closed.is_none());
@@ -309,7 +309,7 @@ fn file_store_survives_reopen_and_rebuild_equals_incremental() {
         .plan(
             &a,
             None,
-            &json!([{"op":"update","id":"T-2","expected_version":"v:2","set":{"status":"done"}}]),
+            &json!([{"op":"update","id":"FT-2","expected_version":"v:2","set":{"status":"done"}}]),
         )
         .unwrap();
     s.commit(&a, None, &p, Value::Null).unwrap();
@@ -350,15 +350,15 @@ fn engine_seam_round_trips() {
     assert_eq!(dp.digest.len(), 64);
     d.commit(&a, &plan, json!({"intent":"i-1","key":"k"}))
         .unwrap();
-    assert_eq!(d.version_of("T-2"), Some("v:2".into()));
+    assert_eq!(d.version_of("FT-2"), Some("v:2".into()));
     assert_eq!(d.engine_records().len(), 1);
     // reads are named like the caller sees them
     let (_, dp) = d
         .plan(
             &a,
-            &json!([{"op":"update","id":"T-2","expected_version":"v:2","set":{"priority":1}}]),
+            &json!([{"op":"update","id":"FT-2","expected_version":"v:2","set":{"priority":1}}]),
         )
         .unwrap();
-    assert_eq!(dp.reads, vec![("T-2".to_string(), "v:2".to_string())]);
+    assert_eq!(dp.reads, vec![("FT-2".to_string(), "v:2".to_string())]);
     let _ = TestSchema::default().describe();
 }

@@ -363,6 +363,16 @@ where
             .unwrap_or_default();
         let known = self.known_filter_keys();
         for k in filter.keys() {
+            if self.is_sensitive_name(k) {
+                return Err(FindErr::new(
+                    "not_permitted",
+                    format!("{k} is sensitive and cannot be used in a filter"),
+                    vec![aerr(
+                        &format!("/filter/{k}"),
+                        "filter on a field that is not sensitive",
+                    )],
+                ));
+            }
             if !known.contains(k) {
                 errs.push(aerr(
                     &format!("/filter/{k}"),
@@ -417,7 +427,10 @@ where
                 }
                 if ok && !text.is_empty() {
                     let mut hay = id_str(self, v, it.id).to_lowercase();
-                    for x in it.fields.values() {
+                    for (name, x) in &it.fields {
+                        if self.is_sensitive_name(name) {
+                            continue;
+                        }
                         match x {
                             Value::String(s) => {
                                 hay.push(' ');
@@ -464,7 +477,7 @@ where
                     None => self.store.schema().summary_fields().iter().map(|s| (*s).to_owned()).collect(),
                 };
                 for f in names {
-                    let val = if PSEUDO.contains(&f.as_str()) { self.pseudo(v, it, &f, now) } else { it.fields.get(&f).cloned().unwrap_or(Value::Null) };
+                    let val = if PSEUDO.contains(&f.as_str()) { self.pseudo(v, it, &f, now) } else { self.shown(&f, it.fields.get(&f).cloned().unwrap_or(Value::Null)) };
                     if !val.is_null() || PSEUDO.contains(&f.as_str()) {
                         r.insert(f, val);
                     }

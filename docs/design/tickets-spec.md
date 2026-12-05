@@ -53,12 +53,12 @@ Rules:
 |---|---|
 | `Markdown{max}` | string |
 | `Slug` / `SlugList{max_items}` | `[a-z0-9][a-z0-9-]{0,39}` |
-| `When` | `"2026-12-08"` (all day, owner's zone) or `"2026-12-08T09:00-05:00[America/New_York]"` (RFC 9557; offset required, zone optional) |
-| `Money` | `{"amount":"42.50","currency":"USD"}` (decimal string) |
+| `When` | `"2026-12-08"` (an all-day date in the home time zone, F-013) or `"2026-12-08T09:00-05:00[America/New_York]"` (RFC 9557; for a date-time the offset is required, the zone name optional) |
+| `Money` | `{"amount":"42.50","currency":"USD"}`: canonical decimal string (no leading zeros, `-` allowed, never `-0`) with exactly the currency's ISO 4217 decimals (JPY 0, most 2, KWD 3) |
 | `Checklist{max_items}` | `[{"text":"≤200","done":false}]` |
 | `Ref{namespaces}` | `"AS-7"`, `"PL-3"`, `"PJ-2"` |
 | `Object{fields}` | nested strict map |
-| `Sensitive<T>` | any of the above, flagged: never in logs, the text mirror shows `"•••"` unless `view=full`, excluded from `show` exports |
+| `Sensitive<T>` | any of the above, flagged: never in logs, the text mirror and structured content show `"•••"` (always, until an owner-only full view exists), excluded from `show` exports; cannot be filtered or text-searched (`not_permitted`); a kind change that would move one into `extra` is refused |
 
 **Kind change.** `update` may set `kind`. Fields the new kind lacks move to `extra` (an object visible in `view=full`); status maps to the new kind's first status in the same group. The preview lists both.
 

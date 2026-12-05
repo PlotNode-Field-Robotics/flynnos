@@ -256,7 +256,7 @@ where
 }
 
 fn seed(r: &mut Rig<Mem>) {
-    // E-1 epic, T-2 and T-3 tasks under it
+    // FT-1 epic, FT-2 and FT-3 tasks under it
     let a = who("seed");
     r.run(
         &a,
@@ -281,10 +281,16 @@ fn vocabulary_is_sorted_and_versions_come_from_the_ledger() {
     sorted.sort();
     assert_eq!(v.kinds, sorted);
     assert!(v.id.starts_with("flynnos-items/1/"));
-    assert_eq!(r.domain.current_version("T-2"), None);
+    assert_eq!(r.domain.current_version("FT-2"), None);
     seed(&mut r);
-    assert_eq!(r.domain.current_version("E-1"), Some(Version("v:1".into())));
-    assert_eq!(r.domain.current_version("T-2"), Some(Version("v:1".into())));
+    assert_eq!(
+        r.domain.current_version("FT-1"),
+        Some(Version("v:1".into()))
+    );
+    assert_eq!(
+        r.domain.current_version("FT-2"),
+        Some(Version("v:1".into()))
+    );
     assert_eq!(r.domain.current_version("nonsense"), None);
     let res = r
         .run(
@@ -294,7 +300,7 @@ fn vocabulary_is_sorted_and_versions_come_from_the_ledger() {
             &[at(
                 step(
                     "item.update",
-                    Some("T-2"),
+                    Some("FT-2"),
                     json!({"set": {"status": "doing"}}),
                 ),
                 "v:1",
@@ -303,9 +309,12 @@ fn vocabulary_is_sorted_and_versions_come_from_the_ledger() {
         .unwrap();
     assert_eq!(
         res.versions,
-        vec![("T-2".to_owned(), Version("v:2".into()))]
+        vec![("FT-2".to_owned(), Version("v:2".into()))]
     );
-    assert_eq!(r.domain.current_version("T-2"), Some(Version("v:2".into())));
+    assert_eq!(
+        r.domain.current_version("FT-2"),
+        Some(Version("v:2".into()))
+    );
 }
 
 #[test]
@@ -345,7 +354,7 @@ fn problems_carry_step_and_location_and_nothing_is_written() {
         create(None, "task", json!({"title": 5}), None),
         step("item.bogus", None, json!({})),
         {
-            let mut s = step("item.update", Some("T-9"), json!({"set": {"title": "x"}}));
+            let mut s = step("item.update", Some("FT-9"), json!({"set": {"title": "x"}}));
             s.for_each = Some(json!([1]));
             s
         },
@@ -390,13 +399,13 @@ fn stale_if_version_is_a_conflict_at_plan_time_and_reads_are_reported() {
     let ok = at(
         step(
             "item.update",
-            Some("T-2"),
+            Some("FT-2"),
             json!({"set": {"status": "doing"}}),
         ),
         "v:1",
     );
     let reads = r.plan(&p, 30, std::slice::from_ref(&ok)).unwrap();
-    assert_eq!(reads, vec![("T-2".to_owned(), Version("v:1".into()))]);
+    assert_eq!(reads, vec![("FT-2".to_owned(), Version("v:1".into()))]);
     let stale = at(ok, "v:7");
     let ps = r.plan(&p, 30, &[stale]).unwrap_err();
     assert_eq!(ps[0].code, "conflict");
@@ -416,7 +425,7 @@ fn no_change_is_a_noop_and_warnings_are_text() {
     let same = at(
         step(
             "item.update",
-            Some("T-2"),
+            Some("FT-2"),
             json!({"set": {"title": "first"}}),
         ),
         "v:1",
@@ -425,7 +434,7 @@ fn no_change_is_a_noop_and_warnings_are_text() {
         r.domain.validate(&ctx, 0, &same, &StagedMap::default()),
         Check::NoOp
     );
-    let dup = create(None, "task", json!({"title": "first"}), Some("E-1"));
+    let dup = create(None, "task", json!({"title": "first"}), Some("FT-1"));
     match r.domain.validate(&ctx, 0, &dup, &StagedMap::default()) {
         Check::WouldApply { warnings, .. } => {
             assert!(
@@ -446,16 +455,16 @@ fn validate_batch_catches_a_cycle_no_single_step_shows() {
         at(
             step(
                 "item.link",
-                Some("T-2"),
-                json!({"type": "blocks", "to": "T-3"}),
+                Some("FT-2"),
+                json!({"type": "blocks", "to": "FT-3"}),
             ),
             "v:1",
         ),
         at(
             step(
                 "item.link",
-                Some("T-3"),
-                json!({"type": "blocks", "to": "T-2"}),
+                Some("FT-3"),
+                json!({"type": "blocks", "to": "FT-2"}),
             ),
             "v:1",
         ),
@@ -483,7 +492,7 @@ fn only_tightens_is_false_for_every_kind() {
     let r = Rig::new(open(Mem::new()));
     for k in r.domain.vocabulary().kinds {
         assert!(
-            !r.domain.only_tightens(&step(&k, Some("T-1"), json!({}))),
+            !r.domain.only_tightens(&step(&k, Some("FT-1"), json!({}))),
             "{k}"
         );
     }
@@ -493,37 +502,37 @@ fn only_tightens_is_false_for_every_kind() {
 #[test]
 fn inverses_use_before_values() {
     let r = Rig::new(open(Mem::new()));
-    let before = json!({"kind": "task", "fields": {"title": "old", "priority": 1}, "parent": "E-1",
+    let before = json!({"kind": "task", "fields": {"title": "old", "priority": 1}, "parent": "FT-1",
         "links": [], "closed": {"resolution": "done"}});
     let u = step(
         "item.update",
-        Some("T-2"),
+        Some("FT-2"),
         json!({"set": {"title": "new", "status": "doing"}, "unset": ["priority"]}),
     );
     let inv = r.domain.inverse(&u, Some(&before)).unwrap();
     assert_eq!(inv.kind, "item.update");
-    assert_eq!(inv.target.as_deref(), Some("T-2"));
+    assert_eq!(inv.target.as_deref(), Some("FT-2"));
     assert_eq!(inv.args["set"], json!({"title": "old", "priority": 1}));
     assert_eq!(inv.args["unset"], json!(["status"]));
-    let m = step("item.move", Some("T-2"), json!({"parent": "E-9"}));
+    let m = step("item.move", Some("FT-2"), json!({"parent": "FT-9"}));
     assert_eq!(
         r.domain.inverse(&m, Some(&before)).unwrap().args["parent"],
-        json!("E-1")
+        json!("FT-1")
     );
     let l = step(
         "item.link",
-        Some("T-2"),
-        json!({"type": "blocks", "to": "T-3"}),
+        Some("FT-2"),
+        json!({"type": "blocks", "to": "FT-3"}),
     );
     let il = r.domain.inverse(&l, None).unwrap();
     assert_eq!(
         (il.kind.as_str(), il.args["to"].clone()),
-        ("item.unlink", json!("T-3"))
+        ("item.unlink", json!("FT-3"))
     );
     assert_eq!(r.domain.inverse(&il, None).unwrap().kind, "item.link");
-    let c = step("item.close", Some("T-2"), json!({"resolution": "x"}));
+    let c = step("item.close", Some("FT-2"), json!({"resolution": "x"}));
     assert_eq!(r.domain.inverse(&c, None).unwrap().kind, "item.reopen");
-    let ro = step("item.reopen", Some("T-2"), json!({}));
+    let ro = step("item.reopen", Some("FT-2"), json!({}));
     let back = r.domain.inverse(&ro, Some(&before)).unwrap();
     assert_eq!(
         (back.kind.as_str(), back.args["resolution"].clone()),
@@ -541,7 +550,7 @@ fn inverses_use_before_values() {
                 &step(
                     "item.link",
                     Some("$h"),
-                    json!({"type": "blocks", "to": "T-3"})
+                    json!({"type": "blocks", "to": "FT-3"})
                 ),
                 None
             )
@@ -552,7 +561,7 @@ fn inverses_use_before_values() {
             .inverse(
                 &step(
                     "item.link",
-                    Some("T-2"),
+                    Some("FT-2"),
                     json!({"type": "blocks", "to": "$h"})
                 ),
                 None
@@ -589,9 +598,9 @@ fn a_batch_is_one_disc_append_with_versions_echoed() {
     assert_eq!(
         res.versions,
         vec![
-            ("E-1".to_owned(), Version("v:1".into())),
-            ("T-2".to_owned(), Version("v:2".into())),
-            ("T-3".to_owned(), Version("v:1".into())),
+            ("FT-1".to_owned(), Version("v:1".into())),
+            ("FT-2".to_owned(), Version("v:2".into())),
+            ("FT-3".to_owned(), Version("v:1".into())),
         ]
     );
     r.store.read(|v, _| {
@@ -610,24 +619,24 @@ fn a_failing_compare_leaves_disc_unchanged() {
     let before = snapshot(&r.store);
     // A batch whose first step is fine and whose second read a stale version.
     let steps = [
-        create(None, "task", json!({"title": "extra"}), Some("E-1")),
+        create(None, "task", json!({"title": "extra"}), Some("FT-1")),
         at(
             step(
                 "item.update",
-                Some("T-2"),
+                Some("FT-2"),
                 json!({"set": {"status": "doing"}}),
             ),
             "v:1",
         ),
     ];
     let reads = r.plan(&p, 60, &steps).unwrap();
-    // someone else changes T-2 after the plan
+    // someone else changes FT-2 after the plan
     r.run(
         &who("b"),
         61,
         "other",
         &[at(
-            step("item.update", Some("T-2"), json!({"set": {"priority": 2}})),
+            step("item.update", Some("FT-2"), json!({"set": {"priority": 2}})),
             "v:1",
         )],
     )
@@ -638,7 +647,7 @@ fn a_failing_compare_leaves_disc_unchanged() {
     assert_eq!(
         err,
         JournalError::Conflict {
-            target: "T-2".into(),
+            target: "FT-2".into(),
             current: Some(Version("v:2".into())),
             changed_by: Some("b".into()),
         }
@@ -650,14 +659,14 @@ fn a_failing_compare_leaves_disc_unchanged() {
             &p,
             63,
             "k3",
-            &[create(None, "task", json!({"title": "y"}), Some("E-1"))],
-            vec![("T-99".into(), Version("v:1".into()))],
+            &[create(None, "task", json!({"title": "y"}), Some("FT-1"))],
+            vec![("FT-99".into(), Version("v:1".into()))],
         )
         .unwrap_err();
     assert_eq!(
         err,
         JournalError::Conflict {
-            target: "T-99".into(),
+            target: "FT-99".into(),
             current: None,
             changed_by: None
         }
@@ -686,7 +695,7 @@ fn ids_chosen_before_another_create_are_refused_not_renumbered() {
             &StagedMap::default(),
         )
         .unwrap();
-    assert_eq!(prep.target.as_deref(), Some("E-1"));
+    assert_eq!(prep.target.as_deref(), Some("FT-1"));
     // ... another writer creates first ...
     r.run(
         &who("b"),
@@ -781,12 +790,12 @@ fn fences_are_checked_inside_the_commit() {
     let a = who("a");
     let b = who("b");
     let before = snapshot(&r.store);
-    let hold = r.holds.acquire(&a, "T-2", 1_000, 100).unwrap();
+    let hold = r.holds.acquire(&a, "FT-2", 1_000, 100).unwrap();
     let upd = |v: &str| {
         at(
             step(
                 "item.update",
-                Some("T-2"),
+                Some("FT-2"),
                 json!({"set": {"status": "doing"}}),
             ),
             v,
@@ -801,7 +810,7 @@ fn fences_are_checked_inside_the_commit() {
     assert_eq!(
         err,
         JournalError::Fenced {
-            target: "T-2".into(),
+            target: "FT-2".into(),
             held_by: Some("a".into())
         }
     );
@@ -816,7 +825,7 @@ fn fences_are_checked_inside_the_commit() {
     assert!(matches!(err, JournalError::Fenced { .. }));
     // the holder with the wrong fence
     let mut wrong = upd("v:1");
-    wrong.fences.insert("T-2".into(), Fence(hold.fence.0 + 1));
+    wrong.fences.insert("FT-2".into(), Fence(hold.fence.0 + 1));
     let err = r
         .commit(&a, 200, "k-a-wrong", &[wrong], reads.clone())
         .unwrap_err();
@@ -838,28 +847,28 @@ fn fences_are_checked_inside_the_commit() {
 
     // the holder with the right fence
     let mut good = upd("v:1");
-    good.fences.insert("T-2".into(), hold.fence);
+    good.fences.insert("FT-2".into(), hold.fence);
     let res = r
         .commit(&a, 200, "k-a-good", &[good], reads.clone())
         .unwrap();
     assert_eq!(
         res.versions,
-        vec![("T-2".to_owned(), Version("v:2".into()))]
+        vec![("FT-2".to_owned(), Version("v:2".into()))]
     );
     let after_good = snapshot(&r.store);
 
     // the lease lapses and nobody takes it: the stale fence is still refused,
     // and a write with no fence goes through
     let mut stale = upd("v:2");
-    stale.fences.insert("T-2".into(), hold.fence);
-    let reads2 = vec![("T-2".to_owned(), Version("v:2".into()))];
+    stale.fences.insert("FT-2".into(), hold.fence);
+    let reads2 = vec![("FT-2".to_owned(), Version("v:2".into()))];
     let err = r
         .commit(&a, 5_000, "k-a-lapsed", &[stale], reads2.clone())
         .unwrap_err();
     assert_eq!(
         err,
         JournalError::Fenced {
-            target: "T-2".into(),
+            target: "FT-2".into(),
             held_by: None
         }
     );
@@ -892,7 +901,7 @@ fn the_idempotency_index_can_be_rebuilt_from_records_after_reopen() {
                 json!({"interim": true}),
             )
             .unwrap();
-        r.holds.acquire(&a, "E-1", 1_000, 5).unwrap_err(); // no such item yet
+        r.holds.acquire(&a, "FT-1", 1_000, 5).unwrap_err(); // no such item yet
         first = r
             .run(
                 &a,
@@ -901,7 +910,7 @@ fn the_idempotency_index_can_be_rebuilt_from_records_after_reopen() {
                 &[create(Some("$e"), "epic", json!({"title": "Epic"}), None)],
             )
             .unwrap();
-        r.holds.acquire(&a, "E-1", 1_000, 11).unwrap();
+        r.holds.acquire(&a, "FT-1", 1_000, 11).unwrap();
         r.run(
             &a,
             12,
@@ -948,21 +957,21 @@ fn an_expired_holder_cannot_write_after_another_takes_the_target() {
     seed(&mut r);
     let a = who("a");
     let b = who("b");
-    let ha = r.holds.acquire(&a, "T-2", 1_000, 0).unwrap();
+    let ha = r.holds.acquire(&a, "FT-2", 1_000, 0).unwrap();
     assert_eq!(
-        r.holds.acquire(&b, "T-2", 1_000, 10),
+        r.holds.acquire(&b, "FT-2", 1_000, 10),
         Err(HoldRefusal::Locked {
             held_by: Some("a".into())
         })
     );
-    let hb = r.holds.acquire(&b, "T-2", 1_000, 2_000).unwrap();
+    let hb = r.holds.acquire(&b, "FT-2", 1_000, 2_000).unwrap();
     assert!(hb.fence > ha.fence);
-    assert!(r.holds.check(&a, "T-2", Some(ha.fence), 2_001).is_err());
-    assert!(r.holds.check(&b, "T-2", Some(hb.fence), 2_001).is_ok());
-    assert!(r.holds.check(&b, "T-2", Some(hb.fence), 9_999).is_err());
-    assert!(r.holds.check(&b, "T-2", None, 9_999).is_ok());
-    assert_eq!(r.holds.on("T-2", 2_001).unwrap().holder.agent, "b");
-    assert_eq!(r.holds.on("T-2", 9_999), None);
+    assert!(r.holds.check(&a, "FT-2", Some(ha.fence), 2_001).is_err());
+    assert!(r.holds.check(&b, "FT-2", Some(hb.fence), 2_001).is_ok());
+    assert!(r.holds.check(&b, "FT-2", Some(hb.fence), 9_999).is_err());
+    assert!(r.holds.check(&b, "FT-2", None, 9_999).is_ok());
+    assert_eq!(r.holds.on("FT-2", 2_001).unwrap().holder.agent, "b");
+    assert_eq!(r.holds.on("FT-2", 9_999), None);
 }
 
 #[test]
@@ -983,10 +992,10 @@ fn fences_never_repeat_not_after_release_and_not_after_reopen() {
             &[create(None, "epic", json!({"title": "E"}), None)],
         )
         .unwrap();
-        let h1 = r.holds.acquire(&a, "E-1", 1_000, 2).unwrap();
+        let h1 = r.holds.acquire(&a, "FT-1", 1_000, 2).unwrap();
         f1 = h1.fence;
         // renewal by the holder keeps the fence and moves the expiry
-        let renewed = r.holds.acquire(&a, "E-1", 5_000, 3).unwrap();
+        let renewed = r.holds.acquire(&a, "FT-1", 5_000, 3).unwrap();
         assert_eq!(
             (renewed.fence, renewed.id.clone()),
             (h1.fence, h1.id.clone())
@@ -994,13 +1003,13 @@ fn fences_never_repeat_not_after_release_and_not_after_reopen() {
         assert_eq!(renewed.expires_ms, 5_003);
         r.holds.release(&a, &h1.id, 4).unwrap();
         assert_eq!(r.holds.release(&a, &h1.id, 4), Err(HoldRefusal::NoSuchHold));
-        f2 = r.holds.acquire(&a, "E-1", 1_000, 5).unwrap().fence;
+        f2 = r.holds.acquire(&a, "FT-1", 1_000, 5).unwrap().fence;
         assert!(f2 > f1);
     }
     let mut r = Rig::new(file());
     // the live hold survived the restart, with its fence
-    assert_eq!(r.holds.on("E-1", 6).unwrap().fence, f2);
-    let h = r.holds.acquire(&a, "E-1", 1_000, 5_000).unwrap(); // lapsed: a fresh one
+    assert_eq!(r.holds.on("FT-1", 6).unwrap().fence, f2);
+    let h = r.holds.acquire(&a, "FT-1", 1_000, 5_000).unwrap(); // lapsed: a fresh one
     assert!(h.fence > f2);
     let _ = std::fs::remove_file(&path);
 }
@@ -1012,33 +1021,33 @@ fn hold_limits_and_bad_targets() {
     r.holds = DiscHolds::new(r.store.clone(), 900_000, 1);
     let a = who("a");
     let b = who("b");
-    assert_eq!(r.holds.acquire(&a, "T-2", 0, 0), Err(HoldRefusal::BadTtl));
+    assert_eq!(r.holds.acquire(&a, "FT-2", 0, 0), Err(HoldRefusal::BadTtl));
     assert_eq!(
-        r.holds.acquire(&a, "T-2", 900_001, 0),
+        r.holds.acquire(&a, "FT-2", 900_001, 0),
         Err(HoldRefusal::BadTtl)
     );
-    r.holds.acquire(&a, "T-2", 1_000, 0).unwrap();
+    r.holds.acquire(&a, "FT-2", 1_000, 0).unwrap();
     assert_eq!(
-        r.holds.acquire(&a, "T-3", 1_000, 0),
+        r.holds.acquire(&a, "FT-3", 1_000, 0),
         Err(HoldRefusal::TooMany)
     );
     // another principal has its own allowance
-    r.holds.acquire(&b, "T-3", 1_000, 0).unwrap();
+    r.holds.acquire(&b, "FT-3", 1_000, 0).unwrap();
     // an id that is not an item, and an item that does not exist
     assert_eq!(
         r.holds.acquire(&b, "banana", 1_000, 0),
         Err(HoldRefusal::NoSuchHold)
     );
     assert_eq!(
-        r.holds.acquire(&b, "T-99", 1_000, 0),
+        r.holds.acquire(&b, "FT-99", 1_000, 0),
         Err(HoldRefusal::NoSuchHold)
     );
     // release needs the holder
-    let h = r.holds.on("T-2", 1).unwrap();
+    let h = r.holds.on("FT-2", 1).unwrap();
     assert_eq!(r.holds.release(&b, &h.id, 1), Err(HoldRefusal::NoSuchHold));
     assert_eq!(r.holds.release(&a, "nope", 1), Err(HoldRefusal::NoSuchHold));
     r.holds.release(&a, &h.id, 1).unwrap();
-    assert_eq!(r.holds.on("T-2", 1), None);
+    assert_eq!(r.holds.on("FT-2", 1), None);
 }
 
 #[test]
@@ -1046,7 +1055,7 @@ fn a_legacy_claim_blocks_the_engine_and_the_other_way_round() {
     let mut r = Rig::new(open(Mem::new()));
     seed(&mut r);
     let b = who("b");
-    // interim claim by a on T-2
+    // interim claim by a on FT-2
     let a_actor = flynnos_items::Actor {
         agent: "a".into(),
         session: "a-s1".into(),
@@ -1056,7 +1065,7 @@ fn a_legacy_claim_blocks_the_engine_and_the_other_way_round() {
         .unwrap();
     let now = r.store.now_ms() as u64;
     assert_eq!(
-        r.holds.acquire(&b, "T-2", 1_000, now),
+        r.holds.acquire(&b, "FT-2", 1_000, now),
         Err(HoldRefusal::Locked {
             held_by: Some("a".into())
         })
@@ -1064,7 +1073,7 @@ fn a_legacy_claim_blocks_the_engine_and_the_other_way_round() {
     let u = at(
         step(
             "item.update",
-            Some("T-2"),
+            Some("FT-2"),
             json!({"set": {"status": "doing"}}),
         ),
         "v:1",
@@ -1150,7 +1159,7 @@ impl NestSchema {
         NestSchema {
             kinds: vec![KindSpec {
                 name: "task".into(),
-                prefix: "T".into(),
+                prefix: "FT".into(),
                 parent_kinds: vec!["task".into()],
                 fields: vec![FieldSpec::new(
                     "title",
@@ -1198,7 +1207,7 @@ fn open_nest() -> Arc<ItemStore<Mem>> {
 #[test]
 fn a_concurrent_link_that_closes_a_loop_is_refused_though_every_read_is_unchanged() {
     let mut r = Rig::new(open(Mem::new()));
-    seed(&mut r); // E-1, T-2, T-3
+    seed(&mut r); // FT-1, FT-2, FT-3
     r.run(
         &who("s"),
         11,
@@ -1207,11 +1216,11 @@ fn a_concurrent_link_that_closes_a_loop_is_refused_though_every_read_is_unchange
             None,
             "task",
             json!({"title": "fourth"}),
-            Some("E-1"),
+            Some("FT-1"),
         )],
     )
     .unwrap();
-    // T-3 blocks T-4
+    // FT-3 blocks FT-4
     r.run(
         &who("s"),
         12,
@@ -1219,25 +1228,25 @@ fn a_concurrent_link_that_closes_a_loop_is_refused_though_every_read_is_unchange
         &[at(
             step(
                 "item.link",
-                Some("T-3"),
-                json!({"type": "blocks", "to": "T-4"}),
+                Some("FT-3"),
+                json!({"type": "blocks", "to": "FT-4"}),
             ),
             "v:1",
         )],
     )
     .unwrap();
-    // A plans T-2 blocks T-3 (reads T-2 and T-3)
+    // A plans FT-2 blocks FT-3 (reads FT-2 and FT-3)
     let a = who("a");
     let a_steps = [at(
         step(
             "item.link",
-            Some("T-2"),
-            json!({"type": "blocks", "to": "T-3"}),
+            Some("FT-2"),
+            json!({"type": "blocks", "to": "FT-3"}),
         ),
         "v:1",
     )];
     let reads = r.plan(&a, 20, &a_steps).unwrap();
-    // B commits T-4 blocks T-2: T-2 and T-3 keep their versions
+    // B commits FT-4 blocks FT-2: FT-2 and FT-3 keep their versions
     r.run(
         &who("b"),
         21,
@@ -1245,19 +1254,25 @@ fn a_concurrent_link_that_closes_a_loop_is_refused_though_every_read_is_unchange
         &[at(
             step(
                 "item.link",
-                Some("T-4"),
-                json!({"type": "blocks", "to": "T-2"}),
+                Some("FT-4"),
+                json!({"type": "blocks", "to": "FT-2"}),
             ),
             "v:1",
         )],
     )
     .unwrap();
-    assert_eq!(r.domain.current_version("T-2"), Some(Version("v:1".into())));
-    assert_eq!(r.domain.current_version("T-3"), Some(Version("v:2".into())));
+    assert_eq!(
+        r.domain.current_version("FT-2"),
+        Some(Version("v:1".into()))
+    );
+    assert_eq!(
+        r.domain.current_version("FT-3"),
+        Some(Version("v:2".into()))
+    );
     let mid = snapshot(&r.store);
     let err = r.commit(&a, 22, "ka", &a_steps, reads).unwrap_err();
     assert!(
-        matches!(err, JournalError::Conflict { ref target, current: None, .. } if target == "T-2 (cycle via blocks)"),
+        matches!(err, JournalError::Conflict { ref target, current: None, .. } if target == "FT-2 (cycle via blocks)"),
         "{err:?}"
     );
     assert_eq!(mid, snapshot(&r.store));
@@ -1270,7 +1285,7 @@ fn a_concurrent_link_that_closes_a_loop_is_refused_though_every_read_is_unchange
 fn a_concurrent_move_that_closes_a_parent_loop_is_refused_too() {
     let mut r = Rig::new(open_nest());
     let s = who("s");
-    // T-1 top; T-2 under T-1; T-3 top; T-4 under T-3
+    // FT-1 top; FT-2 under FT-1; FT-3 top; FT-4 under FT-3
     r.run(
         &s,
         1,
@@ -1283,30 +1298,36 @@ fn a_concurrent_move_that_closes_a_parent_loop_is_refused_too() {
         ],
     )
     .unwrap();
-    // A: move T-1 under T-4 (reads T-1 and T-4)
+    // A: move FT-1 under FT-4 (reads FT-1 and FT-4)
     let a = who("a");
     let a_steps = [at(
-        step("item.move", Some("T-1"), json!({"parent": "T-4"})),
+        step("item.move", Some("FT-1"), json!({"parent": "FT-4"})),
         "v:1",
     )];
     let reads = r.plan(&a, 5, &a_steps).unwrap();
-    // B: move T-3 under T-2 (only T-3 changes)
+    // B: move FT-3 under FT-2 (only FT-3 changes)
     r.run(
         &who("b"),
         6,
         "mv",
         &[at(
-            step("item.move", Some("T-3"), json!({"parent": "T-2"})),
+            step("item.move", Some("FT-3"), json!({"parent": "FT-2"})),
             "v:1",
         )],
     )
     .unwrap();
-    assert_eq!(r.domain.current_version("T-1"), Some(Version("v:1".into())));
-    assert_eq!(r.domain.current_version("T-4"), Some(Version("v:1".into())));
+    assert_eq!(
+        r.domain.current_version("FT-1"),
+        Some(Version("v:1".into()))
+    );
+    assert_eq!(
+        r.domain.current_version("FT-4"),
+        Some(Version("v:1".into()))
+    );
     let mid = snapshot(&r.store);
     let err = r.commit(&a, 7, "ka", &a_steps, reads).unwrap_err();
     assert!(
-        matches!(err, JournalError::Conflict { ref target, current: None, .. } if target == "T-1 (cycle via parent)"),
+        matches!(err, JournalError::Conflict { ref target, current: None, .. } if target == "FT-1 (cycle via parent)"),
         "{err:?}"
     );
     assert_eq!(mid, snapshot(&r.store));
@@ -1327,7 +1348,7 @@ fn prepare_folds_earlier_records_so_before_is_right_for_two_updates_to_one_item(
     let u1 = at(
         step(
             "item.update",
-            Some("T-2"),
+            Some("FT-2"),
             json!({"set": {"title": "one", "priority": 2}}),
         ),
         "v:1",
@@ -1335,7 +1356,7 @@ fn prepare_folds_earlier_records_so_before_is_right_for_two_updates_to_one_item(
     let u2 = at(
         step(
             "item.update",
-            Some("T-2"),
+            Some("FT-2"),
             json!({"set": {"title": "two"}, "unset": ["priority"]}),
         ),
         "v:1",
@@ -1372,11 +1393,11 @@ fn prepare_folds_earlier_records_so_before_is_right_for_two_updates_to_one_item(
     );
     // and the ledger's own undo data agrees
     let steps = [u1, u2.clone()];
-    let reads = vec![("T-2".to_owned(), Version("v:1".into()))];
+    let reads = vec![("FT-2".to_owned(), Version("v:1".into()))];
     let res = r.commit(&p, 10, "two-updates", &steps, reads).unwrap();
     assert_eq!(
         res.versions,
-        vec![("T-2".to_owned(), Version("v:3".into()))]
+        vec![("FT-2".to_owned(), Version("v:3".into()))]
     );
     r.store.read(|v, _| {
         let h = &v.items[&2].history;
@@ -1408,7 +1429,7 @@ fn created_ids_are_tracked_by_prepare_not_taken_from_the_staged_view() {
     let empty = StagedMap::default();
     let mut ids = Vec::new();
     for (i, k) in ["epic", "epic", "task"].iter().enumerate() {
-        let parent = (*k == "task").then_some("E-2");
+        let parent = (*k == "task").then_some("FT-2");
         let prep = r
             .domain
             .prepare(
@@ -1422,7 +1443,7 @@ fn created_ids_are_tracked_by_prepare_not_taken_from_the_staged_view() {
             .unwrap();
         ids.push(prep.target.unwrap());
     }
-    assert_eq!(ids, ["E-1", "E-2", "T-3"]);
+    assert_eq!(ids, ["FT-1", "FT-2", "FT-3"]);
     // a second batch starts over from the ledger
     let again = r
         .domain
@@ -1435,7 +1456,7 @@ fn created_ids_are_tracked_by_prepare_not_taken_from_the_staged_view() {
             &empty,
         )
         .unwrap();
-    assert_eq!(again.target.as_deref(), Some("E-1"));
+    assert_eq!(again.target.as_deref(), Some("FT-1"));
 }
 
 #[test]
@@ -1454,7 +1475,7 @@ fn engine_holds_never_touch_interim_claims() {
         .unwrap();
     // not even its own holder can take, renew or release it through the engine
     assert_eq!(
-        r.holds.acquire(&a, "T-2", 1_000, now),
+        r.holds.acquire(&a, "FT-2", 1_000, now),
         Err(HoldRefusal::Locked {
             held_by: Some("a".into())
         })
@@ -1468,7 +1489,7 @@ fn engine_holds_never_touch_interim_claims() {
         "still held"
     );
     // it still blocks engine writes
-    assert!(r.holds.on("T-2", now).is_some());
+    assert!(r.holds.on("FT-2", now).is_some());
     // interim claims cannot pose as engine holds
     let sneaky = r
         .store
@@ -1476,16 +1497,16 @@ fn engine_holds_never_touch_interim_claims() {
     assert_eq!(sneaky.unwrap_err().code, "invalid_argument");
     // the per-holder limit counts holds, not items, and ignores interim claims
     r.holds = DiscHolds::new(r.store.clone(), 900_000, 1);
-    let e1 = r.holds.acquire(&a, "E-1", 1_000, now).unwrap();
+    let e1 = r.holds.acquire(&a, "FT-1", 1_000, now).unwrap();
     assert_eq!(
-        r.holds.acquire(&a, "T-99", 1_000, now),
+        r.holds.acquire(&a, "FT-99", 1_000, now),
         Err(HoldRefusal::NoSuchHold)
     );
     assert_eq!(
-        r.holds.acquire(&a, "T-3", 1_000, now),
+        r.holds.acquire(&a, "FT-3", 1_000, now),
         Err(HoldRefusal::Locked {
             held_by: Some("a".into())
-        }) // T-3 is in the interim claim
+        }) // FT-3 is in the interim claim
     );
     r.holds.release(&a, &e1.id, now).unwrap();
 }
@@ -1531,13 +1552,13 @@ fn interleaved_batches_from_one_writer_are_refused_never_silently_committed() {
             )
             .unwrap()
     };
-    // batch X = [T-2 -> x0, T-2 priority], batch Y = [T-3 -> y0], interleaved
-    let x0 = ut("T-2", "x0");
+    // batch X = [FT-2 -> x0, FT-2 priority], batch Y = [FT-3 -> y0], interleaved
+    let x0 = ut("FT-2", "x0");
     let x1 = at(
-        step("item.update", Some("T-2"), json!({"set": {"priority": 1}})),
+        step("item.update", Some("FT-2"), json!({"set": {"priority": 1}})),
         "v:1",
     );
-    let y0 = ut("T-3", "y0");
+    let y0 = ut("FT-3", "y0");
     let px0 = prep(&r, 0, &x0);
     let _py0 = prep(&r, 0, &y0); // starts over for this writer
     let px1 = prep(&r, 1, &x1); // continues "the" batch, which is now Y's
@@ -1561,8 +1582,8 @@ fn interleaved_batches_from_one_writer_are_refused_never_silently_committed() {
             principal: p.clone(),
             now_ms: 50,
             versions: vec![
-                ("T-2".into(), Version("v:1".into())),
-                ("T-3".into(), Version("v:1".into())),
+                ("FT-2".into(), Version("v:1".into())),
+                ("FT-3".into(), Version("v:1".into())),
             ],
             fences: vec![],
         },
@@ -1592,7 +1613,7 @@ fn interleaved_batches_from_one_writer_are_refused_never_silently_committed() {
         60,
         "ok",
         &steps,
-        vec![("T-2".into(), Version("v:1".into()))],
+        vec![("FT-2".into(), Version("v:1".into()))],
     )
     .unwrap();
     assert!(r.domain.batches().is_empty(), "a commit ends the entry");
@@ -1656,10 +1677,10 @@ fn an_interim_claim_is_not_opened_by_principal_and_fence() {
         .unwrap();
     let now = r.store.now_ms() as u64;
     // the holder's own principal, presenting the claim's generation, no token
-    let hold = r.holds.on("T-2", now).unwrap();
+    let hold = r.holds.on("FT-2", now).unwrap();
     assert_eq!(hold.holder.plan_scope(), a.plan_scope());
     assert_eq!(
-        r.holds.check(&a, "T-2", Some(hold.fence), now),
+        r.holds.check(&a, "FT-2", Some(hold.fence), now),
         Err(HoldRefusal::Locked {
             held_by: Some("a".into())
         })
@@ -1667,19 +1688,19 @@ fn an_interim_claim_is_not_opened_by_principal_and_fence() {
     let mut u = at(
         step(
             "item.update",
-            Some("T-2"),
+            Some("FT-2"),
             json!({"set": {"status": "doing"}}),
         ),
         "v:1",
     );
-    u.fences.insert("T-2".into(), hold.fence);
+    u.fences.insert("FT-2".into(), hold.fence);
     let reads = r.plan(&a, now, std::slice::from_ref(&u)).unwrap();
     let before = snapshot(&r.store);
     let err = r.commit(&a, now, "k", &[u], reads).unwrap_err();
     assert_eq!(
         err,
         JournalError::Fenced {
-            target: "T-2".into(),
+            target: "FT-2".into(),
             held_by: Some("a".into())
         }
     );
