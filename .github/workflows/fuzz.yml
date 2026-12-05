@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [header_decode, decode_replay, verify_chain, store_torn_tail]
+        target: [header_decode, decode_replay, verify_chain, store_torn_tail, archive_list]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,6 +103,9 @@ jobs:
             store_torn_tail) kind=store ;;
             *) kind= ;;
           esac
+          if [ "$TARGET" = archive_list ]; then
+            cp fuzz/seeds/archive_list/* "fuzz/corpus/$TARGET/"
+          fi
           if [ -n "$kind" ]; then
             cargo run --locked -q -p flynnos-junk -- "$kind" all --count 8 --seed "$GITHUB_RUN_NUMBER" --out "fuzz/corpus/$TARGET" > /dev/null
           fi

@@ -1,0 +1,15 @@
+[package]
+name = "flynnos-blobs"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS attachment store: content-addressed write-once blobs, attachment records, refcount GC, bounded previews (thumbnails, archive listing)."
+license.workspace = true
+
+[dependencies]
+disc-sha256 = { path = "../disc-sha256" }
+# Thumbnails: only the four formats the design lists, no rayon, no default features.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+# gzip for .tar.gz listing; pure-Rust backend (miniz_oxide), no C.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
