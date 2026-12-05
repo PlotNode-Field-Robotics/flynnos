@@ -162,18 +162,12 @@ GEM stands for Guide, Examples, Manual. There is no `man` alias.
   - an optional layer has Claude retell it in plain words, citing its sources.
 - **Packs:** each plugin ships its own GEM pack, so installing a plugin adds its pages and removing it takes them away.
 
-## 6a. Index lens and one config file (batch 1b)
-- **The landing view is an Index lens:** a lens that lists the other lenses (installed, recent, pinned) and opens them. It is what you see first after login from any shell, unless the config says otherwise.
-- **One declarative config file defines the whole environment, NixOS-style:**
-  - which lenses, themes and plugins are installed;
-  - the default landing view per shell (Mac, SSH, web, iPhone);
-  - layouts;
-  - keymap overrides;
-  - text size;
-  - the home time zone;
-  - and so on.
+## 6a. Index lens and one config file
+Owner's words (2026-12-05):
+- "the default layout that we drop into should have I think an index as a Lens of what other Lenses to open or interact with"
+- "a config file that works like NixOS, where a single file defines the entire environment ... including the default view that we land on when we log in from wherever."
 
-  Applying the file makes the system match it. It is versioned, and you can roll back to an earlier version. Research and design to follow; nothing is built yet.
+Config file decisions: see F-017 (to be added). Landing view: not designed yet.
 
 ## 7. Build order (UI): ON HOLD
 UI building is paused by Joshua (2026-12-05 13:46) until the UI design discussion is done. The packages below are the plan, not active work.
