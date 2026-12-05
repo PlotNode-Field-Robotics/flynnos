@@ -217,6 +217,28 @@ fn snap_after(view: &View, recs: &[WriteRec], id: u64) -> Option<Snap> {
     sn
 }
 
+/// The key a link step's `before` carries when the link was already there,
+/// so its receipt is a no-change receipt and [`Domain::inverse`] gives none.
+const NO_CHANGE: &str = "no_change";
+
+/// Is the `ty` link `from` -> `to` live after `earlier` over `view`? A
+/// symmetric type is stored once, on either end, so both orders count.
+fn link_live(
+    schema: &dyn Schema,
+    view: &View,
+    earlier: &[WriteRec],
+    from: u64,
+    ty: &str,
+    to: u64,
+) -> bool {
+    let has = |a: u64, b: u64| {
+        snap_after(view, earlier, a)
+            .is_some_and(|s| s.links.iter().any(|(t, x)| t == ty && *x == b))
+    };
+    let symmetric = schema.link_table().get(ty).is_some_and(|r| r.symmetric);
+    has(from, to) || (symmetric && has(to, from))
+}
+
 /// `FT-12` for an id that exists or that `recs` create.
 fn name_after(schema: &dyn Schema, view: &View, recs: &[WriteRec], id: u64) -> String {
     for r in recs {
@@ -775,21 +797,45 @@ where
                 "item.link" => {
                     let (id, cur) = target()?;
                     let (ty, to) = ty_to()?;
-                    if !cur.links.iter().any(|(t, x)| *t == ty && *x == to) {
+                    target_name = name_of(id);
+                    let mut b = snap_json(&name_of, &cur);
+                    if link_live(schema, view, &earlier, id, &ty, to) {
+                        // Already linked: the step changes nothing. Its
+                        // receipt says so and carries no inverse (undoing a
+                        // no-op would remove a link this step never made).
+                        b[NO_CHANGE] = json!(true);
+                        summary = format!(
+                            "no change: {target_name} already has a {ty} link to {}",
+                            name_of(to)
+                        );
+                    } else {
                         recs.push(WriteRec::Link {
                             from: id,
                             ty: ty.clone(),
                             to,
                             extra: Default::default(),
                         });
+                        summary = format!("linked {target_name} {ty} {}", name_of(to));
                     }
-                    target_name = name_of(id);
-                    summary = format!("linked {target_name} {ty} {}", name_of(to));
-                    before = Some(snap_json(&name_of, &cur));
+                    before = Some(b);
                 }
                 "item.unlink" => {
                     let (id, cur) = target()?;
                     let (ty, to) = ty_to()?;
+                    if !link_live(schema, view, &earlier, id, &ty, to) {
+                        // Someone removed it since the plan: the caller's
+                        // picture is stale, which is a conflict.
+                        return Err(problem(
+                            i,
+                            "/args/to",
+                            "conflict",
+                            format!(
+                                "{} has no {ty} link to {} any more (already removed); nothing was written",
+                                name_of(id),
+                                name_of(to)
+                            ),
+                        ));
+                    }
                     recs.push(WriteRec::Unlink {
                         id,
                         ty: ty.clone(),
@@ -916,6 +962,8 @@ where
                 args.insert("parent".into(), parent);
                 Some(mk("item.move", args))
             }
+            // a link that was already there changed nothing: no inverse
+            "item.link" if before.is_some_and(|b| b.get(NO_CHANGE) == Some(&json!(true))) => None,
             "item.link" | "item.unlink" => {
                 let to = real(a("to"))?;
                 let mut args = Map::new();

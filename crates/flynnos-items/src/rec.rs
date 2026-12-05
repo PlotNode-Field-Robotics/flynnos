@@ -368,6 +368,26 @@ impl<'a> LkBatch<'a> {
         to: u64,
         named: Option<u64>,
     ) -> Result<(), String> {
+        let Some((no, body)) = self.find_live(view, from, ty, to, named)? else {
+            return Err(format!("there is no {ty} link to remove"));
+        };
+        if self.removed.insert(no, ()).is_some() {
+            return Ok(());
+        }
+        evs.push((Self::stream(no)?, Event::LinkRemoved { link: body }));
+        Ok(())
+    }
+
+    /// The live link an unlink names: by its record, or by its ends (either
+    /// order for a symmetric type), before the batch or added by it.
+    fn find_live(
+        &self,
+        view: &View,
+        from: Option<Ref>,
+        ty: &str,
+        to: u64,
+        named: Option<u64>,
+    ) -> Result<Option<(u64, LinkBody)>, String> {
         let found: Option<(u64, LinkBody)> = if let Some(lk) = named {
             let no = crate::ids::num_of(lk);
             view.links.get(no).filter(|r| r.live()).map(|r| {
@@ -418,15 +438,82 @@ impl<'a> LkBatch<'a> {
                         .map(|(n, b)| (*n, b.clone()))
                 })
         };
-        let Some((no, body)) = found else {
-            return Err(format!("there is no {ty} link to remove"));
-        };
-        if self.removed.insert(no, ()).is_some() {
-            return Ok(());
-        }
-        evs.push((Self::stream(no)?, Event::LinkRemoved { link: body }));
-        Ok(())
+        Ok(found)
     }
+}
+
+/// The index of the first record of `recs` that removes a link that is not
+/// live: gone from `view` and not added earlier in the batch. Run under the
+/// writer lock, so an unlink planned against a link another writer has
+/// removed since is refused as a conflict, not written as nothing.
+pub fn first_missing_unlink(view: &View, table: &LinkTable, recs: &[WriteRec]) -> Option<usize> {
+    let mut lk = LkBatch::new(view);
+    let mut scratch: Vec<(u64, Event)> = Vec::new();
+    for (i, r) in recs.iter().enumerate() {
+        match r {
+            WriteRec::Create { id, links, .. } => {
+                for (ty, to) in links {
+                    if let Some(to_ref) = ref_of_id(*to) {
+                        let _ = lk.add(
+                            &mut scratch,
+                            table,
+                            ref_of_id(*id),
+                            ty,
+                            to_ref,
+                            &LinkExtra::default(),
+                        );
+                    }
+                }
+            }
+            WriteRec::Link {
+                from,
+                ty,
+                to,
+                extra,
+            } => {
+                let to_ref = match &extra.to_ext {
+                    Some(t) => Ref::parse(t).ok(),
+                    None => ref_of_id(*to),
+                };
+                if let Some(to_ref) = to_ref {
+                    let _ = lk.add(&mut scratch, table, ref_of_id(*from), ty, to_ref, extra);
+                }
+            }
+            WriteRec::Unlink { id, ty, to, lk: n } => {
+                match lk.find_live(view, ref_of_id(*id), ty, *to, *n) {
+                    Ok(Some(_)) => {
+                        let _ = lk.remove(&mut scratch, view, ref_of_id(*id), ty, *to, *n);
+                    }
+                    Ok(None) => return Some(i),
+                    // a malformed record: `events_for` reports it
+                    Err(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A link that would put an item over its type's limit (`max_out` or
+/// `max_in`), found by the batch check under the lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitError {
+    /// The item of the record that adds the link over the limit.
+    pub item: u64,
+    /// `illegal_state`, as `flynnos-links` reports it.
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// What the batch checks find for a batch of records over the live state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveCheck {
+    /// The first loop, parent or acyclic link type.
+    pub cycle: Option<CycleError>,
+    /// Each link that newly puts an item over its type's limit (before and
+    /// after: an item already over the limit is not reported).
+    pub limits: Vec<LimitError>,
 }
 
 /// A write that would close a loop the planner forbids.
@@ -452,6 +539,18 @@ pub fn check_acyclic(
     view: &View,
     recs: &[WriteRec],
 ) -> Result<(), CycleError> {
+    match check_live(schema, view, recs).cycle {
+        Some(c) => Err(c),
+        None => Ok(()),
+    }
+}
+
+/// The whole batch check of `recs` against the live `view`: parent loops,
+/// then `flynnos_links::check::check_batch` (loops in acyclic link types and
+/// the before/after cardinality of each type). The commit runs this under
+/// the writer lock, so a concurrent writer that closed a loop or filled a
+/// limit since the plan is seen.
+pub fn check_live(schema: &dyn crate::schema::Schema, view: &View, recs: &[WriteRec]) -> LiveCheck {
     use flynnos_links::Change;
     let mut parents: BTreeMap<u64, Option<u64>> = BTreeMap::new();
     let parent_of = |parents: &BTreeMap<u64, Option<u64>>, id: u64| match parents.get(&id) {
@@ -485,10 +584,13 @@ pub fn check_acyclic(
                 if let Some(p) = parent
                     && ancestor_loop(&parents, *p, *id)
                 {
-                    return Err(CycleError {
-                        item: *id,
-                        edge: "parent".into(),
-                    });
+                    return LiveCheck {
+                        cycle: Some(CycleError {
+                            item: *id,
+                            edge: "parent".into(),
+                        }),
+                        limits: Vec::new(),
+                    };
                 }
                 parents.insert(*id, *parent);
                 for (ty, to) in links {
@@ -504,10 +606,13 @@ pub fn check_acyclic(
                 if let Some(p) = to
                     && ancestor_loop(&parents, *p, *id)
                 {
-                    return Err(CycleError {
-                        item: *id,
-                        edge: "parent".into(),
-                    });
+                    return LiveCheck {
+                        cycle: Some(CycleError {
+                            item: *id,
+                            edge: "parent".into(),
+                        }),
+                        limits: Vec::new(),
+                    };
                 }
                 parents.insert(*id, *to);
             }
@@ -562,22 +667,43 @@ pub fn check_acyclic(
             })
             .unwrap_or_default()
     };
+    let live_in = |ty: &str, n: &u64| -> Vec<u64> {
+        view.inbound
+            .get(n)
+            .map(|s| s.iter().filter(|(t, _)| t == ty).map(|(_, f)| *f).collect())
+            .unwrap_or_default()
+    };
     let name = |n: &u64| crate::ids::display(*n);
-    if let Some(p) = flynnos_links::check::check_cycles(&table, &live_out, &batch, &name).first() {
-        let item =
-            p.at.parse::<usize>()
-                .ok()
-                .and_then(|i| recs.get(i))
-                .map(WriteRec::stream)
-                .unwrap_or_default();
-        let edge = batch
-            .iter()
-            .find_map(|c| match c {
-                Change::Add { at, ty, .. } if *at == p.at => Some(ty.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        return Err(CycleError { item, edge });
+    let item_at = |at: &str| {
+        at.parse::<usize>()
+            .ok()
+            .and_then(|i| recs.get(i))
+            .map(WriteRec::stream)
+            .unwrap_or_default()
+    };
+    let mut out = LiveCheck::default();
+    for p in flynnos_links::check::check_batch(&table, &live_out, &live_in, &batch, &name) {
+        if p.code == "cycle" {
+            if out.cycle.is_none() {
+                let edge = batch
+                    .iter()
+                    .find_map(|c| match c {
+                        Change::Add { at, ty, .. } if *at == p.at => Some(ty.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                out.cycle = Some(CycleError {
+                    item: item_at(&p.at),
+                    edge,
+                });
+            }
+        } else {
+            out.limits.push(LimitError {
+                item: item_at(&p.at),
+                code: p.code,
+                message: p.message,
+            });
+        }
     }
-    Ok(())
+    out
 }

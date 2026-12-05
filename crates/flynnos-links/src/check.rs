@@ -316,6 +316,11 @@ pub fn check_cycles<N: Clone + Ord>(
 /// Refuse a batch that leaves an item with more live links of a type than
 /// the type allows (`max_out` from the source, `max_in` into the target).
 /// Reported at the adds that go over the limit.
+///
+/// Before and after (kernel spec section 3.2, new violations only): an item
+/// is reported only if it was within the limit before the batch and is over
+/// it after. An item already over the limit (data older than the rule) does
+/// not block a batch that touches it, even one that adds another link.
 pub fn check_cardinality<N: Clone + Ord>(
     table: &LinkTable,
     base_out: &dyn Fn(&str, &N) -> Vec<N>,
@@ -349,7 +354,11 @@ pub fn check_cardinality<N: Clone + Ord>(
                 }
             }
             for (from, adds) in by_from {
+                let before = base_out(&ty, &from).len();
                 let total = net.out(base_out, &ty, &from).len();
+                if before > max as usize || total <= max as usize {
+                    continue;
+                }
                 let existing = total.saturating_sub(adds.len());
                 let room = (max as usize).saturating_sub(existing);
                 for (at, _) in adds.iter().skip(room) {
@@ -386,11 +395,15 @@ pub fn check_cardinality<N: Clone + Ord>(
                 }
             }
             for (to, adds) in by_to {
-                let live_in: Vec<N> = base_in(&ty, &to)
+                let base: Vec<N> = base_in(&ty, &to);
+                let before = base.len();
+                let existing = base
                     .into_iter()
                     .filter(|f| !net.removed.contains(&(f.clone(), to.clone())))
-                    .collect();
-                let existing = live_in.len();
+                    .count();
+                if before > max as usize || existing + adds.len() <= max as usize {
+                    continue;
+                }
                 let room = (max as usize).saturating_sub(existing);
                 for (at, _) in adds.iter().skip(room) {
                     out.push(
@@ -553,6 +566,56 @@ mod tests {
                 add("/ops/0", 2, "in_project", 10),
                 add("/ops/1", 2, "in_project", 11),
             ],
+            &nm,
+        );
+        assert_eq!(
+            p.iter().map(|p| p.at.as_str()).collect::<Vec<_>>(),
+            ["/ops/1"]
+        );
+    }
+
+    #[test]
+    fn cardinality_refuses_only_a_new_violation() {
+        let t = LinkTable::standard();
+        // n1 is already in two projects (data older than the rule)
+        static LIVE: [(u32, &str, u32); 2] = [(1, "in_project", 10), (1, "in_project", 11)];
+        let out = live(&LIVE);
+        let inn = live_in(&LIVE);
+        // adding a third does not create the violation: it was there before
+        let p = check_cardinality(&t, &out, &inn, &[add("/ops/0", 1, "in_project", 12)], &nm);
+        assert!(p.is_empty(), "{p:?}");
+        // an item within the limit before is still refused when it goes over
+        let p = check_cardinality(
+            &t,
+            &out,
+            &inn,
+            &[
+                add("/ops/0", 2, "in_project", 10),
+                add("/ops/1", 2, "in_project", 11),
+            ],
+            &nm,
+        );
+        assert_eq!(
+            p.iter().map(|p| p.at.as_str()).collect::<Vec<_>>(),
+            ["/ops/1"]
+        );
+        // max_in, before and after: a type with at most one link coming in
+        let mut t2 = LinkTable::standard();
+        let mut r = t2.get("duplicates").unwrap().clone();
+        r.name = "one_in".into();
+        r.max_in = Some(1);
+        t2.add(r).unwrap();
+        static BL: [(u32, &str, u32); 2] = [(1, "one_in", 9), (2, "one_in", 9)];
+        let (o2, i2) = (live(&BL), live_in(&BL));
+        // n9 already has two coming in: one more is not a new violation
+        let p = check_cardinality(&t2, &o2, &i2, &[add("/ops/0", 3, "one_in", 9)], &nm);
+        assert!(p.is_empty(), "{p:?}");
+        // n8 has none: two coming in goes over at the second
+        let p = check_cardinality(
+            &t2,
+            &o2,
+            &i2,
+            &[add("/ops/0", 3, "one_in", 8), add("/ops/1", 4, "one_in", 8)],
             &nm,
         );
         assert_eq!(
