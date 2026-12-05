@@ -1,10 +1,10 @@
 //! The 105-byte header and the record (header plus payload).
 //!
 //! Canonical form: version 1, flags only b0..b2, label 0..=4, a basis exactly
-//! when flag b0 is set, a basis for labels `document` and `joshua`, epoch at
+//! when flag b0 is set, a basis for labels `document` and `owner`, epoch at
 //! least 1. Anything else is refused on encode and on decode.
 
-use crate::digest::{chain_hash, Digest};
+use crate::digest::{Digest, chain_hash};
 use alloc::vec::Vec;
 
 /// Format version 1 (SHA-256).
@@ -22,12 +22,12 @@ pub const FLAG_CLAMPED: u8 = 4;
 /// The flags this version defines; every other bit is reserved.
 const FLAG_MASK: u8 = FLAG_BASIS | FLAG_CREDENTIAL | FLAG_CLAMPED;
 
-/// Provenance labels, lowest first (D-068, D-090).
+/// Provenance labels, lowest first.
 pub const LABEL_OUTSIDE: u8 = 0;
 pub const LABEL_AI_GUESS: u8 = 1;
 pub const LABEL_RESEARCH: u8 = 2;
 pub const LABEL_DOCUMENT: u8 = 3;
-pub const LABEL_JOSHUA: u8 = 4;
+pub const LABEL_OWNER: u8 = 4;
 
 /// Why bytes or a header are not canonical.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +38,11 @@ pub enum FormatError {
     Version,
     /// A flag outside b0..b2 is set.
     ReservedFlags,
-    /// The label is above `joshua`.
+    /// The label is above `owner`.
     Label,
     /// Flag b0 and the presence of a basis disagree.
     BasisFlag,
-    /// Label `document` or `joshua` without a basis.
+    /// Label `document` or `owner` without a basis.
     BasisRequired,
     /// Epoch 0.
     Epoch,
@@ -76,7 +76,7 @@ impl Header {
         if self.flags & !FLAG_MASK != 0 {
             return Err(FormatError::ReservedFlags);
         }
-        if self.label > LABEL_JOSHUA {
+        if self.label > LABEL_OWNER {
             return Err(FormatError::Label);
         }
         if (self.flags & FLAG_BASIS != 0) != self.basis.is_some() {
@@ -207,7 +207,7 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{hex, unhex, unhex32, Sha};
+    use crate::testutil::{Sha, hex, unhex, unhex32};
 
     const A_HEX: &str = "010000000000000000000100000000000003e8000100010000000000000007000000000100000000057399169b7ac3dce8f879cf00ba60b8ede40c27f8d4c7738d72f9595154a42b520000000000000000000000000000000000000000000000000000000000000000";
     const B_HEX: &str = "0100000000000000030001fffffffffffffffb0102030401020304050607080a0b0c0d04070000000027f0e75d4f0dd39d20ca458aaad8cc01e525e614c675cd45a1ca600f88572c94aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -264,7 +264,7 @@ mod tests {
                 LABEL_AI_GUESS,
                 LABEL_RESEARCH,
                 LABEL_DOCUMENT,
-                LABEL_JOSHUA
+                LABEL_OWNER
             ),
             (0, 1, 2, 3, 4)
         );
@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(Header::decode(&e), Err(FormatError::Label));
         e[35] = 3; // `document` without a basis
         assert_eq!(Header::decode(&e), Err(FormatError::BasisRequired));
-        e[35] = 4; // `joshua` without a basis
+        e[35] = 4; // `owner` without a basis
         assert_eq!(Header::decode(&e), Err(FormatError::BasisRequired));
         e[35] = 2;
         assert!(Header::decode(&e).is_ok());
@@ -556,12 +556,11 @@ mod tests {
         assert_eq!(Record::decode(&huge), Err(FormatError::Short));
     }
 
-    /// Acceptance vector: the first three records of RAM (branch wip/s10-ram,
-    /// ram/000000..000002, header fields from docs/ram.md section 3) give RAM's
-    /// own chain hashes: each next `prev` and `ram/HEAD`. Reproduced with python3
+    /// Acceptance vector: the headers of three fixed seed records give known
+    /// chain hashes (each next `prev`, then the head). Reproduced with python3
     /// hashlib from the record files before it was written here.
     #[test]
-    fn ram_seed_headers_give_rams_chain_hashes() {
+    fn seed_headers_give_known_chain_hashes() {
         // (seq, kind, stream, sver, plen, phash, expected chain hash)
         let rows: [(u64, u16, u64, u32, u32, &str, &str); 3] = [
             (

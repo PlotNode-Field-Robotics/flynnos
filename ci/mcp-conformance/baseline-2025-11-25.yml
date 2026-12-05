@@ -1,0 +1,33 @@
+# Known conformance failures for MCP 2025-11-25. Each is a scenario that needs a fixture a domain server
+# does not have. A scenario that starts passing must be removed here (the suite fails on stale entries).
+server:
+  # Fixture scenarios: the suite expects test tools, resources, prompts, completions, logging, sampling or elicitation.
+  - logging-set-level
+  - completion-complete
+  - tools-call-image
+  - tools-call-audio
+  - tools-call-embedded-resource
+  - tools-call-mixed-content
+  - tools-call-with-logging
+  - tools-call-with-progress
+  - tools-call-sampling
+  - tools-call-elicitation
+  - elicitation-sep1034-defaults
+  - elicitation-sep1330-enums
+  - resources-list
+  - resources-read-text
+  - resources-read-binary
+  - resources-templates-read
+  - resources-subscribe
+  - resources-unsubscribe
+  - prompts-list
+  - prompts-get-simple
+  - prompts-get-with-args
+  - prompts-get-embedded-resource
+  - prompts-get-with-image
+  # These call fixture tools (test_simple_text, test_error_handling, a streaming tool) by name. FlynnOS has no
+  # such tools and answers an unknown tool name with JSON-RPC -32602, as the spec says.
+  - tools-call-simple-text
+  - tools-call-error
+  # stateless server: no session id for 2025-11-25 clients (by design, spec §2.1)
+  - server-sse-multiple-streams

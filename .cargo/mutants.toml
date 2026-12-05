@@ -1,0 +1,26 @@
+# cargo-mutants settings (read by the nightly `mutants` job and by local runs).
+#
+# `exclude_re` is the documented skip list: mutants that cannot change what the
+# code does ("equivalent" mutants), so no test can ever kill them. Each entry says
+# why. Everything else that survives is a real gap and belongs in the nightly
+# issue, not here.
+exclude_re = [
+    # SHA-256 `ch` = (x & y) ^ (!x & z): the two terms never have a bit in
+    # common, so ^ and | give the same result.
+    'replace \^ with \| in ch$',
+    # `maj` = (x & y) ^ (x & z) ^ (y & z). `^` binds tighter than `|` in Rust,
+    # so replacing one `^` with `|` gives a | (b ^ c) or (a ^ b) | c, and both
+    # still equal the majority function (the three terms are never all 1 at
+    # once, and two 1s are the same under ^ and |).
+    'replace \^ with \| in maj$',
+    # Header flags: FLAG_BASIS, FLAG_CREDENTIAL and FLAG_CLAMPED are distinct
+    # single bits, so combining them with | or ^ is the same (the mask in
+    # header.rs and the flags built in append_batch).
+    'header\.rs.*replace \| with \^$',
+    'append\.rs.*replace \| with \^ in append_batch$',
+    # Registry::add_step: `if to > now { insert(to) }`; with >= the equal case
+    # re-inserts the value that is already there.
+    'replace > with >= in Registry::add_step$',
+    # State::reserve only pre-sizes two Vecs; it has no visible effect.
+    'replace State::reserve with \(\)$',
+]

@@ -1,0 +1,13 @@
+[package]
+name = "flynnos-platform"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS platform layer: per-OS directories, launchd and systemd service units, single-instance data-dir lock, signals. All OS-specific code lives here."
+license.workspace = true
+
+[dependencies]
+# Signal handling needs the OS; signal-hook is the small, widely used wrapper.
+# Pure Rust (libc bindings only, no C compiled).
+signal-hook = "0.4"

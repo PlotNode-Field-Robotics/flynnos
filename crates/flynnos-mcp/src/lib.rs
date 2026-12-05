@@ -1,0 +1,24 @@
+//! FlynnOS MCP server over `flynnos-items`.
+//!
+//! MCP 2026-07-28 on rmcp 3.x. `core` is the transport-free tool dispatch;
+//! `server` is the rmcp handler; `interim` and the plan/apply half of
+//! `writes` are INTERIM and go away when the shared write engine lands.
+//!
+//! Identity: the agent name comes from `--agent` (stdio) or the
+//! `x-flynnos-agent` header (HTTP) and is self-asserted. Binding a plan, an
+//! idempotency key or a claim to an agent is therefore nominal until there is
+//! per-agent authentication; the optional bearer token only gates the server
+//! as a whole.
+
+pub mod cli;
+pub mod core;
+pub mod interim;
+pub mod reads;
+pub mod result;
+pub mod server;
+pub mod tools;
+pub mod validate;
+pub mod writes;
+
+pub use core::{Config, Core, Ident};
+pub use server::FlynnServer;

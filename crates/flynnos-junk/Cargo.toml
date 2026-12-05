@@ -1,0 +1,15 @@
+[package]
+name = "flynnos-junk"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Junk-data generator: writes malformed and adversarial DISC ledger exports and segment files, for fuzz seeds and the Smoke Runner bots."
+license.workspace = true
+
+[dependencies]
+disc = { path = "../disc" }
+disc-sha256 = { path = "../disc-sha256" }
+
+[dev-dependencies]
+disc-store-file = { path = "../disc-store-file" }

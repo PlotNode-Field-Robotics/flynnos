@@ -1,0 +1,476 @@
+//! Pure parts of the `flynnos-mcp` binary: option parsing, the bearer-token
+//! compare and the HTTP checks. Nothing here exits or reads the process
+//! environment; the binary turns an `Err` into `die` and passes the
+//! environment in, so every refusal can be tested.
+
+use std::net::SocketAddr;
+
+/// Options after parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opts {
+    pub data: Option<String>,
+    pub http: Option<SocketAddr>,
+    pub agent: Option<String>,
+    pub session: String,
+    pub read_only: bool,
+    pub token_env: Option<String>,
+    pub allowed_hosts: Vec<String>,
+    pub allowed_origins: Vec<String>,
+}
+
+/// What the command line asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Parsed {
+    Run(Box<Opts>),
+    Help,
+}
+
+/// One-line usage, printed for `--help`.
+pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]...";
+
+/// The environment values that seed the options (`FLYNNOS_AGENT`,
+/// `FLYNNOS_SESSION`, `FLYNNOS_READ_ONLY`).
+#[derive(Debug, Default, Clone)]
+pub struct EnvSeed {
+    pub agent: Option<String>,
+    pub session: Option<String>,
+    pub read_only: Option<String>,
+}
+
+pub fn parse_bool(name: &str, v: &str) -> Result<bool, String> {
+    match v {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(format!("{name} must be true or false, got {v:?}")),
+    }
+}
+
+/// Parse the arguments after the program name. The first problem found is
+/// returned, in argument order, exactly as the binary reports it.
+pub fn parse_args<I>(args: I, env: EnvSeed) -> Result<Parsed, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut o = Opts {
+        data: None,
+        http: None,
+        agent: env.agent,
+        session: env.session.unwrap_or_else(|| "stdio".into()),
+        read_only: false,
+        token_env: None,
+        allowed_hosts: Vec::new(),
+        allowed_origins: Vec::new(),
+    };
+    if let Some(v) = env.read_only {
+        o.read_only = parse_bool("FLYNNOS_READ_ONLY", &v)?;
+    }
+    let mut a = args.into_iter();
+    while let Some(f) = a.next() {
+        let mut val = |n: &str| a.next().ok_or_else(|| format!("{n} needs a value"));
+        match f.as_str() {
+            "--data" => o.data = Some(val("--data")?),
+            "--http" => {
+                o.http = Some(
+                    val("--http")?
+                        .parse()
+                        .map_err(|_| "--http needs an address like 127.0.0.1:8787".to_string())?,
+                )
+            }
+            "--agent" => o.agent = Some(val("--agent")?),
+            "--session" => o.session = val("--session")?,
+            "--read-only" => o.read_only = parse_bool("--read-only", &val("--read-only")?)?,
+            "--http-token-env" => o.token_env = Some(val("--http-token-env")?),
+            "--allowed-host" => o.allowed_hosts.push(val("--allowed-host")?),
+            "--allowed-origin" => o.allowed_origins.push(val("--allowed-origin")?),
+            "-h" | "--help" => return Ok(Parsed::Help),
+            other => return Err(format!("unknown argument {other}; try --help")),
+        }
+    }
+    Ok(Parsed::Run(Box::new(o)))
+}
+
+/// An agent or session name: 1 to 48 characters of letters, digits, `.`, `_`, `-`.
+pub fn ok_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// Equal bytes, in time that does not depend on where they first differ.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut d = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        d |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
+    }
+    d == 0
+}
+
+/// Does this `Authorization` header value match the expected bearer token?
+pub fn bearer_ok(header: Option<&str>, token: &str) -> bool {
+    let want = format!("Bearer {token}");
+    header.is_some_and(|v| ct_eq(v.as_bytes(), want.as_bytes()))
+}
+
+/// The bearer token from the environment (read through `lookup`), checked
+/// against the bind address. Called before anything is opened or locked.
+pub fn http_token(
+    o: &Opts,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(addr) = o.http else {
+        return Ok(None);
+    };
+    let token = match &o.token_env {
+        Some(v) => Some(lookup(v).ok_or_else(|| format!("{v} is not set"))?),
+        None => None,
+    };
+    if !addr.ip().is_loopback() {
+        if token.is_none() {
+            return Err(
+                "refusing to listen on a non-loopback address without --http-token-env".into(),
+            );
+        }
+        if o.allowed_hosts.is_empty() {
+            return Err(
+                "a non-loopback --http address needs --allowed-host (the Host names clients use)"
+                    .into(),
+            );
+        }
+    }
+    Ok(token)
+}
+
+/// Stateless (spec 2026-07-28 section 2.1), Host and Origin checked.
+pub fn http_config(
+    o: &Opts,
+) -> rmcp::transport::streamable_http_server::StreamableHttpServerConfig {
+    // A request that carries an Origin must match this list; with none given,
+    // only loopback pages may call a loopback server.
+    let mut origins = o.allowed_origins.clone();
+    if origins.is_empty() {
+        origins = ["http://localhost:*", "http://127.0.0.1:*", "http://[::1]:*"]
+            .map(String::from)
+            .to_vec();
+    }
+    let mut c = rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_allowed_origins(origins)
+        .enforce_origin_validation();
+    if !o.allowed_hosts.is_empty() {
+        c = c.with_allowed_hosts(o.allowed_hosts.clone());
+    }
+    c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn run(args: &[&str]) -> Result<Opts, String> {
+        run_env(args, EnvSeed::default())
+    }
+
+    fn run_env(args: &[&str], env: EnvSeed) -> Result<Opts, String> {
+        match parse_args(s(args), env)? {
+            Parsed::Run(o) => Ok(*o),
+            Parsed::Help => panic!("unexpected help"),
+        }
+    }
+
+    fn opts_http(addr: &str) -> Opts {
+        run(&["--http", addr]).unwrap()
+    }
+
+    // ---- ct_eq ----
+
+    #[test]
+    fn ct_eq_accepts_only_the_exact_bytes() {
+        assert!(ct_eq(b"Bearer s3cret", b"Bearer s3cret"));
+        assert!(ct_eq(b"", b""));
+        // wrong, same length, differing at the first, middle and last byte
+        assert!(!ct_eq(b"Bearer s3cret", b"Xearer s3cret"));
+        assert!(!ct_eq(b"Bearer s3cret", b"Bearer sXcret"));
+        assert!(!ct_eq(b"Bearer s3cret", b"Bearer s3creX"));
+        // shorter, longer, empty
+        assert!(!ct_eq(b"Bearer s3cret", b"Bearer s3cre"));
+        assert!(!ct_eq(b"Bearer s3cret", b"Bearer s3crett"));
+        assert!(!ct_eq(b"Bearer s3cret", b""));
+        assert!(!ct_eq(b"", b"Bearer s3cret"));
+        // a longer input whose extra bytes are zero is still a different token
+        assert!(!ct_eq(b"ab", b"ab\0"));
+        assert!(!ct_eq(b"ab\0", b"ab"));
+        assert!(!ct_eq(b"ab\0\0", b"ab"));
+        // equal lengths, one byte differing by a single bit
+        assert!(!ct_eq(b"a", b"b"));
+        assert!(!ct_eq(&[0x00], &[0x01]));
+        assert!(!ct_eq(&[0x80], &[0x00]));
+    }
+
+    #[test]
+    fn bearer_ok_refuses_wrong_short_long_empty_and_missing() {
+        assert!(bearer_ok(Some("Bearer tok"), "tok"));
+        assert!(!bearer_ok(Some("Bearer tox"), "tok"));
+        assert!(!bearer_ok(Some("Bearer to"), "tok"));
+        assert!(!bearer_ok(Some("Bearer tokk"), "tok"));
+        assert!(!bearer_ok(Some(""), "tok"));
+        assert!(!bearer_ok(None, "tok"));
+        // the scheme matters: the bare token is not enough
+        assert!(!bearer_ok(Some("tok"), "tok"));
+        assert!(!bearer_ok(Some("bearer tok"), "tok"));
+    }
+
+    // ---- ok_name ----
+
+    #[test]
+    fn ok_name_rules() {
+        assert!(ok_name("a"));
+        assert!(ok_name("Agent-1_x.y"));
+        assert!(ok_name(&"a".repeat(48)));
+        assert!(!ok_name(""));
+        assert!(!ok_name(&"a".repeat(49)));
+        for bad in ["a b", "a/b", "a:b", "a\n", "é", "a;b", "a\0"] {
+            assert!(!ok_name(bad), "{bad:?}");
+        }
+        // each allowed punctuation mark, alone and with letters
+        for good in [".", "_", "-", "a.b", "a_b", "a-b", "0", "Z"] {
+            assert!(ok_name(good), "{good:?}");
+        }
+        // bytes just outside each alphanumeric range
+        for bad in ["/", ":", "@", "[", "`", "{"] {
+            assert!(!ok_name(bad), "{bad:?}");
+        }
+    }
+
+    // ---- parse_bool ----
+
+    #[test]
+    fn parse_bool_values() {
+        for t in ["true", "1", "yes", "on"] {
+            assert_eq!(parse_bool("X", t), Ok(true), "{t}");
+        }
+        for f in ["false", "0", "no", "off"] {
+            assert_eq!(parse_bool("X", f), Ok(false), "{f}");
+        }
+        for bad in ["", "TRUE", "True", "2", "y", "n", "maybe", " true"] {
+            let e = parse_bool("--read-only", bad).unwrap_err();
+            assert!(e.contains("--read-only must be true or false"), "{e}");
+            assert!(e.contains(&format!("{bad:?}")), "{e}");
+        }
+    }
+
+    // ---- option parsing ----
+
+    #[test]
+    fn defaults() {
+        let o = run(&[]).unwrap();
+        assert_eq!(o.data, None);
+        assert_eq!(o.http, None);
+        assert_eq!(o.agent, None);
+        assert_eq!(o.session, "stdio");
+        assert!(!o.read_only);
+        assert_eq!(o.token_env, None);
+        assert!(o.allowed_hosts.is_empty());
+        assert!(o.allowed_origins.is_empty());
+    }
+
+    #[test]
+    fn every_flag_is_read() {
+        let o = run(&[
+            "--data",
+            "items.db",
+            "--http",
+            "127.0.0.1:8787",
+            "--agent",
+            "bot",
+            "--session",
+            "s1",
+            "--read-only",
+            "true",
+            "--http-token-env",
+            "TOK",
+            "--allowed-host",
+            "a.example",
+            "--allowed-host",
+            "b.example",
+            "--allowed-origin",
+            "https://o1",
+            "--allowed-origin",
+            "https://o2",
+        ])
+        .unwrap();
+        assert_eq!(o.data.as_deref(), Some("items.db"));
+        assert_eq!(o.http, Some("127.0.0.1:8787".parse().unwrap()));
+        assert_eq!(o.agent.as_deref(), Some("bot"));
+        assert_eq!(o.session, "s1");
+        assert!(o.read_only);
+        assert_eq!(o.token_env.as_deref(), Some("TOK"));
+        assert_eq!(o.allowed_hosts, s(&["a.example", "b.example"]));
+        assert_eq!(o.allowed_origins, s(&["https://o1", "https://o2"]));
+    }
+
+    #[test]
+    fn env_seeds_and_flags_override() {
+        let env = EnvSeed {
+            agent: Some("envbot".into()),
+            session: Some("envsess".into()),
+            read_only: Some("1".into()),
+        };
+        let o = run_env(&[], env.clone()).unwrap();
+        assert_eq!(o.agent.as_deref(), Some("envbot"));
+        assert_eq!(o.session, "envsess");
+        assert!(o.read_only);
+        let o = run_env(
+            &["--agent", "b", "--session", "s", "--read-only", "false"],
+            env,
+        )
+        .unwrap();
+        assert_eq!(o.agent.as_deref(), Some("b"));
+        assert_eq!(o.session, "s");
+        assert!(!o.read_only);
+    }
+
+    #[test]
+    fn bad_env_read_only_is_refused() {
+        let env = EnvSeed {
+            read_only: Some("sometimes".into()),
+            ..EnvSeed::default()
+        };
+        let e = run_env(&[], env).unwrap_err();
+        assert!(e.contains("FLYNNOS_READ_ONLY must be true or false"), "{e}");
+    }
+
+    #[test]
+    fn help_and_unknown_and_missing_values() {
+        assert_eq!(parse_args(s(&["-h"]), EnvSeed::default()), Ok(Parsed::Help));
+        assert_eq!(
+            parse_args(s(&["--help"]), EnvSeed::default()),
+            Ok(Parsed::Help)
+        );
+        // an earlier error wins over a later --help, as the binary reports
+        assert!(run(&["--bogus", "--help"]).is_err());
+        let e = run(&["--bogus"]).unwrap_err();
+        assert_eq!(e, "unknown argument --bogus; try --help");
+        for f in [
+            "--data",
+            "--http",
+            "--agent",
+            "--session",
+            "--read-only",
+            "--http-token-env",
+            "--allowed-host",
+            "--allowed-origin",
+        ] {
+            assert_eq!(run(&[f]).unwrap_err(), format!("{f} needs a value"));
+        }
+        assert!(
+            run(&["--http", "not-an-address"])
+                .unwrap_err()
+                .contains("--http needs an address")
+        );
+        assert!(run(&["--http", "127.0.0.1"]).is_err()); // no port
+        assert!(run(&["--read-only", "maybe"]).is_err());
+    }
+
+    // ---- http_token: the non-loopback rules ----
+
+    fn env_with(name: &'static str, val: &'static str) -> impl Fn(&str) -> Option<String> {
+        move |k| (k == name).then(|| val.to_string())
+    }
+
+    #[test]
+    fn no_http_means_no_token_check() {
+        let o = run(&["--http-token-env", "TOK"]).unwrap();
+        assert_eq!(http_token(&o, |_| None), Ok(None));
+    }
+
+    #[test]
+    fn loopback_needs_no_token() {
+        for a in ["127.0.0.1:1", "[::1]:1", "127.1.2.3:9"] {
+            let o = opts_http(a);
+            assert_eq!(http_token(&o, |_| None), Ok(None), "{a}");
+        }
+    }
+
+    #[test]
+    fn loopback_with_token_env_reads_it() {
+        let o = run(&["--http", "127.0.0.1:1", "--http-token-env", "TOK"]).unwrap();
+        assert_eq!(
+            http_token(&o, env_with("TOK", "abc")),
+            Ok(Some("abc".into()))
+        );
+        // asking for a token that is not set is refused even on loopback
+        let e = http_token(&o, |_| None).unwrap_err();
+        assert_eq!(e, "TOK is not set");
+        // only the named variable is read
+        assert!(http_token(&o, env_with("OTHER", "abc")).is_err());
+    }
+
+    #[test]
+    fn non_loopback_without_token_is_refused() {
+        for a in ["0.0.0.0:80", "192.0.2.1:80", "[::]:80", "[2001:db8::1]:80"] {
+            let o = run(&["--http", a, "--allowed-host", "h"]).unwrap();
+            let e = http_token(&o, |_| None).unwrap_err();
+            assert!(e.contains("without --http-token-env"), "{a}: {e}");
+        }
+    }
+
+    #[test]
+    fn non_loopback_without_allowed_host_is_refused() {
+        let o = run(&["--http", "0.0.0.0:80", "--http-token-env", "TOK"]).unwrap();
+        let e = http_token(&o, env_with("TOK", "t")).unwrap_err();
+        assert!(e.contains("needs --allowed-host"), "{e}");
+    }
+
+    #[test]
+    fn non_loopback_with_token_and_host_is_accepted() {
+        let o = run(&[
+            "--http",
+            "0.0.0.0:80",
+            "--http-token-env",
+            "TOK",
+            "--allowed-host",
+            "mcp.example",
+        ])
+        .unwrap();
+        assert_eq!(http_token(&o, env_with("TOK", "t")), Ok(Some("t".into())));
+        // a missing variable is still refused first
+        assert_eq!(http_token(&o, |_| None).unwrap_err(), "TOK is not set");
+    }
+
+    // ---- host / origin lists ----
+
+    #[test]
+    fn default_origins_are_loopback_only_and_hosts_unset() {
+        let c = http_config(&opts_http("127.0.0.1:1"));
+        assert_eq!(
+            c.allowed_origins,
+            s(&["http://localhost:*", "http://127.0.0.1:*", "http://[::1]:*"])
+        );
+        assert_eq!(
+            c.allowed_hosts,
+            rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
+                .allowed_hosts
+        );
+    }
+
+    #[test]
+    fn given_origins_replace_the_defaults_and_hosts_are_set() {
+        let o = run(&[
+            "--http",
+            "127.0.0.1:1",
+            "--allowed-origin",
+            "https://app.example",
+            "--allowed-host",
+            "mcp.example",
+        ])
+        .unwrap();
+        let c = http_config(&o);
+        assert_eq!(c.allowed_origins, s(&["https://app.example"]));
+        assert_eq!(c.allowed_hosts, s(&["mcp.example"]));
+    }
+}

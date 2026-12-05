@@ -1,0 +1,18 @@
+[package]
+name = "flynnosd"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "flynnosd: the FlynnOS service binary (config, DISC file store, health, install/export/import)."
+license.workspace = true
+
+[dependencies]
+disc = { path = "../disc" }
+disc-sha256 = { path = "../disc-sha256" }
+disc-store-file = { path = "../disc-store-file" }
+flynnos-platform = { path = "../flynnos-platform" }
+# Config file parser. Parsed into a generic table (no serde derive, no proc macros).
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+
+[dev-dependencies]

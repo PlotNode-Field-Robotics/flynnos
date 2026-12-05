@@ -1,4 +1,4 @@
-//! DISC storage behind the core's [`disc::Store`] trait (D-024, stage 3 slice S2).
+//! DISC storage behind the core's [`disc::Store`] trait .
 //!
 //! The store keeps opaque byte records in order. A record's number (`seq`) is
 //! its position: the first record ever appended is 0, then 1, with no gaps.
@@ -7,8 +7,8 @@
 //! crash can lose a whole batch but never keep half of one.
 //!
 //! Two stores implement the trait here: [`MemStore`] (tests, no disk) and
-//! [`FileStore`] (one append-only file). The SQLite store comes in stage 4
-//! and implements the same trait; nothing in the trait is file-shaped.
+//! [`FileStore`] (one append-only file). A SQLite store may follow later
+//! and would implement the same trait; nothing in the trait is file-shaped.
 //!
 //! Both implement the core's byte-level [`disc::Store`] (`len`, `read`,
 //! `append_batch`, `sync`) with `Error = StoreError`.
@@ -27,9 +27,36 @@
 //!
 //! # Sync policy
 //!
-//! [`SyncPolicy::Always`] (the default for DISC) calls `fdatasync` after every
-//! batch, so a batch that `append_batch` reported as written survives a power
-//! cut. [`SyncPolicy::Manual`] never syncs by itself: the caller decides when
+//! [`SyncPolicy::Always`] (the default, [`SyncPolicy::default`]) calls
+//! `fdatasync` after every batch, so a batch that `append_batch` reported as
+//! written survives a power cut. [`SyncPolicy::Batched`] trades a bounded
+//! window of loss for speed: it syncs once `max_batches` calls of
+//! `append_batch` (frames) have been written since the last sync, or when the
+//! oldest unsynced frame is `max_delay` old, whichever comes first (checked on
+//! each write: there is no background thread, so an idle store keeps its last
+//! frames unsynced until the next write, an explicit [`Store::sync`], drop
+//! (best effort), or the next [`FileStore::open`] of the file, which syncs what
+//! it finds). A frame is one `append_batch` call, and `disc::persist_new` can
+//! put several DISC batches (each with its own seal) in one call, so the loss
+//! bound is in frames, not in DISC batches. A power cut may lose at most the
+//! unsynced frames, see [`FileStore::pending_batches`]; the loss is always a
+//! suffix of whole frames or a torn tail, which recovery handles, because
+//! the file is only appended to. Caveat: some file systems may write later
+//! pages before earlier ones; then a power cut can leave damage that is not a
+//! clean tail, and open reports it as [`StoreError::Corrupt`] instead of
+//! guessing. Use `Always` when that risk is not acceptable.
+//!
+//! A failed `fdatasync` (under any policy, also from [`Store::sync`]) poisons
+//! the store: after a failed sync the kernel may have dropped the dirty pages,
+//! so a retry that succeeds proves nothing. Frames written but not confirmed
+//! durable stay in the file; under `Batched` that can include earlier frames
+//! whose `append_batch` already returned `Ok`. Reopen, read `len`, and bring
+//! the store back in step with the ledger by `disc::persist_new`. Caveat on
+//! Linux: after an `fsync` failure, a reopen can read stale page cache that is
+//! not on disk, so reconciling against what the reopened file shows can be
+//! wrong. The only truly safe recovery is to rewrite the ledger into a new
+//! file, or to treat the store as failed.
+//! [`SyncPolicy::Manual`] never syncs by itself: the caller decides when
 //! with [`Store::sync`]; a power cut may then lose the newest batches (and
 //! leave a torn tail, see below). Creating a new file also syncs its parent
 //! directory so the file itself survives. Data safety is only as good as the
@@ -49,7 +76,7 @@
 //! drops that whole frame, a batch that may have been written fully; use
 //! `Refuse` and look first when that matters.
 //!
-//! One writer at a time: there is no file lock here (TRON holds the lock, D-024).
+//! One writer at a time: there is no file lock here (the kernel's single writer holds the lock).
 
 #![forbid(unsafe_code)]
 
@@ -58,6 +85,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const MAGIC: [u8; 8] = *b"DISCSEG1";
 const FRAME_HEADER: u64 = 12;
@@ -151,10 +179,18 @@ impl Store for MemStore {
 }
 
 /// When [`FileStore`] syncs to disk by itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SyncPolicy {
-    /// `fdatasync` after every batch.
+    /// `fdatasync` after every batch. The safe default.
+    #[default]
     Always,
+    /// `fdatasync` once `max_batches` batches (at least 1) are unsynced, or the
+    /// oldest unsynced batch is at least `max_delay` old. At most that many
+    /// whole batches can be lost to a power cut.
+    Batched {
+        max_batches: u32,
+        max_delay: Duration,
+    },
     /// Only when the caller calls [`Store::sync`].
     Manual,
 }
@@ -178,6 +214,10 @@ pub struct FileStore {
     /// Length of the file: the end of the last whole frame.
     end: u64,
     poisoned: bool,
+    /// Batches written since the last sync.
+    pending: u32,
+    /// When the oldest of those was written.
+    pending_since: Option<Instant>,
 }
 
 impl FileStore {
@@ -201,6 +241,8 @@ impl FileStore {
             index: Vec::new(),
             end: 0,
             poisoned: false,
+            pending: 0,
+            pending_since: None,
         };
         if file_len == 0 {
             store.write_header()?;
@@ -210,7 +252,11 @@ impl FileStore {
             return Ok(store);
         }
         match store.scan(file_len) {
-            Ok(()) => Ok(store),
+            Ok(()) => {
+                // Whatever an earlier run left unsynced is made durable now.
+                store.file.sync_all()?;
+                Ok(store)
+            }
             Err(StoreError::TornTail {
                 valid_len,
                 file_len,
@@ -231,6 +277,48 @@ impl FileStore {
                 Ok(store)
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// The sync policy in force.
+    pub fn policy(&self) -> SyncPolicy {
+        self.policy
+    }
+
+    /// Change the sync policy. Batches already written stay pending until the
+    /// new policy (or [`Store::sync`]) syncs them.
+    pub fn set_policy(&mut self, policy: SyncPolicy) {
+        self.policy = policy;
+    }
+
+    /// Frames (`append_batch` calls) written but not yet confirmed synced: 0
+    /// right after a successful sync, and not reset by a failed one.
+    pub fn pending_batches(&self) -> u32 {
+        self.pending
+    }
+
+    fn sync_now(&mut self) -> io::Result<()> {
+        if let Err(e) = self.file.sync_data() {
+            self.poisoned = true;
+            return Err(e);
+        }
+        self.pending = 0;
+        self.pending_since = None;
+        Ok(())
+    }
+
+    /// Does the policy want a sync now, after one more batch was written?
+    fn due(&self) -> bool {
+        match self.policy {
+            SyncPolicy::Always => true,
+            SyncPolicy::Manual => false,
+            SyncPolicy::Batched {
+                max_batches,
+                max_delay,
+            } => {
+                self.pending >= max_batches.max(1)
+                    || self.pending_since.is_some_and(|t| t.elapsed() >= max_delay)
+            }
         }
     }
 
@@ -345,11 +433,9 @@ impl Store for FileStore {
         frame.extend_from_slice(&body);
 
         let written = self.file.write_all(&frame).and_then(|()| {
-            if self.policy == SyncPolicy::Always {
-                self.file.sync_data()
-            } else {
-                Ok(())
-            }
+            self.pending = self.pending.saturating_add(1);
+            self.pending_since.get_or_insert_with(Instant::now);
+            if self.due() { self.sync_now() } else { Ok(()) }
         });
         if let Err(e) = written {
             // The file may now end in a partial frame; refuse further writes
@@ -380,22 +466,74 @@ impl Store for FileStore {
     }
 
     fn sync(&mut self) -> Result<(), StoreError> {
-        self.file.sync_data()?;
+        if self.poisoned {
+            return Err(StoreError::Poisoned);
+        }
+        self.sync_now()?;
         Ok(())
+    }
+}
+
+impl Drop for FileStore {
+    /// Best effort: do not leave batches unsynced just because the store went
+    /// away. Errors cannot be reported from here; call [`Store::sync`] first
+    /// when they matter.
+    fn drop(&mut self) {
+        if self.pending > 0 && !self.poisoned {
+            #[cfg(test)]
+            hook::record(hook::Event::DropSync);
+            let _ = self.file.sync_data();
+        }
     }
 }
 
 /// Sync the directory that holds `path`, so a new file's entry is durable.
 /// Platforms that cannot open a directory skip this.
 fn sync_parent(path: &Path) -> Result<(), StoreError> {
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let dir = parent_dir(path);
+    #[cfg(test)]
+    hook::record(hook::Event::SyncDir(dir.to_path_buf()));
     if let Ok(d) = File::open(dir) {
         d.sync_all()?;
     }
     Ok(())
+}
+
+/// The directory to sync for `path`: its parent, or `.` for a bare file name.
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Test seam: what the OS cannot show a test (a directory fsync, the sync on
+/// drop) is recorded per thread, so tests can see that it was asked for. No
+/// effect outside `cfg(test)`.
+#[cfg(test)]
+mod hook {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::vec::Vec;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum Event {
+        SyncDir(PathBuf),
+        DropSync,
+    }
+
+    std::thread_local! {
+        static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(e: Event) {
+        EVENTS.with(|v| v.borrow_mut().push(e));
+    }
+
+    /// Everything recorded on this thread since the last call.
+    pub(crate) fn take() -> Vec<Event> {
+        EVENTS.with(|v| std::mem::take(&mut *v.borrow_mut()))
+    }
 }
 
 fn frame_crc(count: u32, body_len: u32, body: &[u8]) -> u32 {

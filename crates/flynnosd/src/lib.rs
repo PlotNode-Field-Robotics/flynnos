@@ -1,0 +1,21 @@
+//! `flynnosd`: the FlynnOS service binary.
+//!
+//! One process owns one data dir: it takes the single-instance lock, opens the
+//! DISC file store, serves the health endpoint and shuts down cleanly on
+//! SIGTERM. Everything OS specific is in `flynnos-platform`; this crate has no
+//! `cfg(target_os)`.
+//!
+//! The same binary installs itself as the service and moves the data between
+//! machines (`export` / `import`), so stage 2 is "copy the data dir, start the
+//! service".
+
+#![forbid(unsafe_code)]
+
+pub mod archive;
+pub mod cli;
+pub mod commands;
+pub mod config;
+pub mod daemon;
+pub mod health;
+pub mod logging;
+pub mod store;

@@ -1,0 +1,250 @@
+//! End to end: the two programs against a throwaway git repository. Every
+//! "private" entry here is made up.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const SECRETS: [&str; 5] = ["zorblax", "quuxington", "fakeworth", "7731", "0042"];
+
+fn tmp(tag: &str) -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let p = std::env::temp_dir().join(format!(
+        "privacy-test-{}-{}-{tag}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+fn hash_list(list: &str) -> String {
+    let dir = tmp("list");
+    let f = dir.join("list.txt");
+    fs::write(&f, list).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_privacy-hash"))
+        .arg(&f)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // Nothing but the blob on stdout, and no entry anywhere in the output.
+    let out = String::from_utf8(o.stdout).unwrap();
+    let err = String::from_utf8(o.stderr).unwrap();
+    for s in SECRETS {
+        assert!(!err.to_lowercase().contains(s));
+    }
+    // The blob is all hex after its `PH1:<n>:` prefix, so a short numeric entry
+    // can appear in it by chance; check the shape instead of searching it.
+    assert_eq!(out.trim().lines().count(), 1);
+    let blob = out.trim();
+    let rest = blob.strip_prefix("PH1:").expect("PH1 prefix");
+    let (n, hex) = rest.split_once(':').expect("max words field");
+    assert!(n.chars().all(|c| c.is_ascii_digit()));
+    assert!(
+        hex.chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == ',')
+    );
+    out.trim().to_string()
+}
+
+fn scan(repo: &Path, blob: Option<&str>, extra: &[&str]) -> (Output, String, String) {
+    let dir = tmp("out");
+    let (report, status) = (dir.join("report.md"), dir.join("status"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_privacy-scan"));
+    cmd.arg("--repo")
+        .arg(repo)
+        .arg("--report")
+        .arg(&report)
+        .arg("--status")
+        .arg(&status)
+        .args(extra);
+    cmd.env_remove("PRIVACY_HASHES");
+    if let Some(b) = blob {
+        cmd.env("PRIVACY_HASHES", b);
+    }
+    let o = cmd.output().unwrap();
+    let report = fs::read_to_string(&report).unwrap_or_default();
+    let status = fs::read_to_string(&status).unwrap_or_default();
+    (o, report, status)
+}
+
+fn assert_no_secrets(s: &str) {
+    for secret in SECRETS {
+        assert!(
+            !s.to_lowercase().contains(secret),
+            "{secret} leaked into: {s}"
+        );
+    }
+}
+
+/// main: a clean file, a commit message with an entry, a file with an entry that
+/// is deleted again, a file whose name has an entry; branch `side`: one more.
+fn fixture() -> PathBuf {
+    let r = tmp("repo");
+    git(&r, &["init", "-q", "-b", "main"]);
+    fs::write(r.join("clean.txt"), "nothing to see\n").unwrap();
+    git(&r, &["add", "."]);
+    git(&r, &["commit", "-q", "-m", "first"]);
+    fs::write(r.join("notes.md"), "line one\ncall 7731-0042-FAKE today\n").unwrap();
+    git(&r, &["add", "."]);
+    git(
+        &r,
+        &["commit", "-q", "-m", "add notes for Zorblax Quuxington"],
+    );
+    git(&r, &["rm", "-q", "notes.md"]);
+    git(&r, &["commit", "-q", "-m", "remove notes"]);
+    git(&r, &["checkout", "-q", "-b", "side"]);
+    fs::write(r.join("zorblax-file.txt"), "a quuxington lives here\n").unwrap();
+    git(&r, &["add", "."]);
+    git(&r, &["commit", "-q", "-m", "side work"]);
+    git(&r, &["checkout", "-q", "main"]);
+    r
+}
+
+#[test]
+fn finds_history_branches_names_and_messages_without_printing_them() {
+    let blob = hash_list("zorblax quuxington\n7731 0042 fake\nquuxington\nzorblax\n");
+    let repo = fixture();
+    let (o, report, status) = scan(&repo, Some(&blob), &[]);
+    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(o.status.success(), "{stderr}");
+    assert_eq!(status, "found");
+    for text in [&stdout, &stderr, &report] {
+        assert_no_secrets(text);
+    }
+    // The deleted file's line, from history.
+    assert!(report.contains("` notes.md ` line 2"), "{report}");
+    // The commit message, on main.
+    assert!(report.contains("commit message: commit "), "{report}");
+    // The side branch's file: its name matches, so the name is withheld.
+    assert!(report.contains("[path withheld"), "{report}");
+    assert!(
+        report.contains("a file or directory name (withheld"),
+        "{report}"
+    );
+    assert!(!report.contains("zorblax-file"));
+}
+
+#[test]
+fn github_text_records_are_scanned_and_labelled() {
+    let blob = hash_list("quuxington\n");
+    let repo = fixture();
+    let dir = tmp("rec");
+    let rec = dir.join("records");
+    let mut bytes = Vec::new();
+    bytes.extend(b"PR #7 title+body\0Title\nbody mentions Quuxington\0");
+    bytes.extend(b"issue #8 title+body\0nothing here\0");
+    // A label that is not one of the known shapes is dropped, with its text.
+    bytes.extend(b"PR #9 Quuxington\0quuxington\0");
+    bytes.extend(b"evil\nlabel\0quuxington\0");
+    fs::write(&rec, bytes).unwrap();
+    let (o, report, status) = scan(&repo, Some(&blob), &["--records", rec.to_str().unwrap()]);
+    assert!(o.status.success());
+    assert_eq!(status, "found");
+    assert!(
+        report.contains("- PR #7 title+body: line 2 (1 match(es))"),
+        "{report}"
+    );
+    assert!(!report.contains("issue #8"));
+    assert!(
+        report.contains("2 GitHub text record(s) (2 dropped for a bad label)"),
+        "{report}"
+    );
+    // Only "quuxington" is on this list, so only it must stay out of the report.
+    assert!(!report.to_lowercase().contains("quuxington"));
+}
+
+#[test]
+fn a_clean_repository_is_clean() {
+    let blob = hash_list("nowhere to be found\n");
+    let (o, report, status) = scan(&fixture(), Some(&blob), &[]);
+    assert!(o.status.success());
+    assert_eq!(status, "clean");
+    assert!(report.starts_with("0 match(es) in 0 place(s)"), "{report}");
+}
+
+#[test]
+fn a_missing_secret_is_a_notice_not_a_failure() {
+    let (o, report, status) = scan(&fixture(), None, &[]);
+    assert!(o.status.success());
+    assert_eq!(status, "skipped");
+    assert!(report.is_empty());
+    assert!(String::from_utf8_lossy(&o.stdout).contains("::notice::PRIVACY_HASHES is not set"));
+    // An empty value counts as missing too.
+    let (o, _, status) = scan(&fixture(), Some("  "), &[]);
+    assert!(o.status.success());
+    assert_eq!(status, "skipped");
+}
+
+#[test]
+fn a_broken_secret_fails_without_echoing_it() {
+    let (o, _, _) = scan(&fixture(), Some("sneaky-value-123"), &[]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("sneaky-value-123"));
+}
+
+#[test]
+fn binary_files_are_skipped_and_counted() {
+    let blob = hash_list("quuxington\n");
+    let r = tmp("bin");
+    git(&r, &["init", "-q", "-b", "main"]);
+    let mut data = b"quuxington".to_vec();
+    data.push(0);
+    fs::write(r.join("blob.bin"), data).unwrap();
+    git(&r, &["add", "."]);
+    git(&r, &["commit", "-q", "-m", "binary"]);
+    let (o, report, status) = scan(&r, Some(&blob), &[]);
+    assert!(o.status.success());
+    assert_eq!(status, "clean");
+    assert!(report.contains("1 binary"), "{report}");
+}
+
+#[test]
+fn privacy_hash_usage_errors() {
+    let o = Command::new(env!("CARGO_BIN_EXE_privacy-hash"))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let o = Command::new(env!("CARGO_BIN_EXE_privacy-hash"))
+        .arg("/nonexistent/list")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let dir = tmp("emptylist");
+    fs::write(dir.join("l"), "\n---\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_privacy-hash"))
+        .arg(dir.join("l"))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(o.stdout.is_empty());
+}
+
+#[test]
+fn each_run_picks_a_new_salt() {
+    let a = hash_list("zorblax\n");
+    let b = hash_list("zorblax\n");
+    assert_ne!(a, b);
+}

@@ -16,7 +16,7 @@ pub const SEAL_KIND: u16 = 0;
 pub const SEAL_SV: u16 = 1;
 /// Length of the seal payload.
 pub const SEAL_LEN: usize = 45;
-/// Highest defined time source: 0 unknown, 1 RTC, 2 NTP, 3 GPS, 4 set by Joshua.
+/// Highest defined time source: 0 unknown, 1 RTC, 2 NTP, 3 GPS, 4 set by the owner.
 pub(crate) const TSRC_MAX: u8 = 4;
 
 /// The seal payload.

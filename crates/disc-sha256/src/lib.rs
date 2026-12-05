@@ -1,11 +1,11 @@
-//! The shipped SHA-256 for DISC (D-072, ledger-envelope section 7).
+//! The shipped SHA-256 for DISC .
 //!
 //! FIPS 180-4, written out in plain Rust: no dependency, no `std`, no heap,
 //! no unsafe code. DISC itself is generic over an injected [`Digest`]; this
 //! crate is the one it ships with. Correctness is shown by known-answer tests
-//! (including every padding boundary) and by test vectors shared with LORA's
-//! own `lora::sha256`, which is a second, independent implementation
-//! (RT-16.b). The two crates share vectors, never code.
+//! (including every padding boundary) and by test vectors that were also checked
+//! against a second, independent implementation. Vectors are shared by value,
+//! never code.
 //!
 //! [`Sha256Digest`] implements the core's [`disc::Digest`]: it hashes the
 //! concatenation of the parts by streaming them through [`Sha256`], so no
@@ -81,7 +81,7 @@ impl Sha256 {
     pub fn update(&mut self, data: &[u8]) {
         self.total = self.total.wrapping_add(data.len() as u64);
         let mut rest = data;
-        if self.buf_len > 0 {
+        if self.buf_len != 0 {
             let take = (64 - self.buf_len).min(rest.len());
             self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&rest[..take]);
             self.buf_len += take;
@@ -111,18 +111,12 @@ impl Sha256 {
         let mut i = self.buf_len + 1;
         if i > 56 {
             // No room for the 8-byte length: close this block, pad a new one.
-            while i < 64 {
-                self.buf[i] = 0;
-                i += 1;
-            }
+            self.buf[i..].fill(0);
             let block = self.buf;
             compress(&mut self.state, &block);
             i = 0;
         }
-        while i < 56 {
-            self.buf[i] = 0;
-            i += 1;
-        }
+        self.buf[i..56].fill(0);
         self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
         let block = self.buf;
         compress(&mut self.state, &block);
@@ -132,6 +126,16 @@ impl Sha256 {
         }
         out
     }
+}
+
+/// `x` chooses between `y` (bit set) and `z` (bit clear).
+fn ch(x: u32, y: u32, z: u32) -> u32 {
+    (x & y) ^ (!x & z)
+}
+
+/// Bitwise majority of three words.
+fn maj(x: u32, y: u32, z: u32) -> u32 {
+    (x & y) ^ (x & z) ^ (y & z)
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
@@ -150,14 +154,14 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut v = *state;
     for (k, wi) in K.iter().zip(w.iter()) {
         let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-        let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+        let ch = ch(v[4], v[5], v[6]);
         let t1 = v[7]
             .wrapping_add(s1)
             .wrapping_add(ch)
             .wrapping_add(*k)
             .wrapping_add(*wi);
         let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-        let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+        let maj = maj(v[0], v[1], v[2]);
         let t2 = s0.wrapping_add(maj);
         v[7] = v[6];
         v[6] = v[5];

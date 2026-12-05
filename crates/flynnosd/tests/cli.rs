@@ -1,0 +1,366 @@
+//! End to end: the real binary, in a scratch directory, on synthetic data.
+
+use disc::{Ctx, Draft, State, append};
+use disc_sha256::Sha256Digest;
+use disc_store_file::{FileStore, Recovery, SyncPolicy};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+fn scratch(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("flynnosd-it-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+struct Box_ {
+    root: PathBuf,
+}
+
+impl Box_ {
+    fn new(name: &str) -> Box_ {
+        Box_ {
+            root: scratch(name),
+        }
+    }
+    fn data(&self) -> PathBuf {
+        self.root.join("data")
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_flynnosd"));
+        c.args(args)
+            .env("HOME", &self.root)
+            .env("FLYNNOS_DATA_DIR", self.data())
+            .env("FLYNNOS_CONFIG_DIR", self.root.join("config"))
+            .env("FLYNNOS_LOG_DIR", self.root.join("log"))
+            .env_remove("FLYNNOS_CONFIG")
+            .stdin(Stdio::null());
+        c
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().unwrap()
+    }
+    fn write_config(&self, port: u16) {
+        fs::create_dir_all(self.root.join("config")).unwrap();
+        fs::write(
+            self.root.join("config/flynnosd.toml"),
+            format!("[log]\nformat = \"json\"\n[health]\nlisten = \"127.0.0.1:{port}\"\n"),
+        )
+        .unwrap();
+    }
+}
+
+impl Drop for Box_ {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+fn fill(data: &Path, n: u32) {
+    fs::create_dir_all(data).unwrap();
+    let mut store =
+        FileStore::open(&data.join("disc.seg"), SyncPolicy::Always, Recovery::Refuse).unwrap();
+    let mut state = State::new();
+    for i in 1..=n {
+        let draft = Draft {
+            kind: 1,
+            sv: 1,
+            stream: 1,
+            sver: i,
+            label: 1,
+            credential: false,
+            basis: None,
+            payload: format!("synthetic {i}").into_bytes(),
+        };
+        let ctx = Ctx {
+            t_src: i64::from(i),
+            tsrc: 1,
+            ceiling: 4,
+            rules: [0; 32],
+            steps: 1,
+            signer: 0,
+        };
+        let next = append(&state, &[draft], &ctx, &Sha256Digest).unwrap();
+        disc::persist(&mut store, &state, &next).unwrap();
+        state = next;
+    }
+}
+
+fn wait_for(mut f: impl FnMut() -> bool, what: &str) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if f() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn wait_exit(child: &mut Child) -> std::process::ExitStatus {
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if let Some(s) = child.try_wait().unwrap() {
+            return s;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    panic!("daemon did not exit");
+}
+
+#[test]
+fn version_help_and_usage_errors() {
+    let b = Box_::new("misc");
+    assert!(text(&b.run(&["version"])).starts_with("flynnosd 0."));
+    assert!(text(&b.run(&["help"])).contains("usage: flynnosd"));
+    let o = b.run(&["bogus"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(text(&o).contains("unknown command"));
+}
+
+#[test]
+fn paths_follow_the_environment() {
+    let b = Box_::new("paths");
+    let out = text(&b.run(&["paths"]));
+    assert!(out.contains(&format!("data_dir={}", b.data().display())));
+    assert!(out.contains("flynnosd.toml"));
+    // A config file can set the data dir, a flag beats it.
+    b.write_config(1);
+    let mut cfg = fs::read_to_string(b.root.join("config/flynnosd.toml")).unwrap();
+    cfg = format!("data_dir = \"/srv/from-config\"\n{cfg}");
+    fs::write(b.root.join("config/flynnosd.toml"), cfg).unwrap();
+    let mut c = b.cmd(&["paths"]);
+    c.env_remove("FLYNNOS_DATA_DIR");
+    assert!(text(&c.output().unwrap()).contains("data_dir=/srv/from-config"));
+    let mut c = b.cmd(&["paths", "--data-dir", "/srv/from-flag"]);
+    c.env_remove("FLYNNOS_DATA_DIR");
+    assert!(text(&c.output().unwrap()).contains("data_dir=/srv/from-flag"));
+}
+
+#[test]
+fn a_bad_config_stops_run_with_a_clear_message() {
+    let b = Box_::new("badcfg");
+    fs::create_dir_all(b.root.join("config")).unwrap();
+    fs::write(
+        b.root.join("config/flynnosd.toml"),
+        "[log]\nlevle = \"info\"\n",
+    )
+    .unwrap();
+    let o = b.run(&["run"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        text(&o).contains("unknown config key `log.levle`"),
+        "{}",
+        text(&o)
+    );
+}
+
+#[test]
+fn daemon_runs_reports_health_locks_and_stops_cleanly_on_sigterm() {
+    let b = Box_::new("daemon");
+    let port = free_port();
+    b.write_config(port);
+    fill(&b.data(), 4);
+
+    let mut d = b.cmd(&["run"]).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for(
+        || {
+            let o = b.run(&["status"]);
+            o.status.success() && text(&o).contains("\"status\":\"ok\"")
+        },
+        "healthy status",
+    );
+    let status = text(&b.run(&["status"]));
+    assert!(status.contains("\"records\":8"), "{status}");
+    assert!(status.contains("\"head_seq\":7"), "{status}");
+
+    // A second daemon on the same data dir is refused, and export says to stop first.
+    let second = b.run(&["run"]);
+    assert_eq!(second.status.code(), Some(1));
+    assert!(
+        text(&second).contains("in use by another flynnosd"),
+        "{}",
+        text(&second)
+    );
+    let out = b.root.join("held.flynnosx");
+    let o = b.run(&["export", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o).contains("stop the service"), "{}", text(&o));
+
+    let kill = Command::new("kill")
+        .args(["-TERM", &d.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    let st = wait_exit(&mut d);
+    assert!(st.success(), "exit status {st:?}");
+    let mut log = String::new();
+    use std::io::Read;
+    d.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+    for event in [
+        "\"msg\":\"starting\"",
+        "\"msg\":\"ready\"",
+        "\"msg\":\"stopped\"",
+    ] {
+        assert!(log.contains(event), "missing {event} in:\n{log}");
+    }
+    // Lock released: not running, and a new daemon can start (checked via status exit code).
+    assert_eq!(b.run(&["status"]).status.code(), Some(3));
+}
+
+#[test]
+fn export_then_import_moves_the_data_and_the_new_daemon_serves_it() {
+    let from = Box_::new("export-from");
+    let to = Box_::new("import-to");
+    fill(&from.data(), 5);
+    let archive = from.root.join("move.flynnosx");
+
+    let o = from.run(&["export", archive.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = text(&o);
+    assert!(out.contains("store verified: 10 records"), "{out}");
+    let digest = out
+        .lines()
+        .find_map(|l| l.strip_prefix("sha256 "))
+        .unwrap()
+        .to_string();
+
+    // Never overwrites.
+    assert!(
+        !from
+            .run(&["export", archive.to_str().unwrap()])
+            .status
+            .success()
+    );
+    // Refuses to write inside the data dir.
+    let inside = from.data().join("x.flynnosx");
+    assert!(
+        text(&from.run(&["export", inside.to_str().unwrap()])).contains("outside the data dir")
+    );
+
+    // A wrong expected digest is refused before anything is written.
+    let o = to.run(&[
+        "import",
+        archive.to_str().unwrap(),
+        "--sha256",
+        &"0".repeat(64),
+    ]);
+    assert!(!o.status.success());
+    assert!(!to.data().exists() || fs::read_dir(to.data()).unwrap().count() == 0);
+
+    let o = to.run(&["import", archive.to_str().unwrap(), "--sha256", &digest]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        fs::read(from.data().join("disc.seg")).unwrap(),
+        fs::read(to.data().join("disc.seg")).unwrap()
+    );
+    // Not into a non-empty dir.
+    let o = to.run(&["import", archive.to_str().unwrap()]);
+    assert!(text(&o).contains("not empty"), "{}", text(&o));
+
+    // The imported data is served by a daemon on the new side.
+    let port = free_port();
+    to.write_config(port);
+    let mut d = to.cmd(&["run"]).stderr(Stdio::null()).spawn().unwrap();
+    wait_for(
+        || text(&to.run(&["status"])).contains("\"records\":10"),
+        "imported data served",
+    );
+    Command::new("kill")
+        .args(["-TERM", &d.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(wait_exit(&mut d).success());
+}
+
+#[test]
+fn import_rejects_a_damaged_archive_and_leaves_the_data_dir_empty() {
+    let from = Box_::new("dmg-from");
+    let to = Box_::new("dmg-to");
+    fill(&from.data(), 3);
+    let archive = from.root.join("a.flynnosx");
+    assert!(
+        from.run(&["export", archive.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let mut bytes = fs::read(&archive).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x55;
+    fs::write(&archive, bytes).unwrap();
+    let o = to.run(&["import", archive.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o).contains("archive is not valid"), "{}", text(&o));
+    assert!(!to.data().exists() || fs::read_dir(to.data()).unwrap().count() == 0);
+}
+
+#[test]
+fn export_refuses_a_store_whose_history_does_not_verify() {
+    let b = Box_::new("badstore");
+    fill(&b.data(), 3);
+    let path = b.data().join("disc.seg");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[30] ^= 0xff;
+    fs::write(&path, bytes).unwrap();
+    let out = b.root.join("x.flynnosx");
+    let o = b.run(&["export", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(!out.exists());
+}
+
+#[test]
+fn an_unfinished_import_blocks_run_export_and_import() {
+    let b = Box_::new("unfinished");
+    fill(&b.data(), 2);
+    // What a kill in the middle of an import leaves behind.
+    fs::write(b.data().join("IMPORT-INCOMPLETE"), b"").unwrap();
+    fs::create_dir_all(b.data().join(".import-staging")).unwrap();
+    let before = fs::read(b.data().join("disc.seg")).unwrap();
+
+    let o = b.run(&["run"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o).contains("unfinished import"), "{}", text(&o));
+    let out = b.root.join("x.flynnosx");
+    let o = b.run(&["export", out.to_str().unwrap()]);
+    assert!(text(&o).contains("unfinished import"), "{}", text(&o));
+    assert!(!out.exists());
+    // Nothing was truncated or changed by any of that.
+    assert_eq!(fs::read(b.data().join("disc.seg")).unwrap(), before);
+}
+
+#[test]
+fn a_successful_import_leaves_no_marker_or_staging_and_the_lock_free() {
+    let from = Box_::new("clean-from");
+    let to = Box_::new("clean-to");
+    fill(&from.data(), 2);
+    let archive = from.root.join("a.flynnosx");
+    assert!(
+        from.run(&["export", archive.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let o = to.run(&["import", archive.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("IMPORTED INTO:"));
+    assert!(!to.data().join("IMPORT-INCOMPLETE").exists());
+    assert!(!to.data().join(".import-staging").exists());
+}

@@ -1,4 +1,4 @@
-//! The injected hash function (D-072). DISC assumes only collision resistance.
+//! The injected hash function. DISC assumes only collision resistance.
 
 /// Domain tag of the payload hash.
 pub const TAG_PAYLOAD: &[u8] = b"grid/payload/1";
@@ -24,7 +24,7 @@ pub fn chain_hash<D: Digest>(d: &D, canonical_header: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{hex, unhex, Sha};
+    use crate::testutil::{Sha, hex, unhex};
 
     #[test]
     fn tags_are_the_envelope_tags() {

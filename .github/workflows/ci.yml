@@ -1,0 +1,137 @@
+# Normal CI: formatting, lints, tests on three platforms, dependency policy.
+# Branch protection requires the single check named `ci` (the last job).
+#
+# Tests run on Linux x86_64, Linux aarch64 and macOS arm64: ARCADE (the home
+# box) is aarch64 Debian, the dev machines are arm64 Macs.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --workspace --locked
+
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
+  # The official MCP conformance suite (pinned in ci/mcp-conformance) against
+  # the built server over Streamable HTTP, once per spec revision. Known
+  # failures live in ci/mcp-conformance/baseline-<revision>.yml; a new failure
+  # or a stale entry fails the job.
+  mcp-conformance:
+    name: mcp-conformance (${{ matrix.rev }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        rev: ["2025-11-25", "2026-07-28"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked -p flynnos-mcp
+      - name: Install the conformance suite (no install scripts)
+        working-directory: ci/mcp-conformance
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Start the server
+        run: |
+          ./target/debug/flynnos-mcp --http 127.0.0.1:8931 --agent conformance > server.log 2>&1 &
+          up=0
+          for _ in $(seq 1 100); do
+            # any HTTP answer means it is listening; curl exits 7 while it is not
+            if curl -s -o /dev/null http://127.0.0.1:8931/mcp; then up=1; break; fi
+            sleep 0.2
+          done
+          if [ "$up" != 1 ]; then
+            echo "the server never answered on 127.0.0.1:8931" >&2
+            cat server.log >&2
+            exit 1
+          fi
+      - name: Run the suite
+        working-directory: ci/mcp-conformance
+        run: >
+          npx conformance server
+          --url http://127.0.0.1:8931/mcp
+          --requirements ${{ matrix.rev }}
+          --expected-failures baseline-${{ matrix.rev }}.yml
+      - name: Server log
+        if: failure()
+        run: cat server.log
+
+  # The one check branch protection requires. It fails if any job above
+  # failed, was cancelled or was skipped.
+  ci:
+    if: always()
+    needs: [fmt, clippy, test, deny, mcp-conformance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null

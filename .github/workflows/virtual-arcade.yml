@@ -1,0 +1,248 @@
+# Virtual ARCADE: free GitHub Actions twins of the future home box (Raspberry Pi
+# CM4, 2 GB RAM, aarch64 Debian). NOT a required check and never part of `ci`:
+# it runs nightly and on dispatch, and when it fails it opens or updates an issue
+# labelled `nightly` instead of staying silent.
+#
+# What it does (logic in arcade/, shell because it only drives docker and qemu):
+#   build   release test executables and the soak example, built INSIDE a pinned
+#           Debian bookworm arm64 container (glibc 2.36) so one build runs on
+#           bookworm and trixie.
+#   twins   per base image (trixie, bookworm), four containers in parallel on one
+#           arm runner, each capped at 2 GB with no extra swap, no network, a
+#           read-only root and a 256 MB /tmp:
+#             a  every workspace test executable, RSS budget, and a cap control
+#                (a 3 GB allocation must be OOM-killed)
+#             b  the soak: random DISC batches on a file store with reopen, torn
+#                tails and rollover (crates/disc-store-file/examples/soak.rs)
+#             c  memory pressure: the tests run beside a hog holding ~1.65 GB
+#             d  kill -9 recovery: the soak is killed at random moments and the
+#                file must reopen, replay and verify (a process kill, not power loss)
+#   qemu    boot smoke: a Debian arm64 kernel in QEMU `virt` (software emulation)
+#           boots to a shell and runs the soak and its verify.
+#   report  on failure, open or update the `nightly` issue.
+#
+# What it cannot cover: real CM4 I/O (NVMe, PCIe, radios, GPIO, thermal limits)
+# and real clock speed (a hosted arm runner is much faster than a Cortex-A72 at
+# CM4 clocks, so elapsed times are lower bounds; RSS is the trustworthy number),
+# and real power loss (kill -9 leaves the kernel page cache intact).
+name: virtual-arcade
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      soak_seconds:
+        description: Seconds the soak twin runs
+        default: "120"
+      simulate_failure:
+        description: Fail the build job on purpose, to prove that a red run files its issue
+        type: boolean
+        default: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash # -eo pipefail: a failed command piped into tee still fails the step
+
+concurrency:
+  group: virtual-arcade-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  # Debian arm64 multi-arch indexes, pinned by digest.
+  BASE_TRIXIE: debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  BASE_BOOKWORM: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+  SOAK_SECONDS: ${{ inputs.soak_seconds || '600' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Simulated failure (self-test of the issue path)
+        if: inputs.simulate_failure
+        run: |
+          echo "::error::simulate_failure was set"
+          exit 1
+
+      - name: Build in the pinned bookworm container
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/bin:/out" \
+            -v "$GITHUB_WORKSPACE/arcade:/arcade:ro" "$BASE_BOOKWORM" /arcade/build-in-bookworm.sh /src /out 2>&1 | tail -n 25
+          file "$RUNNER_TEMP/bin/soak" | tee /dev/stderr | grep -q 'ARM aarch64'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arcade-bin
+          path: ${{ runner.temp }}/bin
+          retention-days: 1
+
+  twins:
+    name: twins (${{ matrix.base }})
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        base: [trixie, bookworm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arcade-bin
+          path: ${{ runner.temp }}/bin
+
+      - name: Build the twin images (pinned bases)
+        run: |
+          chmod -R +x "$RUNNER_TEMP/bin"
+          docker build --build-arg BASE_IMAGE="$BASE_TRIXIE" -t arcade-twin:trixie arcade/ >/dev/null &
+          docker build --build-arg BASE_IMAGE="$BASE_BOOKWORM" -t arcade-twin:bookworm arcade/ >/dev/null &
+          wait
+          docker images arcade-twin
+
+      - name: Run the twins in parallel
+        env:
+          LEG: ${{ matrix.base }}
+          BASE: ${{ matrix.base }}
+          TWINS: "a b c d"
+          IMG_trixie: arcade-twin:trixie
+          IMG_bookworm: arcade-twin:bookworm
+          BUDGET_KB: "262144"
+        run: |
+          export BIN_DIR="$RUNNER_TEMP/bin" OUT="$RUNNER_TEMP/twin-out"
+          rc=0
+          ./arcade/run-twins.sh || rc=$?
+          mkdir -p "$OUT"
+          echo "leg=$LEG rc=$rc sha=$GITHUB_SHA run=$GITHUB_RUN_ID event=$GITHUB_EVENT_NAME at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$OUT/result.txt"
+          echo "ARCADE-RESULT twins $(cat "$OUT/result.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/twin-out/summary.md" ]; then cat "$RUNNER_TEMP/twin-out/summary.md" >>"$GITHUB_STEP_SUMMARY"; else echo "no summary" >>"$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Collect results
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/keep"
+          for d in "$RUNNER_TEMP"/twin-out/twin-*; do
+            [ -d "$d" ] || continue
+            mkdir -p "$RUNNER_TEMP/keep/$(basename "$d")"
+            cp "$d"/*.res "$d"/*.time "$d"/job.log "$d"/job.rc "$d"/meta "$d"/FAIL "$RUNNER_TEMP/keep/$(basename "$d")/" 2>/dev/null || true
+          done
+          cp "$RUNNER_TEMP"/twin-out/summary.md "$RUNNER_TEMP"/twin-out/result.txt "$RUNNER_TEMP/keep/" 2>/dev/null || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: arcade-twin-results-${{ matrix.base }}
+          path: ${{ runner.temp }}/keep
+          retention-days: 7
+          if-no-files-found: warn
+
+  qemu:
+    name: qemu-boot-smoke
+    # Boot smoke only: Debian's arm64 kernel in QEMU `virt` (software emulation, no
+    # KVM on hosted arm runners) boots to a shell and runs the soak. Not a hardware
+    # or I/O test.
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arcade-bin
+          path: ${{ runner.temp }}/bin
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-arm
+          qemu-system-aarch64 --version | head -n 1
+
+      - name: Build kernel and initramfs in the pinned container
+        run: |
+          chmod -R +x "$RUNNER_TEMP/bin"
+          mkdir -p "$RUNNER_TEMP/vm"
+          docker run --rm -v "$RUNNER_TEMP/bin:/bin-in:ro" -v "$RUNNER_TEMP/vm:/out" \
+            -v "$PWD/arcade/qemu:/q:ro" "$BASE_TRIXIE" /q/make-initramfs.sh /out
+
+      - name: Boot smoke (cortex-a72, 2 GB, 4 cpus)
+        run: |
+          start=$(date +%s)
+          timeout 900 qemu-system-aarch64 -M virt -cpu cortex-a72 -accel tcg -m 2048 -smp 4 \
+            -nographic -nic none -no-reboot -kernel "$RUNNER_TEMP/vm/vmlinuz" -initrd "$RUNNER_TEMP/vm/initrd.gz" \
+            -append "console=ttyAMA0 panic=-1 rdinit=/init quiet" 2>&1 | tee "$RUNNER_TEMP/qemu.log" || true
+          secs=$(( $(date +%s) - start ))
+          {
+            echo "## ARCADE QEMU boot smoke (${secs}s)"
+            echo '```'
+            tail -n 25 "$RUNNER_TEMP/qemu.log" | tr -d '\r'
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          ok=false; if grep -q ARCADE-QEMU-SMOKE-OK "$RUNNER_TEMP/qemu.log"; then ok=true; fi
+          mkdir -p "$RUNNER_TEMP/qemu-keep"
+          tr -d '\r' < "$RUNNER_TEMP/qemu.log" | tail -n 400 > "$RUNNER_TEMP/qemu-keep/qemu.log"
+          echo "ok=$ok secs=$secs sha=$GITHUB_SHA run=$GITHUB_RUN_ID event=$GITHUB_EVENT_NAME at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RUNNER_TEMP/qemu-keep/result.txt"
+          echo "ARCADE-RESULT qemu $(cat "$RUNNER_TEMP/qemu-keep/result.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$ok" = true ] || { echo "::error title=virtual-arcade::QEMU boot smoke did not reach ARCADE-QEMU-SMOKE-OK"; exit 1; }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: arcade-qemu-results
+          path: ${{ runner.temp }}/qemu-keep
+          retention-days: 7
+          if-no-files-found: warn
+
+  # A red nightly must not be silent: open the `nightly` issue, or add a comment
+  # to the one that is already open. This job is the only one with issues: write.
+  report:
+    needs: [build, twins, qemu]
+    # A timeout may show as cancelled, so a cancelled job also counts on scheduled runs.
+    if: always() && (contains(needs.*.result, 'failure') || (github.event_name == 'schedule' && contains(needs.*.result, 'cancelled')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          TITLE: "virtual-arcade: nightly run failing"
+        run: |
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          results=$(echo "$NEEDS" | jq -r 'to_entries[] | "- \(.key): \(.value.result)"')
+          body=$(printf 'The virtual ARCADE run failed.\n\n- run: %s\n- ref: %s\n- commit: %s\n- event: %s\n\nJob results:\n%s\n\nThe job summaries and the `arcade-*` artifacts hold the per-case results. This workflow never blocks a pull request; this issue is how a red run gets noticed.\n' "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA" "$GITHUB_EVENT_NAME" "$results")
+          gh label create nightly --repo "$GITHUB_REPOSITORY" --color D93F0B --description "Findings from non-blocking nightly jobs" 2>/dev/null || true
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" --label nightly --state open --limit 100 --json number,title \
+            --jq "map(select(.title == env.TITLE))[0].number // empty")
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body "$body"
+            echo "updated issue #$num"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --label nightly --body "$body"
+          fi

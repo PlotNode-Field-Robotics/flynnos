@@ -1,0 +1,28 @@
+[package]
+name = "flynnos-mcp"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS MCP server (MCP 2026-07-28, rmcp 3.x): read and coordinate tools over flynnos-items, plus a marked interim plan/apply until the shared write engine lands."
+license.workspace = true
+
+[lib]
+name = "flynnos_mcp"
+
+[[bin]]
+name = "flynnos-mcp"
+path = "src/bin/flynnos-mcp.rs"
+
+[dependencies]
+flynnos-items = { path = "../flynnos-items" }
+disc = { path = "../disc" }
+disc-store-file = { path = "../disc-store-file" }
+serde_json = "1"
+# default-features = false turns off chrono (RUSTSEC-2026-0543).
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio-util = "0.7"
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
+http = "1"
+

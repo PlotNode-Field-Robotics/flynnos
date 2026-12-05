@@ -1,0 +1,392 @@
+//! The commands behind `flynnosd <command>`.
+
+use crate::archive;
+use crate::cli::{self, Cli, Command, USAGE};
+use crate::config::{self, Config};
+use crate::daemon;
+use crate::health;
+use crate::logging;
+use crate::store;
+use flynnos_platform::lock::LOCK_FILE;
+use flynnos_platform::paths::{self, Dirs};
+use flynnos_platform::service::{self, DEFAULT_SERVICE_USER, ServiceSpec};
+use flynnos_platform::{DataLock, LockError};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+/// Everything resolved from flags, environment and the config file.
+pub struct Ctx {
+    pub dirs: Dirs,
+    pub config_file: PathBuf,
+    pub config: Config,
+    /// The data dir came from `--data-dir` or `FLYNNOS_DATA_DIR`, not a default.
+    pub data_explicit: bool,
+}
+
+/// Flags beat environment beats config file beats the OS default, for the data dir.
+pub fn context(cli: &Cli) -> Result<Ctx, String> {
+    let mut dirs = paths::current(&cli.overrides).map_err(|e| e.to_string())?;
+    let config_file = cli
+        .config
+        .clone()
+        .or_else(|| {
+            std::env::var_os("FLYNNOS_CONFIG")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| paths::config_file(&dirs.config));
+    let config =
+        Config::load(&config_file).map_err(|e| format!("{}: {e}", config_file.display()))?;
+    let env_data = std::env::var_os("FLYNNOS_DATA_DIR").is_some_and(|v| !v.is_empty());
+    if cli.overrides.data.is_none()
+        && !env_data
+        && let Some(d) = &config.data_dir
+    {
+        dirs.data = d.clone();
+    }
+    Ok(Ctx {
+        dirs,
+        config_file,
+        config,
+        data_explicit: cli.overrides.data.is_some() || env_data,
+    })
+}
+
+/// Exit codes: 0 ok, 1 failed, 2 usage, 3 `status` found nothing running.
+pub fn main(args: &[String]) -> ExitCode {
+    let cli = match cli::parse(args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("flynnosd: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match dispatch(&cli) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            if matches!(cli.command, Command::Run) {
+                logging::error(&e, &[]);
+            } else {
+                eprintln!("flynnosd: {e}");
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn dispatch(cli: &Cli) -> Result<u8, String> {
+    match &cli.command {
+        Command::Help => {
+            print!("{USAGE}");
+            Ok(0)
+        }
+        Command::Version => {
+            println!("flynnosd {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        Command::Run => {
+            let ctx = context(cli)?;
+            daemon::run(&ctx)?;
+            Ok(0)
+        }
+        Command::Paths => {
+            let ctx = context(cli)?;
+            println!("config_file={}", ctx.config_file.display());
+            println!("config_dir={}", ctx.dirs.config.display());
+            println!("data_dir={}", ctx.dirs.data.display());
+            println!("log_dir={}", ctx.dirs.log.display());
+            Ok(0)
+        }
+        Command::Install { user, start } => install(&context(cli)?, user.as_deref(), *start),
+        Command::Uninstall => {
+            let msg = service::uninstall().map_err(|e| e.to_string())?;
+            println!("{msg}");
+            Ok(0)
+        }
+        Command::Status => status(&context(cli)?),
+        Command::Export { file } => export(&context(cli)?, file),
+        Command::Import { file, sha256 } => import(&context(cli)?, file, sha256.as_deref()),
+    }
+}
+
+fn install(ctx: &Ctx, user: Option<&str>, start: bool) -> Result<u8, String> {
+    logging::init(logging::Level::Info, logging::Format::Text);
+    // Check the config now, so a typo fails here and not at every restart.
+    Config::load(&ctx.config_file).map_err(|e| e.to_string())?;
+    if !ctx.config_file.exists() {
+        if let Some(dir) = ctx.config_file.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        fs::write(&ctx.config_file, config::TEMPLATE)
+            .map_err(|e| format!("{}: {e}", ctx.config_file.display()))?;
+        println!("wrote a default config to {}", ctx.config_file.display());
+    }
+    let empty = fs::read_dir(&ctx.dirs.data)
+        .map(|rd| rd.flatten().all(|e| e.file_name() == LOCK_FILE))
+        .unwrap_or(true);
+    if empty {
+        eprintln!(
+            "WARNING: the data dir {} is empty. If you are moving from another machine, do not start the service yet:\n  run `flynnosd install --no-start`, then `flynnosd import <file>` (import needs an empty dir), then start the service.\n  Starting it now creates a new empty history there.",
+            ctx.dirs.data.display()
+        );
+    }
+    let exe = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("cannot find this binary: {e}"))?;
+    let spec = ServiceSpec {
+        exe,
+        config_file: ctx.config_file.clone(),
+        data_dir: ctx.dirs.data.clone(),
+        log_dir: ctx.dirs.log.clone(),
+        user: user.unwrap_or(DEFAULT_SERVICE_USER).to_string(),
+    };
+    let msg = service::install(&spec, start).map_err(|e| e.to_string())?;
+    println!("{msg}");
+    println!("data dir: {}", ctx.dirs.data.display());
+    println!("check it with: flynnosd status");
+    Ok(0)
+}
+
+fn status(ctx: &Ctx) -> Result<u8, String> {
+    println!("data dir: {}", ctx.dirs.data.display());
+    println!("config:   {}", ctx.config_file.display());
+    match service::status() {
+        Ok(s) => println!(
+            "service:  {} ({}, {}{})",
+            s.manager,
+            if s.installed {
+                "installed"
+            } else {
+                "not installed"
+            },
+            if s.running { "running" } else { "not running" },
+            s.pid.map(|p| format!(", pid {p}")).unwrap_or_default()
+        ),
+        Err(e) => println!("service:  unavailable ({e})"),
+    }
+    if !ctx.config.health_enabled {
+        // Only reads the lock file; taking the lock could make a starting daemon fail.
+        let pid = DataLock::recorded_pid(&ctx.dirs.data).filter(|p| process_exists(*p));
+        match pid {
+            Some(p) => println!(
+                "health:   disabled in the config; pid {p} is recorded in the data dir lock and exists"
+            ),
+            None => println!(
+                "health:   disabled in the config; no running process recorded in the data dir lock"
+            ),
+        }
+        return Ok(if pid.is_some() { 0 } else { 3 });
+    }
+    match health::query(ctx.config.health_listen) {
+        Ok(body) => {
+            println!("health:   {body}");
+            Ok(0)
+        }
+        Err(e) => {
+            println!(
+                "health:   not responding at {} ({e})",
+                ctx.config.health_listen
+            );
+            Ok(3)
+        }
+    }
+}
+
+fn process_exists(pid: u32) -> bool {
+    // `kill -0` succeeds for a process we may signal. Permission denied still
+    // means the process exists (it belongs to another user, e.g. the service account).
+    match std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+    {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).to_lowercase();
+            err.contains("not permitted") || err.contains("permission denied")
+        }
+        Err(_) => false,
+    }
+}
+
+fn lock_for_copy(data: &Path, what: &str) -> Result<DataLock, String> {
+    DataLock::acquire(data).map_err(|e| match e {
+        LockError::Held { .. } => format!(
+            "{e}; stop the service before {what} (macOS: `launchctl bootout gui/$(id -u)/{}`, Linux: `sudo systemctl stop flynnosd`)",
+            service::LAUNCHD_LABEL
+        ),
+        e => e.to_string(),
+    })
+}
+
+fn abs_parent_dir(p: &Path) -> &Path {
+    p.parent().unwrap_or(Path::new("/"))
+}
+
+fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
+    logging::init(logging::Level::Info, logging::Format::Text);
+    let data = &ctx.dirs.data;
+    if !data.is_dir() {
+        return Err(format!("no data dir at {}", data.display()));
+    }
+    if file.exists() {
+        return Err(format!(
+            "{} already exists; not overwriting",
+            file.display()
+        ));
+    }
+    let abs_file = std::path::absolute(file).map_err(|e| e.to_string())?;
+    let abs_data = fs::canonicalize(data).map_err(|e| e.to_string())?;
+    let parent = abs_file.parent().ok_or("bad output path")?;
+    let abs_parent = fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    if abs_parent.starts_with(&abs_data) {
+        return Err("the archive must be written outside the data dir".into());
+    }
+    let _lock = lock_for_copy(data, "exporting")?;
+    if archive::import_unfinished(data) {
+        return Err(format!(
+            "{} holds an unfinished import; it is not a complete data dir",
+            data.display()
+        ));
+    }
+    match store::check(data).map_err(|e| e.to_string())? {
+        Some(s) => println!("store verified: {} records", s.records),
+        None => println!("no DISC store file in the data dir yet"),
+    }
+    let part = PathBuf::from(format!("{}.part", abs_file.display()));
+    // A leftover from an earlier failed export of the same name.
+    let _ = fs::remove_file(&part);
+    let result = (|| {
+        let written = archive::export(data, &part).map_err(|e| e.to_string())?;
+        // Read it back: only an archive that verifies counts as exported.
+        let back = archive::verify(&part).map_err(|e| e.to_string())?;
+        if back != written {
+            return Err("read-back does not match what was written".to_string());
+        }
+        fs::rename(&part, &abs_file).map_err(|e| e.to_string())?;
+        fs::File::open(abs_parent_dir(&abs_file))
+            .and_then(|d| d.sync_all())
+            .map_err(|e| e.to_string())?;
+        Ok(back)
+    })();
+    match result {
+        Ok(s) => {
+            println!(
+                "exported {} files, {} bytes to {}",
+                s.files,
+                s.bytes,
+                abs_file.display()
+            );
+            println!("sha256 {}", s.digest_hex());
+            Ok(0)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&part);
+            Err(e)
+        }
+    }
+}
+
+fn import(ctx: &Ctx, file: &Path, expect: Option<&str>) -> Result<u8, String> {
+    logging::init(logging::Level::Info, logging::Format::Text);
+    let data = &ctx.dirs.data;
+    if cfg!(target_os = "linux") && !paths::running_as_root() && !ctx.data_explicit {
+        return Err(format!(
+            "refusing to import into the per-user default {} on Linux: the service reads /var/lib/flynnos. Run it with sudo, or say where with --data-dir",
+            data.display()
+        ));
+    }
+    // The service must find what we unpack: refuse to fill a different dir than
+    // the installed system service reads.
+    if let Some(installed) = service::installed_data_dir()
+        && installed != *data
+    {
+        return Err(format!(
+            "the installed system service uses the data dir {}, but this import would unpack into {}; run it with sudo, or pass --data-dir {}",
+            installed.display(),
+            data.display(),
+            installed.display()
+        ));
+    }
+    // Verify before touching the destination at all.
+    let summary = archive::verify(file).map_err(|e| e.to_string())?;
+    if let Some(want) = expect
+        && want != summary.digest_hex()
+    {
+        return Err(format!(
+            "archive digest is {}, expected {want}",
+            summary.digest_hex()
+        ));
+    }
+    let _lock = lock_for_copy(data, "importing")?;
+    if archive::import_unfinished(data) {
+        return Err(format!(
+            "{} holds an unfinished import (an earlier import was interrupted); empty the directory (keeping nothing in it) and import again",
+            data.display()
+        ));
+    }
+    let others: Vec<_> = fs::read_dir(data)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter(|e| e.file_name() != LOCK_FILE)
+        .collect();
+    if !others.is_empty() {
+        return Err(format!(
+            "{} is not empty; import only unpacks into an empty data dir",
+            data.display()
+        ));
+    }
+    match unpack(file, data) {
+        Ok(records) => {
+            println!("store verified: {records}");
+            println!("imported {} files, {} bytes", summary.files, summary.bytes);
+            println!("sha256 {}", summary.digest_hex());
+            println!("IMPORTED INTO: {}", data.display());
+            println!(
+                "next: flynnosd install   (the service must use that data dir), or flynnosd run"
+            );
+            Ok(0)
+        }
+        Err(e) => {
+            archive::remove_written(data);
+            Err(format!("import failed, nothing was kept: {e}"))
+        }
+    }
+}
+
+/// Unpack into a staging dir inside `data`, verify it there, then move it into
+/// place. The `IMPORT-INCOMPLETE` marker stays until the very end, so a kill at
+/// any point leaves a data dir that `run` refuses to start on, never a
+/// silently shortened history.
+fn unpack(file: &Path, data: &Path) -> Result<String, String> {
+    let e = |x: std::io::Error| x.to_string();
+    let marker = data.join(archive::IMPORT_MARKER);
+    let m = fs::File::create(&marker).map_err(e)?;
+    m.sync_all().map_err(e)?;
+    sync_dir(data)?;
+    let staging = data.join(archive::IMPORT_STAGING);
+    flynnos_platform::lock::create_private_dir(&staging).map_err(e)?;
+    archive::extract(file, &staging).map_err(|x| x.to_string())?;
+    let found =
+        match store::check(&staging).map_err(|x| format!("unpacked data does not verify: {x}"))? {
+            Some(s) => format!("{} records", s.records),
+            None => "no DISC store file in the archive".to_string(),
+        };
+    // Keep the data dir's owner (sudo import into a service-owned dir).
+    flynnos_platform::paths::match_owner_recursive(data, &staging).map_err(e)?;
+    for entry in fs::read_dir(&staging).map_err(e)? {
+        let entry = entry.map_err(e)?;
+        fs::rename(entry.path(), data.join(entry.file_name())).map_err(e)?;
+    }
+    fs::remove_dir(&staging).map_err(e)?;
+    sync_dir(data)?;
+    fs::remove_file(&marker).map_err(e)?;
+    sync_dir(data)?;
+    Ok(found)
+}
+
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| e.to_string())
+}

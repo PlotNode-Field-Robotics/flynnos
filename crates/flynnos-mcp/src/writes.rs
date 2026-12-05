@@ -1,0 +1,679 @@
+//! claim, release, comment, and the INTERIM plan/apply tools.
+
+use crate::core::{Core, Ident, PLAN_TTL_MS, arg_refused, id_str, vtok};
+use crate::interim::{KeyState, PlanRec};
+use crate::result::{CODES, error, write_done, write_refused};
+use flynnos_items::canon::hash_value;
+use flynnos_items::model::{Actor, Event};
+use flynnos_items::plan::{Conflict, Presented, Refused};
+use flynnos_items::store::{Committed, Failure};
+use rmcp::model::CallToolResult;
+use serde_json::{Value, json};
+
+fn code_of(c: &'static str) -> &'static str {
+    if CODES.contains(&c) {
+        c
+    } else {
+        "internal_error"
+    }
+}
+
+fn parse_prefixed(s: &str, prefix: &str) -> Option<u64> {
+    s.strip_prefix(prefix)?.parse().ok()
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// Identity and read-only checks shared by the write tools.
+    fn writer(&self, op: &str, who: &Ident, needs_write: bool) -> Result<Actor, CallToolResult> {
+        if needs_write && self.cfg.read_only {
+            return Err(write_refused(
+                op,
+                "read_only",
+                "the server is in read-only mode; nothing was written".into(),
+                json!({}),
+                json!({}),
+            ));
+        }
+        who.actor.clone().ok_or_else(|| {
+            write_refused(op, "not_permitted", "no agent identity on this connection; send the x-flynnos-agent header (HTTP) or start the server with --agent".into(), json!({}), json!({}))
+        })
+    }
+
+    fn ledger(c: &Committed) -> Value {
+        json!({"receipt": format!("rc-{}", c.no), "first_seq": c.first_seq, "records": c.count, "head": c.head})
+    }
+
+    fn key_of(args: &Value) -> String {
+        args["idempotency_key"].as_str().unwrap_or("").to_owned()
+    }
+
+    fn reused(&self, op: &str, key: &str, rc: u64) -> CallToolResult {
+        write_refused(
+            op,
+            "idempotency_key_reused",
+            format!(
+                "idempotency_key {key:?} was already used for a different request (receipt rc-{rc}); nothing was written. Use a new key for a new request."
+            ),
+            json!({"first_receipt": format!("rc-{rc}")}),
+            json!({"repeat": "no"}),
+        )
+    }
+
+    fn failure(
+        &self,
+        op: &str,
+        f: Failure,
+        ops: Option<&Value>,
+        presented: Option<&Presented>,
+    ) -> CallToolResult {
+        let code = code_of(f.code);
+        let problems: Vec<Value> = f.problems.iter().map(|p| p.to_json()).collect();
+        if f.unknown {
+            let mws = json!({"shape": "write-result/0.1", "outcome": "unknown", "repeat": "same_key", "operation": op, "code": code, "message": f.message,
+                "read_with": {"tool": "history", "arguments": {"since": "m:0", "limit": 20}}});
+            return write_done(
+                mws,
+                json!({"error": {"code": code, "message": f.message}}),
+                &format!("Outcome unknown: {}", f.message),
+                true,
+            );
+        }
+        if !f.conflicts.is_empty() {
+            return self.conflict_result(op, &f.message, &f.conflicts, &problems, ops, presented);
+        }
+        let mut extra = json!({"problems": problems});
+        if !f.details.is_null() {
+            extra["held_by"] = f.details.clone();
+        }
+        let items: Vec<Value> = f.problems.iter().map(|p| json!({"step": p.path, "outcome": "not_applied", "code": code_of(p.code), "message": p.message})).collect();
+        write_refused(
+            op,
+            code,
+            f.message,
+            extra,
+            json!({"items": items, "argument_errors": f.problems.iter().filter(|p| p.code == "invalid_argument").map(|p| json!({"argument": p.path, "code": p.code, "message": p.message})).collect::<Vec<_>>()}),
+        )
+    }
+
+    /// A stale write: current state as JSON, who changed it, the read to run,
+    /// and a ready re-plan only when it cannot overwrite the other change.
+    fn conflict_result(
+        &self,
+        op: &str,
+        msg: &str,
+        conflicts: &[Conflict],
+        problems: &[Value],
+        ops: Option<&Value>,
+        presented: Option<&Presented>,
+    ) -> CallToolResult {
+        let (list, ids) = self.store.read(|v, now| {
+            let mut ids = Vec::new();
+            let list: Vec<Value> = conflicts
+                .iter()
+                .map(|c| {
+                    let it = v.items.get(&c.id);
+                    ids.push(id_str(self, v, c.id));
+                    json!({
+                        "id": id_str(self, v, c.id), "at": c.path, "expected_version": vtok(c.expected), "current_version": vtok(c.current),
+                        "changed_by": c.changed_by, "changed": c.changed, "wanted": c.wanted,
+                        "current_state": it.map(|i| self.item_json(v, i, "full", &None, now)).unwrap_or(Value::Null)
+                    })
+                })
+                .collect();
+            (list, ids)
+        });
+        // Re-plan: bump a version only where the other writer touched none of the fields this op wants.
+        let mut replan = Value::Null;
+        let mut why = "no original request to rebuild a plan from".to_owned();
+        if let Some(ops) = ops {
+            let mut patched = ops.clone();
+            let mut safe = true;
+            why = "every stale version belongs to an op whose fields the other writer did not touch; the re-plan keeps both changes".into();
+            for c in conflicts {
+                if c.path.starts_with("/reads/") {
+                    continue; // a dependency moved; the same ops plan again against the new state
+                }
+                let overlap = c.wanted.is_empty() || c.wanted.iter().any(|w| c.changed.contains(w));
+                let direct = c
+                    .path
+                    .strip_prefix("/ops/")
+                    .and_then(|i| i.parse::<usize>().ok());
+                match (overlap, direct) {
+                    (false, Some(i)) => {
+                        if let Some(o) = patched.as_array_mut().and_then(|a| a.get_mut(i)) {
+                            o["expected_version"] = json!(vtok(c.current));
+                        }
+                    }
+                    _ => {
+                        safe = false;
+                        why = format!(
+                            "{} was changed in the same fields you wanted to change (or sits inside a template); read it, decide, and plan again yourself",
+                            c.path
+                        );
+                        break;
+                    }
+                }
+            }
+            if safe {
+                let mut args = json!({"ops": patched});
+                if let Some(p) = presented {
+                    args["claim"] = json!({"id": format!("cl-{}", p.claim), "token": p.token});
+                }
+                // never echo the token back to the caller
+                if args.get("claim").is_some() {
+                    args["claim"]["token"] = json!("<your claim token>");
+                }
+                replan = json!({"tool": "plan", "arguments": args});
+            }
+        }
+        let first = &list[0];
+        let mws = json!({
+            "shape": "write-result/0.1", "outcome": "not_applied", "repeat": "read_first", "operation": op, "code": "conflict", "message": msg,
+            "conflict": {"current_version": first["current_version"], "checked_by": "server", "current_state": first["current_state"]},
+            "items": list.iter().map(|c| json!({"id": c["id"], "outcome": "not_applied", "code": "conflict", "version": c["current_version"]})).collect::<Vec<_>>(),
+            "read_with": {"tool": "get", "arguments": {"ids": ids, "view": "full"}}, "version_argument": "expected_version"
+        });
+        let extra =
+            json!({"conflicts": list, "problems": problems, "replan": replan, "replan_note": why});
+        let mut r = write_refused(
+            op,
+            "conflict",
+            msg.to_owned(),
+            extra,
+            mws.as_object()
+                .cloned()
+                .map(Value::Object)
+                .unwrap_or(json!({})),
+        );
+        // The conflict state is JSON in structuredContent and in the text mirror.
+        if let Some(sc) = r.structured_content.as_mut() {
+            sc["mws"] = mws;
+        }
+        r
+    }
+
+    // -------------------------------------------------------------- comment
+
+    pub(crate) fn comment(&self, args: &Value, who: &Ident) -> CallToolResult {
+        let op = "comment";
+        let actor = match self.writer(op, who, true) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let id = match self.id_arg(&args["id"], "/id") {
+            Ok(i) => i,
+            Err(e) => return arg_refused(self.def(op), &[e]),
+        };
+        let key = Self::key_of(args);
+        let hash = hash_value(&json!({"op": op, "id": id, "body": args["body"]}));
+        let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
+        match im.check(&actor.agent, &key, &hash) {
+            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
+            KeyState::Reused(rc) => return self.reused(op, &key, rc),
+            KeyState::Fresh => {}
+        }
+        let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "item": id});
+        match self
+            .store
+            .comment(&actor, id, args["body"].as_str().unwrap_or(""), blob)
+        {
+            Ok(c) => {
+                im.bind(&actor.agent, &key, &hash, c.no);
+                drop(im);
+                self.comment_done(&c, id, &key, false)
+            }
+            Err(f) => self.failure(op, f, None, None),
+        }
+    }
+
+    fn comment_done(&self, c: &Committed, item: u64, key: &str, replayed: bool) -> CallToolResult {
+        let (label, no) = self.store.read(|v, _| {
+            (
+                id_str(self, v, item),
+                v.comments
+                    .get(&item)
+                    .and_then(|l| l.iter().find(|x| x.meta.rc == c.no))
+                    .map(|x| x.no),
+            )
+        });
+        let mut mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "comment",
+            "object": {"type": "comment", "id": no.map(|n| format!("cm-{n}")), "parent": {"type": "item", "id": label}},
+            "changed": ["/comments"], "read_with": {"tool": "get", "arguments": {"ids": [label], "view": "work"}}});
+        if replayed {
+            mws["replayed"] = json!(true);
+        }
+        write_done(
+            mws,
+            json!({"ledger": Self::ledger(c)}),
+            &format!(
+                "Applied: commented on {label}.\nSend the call again only with the same idempotency_key {key:?}."
+            ),
+            false,
+        )
+    }
+
+    // ---------------------------------------------------------------- claim
+
+    pub(crate) fn claim(&self, args: &Value, who: &Ident) -> CallToolResult {
+        let op = "claim";
+        let actor = match self.writer(op, who, true) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let key = Self::key_of(args);
+        let ttl_ms = args.get("ttl_s").and_then(Value::as_i64).unwrap_or(900) * 1000;
+        let renew = args.get("renew");
+        let ids_arg = args.get("ids");
+        if renew.is_some() == ids_arg.is_some() {
+            return arg_refused(
+                self.def(op),
+                &[crate::validate::ArgError {
+                    argument: "".into(),
+                    code: "invalid_argument",
+                    message:
+                        "pass exactly one of ids (new claim) or renew (extend a claim you hold)"
+                            .into(),
+                }],
+            );
+        }
+        let mut ids = Vec::new();
+        if let Some(a) = ids_arg.and_then(Value::as_array) {
+            let mut errs = Vec::new();
+            for (i, x) in a.iter().enumerate() {
+                match self.id_arg(x, &format!("/ids/{i}")) {
+                    Ok(n) => ids.push(n),
+                    Err(e) => errs.push(e),
+                }
+            }
+            if !errs.is_empty() {
+                return arg_refused(self.def(op), &errs);
+            }
+        }
+        let renew_no = match renew {
+            Some(r) => match parse_prefixed(r["id"].as_str().unwrap_or(""), "cl-") {
+                Some(n) => Some(n),
+                None => {
+                    return arg_refused(
+                        self.def(op),
+                        &[crate::validate::ArgError {
+                            argument: "/renew/id".into(),
+                            code: "invalid_argument",
+                            message: "a claim id looks like cl-3".into(),
+                        }],
+                    );
+                }
+            },
+            None => None,
+        };
+        // the token is a secret: it is not part of the request hash
+        let hash = hash_value(
+            &json!({"op": op, "ids": ids, "renew": renew_no, "ttl_ms": ttl_ms, "note": args.get("note")}),
+        );
+        let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
+        match im.check(&actor.agent, &key, &hash) {
+            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
+            KeyState::Reused(rc) => return self.reused(op, &key, rc),
+            KeyState::Fresh => {}
+        }
+        let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "claim": renew_no});
+        if let Some(n) = renew_no {
+            return match self.store.renew(
+                &actor,
+                n,
+                renew.unwrap()["token"].as_str().unwrap_or(""),
+                ttl_ms,
+                blob,
+            ) {
+                Ok((exp, c)) => {
+                    im.bind(&actor.agent, &key, &hash, c.no);
+                    let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "claim", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/expires"]});
+                    write_done(
+                        mws,
+                        json!({"claim": format!("cl-{n}"), "expires_in_s": (exp - c.t) / 1000, "ledger": Self::ledger(&c)}),
+                        &format!(
+                            "Applied: renewed cl-{n} for {} s.\nSend the call again only with the same idempotency_key {key:?}.",
+                            (exp - c.t) / 1000
+                        ),
+                        false,
+                    )
+                }
+                Err(f) => self.failure(op, f, None, None),
+            };
+        }
+        match self.store.claim(
+            &actor,
+            &ids,
+            ttl_ms,
+            args.get("note").and_then(Value::as_str).map(str::to_owned),
+            blob,
+        ) {
+            Ok(g) => {
+                im.bind(&actor.agent, &key, &hash, g.committed.no);
+                // kept in memory only, for a replay of this same call
+                im.tokens.insert(g.committed.no, g.token.clone());
+                let live: Vec<u64> = self.store.read(|v, now| {
+                    v.claims
+                        .values()
+                        .filter(|c| c.live(now))
+                        .map(|c| c.rc)
+                        .collect()
+                });
+                im.tokens.retain(|rc, _| live.contains(rc));
+                drop(im);
+                let gens = self.store.read(|v, _| {
+                    g.items
+                        .iter()
+                        .map(|(i, n)| (id_str(self, v, *i), json!(n)))
+                        .collect::<serde_json::Map<_, _>>()
+                });
+                let labels: Vec<&String> = gens.keys().collect();
+                let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "claim",
+                    "object": {"type": "claim", "id": format!("cl-{}", g.claim)},
+                    "items": gens.iter().map(|(k, n)| json!({"id": k, "version": n, "outcome": "applied"})).collect::<Vec<_>>(),
+                    "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}});
+                write_done(
+                    mws,
+                    json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; after a restart, release (without token) as the same agent.", "generations": gens,
+                        "ttl_s": ttl_ms / 1000, "expires_in_s": (g.expires_ms - g.committed.t) / 1000, "ledger": Self::ledger(&g.committed)}),
+                    &format!(
+                        "Applied: claimed {} as cl-{} for {} s.\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
+                        gens.keys().cloned().collect::<Vec<_>>().join(", "),
+                        g.claim,
+                        ttl_ms / 1000
+                    ),
+                    false,
+                )
+            }
+            Err(f) => self.failure(op, f, None, None),
+        }
+    }
+
+    pub(crate) fn release(&self, args: &Value, who: &Ident) -> CallToolResult {
+        let op = "release";
+        let actor = match self.writer(op, who, true) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let Some(n) = parse_prefixed(args["claim"].as_str().unwrap_or(""), "cl-") else {
+            return arg_refused(
+                self.def(op),
+                &[crate::validate::ArgError {
+                    argument: "/claim".into(),
+                    code: "invalid_argument",
+                    message: "a claim id looks like cl-3".into(),
+                }],
+            );
+        };
+        let key = Self::key_of(args);
+        let hash = hash_value(&json!({"op": op, "claim": n}));
+        let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
+        match im.check(&actor.agent, &key, &hash) {
+            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
+            KeyState::Reused(rc) => return self.reused(op, &key, rc),
+            KeyState::Fresh => {}
+        }
+        let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "claim": n});
+        match self.store.release(&actor, n, args["token"].as_str(), blob) {
+            Ok(c) => {
+                im.bind(&actor.agent, &key, &hash, c.no);
+                let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "release", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/released"]});
+                write_done(
+                    mws,
+                    json!({"ledger": Self::ledger(&c)}),
+                    &format!(
+                        "Applied: released cl-{n}.\nSend the call again only with the same idempotency_key {key:?}."
+                    ),
+                    false,
+                )
+            }
+            Err(f) => self.failure(op, f, None, None),
+        }
+    }
+
+    // ---------------------------------------------------------------- replay
+
+    /// The first answer again, rebuilt from the ledger. A claim token is
+    /// never stored, so it is not repeated.
+    pub(crate) fn replay(&self, op: &str, rc: u64, token: Option<String>) -> CallToolResult {
+        let (mut mws, data, text) = self.store.read(|v, now| {
+            let j = v.journal.get(&rc);
+            let ledger = j.map(|j| json!({"receipt": format!("rc-{rc}"), "first_seq": j.first_seq, "records": j.count})).unwrap_or(Value::Null);
+            let mut items = Vec::new();
+            let mut created = serde_json::Map::new();
+            if let Some(j) = j {
+                for (id, ver) in &j.touched {
+                    let label = id_str(self, v, *id);
+                    items.push(json!({"id": label, "version": vtok(*ver), "outcome": "applied"}));
+                    if v.items.get(id).is_some_and(|i| i.history.iter().any(|h| h.meta.rc == rc && matches!(h.ev, Event::Created { .. }))) {
+                        created.insert(label.clone(), json!(vtok(*ver)));
+                    }
+                }
+            }
+            let live_claim = v.claims.values().any(|c| c.rc == rc && c.live(now));
+            let claim = v.claims.values().find(|c| c.rc == rc).map(|c| format!("cl-{}", c.no)).or_else(|| j.and_then(|j| j.blob.get("claim")).and_then(Value::as_u64).map(|n| format!("cl-{n}")));
+            let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
+                "object": claim.as_ref().map(|c| json!({"type": "claim", "id": c}))});
+            let created_ids: Vec<&String> = created.keys().collect();
+            let data = json!({"created": created, "created_ids": created_ids, "claim": claim, "ledger": ledger, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
+            let data = {
+                let mut d = data;
+                if let (true, Some(t)) = (live_claim, token.as_ref()) {
+                    d["token"] = json!(t);
+                    d["token_note"] = json!("the same token as the first call; the lease is still live");
+                }
+                d
+            };
+            (mws, data, format!("Replayed: this key was already applied as rc-{rc}; nothing new was written."))
+        });
+        if mws["object"].is_null() {
+            mws.as_object_mut().map(|m| m.remove("object"));
+        }
+        write_done(mws, data, &text, false)
+    }
+
+    // ------------------------------------------------------- INTERIM plan/apply
+
+    pub(crate) fn plan(&self, args: &Value, who: &Ident) -> CallToolResult {
+        let op = "plan";
+        let actor = match self.writer(op, who, false) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let presented = match args.get("claim") {
+            None => None,
+            Some(c) => match parse_prefixed(c["id"].as_str().unwrap_or(""), "cl-") {
+                Some(n) => Some(Presented {
+                    claim: n,
+                    token: c["token"].as_str().unwrap_or("").to_owned(),
+                }),
+                None => {
+                    return arg_refused(
+                        self.def(op),
+                        &[crate::validate::ArgError {
+                            argument: "/claim/id".into(),
+                            code: "invalid_argument",
+                            message: "a claim id looks like cl-3".into(),
+                        }],
+                    );
+                }
+            },
+        };
+        match self.store.plan(&actor, presented.as_ref(), &args["ops"]) {
+            Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref()),
+            Ok(p) => {
+                let now = self.store.now_ms();
+                let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
+                im.prune(now);
+                let n = im.next_plan;
+                im.next_plan += 1;
+                let reads: Vec<Value> = self.store.read(|v, _| {
+                    p.reads
+                        .iter()
+                        .map(|(i, ver)| json!({"id": id_str(self, v, *i), "v": vtok(*ver)}))
+                        .collect()
+                });
+                let counts = json!(p.counts);
+                let out = json!({
+                    "plan_id": format!("pl-{n}"), "expires_in_s": PLAN_TTL_MS / 1000, "digest": p.digest, "guarantee": "all_or_nothing",
+                    "interim": "plan ids are held in memory and void at restart; replaced when the shared write engine lands",
+                    "counts": counts, "preview": p.preview, "warnings": p.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(), "reads": reads,
+                    "next_call": {"tool": "apply", "arguments": {"plan_id": format!("pl-{n}"), "idempotency_key": format!("k-pl{n}-{}", &p.digest[..8])}}
+                });
+                im.plans.insert(
+                    n,
+                    PlanRec {
+                        agent: actor.agent.clone(),
+                        planned: p,
+                        ops: args["ops"].clone(),
+                        presented,
+                        expires_ms: now + PLAN_TTL_MS,
+                    },
+                );
+                crate::result::read_ok(out)
+            }
+        }
+    }
+
+    fn plan_refused(
+        &self,
+        r: Refused,
+        ops: &Value,
+        presented: Option<&Presented>,
+    ) -> CallToolResult {
+        let problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
+        let msg = format!(
+            "{} problem(s); no plan was made, nothing was written",
+            problems.len()
+        );
+        if !r.conflicts.is_empty() {
+            return self.conflict_result(
+                "plan",
+                &msg,
+                &r.conflicts,
+                &problems,
+                Some(ops),
+                presented,
+            );
+        }
+        let code = code_of(
+            r.lead
+                .or_else(|| r.problems.first().map(|p| p.code))
+                .unwrap_or("invalid_argument"),
+        );
+        error(code, msg, json!({"problems": problems}), &[])
+    }
+
+    pub(crate) fn apply(&self, args: &Value, who: &Ident) -> CallToolResult {
+        let op = "apply";
+        let actor = match self.writer(op, who, true) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let key = Self::key_of(args);
+        let pid = args["plan_id"].as_str().unwrap_or("");
+        let Some(n) = parse_prefixed(pid, "pl-") else {
+            return arg_refused(
+                self.def(op),
+                &[crate::validate::ArgError {
+                    argument: "/plan_id".into(),
+                    code: "invalid_argument",
+                    message: "a plan id looks like pl-12".into(),
+                }],
+            );
+        };
+        let now = self.store.now_ms();
+        let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
+        // The request is the plan and what it was made from: its digest covers
+        // the ops and the versions it read.
+        let hash = hash_value(&json!({"op": op, "plan_id": n, "digest": im.digest_of(n)}));
+        match im.check(&actor.agent, &key, &hash) {
+            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
+            KeyState::Reused(rc) => return self.reused(op, &key, rc),
+            KeyState::Fresh => {}
+        }
+        // single use: gone after this call, whatever happens
+        let rec = match im.plans.remove(&n) {
+            Some(p) if p.agent == actor.agent => p,
+            _ => {
+                return write_refused(
+                    op,
+                    "plan_not_found",
+                    format!(
+                        "no plan {pid} for you: it was never made, already used, or the server restarted; nothing was written"
+                    ),
+                    json!({}),
+                    json!({}),
+                );
+            }
+        };
+        if rec.expires_ms <= now {
+            return write_refused(
+                op,
+                "plan_expired",
+                format!("{pid} expired; plan again. Nothing was written."),
+                json!({}),
+                json!({}),
+            );
+        }
+        let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "plan": pid, "digest": rec.planned.digest});
+        match self
+            .store
+            .commit(&actor, rec.presented.as_ref(), &rec.planned, blob)
+        {
+            Err(f) => self.failure(op, f, Some(&rec.ops), rec.presented.as_ref()),
+            Ok(c) => {
+                im.bind(&actor.agent, &key, &hash, c.no);
+                im.note_applied(n, &rec.planned.digest);
+                drop(im);
+                let (items, created, labels) = self.store.read(|v, _| {
+                    let items: Vec<Value> = c.touched.iter().map(|(i, ver)| json!({"id": id_str(self, v, *i), "version": vtok(*ver), "outcome": "applied"})).collect();
+                    let created: serde_json::Map<String, Value> = c.handles.iter().map(|(h, i)| (h.clone(), json!(id_str(self, v, *i)))).collect();
+                    let labels: Vec<String> = c.touched.keys().map(|i| id_str(self, v, *i)).collect();
+                    (items, created, labels)
+                });
+                let ids_created: Vec<String> = self
+                    .store
+                    .read(|v, _| c.created.iter().map(|(i, _)| id_str(self, v, *i)).collect());
+                let mut mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "apply", "items": items,
+                    "applied_count": rec.planned.ops.len(), "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}, "version_argument": "expected_version"});
+                if items.len() == 1 {
+                    mws["object"] = json!({"type": "item", "id": items[0]["id"], "version": items[0]["version"]});
+                    mws["changed"] = json!(self.store.read(|v, _| {
+                        c.touched
+                            .keys()
+                            .next()
+                            .and_then(|i| v.items.get(i))
+                            .and_then(|it| it.history.iter().rev().find(|h| h.meta.rc == c.no))
+                            .map(|h| h.ev.changed())
+                            .unwrap_or_default()
+                    }));
+                }
+                write_done(
+                    mws,
+                    json!({"created": created, "created_ids": ids_created, "touched": items, "ledger": Self::ledger(&c), "undo": null, "warnings": rec.planned.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>()}),
+                    &format!(
+                        "Applied: {} operation(s), {} item(s) written{}.\nSend the call again only with the same idempotency_key {key:?}.",
+                        rec.planned.ops.len(),
+                        items.len(),
+                        if ids_created.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", created {}", ids_created.join(", "))
+                        }
+                    ),
+                    false,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn def(&self, name: &str) -> &crate::tools::ToolDef {
+        self.catalog
+            .iter()
+            .find(|t| t.name == name)
+            .expect("known tool")
+    }
+}

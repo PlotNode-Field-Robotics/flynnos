@@ -1,0 +1,47 @@
+# Known conformance failures for MCP 2026-07-28. Each is a scenario that needs a fixture a domain server
+# does not have. A scenario that starts passing must be removed here (the suite fails on stale entries).
+server:
+  # Fixture scenarios: the suite expects test tools, resources, prompts, completions, logging, sampling or elicitation.
+  - completion-complete
+  - tools-call-image
+  - tools-call-audio
+  - tools-call-embedded-resource
+  - tools-call-mixed-content
+  - tools-call-with-progress
+  - resources-list
+  - resources-read-text
+  - resources-read-binary
+  - resources-templates-read
+  - prompts-list
+  - prompts-get-simple
+  - prompts-get-with-args
+  - prompts-get-embedded-resource
+  - prompts-get-with-image
+  - input-required-result-basic-elicitation
+  - input-required-result-basic-sampling
+  - input-required-result-basic-list-roots
+  - input-required-result-request-state
+  - input-required-result-multiple-input-requests
+  - input-required-result-multi-round
+  - input-required-result-non-tool-request
+  - input-required-result-result-type
+  - input-required-result-tampered-state
+  - input-required-result-capability-check
+  # Fixture tools by name (test_simple_text, test_error_handling, test_input_required_result_*, test_logging_tool,
+  # test_streaming_elicitation); an unknown tool is answered with JSON-RPC -32602.
+  - tools-call-simple-text
+  - tools-call-error
+  - input-required-result-ignore-extra-params
+  - server-stateless:sep-2575-http-server-no-independent-requests-on-stream
+  - server-stateless:sep-2575-server-no-log-without-loglevel
+  # Needs a tool that requires a client capability; FlynnOS has none (items need no sampling/elicitation).
+  - server-stateless:sep-2575-server-rejects-undeclared-capability
+  - server-stateless:sep-2575-missing-capability-http-400
+  # prompts/resources are not offered; list-caching hints for them cannot be shown.
+  - caching:sep-2549-prompts-list-caching-hints
+  - caching:sep-2549-resources-list-caching-hints
+  - caching:sep-2549-resources-templates-list-caching-hints
+  # These pass but report SHOULD-level warnings (the suite counts a warning as a failure here): a server with
+  # no resources cannot show resource-not-found, and FlynnOS takes no client-supplied input responses.
+  - sep-2164-resource-not-found
+  - input-required-result-missing-input-response
