@@ -14,7 +14,7 @@
 //!    - the current turn was **closed by a successful `apply`** (one plan and
 //!      apply batch is one turn, matching the ledger's atomic batch); or
 //!    - **nothing is running and the session has been idle** for longer than
-//!      [`TurnConfig::idle_gap_ms`] (default 20 s): a model reading results
+//!      [`TurnConfig::idle_gap_ms`] ([`DEFAULT_IDLE_GAP_MS`], 20 s): a model reading results
 //!      and thinking produces gaps of seconds, a new user prompt a longer one.
 //!
 //!    A call that starts while another of the session is still running joins
@@ -28,6 +28,13 @@
 use crate::event::TurnId;
 use std::collections::HashMap;
 
+/// The default idle gap after which a new call starts a new turn. It will
+/// become a `flynnos.toml` key (`[lightcycle] idle_gap_ms`) when the server
+/// reads one; until then a host passes it through [`TurnConfig::new`].
+pub const DEFAULT_IDLE_GAP_MS: u64 = 20_000;
+/// The default number of sessions (and explicit keys) remembered.
+pub const DEFAULT_MAX_SESSIONS: usize = 1024;
+
 #[derive(Clone, Debug)]
 pub struct TurnConfig {
     /// Idle time after which a new call starts a new turn.
@@ -39,8 +46,17 @@ pub struct TurnConfig {
 impl Default for TurnConfig {
     fn default() -> Self {
         TurnConfig {
-            idle_gap_ms: 20_000,
-            max_sessions: 1024,
+            idle_gap_ms: DEFAULT_IDLE_GAP_MS,
+            max_sessions: DEFAULT_MAX_SESSIONS,
+        }
+    }
+}
+
+impl TurnConfig {
+    pub fn new(idle_gap_ms: u64, max_sessions: usize) -> Self {
+        TurnConfig {
+            idle_gap_ms,
+            max_sessions,
         }
     }
 }
@@ -56,6 +72,7 @@ struct Sess {
 #[derive(Debug, Default)]
 pub struct TurnTracker {
     cfg: TurnConfig,
+    epoch: u64,
     next: u64,
     sessions: HashMap<String, Sess>,
     /// (session, key) -> turn, with last use for eviction.
@@ -64,15 +81,21 @@ pub struct TurnTracker {
 
 impl TurnTracker {
     pub fn new(cfg: TurnConfig) -> Self {
+        TurnTracker::with_epoch(cfg, 0)
+    }
+
+    /// Turn ids carry `epoch` (the feed's boot epoch).
+    pub fn with_epoch(cfg: TurnConfig, epoch: u64) -> Self {
         TurnTracker {
             cfg,
+            epoch,
             ..Default::default()
         }
     }
 
     fn fresh(&mut self) -> TurnId {
         self.next += 1;
-        TurnId(self.next)
+        TurnId::new(self.epoch, self.next)
     }
 
     /// The turn of a call starting now. Pair with [`TurnTracker::end`].

@@ -18,23 +18,41 @@ pub const MAX_NAME: usize = 64;
 /// `more_ops`. Equal to the plan tool's own limit.
 pub const MAX_PLANNED_OPS: usize = 200;
 
-/// One tool call, unique per [`crate::Feed`] (`c-1`, `c-2`, ...).
+/// One tool call: a counter within the feed's boot epoch, so ids from
+/// before a restart never collide with new ones (`c-<epoch>.<n>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CallId(pub u64);
+pub struct CallId {
+    pub epoch: u64,
+    pub n: u64,
+}
 
-/// One turn (see [`crate::turn`] for how calls are grouped), unique per
-/// [`crate::TurnTracker`] (`t-1`, `t-2`, ...).
+/// One turn (see [`crate::turn`] for how calls are grouped): a counter
+/// within the boot epoch (`t-<epoch>.<n>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TurnId(pub u64);
+pub struct TurnId {
+    pub epoch: u64,
+    pub n: u64,
+}
+
+impl CallId {
+    pub fn new(epoch: u64, n: u64) -> Self {
+        CallId { epoch, n }
+    }
+}
+impl TurnId {
+    pub fn new(epoch: u64, n: u64) -> Self {
+        TurnId { epoch, n }
+    }
+}
 
 impl fmt::Display for CallId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "c-{}", self.0)
+        write!(f, "c-{:x}.{}", self.epoch, self.n)
     }
 }
 impl fmt::Display for TurnId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "t-{}", self.0)
+        write!(f, "t-{:x}.{}", self.epoch, self.n)
     }
 }
 
@@ -52,10 +70,13 @@ pub struct PlannedOp {
     pub target: String,
 }
 
-/// One event. `seq` is the feed's own order (gap-free while nothing is
-/// dropped); `ts_ms` is wall-clock milliseconds since the Unix epoch.
+/// One event. `seq` is the feed's own order within its boot `epoch`
+/// (starts at 1, gap-free, so a subscriber that sees a jump in `seq` knows
+/// it lost events); `(epoch, seq)` is unique across restarts. `ts_ms` is
+/// wall-clock milliseconds since the Unix epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
+    pub epoch: u64,
     pub seq: u64,
     pub ts_ms: u64,
     pub turn_id: TurnId,
@@ -211,7 +232,7 @@ mod tests {
 
     #[test]
     fn ids_display_with_their_prefix() {
-        assert_eq!(CallId(3).to_string(), "c-3");
-        assert_eq!(TurnId(9).to_string(), "t-9");
+        assert_eq!(CallId::new(0xab, 3).to_string(), "c-ab.3");
+        assert_eq!(TurnId::new(0xab, 9).to_string(), "t-ab.9");
     }
 }

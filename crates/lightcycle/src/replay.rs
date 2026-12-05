@@ -1,32 +1,32 @@
-//! Rebuilding a turn from the ledger: a stub.
+//! Rebuilding a turn after it left the ring: a stub.
 //!
 //! The ring is memory only, so after a restart (or once a turn is pushed
-//! out) the Flight recorder needs the ledger. Today the ledger records only
-//! committed batches (an apply, a claim, a comment) with their receipt and
-//! principal; it does not record reads, failed calls, plans that were never
-//! applied, call timings or turn ids. A replay can therefore only bring back
-//! the [`crate::Kind::ApplyResult`] marks, not a turn's timeline. Until the
-//! ledger (or a side journal) carries activity records, the only
-//! implementation is [`NoLedgerReplay`]; the follow-up is issue #101.
+//! out) the Flight recorder needs a record on disk. Decided: replay data
+//! lives in a **separate local activity journal** (bounded, append-only,
+//! shape-only events like the live ones), **not in DISC**: the ledger keeps
+//! only committed batches and does not record reads, failed calls, plans
+//! never applied, call timings or turn ids, and activity should not grow it.
+//! The journal is not written yet, so the only implementation is
+//! [`NoActivityJournal`]; the follow-up is issue #101.
 
 use crate::event::{Event, TurnId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplayError {
-    /// The source has no activity records to rebuild from.
+    /// There is no activity journal to rebuild from.
     Unsupported,
 }
 
-/// A source that can bring back the events of a turn.
+/// A source that can bring back the events of a turn (the activity journal).
 pub trait Replay {
     fn replay_turn(&self, turn: TurnId) -> Result<Vec<Event>, ReplayError>;
 }
 
-/// The ledger today: not enough to replay a turn.
+/// No activity journal yet: nothing to replay.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct NoLedgerReplay;
+pub struct NoActivityJournal;
 
-impl Replay for NoLedgerReplay {
+impl Replay for NoActivityJournal {
     fn replay_turn(&self, _turn: TurnId) -> Result<Vec<Event>, ReplayError> {
         Err(ReplayError::Unsupported)
     }

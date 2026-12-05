@@ -93,6 +93,7 @@ where
         let meta = crate::activity::meta_of(&request, &context);
         async move {
             if !core.knows(&request.name) {
+                core.record_unknown_tool(&who, &meta);
                 return Err(ErrorData::invalid_params(
                     format!("unknown tool {}", request.name),
                     None,

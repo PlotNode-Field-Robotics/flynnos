@@ -105,7 +105,8 @@ fn a_plan_and_apply_become_one_turn_with_ghost_ops_and_a_receipt() {
     call(&c, "find", json!({}));
 
     let evs = c.activity.snapshot();
-    assert_eq!(sub.drain(), evs, "the subscriber sees the ring, in order");
+    let got: Vec<Event> = sub.drain().iter().map(|e| Event::clone(e)).collect();
+    assert_eq!(got, evs, "the subscriber sees the ring, in order");
     let turns = c.activity.turns();
     assert_eq!(turns.len(), 2, "the apply closed the first turn");
     let t = reconstruct(&evs, turns[0]);
@@ -204,16 +205,101 @@ fn no_sensitive_value_reaches_any_event() {
     call(&c, "get", json!({"ids":["AS-1"],"view":"full"}));
     call(&c, "get", json!({"ids":["AS-1"],"view":"history"}));
     call(&c, "history", json!({"id":"AS-1"}));
-    let evs = c.activity.snapshot();
-    assert!(evs.len() >= 18, "{}", evs.len());
-    assert!(terminal(&evs).iter().any(|e| e.ok() == Some(false)));
-    let all = format!("{evs:?}");
-    // the search text itself is not a sensitive field, so it is not looked
-    // for here; it does not reach events either, since args never do
-    assert!(
-        !all.contains("SECRET-"),
-        "a sensitive value reached an event: {all}"
+    // markers, keys and argument names are caller text: never echoed
+    call(&c, "history", json!({"since":"SECRET-SINCE-abc"}));
+    call(&c, "brief", json!({"since":"SECRET-BRIEF-abc"}));
+    call(&c, "find", json!({"SECRET-ARG": 1}));
+    call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"update","id":"AS-1","SECRET-OPKEY":"x"}]}),
     );
+    let (p1, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"create","kind":"asset","fields":{"name":"a"}}]}),
+    );
+    call(
+        &c,
+        "apply",
+        json!({"plan_id": p1["plan_id"], "idempotency_key": "SECRET-KEY-0001"}),
+    );
+    let (p2, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"create","kind":"asset","fields":{"name":"b"}}]}),
+    );
+    let (reused, err) = call(
+        &c,
+        "apply",
+        json!({"plan_id": p2["plan_id"], "idempotency_key": "SECRET-KEY-0001"}),
+    );
+    assert!(err, "{reused}");
+    // a Sensitive value under for_each values, spliced in by the template
+    call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"for_each","values":["SECRET-FE-1","SECRET-FE-2"],"template":{"op":"create","kind":"asset","fields":{"name":"n{i}","serial":"{value}"}}}]}),
+    );
+    let evs = c.activity.snapshot();
+    assert!(evs.len() >= 36, "{}", evs.len());
+    let codes: Vec<String> = evs
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Kind::CallFailed { code, .. } => Some(code.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        codes.iter().any(|c| c == "idempotency_key_reused"),
+        "{codes:?}"
+    );
+    let all = format!("{evs:?}");
+    assert!(
+        !all.contains("SECRET"),
+        "caller text reached an event: {all}"
+    );
+}
+
+#[test]
+fn a_failure_message_never_carries_tool_text() {
+    let c = core();
+    // what a store error rendered with Debug could look like
+    let sc = json!({"error":{"code":"internal_error",
+        "message":"store failed: Io(\"SECRET-DEBUG /home/x\")",
+        "argument":"/ops/0/set/SECRET-FIELD/1"}});
+    let (code, message) = c.failure_of(Some(&sc));
+    assert_eq!(code, "internal_error");
+    assert_eq!(message, "internal error at /ops/0/set/?/1");
+    let sc = json!({"error":{"code":"conflict","message":"x",
+        "problems":[{"path":"ops[2].set.serial","message":"SECRET-3"}]}});
+    let (_, message) = c.failure_of(Some(&sc));
+    assert_eq!(
+        message,
+        "something changed since it was read at /ops/2/set/serial"
+    );
+    let sc = json!({"error":{"code":"SECRET-CODE","message":"x"}});
+    assert_eq!(c.failure_of(Some(&sc)).0, "tool_error");
+}
+
+#[test]
+fn the_core_takes_activity_settings() {
+    let tron = core().tron.clone();
+    let c = Core::with_activity(
+        tron,
+        Config {
+            read_only: false,
+            default_actor: None,
+            time_zone: flynnos_platform::HomeZone::default(),
+        },
+        lightcycle::FeedConfig::new(3, lightcycle::TurnConfig::new(0, 8)),
+    );
+    for _ in 0..3 {
+        c.call("brief", json!({}).as_object().cloned(), &who("a"));
+    }
+    let st = c.activity.stats();
+    assert_eq!((st.len, st.evicted), (3, 3));
+    assert_eq!(lightcycle::DEFAULT_IDLE_GAP_MS, 20_000);
 }
 
 #[test]
@@ -249,7 +335,7 @@ fn an_explicit_turn_key_from_the_transport_is_used() {
     let c = core();
     let m = |k: &str| CallMeta {
         turn: Some(k.into()),
-        mcp_session: None,
+        mcp_session_hash: None,
     };
     let args = || json!({}).as_object().cloned();
     c.call_with("find", args(), &who("a"), &m("turn-1"));

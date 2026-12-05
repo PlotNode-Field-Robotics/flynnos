@@ -12,13 +12,15 @@
 //!   construction; the producer (the hook in `flynnos-mcp`) also scrubs the
 //!   two free-text fields.
 //! - [`feed`]: the bounded in-memory ring ([`Feed`]), `subscribe` for UI
-//!   clients (an in-process channel per subscriber) and `recent(turn)`.
+//!   clients (an in-process channel per subscriber), `recent(turn)` and
+//!   `timeline(turn)`.
 //! - [`turn`]: how calls are grouped into turns ([`TurnTracker`]); the
 //!   heuristic is documented there.
 //! - [`view`]: pure functions over a slice of events: [`view::reconstruct`]
 //!   (one turn's timeline, for the Flight recorder) and [`view::aggregate`]
 //!   (per-group counts and last-used time, for the Switchboard).
-//! - [`replay`]: the stub for rebuilding a turn from the ledger.
+//! - [`replay`]: the stub for rebuilding a turn from the local activity
+//!   journal (not DISC; issue #101).
 //! - [`group_of`]: the tool-group key from a tool name.
 //!
 //! std only, no unsafe code, no I/O.
@@ -33,6 +35,7 @@ pub mod view;
 
 pub use event::{CallId, Event, Kind, PlannedOp, TurnId};
 pub use feed::{Active, CallStart, Feed, FeedConfig, FeedStats, Subscription};
+pub use turn::DEFAULT_IDLE_GAP_MS;
 pub use turn::{TurnConfig, TurnTracker};
 
 /// The tool-group key of a tool name, when the name carries one:

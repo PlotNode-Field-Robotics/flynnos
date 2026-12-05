@@ -75,12 +75,21 @@ where
     S::Error: std::fmt::Debug,
 {
     pub fn new(tron: Arc<flynnos_tron::Tron<S>>, cfg: Config) -> Self {
+        Self::with_activity(tron, cfg, lightcycle::FeedConfig::default())
+    }
+
+    /// [`Core::new`] with LIGHTCYCLE settings (ring size, idle gap, ...).
+    pub fn with_activity(
+        tron: Arc<flynnos_tron::Tron<S>>,
+        cfg: Config,
+        activity: lightcycle::FeedConfig,
+    ) -> Self {
         Core {
             store: tron.reader(),
             tron,
             cfg,
             catalog: tools::catalog(),
-            activity: Arc::new(lightcycle::Feed::default()),
+            activity: Arc::new(lightcycle::Feed::new(activity)),
         }
     }
 

@@ -2,7 +2,7 @@
 //! views. Synthetic data only.
 
 use lightcycle::event::{MAX_NAME, MAX_PLANNED_OPS, MAX_TEXT};
-use lightcycle::replay::{NoLedgerReplay, Replay, ReplayError};
+use lightcycle::replay::{NoActivityJournal, Replay, ReplayError};
 use lightcycle::view::{CallState, aggregate, reconstruct};
 use lightcycle::{CallStart, Event, Feed, FeedConfig, Kind, PlannedOp, TurnConfig, TurnId};
 use std::sync::Arc;
@@ -29,6 +29,10 @@ fn start<'a>(
         group,
         tool,
     })
+}
+
+fn plain(v: Vec<Arc<Event>>) -> Vec<Event> {
+    v.into_iter().map(|e| Event::clone(&e)).collect()
 }
 
 fn kinds(evs: &[Event]) -> Vec<&'static str> {
@@ -86,7 +90,7 @@ fn a_plan_and_apply_turn_is_recorded_in_order_and_reconstructed() {
     // seq is gap-free and the subscriber saw exactly the ring, in order
     let seqs: Vec<u64> = evs.iter().map(|e| e.seq).collect();
     assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
-    assert_eq!(sub.drain(), evs);
+    assert_eq!(plain(sub.drain()), evs);
 
     let t = reconstruct(&evs, turn);
     assert_eq!(t.calls.len(), 3);
@@ -152,7 +156,7 @@ fn concurrent_calls_keep_one_order_and_every_call_ends_once() {
     let evs = f.snapshot();
     assert_eq!(evs.len(), 8 * 25 * 2);
     assert!(evs.windows(2).all(|w| w[0].seq + 1 == w[1].seq));
-    assert_eq!(sub.drain(), evs);
+    assert_eq!(plain(sub.drain()), evs);
     // every start has exactly one terminal event after it
     let mut open = std::collections::BTreeMap::new();
     for e in &evs {
@@ -325,6 +329,7 @@ fn a_slow_subscriber_lags_instead_of_blocking_and_a_dropped_one_is_removed() {
     for _ in 0..5 {
         start(&f, "s", "items", "get").finished(String::new(), 0, false);
     }
+    assert!(!slow.is_closed());
     assert_eq!(slow.drain().len(), 2);
     assert_eq!(slow.lagged(), 8);
     assert_eq!(f.stats().subscribers, 1);
@@ -333,6 +338,7 @@ fn a_slow_subscriber_lags_instead_of_blocking_and_a_dropped_one_is_removed() {
     let _c = f.subscribe();
     assert_eq!(f.stats().subscribers, 2);
     start(&f, "s", "items", "get").finished(String::new(), 0, false);
+    assert!(slow.is_closed(), "the cap closed the oldest subscriber");
     assert!(slow.recv_timeout(Duration::from_millis(1)).is_none());
 }
 
@@ -367,7 +373,76 @@ fn explicit_turn_keys_group_calls_across_gaps() {
 #[test]
 fn ledger_replay_is_a_stub_for_now() {
     assert_eq!(
-        NoLedgerReplay.replay_turn(TurnId(1)),
+        NoActivityJournal.replay_turn(TurnId::new(0, 1)),
         Err(ReplayError::Unsupported)
     );
+}
+
+#[test]
+fn a_turn_whose_earlier_calls_were_cut_out_whole_is_partial() {
+    let (f, _) = manual(FeedConfig::new(4, TurnConfig::default()));
+    let a = start(&f, "s", "items", "find");
+    let turn = a.turn_id();
+    a.finished("rows 1".into(), 1, false);
+    for _ in 0..2 {
+        start(&f, "s", "items", "get").finished(String::new(), 0, false);
+    }
+    // the first call (seq 1 and 2) is gone; every call left is whole
+    let evs = f.recent(turn);
+    assert_eq!(evs.first().map(|e| e.seq), Some(3));
+    assert!(
+        !reconstruct(&evs, turn).partial,
+        "a slice alone cannot tell"
+    );
+    assert_eq!(f.turn_first_seq(turn), Some(1));
+    let t = f.timeline(turn);
+    assert!(t.partial);
+    assert_eq!((t.calls.len(), t.ok), (2, 2));
+    // a turn still whole in the ring is not partial
+    let (g, _) = manual(FeedConfig::default());
+    let b = start(&g, "s", "items", "find");
+    let turn = b.turn_id();
+    b.finished(String::new(), 0, false);
+    assert!(!g.timeline(turn).partial);
+}
+
+#[test]
+fn ids_carry_the_boot_epoch_so_restarts_never_collide() {
+    let one = Feed::default();
+    let two = Feed::default();
+    assert_ne!(one.epoch(), two.epoch());
+    let a = one.start(CallStart {
+        session: "s",
+        explicit_turn: None,
+        server: "f",
+        group: "g",
+        tool: "t",
+    });
+    let b = two.start(CallStart {
+        session: "s",
+        explicit_turn: None,
+        server: "f",
+        group: "g",
+        tool: "t",
+    });
+    assert_eq!((a.call_id().n, b.call_id().n), (1, 1));
+    assert_ne!(a.call_id(), b.call_id());
+    assert_ne!(a.turn_id(), b.turn_id());
+    drop((a, b));
+    let e1 = one.snapshot();
+    assert!(e1.iter().all(|e| e.epoch == one.epoch()));
+    let pinned = Feed::new(FeedConfig {
+        epoch: Some(7),
+        ..Default::default()
+    });
+    assert_eq!(pinned.stats().epoch, 7);
+}
+
+#[test]
+fn a_dropped_feed_closes_its_subscribers() {
+    let f = Feed::default();
+    let sub = f.subscribe();
+    drop(f);
+    assert!(sub.is_closed());
+    assert!(sub.try_recv().is_none());
 }

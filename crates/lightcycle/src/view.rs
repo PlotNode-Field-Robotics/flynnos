@@ -12,6 +12,10 @@
 //! `CallStarted` is no longer in the slice (pushed out of the ring) still
 //! shows in [`reconstruct`], without a start, and marks the timeline
 //! `partial`; [`aggregate`] skips it because it cannot know its group.
+//! A call cut out whole leaves no trace in the slice, so a slice alone
+//! cannot tell; [`reconstruct_with`] takes the seq of the turn's first event
+//! (the feed remembers it, see [`crate::Feed::timeline`]) and marks the
+//! timeline `partial` when the slice starts later.
 
 use crate::event::{CallId, Event, Kind, PlannedOp, TurnId};
 use std::collections::BTreeMap;
@@ -79,8 +83,20 @@ fn sorted(events: &[Event], keep: impl Fn(&Event) -> bool) -> Vec<&Event> {
     v
 }
 
-/// One turn's timeline from any slice of events.
+/// One turn's timeline from any slice of events. Cannot see calls cut out
+/// whole; use [`reconstruct_with`] when the turn's first seq is known.
 pub fn reconstruct(events: &[Event], turn: TurnId) -> TurnTimeline {
+    reconstruct_with(events, turn, None)
+}
+
+/// [`reconstruct`], also marking the timeline `partial` when the slice's
+/// first event of the turn comes after `turn_first_seq` (the seq of the
+/// turn's very first event).
+pub fn reconstruct_with(
+    events: &[Event],
+    turn: TurnId,
+    turn_first_seq: Option<u64>,
+) -> TurnTimeline {
     let evs = sorted(events, |e| e.turn_id == turn);
     let mut t = TurnTimeline {
         turn,
@@ -173,6 +189,11 @@ pub fn reconstruct(events: &[Event], turn: TurnId) -> TurnTimeline {
                 });
             }
         }
+    }
+    if let Some(first) = turn_first_seq
+        && evs.first().is_none_or(|e| e.seq > first)
+    {
+        t.partial = true;
     }
     for c in &t.calls {
         if c.start_ms.is_none() {
