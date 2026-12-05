@@ -10,6 +10,7 @@
 //! per-agent authentication; the optional bearer token only gates the server
 //! as a whole.
 
+pub mod cli;
 pub mod core;
 pub mod interim;
 pub mod reads;

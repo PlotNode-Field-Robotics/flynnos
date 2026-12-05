@@ -8,9 +8,10 @@ exclude_re = [
     # SHA-256 `ch` = (x & y) ^ (!x & z): the two terms never have a bit in
     # common, so ^ and | give the same result.
     'replace \^ with \| in ch$',
-    # `maj` = (x&y) ^ (x&z) ^ (y&z): per bit it is 1 when two or three inputs
-    # are 1, and the xor of the three terms is 1 in exactly those cases, so
-    # ^ and | agree.
+    # `maj` = (x & y) ^ (x & z) ^ (y & z). `^` binds tighter than `|` in Rust,
+    # so replacing one `^` with `|` gives a | (b ^ c) or (a ^ b) | c, and both
+    # still equal the majority function (the three terms are never all 1 at
+    # once, and two 1s are the same under ^ and |).
     'replace \^ with \| in maj$',
     # Header flags: FLAG_BASIS, FLAG_CREDENTIAL and FLAG_CLAMPED are distinct
     # single bits, so combining them with | or ^ is the same (the mask in
