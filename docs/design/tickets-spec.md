@@ -369,8 +369,8 @@ Each is one PR with its own tests, sized for one agent. `∥` = can run in paral
 - **WP-12 switch to `mws-engine`.** After the engine ships `plan` and `invoke_safe`: move `plan`/`apply` and the fused writers onto it through `flynnos-mws`, delete `interim.rs`, add `undo`. *Accept:* the whole MCP test suite passes unchanged on the engine; idempotency survives a restart.
 
 **Wave T: the tickets view (F-020, F-021)** — engine pieces first (∥), then the UI in order T-1 … T-5.
-- **Interim undo** (§8.2.3), **per-field re-plan** (§2), **answer clears waiting** (§8.2.1), **owner release without token** (§8.2.2), **reason + last setter** (§2; KR-001 lands with K-2), **seen marker storage** (§11.4).
-- **T-1** list + full ticket + kind editors · **T-2** lanes + moves (§11.1–11.2) · **T-3** quick capture + question panel (§11.3) · **T-4** search, saved views, bulk (§11.5) · **T-5** since-you-looked + clash banner (§11.4, §11.6).
+- **Interim undo** (§8.2.3, #109), **per-field re-plan** (§2, #110), **answer clears waiting** (§8.2.1, #111), **owner release without token** (§8.2.2, #112), **reason + last setter** (§2, #113; KR-001 lands with K-2, PR #106), **seen marker storage** (§11.4, #114).
+- **T-1** (#115) list + full ticket + kind editors · **T-2** (#116) lanes + moves (§11.1–11.2) · **T-3** (#117) quick capture + question panel (§11.3) · **T-4** (#118) search, saved views, bulk (§11.5) · **T-5** (#119) since-you-looked + clash banner (§11.4, §11.6).
 
 **After the UI discussion (#36):** `show` and the web view.
 
