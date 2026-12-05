@@ -19,6 +19,7 @@ This repository is the OS itself. It is a normal Rust workspace with normal CI.
 | [`disc-sha256`](crates/disc-sha256) | The SHA-256 that DISC ships with (FIPS 180-4). No dependencies, no `std`. |
 | [`disc-store-file`](crates/disc-store-file) | Storage behind the `Store` trait: an in-memory store and an append-only segment file with torn-tail recovery and a configurable fsync policy (every batch, batched, manual). `std` only. Also holds the `soak` example used by background testing. |
 | [`disc-bench`](crates/disc-bench) | Criterion benchmarks for DISC, dev only (keeps criterion out of `disc`). Run by `.github/workflows/bench.yml` on a schedule, never blocking. |
+| [`flynnos-junk`](crates/flynnos-junk) | A generator of malformed and adversarial ledger exports and segment files, for fuzz seeds and the Smoke Runner bots. std only. |
 | [`trail`](crates/trail) | The event log read through upcasters (old payload versions are upgraded on read), plus a projection fold and a "rebuild from empty equals incremental" check. |
 | [`flynnos-platform`](crates/flynnos-platform) | Everything that differs between macOS and Linux, in one small crate: data/config/log directories per OS (with overrides), launchd and systemd service install/uninstall/status, the single-instance lock on the data dir, clean shutdown on signals. One dependency (`signal-hook`). |
 | [`flynnosd`](crates/flynnosd) | The service binary: TOML config, opens the DISC file store in the data dir, health endpoint, structured logs, and `install`, `uninstall`, `run`, `status`, `export`, `import`. Dependencies: `toml` (config parser) and `flynnos-platform`. |
@@ -73,7 +74,62 @@ Background testing that never blocks a pull request:
 - `nightly`: mutation testing with cargo-mutants and the Kani proof harnesses
   in `crates/disc/kani/`. See `.github/workflows/nightly.yml`.
 
+- `fuzz`: cargo-fuzz targets for DISC decoding, replay and the file store's
+  torn-tail recovery. See [Fuzzing](#fuzzing).
+
 A failing background job opens or updates an issue labelled `nightly`.
+
+## Fuzzing
+
+The cargo-fuzz targets live in `fuzz/`, a separate Cargo workspace on a pinned
+nightly compiler (its own `rust-toolchain.toml`), so the normal build, CI and
+`cargo deny` never see it.
+
+| Target | What it checks |
+|---|---|
+| `header_decode` | `Header::decode` and `Record::decode` on raw bytes and on headers built field by field: nothing panics, and whatever decodes encodes back to the same bytes. |
+| `decode_replay` | `decode_all`, then `replay` and `verify_chain`: they agree with each other and with the records. Seeded from `flynnos-junk`. |
+| `verify_chain` | Structure-aware: histories built with the real `append` always verify and round-trip; a tampered record, a dropped, swapped or duplicated record never verifies. |
+| `store_torn_tail` | `FileStore::open` on raw segment bytes and on real store files that were cut and bit-flipped: `Refuse` leaves the file alone, `TruncateTornTail` leaves a file that opens cleanly with the same records, and a pure cut keeps exactly the whole batches before it. |
+
+Run one locally (needs `cargo install cargo-fuzz`; rustup fetches the pinned nightly):
+
+```sh
+cd fuzz
+cargo fuzz run verify_chain -- -max_total_time=60
+```
+
+`.github/workflows/fuzz.yml` runs every target nightly and on dispatch (the
+`seconds` input sets the time cap per target, default 600) on free runners. The
+corpus is kept in the Actions cache between runs. A crash uploads its input as the
+artifact `fuzz-crash-<target>`, fails that job, and opens or updates the issue
+"nightly: fuzz crash" (label `nightly`; only the `report` job has `issues: write`).
+It is never a required check. To reproduce: download the artifact, then
+`cd fuzz && cargo fuzz run <target> <crash-file>`.
+
+### Junk data for the Smoke Runner bots
+
+`flynnos-junk` writes files that are wrong in one named way. Every kind starts
+from a valid history built with the real kernel, so the damage is the only
+problem; the same arguments always write the same bytes.
+
+```sh
+cargo run -q -p flynnos-junk -- list                       # every kind
+cargo run -q -p flynnos-junk -- ledger all --count 5 --out /tmp/junk   # ledger exports (.disc)
+cargo run -q -p flynnos-junk -- store any --count 50 --seed 7 --out /tmp/junk   # segment files (.seg)
+cargo run -q -p flynnos-junk -- store torn-mid-body --out /tmp/junk
+```
+
+- `ledger` files are what `disc::decode_all` reads. Feed them to anything that
+  imports an export, then `verify_chain`.
+- `store` files are what `FileStore::open` opens; open each with both
+  `Recovery::Refuse` and `Recovery::TruncateTornTail`.
+- `KIND` is a name from `list`, `all` (every kind, `--count` files each) or `any`
+  (`--count` files of random kinds). Files are named
+  `<target>-<kind>-<seed>-<n>.<ext>` and each path is printed.
+- A bot should treat a panic, a hang, an out-of-memory kill, a refusal reported as
+  success, or a file that opens and then fails to read as a finding, and report
+  it as an issue with the file's name, so the same bytes can be written again.
 
 ## Stages
 
