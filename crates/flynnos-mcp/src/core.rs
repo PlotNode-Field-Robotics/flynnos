@@ -295,8 +295,8 @@ where
                 .unwrap_or(Value::Null),
         );
         let table = self.store.schema().link_table();
-        let gone = v.dangling();
-        let is_gone = |no: u64| gone.iter().any(|d| d.no == no);
+        // judged per link, so a read of one item does not scan every link
+        let is_gone = |no: u64| v.links.get(no).is_some_and(|r| v.link_dangles(r));
         let out_links: Vec<Value> = v
             .links_out(it.id)
             .into_iter()

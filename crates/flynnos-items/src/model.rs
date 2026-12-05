@@ -493,6 +493,15 @@ impl View {
         ref_of_id(id).map_or_else(Vec::new, |r| self.links.out_of(&r))
     }
 
+    /// Does this link have an end that was voided or never existed?
+    pub fn link_dangles(&self, r: &LinkRecord) -> bool {
+        use flynnos_links::{Existence, Resolve};
+        let res = ViewResolver(self);
+        [&r.from, &r.to]
+            .into_iter()
+            .any(|e| matches!(res.resolve(e), Existence::Voided | Existence::Missing))
+    }
+
     /// Live links with an end that was voided: each stays stored and is
     /// listed here until someone unlinks it or reopens the item.
     pub fn dangling(&self) -> Vec<flynnos_links::Dangling> {
@@ -584,7 +593,16 @@ impl Projection for ItemsProjection {
                     kind: kind.clone(),
                     fields: fields.clone(),
                     parent: *parent,
-                    links: links.clone(),
+                    links: {
+                        // an old ledger may repeat a link; the read model holds each once
+                        let mut seen: Vec<Link> = Vec::new();
+                        for l in links {
+                            if !seen.contains(l) {
+                                seen.push(l.clone());
+                            }
+                        }
+                        seen
+                    },
                     closed: None,
                     voided: false,
                     version: 1,
@@ -611,6 +629,9 @@ impl Projection for ItemsProjection {
                 if let (Some(from), false) = (ref_of_id(id), links.is_empty()) {
                     for l in links {
                         if let Some(to) = ref_of_id(l.to) {
+                            if v.links.find(&from, &l.ty, &to).is_some() {
+                                continue;
+                            }
                             let no = next_lk(&v.next_num);
                             let body = LinkBody {
                                 ty: l.ty.clone(),
@@ -792,7 +813,14 @@ impl Projection for ItemsProjection {
                             v.bad.push(e.seq);
                             return;
                         };
-                        if let Some(tid) = id_of_ref(&to) {
+                        let mut return_dup = false;
+                        // a repeat of a link that is already live adds nothing
+                        if v.links.find(&from, &link.ty, &to).is_some() {
+                            return_dup = true;
+                        }
+                        if return_dup {
+                            // keep the version bump and history below
+                        } else if let Some(tid) = id_of_ref(&to) {
                             it.links.push(Link {
                                 ty: link.ty.clone(),
                                 to: tid,
@@ -802,17 +830,19 @@ impl Projection for ItemsProjection {
                                 .or_default()
                                 .insert((link.ty.clone(), id));
                         }
-                        let no = next_lk(&v.next_num);
-                        add_link_record(
-                            &mut v.links,
-                            &mut v.next_num,
-                            no,
-                            from,
-                            to,
-                            link,
-                            &m,
-                            e.seq,
-                        );
+                        if !return_dup {
+                            let no = next_lk(&v.next_num);
+                            add_link_record(
+                                &mut v.links,
+                                &mut v.next_num,
+                                no,
+                                from,
+                                to,
+                                link,
+                                &m,
+                                e.seq,
+                            );
+                        }
                     }
                     Event::LinkRemoved { link } => {
                         if let (Some(from), Ok(to)) = (ref_of_id(id), Ref::parse(&link.to)) {
@@ -822,7 +852,7 @@ impl Projection for ItemsProjection {
                                     s.remove(&(link.ty.clone(), id));
                                 }
                             }
-                            if let Some(no) = v.links.find(&from, &link.ty, &to).map(|r| r.no) {
+                            while let Some(no) = v.links.find(&from, &link.ty, &to).map(|r| r.no) {
                                 v.links.remove(
                                     no,
                                     Removal {

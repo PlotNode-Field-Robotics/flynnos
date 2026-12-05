@@ -662,3 +662,106 @@ fn the_rules_table_and_namespaces_come_from_the_registry() {
     );
     assert_eq!(ns.plugin_of("PJ"), Some("projects"));
 }
+
+#[test]
+fn an_old_ledger_that_repeats_a_link_replays_with_the_index_and_the_item_agreeing() {
+    let mut store = MemStore::new();
+    let mut state = disc::load(&store, &Sha256Digest).unwrap();
+    let meta = json!({"rc":1,"t":7,"agent":"old","session":"s"});
+    let mk = |kind: u16, sv: u16, stream: u64, sver: u32, mut body: Value| {
+        body["m"] = meta.clone();
+        Draft {
+            kind,
+            sv,
+            stream,
+            sver,
+            label: LABEL_AI_GUESS,
+            credential: false,
+            basis: None,
+            payload: serde_json::to_vec(&body).unwrap(),
+        }
+    };
+    let created = |links: Value| json!({"e":"created","kind":"task","prefix":"FT","fields":{"title":"t","description":"d"},"parent":null,"links":links});
+    let add = json!({"e":"link_added","link":{"ty":"blocks","to":2}});
+    let drafts = vec![
+        mk(16, 2, 1, 1, created(json!([]))),
+        // FT-2 repeats an inline link, and FT-3 links twice by event
+        mk(
+            16,
+            2,
+            2,
+            1,
+            created(json!([{"ty":"relates","to":1},{"ty":"relates","to":1}])),
+        ),
+        mk(16, 2, 3, 1, created(json!([]))),
+        mk(19, 1, 1, 2, add.clone()),
+        mk(19, 1, 1, 3, add),
+        mk(
+            20,
+            1,
+            1,
+            4,
+            json!({"e":"link_removed","link":{"ty":"blocks","to":2}}),
+        ),
+    ];
+    let ctx = Ctx {
+        t_src: 0,
+        tsrc: 1,
+        ceiling: LABEL_AI_GUESS,
+        rules: [0; 32],
+        steps: drafts.len() as u8,
+        signer: 0,
+    };
+    disc::append_in_place(&mut state, &drafts, &ctx, &Sha256Digest).unwrap();
+    disc::persist_new(&mut store, &state).unwrap();
+    let s = ItemStore::open(
+        store,
+        Arc::new(TestSchema::default()),
+        Arc::new(ManualClock::new(9)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    s.read(|v, _| {
+        // the blocks link was added twice and removed once: it is gone, in the
+        // index and on the item, and nothing is left in the inbound set
+        assert_eq!(v.links.live().filter(|r| r.ty == "blocks").count(), 0);
+        assert!(v.items[&1].links.is_empty());
+        assert!(v.backlinks(2).is_empty());
+        assert!(v.inbound.get(&2).is_none_or(|s| s.is_empty()));
+        // the repeated inline relates link is one record and one entry
+        assert_eq!(v.links.live().filter(|r| r.ty == "relates").count(), 1);
+        assert_eq!(v.items[&2].links.len(), 1);
+        for it in v.items.values() {
+            let from = flynnos_items::model::ref_of_id(it.id).unwrap();
+            assert_eq!(it.links.len(), v.links.out_of(&from).len());
+        }
+    });
+}
+
+#[test]
+fn the_old_unlink_form_needs_no_version_and_stored_ends_are_hardened() {
+    let s = mem();
+    world(&s);
+    run(
+        &s,
+        json!([{"op":"link","from":"FT-1","type":"blocks","to":"FT-2"}]),
+    );
+    run(
+        &s,
+        json!([{"op":"unlink","id":"FT-1","type":"blocks","to":"FT-2"}]),
+    );
+    s.read(|v, _| assert_eq!(v.links.live().count(), 0));
+    for bad in [
+        json!({"op":"link","from":"FT-1","type":"references","to":"url:javascript:alert(1)"}),
+        json!({"op":"link","from":"FT-1","type":"references","to":"gh:a/../b#1"}),
+        json!({"op":"link","from":"FT-1","type":"references","to":"url:https://x.y","anchor":{"quote":"q".repeat(501)}}),
+    ] {
+        let r = refused(&s, json!([bad]));
+        assert_eq!(r.problems[0].code, "invalid_argument", "{r:?}");
+    }
+    let r = refused(
+        &s,
+        json!([{"op":"link","from":"FT-1","type":"attachment","to":format!("blob:sha256:{}","0".repeat(64)),"meta":{"filename":"../x"}}]),
+    );
+    assert!(!r.problems.is_empty());
+}

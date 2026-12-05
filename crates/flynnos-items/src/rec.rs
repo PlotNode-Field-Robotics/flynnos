@@ -305,19 +305,24 @@ impl<'a> LkBatch<'a> {
     }
 
     /// Is `from --ty--> to` live (before the batch, or added by it)?
-    fn exists(&self, from: &Ref, ty: &str, to: &Ref) -> bool {
-        let (f, t) = (from.to_string(), to.to_string());
-        if let Some(r) = self.view.links.find(from, ty, to)
-            && !self.removed.contains_key(&r.no)
-        {
-            return true;
-        }
-        self.added.iter().any(|(no, b)| {
-            !self.removed.contains_key(no)
-                && b.ty == ty
-                && b.from.as_deref() == Some(f.as_str())
-                && b.to == t
-        })
+    fn exists(&self, from: &Ref, ty: &str, to: &Ref, symmetric: bool) -> bool {
+        let one = |from: &Ref, to: &Ref| {
+            let (f, t) = (from.to_string(), to.to_string());
+            if let Some(r) = self.view.links.find(from, ty, to)
+                && !self.removed.contains_key(&r.no)
+            {
+                return true;
+            }
+            self.added.iter().any(|(no, b)| {
+                !self.removed.contains_key(no)
+                    && b.ty == ty
+                    && b.from.as_deref() == Some(f.as_str())
+                    && b.to == t
+            })
+        };
+        // a symmetric link may sit in either order (older records were not
+        // put in order)
+        one(from, to) || (symmetric && one(to, from))
     }
 
     fn add(
@@ -330,11 +335,12 @@ impl<'a> LkBatch<'a> {
         extra: &LinkExtra,
     ) -> Result<(), String> {
         let from = from.ok_or("a link starts at an item")?;
+        let symmetric = table.get(ty).is_some_and(|r| r.symmetric);
         let (from, to) = match table.get(ty) {
             Some(r) => r.canonical_ends(from, to),
             None => (from, to),
         };
-        if self.exists(&from, ty, &to) {
+        if self.exists(&from, ty, &to, symmetric) {
             // already linked: writing it again would only duplicate it
             return Ok(());
         }

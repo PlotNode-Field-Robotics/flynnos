@@ -44,8 +44,18 @@ impl Ref {
             if rest.is_empty() || rest.len() > MAX_URL {
                 return Err(bad("a url is 1 to 2000 characters"));
             }
-            if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return Err(bad("a url has no spaces or control characters"));
+            if !(rest.starts_with("https://") || rest.starts_with("http://")) {
+                return Err(bad("a url starts with http:// or https://"));
+            }
+            if rest.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '<' | '>' | '"' | '\'' | '`')
+                    || is_invisible_format(c)
+            }) {
+                return Err(bad(
+                    "a url has no spaces, control or invisible characters, or any of < > \" ' `",
+                ));
             }
             return Ok(Ref::Url(rest.to_owned()));
         }
@@ -60,7 +70,11 @@ impl Ref {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
             };
             let parts: Vec<&str> = repo.split('/').collect();
-            if parts.len() != 2 || !ok_part(parts[0]) || !ok_part(parts[1]) {
+            if parts.len() != 2
+                || !ok_part(parts[0])
+                || !ok_part(parts[1])
+                || parts.iter().any(|p| *p == "." || *p == "..")
+            {
                 return Err(bad("use gh:owner/repo#number"));
             }
             let n = parse_num(n).ok_or_else(|| bad("the number after # is a positive integer"))?;
@@ -110,6 +124,12 @@ impl Ref {
     pub fn is_item(&self) -> bool {
         matches!(self, Ref::Item { .. })
     }
+}
+
+/// Format characters that are invisible or reorder text (bidi controls, zero
+/// width, soft hyphen, BOM): not allowed in a stored url.
+pub fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
 }
 
 fn parse_num(n: &str) -> Option<u64> {

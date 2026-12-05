@@ -130,6 +130,20 @@ where
         // records themselves against the live edges, here under the lock.
         // `Conflict` has no reason field, so the target says what happened and
         // there is no current version to echo.
+        // A link's far end may have been voided since the plan: a new link to
+        // a hidden item would be dangling from the start.
+        for r in recs {
+            if let WriteRec::Link { to, extra, .. } = r
+                && extra.to_ext.is_none()
+                && view.items.get(to).is_some_and(|i| i.voided)
+            {
+                return Err(JournalError::Conflict {
+                    target: format!("{} (voided)", name_of(*to)),
+                    current: None,
+                    changed_by: None,
+                });
+            }
+        }
         check_acyclic(&**self.store.schema(), view, recs).map_err(|c| JournalError::Conflict {
             target: format!("{} (cycle via {})", name_of(c.item), c.edge),
             current: None,

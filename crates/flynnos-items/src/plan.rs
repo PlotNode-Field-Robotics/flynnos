@@ -74,7 +74,8 @@ pub enum Op {
     },
     Unlink {
         id: u64,
-        expected: u32,
+        /// accepted and ignored: a link record has no version of its own
+        expected: Option<u32>,
         ty: String,
         to: u64,
     },
@@ -519,7 +520,10 @@ impl<'a> Parser<'a> {
                     .and_then(Value::as_str)
                     .filter(|q| !q.is_empty());
                 let only = |allowed: &[&str]| m.keys().all(|k| allowed.contains(&k.as_str()));
-                let text = |k: &str| m.get(k).is_none_or(Value::is_string);
+                let text = |k: &str| {
+                    m.get(k)
+                        .is_none_or(|v| v.as_str().is_some_and(|t| t.chars().count() <= 500))
+                };
                 (page.is_some() && m.len() == 1)
                     || (quote.is_some()
                         && only(&["quote", "prefix", "suffix"])
@@ -542,7 +546,15 @@ impl<'a> Parser<'a> {
             let ok = m.as_object().is_some_and(|m| {
                 m.keys().all(|k| k == "filename" || k == "caption")
                     && m.get("filename").is_some_and(Value::is_string)
-                    && m.get("caption").is_none_or(Value::is_string)
+                    && m.get("filename").and_then(Value::as_str).is_some_and(|f| {
+                        !f.is_empty()
+                            && !f.contains(['/', '\\'])
+                            && !f.chars().any(|c| c.is_control())
+                            && f != "."
+                            && f != ".."
+                    })
+                    && m.get("caption")
+                        .is_none_or(|c| c.as_str().is_some_and(|t| t.chars().count() <= 500))
             });
             if ok {
                 x.meta = Some(m.clone());
@@ -1001,10 +1013,10 @@ impl<'a> Parser<'a> {
                             }
                         }
                         let id = self.id_of(o, "id", path);
-                        let expected = self.expected_of(o, path, true);
+                        let expected = self.expected_of(o, path, false);
                         let to = self.id_of(o, "to", path);
-                        match (id, expected, to, ty) {
-                            (Some(id), Some(expected), Some(to), Some(ty)) => Op::Unlink {
+                        match (id, to, ty) {
+                            (Some(id), Some(to), Some(ty)) => Op::Unlink {
                                 id,
                                 expected,
                                 ty,
@@ -2723,10 +2735,25 @@ impl<'a> Sim<'a> {
         }
         if ext.is_none() {
             if let (Tgt::Item(fid), Tgt::Item(tid)) = (f, t) {
-                self.cur.get_mut(&fid).unwrap().links.push(Link {
-                    ty: ty.to_owned(),
-                    to: tid,
-                });
+                // a symmetric link is stored on the lower end: that end gets
+                // the record, so that end's claim gates it and its snapshot
+                // changes
+                let (src, dst) =
+                    if self.table.get(ty).is_some_and(|r| r.symmetric) && to_ref < from_ref {
+                        (tid, fid)
+                    } else {
+                        (fid, tid)
+                    };
+                if src != fid && !self.gate(src, path) {
+                    return;
+                }
+                let _ = self.state(src);
+                if let Some(s) = self.cur.get_mut(&src) {
+                    s.links.push(Link {
+                        ty: ty.to_owned(),
+                        to: dst,
+                    });
+                }
             } else if let Tgt::New(ni) = f {
                 self.new[ni].links.push((ty.to_owned(), t));
             }
@@ -2757,9 +2784,10 @@ impl<'a> Sim<'a> {
         self.preview.push(row);
     }
 
-    fn unlink(&mut self, i: usize, path: &str, id: u64, expected: u32, ty: &str, to: u64) {
+    fn unlink(&mut self, i: usize, path: &str, id: u64, _expected: Option<u32>, ty: &str, to: u64) {
         self.add_count("unlink");
-        if !self.target(id, expected, path, vec!["/links".into()], false) {
+        // links are immutable records: there is no version to compare
+        if !self.target_free(id, path, false) {
             return;
         }
         let symmetric = self.table.get(ty).is_some_and(|r| r.symmetric);
@@ -2784,6 +2812,10 @@ impl<'a> Sim<'a> {
             return;
         }
         let (src, dst) = if reversed { (to, id) } else { (id, to) };
+        // the record sits on `src`: that end's claim gates it too
+        if reversed && self.view.items.contains_key(&src) && !self.gate(src, path) {
+            return;
+        }
         let _ = self.state(src);
         if let Some(s) = self.cur.get_mut(&src) {
             s.links.retain(|l| !(l.ty == ty && l.to == dst));
@@ -3091,7 +3123,11 @@ fn bulk_rows(schema: &dyn Schema, ops: &[SrcOp]) -> Vec<Value> {
         let (id, ver) = match &so.op {
             Op::Update { id, expected, .. }
             | Op::Move { id, expected, .. }
-            | Op::Unlink { id, expected, .. }
+            | Op::Unlink {
+                id,
+                expected: Some(expected),
+                ..
+            }
             | Op::Close { id, expected, .. }
             | Op::Reopen { id, expected }
             | Op::Void { id, expected } => (*id, Some(*expected)),
