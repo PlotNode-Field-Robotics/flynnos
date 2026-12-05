@@ -1,0 +1,69 @@
+# FlynnOS decisions
+
+New list for the `flynnos` repo, started 2026-12-05. Older decisions in the private design repo are history; only those that shape the code carried over here are restated below.
+
+## F-001 (2026-12-05): normal repo and what carries over
+- FlynnOS is a normal Rust repo: CI on every PR (format, lint, tests on Linux x86, Linux arm64 and macOS, dependency and license check), merge when green, one review per PR.
+- Background testing on free runners never blocks a merge: the virtual ARCADE, mutation testing, proofs, a nightly private-data check, and the Smoke bots.
+- Commits are under Joshua's name, in UTC. No private data on GitHub. Free Actions only. Rust first. The GitHub Project is kept current, and every PR is linked to it.
+- Carried over from the old code: the DISC ledger (envelope header, hash chain, append, replay, Store trait), DISC's SHA-256, the append-only file store, and TRAIL (upcasters and projections).
+
+## F-002 (2026-12-05): tickets first, AI first
+- Stage 1 is tickets plus the MCP link. Claude does about 99% of ticket work, so the MCP interface is the main product.
+- Design flow: Joshua's wants arrive in batches, then a research round, then a prototype mockup, then his agreement, then the build.
+- Standards to build against: MWS (all writes), MCP 2026-07-28, and, where hardware is driven, Hardware Write Safety 0.1 and Anthropic's Model Hardware Standard.
+
+## F-003 (2026-12-05): one MCP engine with S.A.W.
+FlynnOS and S.A.W. share one write-safety MCP engine. The S.A.W. team is asked to split the generic parts into a shared crate; FlynnOS builds its item store and ticket model on top of it.
+
+## F-004 (2026-12-05): ticket model, round 1
+1. Three optional dates: start (hidden until then), planned, due (hard deadline).
+2. A ticket's kind decides its extra fields and its own statuses; every kind maps its statuses onto shared groups (backlog, todo, active, waiting, done, canceled).
+3. Assets as their own items: agreed in principle, design being worked through (tickets.md 4.6).
+4. Recurring tickets: due by calendar rule, time since last done, or a meter (miles, hours), whichever first; the next copy opens when the last one closes.
+5. An epic is a ticket of kind epic, with children under it through a parent link. A project is its own, larger item that holds many epics and tickets, finishes, and will get more features later.
+6. Subject only; no separate name field. Category is a dropdown, shape to be settled.
+
+## F-005 (2026-12-05): private-data report goes to the private repo
+The nightly private-data check posts only a count publicly. The detailed report (places) is filed as an issue in the private design repo, PlotNode-Field-Robotics/everything-app.
+
+## F-006 (2026-12-05): Projects is its own plugin
+Projects is a separate plugin, not part of tickets. It is an AI-first visual playground: flow charts, design layouts, roadmaps, brainstorming, design notes linked to parts of a project (3D prints, plugin designs, circuit boards for S.A.W. or TABLE, ESP32/Pi breadboard wiring). Claude must be able to do anything in it that Joshua can. Tickets and epics link to a project through the shared link model. Amends F-004 #5: the project is a Projects-plugin item, not a ticket-plugin item. Design to follow after research.
+
+## F-007 (2026-12-05): agent identity is self-asserted until stage 2
+The MCP server takes the agent name from the client, either the `--agent` flag or a header. This is accepted while the server listens only on loopback (stage 1, on the Mac).
+
+Two weaknesses follow, both accepted for now:
+- Anyone holding the shared HTTP token can act as another agent and release that agent's claims.
+- Anyone who also knows another agent's claim key can replay it to get that agent's claim token.
+
+Per-agent authentication is required before any listener opens to the LAN (stage 2, ARCADE).
+
+## F-008 (2026-12-05): assets
+- The name is "asset". Assets are first-class FlynnOS items with IDs, types, nesting, details, append-only meter readings, lifecycle, and links (tickets.md 4.6).
+- The rule for what becomes an asset is agreed, explicitly including phones, cameras (Ring), generators (Honda, Champion), the fridge and freezers. These carry manuals and may have sensors.
+- Where an asset is: a location on the asset, chosen from a list of places (Kitchen, Garage, ...). See tickets.md 4.6.
+- Claude suggests assets but never creates one quietly. Imports (Home Assistant, Eero, Victron/Solar Assistant) all arrive unconfirmed. Claude does a first pass and confirms what it can, each with a confidence score. Joshua approves the rest.
+- FlynnOS's own hardware is tracked as assets from day one.
+- Later: readings pushed by the devices themselves (issue filed), for example ESP32 LoRa units in the vehicles.
+
+## F-009 (2026-12-05): Projects plugin, round 1
+1. Boards are stored as JSON Canvas (the open format Obsidian uses), with FlynnOS extensions.
+2. No tldraw, because of its license. FlynnOS builds its own canvas; Excalidraw may come later for freehand sketches.
+3. Boards change through DISC plan/apply, with no CRDT for now (Loro is the option later).
+4. Heavy design tools (KiCad, OCCT-based CAD) run only as optional helpers, on the Mac or on demand, never always-on on the CM4.
+5. Tools are loaded per project, on demand. The MCP server and Claude suggest the tools that fit the project at hand (for example WireViz/Wokwi for an ESP32 wiring job, build123d/OpenSCAD for a 3D print, KiCad/atopile for a board). Cloud helpers (Wokwi simulation, Zoo text-to-CAD) are opt-in.
+
+## F-010 (2026-12-05): asset location from radio
+Asset location can also come from radio: ESP32 devices, LoRa, Meshtastic and BLE signals. Location readings record where the reading came from (receiver, signal strength, GPS where available), like any other reading. A design for which receivers and decoders to use comes with stage 6 and 8 research.
+
+## F-011 (2026-12-05): ideas, batch everything, where tickets are reachable
+1. **Ideas** are a simple ticket kind, `idea`: subject, a short body, the three dates, tags, what sparked it, and links. Capturing one must be the fastest action in the system.
+2. **Every agent turn is batch and atomic, not just writes.** Every MCP tool where it makes sense takes any number of targets: reads, history, comments, claims, releases, edits, closes, tags. All-or-nothing writes go through plan/apply, as today. Reads come back in one call with a budget. This applies to every FlynnOS plugin's MCP tools.
+   - Gap found in the current server: `history` and `comment` take one item, `release` takes one claim, and `find` takes one query. These get batch forms.
+3. **Reach:**
+   - basic ticket functions on Joshua's iPhone 15 Pro, quick idea capture first;
+   - the full system on the Mac;
+   - a local-only web address reachable from any computer on the home network.
+   Light and dark themes, dark by default; clean, fast, easy to read, with adjustable text size. The look and feel is settled in the FlynnOS-wide UI discussion, which comes next.
+   - Opening it to the LAN needs real per-user and per-agent sign-in first (F-007).
