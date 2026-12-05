@@ -203,3 +203,16 @@ Flynn's words: everything-app `docs/source/2026-12-05-ui-3.md` (16:06). Reviews:
    - Answering a question clears "waiting on Flynn" on the ticket it was about.
    - Flynn can release Claude's claim without the claim token (owner beats claims).
 5. **Undo is built now** on the interim engine, for the operations the tickets view uses. It does not wait for the S.A.W. engine.
+
+## F-022 (2026-12-05): tickets view round 2 approved
+Flynn: "Round 2 approved" (everything-app `docs/source/2026-12-05-ui-3.md`, 16:12). The round-2 screens are in `docs/design/mockups/tickets-view-r1/`:
+- capture and new ticket;
+- answering a question;
+- since you looked, and a clash;
+- field editors, the link picker and search.
+
+The round-1 screens are updated with the review fixes:
+- every ticket sits in a lane: Ideas takes backlog, the Blocked lane becomes Blocked / Waiting with a violet ■, and canceled tickets show dimmed in Done;
+- the key map: `?` keys, `K` GEM page, `space` select, `<` and `>` move a card, `J`/`K` turn viewer pages, `R` releases a claim.
+
+The tickets view can now be built, on top of the UI core (#92).
