@@ -1,0 +1,20 @@
+[package]
+name = "iotower"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "I/O TOWER: the FlynnOS unified log feed (M-2). One in-process bus with sources, levels, x-N dedupe, per-source rate limits, a level floor, pinned errors and bounded retention."
+license.workspace = true
+
+[features]
+default = ["journald", "usb"]
+# The systemd journal as a source: runs `journalctl -f -o json` through an
+# injectable runner and parses its JSON lines.
+journald = ["dep:serde_json"]
+# USB hot-plug as a source: polls /sys/bus/usb/devices and logs the difference.
+usb = []
+
+[dependencies]
+# Only for the journald adapter (journalctl writes one JSON object per line).
+serde_json = { version = "1", optional = true }

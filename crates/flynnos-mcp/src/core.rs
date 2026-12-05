@@ -43,6 +43,10 @@ pub struct Core<S: disc::Store> {
     pub tron: Arc<flynnos_tron::Tron<S>>,
     pub cfg: Config,
     pub catalog: Vec<ToolDef>,
+    /// I/O TOWER, read by logs.tail and logs.summary. Its own bus until the
+    /// server runs inside GRID (gridd, currently flynnosd) and shares that one
+    /// ([`Core::with_logs`]).
+    pub logs: Arc<iotower::LogBus>,
 }
 
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
@@ -77,8 +81,18 @@ where
             store: tron.reader(),
             tron,
             cfg,
-            catalog: tools::catalog(),
+            catalog: tools::catalog()
+                .into_iter()
+                .chain(crate::logs::defs())
+                .collect(),
+            logs: Arc::new(iotower::LogBus::system()),
         }
+    }
+
+    /// Read (and report refused calls to) a shared log bus.
+    pub fn with_logs(mut self, bus: Arc<iotower::LogBus>) -> Self {
+        self.logs = bus;
+        self
     }
 
     pub fn instructions(&self) -> String {
@@ -113,7 +127,7 @@ where
         if !errs.is_empty() {
             return arg_refused(def, &errs);
         }
-        match name {
+        let r = match name {
             "brief" => self.brief(&args),
             "find" => self.find(&args),
             "get" => self.get(&args),
@@ -123,8 +137,32 @@ where
             "claim" => self.claim(&args, who),
             "release" => self.release(&args, who),
             "comment" => self.comment(&args, who),
+            n if n.starts_with("logs.") => self.logs_call(n, &args),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
+        };
+        self.log_refused(name, who, &r);
+        r
+    }
+
+    /// A refused call goes to the feed as one `mcp` line: tool, agent and
+    /// error code only, never the arguments.
+    fn log_refused(&self, name: &str, who: &Ident, r: &CallToolResult) {
+        if r.is_error != Some(true) || name.starts_with("logs.") {
+            return;
         }
+        let code = r
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let agent = who.actor.as_ref().map_or("-", |a| a.agent.as_str());
+        self.logs.log(
+            "mcp",
+            iotower::Level::Warn,
+            "tool call refused",
+            &[("tool", name), ("agent", agent), ("code", code)],
+        );
     }
 
     /// Parse an id argument, reporting its pointer.

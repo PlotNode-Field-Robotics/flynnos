@@ -25,6 +25,9 @@ pub struct Runtime {
     pub shutdown: Shutdown,
     pub config: Arc<Config>,
     pub dirs: Dirs,
+    /// I/O TOWER, the one log feed every component writes to and the Logs
+    /// lens and MCP (`logs.tail`, `logs.summary`) read.
+    pub logs: Arc<iotower::LogBus>,
 }
 
 /// Start every component. This is the one place components are added.
@@ -50,10 +53,68 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
             rt.shutdown.clone(),
         ));
     }
+    handles.extend(start_log_sources(rt));
     Ok(handles)
 }
 
+/// The machine's own log sources for I/O TOWER, each only where the machine
+/// has it: the systemd journal (journalctl) and USB hot-plug (sysfs).
+fn start_log_sources(rt: &Runtime) -> Vec<JoinHandle<()>> {
+    let mut handles = Vec::new();
+    match iotower::journald::spawn(
+        Arc::clone(&rt.logs),
+        &iotower::journald::ProcessRunner,
+        // this service logs to the bus directly; its journal copy is skipped
+        &[env!("CARGO_PKG_NAME")],
+    ) {
+        Ok(journal) => {
+            let stop = rt.shutdown.clone();
+            let h = std::thread::Builder::new()
+                .name("iotower-journald-stop".into())
+                .spawn(move || {
+                    while !stop.sleep(Duration::from_secs(3600)) {}
+                    journal.stop();
+                });
+            match h {
+                Ok(h) => handles.push(h),
+                Err(e) => logging::warn(
+                    "journald source has no stop thread",
+                    &[("error", &e.to_string())],
+                ),
+            }
+            logging::info("log source up", &[("source", "journald")]);
+        }
+        Err(e) => logging::debug(
+            "log source off",
+            &[("source", "journald"), ("reason", &e.kind().to_string())],
+        ),
+    }
+    if std::path::Path::new(iotower::usb::SYSFS).is_dir() {
+        let bus = Arc::clone(&rt.logs);
+        let stop = rt.shutdown.clone();
+        let h = std::thread::Builder::new()
+            .name("iotower-usb".into())
+            .spawn(move || {
+                iotower::usb::Watch::new(iotower::usb::SysfsLister::default()).run(
+                    &bus,
+                    Duration::from_secs(2),
+                    |d| stop.sleep(d),
+                )
+            });
+        match h {
+            Ok(h) => {
+                handles.push(h);
+                logging::info("log source up", &[("source", "usb")]);
+            }
+            Err(e) => logging::warn("usb source did not start", &[("error", &e.to_string())]),
+        }
+    }
+    handles
+}
+
 pub fn run(ctx: &Ctx) -> Result<(), String> {
+    let logs = Arc::new(iotower::LogBus::system());
+    logging::attach(Arc::clone(&logs));
     logging::init(
         ctx.config.log_level,
         ctx.config.log_format,
@@ -109,6 +170,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         shutdown: shutdown.clone(),
         config: Arc::new(ctx.config.clone()),
         dirs: ctx.dirs.clone(),
+        logs,
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);

@@ -466,6 +466,7 @@ dependencies = [
  "flynnos-platform",
  "flynnos-tron",
  "http",
+ "iotower",
  "rmcp",
  "serde_json",
  "tokio",
@@ -515,6 +516,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-platform",
  "flynnos-tron",
+ "iotower",
  "serde_json",
  "toml",
 ]
@@ -772,6 +774,13 @@ dependencies = [
  "hashbrown",
  "serde",
  "serde_core",
+]
+
+[[package]]
+name = "iotower"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

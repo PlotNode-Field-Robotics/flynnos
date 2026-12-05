@@ -15,6 +15,9 @@ flynnos-platform = { path = "../flynnos-platform" }
 # The kernel: flynnosd opens the store through it and never writes itself.
 flynnos-items = { path = "../flynnos-items" }
 flynnos-tron = { path = "../flynnos-tron" }
+# I/O TOWER: the shared log feed (M-2). Its journald and usb adapters start
+# here when the machine has them.
+iotower = { path = "../iotower" }
 # Config file parser. Parsed into a generic table (no serde derive, no proc macros).
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 

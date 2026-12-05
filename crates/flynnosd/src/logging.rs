@@ -11,7 +11,7 @@
 use flynnos_platform::HomeZone;
 use std::fmt;
 use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,6 +66,23 @@ impl Format {
 }
 
 static LOGGER: OnceLock<(Level, Format, HomeZone)> = OnceLock::new();
+static TOWER: OnceLock<Arc<iotower::LogBus>> = OnceLock::new();
+
+/// Also send every event to I/O TOWER, as source `flynnos`. The first call
+/// wins. The bus applies its own floor, so events the stderr level hides
+/// can still be there (and the other way round).
+pub fn attach(bus: Arc<iotower::LogBus>) {
+    let _ = TOWER.set(bus);
+}
+
+fn tower_level(l: Level) -> iotower::Level {
+    match l {
+        Level::Error => iotower::Level::Error,
+        Level::Warn => iotower::Level::Warn,
+        Level::Info => iotower::Level::Info,
+        Level::Debug => iotower::Level::Debug,
+    }
+}
 
 /// Set the level, format and home zone for the process. The first call wins.
 pub fn init(level: Level, format: Format, zone: HomeZone) {
@@ -81,6 +98,9 @@ fn settings() -> (Level, Format, HomeZone) {
 
 /// Write one event. `fields` are extra key/value pairs.
 pub fn log(level: Level, msg: &str, fields: &[(&str, &str)]) {
+    if let Some(bus) = TOWER.get() {
+        bus.log("flynnos", tower_level(level), msg, fields);
+    }
     let (max, format, zone) = settings();
     if level > max {
         return;
