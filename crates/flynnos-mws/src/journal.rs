@@ -47,6 +47,11 @@ use std::sync::Arc;
 /// The message prefix of an `Unavailable` whose outcome is not known.
 pub const OUTCOME_UNKNOWN: &str = "outcome unknown:";
 
+/// The `Conflict` target when the effects are not the batch the writer prepared
+/// (another batch of the writer was prepared in between, or steps were
+/// prepared out of order); the caller re-plans and commits again.
+pub const PREPARED_MISMATCH: &str = "prepared batch (re-plan)";
+
 /// The tag on the journal blob of an engine atomic batch.
 pub const ATOMIC_TAG: &str = "mws.atomic/1";
 
@@ -195,9 +200,15 @@ where
         match self.batches.take(&key) {
             Some((steps, prepared)) if steps == batch.effects.len() && prepared == recs => {}
             _ => {
-                return Err(unavailable(
-                    "the effects are not the batch this writer prepared (another batch was prepared in between, or steps were prepared out of order); nothing was written",
-                ));
+                // Nothing is wrong with the store: the batch has to be
+                // prepared again, so this is a conflict, not an outage.
+                // `Conflict` has no reason field (see the feedback notes), so
+                // the target says it.
+                return Err(JournalError::Conflict {
+                    target: PREPARED_MISMATCH.to_owned(),
+                    current: None,
+                    changed_by: None,
+                });
             }
         }
         let names = self.names(&recs);

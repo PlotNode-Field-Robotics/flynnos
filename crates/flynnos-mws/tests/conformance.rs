@@ -1573,7 +1573,7 @@ fn interleaved_batches_from_one_writer_are_refused_never_silently_committed() {
         .commit_atomic(&batch(vec![px0.records.clone(), px1.records.clone()]))
         .unwrap_err();
     assert!(
-        matches!(err, JournalError::Unavailable(ref m) if m.contains("not the batch this writer prepared")),
+        matches!(err, JournalError::Conflict { ref target, current: None, .. } if target == flynnos_mws::PREPARED_MISMATCH),
         "{err:?}"
     );
     assert_eq!(before, snapshot(&r.store));
@@ -1583,7 +1583,7 @@ fn interleaved_batches_from_one_writer_are_refused_never_silently_committed() {
         .journal
         .commit_atomic(&batch(vec![px0.records]))
         .unwrap_err();
-    assert!(matches!(err, JournalError::Unavailable(_)));
+    assert!(matches!(err, JournalError::Conflict { .. }));
     assert_eq!(before, snapshot(&r.store));
     // a well-ordered batch from the same writer still commits
     let steps = [x0, x1];
@@ -1599,41 +1599,42 @@ fn interleaved_batches_from_one_writer_are_refused_never_silently_committed() {
 }
 
 #[test]
-fn prepared_batches_are_bounded_and_idle_ones_expire() {
+fn a_full_table_refuses_new_batches_until_idle_ones_expire() {
     let r = Rig::new(open(Mem::new()));
     let empty = StagedMap::default();
     let c = create(None, "epic", json!({"title": "x"}), None);
-    for n in 0..(mws_engine_max() + 10) {
+    let prep = |agent: String, now: u64| {
         let p = Principal {
-            agent: format!("w{n}"),
+            agent,
             session: "s".into(),
             assurance: Assurance::SelfAsserted,
         };
         let ctx = Ctx {
             principal: &p,
-            now_ms: 1_000 + n as u64,
+            now_ms: now,
         };
-        r.domain
-            .prepare(
-                &ctx,
-                &Resolved {
-                    index: 0,
-                    step: c.clone(),
-                },
-                &empty,
-            )
-            .unwrap();
-    }
-    assert!(r.domain.batches().len() <= mws_engine_max());
-    // a new batch much later drops every idle entry
-    let p = who("late");
-    let ctx = Ctx {
-        principal: &p,
-        now_ms: 10_000_000,
+        r.domain.prepare(
+            &ctx,
+            &Resolved {
+                index: 0,
+                step: c.clone(),
+            },
+            &empty,
+        )
     };
-    r.domain
-        .prepare(&ctx, &Resolved { index: 0, step: c }, &empty)
-        .unwrap();
+    for n in 0..mws_engine_max() {
+        prep(format!("w{n}"), 1_000).unwrap();
+    }
+    assert_eq!(r.domain.batches().len(), mws_engine_max());
+    let refused = prep("extra".into(), 1_001).unwrap_err();
+    assert_eq!(
+        (refused.step, refused.code.as_str()),
+        (Some(0), "unavailable")
+    );
+    // live entries stay: w0 can still go on
+    assert_eq!(r.domain.batches().len(), mws_engine_max());
+    // much later every entry is idle and a new batch gets in
+    prep("late".into(), 10_000_000).unwrap();
     assert_eq!(r.domain.batches().len(), 1);
 }
 

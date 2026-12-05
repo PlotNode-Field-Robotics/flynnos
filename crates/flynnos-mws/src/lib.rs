@@ -53,7 +53,7 @@ pub mod principal;
 pub use batch::Batches;
 pub use domain::{ItemsMws, VOCABULARY_ID};
 pub use holds::{DiscHolds, HoldFailure};
-pub use journal::{ATOMIC_TAG, DiscJournal, OUTCOME_UNKNOWN};
+pub use journal::{ATOMIC_TAG, DiscJournal, OUTCOME_UNKNOWN, PREPARED_MISMATCH};
 pub use principal::ConfigPrincipals;
 
 use flynnos_items::Actor;

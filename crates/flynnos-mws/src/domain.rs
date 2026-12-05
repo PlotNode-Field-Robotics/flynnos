@@ -18,7 +18,7 @@
 //! Holds are the engine's job (the journal compares fences inside the commit),
 //! so the planner's own claim gate is off for these steps.
 
-use crate::batch::Batches;
+use crate::batch::{Batches, NotBatched};
 use crate::{actor_of, ms, version_of};
 use flynnos_items::model::{Closed, ItemState, Link, View};
 use flynnos_items::plan::{
@@ -619,14 +619,23 @@ where
         // Prepare does not trust the staged view for them: ids and `before`
         // values are folded from the records themselves over the live state.
         let key = (ctx.principal.agent.clone(), ctx.principal.session.clone());
-        let earlier = self.batches.earlier(&key, i, ctx.now_ms).map_err(|_| {
-            problem(
-                i,
-                "",
-                "internal_error",
-                "prepare was called out of order for this batch; nothing was written",
-            )
-        })?;
+        let (batch_id, earlier) =
+            self.batches
+                .earlier(&key, i, ctx.now_ms)
+                .map_err(|e| match e {
+                    NotBatched::OutOfOrder => problem(
+                        i,
+                        "",
+                        "internal_error",
+                        "prepare was called out of order for this batch; nothing was written",
+                    ),
+                    NotBatched::Full => problem(
+                        i,
+                        "",
+                        "unavailable",
+                        "too many batches are being prepared; try again shortly",
+                    ),
+                })?;
         let out = self.store.read(|view, _| {
             let name_of = |id: u64| name_after(schema, view, &earlier, id);
             let id_arg = |at: &str, v: Option<&Value>| -> Result<Option<u64>, Problem> {
@@ -807,7 +816,16 @@ where
             .iter()
             .map(|r| serde_json::to_value(r).expect("records serialize"))
             .collect();
-        self.batches.done(&key, i, &recs, ctx.now_ms);
+        self.batches
+            .done(&key, batch_id, i, &recs, ctx.now_ms)
+            .map_err(|_| {
+                problem(
+                    i,
+                    "",
+                    "conflict",
+                    "another batch of this writer was prepared meanwhile; prepare again",
+                )
+            })?;
         Ok(Prepared {
             target: Some(target_name),
             before,
