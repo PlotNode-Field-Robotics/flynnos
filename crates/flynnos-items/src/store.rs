@@ -14,9 +14,10 @@
 
 use crate::canon::{hex, sha256_hex};
 use crate::model::{
-    Actor, CLAIM_BASE, COMMENT_BASE, Event, FieldMap, ItemsProjection, Meta, Payload, View, kinds,
+    Actor, CLAIM_BASE, COMMENT_BASE, Event, ItemsProjection, Meta, Payload, View, kinds,
 };
 use crate::plan::{self, Conflict, Effect, Planned, Presented, Refused, Tgt};
+use crate::rec::{WriteRec, events_for};
 use crate::schema::{Problem, Schema};
 use disc::{Ctx, Draft, LABEL_AI_GUESS, State, Store};
 use disc_sha256::Sha256Digest;
@@ -156,6 +157,39 @@ pub struct ClaimGrant {
     pub items: BTreeMap<u64, u32>,
     pub expires_ms: i64,
     pub committed: Committed,
+}
+
+/// Why a checked commit wrote nothing.
+#[derive(Debug)]
+pub enum CommitErr<E> {
+    /// The caller's check refused.
+    Check(E),
+    /// Created ids were chosen before another writer created items.
+    IdsMoved { chosen: u64, next_free: u64 },
+    /// The store refused or failed.
+    Failed(Failure),
+}
+
+/// A live hold on one item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoldInfo {
+    pub claim: u64,
+    pub item: u64,
+    pub holder: Actor,
+    /// The item's claim generation: never repeats.
+    pub fence: u32,
+    pub expires_ms: i64,
+}
+
+/// Why a hold call was refused.
+#[derive(Debug)]
+pub enum HoldErr {
+    NoSuchItem,
+    Locked { held_by: Option<Actor> },
+    TooMany,
+    BadTtl,
+    NoSuchHold,
+    Failed(Failure),
 }
 
 struct Inner<S: Store> {
@@ -340,17 +374,14 @@ where
             });
         }
         let first_id = g.view.next_item;
-        let mut evs: Vec<(u64, Event)> = Vec::new();
-        let mut fields: BTreeMap<u64, FieldMap> = BTreeMap::new();
-        let mut parents: BTreeMap<u64, Option<u64>> = BTreeMap::new();
-        let mut closed: BTreeMap<u64, Option<String>> = BTreeMap::new();
         let id_of = |t: Tgt| match t {
             Tgt::Item(i) => i,
             Tgt::New(n) => first_id + n as u64,
         };
         let mut created = Vec::new();
+        let mut recs: Vec<WriteRec> = Vec::new();
         for e in &live.effects {
-            match e {
+            recs.push(match e {
                 Effect::Create {
                     idx,
                     kind,
@@ -360,96 +391,44 @@ where
                 } => {
                     let id = first_id + *idx as u64;
                     created.push((id, kind.clone()));
-                    evs.push((
+                    WriteRec::Create {
                         id,
-                        Event::Created {
-                            kind: kind.clone(),
-                            fields: f.clone(),
-                            parent: parent.map(id_of),
-                            links: links
-                                .iter()
-                                .map(|(t, to)| crate::model::Link {
-                                    ty: t.clone(),
-                                    to: id_of(*to),
-                                })
-                                .collect(),
-                        },
-                    ));
-                }
-                Effect::Patch { id, set, unset } => {
-                    let cur = fields
-                        .entry(*id)
-                        .or_insert_with(|| g.view.items[id].fields.clone());
-                    let mut before = FieldMap::new();
-                    for k in set.keys().chain(unset.iter()) {
-                        if let Some(v) = cur.get(k) {
-                            before.insert(k.clone(), v.clone());
-                        }
+                        kind: kind.clone(),
+                        fields: f.clone(),
+                        parent: parent.map(id_of),
+                        links: links
+                            .iter()
+                            .map(|(t, to)| (t.clone(), id_of(*to)))
+                            .collect(),
                     }
-                    for (k, v) in set {
-                        cur.insert(k.clone(), v.clone());
-                    }
-                    for k in unset {
-                        cur.remove(k);
-                    }
-                    evs.push((
-                        *id,
-                        Event::Patched {
-                            set: set.clone(),
-                            unset: unset.clone(),
-                            before,
-                        },
-                    ));
                 }
-                Effect::Move { id, to } => {
-                    let from = *parents.entry(*id).or_insert(g.view.items[id].parent);
-                    let to = to.map(id_of);
-                    parents.insert(*id, to);
-                    evs.push((*id, Event::Moved { from, to }));
-                }
-                Effect::Link { from, ty, to } => {
-                    evs.push((
-                        id_of(*from),
-                        Event::LinkAdded {
-                            link: crate::model::Link {
-                                ty: ty.clone(),
-                                to: id_of(*to),
-                            },
-                        },
-                    ));
-                }
-                Effect::Unlink { id, ty, to } => {
-                    evs.push((
-                        *id,
-                        Event::LinkRemoved {
-                            link: crate::model::Link {
-                                ty: ty.clone(),
-                                to: *to,
-                            },
-                        },
-                    ));
-                }
-                Effect::Close { id, resolution } => {
-                    closed.insert(*id, resolution.clone());
-                    evs.push((
-                        *id,
-                        Event::Closed {
-                            resolution: resolution.clone(),
-                        },
-                    ));
-                }
-                Effect::Reopen { id } => {
-                    let was = closed.get(id).cloned().unwrap_or_else(|| {
-                        g.view.items[id]
-                            .closed
-                            .as_ref()
-                            .and_then(|c| c.resolution.clone())
-                    });
-                    closed.remove(id);
-                    evs.push((*id, Event::Reopened { was }));
-                }
-            }
+                Effect::Patch { id, set, unset } => WriteRec::Patch {
+                    id: *id,
+                    set: set.clone(),
+                    unset: unset.clone(),
+                },
+                Effect::Move { id, to } => WriteRec::Move {
+                    id: *id,
+                    to: to.map(id_of),
+                },
+                Effect::Link { from, ty, to } => WriteRec::Link {
+                    from: id_of(*from),
+                    ty: ty.clone(),
+                    to: id_of(*to),
+                },
+                Effect::Unlink { id, ty, to } => WriteRec::Unlink {
+                    id: *id,
+                    ty: ty.clone(),
+                    to: *to,
+                },
+                Effect::Close { id, resolution } => WriteRec::Close {
+                    id: *id,
+                    resolution: resolution.clone(),
+                },
+                Effect::Reopen { id } => WriteRec::Reopen { id: *id },
+            });
         }
+        let evs = events_for(&g.view, &recs).map_err(|m| Failure::new("internal_error", m))?;
         let handles = live
             .handles
             .iter()
@@ -717,6 +696,154 @@ where
         self.write_streams(&mut g, actor, now, vec![], journal)
     }
 
+    /// The shared engine's commit: under the store lock, run `check` against
+    /// the live state, then append `recs` and the journal blob as one DISC
+    /// batch, or append nothing. `blob` is made once the write's number and the
+    /// versions it leaves are known. Created ids must be the next free ids in
+    /// order; if another writer took them since the caller chose them, nothing
+    /// is written and [`CommitErr::IdsMoved`] says so.
+    pub fn commit_checked<E>(
+        &self,
+        actor: &Actor,
+        now_ms: i64,
+        recs: &[WriteRec],
+        check: impl FnOnce(&View) -> Result<(), E>,
+        blob: impl FnOnce(u64, &BTreeMap<u64, u32>) -> Value,
+    ) -> Result<Committed, CommitErr<E>> {
+        let mut g = self.lock();
+        check(&g.view).map_err(CommitErr::Check)?;
+        let mut created = Vec::new();
+        let mut want = g.view.next_item;
+        for r in recs {
+            if let WriteRec::Create { id, kind, .. } = r {
+                if *id != want {
+                    return Err(CommitErr::IdsMoved {
+                        chosen: *id,
+                        next_free: want,
+                    });
+                }
+                created.push((*id, kind.clone()));
+                want += 1;
+            }
+        }
+        let evs = events_for(&g.view, recs)
+            .map_err(|m| CommitErr::Failed(Failure::new("invalid_argument", m)))?;
+        let mut c = self
+            .write_streams_with(&mut g, actor, now_ms, evs, blob)
+            .map_err(CommitErr::Failed)?;
+        c.created = created;
+        Ok(c)
+    }
+
+    /// Take a hold on one item for the shared engine, or renew the caller's
+    /// own (same fence). The fence is the item's claim generation: it rises
+    /// with every acquire and lives in the ledger, so it never repeats.
+    pub fn hold_acquire(
+        &self,
+        who: &Actor,
+        item: u64,
+        ttl_ms: i64,
+        now_ms: i64,
+        max_ttl_ms: i64,
+        max_per_holder: usize,
+    ) -> Result<HoldInfo, HoldErr> {
+        let mut g = self.lock();
+        if ttl_ms <= 0 || ttl_ms > max_ttl_ms {
+            return Err(HoldErr::BadTtl);
+        }
+        match g.view.items.get(&item) {
+            Some(i) if !i.voided => {}
+            _ => return Err(HoldErr::NoSuchItem),
+        }
+        let expires = now_ms.saturating_add(ttl_ms);
+        if let Some(c) = g.view.live_claim(item, now_ms) {
+            if c.holder != *who {
+                return Err(HoldErr::Locked {
+                    held_by: Some(c.holder.clone()),
+                });
+            }
+            let claim = c.no;
+            let fence = c.items[&item];
+            let ev = Event::ClaimRenewed {
+                claim,
+                expires_ms: expires,
+            };
+            self.write_streams(
+                &mut g,
+                who,
+                now_ms,
+                vec![(CLAIM_BASE + claim, ev)],
+                serde_json::json!({"mws": "hold.renew", "claim": claim}),
+            )
+            .map_err(HoldErr::Failed)?;
+            return Ok(HoldInfo {
+                claim,
+                item,
+                holder: who.clone(),
+                fence,
+                expires_ms: expires,
+            });
+        }
+        let mine = g
+            .view
+            .item_claim
+            .keys()
+            .filter(|i| {
+                g.view
+                    .live_claim(**i, now_ms)
+                    .is_some_and(|c| c.holder == *who)
+            })
+            .count();
+        if mine >= max_per_holder {
+            return Err(HoldErr::TooMany);
+        }
+        let fence = g.view.item_gen.get(&item).copied().unwrap_or(0) + 1;
+        let mut raw = [0u8; 32];
+        self.rng.fill(&mut raw);
+        let no = g.view.next_claim;
+        let ev = Event::ClaimAcquired {
+            claim: no,
+            items: vec![(item, fence)],
+            token_hash: sha256_hex(hex(&raw).as_bytes()),
+            ttl_ms,
+            expires_ms: expires,
+            note: None,
+        };
+        self.write_streams(
+            &mut g,
+            who,
+            now_ms,
+            vec![(CLAIM_BASE + no, ev)],
+            serde_json::json!({"mws": "hold.acquire", "claim": no}),
+        )
+        .map_err(HoldErr::Failed)?;
+        Ok(HoldInfo {
+            claim: no,
+            item,
+            holder: who.clone(),
+            fence,
+            expires_ms: expires,
+        })
+    }
+
+    /// Give back a hold the caller has and that is still live.
+    pub fn hold_release(&self, who: &Actor, claim: u64, now_ms: i64) -> Result<(), HoldErr> {
+        let mut g = self.lock();
+        match g.view.claims.get(&claim) {
+            Some(c) if c.live(now_ms) && c.holder == *who => {}
+            _ => return Err(HoldErr::NoSuchHold),
+        }
+        self.write_streams(
+            &mut g,
+            who,
+            now_ms,
+            vec![(CLAIM_BASE + claim, Event::ClaimReleased { claim })],
+            serde_json::json!({"mws": "hold.release", "claim": claim}),
+        )
+        .map_err(HoldErr::Failed)?;
+        Ok(())
+    }
+
     fn write(
         &self,
         g: &mut Inner<S>,
@@ -735,6 +862,19 @@ where
         now: i64,
         evs: Vec<(u64, Event)>,
         blob: Value,
+    ) -> Result<Committed, Failure> {
+        self.write_streams_with(g, actor, now, evs, |_, _| blob)
+    }
+
+    /// As `write_streams`, with the journal blob made once the write's number
+    /// and the versions it leaves are known (so the blob can record them).
+    fn write_streams_with(
+        &self,
+        g: &mut Inner<S>,
+        actor: &Actor,
+        now: i64,
+        evs: Vec<(u64, Event)>,
+        blob: impl FnOnce(u64, &BTreeMap<u64, u32>) -> Value,
     ) -> Result<Committed, Failure> {
         if let Some(why) = &g.poisoned {
             return Err(Failure::new(
@@ -784,6 +924,7 @@ where
             }
         }
         let count = drafts.len() as u32 + 2; // + journal record + seal
+        let blob = blob(no, &touched);
         push(
             crate::model::JOURNAL_BASE + no,
             Event::Journal {

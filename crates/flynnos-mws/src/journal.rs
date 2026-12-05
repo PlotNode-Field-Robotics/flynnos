@@ -1,0 +1,225 @@
+//! [`Journal`] in `Atomic` mode on DISC.
+//!
+//! One engine commit is one DISC batch: the item events, then one journal
+//! record whose blob holds the engine's intent, its receipt, the versions the
+//! append minted and a format tag ([`ATOMIC_TAG`]), then the seal. The batch
+//! is appended in place and only its new tail is persisted. The version and
+//! fence compare runs under the store lock immediately before the append, so
+//! no other writer can slip in between, and a refusal appends nothing.
+//!
+//! Sequence numbers are the ledger's journal numbers (from 1). Journal
+//! records written by the interim server or by holds carry no tag and are
+//! skipped by [`Journal::records`].
+
+use crate::{actor_of, ms, version_of};
+use flynnos_items::model::View;
+use flynnos_items::plan::{fmt_id_kind, parse_id};
+use flynnos_items::rec::WriteRec;
+use flynnos_items::store::CommitErr;
+use flynnos_items::{Actor, ItemStore};
+use mws_engine::hold::Fence;
+use mws_engine::journal::{
+    AtomicBatch, AtomicResult, Expect, Intent, Journal, JournalError, Mode, Outcome, Record, Seq,
+};
+use mws_engine::version::Version;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// The tag on the journal blob of an engine atomic batch.
+pub const ATOMIC_TAG: &str = "mws.atomic/1";
+
+/// The item ledger as the engine's journal.
+pub struct DiscJournal<S: disc::Store>
+where
+    S::Error: std::fmt::Debug,
+{
+    store: Arc<ItemStore<S>>,
+}
+
+impl<S: disc::Store> DiscJournal<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// A journal over `store`.
+    pub fn new(store: Arc<ItemStore<S>>) -> Self {
+        Self { store }
+    }
+
+    fn id(&self, target: &str) -> Option<u64> {
+        parse_id(&**self.store.schema(), target).ok()
+    }
+
+    /// The refusal for `expect`, if the live state breaks it. Fences first
+    /// (who may write), then versions (what they read).
+    fn compare(&self, view: &View, expect: &Expect) -> Result<(), JournalError> {
+        let now = ms(expect.now_ms);
+        let me = actor_of(&expect.principal);
+        for f in &expect.fences {
+            let Some(id) = self.id(&f.target) else {
+                continue; // not an item: nothing can hold it
+            };
+            let refuse = |held_by: Option<String>| JournalError::Fenced {
+                target: f.target.clone(),
+                held_by,
+            };
+            match view.live_claim(id, now) {
+                None if f.presented.is_some() => return Err(refuse(None)),
+                None => {}
+                Some(c) => {
+                    let current = c.items.get(&id).map(|g| Fence(u64::from(*g)));
+                    if c.holder != me || f.presented != current {
+                        return Err(refuse(Some(c.holder.agent.clone())));
+                    }
+                }
+            }
+        }
+        for (target, read) in &expect.versions {
+            let item = self
+                .id(target)
+                .and_then(|id| view.items.get(&id))
+                .filter(|i| !i.voided);
+            let current = item.map(|i| version_of(i.version));
+            if current.as_ref() != Some(read) {
+                return Err(JournalError::Conflict {
+                    target: target.clone(),
+                    current,
+                    changed_by: item.map(|i| i.updated.agent.clone()),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `T-12` for each id a batch writes (kinds of new items come from the
+    /// records, the rest from the ledger).
+    fn names(&self, recs: &[WriteRec]) -> BTreeMap<u64, String> {
+        let schema = self.store.schema();
+        let mut out = BTreeMap::new();
+        self.store.read(|v, _| {
+            for r in recs {
+                if let WriteRec::Create { id, kind, .. } = r {
+                    out.insert(*id, fmt_id_kind(&**schema, kind, *id));
+                }
+            }
+            for r in recs {
+                let id = r.stream();
+                if let Some(i) = v.items.get(&id) {
+                    out.entry(id)
+                        .or_insert_with(|| fmt_id_kind(&**schema, &i.kind, id));
+                }
+            }
+        });
+        out
+    }
+}
+
+fn unavailable(why: impl Into<String>) -> JournalError {
+    JournalError::Unavailable(why.into())
+}
+
+impl<S: disc::Store> Journal for DiscJournal<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    fn mode(&self) -> Mode {
+        Mode::Atomic
+    }
+
+    fn append_intent(&mut self, _intent: &Intent) -> Result<Seq, JournalError> {
+        Err(JournalError::WrongMode)
+    }
+
+    fn append_outcome(&mut self, _outcome: &Outcome) -> Result<Seq, JournalError> {
+        Err(JournalError::WrongMode)
+    }
+
+    fn commit_atomic(&mut self, batch: &AtomicBatch) -> Result<AtomicResult, JournalError> {
+        let mut recs: Vec<WriteRec> = Vec::new();
+        for (i, step) in batch.effects.iter().enumerate() {
+            for e in step {
+                let r = serde_json::from_value::<WriteRec>(e.clone()).map_err(|e| {
+                    unavailable(format!("step {i}: not an item effect record: {e}"))
+                })?;
+                recs.push(r);
+            }
+        }
+        let names = self.names(&recs);
+        let name_of = |id: u64| names.get(&id).cloned().unwrap_or_else(|| format!("?-{id}"));
+        let actor: Actor = actor_of(&batch.expect.principal);
+        let blob = |no: u64, touched: &BTreeMap<u64, u32>| {
+            let versions: Vec<Value> = touched
+                .iter()
+                .map(|(id, v)| json!([name_of(*id), version_of(*v)]))
+                .collect();
+            json!({
+                "mws": ATOMIC_TAG,
+                "seq": no,
+                "intent": batch.intent,
+                "outcome": batch.outcome,
+                "versions": versions,
+            })
+        };
+        let c = self
+            .store
+            .commit_checked(
+                &actor,
+                ms(batch.expect.now_ms),
+                &recs,
+                |view| self.compare(view, &batch.expect),
+                blob,
+            )
+            .map_err(|e| match e {
+                CommitErr::Check(e) => e,
+                CommitErr::IdsMoved { chosen, next_free } => JournalError::Conflict {
+                    target: name_of(chosen),
+                    current: Some(Version(format!("next_free:{next_free}"))),
+                    changed_by: None,
+                },
+                CommitErr::Failed(f) if f.unknown => {
+                    unavailable(format!("outcome unknown: {}", f.message))
+                }
+                CommitErr::Failed(f) => unavailable(f.message),
+            })?;
+        Ok(AtomicResult {
+            seq: c.no,
+            versions: c
+                .touched
+                .iter()
+                .map(|(id, v)| (name_of(*id), version_of(*v)))
+                .collect(),
+        })
+    }
+
+    fn unsettled(&self) -> Result<Vec<(Seq, Intent)>, JournalError> {
+        Ok(Vec::new())
+    }
+
+    fn records(&self, from: Seq, limit: usize) -> Result<Vec<Record>, JournalError> {
+        self.store.read(|v, _| {
+            let mut out = Vec::new();
+            for (no, rec) in v.journal.range(from.max(1)..) {
+                if out.len() >= limit {
+                    break;
+                }
+                let b = &rec.blob;
+                if b.get("mws").and_then(Value::as_str) != Some(ATOMIC_TAG) {
+                    continue;
+                }
+                let part = |k: &str| {
+                    b.get(k)
+                        .cloned()
+                        .ok_or_else(|| unavailable(format!("journal {no}: no {k}")))
+                };
+                let intent: Intent = serde_json::from_value(part("intent")?)
+                    .map_err(|e| unavailable(format!("journal {no}: intent: {e}")))?;
+                let outcome: Outcome = serde_json::from_value(part("outcome")?)
+                    .map_err(|e| unavailable(format!("journal {no}: outcome: {e}")))?;
+                let versions: Vec<(String, Version)> = serde_json::from_value(part("versions")?)
+                    .map_err(|e| unavailable(format!("journal {no}: versions: {e}")))?;
+                out.push(Record::Atomic(*no, intent, outcome, versions));
+            }
+            Ok(out)
+        })
+    }
+}

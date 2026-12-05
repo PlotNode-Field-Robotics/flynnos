@@ -1,0 +1,1129 @@
+//! Conformance-style tests for the FlynnOS implementations of the shared
+//! write-safety traits. They drive the traits the way the engine will:
+//! validate each step against a staged view, prepare, then hand one atomic
+//! batch to the journal.
+
+use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
+use flynnos_items::store::CounterRng;
+use flynnos_items::{ItemStore, ManualClock, TestSchema};
+use flynnos_mws::{ConfigPrincipals, DiscHolds, DiscJournal, ItemsMws};
+use mws_engine::domain::{Check, Ctx, Domain, Problem, Resolved, Staged, StagedMap, StagedState};
+use mws_engine::hold::{Fence, HoldRefusal, HoldStore};
+use mws_engine::journal::{
+    AtomicBatch, AtomicResult, Expect, FenceExpect, Intent, Journal, JournalError, Mode, Outcome,
+    Record,
+};
+use mws_engine::principal::{Assurance, Principal};
+use mws_engine::step::Step;
+use mws_engine::version::Version;
+use mws_mcp::PrincipalSource;
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+
+type Mem = MemStore;
+
+fn who(agent: &str) -> Principal {
+    Principal {
+        agent: agent.into(),
+        session: format!("{agent}-s1"),
+        assurance: Assurance::SelfAsserted,
+    }
+}
+
+fn open<S: disc::Store>(s: S) -> Arc<ItemStore<S>>
+where
+    S::Error: std::fmt::Debug,
+{
+    Arc::new(
+        ItemStore::open(
+            s,
+            Arc::new(TestSchema::default()),
+            Arc::new(ManualClock::new(1_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap(),
+    )
+}
+
+fn step(kind: &str, target: Option<&str>, args: Value) -> Step {
+    Step {
+        kind: kind.into(),
+        target: target.map(str::to_owned),
+        args: args.as_object().cloned().unwrap_or_default(),
+        if_version: None,
+        bind: None,
+        fences: Default::default(),
+        for_each: None,
+    }
+}
+
+fn create(as_: Option<&str>, kind: &str, fields: Value, parent: Option<&str>) -> Step {
+    let mut a = json!({"kind": kind, "fields": fields});
+    if let Some(p) = parent {
+        a["parent"] = json!(p);
+    }
+    let mut s = step("item.create", None, a);
+    s.bind = as_.map(str::to_owned);
+    s
+}
+
+fn at(mut s: Step, v: &str) -> Step {
+    s.if_version = Some(Version(v.into()));
+    s
+}
+
+struct Rig<S: disc::Store>
+where
+    S::Error: std::fmt::Debug,
+{
+    store: Arc<ItemStore<S>>,
+    domain: ItemsMws<S>,
+    journal: DiscJournal<S>,
+    holds: DiscHolds<S>,
+}
+
+impl<S: disc::Store> Rig<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    fn new(store: Arc<ItemStore<S>>) -> Self {
+        Rig {
+            domain: ItemsMws::new(store.clone()),
+            journal: DiscJournal::new(store.clone()),
+            holds: DiscHolds::new(store.clone(), 900_000, 4),
+            store,
+        }
+    }
+
+    /// What an engine does at plan time: check each step against the staged
+    /// view the earlier steps built. Returns the reads, or the problems.
+    fn plan(
+        &self,
+        p: &Principal,
+        now: u64,
+        steps: &[Step],
+    ) -> Result<Vec<(String, Version)>, Vec<Problem>> {
+        let ctx = Ctx {
+            principal: p,
+            now_ms: now,
+        };
+        let mut staged = StagedMap::default();
+        let mut reads: Vec<(String, Version)> = Vec::new();
+        let mut problems = Vec::new();
+        for (i, s) in steps.iter().enumerate() {
+            match self.domain.validate(&ctx, i, s, &staged) {
+                Check::WouldApply {
+                    reads: r, after, ..
+                } => {
+                    for x in r {
+                        if !reads.contains(&x) {
+                            reads.push(x);
+                        }
+                    }
+                    if let Some(k) = s.bind.clone().or_else(|| s.target.clone()) {
+                        staged.record(k, after);
+                    }
+                }
+                Check::NoOp => {}
+                Check::Refused(ps) => problems.extend(ps),
+                _ => unreachable!(),
+            }
+        }
+        if problems.is_empty() {
+            problems = self.domain.validate_batch(&ctx, steps, &staged);
+        }
+        if problems.is_empty() {
+            Ok(reads)
+        } else {
+            Err(problems)
+        }
+    }
+
+    /// The commit side: resolve handles, prepare each step, one batch.
+    fn commit(
+        &mut self,
+        p: &Principal,
+        now: u64,
+        key: &str,
+        steps: &[Step],
+        reads: Vec<(String, Version)>,
+    ) -> Result<AtomicResult, JournalError> {
+        let ctx = Ctx {
+            principal: p,
+            now_ms: now,
+        };
+        let mut staged = StagedMap::default();
+        let mut effects = Vec::new();
+        let mut befores = Vec::new();
+        let mut fences: Vec<FenceExpect> = Vec::new();
+        for (i, s) in steps.iter().enumerate() {
+            let mut resolved = s.clone();
+            // handles -> the ids earlier steps chose
+            let sub = |v: &mut Value, staged: &StagedMap| {
+                if let Some(h) = v.as_str().filter(|h| h.starts_with('$'))
+                    && let Some(real) = handle_ids(staged, h)
+                {
+                    *v = json!(real);
+                }
+            };
+            for v in resolved.args.values_mut() {
+                sub(v, &staged);
+            }
+            if let Some(t) = resolved.target.as_mut() {
+                let mut v = json!(t.clone());
+                sub(&mut v, &staged);
+                *t = v.as_str().unwrap().to_owned();
+            }
+            let prep = self
+                .domain
+                .prepare(
+                    &ctx,
+                    &Resolved {
+                        index: i,
+                        step: resolved.clone(),
+                    },
+                    &staged,
+                )
+                .expect("prepare");
+            if let (Some(h), Some(t)) = (&s.bind, &prep.target) {
+                staged.record(h.clone(), Some(json!({"id": t})));
+            }
+            if let Some(t) = &prep.target {
+                staged.record(t.clone(), Some(json!({"prepared": true})));
+                if s.kind != "item.create" {
+                    fences.push(FenceExpect {
+                        target: t.clone(),
+                        presented: s.fences.get(t).copied(),
+                    });
+                }
+            }
+            befores.push(prep.before);
+            effects.push(prep.records);
+        }
+        let batch = AtomicBatch {
+            intent: Intent {
+                principal: p.clone(),
+                idempotency_key: key.into(),
+                request_digest: format!("digest-{key}"),
+                plan_id: None,
+                steps: steps
+                    .iter()
+                    .map(|s| serde_json::to_value(s).unwrap())
+                    .collect(),
+                at_ms: now,
+            },
+            effects,
+            outcome: Outcome {
+                intent: None,
+                receipt: json!({"ok": true, "key": key}),
+                before: befores,
+            },
+            expect: Expect {
+                principal: p.clone(),
+                now_ms: now,
+                versions: reads,
+                fences,
+            },
+        };
+        self.journal.commit_atomic(&batch)
+    }
+
+    fn run(
+        &mut self,
+        p: &Principal,
+        now: u64,
+        key: &str,
+        steps: &[Step],
+    ) -> Result<AtomicResult, JournalError> {
+        let reads = self.plan(p, now, steps).expect("plan");
+        self.commit(p, now, key, steps, reads)
+    }
+}
+
+fn handle_ids(staged: &StagedMap, h: &str) -> Option<String> {
+    match staged.state(h) {
+        StagedState::Present(v) => v["id"].as_str().map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn snapshot<S: disc::Store>(s: &ItemStore<S>) -> (Option<(u64, String)>, flynnos_items::model::View)
+where
+    S::Error: std::fmt::Debug,
+{
+    (s.head(), s.read(|v, _| v.clone()))
+}
+
+fn seed(r: &mut Rig<Mem>) {
+    // E-1 epic, T-2 and T-3 tasks under it
+    let a = who("seed");
+    r.run(
+        &a,
+        10,
+        "seed",
+        &[
+            create(Some("$e"), "epic", json!({"title": "Ship"}), None),
+            create(Some("$a"), "task", json!({"title": "first"}), Some("$e")),
+            create(Some("$b"), "task", json!({"title": "second"}), Some("$e")),
+        ],
+    )
+    .unwrap();
+}
+
+// ------------------------------------------------------------------ Domain
+
+#[test]
+fn vocabulary_is_sorted_and_versions_come_from_the_ledger() {
+    let mut r = Rig::new(open(Mem::new()));
+    let v = r.domain.vocabulary();
+    let mut sorted = v.kinds.clone();
+    sorted.sort();
+    assert_eq!(v.kinds, sorted);
+    assert!(v.id.starts_with("flynnos-items/1/"));
+    assert_eq!(r.domain.current_version("T-2"), None);
+    seed(&mut r);
+    assert_eq!(r.domain.current_version("E-1"), Some(Version("v:1".into())));
+    assert_eq!(r.domain.current_version("T-2"), Some(Version("v:1".into())));
+    assert_eq!(r.domain.current_version("nonsense"), None);
+    let res = r
+        .run(
+            &who("a"),
+            20,
+            "u1",
+            &[at(
+                step(
+                    "item.update",
+                    Some("T-2"),
+                    json!({"set": {"status": "doing"}}),
+                ),
+                "v:1",
+            )],
+        )
+        .unwrap();
+    assert_eq!(
+        res.versions,
+        vec![("T-2".to_owned(), Version("v:2".into()))]
+    );
+    assert_eq!(r.domain.current_version("T-2"), Some(Version("v:2".into())));
+}
+
+#[test]
+fn a_child_can_name_a_parent_made_two_steps_before() {
+    let r = Rig::new(open(Mem::new()));
+    let p = who("a");
+    let steps = [
+        create(Some("$e"), "epic", json!({"title": "Epic"}), None),
+        create(Some("$t"), "task", json!({"title": "Task"}), Some("$e")),
+        step(
+            "item.link",
+            Some("$t"),
+            json!({"type": "relates", "to": "$e"}),
+        ),
+    ];
+    assert!(r.plan(&p, 5, &steps).is_ok());
+    // Without the staged view the handle is unknown: the problem is located.
+    let ctx = Ctx {
+        principal: &p,
+        now_ms: 5,
+    };
+    match r.domain.validate(&ctx, 1, &steps[1], &StagedMap::default()) {
+        Check::Refused(ps) => {
+            assert_eq!(ps[0].step, Some(1));
+            assert_eq!(ps[0].at, "/args/parent");
+            assert_eq!(ps[0].code, "invalid_argument");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn problems_carry_step_and_location_and_nothing_is_written() {
+    let r = Rig::new(open(Mem::new()));
+    let before = snapshot(&r.store);
+    let steps = [
+        create(None, "task", json!({"title": 5}), None),
+        step("item.bogus", None, json!({})),
+        {
+            let mut s = step("item.update", Some("T-9"), json!({"set": {"title": "x"}}));
+            s.for_each = Some(json!([1]));
+            s
+        },
+    ];
+    let p = who("a");
+    let ctx = Ctx {
+        principal: &p,
+        now_ms: 1,
+    };
+    let st = StagedMap::default();
+    let mut codes = Vec::new();
+    for (i, s) in steps.iter().enumerate() {
+        match r.domain.validate(&ctx, i, s, &st) {
+            Check::Refused(ps) => codes.extend(ps.into_iter().map(|p| (p.step, p.at, p.code))),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(
+        codes.contains(&(
+            Some(0),
+            "/args/fields/title".into(),
+            "invalid_argument".into()
+        )),
+        "{codes:?}"
+    );
+    assert!(
+        codes.contains(&(Some(1), "/kind".into(), "invalid_argument".into())),
+        "{codes:?}"
+    );
+    assert!(
+        codes.contains(&(Some(2), "/for_each".into(), "not_supported".into())),
+        "{codes:?}"
+    );
+    assert_eq!(before, snapshot(&r.store));
+}
+
+#[test]
+fn stale_if_version_is_a_conflict_at_plan_time_and_reads_are_reported() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    let ok = at(
+        step(
+            "item.update",
+            Some("T-2"),
+            json!({"set": {"status": "doing"}}),
+        ),
+        "v:1",
+    );
+    let reads = r.plan(&p, 30, std::slice::from_ref(&ok)).unwrap();
+    assert_eq!(reads, vec![("T-2".to_owned(), Version("v:1".into()))]);
+    let stale = at(ok, "v:7");
+    let ps = r.plan(&p, 30, &[stale]).unwrap_err();
+    assert_eq!(ps[0].code, "conflict");
+    assert_eq!(ps[0].at, "/if_version");
+    assert_eq!(ps[0].step, Some(0));
+}
+
+#[test]
+fn no_change_is_a_noop_and_warnings_are_text() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    let ctx = Ctx {
+        principal: &p,
+        now_ms: 1,
+    };
+    let same = at(
+        step(
+            "item.update",
+            Some("T-2"),
+            json!({"set": {"title": "first"}}),
+        ),
+        "v:1",
+    );
+    assert_eq!(
+        r.domain.validate(&ctx, 0, &same, &StagedMap::default()),
+        Check::NoOp
+    );
+    let dup = create(None, "task", json!({"title": "first"}), Some("E-1"));
+    match r.domain.validate(&ctx, 0, &dup, &StagedMap::default()) {
+        Check::WouldApply { warnings, .. } => {
+            assert!(
+                warnings.iter().any(|w| w.starts_with("[likely_duplicate]")),
+                "{warnings:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn validate_batch_catches_a_cycle_no_single_step_shows() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    let steps = [
+        at(
+            step(
+                "item.link",
+                Some("T-2"),
+                json!({"type": "blocks", "to": "T-3"}),
+            ),
+            "v:1",
+        ),
+        at(
+            step(
+                "item.link",
+                Some("T-3"),
+                json!({"type": "blocks", "to": "T-2"}),
+            ),
+            "v:1",
+        ),
+    ];
+    let ctx = Ctx {
+        principal: &p,
+        now_ms: 1,
+    };
+    let empty = StagedMap::default();
+    for (i, s) in steps.iter().enumerate() {
+        assert!(matches!(
+            r.domain.validate(&ctx, i, s, &empty),
+            Check::WouldApply { .. }
+        ));
+    }
+    let ps = r.domain.validate_batch(&ctx, &steps, &empty);
+    assert_eq!(ps.len(), 1, "{ps:?}");
+    assert_eq!((ps[0].step, ps[0].code.as_str()), (Some(1), "cycle"));
+    // and plan() with the staged view sees it at step 1 already
+    assert!(r.plan(&p, 1, &steps).is_err());
+}
+
+#[test]
+fn only_tightens_is_false_for_every_kind() {
+    let r = Rig::new(open(Mem::new()));
+    for k in r.domain.vocabulary().kinds {
+        assert!(
+            !r.domain.only_tightens(&step(&k, Some("T-1"), json!({}))),
+            "{k}"
+        );
+    }
+    assert!(!r.domain.only_tightens(&step("nope", None, json!({}))));
+}
+
+#[test]
+fn inverses_use_before_values() {
+    let r = Rig::new(open(Mem::new()));
+    let before = json!({"kind": "task", "fields": {"title": "old", "priority": 1}, "parent": "E-1",
+        "links": [], "closed": {"resolution": "done"}});
+    let u = step(
+        "item.update",
+        Some("T-2"),
+        json!({"set": {"title": "new", "status": "doing"}, "unset": ["priority"]}),
+    );
+    let inv = r.domain.inverse(&u, Some(&before)).unwrap();
+    assert_eq!(inv.kind, "item.update");
+    assert_eq!(inv.target.as_deref(), Some("T-2"));
+    assert_eq!(inv.args["set"], json!({"title": "old", "priority": 1}));
+    assert_eq!(inv.args["unset"], json!(["status"]));
+    let m = step("item.move", Some("T-2"), json!({"parent": "E-9"}));
+    assert_eq!(
+        r.domain.inverse(&m, Some(&before)).unwrap().args["parent"],
+        json!("E-1")
+    );
+    let l = step(
+        "item.link",
+        Some("T-2"),
+        json!({"type": "blocks", "to": "T-3"}),
+    );
+    let il = r.domain.inverse(&l, None).unwrap();
+    assert_eq!(
+        (il.kind.as_str(), il.args["to"].clone()),
+        ("item.unlink", json!("T-3"))
+    );
+    assert_eq!(r.domain.inverse(&il, None).unwrap().kind, "item.link");
+    let c = step("item.close", Some("T-2"), json!({"resolution": "x"}));
+    assert_eq!(r.domain.inverse(&c, None).unwrap().kind, "item.reopen");
+    let ro = step("item.reopen", Some("T-2"), json!({}));
+    let back = r.domain.inverse(&ro, Some(&before)).unwrap();
+    assert_eq!(
+        (back.kind.as_str(), back.args["resolution"].clone()),
+        ("item.close", json!("done"))
+    );
+    // not enough to build one
+    assert!(
+        r.domain
+            .inverse(&create(None, "task", json!({"title": "x"}), None), None)
+            .is_none()
+    );
+    assert!(
+        r.domain
+            .inverse(
+                &step(
+                    "item.link",
+                    Some("$h"),
+                    json!({"type": "blocks", "to": "T-3"})
+                ),
+                None
+            )
+            .is_none()
+    );
+    assert!(
+        r.domain
+            .inverse(
+                &step(
+                    "item.link",
+                    Some("T-2"),
+                    json!({"type": "blocks", "to": "$h"})
+                ),
+                None
+            )
+            .is_none()
+    );
+    assert!(r.domain.inverse(&u, None).is_none());
+}
+
+// ----------------------------------------------------------------- Journal
+
+#[test]
+fn a_batch_is_one_disc_append_with_versions_echoed() {
+    let mut r = Rig::new(open(Mem::new()));
+    assert_eq!(r.journal.mode(), Mode::Atomic);
+    let p = who("a");
+    let steps = [
+        create(Some("$e"), "epic", json!({"title": "Epic"}), None),
+        create(Some("$t1"), "task", json!({"title": "one"}), Some("$e")),
+        create(Some("$t2"), "task", json!({"title": "two"}), Some("$e")),
+        step(
+            "item.link",
+            Some("$t1"),
+            json!({"type": "blocks", "to": "$t2"}),
+        ),
+    ];
+    let res = r.run(&p, 50, "k1", &steps).unwrap();
+    assert_eq!(res.seq, 1);
+    // creates (3) + link (1) events, one journal record and the seal: one batch.
+    r.store.read(|v, _| {
+        assert_eq!((v.journal[&1].first_seq, v.journal[&1].count), (0, 6));
+    });
+    assert_eq!(r.store.head().unwrap().0, 5);
+    assert_eq!(
+        res.versions,
+        vec![
+            ("E-1".to_owned(), Version("v:1".into())),
+            ("T-2".to_owned(), Version("v:2".into())),
+            ("T-3".to_owned(), Version("v:1".into())),
+        ]
+    );
+    r.store.read(|v, _| {
+        assert_eq!(v.items[&2].parent, Some(1));
+        assert_eq!(v.items[&2].links.len(), 1);
+        assert_eq!(v.journal.len(), 1);
+        assert_eq!(v.items[&2].created.agent, "a");
+    });
+}
+
+#[test]
+fn a_failing_compare_leaves_disc_unchanged() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    let before = snapshot(&r.store);
+    // A batch whose first step is fine and whose second read a stale version.
+    let steps = [
+        create(None, "task", json!({"title": "extra"}), Some("E-1")),
+        at(
+            step(
+                "item.update",
+                Some("T-2"),
+                json!({"set": {"status": "doing"}}),
+            ),
+            "v:1",
+        ),
+    ];
+    let reads = r.plan(&p, 60, &steps).unwrap();
+    // someone else changes T-2 after the plan
+    r.run(
+        &who("b"),
+        61,
+        "other",
+        &[at(
+            step("item.update", Some("T-2"), json!({"set": {"priority": 2}})),
+            "v:1",
+        )],
+    )
+    .unwrap();
+    let mid = snapshot(&r.store);
+    assert_ne!(before, mid);
+    let err = r.commit(&p, 62, "k2", &steps, reads).unwrap_err();
+    assert_eq!(
+        err,
+        JournalError::Conflict {
+            target: "T-2".into(),
+            current: Some(Version("v:2".into())),
+            changed_by: Some("b".into()),
+        }
+    );
+    assert_eq!(mid, snapshot(&r.store), "nothing of the batch may land");
+    // a deleted or unknown target is a conflict with no current version
+    let err = r
+        .commit(
+            &p,
+            63,
+            "k3",
+            &[create(None, "task", json!({"title": "y"}), Some("E-1"))],
+            vec![("T-99".into(), Version("v:1".into()))],
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        JournalError::Conflict {
+            target: "T-99".into(),
+            current: None,
+            changed_by: None
+        }
+    );
+    assert_eq!(mid, snapshot(&r.store));
+}
+
+#[test]
+fn ids_chosen_before_another_create_are_refused_not_renumbered() {
+    let mut r = Rig::new(open(Mem::new()));
+    let p = who("a");
+    let steps = [create(None, "epic", json!({"title": "mine"}), None)];
+    // prepare (ids chosen) ...
+    let ctx = Ctx {
+        principal: &p,
+        now_ms: 1,
+    };
+    let prep = r
+        .domain
+        .prepare(
+            &ctx,
+            &Resolved {
+                index: 0,
+                step: steps[0].clone(),
+            },
+            &StagedMap::default(),
+        )
+        .unwrap();
+    assert_eq!(prep.target.as_deref(), Some("E-1"));
+    // ... another writer creates first ...
+    r.run(
+        &who("b"),
+        2,
+        "b1",
+        &[create(None, "epic", json!({"title": "theirs"}), None)],
+    )
+    .unwrap();
+    let mid = snapshot(&r.store);
+    // ... and the late commit is refused whole.
+    let batch = AtomicBatch {
+        intent: Intent {
+            principal: p.clone(),
+            idempotency_key: "k".into(),
+            request_digest: "d".into(),
+            plan_id: None,
+            steps: vec![],
+            at_ms: 3,
+        },
+        effects: vec![prep.records],
+        outcome: Outcome {
+            intent: None,
+            receipt: json!({}),
+            before: vec![None],
+        },
+        expect: Expect {
+            principal: p,
+            now_ms: 3,
+            versions: vec![],
+            fences: vec![],
+        },
+    };
+    assert!(matches!(
+        r.journal.commit_atomic(&batch),
+        Err(JournalError::Conflict { .. })
+    ));
+    assert_eq!(mid, snapshot(&r.store));
+}
+
+#[test]
+fn ordered_calls_and_garbage_effects_are_refused() {
+    let mut r = Rig::new(open(Mem::new()));
+    let p = who("a");
+    let intent = Intent {
+        principal: p.clone(),
+        idempotency_key: "k".into(),
+        request_digest: "d".into(),
+        plan_id: None,
+        steps: vec![],
+        at_ms: 1,
+    };
+    assert_eq!(
+        r.journal.append_intent(&intent),
+        Err(JournalError::WrongMode)
+    );
+    assert_eq!(
+        r.journal.append_outcome(&Outcome {
+            intent: None,
+            receipt: json!({}),
+            before: vec![]
+        }),
+        Err(JournalError::WrongMode)
+    );
+    assert_eq!(r.journal.unsettled(), Ok(vec![]));
+    let before = snapshot(&r.store);
+    let batch = AtomicBatch {
+        intent,
+        effects: vec![vec![json!({"w": "teleport"})]],
+        outcome: Outcome {
+            intent: None,
+            receipt: json!({}),
+            before: vec![None],
+        },
+        expect: Expect {
+            principal: p,
+            now_ms: 1,
+            versions: vec![],
+            fences: vec![],
+        },
+    };
+    assert!(matches!(
+        r.journal.commit_atomic(&batch),
+        Err(JournalError::Unavailable(_))
+    ));
+    assert_eq!(before, snapshot(&r.store));
+}
+
+#[test]
+fn fences_are_checked_inside_the_commit() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let a = who("a");
+    let b = who("b");
+    let before = snapshot(&r.store);
+    let hold = r.holds.acquire(&a, "T-2", 1_000, 100).unwrap();
+    let upd = |v: &str| {
+        at(
+            step(
+                "item.update",
+                Some("T-2"),
+                json!({"set": {"status": "doing"}}),
+            ),
+            v,
+        )
+    };
+
+    // another principal, no fence
+    let reads = r.plan(&b, 200, &[upd("v:1")]).unwrap();
+    let err = r
+        .commit(&b, 200, "k-b", &[upd("v:1")], reads.clone())
+        .unwrap_err();
+    assert_eq!(
+        err,
+        JournalError::Fenced {
+            target: "T-2".into(),
+            held_by: Some("a".into())
+        }
+    );
+    // the holder's own agent in another session is another principal
+    let a2 = Principal {
+        session: "a-s2".into(),
+        ..a.clone()
+    };
+    let err = r
+        .commit(&a2, 200, "k-a2", &[upd("v:1")], reads.clone())
+        .unwrap_err();
+    assert!(matches!(err, JournalError::Fenced { .. }));
+    // the holder with the wrong fence
+    let mut wrong = upd("v:1");
+    wrong.fences.insert("T-2".into(), Fence(hold.fence.0 + 1));
+    let err = r
+        .commit(&a, 200, "k-a-wrong", &[wrong], reads.clone())
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        JournalError::Fenced {
+            held_by: Some(_),
+            ..
+        }
+    ));
+    // the holder without a fence
+    let err = r
+        .commit(&a, 200, "k-a-none", &[upd("v:1")], reads.clone())
+        .unwrap_err();
+    assert!(matches!(err, JournalError::Fenced { .. }));
+    // hold writes (acquire) are ledger records; the refusals wrote nothing more
+    let held = snapshot(&r.store);
+    assert_ne!(before, held);
+
+    // the holder with the right fence
+    let mut good = upd("v:1");
+    good.fences.insert("T-2".into(), hold.fence);
+    let res = r
+        .commit(&a, 200, "k-a-good", &[good], reads.clone())
+        .unwrap();
+    assert_eq!(
+        res.versions,
+        vec![("T-2".to_owned(), Version("v:2".into()))]
+    );
+    let after_good = snapshot(&r.store);
+
+    // the lease lapses and nobody takes it: the stale fence is still refused,
+    // and a write with no fence goes through
+    let mut stale = upd("v:2");
+    stale.fences.insert("T-2".into(), hold.fence);
+    let reads2 = vec![("T-2".to_owned(), Version("v:2".into()))];
+    let err = r
+        .commit(&a, 5_000, "k-a-lapsed", &[stale], reads2.clone())
+        .unwrap_err();
+    assert_eq!(
+        err,
+        JournalError::Fenced {
+            target: "T-2".into(),
+            held_by: None
+        }
+    );
+    assert_eq!(after_good, snapshot(&r.store));
+    r.commit(&b, 5_000, "k-b-free", &[upd("v:2")], reads2)
+        .unwrap();
+}
+
+#[test]
+fn the_idempotency_index_can_be_rebuilt_from_records_after_reopen() {
+    let dir = std::env::temp_dir().join(format!("flynnos-mws-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.disc");
+    let _ = std::fs::remove_file(&path);
+    let file = || {
+        let fs = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
+        open(fs)
+    };
+    let a = who("a");
+    let first;
+    {
+        let mut r = Rig::new(file());
+        // an interim-style journal record and a hold sit in the same ledger
+        r.store
+            .journal_only(
+                &flynnos_items::Actor {
+                    agent: "a".into(),
+                    session: "a-s1".into(),
+                },
+                json!({"interim": true}),
+            )
+            .unwrap();
+        r.holds.acquire(&a, "E-1", 1_000, 5).unwrap_err(); // no such item yet
+        first = r
+            .run(
+                &a,
+                10,
+                "key-1",
+                &[create(Some("$e"), "epic", json!({"title": "Epic"}), None)],
+            )
+            .unwrap();
+        r.holds.acquire(&a, "E-1", 1_000, 11).unwrap();
+        r.run(
+            &a,
+            12,
+            "key-2",
+            &[create(None, "epic", json!({"title": "Two"}), None)],
+        )
+        .unwrap();
+    }
+    let r = Rig::new(file());
+    let recs = r.journal.records(1, 10).unwrap();
+    assert_eq!(recs.len(), 2);
+    let Record::Atomic(seq, intent, outcome, versions) = &recs[0] else {
+        panic!("{recs:?}")
+    };
+    assert_eq!(*seq, first.seq);
+    assert_eq!(intent.idempotency_key, "key-1");
+    assert_eq!(intent.request_digest, "digest-key-1");
+    assert_eq!(intent.principal, a);
+    assert_eq!(outcome.receipt, json!({"ok": true, "key": "key-1"}));
+    assert_eq!(versions, &first.versions);
+    // paging: from the last sequence plus one; an empty page is the end
+    let page1 = r.journal.records(1, 1).unwrap();
+    assert_eq!(page1.len(), 1);
+    let Record::Atomic(s1, ..) = &page1[0] else {
+        panic!()
+    };
+    let page2 = r.journal.records(s1 + 1, 1).unwrap();
+    let Record::Atomic(s2, intent2, ..) = &page2[0] else {
+        panic!()
+    };
+    assert!(s2 > s1);
+    assert_eq!(intent2.idempotency_key, "key-2");
+    assert!(r.journal.records(s2 + 1, 1).unwrap().is_empty());
+    // the ledger replayed whole
+    assert_eq!(r.store.read(|v, _| v.items.len()), 2);
+    let _ = std::fs::remove_file(&path);
+}
+
+// ------------------------------------------------------------------- Holds
+
+#[test]
+fn an_expired_holder_cannot_write_after_another_takes_the_target() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let a = who("a");
+    let b = who("b");
+    let ha = r.holds.acquire(&a, "T-2", 1_000, 0).unwrap();
+    assert_eq!(
+        r.holds.acquire(&b, "T-2", 1_000, 10),
+        Err(HoldRefusal::Locked {
+            held_by: Some("a".into())
+        })
+    );
+    let hb = r.holds.acquire(&b, "T-2", 1_000, 2_000).unwrap();
+    assert!(hb.fence > ha.fence);
+    assert!(r.holds.check(&a, "T-2", Some(ha.fence), 2_001).is_err());
+    assert!(r.holds.check(&b, "T-2", Some(hb.fence), 2_001).is_ok());
+    assert!(r.holds.check(&b, "T-2", Some(hb.fence), 9_999).is_err());
+    assert!(r.holds.check(&b, "T-2", None, 9_999).is_ok());
+    assert_eq!(r.holds.on("T-2", 2_001).unwrap().holder.agent, "b");
+    assert_eq!(r.holds.on("T-2", 9_999), None);
+}
+
+#[test]
+fn fences_never_repeat_not_after_release_and_not_after_reopen() {
+    let dir = std::env::temp_dir().join(format!("flynnos-mws-fence-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.disc");
+    let _ = std::fs::remove_file(&path);
+    let file = || open(FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap());
+    let a = who("a");
+    let (f1, f2);
+    {
+        let mut r = Rig::new(file());
+        r.run(
+            &a,
+            1,
+            "e",
+            &[create(None, "epic", json!({"title": "E"}), None)],
+        )
+        .unwrap();
+        let h1 = r.holds.acquire(&a, "E-1", 1_000, 2).unwrap();
+        f1 = h1.fence;
+        // renewal by the holder keeps the fence and moves the expiry
+        let renewed = r.holds.acquire(&a, "E-1", 5_000, 3).unwrap();
+        assert_eq!(
+            (renewed.fence, renewed.id.clone()),
+            (h1.fence, h1.id.clone())
+        );
+        assert_eq!(renewed.expires_ms, 5_003);
+        r.holds.release(&a, &h1.id, 4).unwrap();
+        assert_eq!(r.holds.release(&a, &h1.id, 4), Err(HoldRefusal::NoSuchHold));
+        f2 = r.holds.acquire(&a, "E-1", 1_000, 5).unwrap().fence;
+        assert!(f2 > f1);
+    }
+    let mut r = Rig::new(file());
+    // the live hold survived the restart, with its fence
+    assert_eq!(r.holds.on("E-1", 6).unwrap().fence, f2);
+    let h = r.holds.acquire(&a, "E-1", 1_000, 5_000).unwrap(); // lapsed: a fresh one
+    assert!(h.fence > f2);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn hold_limits_and_bad_targets() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    r.holds = DiscHolds::new(r.store.clone(), 900_000, 1);
+    let a = who("a");
+    let b = who("b");
+    assert_eq!(r.holds.acquire(&a, "T-2", 0, 0), Err(HoldRefusal::BadTtl));
+    assert_eq!(
+        r.holds.acquire(&a, "T-2", 900_001, 0),
+        Err(HoldRefusal::BadTtl)
+    );
+    r.holds.acquire(&a, "T-2", 1_000, 0).unwrap();
+    assert_eq!(
+        r.holds.acquire(&a, "T-3", 1_000, 0),
+        Err(HoldRefusal::TooMany)
+    );
+    // another principal has its own allowance
+    r.holds.acquire(&b, "T-3", 1_000, 0).unwrap();
+    // an id that is not an item, and an item that does not exist
+    assert_eq!(
+        r.holds.acquire(&b, "banana", 1_000, 0),
+        Err(HoldRefusal::NoSuchHold)
+    );
+    assert_eq!(
+        r.holds.acquire(&b, "T-99", 1_000, 0),
+        Err(HoldRefusal::NoSuchHold)
+    );
+    // release needs the holder
+    let h = r.holds.on("T-2", 1).unwrap();
+    assert_eq!(r.holds.release(&b, &h.id, 1), Err(HoldRefusal::NoSuchHold));
+    assert_eq!(r.holds.release(&a, "nope", 1), Err(HoldRefusal::NoSuchHold));
+    r.holds.release(&a, &h.id, 1).unwrap();
+    assert_eq!(r.holds.on("T-2", 1), None);
+}
+
+#[test]
+fn a_legacy_claim_blocks_the_engine_and_the_other_way_round() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let b = who("b");
+    // interim claim by a on T-2
+    let a_actor = flynnos_items::Actor {
+        agent: "a".into(),
+        session: "a-s1".into(),
+    };
+    r.store
+        .claim(&a_actor, &[2], 10_000, None, json!({}))
+        .unwrap();
+    let now = r.store.now_ms() as u64;
+    assert_eq!(
+        r.holds.acquire(&b, "T-2", 1_000, now),
+        Err(HoldRefusal::Locked {
+            held_by: Some("a".into())
+        })
+    );
+    let u = at(
+        step(
+            "item.update",
+            Some("T-2"),
+            json!({"set": {"status": "doing"}}),
+        ),
+        "v:1",
+    );
+    let reads = r.plan(&b, now, std::slice::from_ref(&u)).unwrap();
+    assert!(matches!(
+        r.commit(&b, now, "k", &[u], reads),
+        Err(JournalError::Fenced {
+            held_by: Some(_),
+            ..
+        })
+    ));
+}
+
+// --------------------------------------------------------------- Principal
+
+#[test]
+fn principals_come_from_meta_config_or_the_connection_and_are_self_asserted() {
+    let meta = |v: Value| -> Map<String, Value> { v.as_object().cloned().unwrap() };
+    let none = Map::new();
+    let cfg = ConfigPrincipals {
+        default_agent: Some("claude-main".into()),
+        default_session: Some("fallback".into()),
+    };
+
+    let p = cfg
+        .principal(
+            Some("conn-7"),
+            &meta(json!({"io.mws/principal": {"agent": "builder", "session": "s9"}})),
+        )
+        .unwrap();
+    assert_eq!(
+        (p.agent.as_str(), p.session.as_str(), p.assurance),
+        ("builder", "s9", Assurance::SelfAsserted)
+    );
+    // agent from config, session from the connection
+    let p = cfg.principal(Some("conn-7"), &none).unwrap();
+    assert_eq!(
+        (p.agent.as_str(), p.session.as_str()),
+        ("claude-main", "conn-7")
+    );
+    // session from config when nothing else
+    assert_eq!(cfg.principal(None, &none).unwrap().session, "fallback");
+    // no agent anywhere: refused
+    let bare = ConfigPrincipals::default();
+    assert!(bare.principal(Some("conn"), &none).is_none());
+    // agent but no session anywhere: refused
+    let half = ConfigPrincipals {
+        default_agent: Some("x".into()),
+        default_session: None,
+    };
+    assert!(half.principal(None, &none).is_none());
+    // overlong and empty values are ignored, not trusted
+    let long = "x".repeat(129);
+    let m = meta(json!({"io.mws/principal": {"agent": long, "session": ""}}));
+    let p = cfg.principal(Some("c"), &m).unwrap();
+    assert_eq!((p.agent.as_str(), p.session.as_str()), ("claude-main", "c"));
+    // never authenticated
+    assert_eq!(
+        cfg.principal(Some("c"), &none).unwrap().assurance,
+        Assurance::SelfAsserted
+    );
+}
