@@ -101,12 +101,44 @@ First set:
 - inline images and PDFs.
 
 ## 4. The ticket model
-**Open: waiting for Joshua's next batches.** Placeholders from the walk-through:
-- types: epic, task, bug, question, decision;
-- whether Joshua's verbatim words become "source" records linked to the decisions they produced;
-- closed lists for status and stage, checked by the server;
-- typed links: PR, CI run, commit, test result, document, picture;
-- short readable IDs (`FT-21`).
+Source: batch 2 (everything-app `docs/source/2026-12-05-tickets-2.md`). Still being gathered.
+
+### 4.1 Scope: Joshua's whole life
+- One system for everything, from "change the oil in the Kia" to "update firmware on solar charge controller #2" to "write a new plugin for feature X on FlynnOS".
+- It must handle messy, mixed, personal and technical work in one place.
+
+### 4.2 Minimum fields (Joshua's list)
+| Field | Notes (draft) |
+|---|---|
+| Ticket number | Short readable ID (`FT-21`), never reused. |
+| Subject | One-line summary. |
+| Name | To confirm with Joshua: how this differs from subject, e.g. a short handle or display name. |
+| Date | Created at. |
+| Last edited | Date and time, set by the server. |
+| Status | Closed list, checked by the server. |
+| Due date | Optional, with time and time zone. |
+| Kind | Closed list, extendable, e.g. chore, maintenance, build, bug, idea, question, decision. |
+| Category | To confirm: one category, or a tree. |
+| Project link | Link to a project. |
+| Epic link | Link to an epic. |
+| Relates to | Typed links to other tickets and to items in other plugins. |
+| What sparked it | Origin: a message, a reading or alert, a meeting, another ticket, Joshua's words. |
+| Body | Long text (markdown). |
+| Comments | Append-only thread. |
+| Tags | Many per ticket. |
+
+### 4.3 Filtering and grouping
+- Any field can be a filter, sort or group key: tags, kinds, epics, projects, categories, status, dates, links, who holds it.
+- Saved views, usable by both Claude and the web view.
+
+### 4.4 Attachments
+- Files can be attached: mostly PDFs, pictures, and archives (zip, tarball), and others.
+- Stored once, by content hash, in the store for big files (stage 3), and referenced from the ticket.
+- `get` returns small previews and handles, not the bytes, unless asked.
+
+### 4.5 Links across FlynnOS
+- Tickets link to and from items in the other plugins: lists, calendar, reminders, notes, and anything in the knowledge store (documents, files, articles).
+- Links work both ways and are typed, using one link model shared by every plugin. That puts the link graph in the core, not inside tickets.
 
 ## 5. Standards we must build against
 - **MWS (MCP Write Safety, isokron.ai/mws), 0.9 or newer.** Applies to every write; see 2.4.
