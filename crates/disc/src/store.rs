@@ -33,6 +33,11 @@ pub trait Store {
     /// `Ok`. After any `Err` from a store, reopen it, read `len`, and reconcile
     /// with [`persist_new`], which writes only what is missing and refuses a
     /// store whose content has diverged.
+    ///
+    /// Caveat: after a failed fsync on Linux, a reopen and `len` can read stale
+    /// page cache that is not on disk, so this reconcile step can trust bytes
+    /// that are not durable. The only truly safe recovery is to rewrite the
+    /// ledger to a new file, or to treat the store as failed.
     fn append_batch(&mut self, batch: &[Vec<u8>]) -> Result<(), Self::Error>;
 
     /// Make everything written so far durable.

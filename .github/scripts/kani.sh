@@ -2,7 +2,7 @@
 # Run one Kani harness in a throwaway package and judge the log.
 # Usage: kani.sh PKG_DIR HARNESS TIMEOUT_SECONDS LOG_DIR
 # Prints one markdown table row on stdout. Exit 0 when the harness is accepted,
-# 1 when it is not (failed, timed out, or vacuous).
+# 1 when it is not (failed or vacuous), 2 when it timed out (row says "timed out").
 #
 # Vacuity guard: a harness is accepted only if its log shows
 # `VERIFICATION:- SUCCESSFUL`, exactly one harness run, at least one SATISFIED
@@ -35,9 +35,12 @@ ok=1
 [ -z "$badstat" ] || ok=0
 [ "${nsat:-0}" -ge 1 ] || ok=0
 grep -qE 'Complete - 1 successfully verified harness(es)?, 0 failures, 1 total' "$log" || ok=0
+if [ "$rc" -eq 124 ]; then
+  echo "| $h | timed out after ${limit}s, covers satisfied: ${nsat:-0} | $((e - s)) |"
+  exit 2
+fi
 note=""
-[ "$rc" -ne 124 ] || note=" (timed out after ${limit}s)"
-[ "$ok" -eq 1 ] || note="$note (not accepted)"
+[ "$ok" -eq 1 ] || note=" (not accepted)"
 echo "| $h | ${verdict:-no verdict (rc $rc)}$note, covers satisfied: ${nsat:-0} | $((e - s)) |"
 if [ "$ok" -ne 1 ]; then
   { echo '```'; echo "$badstat"; grep -E 'Failed Checks|unwinding assertion|FAILURE|UNSATISFIABLE|UNREACHABLE|error|Complete -' "$log" | head -12; echo '```'; } >&2

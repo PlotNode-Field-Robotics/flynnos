@@ -51,7 +51,11 @@
 //! so a retry that succeeds proves nothing. Frames written but not confirmed
 //! durable stay in the file; under `Batched` that can include earlier frames
 //! whose `append_batch` already returned `Ok`. Reopen, read `len`, and bring
-//! the store back in step with the ledger by `disc::persist_new`.
+//! the store back in step with the ledger by `disc::persist_new`. Caveat on
+//! Linux: after an `fsync` failure, a reopen can read stale page cache that is
+//! not on disk, so reconciling against what the reopened file shows can be
+//! wrong. The only truly safe recovery is to rewrite the ledger into a new
+//! file, or to treat the store as failed.
 //! [`SyncPolicy::Manual`] never syncs by itself: the caller decides when
 //! with [`Store::sync`]; a power cut may then lose the newest batches (and
 //! leave a torn tail, see below). Creating a new file also syncs its parent

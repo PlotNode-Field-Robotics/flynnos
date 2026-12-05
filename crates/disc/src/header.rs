@@ -1,7 +1,7 @@
 //! The 105-byte header and the record (header plus payload).
 //!
 //! Canonical form: version 1, flags only b0..b2, label 0..=4, a basis exactly
-//! when flag b0 is set, a basis for labels `document` and `joshua`, epoch at
+//! when flag b0 is set, a basis for labels `document` and `owner`, epoch at
 //! least 1. Anything else is refused on encode and on decode.
 
 use crate::digest::{Digest, chain_hash};
@@ -27,7 +27,7 @@ pub const LABEL_OUTSIDE: u8 = 0;
 pub const LABEL_AI_GUESS: u8 = 1;
 pub const LABEL_RESEARCH: u8 = 2;
 pub const LABEL_DOCUMENT: u8 = 3;
-pub const LABEL_JOSHUA: u8 = 4;
+pub const LABEL_OWNER: u8 = 4;
 
 /// Why bytes or a header are not canonical.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +38,11 @@ pub enum FormatError {
     Version,
     /// A flag outside b0..b2 is set.
     ReservedFlags,
-    /// The label is above `joshua`.
+    /// The label is above `owner`.
     Label,
     /// Flag b0 and the presence of a basis disagree.
     BasisFlag,
-    /// Label `document` or `joshua` without a basis.
+    /// Label `document` or `owner` without a basis.
     BasisRequired,
     /// Epoch 0.
     Epoch,
@@ -76,7 +76,7 @@ impl Header {
         if self.flags & !FLAG_MASK != 0 {
             return Err(FormatError::ReservedFlags);
         }
-        if self.label > LABEL_JOSHUA {
+        if self.label > LABEL_OWNER {
             return Err(FormatError::Label);
         }
         if (self.flags & FLAG_BASIS != 0) != self.basis.is_some() {
@@ -264,7 +264,7 @@ mod tests {
                 LABEL_AI_GUESS,
                 LABEL_RESEARCH,
                 LABEL_DOCUMENT,
-                LABEL_JOSHUA
+                LABEL_OWNER
             ),
             (0, 1, 2, 3, 4)
         );
@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(Header::decode(&e), Err(FormatError::Label));
         e[35] = 3; // `document` without a basis
         assert_eq!(Header::decode(&e), Err(FormatError::BasisRequired));
-        e[35] = 4; // `joshua` without a basis
+        e[35] = 4; // `owner` without a basis
         assert_eq!(Header::decode(&e), Err(FormatError::BasisRequired));
         e[35] = 2;
         assert!(Header::decode(&e).is_ok());

@@ -4,12 +4,12 @@
 //! that can be seen in the records: canonical headers, gap-free `seq`, `prev`,
 //! `phash`, monotone `t` and b2 only on a clamp, the stream version count, a
 //! seal after every batch that covers it exactly, a canonical seal header, one
-//! `t`, b2 and epoch per batch, and a sealed basis for label `joshua`. What it
+//! `t`, b2 and epoch per batch, and a sealed basis for label `owner`. What it
 //! cannot see (the ceiling, the caller's `t_src`) it does not check.
 
 use crate::digest::{Digest, payload_hash};
 use crate::header::{
-    FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, Header, LABEL_JOSHUA, LABEL_OUTSIDE, Record,
+    FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, Header, LABEL_OUTSIDE, LABEL_OWNER, Record,
 };
 use crate::seal::{SEAL_KIND, SEAL_SV, Seal};
 use alloc::borrow::Cow;
@@ -280,7 +280,7 @@ pub enum VerifyKind {
     Epoch,
     /// `sver` is not the stream's version plus one.
     Sver,
-    /// Label `joshua` with a basis that is in no sealed batch.
+    /// Label `owner` with a basis that is in no sealed batch.
     Basis,
     /// A seal's `first` or `count` does not match its batch.
     SealCoverage,
@@ -367,7 +367,7 @@ fn replay_cows<'a, D: Digest>(
             if st.stream_version(hd.stream).checked_add(1) != Some(hd.sver) {
                 return Err(fail(VerifyKind::Sver));
             }
-            if hd.label == LABEL_JOSHUA && !hd.basis.is_some_and(|b| st.is_sealed(&b)) {
+            if hd.label == LABEL_OWNER && !hd.basis.is_some_and(|b| st.is_sealed(&b)) {
                 return Err(fail(VerifyKind::Basis));
             }
         }
@@ -420,7 +420,7 @@ mod tests {
     use crate::header::{FLAG_BASIS, Header};
     use crate::testutil::{Sha, ctx, draft, rechain};
 
-    /// Three batches: two records, then one clamped, then one `joshua` record
+    /// Three batches: two records, then one clamped, then one `owner` record
     /// whose basis is the phash of record 0. Seven records, seqs 0..=6.
     fn history() -> State {
         let s = append(
@@ -839,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn joshua_needs_a_basis_in_an_earlier_sealed_batch() {
+    fn owner_needs_a_basis_in_an_earlier_sealed_batch() {
         let good = history().records().to_vec();
         assert_eq!(good[5].header.label, 4);
         // a basis nobody sealed

@@ -10,8 +10,8 @@
 
 use crate::digest::{Digest, payload_hash};
 use crate::header::{
-    FLAG_BASIS, FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, Header, LABEL_DOCUMENT, LABEL_JOSHUA,
-    LABEL_OUTSIDE, Record,
+    FLAG_BASIS, FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, Header, LABEL_DOCUMENT, LABEL_OUTSIDE,
+    LABEL_OWNER, Record,
 };
 use crate::seal::{SEAL_KIND, SEAL_SV, Seal, TSRC_MAX};
 use crate::state::{Checkpoint, State};
@@ -63,7 +63,7 @@ pub enum Refusal {
     BatchTooLarge,
     /// `tsrc` above 4.
     TimeSource,
-    /// The label ceiling is above `joshua`.
+    /// The label ceiling is above `owner`.
     Ceiling,
     /// Draft `index` uses kind 0, the seal.
     ReservedKind {
@@ -73,15 +73,15 @@ pub enum Refusal {
     PayloadTooLarge {
         index: usize,
     },
-    /// Draft `index` asks for a label above `joshua`.
+    /// Draft `index` asks for a label above `owner`.
     Label {
         index: usize,
     },
-    /// Draft `index` is stamped `document` or `joshua` without a basis.
+    /// Draft `index` is stamped `document` or `owner` without a basis.
     BasisRequired {
         index: usize,
     },
-    /// Draft `index` is stamped `joshua`, but its basis is in no sealed batch.
+    /// Draft `index` is stamped `owner`, but its basis is in no sealed batch.
     BasisNotInLedger {
         index: usize,
     },
@@ -171,7 +171,7 @@ fn append_batch<D: Digest>(
     if ctx.tsrc > TSRC_MAX {
         return Err(Refusal::TimeSource);
     }
-    if ctx.ceiling > LABEL_JOSHUA {
+    if ctx.ceiling > LABEL_OWNER {
         return Err(Refusal::Ceiling);
     }
     // Time never goes backwards (the clock never runs backwards).
@@ -184,7 +184,7 @@ fn append_batch<D: Digest>(
         if dr.kind == SEAL_KIND {
             return Err(Refusal::ReservedKind { index });
         }
-        if dr.label > LABEL_JOSHUA {
+        if dr.label > LABEL_OWNER {
             return Err(Refusal::Label { index });
         }
         let plen =
@@ -195,7 +195,7 @@ fn append_batch<D: Digest>(
             return Err(Refusal::BasisRequired { index });
         }
         // A basis must be in an earlier, sealed batch (this batch is sealed last).
-        if label == LABEL_JOSHUA && !dr.basis.is_some_and(|b| st.is_sealed(&b)) {
+        if label == LABEL_OWNER && !dr.basis.is_some_and(|b| st.is_sealed(&b)) {
             return Err(Refusal::BasisNotInLedger { index });
         }
         let current = st.stream_version(dr.stream);
@@ -494,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn document_and_joshua_labels_need_a_basis() {
+    fn document_and_owner_labels_need_a_basis() {
         let c = ctx(1);
         for label in [3u8, 4] {
             let r = append(&State::new(), &[draft(1, 1, 1, label, b"x")], &c, &Sha);
@@ -516,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn joshua_needs_a_basis_already_sealed_in_the_ledger() {
+    fn owner_needs_a_basis_already_sealed_in_the_ledger() {
         let (s, c) = one(1000);
         let known = s.records()[0].header.phash;
         let mut dr = draft(2, 8, 1, 4, b"approved");
@@ -538,9 +538,9 @@ mod tests {
         );
         // A record of the same, still open batch does not count.
         let first = draft(2, 8, 1, 1, b"zzz");
-        let mut joshua = draft(2, 8, 2, 4, b"q");
-        joshua.basis = Some(payload_hash(&Sha, b"zzz"));
-        let r = append(&State::new(), &[first, joshua], &c, &Sha);
+        let mut owner = draft(2, 8, 2, 4, b"q");
+        owner.basis = Some(payload_hash(&Sha, b"zzz"));
+        let r = append(&State::new(), &[first, owner], &c, &Sha);
         assert_eq!(r, Err(Refusal::BasisNotInLedger { index: 1 }));
     }
 
