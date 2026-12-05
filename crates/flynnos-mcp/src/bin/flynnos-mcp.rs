@@ -3,6 +3,7 @@
 //! ```text
 //! flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME] [--session LABEL]
 //!             [--read-only true|false] [--http-token-env VAR]
+//!             [--allowed-host HOST]... [--allowed-origin ORIGIN]...
 //! ```
 //!
 //! stdio by default; `--http 127.0.0.1:8787` serves Streamable HTTP at /mcp.
@@ -26,6 +27,8 @@ struct Opts {
     session: String,
     read_only: bool,
     token_env: Option<String>,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
 }
 
 fn die(msg: &str) -> ! {
@@ -49,6 +52,8 @@ fn opts() -> Opts {
         session: std::env::var("FLYNNOS_SESSION").unwrap_or_else(|_| "stdio".into()),
         read_only: false,
         token_env: None,
+        allowed_hosts: Vec::new(),
+        allowed_origins: Vec::new(),
     };
     if let Ok(v) = std::env::var("FLYNNOS_READ_ONLY") {
         o.read_only = parse_bool("FLYNNOS_READ_ONLY", &v);
@@ -72,9 +77,11 @@ fn opts() -> Opts {
             "--session" => o.session = val("--session"),
             "--read-only" => o.read_only = parse_bool("--read-only", &val("--read-only")),
             "--http-token-env" => o.token_env = Some(val("--http-token-env")),
+            "--allowed-host" => o.allowed_hosts.push(val("--allowed-host")),
+            "--allowed-origin" => o.allowed_origins.push(val("--allowed-origin")),
             "-h" | "--help" => {
                 println!(
-                    "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME] [--session LABEL] [--read-only true|false] [--http-token-env VAR]"
+                    "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]..."
                 );
                 std::process::exit(0);
             }
@@ -91,11 +98,73 @@ fn ok_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-struct LockGuard(std::path::PathBuf);
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// Equal bytes, in time that does not depend on where they first differ.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut d = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        d |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
     }
+    d == 0
+}
+
+/// Take an advisory OS lock (`flock`) beside the ledger. The kernel drops it
+/// when the process ends however it ends, so a crash leaves nothing stale.
+fn lock_ledger(path: &std::path::Path) -> std::fs::File {
+    let lock = path.with_extension("lock");
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)
+        .unwrap_or_else(|e| die(&format!("cannot open {}: {e}", lock.display())));
+    match f.try_lock() {
+        Ok(()) => f,
+        Err(std::fs::TryLockError::WouldBlock) => die(&format!(
+            "{} is locked: another flynnos-mcp is using this ledger",
+            lock.display()
+        )),
+        Err(e) => die(&format!("cannot lock {}: {e}", lock.display())),
+    }
+}
+
+/// The bearer token from the environment, checked against the bind address.
+/// Called before anything is opened or locked.
+fn http_token(o: &Opts) -> Option<String> {
+    let addr = o.http?;
+    let token = o
+        .token_env
+        .as_ref()
+        .map(|v| std::env::var(v).unwrap_or_else(|_| die(&format!("{v} is not set"))));
+    if !addr.ip().is_loopback() {
+        if token.is_none() {
+            die("refusing to listen on a non-loopback address without --http-token-env");
+        }
+        if o.allowed_hosts.is_empty() {
+            die("a non-loopback --http address needs --allowed-host (the Host names clients use)");
+        }
+    }
+    token
+}
+
+/// Stateless (spec 2026-07-28 section 2.1), Host and Origin checked.
+fn http_config(o: &Opts) -> rmcp::transport::streamable_http_server::StreamableHttpServerConfig {
+    // A request that carries an Origin must match this list; with none given,
+    // only loopback pages may call a loopback server.
+    let mut origins = o.allowed_origins.clone();
+    if origins.is_empty() {
+        origins = ["http://localhost:*", "http://127.0.0.1:*", "http://[::1]:*"]
+            .map(String::from)
+            .to_vec();
+    }
+    let mut c = rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_allowed_origins(origins)
+        .enforce_origin_validation();
+    if !o.allowed_hosts.is_empty() {
+        c = c.with_allowed_hosts(o.allowed_hosts.clone());
+    }
+    c
 }
 
 async fn serve<S>(store: S, o: &Opts) -> Result<(), Box<dyn std::error::Error>>
@@ -129,33 +198,26 @@ where
         }
         Some(addr) => {
             use rmcp::transport::streamable_http_server::{
-                StreamableHttpServerConfig, StreamableHttpService,
-                session::local::LocalSessionManager,
+                StreamableHttpService, session::local::LocalSessionManager,
             };
-            let token = o
-                .token_env
-                .as_ref()
-                .map(|v| std::env::var(v).unwrap_or_else(|_| die(&format!("{v} is not set"))));
-            if token.is_none() && !addr.ip().is_loopback() {
-                die("refusing to listen on a non-loopback address without --http-token-env");
-            }
+            let token = http_token(o);
             let ct = tokio_util::sync::CancellationToken::new();
             let svc: StreamableHttpService<FlynnServer<S>, LocalSessionManager> =
                 StreamableHttpService::new(
                     move || Ok(server.clone()),
                     Default::default(),
-                    StreamableHttpServerConfig::default().with_cancellation_token(ct.child_token()),
+                    http_config(o).with_cancellation_token(ct.child_token()),
                 );
             let mut app = axum::Router::new().route_service("/mcp", svc);
             if let Some(t) = token {
-                let want = format!("Bearer {t}");
+                let want = Arc::new(format!("Bearer {t}"));
                 app = app.layer(axum::middleware::from_fn(
                     move |req: axum::extract::Request, next: axum::middleware::Next| {
                         let ok = req
                             .headers()
                             .get("authorization")
                             .and_then(|v| v.to_str().ok())
-                            .is_some_and(|v| v == want);
+                            .is_some_and(|v| ct_eq(v.as_bytes(), want.as_bytes()));
                         async move {
                             if ok {
                                 next.run(req).await
@@ -202,23 +264,13 @@ async fn main() {
     if !ok_name(&o.session) {
         die("--session must be 1-48 characters of letters, digits, . _ -");
     }
+    // Everything that can be refused is refused before a lock is taken.
+    let _ = http_token(&o);
     let r = match &o.data {
         None => serve(MemStore::new(), &o).await,
         Some(p) => {
             let path = std::path::PathBuf::from(p);
-            let lock = path.with_extension("lock");
-            if std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock)
-                .is_err()
-            {
-                die(&format!(
-                    "{} exists: another server is using this ledger, or it crashed. Check, then remove it.",
-                    lock.display()
-                ));
-            }
-            let _guard = LockGuard(lock);
+            let _lock = lock_ledger(&path);
             let fs = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse)
                 .unwrap_or_else(|e| die(&format!("ledger does not open: {e}")));
             serve(fs, &o).await

@@ -416,14 +416,15 @@ fn leases_expire_and_stale_generations_are_refused() {
         json!({"plan_id": p["plan_id"], "idempotency_key": "key-a-write1"}),
         &a,
     );
-    // the token never comes back, not even on a replay
+    // a replay while the lease is live returns the same token again
     let replay = t.ok(
         "claim",
         json!({"ids": ["T-1"], "ttl_s": 30, "idempotency_key": "key-claim-a1"}),
         &a,
     );
     assert_eq!(replay["mws"]["replayed"], true);
-    assert!(!replay.to_string().contains(&token));
+    assert_eq!(replay["data"]["token"], json!(token));
+
     // the lease runs out
     t.clock.advance(31_000);
     let (sc, _, _) = t.call("plan", json!({"ops": [{"op":"update","id":"T-1","expected_version":"v:2","set":{"priority":3}}], "claim": {"id": "cl-1", "token": token}}), &a);
@@ -661,4 +662,109 @@ fn closed_error_codes_only() {
         assert!(flynnos_mcp::result::CODES.contains(&code), "{code}");
         assert!(sc["error"]["legal_next"].is_array());
     }
+}
+
+#[test]
+fn claim_replay_token_and_tokenless_release() {
+    let t = t();
+    let (a, b) = (who("a"), who("b"));
+    t.apply_ops(
+        json!([{"op":"create","kind":"task","fields":{"title":"X","description":"d"}}]),
+        "key-seed-0003",
+        &a,
+    );
+    let c = t.ok(
+        "claim",
+        json!({"ids": ["T-1"], "ttl_s": 60, "idempotency_key": "key-claim-nt1"}),
+        &a,
+    );
+    let token = c["data"]["token"].clone();
+    let r = t.ok(
+        "claim",
+        json!({"ids": ["T-1"], "ttl_s": 60, "idempotency_key": "key-claim-nt1"}),
+        &a,
+    );
+    assert_eq!(r["data"]["token"], token);
+    // restart: the token is only in memory
+    t.core.interim.lock().unwrap().tokens.clear();
+    let r = t.ok(
+        "claim",
+        json!({"ids": ["T-1"], "ttl_s": 60, "idempotency_key": "key-claim-nt1"}),
+        &a,
+    );
+    assert!(r["data"].get("token").is_none());
+    let (sc, _, _) = t.call(
+        "release",
+        json!({"claim": "cl-1", "idempotency_key": "key-rel-nt-01"}),
+        &b,
+    );
+    assert_eq!(sc["mws"]["code"], "not_permitted");
+    t.ok(
+        "release",
+        json!({"claim": "cl-1", "idempotency_key": "key-rel-nt-02"}),
+        &a,
+    );
+    assert_eq!(
+        t.ok("get", json!({"ids": ["T-1"], "view": "work"}), &a)["items"][0]["claim"],
+        Value::Null
+    );
+}
+
+#[test]
+fn unknown_tool_is_known_to_nobody_and_plans_ignore_the_clock() {
+    let t = t();
+    assert!(t.core.knows("find") && !t.core.knows("nope"));
+    let a = who("a");
+    let op = json!([{"op":"create","kind":"epic","fields":{"title":"x"}}]);
+    let p1 = t.ok("plan", json!({"ops": op}), &a)["plan_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.clock.advance(5_000_000);
+    let p2 = t.ok("plan", json!({"ops": op}), &a)["plan_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let n = |p: &str| p[3..].parse::<u64>().unwrap();
+    assert_eq!(n(&p2), n(&p1) + 1);
+}
+
+#[test]
+fn for_each_is_refused_before_it_expands_and_oversized_templates_are_refused() {
+    let t = t();
+    let a = who("a");
+    let values: Vec<usize> = (0..100_000).collect();
+    let start = std::time::Instant::now();
+    let (sc, err, _) = t.call("plan", json!({"ops": [{"op":"for_each","values":values,"template":{"op":"create","kind":"epic","fields":{"title":"e {i}"}}}]}), &a);
+    assert!(err);
+    assert!(
+        sc["error"]["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("would expand")
+    );
+    assert!(start.elapsed().as_secs() < 5);
+    let big = "x".repeat(9_000);
+    let (sc, err, _) = t.call("plan", json!({"ops": [{"op":"for_each","values":["a"],"template":{"op":"create","kind":"epic","fields":{"title":big}}}]}), &a);
+    assert!(err);
+    assert!(
+        sc["error"]["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("template is larger")
+    );
+}
+
+#[test]
+fn an_over_budget_first_row_is_marked_truncated() {
+    let t = t();
+    let a = who("a");
+    t.apply_ops(json!([{"op":"create","kind":"task","fields":{"title":"x","description":"d".repeat(3000)}}]), "key-trunc-001", &a);
+    let r = t.ok(
+        "get",
+        json!({"ids": ["T-1"], "view": "full", "max_bytes": 500}),
+        &a,
+    );
+    assert_eq!(r["items"].as_array().unwrap().len(), 1);
+    assert_eq!(r["truncated"], true);
 }

@@ -91,6 +91,12 @@ where
         let who = ident_of(&self.core.cfg.default_actor, &context.extensions);
         let core = self.core.clone();
         async move {
+            if !core.knows(&request.name) {
+                return Err(ErrorData::invalid_params(
+                    format!("unknown tool {}", request.name),
+                    None,
+                ));
+            }
             let r = tokio::task::spawn_blocking(move || {
                 core.call(&request.name, request.arguments, &who)
             })

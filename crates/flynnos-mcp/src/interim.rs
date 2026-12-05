@@ -36,8 +36,15 @@ pub enum KeyState {
 
 #[derive(Default)]
 pub struct Interim {
+    /// Plan ids count up from a random start, so they never depend on the
+    /// clock and are not reused after a restart.
     pub next_plan: u64,
     pub plans: BTreeMap<u64, PlanRec>,
+    /// plan number -> digest of every plan applied (from the ledger), so a
+    /// replay can be checked against the plan it was made for
+    applied: BTreeMap<u64, String>,
+    /// claim receipt -> token, in memory only: never in the ledger or a log
+    pub tokens: BTreeMap<u64, String>,
     keys: BTreeMap<(String, String), (String, u64)>,
 }
 
@@ -46,9 +53,11 @@ impl Interim {
     where
         S::Error: std::fmt::Debug,
     {
-        let now = store.now_ms();
+        let mut raw = [0u8; 6];
+        flynnos_items::store::Rng::fill(&flynnos_items::store::OsRng, &mut raw);
+        let start = raw.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b)) | 1;
         let mut im = Interim {
-            next_plan: ((now / 1000) as u64 % 1_000_000) * 100 + 1,
+            next_plan: start,
             ..Default::default()
         };
         store.read(|v, _| {
@@ -64,6 +73,15 @@ impl Interim {
         if b.get("interim").and_then(Value::as_u64) != Some(1) {
             return;
         }
+        if let (Some(n), Some(d)) = (
+            b.get("plan")
+                .and_then(Value::as_str)
+                .and_then(|p| p.strip_prefix("pl-"))
+                .and_then(|p| p.parse::<u64>().ok()),
+            b.get("digest").and_then(Value::as_str),
+        ) {
+            self.applied.insert(n, d.to_owned());
+        }
         if let (Some(k), Some(h)) = (
             b.get("key").and_then(Value::as_str),
             b.get("hash").and_then(Value::as_str),
@@ -71,6 +89,18 @@ impl Interim {
             self.keys
                 .insert((j.meta.agent.clone(), k.to_owned()), (h.to_owned(), j.no));
         }
+    }
+
+    /// The digest of plan `n`, live or already applied.
+    pub fn digest_of(&self, n: u64) -> Option<String> {
+        self.plans
+            .get(&n)
+            .map(|p| p.planned.digest.clone())
+            .or_else(|| self.applied.get(&n).cloned())
+    }
+
+    pub fn note_applied(&mut self, n: u64, digest: &str) {
+        self.applied.insert(n, digest.to_owned());
     }
 
     pub fn check(&self, agent: &str, key: &str, hash: &str) -> KeyState {

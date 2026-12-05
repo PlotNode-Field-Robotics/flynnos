@@ -76,10 +76,16 @@ where
     }
 
     pub fn instructions(&self) -> String {
-        "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. Errors carry legal_next.".into()
+        "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. Errors carry legal_next. Agent identity is self-asserted (the --agent flag or x-flynnos-agent header) until per-agent auth exists, so plan and key binding to an agent is nominal.".into()
     }
 
     /// Dispatch one tool call. `args` is the raw arguments object.
+    /// Is `name` a tool of this server? An unknown name is a protocol error
+    /// (JSON-RPC -32602) at the transport, not a tool result.
+    pub fn knows(&self, name: &str) -> bool {
+        self.catalog.iter().any(|t| t.name == name)
+    }
+
     pub fn call(
         &self,
         name: &str,

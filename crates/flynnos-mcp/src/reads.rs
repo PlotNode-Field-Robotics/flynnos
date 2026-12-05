@@ -312,6 +312,8 @@ where
                 rows.push(r);
                 taken += 1;
             }
+            // the first row is always sent, so progress is possible; say so when it alone is over
+            cut |= used > max_bytes;
             let end = offset + taken;
             o["rows"] = json!(rows);
             o["shown"] = json!(taken);
@@ -404,6 +406,7 @@ where
                     }
                 }
             }
+            cut |= used > max_bytes;
             let mut o = json!({"view": view, "items": items});
             if !missing.is_empty() {
                 o["not_found"] = json!(missing);
@@ -500,6 +503,7 @@ where
                 used += n;
                 rows.push(j);
             }
+            cut |= used > max_bytes;
             let last = rows.iter().filter_map(|r| r["seq"].as_u64()).max();
             let mut o = json!({"total": total, "shown": rows.len(), "entries": rows, "marker": format!("m:{}", v.last_seq)});
             if since.is_some() && id.is_none()

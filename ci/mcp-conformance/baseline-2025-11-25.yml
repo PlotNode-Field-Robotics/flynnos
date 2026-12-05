@@ -25,3 +25,8 @@ server:
   - prompts-get-with-args
   - prompts-get-embedded-resource
   - prompts-get-with-image
+  # These call fixture tools (test_simple_text, test_error_handling, a streaming tool) by name. FlynnOS has no
+  # such tools and answers an unknown tool name with JSON-RPC -32602, as the spec says.
+  - tools-call-simple-text
+  - tools-call-error
+  - server-sse-multiple-streams

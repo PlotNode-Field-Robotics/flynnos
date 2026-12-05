@@ -211,7 +211,7 @@ where
         let hash = hash_value(&json!({"op": op, "id": id, "body": args["body"]}));
         let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
         match im.check(&actor.agent, &key, &hash) {
-            KeyState::Replay(rc) => return self.replay(op, rc),
+            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
             KeyState::Reused(rc) => return self.reused(op, &key, rc),
             KeyState::Fresh => {}
         }
@@ -314,7 +314,7 @@ where
         );
         let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
         match im.check(&actor.agent, &key, &hash) {
-            KeyState::Replay(rc) => return self.replay(op, rc),
+            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
             KeyState::Reused(rc) => return self.reused(op, &key, rc),
             KeyState::Fresh => {}
         }
@@ -352,6 +352,16 @@ where
         ) {
             Ok(g) => {
                 im.bind(&actor.agent, &key, &hash, g.committed.no);
+                // kept in memory only, for a replay of this same call
+                im.tokens.insert(g.committed.no, g.token.clone());
+                let live: Vec<u64> = self.store.read(|v, now| {
+                    v.claims
+                        .values()
+                        .filter(|c| c.live(now))
+                        .map(|c| c.rc)
+                        .collect()
+                });
+                im.tokens.retain(|rc, _| live.contains(rc));
                 drop(im);
                 let gens = self.store.read(|v, _| {
                     g.items
@@ -366,10 +376,10 @@ where
                     "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}});
                 write_done(
                     mws,
-                    json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "shown once; keep it, it is needed to write, renew and release", "generations": gens,
+                    json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; after a restart, release (without token) as the same agent.", "generations": gens,
                         "ttl_s": ttl_ms / 1000, "expires_in_s": (g.expires_ms - g.committed.t) / 1000, "ledger": Self::ledger(&g.committed)}),
                     &format!(
-                        "Applied: claimed {} as cl-{} for {} s.\nThe token is shown once; keep it.\nSend the call again only with the same idempotency_key {key:?}.",
+                        "Applied: claimed {} as cl-{} for {} s.\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
                         gens.keys().cloned().collect::<Vec<_>>().join(", "),
                         g.claim,
                         ttl_ms / 1000
@@ -401,15 +411,12 @@ where
         let hash = hash_value(&json!({"op": op, "claim": n}));
         let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
         match im.check(&actor.agent, &key, &hash) {
-            KeyState::Replay(rc) => return self.replay(op, rc),
+            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
             KeyState::Reused(rc) => return self.reused(op, &key, rc),
             KeyState::Fresh => {}
         }
         let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "claim": n});
-        match self
-            .store
-            .release(&actor, n, args["token"].as_str().unwrap_or(""), blob)
-        {
+        match self.store.release(&actor, n, args["token"].as_str(), blob) {
             Ok(c) => {
                 im.bind(&actor.agent, &key, &hash, c.no);
                 let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "release", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/released"]});
@@ -430,8 +437,8 @@ where
 
     /// The first answer again, rebuilt from the ledger. A claim token is
     /// never stored, so it is not repeated.
-    pub(crate) fn replay(&self, op: &str, rc: u64) -> CallToolResult {
-        let (mut mws, data, text) = self.store.read(|v, _| {
+    pub(crate) fn replay(&self, op: &str, rc: u64, token: Option<String>) -> CallToolResult {
+        let (mut mws, data, text) = self.store.read(|v, now| {
             let j = v.journal.get(&rc);
             let ledger = j.map(|j| json!({"receipt": format!("rc-{rc}"), "first_seq": j.first_seq, "records": j.count})).unwrap_or(Value::Null);
             let mut items = Vec::new();
@@ -445,11 +452,20 @@ where
                     }
                 }
             }
+            let live_claim = v.claims.values().any(|c| c.rc == rc && c.live(now));
             let claim = v.claims.values().find(|c| c.rc == rc).map(|c| format!("cl-{}", c.no)).or_else(|| j.and_then(|j| j.blob.get("claim")).and_then(Value::as_u64).map(|n| format!("cl-{n}")));
             let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
                 "object": claim.as_ref().map(|c| json!({"type": "claim", "id": c}))});
             let created_ids: Vec<&String> = created.keys().collect();
-            let data = json!({"created": created, "created_ids": created_ids, "claim": claim, "ledger": ledger, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is shown only in that first answer."});
+            let data = json!({"created": created, "created_ids": created_ids, "claim": claim, "ledger": ledger, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
+            let data = {
+                let mut d = data;
+                if let (true, Some(t)) = (live_claim, token.as_ref()) {
+                    d["token"] = json!(t);
+                    d["token_note"] = json!("the same token as the first call; the lease is still live");
+                }
+                d
+            };
             (mws, data, format!("Replayed: this key was already applied as rc-{rc}; nothing new was written."))
         });
         if mws["object"].is_null() {
@@ -568,11 +584,13 @@ where
                 }],
             );
         };
-        let hash = hash_value(&json!({"op": op, "plan_id": n}));
         let now = self.store.now_ms();
         let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
+        // The request is the plan and what it was made from: its digest covers
+        // the ops and the versions it read.
+        let hash = hash_value(&json!({"op": op, "plan_id": n, "digest": im.digest_of(n)}));
         match im.check(&actor.agent, &key, &hash) {
-            KeyState::Replay(rc) => return self.replay(op, rc),
+            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
             KeyState::Reused(rc) => return self.reused(op, &key, rc),
             KeyState::Fresh => {}
         }
@@ -608,6 +626,7 @@ where
             Err(f) => self.failure(op, f, Some(&rec.ops), rec.presented.as_ref()),
             Ok(c) => {
                 im.bind(&actor.agent, &key, &hash, c.no);
+                im.note_applied(n, &rec.planned.digest);
                 drop(im);
                 let (items, created, labels) = self.store.read(|v, _| {
                     let items: Vec<Value> = c.touched.iter().map(|(i, ver)| json!({"id": id_str(self, v, *i), "version": vtok(*ver), "outcome": "applied"})).collect();

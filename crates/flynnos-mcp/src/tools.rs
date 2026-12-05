@@ -119,7 +119,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "claim",
             title: "Claim items (a lease) or renew one",
-            description: "Take a lease on items so others cannot change them until it expires. Returns claim id, a token (shown once: keep it) and a generation per item. Writes to claimed items must present the claim; a lease that ran out and was taken by someone else is refused as stale_generation. Examples: {\"ids\":[\"T-12\"],\"ttl_s\":600,\"idempotency_key\":\"k-1a2b3c4d\"}; renew: {\"renew\":{\"id\":\"cl-3\",\"token\":\"...\"},\"ttl_s\":600,\"idempotency_key\":\"k-5e6f7a8b\"}. Comments are never locked.".into(),
+            description: "Take a lease on items so others cannot change them until it expires. Returns claim id, a token (keep it) and a generation per item. Repeating the same call with the same idempotency_key returns the same token while the lease is live and the server has not restarted (the token is held in memory only, never in the ledger or logs). Writes to claimed items must present the claim; a lease that ran out and was taken by someone else is refused as stale_generation. Examples: {\"ids\":[\"T-12\"],\"ttl_s\":600,\"idempotency_key\":\"k-1a2b3c4d\"}; renew: {\"renew\":{\"id\":\"cl-3\",\"token\":\"...\"},\"ttl_s\":600,\"idempotency_key\":\"k-5e6f7a8b\"}. Comments are never locked.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "ttl_s":{"type":"integer","minimum":1,"maximum":3600,"description":"Lease length (default 900)."},
@@ -132,8 +132,8 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "release",
             title: "Release a claim",
-            description: "Give a lease back. Needs the claim id and its token. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"idempotency_key\":\"k-9d8c7b6a\"}.".into(),
-            schema: obj(json!({"claim":{"type":"string"},"token":{"type":"string"},"idempotency_key": key_prop()}), vec!["claim","token","idempotency_key"]),
+            description: "Give a lease back. Needs the claim id and its token; if the token is lost (for example after a server restart) the agent that took the claim may release it without the token. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"idempotency_key\":\"k-9d8c7b6a\"}; tokenless: {\"claim\":\"cl-3\",\"idempotency_key\":\"k-9d8c7b6b\"}. Identity is self-asserted until per-agent auth, so that fallback is only as strong as the agent name.".into(),
+            schema: obj(json!({"claim":{"type":"string"},"token":{"type":"string"},"idempotency_key": key_prop()}), vec!["claim","idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true,
         },
         ToolDef {

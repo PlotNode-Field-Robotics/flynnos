@@ -27,6 +27,13 @@ server:
   - input-required-result-result-type
   - input-required-result-tampered-state
   - input-required-result-capability-check
+  # Fixture tools by name (test_simple_text, test_error_handling, test_input_required_result_*, test_logging_tool,
+  # test_streaming_elicitation); an unknown tool is answered with JSON-RPC -32602.
+  - tools-call-simple-text
+  - tools-call-error
+  - input-required-result-ignore-extra-params
+  - server-stateless:sep-2575-http-server-no-independent-requests-on-stream
+  - server-stateless:sep-2575-server-no-log-without-loglevel
   # Needs a tool that requires a client capability; FlynnOS has none (items need no sampling/elicitation).
   - server-stateless:sep-2575-server-rejects-undeclared-capability
   - server-stateless:sep-2575-missing-capability-http-400
@@ -38,4 +45,3 @@ server:
   # no resources cannot show resource-not-found, and FlynnOS takes no client-supplied input responses.
   - sep-2164-resource-not-found
   - input-required-result-missing-input-response
-  - input-required-result-validate-input

@@ -99,10 +99,17 @@ jobs:
       - name: Start the server
         run: |
           ./target/debug/flynnos-mcp --http 127.0.0.1:8931 --agent conformance > server.log 2>&1 &
-          for _ in $(seq 1 50); do
-            curl -s -o /dev/null http://127.0.0.1:8931/mcp && break
+          up=0
+          for _ in $(seq 1 100); do
+            # any HTTP answer means it is listening; curl exits 7 while it is not
+            if curl -s -o /dev/null http://127.0.0.1:8931/mcp; then up=1; break; fi
             sleep 0.2
           done
+          if [ "$up" != 1 ]; then
+            echo "the server never answered on 127.0.0.1:8931" >&2
+            cat server.log >&2
+            exit 1
+          fi
       - name: Run the suite
         working-directory: ci/mcp-conformance
         run: >
