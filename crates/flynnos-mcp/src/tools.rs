@@ -110,7 +110,7 @@ pub fn catalog() -> Vec<ToolDef> {
             schema: obj(json!({
                 "id":{"type":"string"},
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Many items at once; instead of id and since."},
-                "since":{"type":"string","description":"A marker like \"m:120\"."},
+                "since":{"type":"string","description":"A marker like \"m:120\". With neither id, ids nor since: the whole feed from the start."},
                 "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Entries per item (with ids) or in total."},
                 "max_bytes": max_bytes()
             }), vec![]),

@@ -227,3 +227,149 @@ fn brief_without_since_shows_the_first_event_of_a_single_item_ledger() {
     assert_eq!(sc["changes"]["recent"].as_array().unwrap().len(), 1);
     assert_eq!(sc["changes"]["recent"][0]["seq"], 0);
 }
+
+fn seed(c: &Core<MemStore>) {
+    let (p, _, _) = call(
+        c,
+        "plan",
+        json!({"ops":[{"op":"create","kind":"asset","fields":{"name":"gen","serial":"SECRET-1"}}]}),
+    );
+    call(
+        c,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-sens-3001"}),
+    );
+}
+
+/// b plans `ops` against v:1 and loses to a rename of the same item.
+fn lose_to_rename(c: &Core<MemStore>, ops: Value) -> (Value, String) {
+    let (pa, _, _) = call(
+        c,
+        "plan",
+        json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:1","set":{"name":"gen2"}}]}),
+    );
+    let (pb, err, text) = call(c, "plan", json!({"ops": ops}));
+    assert!(!err, "{text}");
+    let (_, err, _) = call(
+        c,
+        "apply",
+        json!({"plan_id": pa["plan_id"], "idempotency_key": "key-sens-3002"}),
+    );
+    assert!(!err);
+    let (sc, err, text) = call(
+        c,
+        "apply",
+        json!({"plan_id": pb["plan_id"], "idempotency_key": "key-sens-3003"}),
+    );
+    assert!(err);
+    (sc, text)
+}
+
+#[test]
+fn a_for_each_template_in_a_conflict_replan_is_masked_and_listed() {
+    let c = core();
+    seed(&c);
+    let (sc, text) = lose_to_rename(
+        &c,
+        json!([
+            {"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"SECRET-9"}},
+            {"op":"for_each","values":["a"],"template":{"op":"create","kind":"asset","fields":{"name":"n-{value}","serial":"SECRET-T"}}}
+        ]),
+    );
+    assert!(
+        !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
+        "{text}"
+    );
+    let replan = &sc["error"]["replan"];
+    assert_eq!(replan["tool"], "plan", "{sc}");
+    assert_eq!(
+        replan["needs_input"],
+        json!(["/ops/0/set/serial", "/ops/1/template/fields/serial"])
+    );
+    assert_eq!(
+        replan["arguments"]["ops"][1]["template"]["fields"]["serial"],
+        "<sensitive>"
+    );
+}
+
+#[test]
+fn a_template_that_builds_a_sensitive_value_from_the_values_gets_no_replan() {
+    let c = core();
+    seed(&c);
+    let (sc, text) = lose_to_rename(
+        &c,
+        json!([
+            {"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"SECRET-9"}},
+            {"op":"for_each","values":["VSECRET"],"template":{"op":"create","kind":"asset","fields":{"name":"n","serial":"{value}"}}}
+        ]),
+    );
+    assert!(
+        !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
+        "{text}"
+    );
+    assert!(sc["error"]["replan"].is_null(), "{sc}");
+    assert!(
+        sc["error"]["replan_note"]
+            .as_str()
+            .unwrap()
+            .contains("{value}")
+    );
+}
+
+#[test]
+fn plan_refuses_the_placeholder_and_the_read_mask_with_pointers() {
+    let c = core();
+    seed(&c);
+    let mask = flynnos_items::schema::MASK;
+    let (sc, err, text) = call(
+        &c,
+        "plan",
+        json!({"ops":[
+            {"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"<sensitive>"}},
+            {"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial": mask}},
+            {"op":"for_each","values":["ok", mask],"template":{"op":"create","kind":"asset","fields":{"name":"n","serial":"<sensitive>"},"set":{"serial": mask}}}
+        ]}),
+    );
+    assert!(err, "{sc}");
+    assert!(text.contains("supply the real value"), "{text}");
+    let s = sc.to_string();
+    for at in [
+        "/ops/0/set/serial",
+        "/ops/1/set/serial",
+        "/ops/2/template/fields/serial",
+        "/ops/2/template/set/serial",
+        "/ops/2/values/1",
+    ] {
+        assert!(s.contains(at), "{at} missing: {s}");
+    }
+}
+
+#[test]
+fn brief_more_then_history_returns_the_whole_young_ledger() {
+    let c = core();
+    let values: Vec<String> = (0..15).map(|i| format!("a{i}")).collect();
+    let (p, _, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"for_each","values":values,"template":{"op":"create","kind":"asset","fields":{"name":"{value}"}}}]}),
+    );
+    let (_, err, _) = call(
+        &c,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-sens-4001"}),
+    );
+    assert!(!err);
+    let (sc, _, _) = call(&c, "brief", json!({"limit": 5}));
+    assert_eq!(sc["changes"]["total"], 15, "{sc}");
+    let more = &sc["changes"]["more"];
+    assert_eq!(more["tool"], "history");
+    assert!(more["arguments"].get("since").is_none(), "{more}");
+    let (h, err, _) = call(&c, "history", more["arguments"].clone());
+    assert!(!err);
+    assert_eq!(
+        (h["total"].clone(), h["shown"].clone()),
+        (json!(15), json!(15)),
+        "{h}"
+    );
+    assert_eq!(h["entries"][0]["seq"], 0);
+}

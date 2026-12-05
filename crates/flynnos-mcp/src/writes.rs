@@ -73,7 +73,7 @@ where
         let problems: Vec<Value> = f.problems.iter().map(|p| p.to_json()).collect();
         if f.unknown {
             let mws = json!({"shape": "write-result/0.1", "outcome": "unknown", "repeat": "same_key", "operation": op, "code": code, "message": f.message,
-                "read_with": {"tool": "history", "arguments": {"since": "m:0", "limit": 20}}});
+                "read_with": {"tool": "history", "arguments": {"limit": 20}}});
             return write_done(
                 mws,
                 json!({"error": {"code": code, "message": f.message}}),
@@ -99,26 +99,57 @@ where
     }
 
     /// Replace the value of every Sensitive field in the ops' `set` and
-    /// `fields` objects, so a re-plan never echoes a secret back. Returns
-    /// JSON pointers to the masked values (the caller must supply them again).
-    fn mask_sensitive_sets(&self, ops: &mut Value) -> Vec<String> {
+    /// `fields` objects (and in a for_each `template`), so a re-plan never
+    /// echoes a secret back. Returns JSON pointers to every masked value (the
+    /// caller must supply them again) and whether a template feeds a
+    /// Sensitive field from `{value}`/`{prev}` (then no re-plan is safe).
+    fn mask_sensitive_sets(&self, ops: &mut Value) -> (Vec<String>, bool) {
         let mut at = Vec::new();
+        let mut leaky = false;
         let Some(list) = ops.as_array_mut() else {
-            return at;
+            return (at, leaky);
         };
         for (i, o) in list.iter_mut().enumerate() {
-            for key in ["set", "fields"] {
-                if let Some(m) = o.get_mut(key).and_then(Value::as_object_mut) {
-                    for (k, v) in m.iter_mut() {
-                        if self.is_sensitive_name(k) {
-                            *v = json!(SENSITIVE_PLACEHOLDER);
-                            at.push(format!("/ops/{i}/{key}/{k}"));
-                        }
+            let i = i.to_string();
+            self.mask_one(o, &["ops".into(), i.clone()], false, &mut at, &mut leaky);
+            if let Some(t) = o.get_mut("template") {
+                self.mask_one(
+                    t,
+                    &["ops".into(), i, "template".into()],
+                    true,
+                    &mut at,
+                    &mut leaky,
+                );
+            }
+        }
+        (at, leaky)
+    }
+
+    fn mask_one(
+        &self,
+        op: &mut Value,
+        base: &[String],
+        template: bool,
+        at: &mut Vec<String>,
+        leaky: &mut bool,
+    ) {
+        for key in ["set", "fields"] {
+            let Some(m) = op.get_mut(key).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            for (k, v) in m.iter_mut() {
+                if self.is_sensitive_name(k) {
+                    if template && uses_substitution(v) {
+                        *leaky = true;
                     }
+                    *v = json!(SENSITIVE_PLACEHOLDER);
+                    let mut parts = base.to_vec();
+                    parts.push(key.into());
+                    parts.push(k.clone());
+                    at.push(pointer(&parts));
                 }
             }
         }
-        at
     }
 
     /// A stale write: current state as JSON, who changed it, the read to run,
@@ -180,8 +211,17 @@ where
                     }
                 }
             }
-            if safe {
-                let needs_input = self.mask_sensitive_sets(&mut patched);
+            let (needs_input, leaky) = if safe {
+                self.mask_sensitive_sets(&mut patched)
+            } else {
+                (Vec::new(), false)
+            };
+            if leaky {
+                // a template builds a Sensitive value from {value}/{prev}: the secret
+                // would sit in values, so no re-plan is offered at all
+                why = "a for_each template sets a sensitive field from {value} or {prev}; plan again yourself".into();
+            }
+            if safe && !leaky {
                 let mut args = json!({"ops": patched});
                 if let Some(p) = presented {
                     args["claim"] = json!({"id": format!("cl-{}", p.claim), "token": p.token});
@@ -728,8 +768,9 @@ where
                 .map(|argument| crate::validate::ArgError {
                     argument,
                     code: "invalid_argument",
-                    message: "supply the real value; \"<sensitive>\" is a placeholder, not a value"
-                        .into(),
+                    message:
+                        "supply the real value; this is a placeholder or a read mask, not a value"
+                            .into(),
                 })
                 .collect();
             return arg_refused(self.def(op), &errs);
@@ -914,17 +955,80 @@ where
 /// What a masked re-plan carries where a Sensitive value was.
 const SENSITIVE_PLACEHOLDER: &str = "<sensitive>";
 
-/// JSON pointers to every `set`/`fields` value that is exactly the placeholder.
+/// Placeholders that stand for a hidden value and must never be written.
+fn is_placeholder(v: &Value) -> bool {
+    matches!(v.as_str(), Some(x) if x == SENSITIVE_PLACEHOLDER || x == flynnos_items::schema::MASK)
+}
+
+/// A string that pulls in a for_each value ({value} or {prev}).
+fn uses_substitution(v: &Value) -> bool {
+    v.as_str()
+        .is_some_and(|x| x.contains("{value}") || x.contains("{prev}"))
+}
+
+/// A JSON pointer with `~` and `/` in each segment escaped (RFC 6901).
+fn pointer(parts: &[String]) -> String {
+    parts
+        .iter()
+        .map(|p| format!("/{}", p.replace('~', "~0").replace('/', "~1")))
+        .collect()
+}
+
+/// JSON pointers to every `set`/`fields` value (also in a for_each template)
+/// and every for_each `values` entry that is a placeholder or the read mask.
 fn placeholder_at(ops: &Value) -> Vec<String> {
     let mut at = Vec::new();
     for (i, o) in ops.as_array().into_iter().flatten().enumerate() {
-        for key in ["set", "fields"] {
-            for (k, v) in o.get(key).and_then(Value::as_object).into_iter().flatten() {
-                if v.as_str() == Some(SENSITIVE_PLACEHOLDER) {
-                    at.push(format!("/ops/{i}/{key}/{k}"));
+        let i = i.to_string();
+        for (base, op) in [
+            (vec!["ops".to_owned(), i.clone()], Some(o)),
+            (
+                vec!["ops".to_owned(), i.clone(), "template".to_owned()],
+                o.get("template"),
+            ),
+        ] {
+            for key in ["set", "fields"] {
+                for (k, v) in op
+                    .and_then(|x| x.get(key))
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                {
+                    if is_placeholder(v) {
+                        let mut parts = base.clone();
+                        parts.extend([key.to_owned(), k.clone()]);
+                        at.push(pointer(&parts));
+                    }
                 }
+            }
+        }
+        for (n, v) in o
+            .get("values")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if is_placeholder(v) {
+                at.push(pointer(&[
+                    "ops".into(),
+                    i.clone(),
+                    "values".into(),
+                    n.to_string(),
+                ]));
             }
         }
     }
     at
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pointer;
+
+    #[test]
+    fn pointer_segments_are_escaped() {
+        let p = pointer(&["ops".into(), "0".into(), "set".into(), "a/b~c".into()]);
+        assert_eq!(p, "/ops/0/set/a~1b~0c");
+    }
 }

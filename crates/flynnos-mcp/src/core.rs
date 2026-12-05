@@ -456,7 +456,11 @@ where
                 "blocked": blocked.iter().take(limit).collect::<Vec<_>>(),
                 "blocked_total": blocked.len(),
                 "changes": {"since": since.map(|s| format!("m:{s}")), "total": total, "shown": recent.len(), "recent": recent,
-                    "more": if total > limit { json!({"tool": "history", "arguments": {"since": format!("m:{floor}"), "limit": 50}}) } else { Value::Null }},
+                    "more": if total > limit {
+                        // history's since is exclusive: before seq 0 there is no marker, so omit it
+                        if lo == 0 { json!({"tool": "history", "arguments": {"limit": 50}}) }
+                        else { json!({"tool": "history", "arguments": {"since": format!("m:{floor}"), "limit": 50}}) }
+                    } else { Value::Null }},
                 "next": next
             })
         });
