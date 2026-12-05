@@ -275,3 +275,42 @@ fn log_tools_work_read_only_and_refused_calls_reach_the_feed_without_arguments()
     let (sc, _, _) = t.call("logs.tail", json!({"sources": ["mcp"]}));
     assert_eq!(sc["entries"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn log_tools_are_deferred_found_on_the_second_page_and_callable() {
+    use flynnos_mcp::deferred::CURSOR;
+    use flynnos_mcp::server::list_page;
+    let t = t(false);
+    // not in the core profile, so not on the first page
+    assert!(t.core.catalog.iter().all(|d| !d.name.starts_with("logs.")));
+    let first = list_page(&t.core, None).unwrap();
+    let names: Vec<String> = first.tools.iter().map(|x| x.name.to_string()).collect();
+    assert!(!names.iter().any(|n| n.starts_with("logs.")), "{names:?}");
+    assert_eq!(first.next_cursor.as_deref(), Some(CURSOR));
+    // the deferred page has them, and it is the last page
+    let second = list_page(&t.core, Some(CURSOR)).unwrap();
+    let names: Vec<String> = second.tools.iter().map(|x| x.name.to_string()).collect();
+    assert!(names.contains(&"logs.tail".to_string()));
+    assert!(names.contains(&"logs.summary".to_string()));
+    assert!(second.next_cursor.is_none());
+    assert!(list_page(&t.core, Some("nope")).is_err());
+    // named in the instructions, known and callable by name
+    let ins = t.core.instructions();
+    assert!(
+        ins.contains("logs.tail") && ins.contains("logs.summary"),
+        "{ins}"
+    );
+    for n in ["logs.tail", "logs.summary"] {
+        assert!(t.core.knows(n));
+        let (_, err, text) = t.call(n, json!({}));
+        assert!(!err, "{n}: {text}");
+    }
+    // deferred tools meet the same bar as core ones
+    for d in &t.core.deferred {
+        assert_eq!(d.schema["additionalProperties"], json!(false), "{}", d.name);
+        assert!(d.description.contains("Example"), "{}", d.name);
+        assert!(d.read_only && !d.write, "{}", d.name);
+        let tool = serde_json::to_value(d.to_tool()).unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], json!(true));
+    }
+}

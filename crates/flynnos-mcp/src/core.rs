@@ -42,7 +42,10 @@ pub struct Core<S: disc::Store> {
     /// The kernel: every write goes through it.
     pub tron: Arc<flynnos_tron::Tron<S>>,
     pub cfg: Config,
+    /// The core profile: always loaded (first page of tools/list).
     pub catalog: Vec<ToolDef>,
+    /// Deferred tools (tool search): the second page, callable by name.
+    pub deferred: Vec<ToolDef>,
     /// I/O TOWER, read by logs.tail and logs.summary. Its own bus until the
     /// server runs inside GRID (gridd, currently flynnosd) and shares that one
     /// ([`Core::with_logs`]).
@@ -81,10 +84,8 @@ where
             store: tron.reader(),
             tron,
             cfg,
-            catalog: tools::catalog()
-                .into_iter()
-                .chain(crate::logs::defs())
-                .collect(),
+            catalog: tools::catalog(),
+            deferred: crate::deferred::defs(),
             logs: Arc::new(iotower::LogBus::system()),
         }
     }
@@ -96,14 +97,30 @@ where
     }
 
     pub fn instructions(&self) -> String {
-        "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. Errors carry legal_next. Agent identity is self-asserted (the --agent flag or x-flynnos-agent header) until per-agent auth exists, so plan and key binding to an agent is nominal.".into()
+        let mut s: String = "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. Errors carry legal_next. Agent identity is self-asserted (the --agent flag or x-flynnos-agent header) until per-agent auth exists, so plan and key binding to an agent is nominal.".into();
+        if !self.deferred.is_empty() {
+            let names: Vec<&str> = self.deferred.iter().map(|t| t.name).collect();
+            s.push_str(&format!(
+                " More tools load on demand (tool search; the second page of tools/list): {}.",
+                names.join(", ")
+            ));
+        }
+        s
+    }
+
+    /// A tool of this server, core or deferred.
+    pub fn tool(&self, name: &str) -> Option<&ToolDef> {
+        self.catalog
+            .iter()
+            .chain(&self.deferred)
+            .find(|t| t.name == name)
     }
 
     /// Dispatch one tool call. `args` is the raw arguments object.
     /// Is `name` a tool of this server? An unknown name is a protocol error
     /// (JSON-RPC -32602) at the transport, not a tool result.
     pub fn knows(&self, name: &str) -> bool {
-        self.catalog.iter().any(|t| t.name == name)
+        self.tool(name).is_some()
     }
 
     pub fn call(
@@ -112,7 +129,7 @@ where
         args: Option<Map<String, Value>>,
         who: &Ident,
     ) -> CallToolResult {
-        let Some(def) = self.catalog.iter().find(|t| t.name == name) else {
+        let Some(def) = self.tool(name) else {
             let names: Vec<&str> = self.catalog.iter().map(|t| t.name).collect();
             return error(
                 "invalid_argument",

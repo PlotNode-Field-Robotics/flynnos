@@ -97,17 +97,7 @@ fn catalog_is_strict_honest_and_deterministic() {
     assert_eq!(
         names,
         [
-            "brief",
-            "find",
-            "get",
-            "history",
-            "plan",
-            "apply",
-            "claim",
-            "release",
-            "comment",
-            "logs.tail",
-            "logs.summary"
+            "brief", "find", "get", "history", "plan", "apply", "claim", "release", "comment"
         ]
     );
     for d in &t.core.catalog {
@@ -152,8 +142,7 @@ fn catalog_is_strict_honest_and_deterministic() {
         .iter()
         .map(|d| serde_json::to_string(&d.to_tool()).unwrap().len())
         .sum();
-    // 16 000 for the nine item tools; +2 000 for the two log tools (M-2)
-    assert!(size < 18_000, "tools/list is {size} bytes");
+    assert!(size < 16_000, "tools/list is {size} bytes");
 }
 
 #[test]
