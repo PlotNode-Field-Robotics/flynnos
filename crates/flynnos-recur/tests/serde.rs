@@ -36,7 +36,6 @@ fn sample() -> Series {
         "America/Phoenix",
     );
     s.anchor = Anchor::Planned;
-    s.basis = Basis::Completion;
     s.missed = Missed::Skip;
     s.warning = Warning {
         days: 14,
@@ -83,7 +82,6 @@ fn triggers_use_the_spec_shapes() {
     );
     assert_eq!(v["v"], json!(1));
     assert_eq!(v["anchor"], json!("planned"));
-    assert_eq!(v["basis"], json!("completion"));
     assert_eq!(v["missed"], json!("skip"));
     assert_eq!(v["warn"], json!({"days": 14, "units": 300.0}));
     assert_eq!(v["end"], json!({"until": "2030-01-01T00:00:00Z"}));
@@ -105,7 +103,6 @@ fn spec_documents_load_with_defaults() {
     assert_eq!(s.v, SCHEMA_VERSION);
     assert_eq!(s.anchor, Anchor::Due);
     assert_eq!(s.missed, Missed::Keep);
-    assert_eq!(s.basis, Basis::Scheduled);
     assert_eq!(s.end, End::Never);
     let Trigger::Calendar(c) = &s.triggers[0] else {
         panic!()
@@ -116,7 +113,7 @@ fn spec_documents_load_with_defaults() {
         panic!()
     };
     assert_eq!(m.rate_window_days, 90);
-    assert_eq!(m.dip_tolerance, 0.0);
+    assert_eq!(m.dip_tolerance, 0.5);
     validate(&s).unwrap();
 }
 

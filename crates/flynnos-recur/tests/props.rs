@@ -106,22 +106,16 @@ fn missed() -> impl Strategy<Value = Missed> {
     ]
 }
 
-fn basis() -> impl Strategy<Value = Basis> {
-    prop::sample::select(vec![Basis::Completion, Basis::Scheduled])
-}
-
 fn series_strategy() -> impl Strategy<Value = Series> {
     (
         prop::collection::vec(trigger(), 1..4),
-        basis(),
         missed(),
         (0_u32..30, 0.0_f64..500.0),
         secs(),
         prop::sample::select(ZONES.to_vec()),
     )
-        .prop_map(|(triggers, basis, missed, (days, units), start, tz)| {
+        .prop_map(|(triggers, missed, (days, units), start, tz)| {
             let mut s = Series::new(triggers, ts(start), tz);
-            s.basis = basis;
             s.missed = missed;
             s.warning = Warning { days, units };
             s
@@ -188,7 +182,7 @@ proptest! {
     fn next_due_never_before_last_completion((s, st, now) in case()) {
         let plan = plan_next(&s, &st, ts(now)).unwrap();
         let c = st.last_completed.unwrap();
-        let stay = s.basis == Basis::Scheduled && s.missed == Missed::Keep;
+        let stay = s.missed == Missed::Keep;
         for f in plan.next.iter().flat_map(|n| n.fires.iter()) {
             if stay && f.kind == TriggerKind::Calendar {
                 continue;
@@ -252,7 +246,6 @@ proptest! {
     /// ordered and lie between the old date and then.
     #[test]
     fn catch_up_and_skip_land_on_or_after_now((mut s, st, now) in case(), skip in any::<bool>()) {
-        s.basis = Basis::Scheduled;
         s.missed = if skip { Missed::Skip } else { Missed::CatchUp };
         let plan = plan_next(&s, &st, ts(now)).unwrap();
         let ceiling = st.last_completed.unwrap().max(ts(now));
@@ -266,10 +259,9 @@ proptest! {
         }
     }
 
-    /// Completing early never respawns the occurrence just closed, on either basis.
+    /// Completing early never respawns the occurrence just closed.
     #[test]
-    fn early_completion_never_respawns((mut s, mut st, now) in case(), completion in any::<bool>()) {
-        s.basis = if completion { Basis::Completion } else { Basis::Scheduled };
+    fn early_completion_never_respawns((s, mut st, now) in case()) {
         // Completed before the scheduled date.
         let sched = st.last_completed.unwrap().as_second() + 3600;
         st.last_scheduled = Some(ts(sched));

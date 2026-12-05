@@ -60,7 +60,9 @@ fn monday_of(d: Date) -> Option<Date> {
     add_days(d, -weekday_of(d).index())
 }
 
-pub(crate) fn validate(rule: &CalendarRule) -> Result<(), Error> {
+/// Check a rule. `start` is the date its interval phase starts from; it decides
+/// which months a rule without a month list visits.
+pub(crate) fn validate(rule: &CalendarRule, start: Date) -> Result<(), Error> {
     if rule.interval == 0 {
         return Err(Error::ZeroInterval);
     }
@@ -79,8 +81,21 @@ pub(crate) fn validate(rule: &CalendarRule) -> Result<(), Error> {
             return Err(Error::BadMonth(*m));
         }
     }
-    // A day that no selected month has (Feb 30) can never occur.
-    if rule.freq == Freq::Year && !rule.by_month.is_empty() {
+    // A day typed in must exist in at least one month the rule actually visits
+    // (Feb 30; every 12 months from February with the 31st).
+    let visited: Vec<u8> = match rule.freq {
+        Freq::Year if !rule.by_month.is_empty() => rule.by_month.clone(),
+        Freq::Year => vec![start.month() as u8],
+        Freq::Month => {
+            let m0 = i64::from(start.month()) - 1;
+            let step = i64::from(rule.interval);
+            (0..12)
+                .map(|k| ((m0 + k * step).rem_euclid(12) + 1) as u8)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    if !visited.is_empty() {
         let longest = |m: u8| match m {
             2 => 29,
             4 | 6 | 9 | 11 => 30,
@@ -88,10 +103,10 @@ pub(crate) fn validate(rule: &CalendarRule) -> Result<(), Error> {
         };
         for md in &rule.by_month_day {
             if let MonthDay::Day(d) = md
-                && !rule.by_month.iter().any(|m| *d <= longest(*m))
+                && !visited.iter().any(|m| *d <= longest(*m))
             {
                 return Err(Error::Unsupported(
-                    "that day of the month never occurs in the chosen months",
+                    "that day of the month never occurs in the months this rule visits",
                 ));
             }
         }

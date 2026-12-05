@@ -27,15 +27,26 @@ fn resolve_tz(series: &Series) -> Result<TimeZone, Error> {
     if !series.warning.units.is_finite() || series.warning.units < 0.0 {
         return Err(Error::BadMeterValue);
     }
+    let tz = TimeZone::get(&series.tz).map_err(|_| Error::UnknownTimeZone(series.tz.clone()))?;
     for t in &series.triggers {
         match t {
-            Trigger::Calendar(rule) => calendar::validate(rule)?,
+            Trigger::Calendar(rule) => calendar::validate(
+                rule,
+                tz.to_datetime(rule.dtstart.unwrap_or(series.start)).date(),
+            )?,
             Trigger::SinceDone(i) if i.amount == 0 => return Err(Error::ZeroInterval),
             Trigger::SinceDone(_) => {}
             Trigger::Meter(m) => meter::check(m)?,
         }
     }
-    TimeZone::get(&series.tz).map_err(|_| Error::UnknownTimeZone(series.tz.clone()))
+    Ok(tz)
+}
+
+fn check_state(state: &State) -> Result<(), Error> {
+    if state.v > SCHEMA_VERSION {
+        return Err(Error::UnknownVersion(state.v));
+    }
+    Ok(())
 }
 
 fn add_interval(tz: &TimeZone, from: Timestamp, i: Interval) -> Result<Timestamp, Error> {
@@ -66,7 +77,7 @@ fn occ<'a>(
     Occurrences::new(rule, tz, series.start, lower, inclusive)
 }
 
-/// The occurrence a calendar trigger gives, per basis and missed style.
+/// The occurrence a calendar trigger gives, per the missed style (spec 7 rule 4).
 fn calendar_next(
     series: &Series,
     state: &State,
@@ -78,21 +89,18 @@ fn calendar_next(
     match (state.last_scheduled, state.last_completed) {
         (None, None) => first(series.start, true),
         (None, Some(c)) => first(c, false),
-        (Some(b), c) => match series.basis {
-            // Never before the previous anchor date, so finishing early does
-            // not respawn the same occurrence.
-            Basis::Completion => first(c.map_or(b, |c| c.max(b)), false),
-            Basis::Scheduled => match series.missed {
-                Missed::Keep => first(b, false),
-                Missed::CatchUp | Missed::Skip => {
-                    let floor = c.unwrap_or(b).max(floor_at);
-                    if floor > b {
-                        first(floor, true)
-                    } else {
-                        first(b, false)
-                    }
+        // Always after the previous anchor date, so finishing early never
+        // respawns the occurrence just closed.
+        (Some(b), c) => match series.missed {
+            Missed::Keep => first(b, false),
+            Missed::CatchUp | Missed::Skip => {
+                let floor = c.unwrap_or(b).max(floor_at);
+                if floor > b {
+                    first(floor, true)
+                } else {
+                    first(b, false)
                 }
-            },
+            }
         },
     }
 }
@@ -201,6 +209,7 @@ pub fn refresh(
     now: Timestamp,
 ) -> Result<Next, Error> {
     let tz = resolve_tz(series)?;
+    check_state(state)?;
     let core = fires(series, state, &tz, now, opened_at)?;
     Ok(build_next(series, &tz, core, now))
 }
@@ -208,20 +217,20 @@ pub fn refresh(
 /// The one instance to open now. Call at series creation (default `State`) and
 /// whenever an instance closes.
 ///
-/// * Calendar dates come after the previous anchor date (`state.last_scheduled`);
-///   the first instance starts at the series start, inclusive. With
-///   [`Basis::Completion`] they come after the later of that and the completion,
-///   so completing early never respawns the same occurrence.
+/// * Calendar dates come after the previous anchor date (`state.last_scheduled`),
+///   so completing early never respawns the same occurrence; the first instance
+///   starts at the series start, inclusive.
 /// * [`Missed::Keep`] gives the next occurrence even if past (overdue);
 ///   `CatchUp` the first one on or after `now`; `Skip` the same, and returns the
 ///   passed-over occurrences in `Plan::skipped`.
 /// * Since-done and meter dates are measured from the last completion (or the
 ///   series start), so they are never earlier than it.
 /// * The end condition: `AfterCount` stops after n instances; `Until` stops
-///   when the hard due date is past the limit. Estimates alone never end a
-///   series.
+///   when the hard due date is past the limit and no estimate falls before it.
+///   Estimates are guesses, so a series with only estimates stays open.
 pub fn plan_next(series: &Series, state: &State, now: Timestamp) -> Result<Plan, Error> {
     let tz = resolve_tz(series)?;
+    check_state(state)?;
     let ended = |reason| Plan {
         skipped: Vec::new(),
         skipped_truncated: false,
@@ -245,9 +254,7 @@ pub fn plan_next(series: &Series, state: &State, now: Timestamp) -> Result<Plan,
 
     let mut skipped: Vec<Timestamp> = Vec::new();
     let mut truncated = false;
-    if let (Basis::Scheduled, Missed::Skip, Some(base)) =
-        (series.basis, series.missed, state.last_scheduled)
-    {
+    if let (Missed::Skip, Some(base)) = (series.missed, state.last_scheduled) {
         let floor = state.last_completed.unwrap_or(base).max(now);
         for trig in &series.triggers {
             if let Trigger::Calendar(rule) = trig {

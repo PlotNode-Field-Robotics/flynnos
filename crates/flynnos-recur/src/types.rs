@@ -184,9 +184,9 @@ pub struct MeterTrigger {
     /// Finite and greater than zero.
     pub every: f64,
     /// A reading this far (or less) below the previous one is noise and is
-    /// ignored. A larger drop, or a reading marked `reset`, is a meter reset or
+    /// ignored (default 0.5, half a unit of the meter). A larger drop, or a reading marked `reset`, is a meter reset or
     /// replacement: the remaining distance carries over to the new meter.
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(feature = "serde", serde(default = "half"))]
     pub dip_tolerance: f64,
     /// Readings older than this many days before the newest reading are left
     /// out of the rate projection. 0 uses every reading since the baseline.
@@ -197,6 +197,24 @@ pub struct MeterTrigger {
 #[cfg(feature = "serde")]
 fn ninety() -> u32 {
     90
+}
+#[cfg(feature = "serde")]
+fn half() -> f64 {
+    0.5
+}
+
+impl MeterTrigger {
+    /// A trigger with the default tolerance (half a unit of the meter) and a
+    /// 90-day rate window.
+    pub fn new(meter: &str, every: f64) -> Self {
+        Self {
+            asset: None,
+            meter: meter.to_string(),
+            every,
+            dip_tolerance: 0.5,
+            rate_window_days: 90,
+        }
+    }
 }
 
 /// One way a series becomes due. A series is due when its first trigger fires.
@@ -224,22 +242,8 @@ pub enum Anchor {
     Due,
 }
 
-/// What the next calendar occurrence is counted from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
-pub enum Basis {
-    /// After the previous instance's anchor date, so the rhythm stays fixed
-    /// however late the work was done. Early completion never respawns the same
-    /// occurrence. The `missed` style decides what happens to dates that passed.
-    #[default]
-    Scheduled,
-    /// After the later of the completion and the previous anchor date.
-    Completion,
-}
-
 /// What happens to calendar occurrences that passed while the last instance was
-/// open (basis `Scheduled` only). Always one instance is opened.
+/// open Always exactly one instance is opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -265,8 +269,9 @@ pub enum End {
     /// Total number of instances the series ever produces.
     #[cfg_attr(feature = "serde", serde(rename = "after"))]
     AfterCount(u32),
-    /// No hard due date after this instant. Meter estimates do not end a
-    /// series: while only estimates exist it stays open.
+    /// No hard due date after this instant. A meter estimate is a guess, so it
+    /// never ends a series: while only estimates exist the series stays open
+    /// (and an estimate earlier than the limit keeps it open too).
     Until(Timestamp),
 }
 
@@ -295,8 +300,6 @@ pub struct Series {
     #[cfg_attr(feature = "serde", serde(default))]
     pub anchor: Anchor,
     #[cfg_attr(feature = "serde", serde(default))]
-    pub basis: Basis,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub missed: Missed,
     #[cfg_attr(feature = "serde", serde(default, rename = "warn"))]
     pub warning: Warning,
@@ -319,14 +322,15 @@ fn schema_version() -> u32 {
 }
 
 impl Series {
-    /// A series with the default options: anchor due, basis scheduled, missed
-    /// keep, no warning, never ends.
+    /// A series with the default options: anchor due, missed keep, no warning,
+    /// never ends. `tz` always comes from the caller (the install's home zone,
+    /// decision F-013: America/Phoenix by default, configurable); the engine
+    /// has no zone of its own.
     pub fn new(triggers: Vec<Trigger>, start: Timestamp, tz: &str) -> Self {
         Self {
             v: SCHEMA_VERSION,
             triggers,
             anchor: Anchor::default(),
-            basis: Basis::default(),
             missed: Missed::default(),
             warning: Warning::default(),
             end: End::default(),
@@ -496,6 +500,9 @@ pub enum Error {
     BadNth(i8),
     BadTime,
     BadMeterValue,
+    /// A change that cannot be made without dropping or guessing part of the
+    /// rule. The caller should put the question to the owner.
+    NeedsOwner(&'static str),
     /// Stored with a newer format version than this crate reads.
     UnknownVersion(u32),
     UnknownTimeZone(String),
@@ -512,6 +519,7 @@ impl core::fmt::Display for Error {
             Error::BadMonthDay(d) => write!(f, "day of month {d} is not 1 to 31"),
             Error::BadMonth(m) => write!(f, "month {m} is not 1 to 12"),
             Error::BadNth(n) => write!(f, "weekday position {n} is not 1 to 5 or -1 to -5"),
+            Error::NeedsOwner(why) => write!(f, "needs the owner to decide: {why}"),
             Error::UnknownVersion(v) => {
                 write!(f, "stored format version {v} is newer than supported")
             }

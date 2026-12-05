@@ -81,11 +81,14 @@ pub(crate) fn eval(
     let mut target = base.value + t.every;
     let mut seg: Vec<(Timestamp, f64)> = vec![(since, base.value)];
     let mut prev = base.value;
+    // The rate before the last reset, kept until the new meter has two points.
+    let mut carried: Option<f64> = None;
     for r in readings {
         let dropped = r.value < prev - t.dip_tolerance;
         if r.reset || dropped {
             // The meter was replaced or reset: carry the remaining distance
             // over to the new meter.
+            carried = rate(t, &seg).or(carried);
             let remaining = (target - prev).max(0.0);
             target = r.value + remaining;
             seg = vec![(r.at, r.value)];
@@ -105,14 +108,13 @@ pub(crate) fn eval(
         }
     }
     let near = warn_units > 0.0 && prev >= target - warn_units;
-    let eval = project(t, &seg, target, now);
+    let eval = project(t, &seg, target, now, carried);
     Ok(Out { eval, near })
 }
 
-fn project(t: &MeterTrigger, points: &[(Timestamp, f64)], target: f64, now: Timestamp) -> Eval {
-    let Some(&(newest_at, _)) = points.last() else {
-        return Eval::NoRate;
-    };
+/// Units per second over the rate window, from the first and last point in it.
+fn rate(t: &MeterTrigger, points: &[(Timestamp, f64)]) -> Option<f64> {
+    let &(newest_at, _) = points.last()?;
     let window_start = newest_at.as_second() - i64::from(t.rate_window_days) * 86_400;
     let mut sel: &[(Timestamp, f64)] = if t.rate_window_days == 0 {
         points
@@ -123,15 +125,26 @@ fn project(t: &MeterTrigger, points: &[(Timestamp, f64)], target: f64, now: Time
     if sel.len() < 2 {
         sel = points;
     }
-    let (Some(&(t0, v0)), Some(&(t1, v1))) = (sel.first(), sel.last()) else {
-        return Eval::NoRate;
-    };
+    let (&(t0, v0), &(t1, v1)) = (sel.first()?, sel.last()?);
     let dt = (t1.as_second() - t0.as_second()) as f64;
     let dv = v1 - v0;
-    if dt <= 0.0 || dv <= 0.0 {
+    (dt > 0.0 && dv > 0.0).then(|| dv / dt)
+}
+
+fn project(
+    t: &MeterTrigger,
+    points: &[(Timestamp, f64)],
+    target: f64,
+    now: Timestamp,
+    carried: Option<f64>,
+) -> Eval {
+    let Some(&(t1, v1)) = points.last() else {
         return Eval::NoRate;
-    }
-    let secs = (target - v1) / (dv / dt);
+    };
+    let Some(per_sec) = rate(t, points).or(carried) else {
+        return Eval::NoRate;
+    };
+    let secs = (target - v1) / per_sec;
     if !secs.is_finite() || !(0.0..=MAX_PROJECTION_SECS).contains(&secs) {
         return Eval::NoRate;
     }
