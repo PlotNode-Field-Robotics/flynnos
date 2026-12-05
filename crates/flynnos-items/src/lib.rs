@@ -24,4 +24,4 @@ pub use model::{Actor, View};
 pub use plan::{Planned, Presented, Refused};
 pub use registry::Registry;
 pub use schema::{Schema, TestSchema};
-pub use store::{ItemStore, ManualClock, SystemClock};
+pub use store::{ItemReader, ItemStore, ItemWriter, ManualClock, Stamp, SystemClock};

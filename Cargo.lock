@@ -431,6 +431,7 @@ dependencies = [
  "disc",
  "disc-sha256",
  "disc-store-file",
+ "flynnos-items",
  "serde",
  "serde_json",
  "trail",
@@ -454,24 +455,12 @@ dependencies = [
  "disc-store-file",
  "flynnos-items",
  "flynnos-platform",
+ "flynnos-tron",
  "http",
  "rmcp",
  "serde_json",
  "tokio",
  "tokio-util",
-]
-
-[[package]]
-name = "flynnos-mws"
-version = "0.1.0"
-dependencies = [
- "disc",
- "disc-store-file",
- "flynnos-items",
- "mws-engine",
- "mws-mcp",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -493,13 +482,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-tron"
+version = "0.1.0"
+dependencies = [
+ "disc",
+ "disc-store-file",
+ "flynnos-items",
+ "flynnos-tron",
+ "mws-engine",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "flynnosd"
 version = "0.1.0"
 dependencies = [
  "disc",
  "disc-sha256",
  "disc-store-file",
+ "flynnos-items",
  "flynnos-platform",
+ "flynnos-tron",
+ "serde_json",
  "toml",
 ]
 
@@ -900,19 +906,11 @@ dependencies = [
 [[package]]
 name = "mws-engine"
 version = "0.0.0"
-source = "git+https://github.com/rafe-walker/sawbones-labs?rev=cbf214ee4becd4e2d8bac1526f5f5c99b6fd3da9#cbf214ee4becd4e2d8bac1526f5f5c99b6fd3da9"
+source = "git+https://github.com/rafe-walker/sawbones-labs?rev=31cc64e7691d6d421b54f2bce8ec09598020818e#31cc64e7691d6d421b54f2bce8ec09598020818e"
 dependencies = [
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "mws-mcp"
-version = "0.0.0"
-source = "git+https://github.com/rafe-walker/sawbones-labs?rev=cbf214ee4becd4e2d8bac1526f5f5c99b6fd3da9#cbf214ee4becd4e2d8bac1526f5f5c99b6fd3da9"
-dependencies = [
- "mws-engine",
- "serde_json",
+ "sha2",
 ]
 
 [[package]]

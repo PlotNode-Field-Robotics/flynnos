@@ -19,7 +19,7 @@
 
 use crate::model::Actor;
 use crate::plan::{Planned, Presented, Refused};
-use crate::store::{Committed, Failure, ItemStore};
+use crate::store::{Committed, Failure, ItemWriter, Stamp};
 use serde_json::{Value, json};
 
 /// What a domain tells the engine about a validated batch.
@@ -69,8 +69,10 @@ pub fn version_token(version: u32) -> String {
 }
 
 /// The item store as a [`PlanSource`] and [`Committer`] (no claim presented).
+/// It commits through the store's one writer, with the stamp its owner chose.
 pub struct ItemsDomain<'a, S: disc::Store> {
-    pub store: &'a ItemStore<S>,
+    pub store: &'a ItemWriter<S>,
+    pub stamp: Stamp,
     pub presented: Option<Presented>,
 }
 
@@ -114,8 +116,13 @@ where
         plan: &Planned,
         engine_record: Value,
     ) -> Result<Committed, Failure> {
-        self.store
-            .commit(principal, self.presented.as_ref(), plan, engine_record)
+        self.store.commit(
+            principal,
+            &self.stamp,
+            self.presented.as_ref(),
+            plan,
+            engine_record,
+        )
     }
     fn version_of(&self, subject: &str) -> Option<String> {
         let id = crate::plan::parse_id(&**self.store.schema(), subject).ok()?;

@@ -5,8 +5,9 @@ use disc_store_file::MemStore;
 use flynnos_items::Schema;
 use flynnos_items::model::Actor;
 use flynnos_items::schema::{FieldSpec, FieldType, KindSpec, LinkType};
-use flynnos_items::store::{CounterRng, ItemStore, ManualClock};
+use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::{Config, Core, Ident};
+use flynnos_tron::{Plugins, Tron, TronConfig};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -48,15 +49,16 @@ fn core() -> Core<MemStore> {
             ),
         ],
     };
-    let store = ItemStore::open(
+    let tron = Tron::boot(
         MemStore::new(),
-        Arc::new(Assets(vec![kind])),
+        Plugins::schema_only(Arc::new(Assets(vec![kind]))),
+        TronConfig::default(),
         Arc::new(ManualClock::new(10_000_000)),
         Arc::new(CounterRng::default()),
     )
     .unwrap();
     Core::new(
-        store,
+        Arc::new(tron),
         Config {
             read_only: false,
             default_actor: None,

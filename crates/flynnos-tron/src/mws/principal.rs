@@ -1,7 +1,6 @@
 //! [`PrincipalSource`]: who is writing.
 
-use mws_engine::principal::{Assurance, Principal};
-use mws_mcp::{PRINCIPAL_META_KEY, PrincipalSource};
+use mws_engine::principal::{Assurance, PRINCIPAL_META_KEY, Principal, PrincipalSource};
 use serde_json::{Map, Value};
 
 const MAX_LEN: usize = 128;

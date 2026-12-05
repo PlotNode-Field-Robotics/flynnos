@@ -6,16 +6,21 @@ use crate::health::{self, Status};
 use crate::logging;
 use crate::store;
 use disc_store_file::FileStore;
+use flynnos_items::TestSchema;
+use flynnos_items::store::{OsRng, SystemClock};
 use flynnos_platform::{DataLock, Dirs, Shutdown, signals};
-use std::sync::{Arc, Mutex};
+use flynnos_tron::{Exporter, Plugins, Tron, TronConfig};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Everything a component of the service can use. Components run on their own
 /// threads, stop when `shutdown` is requested, and are joined at exit.
 pub struct Runtime {
-    /// The DISC file store, single writer: lock it to append.
-    pub store: Arc<Mutex<FileStore>>,
+    /// The kernel: it owns the store's one writer. Components read through
+    /// `tron.reader()` and write only by calling it.
+    pub tron: Arc<Tron<FileStore>>,
     pub status: Arc<Status>,
     pub shutdown: Shutdown,
     pub config: Arc<Config>,
@@ -73,6 +78,21 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         ));
     }
     let opened = store::open(data, &ctx.config).map_err(|e| e.to_string())?;
+    // The plugins register here, once, at start (kernel spec §2.4). Until the
+    // ticket and asset plugins land (Wave C), the test schema stands in, as
+    // in flynnos-mcp.
+    let plugins = Plugins::schema_only(Arc::new(TestSchema::default()));
+    let tron = Tron::boot(
+        opened.store,
+        plugins,
+        TronConfig {
+            owner_verifier: None,
+            exporter: Some(Arc::new(DirExporter(data.clone()))),
+        },
+        Arc::new(SystemClock),
+        Arc::new(OsRng),
+    )
+    .map_err(|e| format!("the kernel did not start: {e}"))?;
     logging::info(
         "store open",
         &[
@@ -84,7 +104,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     let status = Status::new();
     status.set_store(opened.summary.records, opened.summary.head_seq);
     let rt = Runtime {
-        store: Arc::new(Mutex::new(opened.store)),
+        tron: Arc::new(tron),
         status,
         shutdown: shutdown.clone(),
         config: Arc::new(ctx.config.clone()),
@@ -103,15 +123,22 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     for h in handles {
         let _ = h.join();
     }
-    {
-        use disc::Store;
-        let mut s = rt
-            .store
-            .lock()
-            .map_err(|_| "store lock poisoned".to_string())?;
-        s.sync().map_err(|e| format!("final sync failed: {e}"))?;
-    }
+    rt.tron
+        .sync()
+        .map_err(|e| format!("final sync failed: {e}"))?;
     drop(lock);
     logging::info("stopped", &[]);
     Ok(())
+}
+
+/// The online export path (K-1 stub): the existing archive writer over the
+/// data dir. K-3 replaces it with an export from the last sealed batch.
+struct DirExporter(PathBuf);
+
+impl Exporter for DirExporter {
+    fn export(&self, out: &mut dyn std::io::Write) -> Result<String, String> {
+        crate::archive::export_to(&self.0, out)
+            .map(|s| crate::archive::summary_json(&s))
+            .map_err(|e| e.to_string())
+    }
 }

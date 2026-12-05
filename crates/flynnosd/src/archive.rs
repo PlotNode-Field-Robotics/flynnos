@@ -156,15 +156,37 @@ pub fn export(data_dir: &Path, out: &Path) -> Result<Summary, ArchiveError> {
         .create_new(true)
         .mode(0o600)
         .open(out)?;
+    let mut bw = BufWriter::new(target);
+    let s = write_archive(data_dir, &files, &mut bw)?;
+    bw.flush()?;
+    bw.get_ref().sync_all()?;
+    Ok(s)
+}
+
+/// Archive every file of `data_dir` into any writer (the kernel's online
+/// export path; K-1 stub). A file that changes while it is read is refused,
+/// never archived half.
+pub fn export_to(data_dir: &Path, out: &mut dyn Write) -> Result<Summary, ArchiveError> {
+    let files = list_files(data_dir)?;
+    let s = write_archive(data_dir, &files, out)?;
+    out.flush()?;
+    Ok(s)
+}
+
+fn write_archive(
+    data_dir: &Path,
+    files: &[String],
+    out: &mut dyn Write,
+) -> Result<Summary, ArchiveError> {
     let mut w = HashWriter {
-        inner: BufWriter::new(target),
+        inner: out,
         hash: Sha256::new(),
     };
     w.put(MAGIC)?;
     w.put(&VERSION.to_be_bytes())?;
     let mut total = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
-    for rel in &files {
+    for rel in files {
         let path = data_dir.join(rel);
         let mut src = File::open(&path)?;
         let size = src.metadata()?.len();
@@ -197,8 +219,6 @@ pub fn export(data_dir: &Path, out: &Path) -> Result<Summary, ArchiveError> {
     w.put(&(files.len() as u32).to_be_bytes())?;
     let digest = w.hash.finalize();
     w.inner.write_all(&digest)?;
-    w.inner.flush()?;
-    w.inner.get_ref().sync_all()?;
     Ok(Summary {
         files: files.len() as u32,
         bytes: total,

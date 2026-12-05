@@ -1,11 +1,12 @@
 //! End to end: the real binary, in a scratch directory, on synthetic data.
 
-use disc::{Ctx, Draft, State, append};
-use disc_sha256::Sha256Digest;
 use disc_store_file::{FileStore, Recovery, SyncPolicy};
+use flynnos_items::store::{CounterRng, ItemStore, ManualClock, Stamp};
+use flynnos_items::{Actor, TestSchema};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn scratch(name: &str) -> PathBuf {
@@ -74,33 +75,28 @@ fn text(o: &Output) -> String {
     )
 }
 
+/// `n` synthetic batches in the item ledger the daemon serves: each one
+/// journal record plus its seal (the daemon starts the kernel, which reads the
+/// ledger as items, so the data must be item records).
 fn fill(data: &Path, n: u32) {
     fs::create_dir_all(data).unwrap();
-    let mut store =
+    let store =
         FileStore::open(&data.join("disc.seg"), SyncPolicy::Always, Recovery::Refuse).unwrap();
-    let mut state = State::new();
+    let (_reader, writer) = ItemStore::open_for_tests(
+        store,
+        Arc::new(TestSchema::default()),
+        Arc::new(ManualClock::new(1)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let who = Actor {
+        agent: "fill".into(),
+        session: "s".into(),
+    };
     for i in 1..=n {
-        let draft = Draft {
-            kind: 1,
-            sv: 1,
-            stream: 1,
-            sver: i,
-            label: 1,
-            credential: false,
-            basis: None,
-            payload: format!("synthetic {i}").into_bytes(),
-        };
-        let ctx = Ctx {
-            t_src: i64::from(i),
-            tsrc: 1,
-            ceiling: 4,
-            rules: [0; 32],
-            steps: 1,
-            signer: 0,
-        };
-        let next = append(&state, &[draft], &ctx, &Sha256Digest).unwrap();
-        disc::persist(&mut store, &state, &next).unwrap();
-        state = next;
+        writer
+            .journal_only(&who, &Stamp::AI_GUESS, serde_json::json!({"synthetic": i}))
+            .unwrap();
     }
 }
 

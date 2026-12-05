@@ -1,12 +1,11 @@
 //! claim, release, comment, and the INTERIM plan/apply tools.
 
-use crate::core::{Core, Ident, PLAN_TTL_MS, arg_refused, id_str, vtok};
-use crate::interim::{KeyState, PlanRec};
+use crate::core::{Core, Ident, arg_refused, id_str, vtok};
 use crate::result::{CODES, error, write_done, write_refused};
-use flynnos_items::canon::hash_value;
 use flynnos_items::model::{Actor, Event};
 use flynnos_items::plan::{Conflict, Presented, Refused};
 use flynnos_items::store::{Committed, Failure};
+use flynnos_tron::{ApplyErr, Done, Principal};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
@@ -40,6 +39,11 @@ where
         who.actor.clone().ok_or_else(|| {
             write_refused(op, "not_permitted", "no agent identity on this connection; send the x-flynnos-agent header (HTTP) or start the server with --agent".into(), json!({}), json!({}))
         })
+    }
+
+    /// An MCP caller, as TRON sees it: always an agent (F-007, F-015 #6).
+    fn principal(a: &Actor) -> Principal {
+        Principal::mcp(a.agent.clone(), a.session.clone())
     }
 
     fn ledger(c: &Committed) -> Value {
@@ -288,23 +292,15 @@ where
             Err(e) => return arg_refused(self.def(op), &[e]),
         };
         let key = Self::key_of(args);
-        let hash = hash_value(&json!({"op": op, "id": id, "body": args["body"]}));
-        let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
-        match im.check(&actor.agent, &key, &hash) {
-            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
-            KeyState::Reused(rc) => return self.reused(op, &key, rc),
-            KeyState::Fresh => {}
-        }
-        let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "item": id});
-        match self
-            .store
-            .comment(&actor, id, args["body"].as_str().unwrap_or(""), blob)
-        {
-            Ok(c) => {
-                im.bind(&actor.agent, &key, &hash, c.no);
-                drop(im);
-                self.comment_done(&c, id, &key, false)
-            }
+        match self.tron.comment(
+            &Self::principal(&actor),
+            id,
+            args["body"].as_str().unwrap_or(""),
+            &key,
+        ) {
+            Ok(Done::Applied(c)) => self.comment_done(&c, id, &key, false),
+            Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
+            Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Err(f) => self.failure(op, f, None, None),
         }
     }
@@ -340,18 +336,10 @@ where
             return arg_refused(self.def(op), &errs);
         }
         let key = Self::key_of(args);
-        let hash = hash_value(&json!({"op": op, "comments": list}));
-        let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
-        match im.check(&actor.agent, &key, &hash) {
-            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
-            KeyState::Reused(rc) => return self.reused(op, &key, rc),
-            KeyState::Fresh => {}
-        }
-        let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "items": list.iter().map(|(i, _)| *i).collect::<Vec<_>>()});
-        match self.store.comment_many(actor, &list, blob) {
-            Ok(c) => {
-                im.bind(&actor.agent, &key, &hash, c.no);
-                drop(im);
+        match self.tron.comment_many(&Self::principal(actor), &list, &key) {
+            Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
+            Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
+            Ok(Done::Applied(c)) => {
                 let (labels, nos): (Vec<String>, Vec<u64>) = self.store.read(|v, _| {
                     let labels = list.iter().map(|(i, _)| id_str(self, v, *i)).collect();
                     let nos = v
@@ -465,27 +453,20 @@ where
             },
             None => None,
         };
-        // the token is a secret: it is not part of the request hash
-        let hash = hash_value(
-            &json!({"op": op, "ids": ids, "renew": renew_no, "ttl_ms": ttl_ms, "note": args.get("note")}),
-        );
-        let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
-        match im.check(&actor.agent, &key, &hash) {
-            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
-            KeyState::Reused(rc) => return self.reused(op, &key, rc),
-            KeyState::Fresh => {}
-        }
-        let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "claim": renew_no});
+        let who = Self::principal(&actor);
+        let note = args.get("note");
         if let Some(n) = renew_no {
-            return match self.store.renew(
-                &actor,
+            return match self.tron.renew(
+                &who,
                 n,
                 renew.unwrap()["token"].as_str().unwrap_or(""),
                 ttl_ms,
-                blob,
+                note,
+                &key,
             ) {
-                Ok((exp, c)) => {
-                    im.bind(&actor.agent, &key, &hash, c.no);
+                Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
+                Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
+                Ok(Done::Applied((exp, c))) => {
                     let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "claim", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/expires"]});
                     write_done(
                         mws,
@@ -500,26 +481,10 @@ where
                 Err(f) => self.failure(op, f, None, None),
             };
         }
-        match self.store.claim(
-            &actor,
-            &ids,
-            ttl_ms,
-            args.get("note").and_then(Value::as_str).map(str::to_owned),
-            blob,
-        ) {
-            Ok(g) => {
-                im.bind(&actor.agent, &key, &hash, g.committed.no);
-                // kept in memory only, for a replay of this same call
-                im.tokens.insert(g.committed.no, g.token.clone());
-                let live: Vec<u64> = self.store.read(|v, now| {
-                    v.claims
-                        .values()
-                        .filter(|c| c.live(now))
-                        .map(|c| c.rc)
-                        .collect()
-                });
-                im.tokens.retain(|rc, _| live.contains(rc));
-                drop(im);
+        match self.tron.claim(&who, &ids, ttl_ms, note, &key) {
+            Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
+            Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
+            Ok(Done::Applied(g)) => {
                 let gens = self.store.read(|v, _| {
                     g.items
                         .iter()
@@ -580,17 +545,13 @@ where
             );
         };
         let key = Self::key_of(args);
-        let hash = hash_value(&json!({"op": op, "claim": n}));
-        let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
-        match im.check(&actor.agent, &key, &hash) {
-            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
-            KeyState::Reused(rc) => return self.reused(op, &key, rc),
-            KeyState::Fresh => {}
-        }
-        let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "claim": n});
-        match self.store.release(&actor, n, args["token"].as_str(), blob) {
-            Ok(c) => {
-                im.bind(&actor.agent, &key, &hash, c.no);
+        match self
+            .tron
+            .release(&Self::principal(&actor), n, args["token"].as_str(), &key)
+        {
+            Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
+            Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
+            Ok(Done::Applied(c)) => {
                 let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "release", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/released"]});
                 write_done(
                     mws,
@@ -640,21 +601,11 @@ where
             return arg_refused(self.def(op), &errs);
         }
         let key = Self::key_of(args);
-        // tokens are secrets: only the claim ids are part of the request hash
-        let hash = hash_value(
-            &json!({"op": op, "claims": list.iter().map(|(c, _)| *c).collect::<Vec<_>>()}),
-        );
-        let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
-        match im.check(&actor.agent, &key, &hash) {
-            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
-            KeyState::Reused(rc) => return self.reused(op, &key, rc),
-            KeyState::Fresh => {}
-        }
         let ids: Vec<u64> = list.iter().map(|(c, _)| *c).collect();
-        let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "claims": ids});
-        match self.store.release_many(actor, &list, blob) {
-            Ok(c) => {
-                im.bind(&actor.agent, &key, &hash, c.no);
+        match self.tron.release_many(&Self::principal(actor), &list, &key) {
+            Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
+            Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
+            Ok(Done::Applied(c)) => {
                 let labels: Vec<String> = ids.iter().map(|n| format!("cl-{n}")).collect();
                 let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "release",
                     "applied_count": ids.len(), "changed": ["/released"],
@@ -775,14 +726,13 @@ where
                 .collect();
             return arg_refused(self.def(op), &errs);
         }
-        match self.store.plan(&actor, presented.as_ref(), &args["ops"]) {
+        match self
+            .tron
+            .plan(&Self::principal(&actor), &args["ops"], presented.clone())
+        {
             Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref()),
-            Ok(p) => {
-                let now = self.store.now_ms();
-                let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
-                im.prune(now);
-                let n = im.next_plan;
-                im.next_plan += 1;
+            Ok(out) => {
+                let (n, p) = (out.n, out.planned);
                 let reads: Vec<Value> = self.store.read(|v, _| {
                     p.reads
                         .iter()
@@ -791,21 +741,11 @@ where
                 });
                 let counts = json!(p.counts);
                 let out = json!({
-                    "plan_id": format!("pl-{n}"), "expires_in_s": PLAN_TTL_MS / 1000, "digest": p.digest, "guarantee": "all_or_nothing",
+                    "plan_id": format!("pl-{n}"), "expires_in_s": out.ttl_ms / 1000, "digest": p.digest, "guarantee": "all_or_nothing",
                     "interim": "plan ids are held in memory and void at restart; replaced when the shared write engine lands",
                     "counts": counts, "preview": p.preview, "warnings": p.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(), "reads": reads,
                     "next_call": {"tool": "apply", "arguments": {"plan_id": format!("pl-{n}"), "idempotency_key": format!("k-pl{n}-{}", &p.digest[..8])}}
                 });
-                im.plans.insert(
-                    n,
-                    PlanRec {
-                        agent: actor.agent.clone(),
-                        planned: p,
-                        ops: args["ops"].clone(),
-                        presented,
-                        expires_ms: now + PLAN_TTL_MS,
-                    },
-                );
                 crate::result::read_ok(out)
             }
         }
@@ -858,20 +798,11 @@ where
                 }],
             );
         };
-        let now = self.store.now_ms();
-        let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
-        // The request is the plan and what it was made from: its digest covers
-        // the ops and the versions it read.
-        let hash = hash_value(&json!({"op": op, "plan_id": n, "digest": im.digest_of(n)}));
-        match im.check(&actor.agent, &key, &hash) {
-            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
-            KeyState::Reused(rc) => return self.reused(op, &key, rc),
-            KeyState::Fresh => {}
-        }
-        // single use: gone after this call, whatever happens
-        let rec = match im.plans.remove(&n) {
-            Some(p) if p.agent == actor.agent => p,
-            _ => {
+        let done = match self.tron.apply(&Self::principal(&actor), n, &key) {
+            Ok(Done::Replay { rc, token }) => return self.replay(op, rc, token),
+            Ok(Done::Reused { rc }) => return self.reused(op, &key, rc),
+            Ok(Done::Applied(a)) => a,
+            Err(ApplyErr::NotFound) => {
                 return write_refused(
                     op,
                     "plan_not_found",
@@ -882,26 +813,24 @@ where
                     json!({}),
                 );
             }
+            Err(ApplyErr::Expired) => {
+                return write_refused(
+                    op,
+                    "plan_expired",
+                    format!("{pid} expired; plan again. Nothing was written."),
+                    json!({}),
+                    json!({}),
+                );
+            }
+            Err(ApplyErr::Failed {
+                failure,
+                ops,
+                presented,
+            }) => return self.failure(op, failure, Some(&ops), presented.as_ref()),
         };
-        if rec.expires_ms <= now {
-            return write_refused(
-                op,
-                "plan_expired",
-                format!("{pid} expired; plan again. Nothing was written."),
-                json!({}),
-                json!({}),
-            );
-        }
-        let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "plan": pid, "digest": rec.planned.digest});
-        match self
-            .store
-            .commit(&actor, rec.presented.as_ref(), &rec.planned, blob)
         {
-            Err(f) => self.failure(op, f, Some(&rec.ops), rec.presented.as_ref()),
-            Ok(c) => {
-                im.bind(&actor.agent, &key, &hash, c.no);
-                im.note_applied(n, &rec.planned.digest);
-                drop(im);
+            {
+                let c = done.committed;
                 let (items, created, labels) = self.store.read(|v, _| {
                     let items: Vec<Value> = c.touched.iter().map(|(i, ver)| json!({"id": id_str(self, v, *i), "version": vtok(*ver), "outcome": "applied"})).collect();
                     let created: serde_json::Map<String, Value> = c.handles.iter().map(|(h, i)| (h.clone(), json!(id_str(self, v, *i)))).collect();
@@ -912,7 +841,7 @@ where
                     .store
                     .read(|v, _| c.created.iter().map(|(i, _)| id_str(self, v, *i)).collect());
                 let mut mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "apply", "items": items,
-                    "applied_count": rec.planned.ops.len(), "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}, "version_argument": "expected_version"});
+                    "applied_count": done.ops, "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}, "version_argument": "expected_version"});
                 if items.len() == 1 {
                     mws["object"] = json!({"type": "item", "id": items[0]["id"], "version": items[0]["version"]});
                     mws["changed"] = json!(self.store.read(|v, _| {
@@ -927,10 +856,10 @@ where
                 }
                 write_done(
                     mws,
-                    json!({"created": created, "created_ids": ids_created, "touched": items, "ledger": Self::ledger(&c), "undo": null, "warnings": rec.planned.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>()}),
+                    json!({"created": created, "created_ids": ids_created, "touched": items, "ledger": Self::ledger(&c), "undo": null, "warnings": done.warnings}),
                     &format!(
                         "Applied: {} operation(s), {} item(s) written{}.\nSend the call again only with the same idempotency_key {key:?}.",
-                        rec.planned.ops.len(),
+                        done.ops,
                         items.len(),
                         if ids_created.is_empty() {
                             String::new()

@@ -14,3 +14,13 @@ disc-store-file = { path = "../disc-store-file" }
 trail = { path = "../trail" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[features]
+# `ItemStore::open_for_tests`: a writer without the kernel's key. Test code
+# only: enabled through dev-dependencies, never a normal dependency (the
+# kernel's `one_writer` test checks every manifest).
+test-writer = []
+
+[dev-dependencies]
+# This crate's own tests open stores without the kernel.
+flynnos-items = { path = ".", features = ["test-writer"] }
