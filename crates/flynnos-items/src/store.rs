@@ -108,6 +108,16 @@ impl Failure {
     }
 }
 
+/// One refusal for a whole batch: the first problem's code leads.
+fn batch_failure(problems: Vec<Problem>) -> Failure {
+    Failure {
+        code: problems[0].code,
+        message: format!("{} problem(s); nothing was written", problems.len()),
+        problems,
+        ..Default::default()
+    }
+}
+
 impl From<Refused> for Failure {
     fn from(r: Refused) -> Self {
         let code = r
@@ -178,6 +188,8 @@ pub const MIN_TTL_MS: i64 = 1_000;
 pub const DEFAULT_TTL_MS: i64 = 900_000;
 pub const MAX_TTL_MS: i64 = 3_600_000;
 pub const MAX_COMMENT_CHARS: usize = 4000;
+/// The most targets one batch call takes (comments, releases).
+pub const MAX_BATCH: usize = 50;
 
 impl<S: Store> ItemStore<S>
 where
@@ -497,6 +509,71 @@ where
         self.write_streams(&mut g, actor, now, vec![(COMMENT_BASE + item, ev)], journal)
     }
 
+    /// Append many comments in one ledger batch: all or nothing. Every
+    /// problem is reported at once, located as `/comments/<i>/...`.
+    pub fn comment_many(
+        &self,
+        actor: &Actor,
+        comments: &[(u64, String)],
+        journal: Value,
+    ) -> Result<Committed, Failure> {
+        let mut g = self.lock();
+        let now = self.clock.now_ms();
+        if comments.is_empty() || comments.len() > MAX_BATCH {
+            return Err(Failure::new(
+                "invalid_argument",
+                format!("comment on 1 to {MAX_BATCH} items per call"),
+            ));
+        }
+        let mut problems = Vec::new();
+        for (i, (item, body)) in comments.iter().enumerate() {
+            if !g.view.items.get(item).is_some_and(|x| !x.voided) {
+                problems.push(Problem::new(
+                    format!("/comments/{i}/id"),
+                    "not_found",
+                    format!("item {item} does not exist"),
+                ));
+            }
+            let n = body.chars().count();
+            if n == 0 || n > MAX_COMMENT_CHARS || body.trim().is_empty() {
+                problems.push(Problem::new(
+                    format!("/comments/{i}/body"),
+                    "invalid_argument",
+                    format!("body must be 1 to {MAX_COMMENT_CHARS} characters and not blank"),
+                ));
+            }
+        }
+        if !problems.is_empty() {
+            return Err(batch_failure(problems));
+        }
+        let first = g.view.next_comment;
+        // the comment numbers go into the journal record, so a replay can name them
+        let mut journal = journal;
+        if let Some(o) = journal.as_object_mut() {
+            o.insert(
+                "comments".into(),
+                (first..first + comments.len() as u64)
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+        }
+        let evs: Vec<(u64, Event)> = comments
+            .iter()
+            .enumerate()
+            .map(|(i, (item, body))| {
+                (
+                    COMMENT_BASE + item,
+                    Event::Commented {
+                        item: *item,
+                        no: first + i as u64,
+                        body: body.clone(),
+                    },
+                )
+            })
+            .collect();
+        self.write_streams(&mut g, actor, now, evs, journal)
+    }
+
     /// Lease `items` to `actor` for `ttl_ms`. All or nothing. The token is
     /// returned once; only its hash is stored.
     pub fn claim(
@@ -669,17 +746,16 @@ where
         Ok((expires, committed))
     }
 
-    pub fn release(
+    /// Is `actor` allowed to release `claim` (with `token` if it has one)?
+    fn release_check(
         &self,
+        g: &Inner<S>,
         actor: &Actor,
         claim: u64,
         token: Option<&str>,
-        journal: Value,
-    ) -> Result<Committed, Failure> {
-        let mut g = self.lock();
-        let now = self.clock.now_ms();
+    ) -> Result<(), Failure> {
         let c = match token {
-            Some(t) => self.own_claim(&g, claim, t)?,
+            Some(t) => self.own_claim(g, claim, t)?,
             // No token (it was lost, e.g. at a restart): the holder may still
             // give its own lease back. Identity is self-asserted until there
             // is per-agent auth, so this is as strong as the token is not.
@@ -705,8 +781,59 @@ where
                 format!("cl-{claim} is already released"),
             ));
         }
+        Ok(())
+    }
+
+    pub fn release(
+        &self,
+        actor: &Actor,
+        claim: u64,
+        token: Option<&str>,
+        journal: Value,
+    ) -> Result<Committed, Failure> {
+        let mut g = self.lock();
+        let now = self.clock.now_ms();
+        self.release_check(&g, actor, claim, token)?;
         let ev = Event::ClaimReleased { claim };
         self.write_streams(&mut g, actor, now, vec![(CLAIM_BASE + claim, ev)], journal)
+    }
+
+    /// Release many claims in one ledger batch: all or nothing. Every problem
+    /// is reported at once, located as `/claims/<i>`.
+    pub fn release_many(
+        &self,
+        actor: &Actor,
+        claims: &[(u64, Option<String>)],
+        journal: Value,
+    ) -> Result<Committed, Failure> {
+        let mut g = self.lock();
+        let now = self.clock.now_ms();
+        if claims.is_empty() || claims.len() > MAX_BATCH {
+            return Err(Failure::new(
+                "invalid_argument",
+                format!("release 1 to {MAX_BATCH} claims per call"),
+            ));
+        }
+        let mut problems = Vec::new();
+        for (i, (claim, token)) in claims.iter().enumerate() {
+            if claims[..i].iter().any(|(c, _)| c == claim) {
+                problems.push(Problem::new(
+                    format!("/claims/{i}"),
+                    "invalid_argument",
+                    format!("cl-{claim} appears twice in this call"),
+                ));
+            } else if let Err(f) = self.release_check(&g, actor, *claim, token.as_deref()) {
+                problems.push(Problem::new(format!("/claims/{i}"), f.code, f.message));
+            }
+        }
+        if !problems.is_empty() {
+            return Err(batch_failure(problems));
+        }
+        let evs = claims
+            .iter()
+            .map(|(c, _)| (CLAIM_BASE + c, Event::ClaimReleased { claim: *c }))
+            .collect();
+        self.write_streams(&mut g, actor, now, evs, journal)
     }
 
     /// Append a journal-only record (the write engine's refusal or outcome
