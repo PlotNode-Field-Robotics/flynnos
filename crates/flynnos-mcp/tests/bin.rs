@@ -1,0 +1,192 @@
+//! Runs the real `flynnos-mcp` binary: configuration refusals exit with code 2
+//! before anything listens, and the HTTP server enforces the bearer token and
+//! the Host and Origin lists.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_flynnos-mcp");
+
+fn cmd(args: &[&str]) -> Command {
+    let mut c = Command::new(BIN);
+    c.args(args)
+        .env_remove("FLYNNOS_AGENT")
+        .env_remove("FLYNNOS_SESSION")
+        .env_remove("FLYNNOS_READ_ONLY")
+        .stdin(Stdio::null());
+    c
+}
+
+/// Run to completion and return the output. A server that should have been
+/// refused would keep listening, so it is killed after a few seconds and its
+/// exit code is then `None`, which no assertion here accepts.
+fn finish(mut c: Command) -> std::process::Output {
+    let mut child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > std::time::Duration::from_secs(5) {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// Run to completion and return (exit code, stderr).
+fn refused(args: &[&str]) -> (Option<i32>, String) {
+    let o = finish(cmd(args));
+    (o.status.code(), String::from_utf8_lossy(&o.stderr).into())
+}
+
+#[test]
+fn bad_configuration_exits_2() {
+    for (args, msg) in [
+        (&["--bogus"][..], "unknown argument"),
+        (&["--agent", "bad name"], "--agent must be"),
+        (&["--agent", ""], "--agent must be"),
+        (&["--session", "no/slash"], "--session must be"),
+        (&["--read-only", "maybe"], "must be true or false"),
+        (&["--http"], "needs a value"),
+        (&["--http", "0.0.0.0:0"], "without --http-token-env"),
+        (
+            &[
+                "--http",
+                "127.0.0.1:0",
+                "--http-token-env",
+                "FLYNN_UNSET_TOKEN_VAR",
+            ],
+            "is not set",
+        ),
+    ] {
+        let (code, err) = refused(args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(err.contains(msg), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn non_loopback_without_allowed_host_exits_2() {
+    let mut c = cmd(&["--http", "0.0.0.0:0", "--http-token-env", "FLYNN_T"]);
+    c.env("FLYNN_T", "x");
+    let o = finish(c);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--allowed-host"));
+}
+
+#[test]
+fn help_exits_0_with_usage() {
+    let o = finish(cmd(&["--help"]));
+    assert_eq!(o.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&o.stdout).starts_with("flynnos-mcp [--data FILE]"));
+}
+
+#[test]
+fn bad_agent_in_env_exits_2() {
+    let mut c = cmd(&[]);
+    c.env("FLYNNOS_AGENT", "bad name");
+    let o = finish(c);
+    assert_eq!(o.status.code(), Some(2));
+}
+
+struct Server {
+    child: Child,
+    port: u16,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start(extra: &[&str], token: Option<&str>) -> Server {
+    let mut args = vec!["--http", "127.0.0.1:0"];
+    args.extend_from_slice(extra);
+    let mut c = cmd(&args);
+    if let Some(t) = token {
+        c.env("FLYNN_TEST_TOKEN", t);
+    }
+    let mut child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&line).expect("startup line");
+    let url = v["mcp"].as_str().unwrap();
+    let port = url
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    Server { child, port }
+}
+
+/// POST an initialize-shaped body and return the status code.
+fn post(s: &Server, headers: &[(&str, &str)]) -> u16 {
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let mut req = format!(
+        "POST /mcp HTTP/1.1\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        req.push_str(&format!("Host: 127.0.0.1:{}\r\n", s.port));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    let mut t = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    t.write_all(req.as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = t.read_to_string(&mut out);
+    out.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+#[test]
+fn bearer_token_is_enforced() {
+    let s = start(&["--http-token-env", "FLYNN_TEST_TOKEN"], Some("s3cret"));
+    assert_eq!(post(&s, &[]), 401);
+    assert_eq!(post(&s, &[("Authorization", "Bearer wrong")]), 401);
+    assert_eq!(post(&s, &[("Authorization", "Bearer s3cre")]), 401);
+    assert_eq!(post(&s, &[("Authorization", "Bearer s3crett")]), 401);
+    assert_eq!(post(&s, &[("Authorization", "")]), 401);
+    assert_eq!(post(&s, &[("Authorization", "s3cret")]), 401);
+    let ok = post(&s, &[("Authorization", "Bearer s3cret")]);
+    assert_ne!(ok, 401, "the right token must get past the check");
+}
+
+#[test]
+fn no_token_configured_means_no_check() {
+    let s = start(&[], None);
+    assert_ne!(post(&s, &[]), 401);
+}
+
+#[test]
+fn host_and_origin_are_refused_when_not_listed() {
+    let s = start(&["--allowed-host", "mcp.example"], None);
+    assert_eq!(post(&s, &[("Host", "evil.example")]), 403);
+    assert_ne!(post(&s, &[("Host", "mcp.example")]), 403);
+    // loopback pages may call a loopback server; other origins may not
+    let s = start(&[], None);
+    assert_eq!(post(&s, &[("Origin", "https://evil.example")]), 403);
+    assert_ne!(post(&s, &[("Origin", "http://localhost:3000")]), 403);
+    let s = start(&["--allowed-origin", "https://app.example"], None);
+    assert_eq!(post(&s, &[("Origin", "http://localhost:3000")]), 403);
+    assert_ne!(post(&s, &[("Origin", "https://app.example")]), 403);
+}

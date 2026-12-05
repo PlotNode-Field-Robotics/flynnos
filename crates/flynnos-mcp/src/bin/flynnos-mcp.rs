@@ -15,96 +15,32 @@ use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
 use flynnos_items::TestSchema;
 use flynnos_items::model::Actor;
 use flynnos_items::store::{ItemStore, OsRng, SystemClock};
+use flynnos_mcp::cli::{
+    self, EnvSeed, Opts, Parsed, USAGE, bearer_ok, http_config, ok_name, parse_args,
+};
 use flynnos_mcp::{Config, Core, FlynnServer};
 use rmcp::ServiceExt;
-use std::net::SocketAddr;
 use std::sync::Arc;
-
-struct Opts {
-    data: Option<String>,
-    http: Option<SocketAddr>,
-    agent: Option<String>,
-    session: String,
-    read_only: bool,
-    token_env: Option<String>,
-    allowed_hosts: Vec<String>,
-    allowed_origins: Vec<String>,
-}
 
 fn die(msg: &str) -> ! {
     eprintln!("flynnos-mcp: {msg}");
     std::process::exit(2);
 }
 
-fn parse_bool(name: &str, v: &str) -> bool {
-    match v {
-        "true" | "1" | "yes" | "on" => true,
-        "false" | "0" | "no" | "off" => false,
-        _ => die(&format!("{name} must be true or false, got {v:?}")),
-    }
-}
-
 fn opts() -> Opts {
-    let mut o = Opts {
-        data: None,
-        http: None,
+    let env = EnvSeed {
         agent: std::env::var("FLYNNOS_AGENT").ok(),
-        session: std::env::var("FLYNNOS_SESSION").unwrap_or_else(|_| "stdio".into()),
-        read_only: false,
-        token_env: None,
-        allowed_hosts: Vec::new(),
-        allowed_origins: Vec::new(),
+        session: std::env::var("FLYNNOS_SESSION").ok(),
+        read_only: std::env::var("FLYNNOS_READ_ONLY").ok(),
     };
-    if let Ok(v) = std::env::var("FLYNNOS_READ_ONLY") {
-        o.read_only = parse_bool("FLYNNOS_READ_ONLY", &v);
-    }
-    let mut a = std::env::args().skip(1);
-    while let Some(f) = a.next() {
-        let mut val = |n: &str| {
-            a.next()
-                .unwrap_or_else(|| die(&format!("{n} needs a value")))
-        };
-        match f.as_str() {
-            "--data" => o.data = Some(val("--data")),
-            "--http" => {
-                o.http = Some(
-                    val("--http")
-                        .parse()
-                        .unwrap_or_else(|_| die("--http needs an address like 127.0.0.1:8787")),
-                )
-            }
-            "--agent" => o.agent = Some(val("--agent")),
-            "--session" => o.session = val("--session"),
-            "--read-only" => o.read_only = parse_bool("--read-only", &val("--read-only")),
-            "--http-token-env" => o.token_env = Some(val("--http-token-env")),
-            "--allowed-host" => o.allowed_hosts.push(val("--allowed-host")),
-            "--allowed-origin" => o.allowed_origins.push(val("--allowed-origin")),
-            "-h" | "--help" => {
-                println!(
-                    "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]..."
-                );
-                std::process::exit(0);
-            }
-            other => die(&format!("unknown argument {other}; try --help")),
+    match parse_args(std::env::args().skip(1), env) {
+        Ok(Parsed::Run(o)) => *o,
+        Ok(Parsed::Help) => {
+            println!("{USAGE}");
+            std::process::exit(0);
         }
+        Err(e) => die(&e),
     }
-    o
-}
-
-fn ok_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 48
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-}
-
-/// Equal bytes, in time that does not depend on where they first differ.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut d = a.len() ^ b.len();
-    for i in 0..a.len().max(b.len()) {
-        d |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
-    }
-    d == 0
 }
 
 /// The lock file for a ledger: the full file name with `.lock` appended, so a
@@ -139,40 +75,7 @@ fn lock_ledger(path: &std::path::Path) -> std::fs::File {
 /// The bearer token from the environment, checked against the bind address.
 /// Called before anything is opened or locked.
 fn http_token(o: &Opts) -> Option<String> {
-    let addr = o.http?;
-    let token = o
-        .token_env
-        .as_ref()
-        .map(|v| std::env::var(v).unwrap_or_else(|_| die(&format!("{v} is not set"))));
-    if !addr.ip().is_loopback() {
-        if token.is_none() {
-            die("refusing to listen on a non-loopback address without --http-token-env");
-        }
-        if o.allowed_hosts.is_empty() {
-            die("a non-loopback --http address needs --allowed-host (the Host names clients use)");
-        }
-    }
-    token
-}
-
-/// Stateless (spec 2026-07-28 section 2.1), Host and Origin checked.
-fn http_config(o: &Opts) -> rmcp::transport::streamable_http_server::StreamableHttpServerConfig {
-    // A request that carries an Origin must match this list; with none given,
-    // only loopback pages may call a loopback server.
-    let mut origins = o.allowed_origins.clone();
-    if origins.is_empty() {
-        origins = ["http://localhost:*", "http://127.0.0.1:*", "http://[::1]:*"]
-            .map(String::from)
-            .to_vec();
-    }
-    let mut c = rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_allowed_origins(origins)
-        .enforce_origin_validation();
-    if !o.allowed_hosts.is_empty() {
-        c = c.with_allowed_hosts(o.allowed_hosts.clone());
-    }
-    c
+    cli::http_token(o, |v| std::env::var(v).ok()).unwrap_or_else(|e| die(&e))
 }
 
 async fn serve<S>(store: S, o: &Opts) -> Result<(), Box<dyn std::error::Error>>
@@ -218,14 +121,15 @@ where
                 );
             let mut app = axum::Router::new().route_service("/mcp", svc);
             if let Some(t) = token {
-                let want = Arc::new(format!("Bearer {t}"));
+                let want = Arc::new(t);
                 app = app.layer(axum::middleware::from_fn(
                     move |req: axum::extract::Request, next: axum::middleware::Next| {
-                        let ok = req
-                            .headers()
-                            .get("authorization")
-                            .and_then(|v| v.to_str().ok())
-                            .is_some_and(|v| ct_eq(v.as_bytes(), want.as_bytes()));
+                        let ok = bearer_ok(
+                            req.headers()
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok()),
+                            &want,
+                        );
                         async move {
                             if ok {
                                 next.run(req).await
