@@ -177,3 +177,29 @@ Flynn's words: everything-app `docs/source/2026-12-05-ui-3.md` (15:46, 15:55). M
 4. **Moving a card between lanes changes its status.**
 5. **Attachments open in the shared viewer as an overlay.** The viewer is designed next (#100).
 6. **Before building, the design gets a review for gaps.** Reviewers: Gemini, Grok, ChatGPT and a Claude reviewer. What they find becomes round-2 additions for Flynn to approve.
+
+## F-021 (2026-12-05): tickets view round 2 (after the gap review)
+Flynn's words: everything-app `docs/source/2026-12-05-ui-3.md` (16:06). Reviews: Gemini, Grok, ChatGPT and a Claude spec review (findings kept in the cloud workspace and summarised here).
+1. **Version 1 adds:**
+   - quick capture from anywhere, where pasting several lines makes one idea per line;
+   - `n` asks the kind first, then only the required fields;
+   - a question panel: keys 1–8 pick a choice, Claude's pick is highlighted, with room for a free answer;
+   - editors for each kind's own fields: checklists, money, dates and repeats;
+   - a link and asset picker;
+   - full-text search and jump to an ID;
+   - a "since you last looked" marker showing the changed fields and Claude's reason;
+   - a clash banner;
+   - bulk select (always previewed);
+   - switching between saved views;
+   - ⌘+/− text size;
+   - a full key map in the actions registry.
+2. **Lanes:**
+   - Ideas takes the whole backlog group.
+   - Blocked becomes "Blocked / Waiting", for waiting that isn't on Flynn (parts, weather).
+   - Canceled tickets show dimmed in Done.
+   - Every ticket is in exactly one lane.
+3. **Clashes are per field.** Flynn's edit is refused only if Claude changed the same field. Otherwise it is planned again on top of Claude's change. A side-by-side view appears only on a real clash.
+4. **Questions and claims:**
+   - Answering a question clears "waiting on Flynn" on the ticket it was about.
+   - Flynn can release Claude's claim without the claim token (owner beats claims).
+5. **Undo is built now** on the interim engine, for the operations the tickets view uses. It does not wait for the S.A.W. engine.
