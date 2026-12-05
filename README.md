@@ -74,7 +74,8 @@ Background testing that never blocks a pull request:
 - `nightly`: mutation testing with cargo-mutants and the Kani proof harnesses
   in `crates/disc/kani/`. See `.github/workflows/nightly.yml`.
 - `privacy`: looks for the owner's private data in every branch, every commit
-  message and all pull request and issue text, and reports where, never what.
+  message and all pull request and issue text. The public issue only says how many
+  places matched; the places go to a private report, never the text.
   See [Private-data check](#private-data-check).
 
 A failing background job opens or updates an issue labelled `nightly`.
@@ -93,39 +94,67 @@ The list stays on his Mac. This repository only ever sees salted hashes of it.
   numbers only.
 - `privacy-scan` runs in the nightly `privacy` workflow. It reads the secret from the
   environment, walks every ref's commit messages, file names and file contents
-  (all history, text files up to 5 MiB; binaries are skipped and counted) and the text
-  of pull requests, issues and comments, and prints counts only.
+  (all history, text files up to 5 MiB) and the text of pull requests, issues,
+  comments and review bodies, and prints counts only.
 
 **How matching works.** Text and entries are split into words (letters and
 digits), lowercased, and compared as `SHA-256(salt, words joined by a space)`.
-Punctuation and spacing do not matter: `(555) 123-4567` also finds `555.123.4567`
-(but not `5551234567`, so list variants as separate lines). An entry of three
-words is hashed as a three-word phrase and matches only those words together;
-a one-word entry matches that word anywhere, so entries under 4 characters
-warn when you hash them. Unicode is lowercased with std; NFKC is not applied
-(it would need a dependency). A GitHub secret holds 48 KB, about 750 entries.
+Punctuation and spacing do not matter: `(555) 123-4567` also finds `555.123.4567`.
+An entry of three words is hashed as a three-word phrase and matches only those
+words together; a one-word entry matches that word anywhere, so entries under 4
+characters warn when you hash them. Unicode is lowercased with std; NFKC is not
+applied (it would need a dependency). A GitHub secret holds 48 KB, about 750 entries.
 
-**Turn it on (the exact command for the Mac).** Keep the list outside the
-repository, for example `~/private-list.txt`. From a clone of this repository:
+**What the check cannot find.** It is a safety net, not a guarantee.
+
+- Spelling it does not normalise: camelCase or run-together words (`JohnSmith`),
+  digits without the separators you listed (`5551234567` vs `555-123-4567`; list
+  each form you care about as its own line), zero-width characters and homoglyphs,
+  other encodings (base64, URL-encoding, hex), and hyphenation across a line.
+- Files it cannot read as text: binaries, PDF, zip, images and their EXIF data,
+  UTF-16 files, anything over 5 MiB (all skipped and counted in the report).
+- Places it does not look: branch and tag names, tag messages, author and
+  committer names and emails, paths that contain a newline.
+- GitHub text it does not fetch: commit comments, releases, the wiki, discussions,
+  edit history of issues and comments, comments that were deleted, and commits
+  that were force-pushed away (unless a pull request head still holds them).
+
+**Where results go.** This repository is public, and a public "where" confirms
+"what". So nothing public says where a match is. The public issue
+"nightly: private-data check found matches" says only how many places matched.
+The places (file and line, commit, pull request or issue number; never the text;
+file names are escaped, and a name that itself matches is withheld) go to a
+private destination chosen by the repository variable `PRIVACY_REPORT_MODE`:
+
+| Mode | What happens |
+|---|---|
+| `private-issue` | The workflow files an issue in the private repo `PlotNode-Field-Robotics/everything-app` with the fine-grained token secret `PRIVACY_REPORT_TOKEN` (issues: write on that one repo only). |
+| `age` | The report is encrypted with [age](https://age-encryption.org) to the public key in the variable `PRIVACY_REPORT_AGE_RECIPIENT` and uploaded as the artifact `privacy-report-age`. Decrypt it on the Mac with `age -d -i key.txt privacy-report.md.age`. |
+| `none` (the default) | No report, the public count only. |
+
+The report is cut at 60,000 bytes (GitHub stops at 65,536 characters) with a note
+saying how many places were left out. It never blocks a pull request, and the
+workflow never closes the issues; removing data from history is the owner's call.
+
+**Turn it on.** The scan job runs in the GitHub Environment `privacy` (restricted
+to `main`), and the secrets live in that environment. Keep the list outside the
+repository, for example `~/private-list.txt`. Run this from a clone of this
+repository, on a commit you have reviewed (a tagged release or `main` after review:
+the tool reads your list, so do not run unreviewed code on it):
 
 ```sh
-cargo run --release -q -p privacy-hash -- ~/private-list.txt \
-  | gh secret set PRIVACY_HASHES --repo PlotNode-Field-Robotics/flynnos
+set -o pipefail
+blob=$(cargo run --release -q -p privacy-hash -- ~/private-list.txt) \
+  && [ -n "$blob" ] \
+  && printf '%s' "$blob" | gh secret set PRIVACY_HASHES --env privacy --repo PlotNode-Field-Robotics/flynnos
+unset blob
 ```
 
-The pipe sends the blob straight into the secret, so it is never shown or saved.
-Run it again whenever the list changes (a new salt each time; the secret is
-replaced). Without the secret the workflow prints a notice and ends green. To
-check it, run the workflow from the Actions tab (`privacy`, "Run workflow").
-
-**When something matches** the workflow opens or updates the issue
-"nightly: private data found" (label `nightly`; only the `report` job has
-`issues: write`). It lists places like `notes/a.md:12 (blob ..., first in commit
-...)`, `commit message: commit ...`, `PR #7 title+body: line 3`. A file name that
-matches is not shown; the issue gives the git object and commit instead. The
-matched text is never in the log, the report or the issue. It never blocks a pull
-request. Removing data from history is a decision for the owner (a rewrite is
-disruptive), so the issue is never closed by the workflow.
+The blob is captured first, so a failed hash never sets an empty or partial
+secret, and it is never printed. Run it again whenever the list changes (a new
+salt each time; the secret is replaced). Without the secret the workflow prints a
+notice and ends green. To test, run the workflow from the Actions tab (`privacy`,
+"Run workflow").
 
 ## Stages
 

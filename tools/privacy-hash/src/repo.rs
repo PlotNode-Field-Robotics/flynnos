@@ -55,6 +55,8 @@ pub struct Scan {
     pub skipped_binary: usize,
     pub skipped_large: usize,
     pub text_records: usize,
+    /// Text records dropped because their label was not one of the known shapes.
+    pub text_dropped: usize,
 }
 
 impl Scan {
@@ -257,13 +259,42 @@ pub fn scan_repo(repo: &Path, blob: &Blob, into: &mut Scan) -> Result<(), String
     Ok(())
 }
 
-/// Scan a records file: `label NUL text NUL label NUL text NUL ...`. The label
-/// is chosen by whoever wrote the file and is shown as is.
+/// A label is made by the workflow and must be one of these shapes, so
+/// nothing but a kind and a number ever reaches a report:
+/// `^(PR|issue|comment on|review comment on PR|review on PR) #\d+( title\+body)?$`.
+pub fn valid_label(label: &str) -> bool {
+    for prefix in [
+        "PR",
+        "issue",
+        "comment on",
+        "review comment on PR",
+        "review on PR",
+    ] {
+        let Some(rest) = label
+            .strip_prefix(prefix)
+            .and_then(|r| r.strip_prefix(" #"))
+        else {
+            continue;
+        };
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && matches!(&rest[digits..], "" | " title+body") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan a records file: `label NUL text NUL label NUL text NUL ...`. A record
+/// whose label is not a [`valid_label`] is dropped (and counted).
 pub fn scan_records(bytes: &[u8], blob: &Blob, into: &mut Scan) {
     let mut it = bytes.split(|b| *b == 0);
     while let (Some(label), Some(text)) = (it.next(), it.next()) {
+        let label = String::from_utf8_lossy(label).into_owned();
+        if !valid_label(&label) {
+            into.text_dropped += 1;
+            continue;
+        }
         into.text_records += 1;
-        let label = String::from_utf8_lossy(label).trim().to_string();
         let text = String::from_utf8_lossy(text);
         for h in blob.scan(&text) {
             into.places.push(Place::Text {
@@ -275,22 +306,54 @@ pub fn scan_records(bytes: &[u8], blob: &Blob, into: &mut Scan) {
     }
 }
 
-/// The report: where, never what. Lists at most `limit` places.
-pub fn report(scan: &Scan, limit: usize) -> String {
+/// A path as a markdown code span with control characters written out, so a
+/// hostile name cannot add lines, links or mentions to a report.
+pub fn esc_path(path: &str) -> String {
+    let mut clean = String::new();
+    for c in path.chars() {
+        if c.is_control() {
+            clean.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            clean.push(c);
+        }
+    }
+    let mut longest = 0;
+    let mut run = 0;
+    for c in clean.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest + 1);
+    format!("{fence} {clean} {fence}")
+}
+
+/// The report: where, never what. Lists places until `max_bytes` would be
+/// passed (GitHub bodies stop at 65,536 characters), then says how many more.
+pub fn report(scan: &Scan, max_bytes: usize) -> String {
     let short = |s: &str| s.chars().take(12).collect::<String>();
+    let first = |c: &Option<String>| {
+        c.as_deref()
+            .map_or("first commit unknown".to_string(), |c| {
+                format!("first in commit {}", short(c))
+            })
+    };
     let mut out = String::new();
     out.push_str(&format!(
-        "{} match(es) in {} place(s). Scanned {} commit message(s), {} file version(s) ({} binary and {} oversized skipped) and {} GitHub text record(s).\n\n",
+        "{} match(es) in {} place(s). Scanned {} commit message(s), {} file version(s) ({} binary and {} oversized skipped) and {} GitHub text record(s) ({} dropped for a bad label).\n\n",
         scan.matches(),
         scan.places.len(),
         scan.commits,
         scan.files,
         scan.skipped_binary,
         scan.skipped_large,
-        scan.text_records
+        scan.text_records,
+        scan.text_dropped
     ));
     out.push_str("The matched text is never shown. Look at each place yourself.\n\n");
-    for p in scan.places.iter().take(limit) {
+    // Room for the closing note.
+    let budget = max_bytes.saturating_sub(120);
+    let mut listed = 0;
+    for p in &scan.places {
         let line = match p {
             Place::File {
                 path,
@@ -299,50 +362,47 @@ pub fn report(scan: &Scan, limit: usize) -> String {
                 count,
                 commit,
             } => format!(
-                "- file content: {}:{line} (blob {}, {}; {count} match(es))",
-                path.as_deref()
-                    .unwrap_or("[path withheld: its name matches too]"),
+                "- file content: {} line {line} (blob {}, {}; {count} match(es))\n",
+                path.as_deref().map_or(
+                    "[path withheld: its name matches too]".to_string(),
+                    esc_path
+                ),
                 short(blob),
-                commit
-                    .as_deref()
-                    .map_or("first commit unknown".to_string(), |c| format!(
-                        "first in commit {}",
-                        short(c)
-                    ))
+                first(commit)
             ),
             Place::Name {
                 object,
                 count,
                 commit,
             } => format!(
-                "- a file or directory name (withheld; git object {}, {}; {count} match(es))",
+                "- a file or directory name (withheld; git object {}, {}; {count} match(es))\n",
                 short(object),
-                commit
-                    .as_deref()
-                    .map_or("first commit unknown".to_string(), |c| format!(
-                        "first in commit {}",
-                        short(c)
-                    ))
+                first(commit)
             ),
             Place::CommitMessage {
                 commit,
                 line,
                 count,
-            } => format!(
-                "- commit message: commit {} line {line} ({count} match(es))",
-                short(commit)
-            ),
+            } => {
+                format!(
+                    "- commit message: commit {} line {line} ({count} match(es))\n",
+                    short(commit)
+                )
+            }
             Place::Text { label, line, count } => {
-                format!("- {label}: line {line} ({count} match(es))")
+                format!("- {label}: line {line} ({count} match(es))\n")
             }
         };
+        if out.len() + line.len() > budget {
+            break;
+        }
         out.push_str(&line);
-        out.push('\n');
+        listed += 1;
     }
-    if scan.places.len() > limit {
+    if listed < scan.places.len() {
         out.push_str(&format!(
-            "- ... and {} more place(s)\n",
-            scan.places.len() - limit
+            "- ... and {} more place(s) (the report stops at {max_bytes} bytes)\n",
+            scan.places.len() - listed
         ));
     }
     out

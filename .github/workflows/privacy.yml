@@ -1,18 +1,30 @@
 # Nightly private-data check. NOT a required check and never blocks anything:
-# it runs on a schedule and on dispatch, and a match opens or updates an issue
-# labelled `nightly` that says WHERE (file:line, commit, PR or issue number),
-# never WHAT.
+# it runs on a schedule and on dispatch.
+#
+# This repository is PUBLIC, so "where" would confirm "what": nothing public
+# says where a match is. The public side only ever says that N places matched.
+# The places (a report of file:line, commit, PR numbers; never the text) go to
+# a private destination chosen by the repository variable PRIVACY_REPORT_MODE:
+#
+#   private-issue  an issue in the private repo PlotNode-Field-Robotics/everything-app,
+#                  filed with the fine-grained token secret PRIVACY_REPORT_TOKEN
+#                  (issues: write on that one repo only)
+#   age            the report encrypted with `age` to the public key in the
+#                  variable PRIVACY_REPORT_AGE_RECIPIENT, uploaded as an artifact
+#   none (or unset, or anything else)  no report at all: the count only
 #
 # The owner's private list never leaves his machine. He turns it into salted
 # hashes with `privacy-hash` (see the README) and stores them as the secret
-# PRIVACY_HASHES. Without the secret this workflow prints a notice and ends
-# green.
+# PRIVACY_HASHES in the Environment `privacy`. Without the secret this workflow
+# prints a notice and ends green.
 #
-#   scan    read-only token. Checks out every branch with full history, gathers
-#           the text of pull requests, issues and comments through the REST API,
-#           and runs `privacy-scan` with the secret. Uploads a report of places
-#           (no matched text) only when something matched.
-#   report  the only job with issues: write. Never sees the secret.
+#   scan    runs in the Environment `privacy` (the only place the secrets are
+#           referenced). Read-only repository token. Checks out every branch with
+#           full history, gathers the text of pull requests, issues, comments and
+#           reviews through the REST API, runs `privacy-scan`, and sends the
+#           report to the private destination. Outputs only the place count.
+#   report  the only job with issues: write. Never sees a secret or the places.
+#           Files the public issue: a count and a pointer, nothing else.
 name: privacy
 
 on:
@@ -42,8 +54,11 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
+    # The secrets live here (restricted to main).
+    environment: privacy
     outputs:
       status: ${{ steps.scan.outputs.status || steps.key.outputs.status }}
+      places: ${{ steps.scan.outputs.places }}
     steps:
       - name: Is the secret set?
         id: key
@@ -82,8 +97,9 @@ jobs:
         run: cargo build --release --locked -p privacy-hash --bin privacy-scan
 
       # Text from GitHub as `label NUL text NUL` pairs. The labels are made here
-      # and hold only a kind and a number.
-      - name: Gather pull request, issue and comment text
+      # and hold only a kind and a number (the scanner drops any other shape).
+      # Stray NULs are stripped from the text so a record cannot be split.
+      - name: Gather pull request, issue, comment and review text
         if: steps.key.outputs.have == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -93,13 +109,18 @@ jobs:
           : > "$out"
           # Issues and pull requests (the issues endpoint returns both).
           gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" \
-            | jq -j '.[] | "\(if .pull_request then "PR" else "issue" end) #\(.number) title+body\u0000\(.title)\n\(.body // "")\u0000"' >> "$out"
+            | jq -j '.[] | "\(if .pull_request then "PR" else "issue" end) #\(.number) title+body\u0000\((.title // "") | gsub("\u0000";""))\n\((.body // "") | gsub("\u0000";""))\u0000"' >> "$out"
           # Comments on both.
           gh api --paginate "repos/$GITHUB_REPOSITORY/issues/comments?per_page=100" \
-            | jq -j '.[] | "comment on #\(.issue_url | split("/") | last)\u0000\(.body // "")\u0000"' >> "$out"
+            | jq -j '.[] | "comment on #\(.issue_url | split("/") | last)\u0000\((.body // "") | gsub("\u0000";""))\u0000"' >> "$out"
           # Review comments on pull request diffs.
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/comments?per_page=100" \
-            | jq -j '.[] | "review comment on PR #\(.pull_request_url | split("/") | last)\u0000\(.body // "")\u0000"' >> "$out"
+            | jq -j '.[] | "review comment on PR #\(.pull_request_url | split("/") | last)\u0000\((.body // "") | gsub("\u0000";""))\u0000"' >> "$out"
+          # Top-level review bodies, one request per pull request.
+          for n in $(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=all&per_page=100" --jq '.[].number'); do
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$n/reviews?per_page=100" \
+              | jq -j --arg n "$n" '.[] | select((.body // "") != "") | "review on PR #\($n)\u0000\(.body | gsub("\u0000";""))\u0000"' >> "$out"
+          done
           echo "text records file: $(wc -c < "$out") bytes"
 
       - name: Scan
@@ -109,21 +130,63 @@ jobs:
           PRIVACY_HASHES: ${{ secrets.PRIVACY_HASHES }}
         run: |
           ./target/release/privacy-scan --repo . --records "$RUNNER_TEMP/priv/records" \
-            --report "$RUNNER_TEMP/priv/report.md" --status "$RUNNER_TEMP/priv/status"
+            --report "$RUNNER_TEMP/priv/report.md" --status "$RUNNER_TEMP/priv/status" \
+            --places "$RUNNER_TEMP/priv/places"
           status=$(cat "$RUNNER_TEMP/priv/status")
+          places=$(cat "$RUNNER_TEMP/priv/places")
           echo "status=$status" >> "$GITHUB_OUTPUT"
-          {
-            echo "### privacy check: $status"
-            if [ "$status" = found ]; then
-              echo; echo 'Matches were found. The places (never the text) are in the issue "nightly: private data found".'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "places=$places" >> "$GITHUB_OUTPUT"
+          echo "### privacy check: $status ($places place(s))" >> "$GITHUB_STEP_SUMMARY"
 
+      # --- the private report (PRIVACY_REPORT_MODE) ---
+
+      - name: Private report as an issue in everything-app
+        if: steps.scan.outputs.status == 'found' && vars.PRIVACY_REPORT_MODE == 'private-issue'
+        env:
+          GH_TOKEN: ${{ secrets.PRIVACY_REPORT_TOKEN }}
+          PRIVATE_REPO: PlotNode-Field-Robotics/everything-app
+        run: |
+          set -uo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::PRIVACY_REPORT_MODE is private-issue but the secret PRIVACY_REPORT_TOKEN is not set"; exit 1
+          fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          title="Private-data check: matches found in flynnos"
+          {
+            echo "The nightly private-data check on $GITHUB_REPOSITORY found matches. This report is private on purpose: the public repository only says how many. Run: $run_url"
+            echo
+            echo "Look at each place, remove the data, and decide whether history needs a rewrite. The workflow rewrites this body each run and never closes it."
+            echo
+            cat "$RUNNER_TEMP/priv/report.md"
+          } > "$RUNNER_TEMP/priv/issue.md"
+          # The report is capped at 60,000 bytes; GitHub stops at 65,536 characters.
+          num=$(TITLE="$title" gh issue list --repo "$PRIVATE_REPO" --state open --limit 100 --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue edit "$num" --repo "$PRIVATE_REPO" --body-file "$RUNNER_TEMP/priv/issue.md" > /dev/null
+          else
+            gh issue create --repo "$PRIVATE_REPO" --title "$title" --body-file "$RUNNER_TEMP/priv/issue.md" > /dev/null
+          fi
+          echo "private report filed in $PRIVATE_REPO"
+
+      - name: Private report encrypted with age
+        if: steps.scan.outputs.status == 'found' && vars.PRIVACY_REPORT_MODE == 'age'
+        env:
+          RECIPIENT: ${{ vars.PRIVACY_REPORT_AGE_RECIPIENT }}
+        run: |
+          if [ -z "$RECIPIENT" ]; then
+            echo "::error::PRIVACY_REPORT_MODE is age but the variable PRIVACY_REPORT_AGE_RECIPIENT is not set"; exit 1
+          fi
+          sudo apt-get install -y --no-install-recommends age > /dev/null
+          mkdir -p "$RUNNER_TEMP/priv/enc"
+          age -r "$RECIPIENT" -o "$RUNNER_TEMP/priv/enc/privacy-report.md.age" "$RUNNER_TEMP/priv/report.md"
+          echo "report encrypted ($(wc -c < "$RUNNER_TEMP/priv/enc/privacy-report.md.age") bytes)"
+
+      # Only the encrypted file is ever uploaded, and only in age mode.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.scan.outputs.status == 'found'
+        if: steps.scan.outputs.status == 'found' && vars.PRIVACY_REPORT_MODE == 'age'
         with:
-          name: privacy-report
-          path: ${{ runner.temp }}/priv/report.md
+          name: privacy-report-age
+          path: ${{ runner.temp }}/priv/enc/privacy-report.md.age
           retention-days: 14
           if-no-files-found: error
 
@@ -135,38 +198,29 @@ jobs:
     permissions:
       issues: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: privacy-report
-          path: ${{ runner.temp }}/report
-
-      - name: File the issue
+      - name: File the public issue (a count, nothing else)
         env:
           GH_TOKEN: ${{ github.token }}
+          PLACES: ${{ needs.scan.outputs.places }}
+          MODE: ${{ vars.PRIVACY_REPORT_MODE }}
         run: |
           set -uo pipefail
           repo="$GITHUB_REPOSITORY"
           run_url="$GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID"
           gh label create nightly --repo "$repo" --color D93F0B --description "Findings from non-blocking nightly jobs" 2>/dev/null || true
-          title="nightly: private data found"
-          report="$RUNNER_TEMP/report/report.md"
-          total=$(grep -oE '^[0-9]+' "$report" | head -1)
-          {
-            echo "The nightly private-data check found matches against the owner's private list. It lists where, never what. Run: $run_url"
-            echo
-            echo "What to do: look at each place, remove the data, and for history (files, commit messages) decide with the owner whether a history rewrite is needed. This issue is rewritten on each run and never closed by the workflow."
-            echo
-            cat "$report"
-            echo
-            echo "<!-- matches:${total:-0} -->"
-          } > "$RUNNER_TEMP/body.md"
+          title="nightly: private-data check found matches"
+          case "$MODE" in
+            private-issue | age) where="See the private report ($MODE)." ;;
+            *) where="No private report is configured (set the variable PRIVACY_REPORT_MODE); the owner can run the scan locally." ;;
+          esac
+          body=$(printf 'The private-data check found %s places. %s\n\nRun: %s\n\nThis public issue says nothing about where, on purpose. It is rewritten each run and never closed by the workflow.\n' "${PLACES:-0}" "$where" "$run_url")
           num=$(TITLE="$title" gh issue list --repo "$repo" --label nightly --state open --limit 100 --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')
           if [ -n "$num" ]; then
-            old=$(gh issue view "$num" --repo "$repo" --json body --jq .body | grep -oE 'matches:[0-9]+' | head -1 || true)
-            gh issue edit "$num" --repo "$repo" --body-file "$RUNNER_TEMP/body.md"
-            if [ "$old" != "matches:${total:-0}" ]; then
-              gh issue comment "$num" --repo "$repo" --body "The number of matches changed to ${total:-0} in $run_url (the issue body has the places)."
+            old=$(gh issue view "$num" --repo "$repo" --json body --jq .body | grep -oE 'found [0-9]+ places' | head -1 || true)
+            gh issue edit "$num" --repo "$repo" --body "$body"
+            if [ "$old" != "found ${PLACES:-0} places" ]; then
+              gh issue comment "$num" --repo "$repo" --body "The count changed to ${PLACES:-0} places in $run_url."
             fi
           else
-            gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/body.md"
+            gh issue create --repo "$repo" --title "$title" --label nightly --body "$body"
           fi

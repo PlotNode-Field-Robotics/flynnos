@@ -155,3 +155,64 @@ fn hex_helpers() {
     assert_eq!(from_hex("zz"), None);
     assert_eq!(to_hex(&[0, 255]), "00ff");
 }
+
+#[test]
+fn labels_are_checked_against_the_known_shapes() {
+    use crate::repo::valid_label;
+    for ok in [
+        "PR #7",
+        "PR #7 title+body",
+        "issue #12 title+body",
+        "comment on #3",
+        "review comment on PR #44",
+        "review on PR #5",
+    ] {
+        assert!(valid_label(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "PR #",
+        "PR #x",
+        "PR 7",
+        "PR #7 ",
+        "PR #7 title",
+        "pr #7",
+        "PR #7\n",
+        "PR #7 title+body!",
+        "issue #1 PR #2",
+        "comment on #1x",
+        "something #1",
+        "PR  #1",
+        "PR #1 title+body title+body",
+    ] {
+        assert!(!valid_label(bad), "{bad:?}");
+    }
+}
+
+#[test]
+fn paths_in_a_report_are_escaped() {
+    use crate::repo::esc_path;
+    assert_eq!(esc_path("a/b.md"), "` a/b.md `");
+    let e = esc_path("x\n- fake line\u{7}`y``z");
+    assert!(!e.contains('\n') && !e.contains('\u{7}'));
+    assert!(e.starts_with("``` ") && e.ends_with(" ```"));
+    assert!(e.contains("\\u{a}") && e.contains("\\u{7}"));
+}
+
+#[test]
+fn the_report_is_capped_in_bytes() {
+    use crate::repo::{Place, Scan, report};
+    let mut scan = Scan::default();
+    for i in 0..5000 {
+        scan.places.push(Place::Text {
+            label: "PR #1 title+body".into(),
+            line: i + 1,
+            count: 1,
+        });
+    }
+    let r = report(&scan, 4000);
+    assert!(r.len() <= 4000, "{}", r.len());
+    assert!(r.contains("more place(s) (the report stops at 4000 bytes)"));
+    let all = report(&scan, 10_000_000);
+    assert!(!all.contains("more place(s)"));
+}

@@ -125,7 +125,7 @@ fn finds_history_branches_names_and_messages_without_printing_them() {
         assert_no_secrets(text);
     }
     // The deleted file's line, from history.
-    assert!(report.contains("notes.md:2"), "{report}");
+    assert!(report.contains("` notes.md ` line 2"), "{report}");
     // The commit message, on main.
     assert!(report.contains("commit message: commit "), "{report}");
     // The side branch's file: its name matches, so the name is withheld.
@@ -146,6 +146,9 @@ fn github_text_records_are_scanned_and_labelled() {
     let mut bytes = Vec::new();
     bytes.extend(b"PR #7 title+body\0Title\nbody mentions Quuxington\0");
     bytes.extend(b"issue #8 title+body\0nothing here\0");
+    // A label that is not one of the known shapes is dropped, with its text.
+    bytes.extend(b"PR #9 Quuxington\0quuxington\0");
+    bytes.extend(b"evil\nlabel\0quuxington\0");
     fs::write(&rec, bytes).unwrap();
     let (o, report, status) = scan(&repo, Some(&blob), &["--records", rec.to_str().unwrap()]);
     assert!(o.status.success());
@@ -155,7 +158,10 @@ fn github_text_records_are_scanned_and_labelled() {
         "{report}"
     );
     assert!(!report.contains("issue #8"));
-    assert!(report.contains("2 GitHub text record(s)"));
+    assert!(
+        report.contains("2 GitHub text record(s) (2 dropped for a bad label)"),
+        "{report}"
+    );
     // Only "quuxington" is on this list, so only it must stay out of the report.
     assert!(!report.to_lowercase().contains("quuxington"));
 }
