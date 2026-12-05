@@ -1215,3 +1215,99 @@ fn replayed_batch_release_and_comment_name_what_the_first_call_did() {
     assert_eq!(again["data"]["comments"].as_array().unwrap().len(), 3);
     assert_eq!(again["mws"]["items"], first["mws"]["items"]);
 }
+
+fn assert_within(r: &Value, max: usize, what: &str) {
+    let n = r.to_string().len();
+    assert!(n <= max + 64, "{what}: {n} bytes for max_bytes {max}");
+}
+
+#[test]
+fn batch_responses_never_exceed_max_bytes_plus_64() {
+    let (t, a) = seeded();
+    let many: Vec<Value> = (0..30)
+        .map(|i| json!({"op":"create","kind":"task","fields":{"title":format!("Padding task number {i} with a longish title"),"description":"d"}}))
+        .collect();
+    t.apply_ops(json!(many), "key-fq-seed-03", &a);
+    for i in 0..8 {
+        t.ok("comment", json!({"id": "T-2", "body": format!("history padding {i}"), "idempotency_key": format!("key-hp-b{i}-xxx")}), &a);
+    }
+    let long = "L".repeat(70);
+    for max in [500usize, 800, 2500, 12000] {
+        // find: 10 queries, long labels, cost_hint, one of them refused
+        let mut qs: Vec<Value> = (0..9)
+            .map(|i| json!({"label": format!("{long}{i}"), "kinds": ["task"], "limit": 40}))
+            .collect();
+        qs.push(json!({"label": long, "filter": {"nope": 1}}));
+        let (sc, err, text) = t.call(
+            "find",
+            json!({"queries": qs, "max_bytes": max, "cost_hint": true}),
+            &a,
+        );
+        if err {
+            // too small for this many queries: a clear error naming the minimum
+            assert_eq!(sc["error"]["code"], "invalid_argument", "{text}");
+            assert!(sc["error"]["minimum_max_bytes"].as_u64().unwrap() > max as u64);
+        } else {
+            assert_within(&sc, max, "find");
+            if max >= 12000 {
+                assert!(
+                    sc["results"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|x| x["rows"].is_array())
+                );
+            }
+        }
+        // history: 50 ids, some unknown, some repeated
+        let mut ids: Vec<String> = (2..=31).map(|i| format!("T-{i}")).collect();
+        ids.extend(["T-900", "T-901", "E-1", "T-2"].map(str::to_owned));
+        ids.extend((0..16).map(|i| format!("T-{}", 100 + i)));
+        let (sc, err, text) = t.call("history", json!({"ids": ids, "max_bytes": max}), &a);
+        if err {
+            assert_eq!(sc["error"]["code"], "invalid_argument", "{text}");
+            assert!(sc["error"]["minimum_max_bytes"].as_u64().unwrap() > max as u64);
+        } else {
+            assert_within(&sc, max, "history");
+            if max >= 12000 {
+                assert!(
+                    sc["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|x| x["shown"].as_u64() > Some(0))
+                );
+            }
+        }
+    }
+    // a one-query batch at 500 answers like the single form: rows that fit
+    let r = t.ok(
+        "find",
+        json!({"queries": [{"kinds": ["task"]}], "max_bytes": 500}),
+        &a,
+    );
+    assert!(
+        r["results"][0]["rows"]
+            .as_array()
+            .is_some_and(|x| !x.is_empty())
+    );
+    assert_within(&r, 500, "one-query find");
+    // and a too-small budget is refused with the minimum, not answered over budget
+    let qs: Vec<Value> = (0..10).map(|_| json!({"count_only": true})).collect();
+    let (sc, err, _) = t.call(
+        "find",
+        json!({"queries": qs, "max_bytes": 500, "cost_hint": true}),
+        &a,
+    );
+    let min = sc["error"]["minimum_max_bytes"].as_u64();
+    if err {
+        let min = min.unwrap() as usize;
+        let qs: Vec<Value> = (0..10).map(|_| json!({"count_only": true})).collect();
+        let r = t.ok(
+            "find",
+            json!({"queries": qs, "max_bytes": min, "cost_hint": true}),
+            &a,
+        );
+        assert_within(&r, min, "find at its minimum");
+    }
+}
