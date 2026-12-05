@@ -1,0 +1,10 @@
+[package]
+name = "lightcycle"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "LIGHTCYCLE, the FlynnOS live activity feed (M-3): the event schema for MCP tool calls (started, finished, failed, plan ready, apply result), a bounded in-memory ring with in-process subscriptions, turn tracking, and pure turn reconstruction and per-group aggregates for the UI. std only."
+license.workspace = true
+
+[dependencies]

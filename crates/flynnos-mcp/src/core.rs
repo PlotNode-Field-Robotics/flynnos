@@ -43,6 +43,11 @@ pub struct Core<S: disc::Store> {
     pub tron: Arc<flynnos_tron::Tron<S>>,
     pub cfg: Config,
     pub catalog: Vec<ToolDef>,
+    /// LIGHTCYCLE: every call is recorded here (see `activity`).
+    pub activity: Arc<lightcycle::Feed>,
+    /// The names the server defines, for LIGHTCYCLE's argument pointers
+    /// (built on first use).
+    pub(crate) known_names: std::sync::OnceLock<std::collections::BTreeSet<String>>,
 }
 
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
@@ -73,11 +78,22 @@ where
     S::Error: std::fmt::Debug,
 {
     pub fn new(tron: Arc<flynnos_tron::Tron<S>>, cfg: Config) -> Self {
+        Self::with_activity(tron, cfg, lightcycle::FeedConfig::default())
+    }
+
+    /// [`Core::new`] with LIGHTCYCLE settings (ring size, idle gap, ...).
+    pub fn with_activity(
+        tron: Arc<flynnos_tron::Tron<S>>,
+        cfg: Config,
+        activity: lightcycle::FeedConfig,
+    ) -> Self {
         Core {
             store: tron.reader(),
             tron,
             cfg,
             catalog: tools::catalog(),
+            activity: Arc::new(lightcycle::Feed::new(activity)),
+            known_names: std::sync::OnceLock::new(),
         }
     }
 
@@ -92,7 +108,18 @@ where
         self.catalog.iter().any(|t| t.name == name)
     }
 
+    /// Every call is recorded on [`Core::activity`]; the transport passes
+    /// its turn key and session through [`Core::call_with`].
     pub fn call(
+        &self,
+        name: &str,
+        args: Option<Map<String, Value>>,
+        who: &Ident,
+    ) -> CallToolResult {
+        self.call_with(name, args, who, &crate::activity::CallMeta::default())
+    }
+
+    pub(crate) fn dispatch(
         &self,
         name: &str,
         args: Option<Map<String, Value>>,
