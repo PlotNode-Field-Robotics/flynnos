@@ -147,3 +147,22 @@ Flynn's words: everything-app `docs/source/2026-12-05-ui-2.md` (15:03, 15:23, 15
 6. **Tickets:** "waiting on Flynn" comes first, in amber, then late, blocked, doing and to-do, with number keys to open each list.
 7. **Widgets:** none are on by default.
 8. **The owner is Flynn inside FlynnOS** (UI, prompts, "waiting on Flynn"). Git commits stay under his real name.
+
+## F-019 (2026-12-05): the names of the Grid
+Flynn's words: everything-app `docs/source/2026-12-05-ui-2.md` (15:23, 15:35). Explainer: `docs/design/names/names-of-the-grid.pdf`.
+1. **The naming scheme.** System parts get Tron names and their crates drop the `flynnos-` prefix, like `disc` and `trail`. Plain plumbing keeps plain `flynnos-*` names, and so do the things Flynn uses every day (tickets, assets, projects, knowledge).
+2. **The approved names:**
+   - **GRID** (`gridd`): the service that runs everything. It replaces `flynnosd`.
+   - **TRON**: the single writer.
+   - **DISC**: the sealed record.
+   - **CLU**: the rules layer, formerly SARK/LASER.
+   - **FLYNN KEY**: the owner proof.
+   - **I/O TOWER** (`iotower`): logging, audit and the log feed.
+   - **RECOGNIZER**: the system monitor.
+   - **PORTAL**: the shells, Mac app first.
+   - **LIGHTCYCLE**: the live view of Claude's tool use.
+   - **DEREZ**: the junk-data tester, replacing `flynnos-junk`.
+   - **OUTLANDS**: radios and mesh in the field.
+   - ARCADE and GEM stay as they are.
+3. **Also approved (15:42):** **TRAIL** stays (the views built from DISC). **SENTRY** is the rights and provenance layer: who may do what, and who did what. It replaces USER RIGHTS.
+4. **The owner is Flynn.** Renames of existing code (`flynnosd` → `gridd`, `flynnos-tron` → `tron`, `flynnos-junk` → `derez`) land in one PR once the builds in flight have merged. New crates use the new names from the start.
