@@ -1,7 +1,8 @@
 //! Linux (and Raspberry Pi OS on arm64): `/proc`, `/sys`, `/etc/os-release`,
-//! statvfs, and three optional commands through the injected [`Runner`]:
-//! `vcgencmd get_throttled` (Pi only), `systemctl --failed` and
-//! `timedatectl`. A machine without a command just reports None for it.
+//! statvfs, and three optional commands by absolute path through the
+//! injected [`Runner`]: `vcgencmd get_throttled` (Pi only), `systemctl
+//! --failed` and `timedatectl`. A machine without a command just reports
+//! None for it. Names are redacted by the collector ([`crate::redact`]).
 //!
 //! Every path is relative to [`Paths`], so tests point the source at a
 //! directory of synthetic files.
@@ -42,9 +43,18 @@ impl LinuxSource {
         LinuxSource {
             paths,
             runner,
-            vcgencmd: Cmd::new("vcgencmd", &["get_throttled"]),
-            systemctl: Cmd::new("systemctl", &["--failed", "--plain", "--no-legend"]),
-            timedatectl: Cmd::new("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]),
+            vcgencmd: Cmd::new(
+                &["/usr/bin/vcgencmd", "/opt/vc/bin/vcgencmd"],
+                &["get_throttled"],
+            ),
+            systemctl: Cmd::new(
+                &["/usr/bin/systemctl", "/bin/systemctl"],
+                &["--failed", "--plain", "--no-legend", "--no-pager"],
+            ),
+            timedatectl: Cmd::new(
+                &["/usr/bin/timedatectl", "/bin/timedatectl"],
+                &["show", "-p", "NTPSynchronized", "--value"],
+            ),
         }
     }
 
@@ -175,7 +185,7 @@ impl Source for LinuxSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::RunError;
+    use crate::source::{RunError, base_name};
     use std::fs;
 
     /// Answers from a fixed table; anything else is not installed.
@@ -184,7 +194,7 @@ mod tests {
         fn run(&self, program: &str, _: &[&str]) -> Result<String, RunError> {
             self.0
                 .iter()
-                .find(|(p, _)| *p == program)
+                .find(|(p, _)| *p == base_name(program))
                 .map(|(_, out)| out.to_string())
                 .ok_or(RunError::NotFound)
         }
@@ -226,7 +236,48 @@ mod tests {
         write(&root, "sys/class/net/wlan0/operstate", "down\n");
         write(&root, "sys/class/net/wlan0/device/vendor", "0x0000\n");
         write(&root, "sys/class/net/lo/operstate", "unknown\n");
+        write(&root, "sys/class/net/enx0a1b2c3d4e5f/operstate", "up\n");
+        write(
+            &root,
+            "sys/class/net/enx0a1b2c3d4e5f/device/vendor",
+            "0x0000\n",
+        );
         root
+    }
+
+    #[test]
+    fn usb_adapter_mac_never_leaves() {
+        use crate::Collector;
+        use crate::schedule::Schedule;
+        let root = fixture("enx");
+        let runner = Table(vec![(
+            "systemctl",
+            "media-alice-USBSTICK.mount loaded failed failed Stick\n",
+        )]);
+        let src = LinuxSource::new(
+            Paths {
+                root: root.clone(),
+                disk: "/".into(),
+            },
+            Box::new(runner),
+        );
+        let mut c = Collector::new(Box::new(src), Schedule::default());
+        c.tick(0);
+        let j = c.json(false);
+        let names: Vec<&str> = j["net"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["eth (usb)", "eth0", "wlan0"]);
+        assert_eq!(j["failed_units"]["names"][0], "*.mount");
+        let text = j.to_string();
+        assert!(
+            !text.contains("0a1b2c3d4e5f") && !text.contains("alice"),
+            "{text}"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -261,6 +312,10 @@ mod tests {
         assert_eq!(
             s.net().unwrap(),
             [
+                NetIf {
+                    name: "enx0a1b2c3d4e5f".into(),
+                    up: true
+                },
                 NetIf {
                     name: "eth0".into(),
                     up: true

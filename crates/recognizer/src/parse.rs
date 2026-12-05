@@ -23,8 +23,10 @@ pub fn proc_stat_cpu(text: &str) -> Option<CpuTimes> {
         return None;
     }
     let field = |i: usize| v.get(i).copied().unwrap_or(0);
-    let total: u64 = (0..v.len().min(8)).map(field).sum();
-    let idle = field(3) + field(4);
+    let total = (0..v.len().min(8))
+        .map(field)
+        .try_fold(0u64, |a, x| a.checked_add(x))?;
+    let idle = field(3).checked_add(field(4))?;
     Some(CpuTimes {
         busy: total.saturating_sub(idle),
         total,
@@ -34,19 +36,21 @@ pub fn proc_stat_cpu(text: &str) -> Option<CpuTimes> {
 /// `/proc/meminfo`: used = MemTotal - MemAvailable (kB in the file).
 pub fn meminfo(text: &str) -> Option<Memory> {
     let kb = |key: &str| -> Option<u64> {
-        let line = text.lines().find(|l| l.starts_with(key))?;
-        line[key.len()..]
-            .trim_start_matches(':')
-            .split_whitespace()
+        let rest = text
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?;
+        rest.split_whitespace()
             .next()?
             .parse::<u64>()
-            .ok()
-            .map(|k| k * 1024)
+            .ok()?
+            .checked_mul(1024)
     };
     let total = kb("MemTotal")?;
     let avail = kb("MemAvailable").or_else(|| {
         // Very old kernels: free + buffers + cached as a fallback.
-        Some(kb("MemFree")? + kb("Buffers").unwrap_or(0) + kb("Cached").unwrap_or(0))
+        kb("MemFree")?
+            .checked_add(kb("Buffers").unwrap_or(0))?
+            .checked_add(kb("Cached").unwrap_or(0))
     })?;
     Some(Memory {
         total_bytes: total,
@@ -158,7 +162,9 @@ pub fn mac_memory(vm_stat: &str, memsize: &str) -> Option<Memory> {
             })
             .unwrap_or(0)
     };
-    let free = pages("Pages free") + pages("Pages inactive") + pages("Pages speculative");
+    let free = pages("Pages free")
+        .saturating_add(pages("Pages inactive"))
+        .saturating_add(pages("Pages speculative"));
     Some(Memory {
         total_bytes: total,
         used_bytes: total.saturating_sub(free.saturating_mul(page)),
@@ -183,6 +189,7 @@ mod tests {
         assert!(proc_stat_cpu("cpu0 1 2 3 4\n").is_none());
         assert!(proc_stat_cpu("cpu 1 2\n").is_none());
         assert!(proc_stat_cpu("cpu 1 x 3 4\n").is_none());
+        assert!(proc_stat_cpu("cpu 18446744073709551615 1 0 0\n").is_none());
     }
 
     #[test]
@@ -194,6 +201,10 @@ mod tests {
         let old = "MemTotal: 1000 kB\nMemFree: 100 kB\nBuffers: 50 kB\nCached: 250 kB\n";
         assert_eq!(meminfo(old).unwrap().used_bytes, 600 * 1024);
         assert!(meminfo("MemFree: 1 kB\n").is_none());
+        // The key must match whole: MemTotalX is not MemTotal.
+        assert!(meminfo("MemTotalX: 5 kB\nMemAvailable: 1 kB\n").is_none());
+        // Overflow is None, not a panic.
+        assert!(meminfo("MemTotal: 18446744073709551615 kB\nMemAvailable: 1 kB\n").is_none());
     }
 
     #[test]

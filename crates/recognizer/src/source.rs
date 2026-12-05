@@ -89,10 +89,13 @@ impl Runner for StdRunner {
             Err(e) => return Err(RunError::Failed(e.to_string())),
         };
         let mut stdout = child.stdout.take().expect("piped");
-        let reader = std::thread::spawn(move || {
+        // The reader hands its output over a channel so the wait for it is
+        // bounded too (a grandchild could keep the pipe open).
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let mut out = Vec::new();
             let _ = (&mut stdout).take(MAX_OUTPUT).read_to_end(&mut out);
-            out
+            let _ = tx.send(out);
         });
         let end = Instant::now() + self.timeout;
         let status = loop {
@@ -107,7 +110,12 @@ impl Runner for StdRunner {
                 Err(e) => return Err(RunError::Failed(e.to_string())),
             }
         };
-        let out = reader.join().unwrap_or_default();
+        let left = end
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(100));
+        let out = rx
+            .recv_timeout(left)
+            .map_err(|_| RunError::Failed(format!("{program}: output not closed")))?;
         if !status.success() {
             return Err(RunError::Failed(format!("{program} exited with {status}")));
         }
@@ -115,19 +123,21 @@ impl Runner for StdRunner {
     }
 }
 
-/// A command a source runs, remembered as unavailable once it is not found
-/// so a machine without it is not asked again every poll.
+/// A command a source runs, by absolute path (never looked up on PATH).
+/// `programs` are tried in order while they are not found; once none is
+/// found the command is remembered as unavailable, so a machine without it
+/// is not asked again every poll.
 #[derive(Debug)]
 pub(crate) struct Cmd {
-    pub program: &'static str,
+    pub programs: &'static [&'static str],
     pub args: &'static [&'static str],
     missing: bool,
 }
 
 impl Cmd {
-    pub const fn new(program: &'static str, args: &'static [&'static str]) -> Cmd {
+    pub const fn new(programs: &'static [&'static str], args: &'static [&'static str]) -> Cmd {
         Cmd {
-            program,
+            programs,
             args,
             missing: false,
         }
@@ -137,15 +147,21 @@ impl Cmd {
         if self.missing {
             return None;
         }
-        match r.run(self.program, self.args) {
-            Ok(s) => Some(s),
-            Err(RunError::NotFound) => {
-                self.missing = true;
-                None
+        for p in self.programs {
+            match r.run(p, self.args) {
+                Ok(s) => return Some(s),
+                Err(RunError::NotFound) => continue,
+                Err(RunError::Failed(_)) => return None,
             }
-            Err(RunError::Failed(_)) => None,
         }
+        self.missing = true;
+        None
     }
+}
+
+/// The last path component of a program (for runners in tests).
+pub fn base_name(program: &str) -> &str {
+    program.rsplit('/').next().unwrap_or(program)
 }
 
 /// Disk usage of the file system holding `path` (statvfs).
@@ -197,7 +213,7 @@ pub fn platform_source() -> Box<dyn Source> {
     #[cfg(target_os = "macos")]
     {
         Box::new(crate::macos::MacSource::new(
-            "/",
+            crate::macos::DATA_VOLUME,
             Box::new(StdRunner::default()),
         ))
     }
@@ -266,10 +282,19 @@ mod tests {
     #[test]
     fn missing_command_is_asked_once() {
         let r = Counting(Mutex::new(0));
-        let mut c = Cmd::new("vcgencmd", &["get_throttled"]);
+        let mut c = Cmd::new(
+            &["/usr/bin/vcgencmd", "/opt/vc/bin/vcgencmd"],
+            &["get_throttled"],
+        );
         assert_eq!(c.run(&r), None);
         assert_eq!(c.run(&r), None);
-        assert_eq!(*r.0.lock().unwrap(), 1);
+        assert_eq!(
+            *r.0.lock().unwrap(),
+            2,
+            "each path tried once, then never again"
+        );
+        assert_eq!(base_name("/usr/bin/vcgencmd"), "vcgencmd");
+        assert_eq!(base_name("vcgencmd"), "vcgencmd");
     }
 
     #[test]

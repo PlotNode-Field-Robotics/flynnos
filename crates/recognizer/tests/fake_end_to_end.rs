@@ -120,3 +120,145 @@ fn shared_handle_follows_the_default_schedule() {
     assert_eq!(j["collected_ms"]["os"], T0);
     assert_eq!(j["collected_ms"]["cpu"], T0 + 2_000);
 }
+
+#[test]
+fn names_are_redacted_whatever_the_source() {
+    let frame = Frame {
+        cpu_pct: 5.0,
+        mem_used_bytes: 1 << 30,
+        temp_c: 50.0,
+        throttle_raw: 0,
+        failed_units: vec![
+            "media-alice-USBSTICK.mount".into(),
+            r"systemd-fsck@dev-disk-by\x2duuid-0000aaaa\x2d1111.service".into(),
+            r"dev-disk-by\x2did-usb\x2dSampleVendor_Stick_SERIAL0000\x2d0:0.device".into(),
+            "backup.service".into(),
+        ],
+    };
+    let mut fake = FakeSource::new(vec![frame]);
+    fake.net = vec![
+        flynnos_net("enx0a1b2c3d4e5f", true),
+        flynnos_net("wlx0a1b2c3d4e5f", false),
+        flynnos_net("end0", true),
+    ];
+    let mut c = Collector::new(Box::new(fake), every_tick());
+    c.tick(T0);
+    let j = c.json(false);
+    assert_eq!(
+        j["net"],
+        json!([
+            {"name": "eth (usb)", "up": true},
+            {"name": "wlan (usb)", "up": false},
+            {"name": "end0", "up": true}
+        ])
+    );
+    assert_eq!(
+        j["failed_units"],
+        json!({"count": 4, "names": ["*.mount", "systemd-fsck@.service", "*.device", "backup.service"]})
+    );
+    let text = j.to_string();
+    for secret in ["0a1b2c3d4e5f", "alice", "USBSTICK", "SERIAL", "0000aaaa"] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+}
+
+fn flynnos_net(name: &str, up: bool) -> recognizer::model::NetIf {
+    recognizer::model::NetIf {
+        name: name.into(),
+        up,
+    }
+}
+
+#[test]
+fn history_reports_its_sample_window() {
+    let mut c = Collector::new(Box::new(FakeSource::arcade()), Schedule::default());
+    for i in 0..5u64 {
+        c.tick(T0 + i * 2_000);
+    }
+    let w = &c.json(true)["history"]["window"];
+    assert_eq!(w["cpu_pct"]["every_ms"], 2_000);
+    assert_eq!(w["cpu_pct"]["samples"], 4);
+    assert_eq!(w["cpu_pct"]["span_ms"], 6_000);
+    assert_eq!(w["cpu_pct"]["max_span_ms"], 2_000 * (HISTORY as u64 - 1));
+    assert_eq!(w["memory_pct"]["every_ms"], 5_000);
+    assert_eq!(w["temp_c"]["every_ms"], 5_000);
+}
+
+/// A source whose tick blocks until released, like a hung command.
+struct Stuck(std::sync::mpsc::Receiver<()>, FakeSource);
+impl recognizer::Source for Stuck {
+    fn kind(&self) -> &'static str {
+        "stuck"
+    }
+    fn begin(&mut self, now_ms: u64) {
+        let _ = self.0.recv();
+        self.1.begin(now_ms);
+    }
+    fn cpu_times(&mut self) -> Option<recognizer::model::CpuTimes> {
+        self.1.cpu_times()
+    }
+    fn load(&mut self) -> Option<[f64; 3]> {
+        self.1.load()
+    }
+    fn memory(&mut self) -> Option<recognizer::model::Memory> {
+        self.1.memory()
+    }
+    fn disk(&mut self) -> Option<recognizer::model::Disk> {
+        self.1.disk()
+    }
+    fn temp_c(&mut self) -> Option<f64> {
+        self.1.temp_c()
+    }
+    fn power(&mut self) -> Option<recognizer::throttle::Throttle> {
+        self.1.power()
+    }
+    fn uptime_s(&mut self) -> Option<u64> {
+        self.1.uptime_s()
+    }
+    fn os(&mut self) -> Option<recognizer::model::OsInfo> {
+        self.1.os()
+    }
+    fn net(&mut self) -> Option<Vec<recognizer::model::NetIf>> {
+        self.1.net()
+    }
+    fn failed_units(&mut self) -> Option<Vec<String>> {
+        self.1.failed_units()
+    }
+    fn clock_synced(&mut self) -> Option<bool> {
+        self.1.clock_synced()
+    }
+}
+
+#[test]
+fn readers_never_wait_on_a_stuck_source() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let now = Arc::new(AtomicU64::new(T0));
+    let n = now.clone();
+    let sys = Arc::new(SystemStatus::new(
+        Box::new(Stuck(rx, FakeSource::arcade())),
+        Schedule::default(),
+        Arc::new(move || n.load(Ordering::SeqCst)),
+    ));
+    // The first tick goes through; it is published.
+    tx.send(()).unwrap();
+    sys.refresh();
+    assert_eq!(sys.json(false)["at_ms"], T0);
+    // The next tick hangs in the source, holding the collector.
+    now.store(T0 + 2_000, Ordering::SeqCst);
+    let poller = {
+        let sys = sys.clone();
+        std::thread::spawn(move || sys.refresh())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let t = std::time::Instant::now();
+    for _ in 0..10 {
+        // The last published snapshot, at once.
+        assert_eq!(sys.json(true)["at_ms"], T0);
+        assert_eq!(sys.refresh_json(false)["at_ms"], T0);
+        assert!(sys.try_refresh().is_empty());
+    }
+    assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    tx.send(()).unwrap();
+    assert!(poller.join().unwrap().contains(&Metric::Cpu));
+    assert_eq!(sys.json(false)["at_ms"], T0 + 2_000);
+}

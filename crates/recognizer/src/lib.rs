@@ -17,6 +17,7 @@
 //!   the injectable [`source::Runner`] for the few commands it runs.
 //! - [`linux`], [`macos`], [`fake`]: the sources. [`fake::FakeSource`] is the
 //!   virtual ARCADE twin used by tests and CI.
+//! - [`redact`]: interface and unit names reduced to what may leave the box.
 //! - [`collector`]: ties a source to a schedule and keeps the latest values
 //!   and their histories; [`collector::SystemStatus`] is the thread-safe
 //!   handle GRID (gridd, currently flynnosd) and the MCP server share.
@@ -32,6 +33,7 @@ pub mod linux;
 pub mod macos;
 pub mod model;
 pub mod parse;
+pub mod redact;
 pub mod ring;
 pub mod schedule;
 pub mod source;

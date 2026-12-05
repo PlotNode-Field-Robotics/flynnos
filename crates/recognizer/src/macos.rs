@@ -1,5 +1,6 @@
 //! macOS (the dev Macs): a conservative subset through fixed commands
-//! (`sysctl`, `vm_stat`, `sw_vers`) and statvfs. No new dependency and no
+//! by absolute path (`/usr/sbin/sysctl`, `/usr/bin/vm_stat`, `/usr/bin/sw_vers`)
+//! and statvfs on the data volume. No new dependency and no
 //! Mach FFI. CPU busy time, temperature, Pi flags, network links, failed
 //! units and clock sync are not collected here and report None; load average
 //! stands in for CPU.
@@ -8,6 +9,10 @@ use crate::model::{CpuTimes, Disk, Memory, NetIf, OsInfo};
 use crate::parse;
 use crate::source::{Cmd, Runner, Source, disk_usage};
 use crate::throttle::Throttle;
+
+/// The volume that holds the user's data on macOS (the root volume is the
+/// sealed, read-only system snapshot, so its usage says little).
+pub const DATA_VOLUME: &str = "/System/Volumes/Data";
 
 pub struct MacSource {
     disk: String,
@@ -22,17 +27,19 @@ pub struct MacSource {
     now_ms: u64,
 }
 
+const SYSCTL: &[&str] = &["/usr/sbin/sysctl"];
+
 impl MacSource {
     pub fn new(disk: &str, runner: Box<dyn Runner>) -> Self {
         MacSource {
             disk: disk.into(),
             runner,
-            memsize: Cmd::new("sysctl", &["-n", "hw.memsize"]),
-            vm_stat: Cmd::new("vm_stat", &[]),
-            boottime: Cmd::new("sysctl", &["-n", "kern.boottime"]),
-            loadavg: Cmd::new("sysctl", &["-n", "vm.loadavg"]),
-            sw_vers: Cmd::new("sw_vers", &["-productVersion"]),
-            osrelease: Cmd::new("sysctl", &["-n", "kern.osrelease"]),
+            memsize: Cmd::new(SYSCTL, &["-n", "hw.memsize"]),
+            vm_stat: Cmd::new(&["/usr/bin/vm_stat"], &[]),
+            boottime: Cmd::new(SYSCTL, &["-n", "kern.boottime"]),
+            loadavg: Cmd::new(SYSCTL, &["-n", "vm.loadavg"]),
+            sw_vers: Cmd::new(&["/usr/bin/sw_vers"], &["-productVersion"]),
+            osrelease: Cmd::new(SYSCTL, &["-n", "kern.osrelease"]),
             now_ms: 0,
         }
     }
@@ -61,8 +68,9 @@ impl Source for MacSource {
         parse::mac_memory(&vm, &total)
     }
 
+    /// The data volume, or `/` on a system without one.
     fn disk(&mut self) -> Option<Disk> {
-        disk_usage(&self.disk)
+        disk_usage(&self.disk).or_else(|| disk_usage("/"))
     }
 
     fn temp_c(&mut self) -> Option<f64> {
@@ -110,12 +118,12 @@ impl Source for MacSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::RunError;
+    use crate::source::{RunError, base_name};
 
     struct Mac;
     impl Runner for Mac {
         fn run(&self, program: &str, args: &[&str]) -> Result<String, RunError> {
-            let out = match (program, args.last().copied()) {
+            let out = match (base_name(program), args.last().copied()) {
                 ("sysctl", Some("hw.memsize")) => "17179869184\n",
                 ("sysctl", Some("kern.boottime")) => "{ sec = 1000000, usec = 0 } Mon\n",
                 ("sysctl", Some("vm.loadavg")) => "{ 2.00 1.50 1.00 }\n",
@@ -132,7 +140,7 @@ mod tests {
 
     #[test]
     fn subset_from_commands() {
-        let mut s = MacSource::new("/", Box::new(Mac));
+        let mut s = MacSource::new("/no/such/volume", Box::new(Mac));
         s.begin(1_003_600_000);
         assert_eq!(s.uptime_s(), Some(3600));
         assert_eq!(s.load(), Some([2.0, 1.5, 1.0]));
@@ -144,5 +152,8 @@ mod tests {
         assert_eq!(s.cpu_times(), None);
         assert_eq!(s.power(), None);
         assert_eq!(s.temp_c(), None);
+        // The data volume is missing here: falls back to "/".
+        #[cfg(unix)]
+        assert_eq!(s.disk().unwrap().path, "/");
     }
 }

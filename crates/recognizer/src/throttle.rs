@@ -53,15 +53,16 @@ impl Throttle {
     }
 
     /// Parse the output of `vcgencmd get_throttled` (`throttled=0x50005`).
-    /// A bare hex or decimal number is accepted too.
+    /// Hex with a `0x` prefix only (the firmware always prints that); the
+    /// `throttled=` label is optional.
     pub fn parse(out: &str) -> Option<Throttle> {
         let s = out.trim();
         let s = s.strip_prefix("throttled=").unwrap_or(s).trim();
-        let raw = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            Some(h) => u32::from_str_radix(h, 16).ok()?,
-            None => s.parse().ok()?,
-        };
-        Some(Throttle::decode(raw))
+        let h = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+        if h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(Throttle::decode(u32::from_str_radix(h, 16).ok()?))
     }
 
     /// Nothing wrong now (the panel's "power ok").
@@ -117,7 +118,9 @@ mod tests {
         let t = Throttle::parse("0xF0F0").unwrap();
         assert_eq!(t.raw, 0xF0F0);
         assert!(!t.now.any() && !t.since_boot.any());
-        assert_eq!(Throttle::parse("80000").unwrap().raw, 80000);
+        assert!(Throttle::parse("80000").is_none(), "hex only");
+        assert!(Throttle::parse("0x").is_none());
+        assert!(Throttle::parse("0x+5").is_none());
         assert!(Throttle::parse("throttled=").is_none());
         assert!(Throttle::parse("error=1 error_msg=\"Command not registered\"").is_none());
         assert!(Throttle::parse("throttled=0x1FFFFFFFF").is_none());

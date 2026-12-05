@@ -205,9 +205,11 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "system.status",
             title: "System status of this machine (RECOGNIZER)",
-            description: "Deferred (tool search). The System panel's data for the machine the server runs on: CPU percent and load, memory, disk, SoC temperature, Raspberry Pi power flags (under-voltage, throttling; now and since boot), uptime, OS, network links (names and up/down only), failed systemd units and clock sync, plus sparkline history (oldest first). A value is null where the platform does not provide it or it has not been read yet; not_collected lists what this tool does not cover; collected_ms says when each value was read. Examples: {}; {\"history\":false} for the current values only. Read-only; touches no items.".into(),
+            description: "Deferred (tool search). The System panel's data for the machine the server runs on: CPU percent and load, memory, disk, SoC temperature, Raspberry Pi power flags (under-voltage, throttling; now and since boot), uptime, OS, network links (names and up/down only), failed systemd units and clock sync, plus sparkline history (oldest first). A value is null where the platform does not provide it or it has not been read yet; not_collected lists what this tool does not cover; collected_ms says when each value was read; history.window gives each series' sample interval and span. collector is own (this server's collector, ticked by these calls) until the server runs inside GRID, then gridd. Examples: {}; {\"history\":false} for the current values only; {\"max_bytes\":2000,\"cost_hint\":true}. Read-only; touches no items.".into(),
             schema: obj(json!({
-                "history":{"type":"boolean","description":"Include the sparkline history (default true)."}
+                "history":{"type":"boolean","description":"Include the sparkline history (default true)."},
+                "max_bytes": max_bytes(),
+                "cost_hint":{"type":"boolean","description":"Add what this result cost and cheaper ways to ask."}
             }), vec![]),
             read_only: true, destructive: false, idempotent: true, write: false,
         },

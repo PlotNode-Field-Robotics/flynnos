@@ -60,12 +60,25 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
 }
 
 /// Tick RECOGNIZER once a second until shutdown; the schedule decides what
-/// is actually read on each tick.
+/// is actually read on each tick, and each tick publishes the snapshot that
+/// `/system` serves. A panic in a collector is logged and the thread goes
+/// on with the next tick.
 fn poll_system(system: Arc<recognizer::SystemStatus>, shutdown: Shutdown) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        system.refresh();
-        while !shutdown.sleep(Duration::from_secs(1)) {
-            system.refresh();
+        let mut warned = false;
+        loop {
+            let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| system.refresh()));
+            if tick.is_err() && !warned {
+                // Once: a source that panics every tick must not flood the log.
+                logging::warn(
+                    "system monitor tick panicked; continuing",
+                    &[("component", recognizer::COMPONENT)],
+                );
+                warned = true;
+            }
+            if shutdown.sleep(Duration::from_secs(1)) {
+                break;
+            }
         }
     })
 }

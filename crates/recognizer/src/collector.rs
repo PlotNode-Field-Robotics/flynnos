@@ -3,13 +3,14 @@
 //! time is always passed in, so tests drive it with a fake clock.
 
 use crate::COMPONENT;
-use crate::model::{CpuTimes, Metric, Snapshot};
+use crate::model::{CpuTimes, Metric, NetIf, Snapshot};
+use crate::redact;
 use crate::ring::Ring;
 use crate::schedule::Schedule;
 use crate::source::{Source, platform_source};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 
 /// Samples kept per sparkline. At the default intervals that is two minutes
 /// of CPU and five of memory and temperature.
@@ -74,6 +75,15 @@ impl Collector {
         self.temp_hist.to_vec()
     }
 
+    /// The polling interval of `m` in this collector's schedule.
+    pub fn every_ms(&self, m: Metric) -> Option<u64> {
+        self.schedule
+            .entries()
+            .iter()
+            .find(|e| e.metric == m)
+            .map(|e| e.every_ms)
+    }
+
     /// Collect whatever is due at `now_ms`. Returns the metrics collected.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Metric> {
         let due = self.schedule.due(now_ms);
@@ -120,9 +130,22 @@ impl Collector {
             }
             Metric::Power => self.snap.power = s.power(),
             Metric::Disk => self.snap.disk = s.disk(),
-            Metric::Net => self.snap.net = s.net(),
+            Metric::Net => {
+                self.snap.net = s.net().map(|v| {
+                    v.into_iter()
+                        .map(|i| NetIf {
+                            name: redact::ifname(&i.name),
+                            up: i.up,
+                        })
+                        .collect()
+                })
+            }
             Metric::Uptime => self.snap.uptime_s = s.uptime_s(),
-            Metric::FailedUnits => self.snap.failed_units = s.failed_units(),
+            Metric::FailedUnits => {
+                self.snap.failed_units = s
+                    .failed_units()
+                    .map(|v| v.iter().map(|u| redact::unit(u)).collect())
+            }
             Metric::Clock => self.snap.clock_synced = s.clock_synced(),
             Metric::Os => self.snap.os = s.os(),
         }
@@ -168,11 +191,27 @@ impl Collector {
         });
         if history {
             let h = |r: &Ring<f64>| r.iter().map(|&v| r1(v)).collect::<Vec<_>>();
+            // The sample window of each series: one sample per interval of
+            // its metric, at most `capacity` samples.
+            let window = |m: Metric, r: &Ring<f64>| {
+                let every = self.every_ms(m);
+                json!({
+                    "every_ms": every,
+                    "samples": r.len(),
+                    "span_ms": every.map(|e| e.saturating_mul(r.len().saturating_sub(1) as u64)),
+                    "max_span_ms": every.map(|e| e.saturating_mul(HISTORY as u64 - 1)),
+                })
+            };
             out["history"] = json!({
                 "capacity": HISTORY,
                 "cpu_pct": h(&self.cpu_hist),
                 "memory_pct": h(&self.mem_hist),
                 "temp_c": h(&self.temp_hist),
+                "window": {
+                    "cpu_pct": window(Metric::Cpu, &self.cpu_hist),
+                    "memory_pct": window(Metric::Memory, &self.mem_hist),
+                    "temp_c": window(Metric::Temp, &self.temp_hist),
+                },
             });
         }
         out
@@ -192,17 +231,25 @@ pub fn system_clock() -> Clock {
     })
 }
 
-/// The shared, thread-safe handle: GRID (gridd, currently flynnosd) ticks it from its poll thread;
-/// readers (the `/system` route, the MCP tool) take a JSON copy.
+/// The shared, thread-safe handle. GRID (gridd, currently flynnosd) ticks
+/// it from its poll thread; each tick that collects something publishes a
+/// new JSON snapshot. Readers (the `/system` route, the MCP tool) only clone
+/// the published snapshot: they never take the collector's lock, so a slow
+/// command in a source can never stall them.
 pub struct SystemStatus {
     inner: Mutex<Collector>,
+    published: RwLock<Arc<Value>>,
     clock: Clock,
+    kind: &'static str,
 }
 
 impl SystemStatus {
     pub fn new(source: Box<dyn Source>, schedule: Schedule, clock: Clock) -> Self {
+        let c = Collector::new(source, schedule);
         SystemStatus {
-            inner: Mutex::new(Collector::new(source, schedule)),
+            published: RwLock::new(Arc::new(c.json(true))),
+            kind: c.source_kind(),
+            inner: Mutex::new(c),
             clock,
         }
     }
@@ -212,34 +259,69 @@ impl SystemStatus {
         SystemStatus::new(platform_source(), Schedule::default(), system_clock())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Collector> {
-        // A panic in a source must not take the status down with it.
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn source_kind(&self) -> &'static str {
+        self.kind
     }
 
-    /// Collect whatever is due now.
+    fn publish(&self, c: &Collector) {
+        let v = Arc::new(c.json(true));
+        *self.published.write().unwrap_or_else(|e| e.into_inner()) = v;
+    }
+
+    fn tick_and_publish(&self, c: &mut Collector) -> Vec<Metric> {
+        let due = c.tick((self.clock)());
+        if !due.is_empty() {
+            self.publish(c);
+        }
+        due
+    }
+
+    /// Collect whatever is due now and publish it (the poll thread). Waits
+    /// for a tick already running elsewhere.
     pub fn refresh(&self) -> Vec<Metric> {
-        let now = (self.clock)();
-        self.lock().tick(now)
+        // A panic in a source must not take the status down with it.
+        let mut c = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.tick_and_publish(&mut c)
     }
 
+    /// Collect what is due if no other tick is running, without waiting for
+    /// one that is. For readers with no poll thread (the MCP server).
+    pub fn try_refresh(&self) -> Vec<Metric> {
+        match self.inner.try_lock() {
+            Ok(mut c) => self.tick_and_publish(&mut c),
+            Err(TryLockError::Poisoned(e)) => self.tick_and_publish(&mut e.into_inner()),
+            Err(TryLockError::WouldBlock) => Vec::new(),
+        }
+    }
+
+    /// The last published snapshot (never waits on a source).
+    pub fn snapshot(&self) -> Arc<Value> {
+        self.published
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The last published snapshot as JSON, with or without the history.
     pub fn json(&self, history: bool) -> Value {
-        self.lock().json(history)
+        let mut v = (*self.snapshot()).clone();
+        if !history && let Some(o) = v.as_object_mut() {
+            o.remove("history");
+        }
+        v
     }
 
-    /// Refresh, then return the JSON (for callers with no poll thread).
+    /// `try_refresh`, then the published JSON.
     pub fn refresh_json(&self, history: bool) -> Value {
-        let now = (self.clock)();
-        let mut c = self.lock();
-        c.tick(now);
-        c.json(history)
+        self.try_refresh();
+        self.json(history)
     }
 }
 
 impl std::fmt::Debug for SystemStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SystemStatus")
-            .field("source", &self.lock().source_kind())
+            .field("source", &self.kind)
             .finish_non_exhaustive()
     }
 }

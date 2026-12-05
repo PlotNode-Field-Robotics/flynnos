@@ -37,7 +37,7 @@ fn core(read_only: bool, now: Arc<AtomicU64>) -> Core<MemStore> {
             time_zone: HomeZone::default(),
         },
     )
-    .with_system(Arc::new(system))
+    .with_system(Arc::new(system), false)
 }
 
 fn call(c: &Core<MemStore>, args: Value) -> (Value, bool) {
@@ -75,6 +75,7 @@ fn output_shape() {
         "collected_ms",
         "not_collected",
         "history",
+        "collector",
     ] {
         assert!(sc.get(k).is_some(), "missing {k} in {sc}");
     }
@@ -88,6 +89,8 @@ fn output_shape() {
     assert_eq!(sc["memory"]["total_bytes"], 8u64 << 30);
     assert!(sc["os"]["name"].is_string());
     assert!(sc["history"]["cpu_pct"].as_array().unwrap().is_empty());
+    assert_eq!(sc["collector"], "own");
+    assert_eq!(sc["history"]["window"]["cpu_pct"]["every_ms"], 2_000);
 
     // Two seconds later CPU is due again and has a percentage.
     now.store(T0 + 2_000, Ordering::SeqCst);
@@ -171,4 +174,37 @@ fn call_named(c: &Core<MemStore>, name: &str, args: Value) -> (Value, bool) {
         r.structured_content.clone().unwrap_or(Value::Null),
         r.is_error.unwrap_or(false),
     )
+}
+
+#[test]
+fn byte_budget_and_cost_hint() {
+    let now = Arc::new(AtomicU64::new(T0));
+    let c = core(false, now.clone());
+    // Fill the sparklines a little.
+    for i in 0..30 {
+        now.store(T0 + i * 2_000, Ordering::SeqCst);
+        call(&c, json!({}));
+    }
+    let (full, _) = call(&c, json!({}));
+    let full_len = full.to_string().len();
+    assert!(full.get("truncated").is_none());
+    // A budget that cannot fit the history drops it and says how to narrow.
+    let (sc, err) = call(&c, json!({"max_bytes": full_len}));
+    assert!(!err, "{sc}");
+    assert!(sc.get("history").is_none());
+    assert_eq!(sc["truncated"], true);
+    assert_eq!(sc["narrow"]["argument"], "history");
+    assert!(sc.to_string().len() <= full_len);
+    // Too small even for the values: refused with the minimum.
+    let (sc, err) = call(&c, json!({"max_bytes": 500}));
+    assert!(err);
+    assert_eq!(sc["error"]["code"], "invalid_argument");
+    assert!(sc["error"]["minimum_max_bytes"].as_u64().unwrap() > 500);
+    assert_eq!(sc["error"]["argument_errors"][0]["argument"], "/max_bytes");
+    // cost_hint reports the size and the cheaper way to ask.
+    let (sc, _) = call(&c, json!({"cost_hint": true}));
+    assert!(sc["cost"]["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(sc["cost"]["cheaper"][0]["argument"], "history");
+    let cheaper = sc["cost"]["cheaper"][0]["approx_tokens"].as_u64().unwrap();
+    assert!(cheaper < sc["cost"]["approx_tokens"].as_u64().unwrap());
 }

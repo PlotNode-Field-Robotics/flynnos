@@ -44,8 +44,13 @@ pub struct Core<S: disc::Store> {
     pub cfg: Config,
     pub catalog: Vec<ToolDef>,
     /// RECOGNIZER, read by `system.status`. Read-only telemetry: it never
-    /// touches the store and does not go through TRON.
+    /// touches the store and does not go through TRON. Until the MCP server
+    /// runs inside GRID (gridd, currently flynnosd) it has its own collector
+    /// here, ticked by the calls themselves; inside GRID it will share the
+    /// daemon's ([`Core::with_system`]).
     pub system: Arc<recognizer::SystemStatus>,
+    /// Whether `system` is GRID's shared collector (reported as `collector`).
+    pub system_shared: bool,
 }
 
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
@@ -82,12 +87,15 @@ where
             cfg,
             catalog: tools::catalog(),
             system: Arc::new(recognizer::SystemStatus::platform()),
+            system_shared: false,
         }
     }
 
-    /// Use another system status (tests: the fake ARCADE twin).
-    pub fn with_system(mut self, system: Arc<recognizer::SystemStatus>) -> Self {
+    /// Use another system status: GRID's shared collector, or the fake
+    /// ARCADE twin in tests. `shared` says whether it is GRID's.
+    pub fn with_system(mut self, system: Arc<recognizer::SystemStatus>, shared: bool) -> Self {
         self.system = system;
+        self.system_shared = shared;
         self
     }
 
@@ -138,11 +146,59 @@ where
         }
     }
 
-    /// `system.status`: collect whatever RECOGNIZER's schedule says is due,
-    /// then return the snapshot.
+    /// `system.status`: collect whatever RECOGNIZER's schedule says is due
+    /// (without waiting for a tick already running), then return the last
+    /// published snapshot within `max_bytes`. Over budget, the history goes
+    /// first (`truncated`, `narrow`); a budget too small for the values
+    /// alone is refused with the minimum.
     fn system_status(&self, args: &Value) -> CallToolResult {
         let history = args.get("history").and_then(Value::as_bool).unwrap_or(true);
-        read_ok(self.system.refresh_json(history))
+        let cost = args
+            .get("cost_hint")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let max_bytes = Self::max_bytes(args);
+        self.system.try_refresh();
+        let mut o = self.system.json(history);
+        o["collector"] = json!(if self.system_shared { "gridd" } else { "own" });
+        // Room kept back for the truncation note and the cost block.
+        let reserve = 400;
+        let full = bytes(&o);
+        if full + reserve > max_bytes && o.get("history").is_some() {
+            if let Some(m) = o.as_object_mut() {
+                m.remove("history");
+            }
+            o["truncated"] = json!(true);
+            o["narrow"] = json!({"argument": "history", "hint": format!("the byte budget ({max_bytes}) cut the sparkline history; send history:false, or raise max_bytes")});
+        }
+        let min = bytes(&o) + reserve;
+        if min > max_bytes {
+            return error(
+                "invalid_argument",
+                format!(
+                    "max_bytes {max_bytes} is too small for system.status; the minimum is {min}"
+                ),
+                json!({"minimum_max_bytes": min}),
+                &[ArgError {
+                    argument: "/max_bytes".into(),
+                    code: "invalid_argument",
+                    message: format!("use at least {min}"),
+                }],
+            );
+        }
+        if cost {
+            let without = {
+                let mut v = o.clone();
+                if let Some(m) = v.as_object_mut() {
+                    m.remove("history");
+                }
+                bytes(&v)
+            };
+            let b = bytes(&o) + 48;
+            o["cost"] = json!({"bytes": b, "approx_tokens": b / 4,
+                "cheaper": [{"argument": "history", "value": false, "approx_tokens": without / 4}]});
+        }
+        read_ok(o)
     }
 
     /// Parse an id argument, reporting its pointer.
