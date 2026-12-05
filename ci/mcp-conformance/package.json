@@ -1,0 +1,9 @@
+{
+  "name": "flynnos-mcp-conformance",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Pins the official MCP conformance suite used by .github/workflows/mcp.yml",
+  "dependencies": {
+    "@modelcontextprotocol/conformance": "0.2.0-alpha.12"
+  }
+}

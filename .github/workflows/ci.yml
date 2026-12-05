@@ -73,11 +73,52 @@ jobs:
         with:
           command: check
 
+  # The official MCP conformance suite (pinned in ci/mcp-conformance) against
+  # the built server over Streamable HTTP, once per spec revision. Known
+  # failures live in ci/mcp-conformance/baseline-<revision>.yml; a new failure
+  # or a stale entry fails the job.
+  mcp-conformance:
+    name: mcp-conformance (${{ matrix.rev }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        rev: ["2025-11-25", "2026-07-28"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked -p flynnos-mcp
+      - name: Install the conformance suite (no install scripts)
+        working-directory: ci/mcp-conformance
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Start the server
+        run: |
+          ./target/debug/flynnos-mcp --http 127.0.0.1:8931 --agent conformance > server.log 2>&1 &
+          for _ in $(seq 1 50); do
+            curl -s -o /dev/null http://127.0.0.1:8931/mcp && break
+            sleep 0.2
+          done
+      - name: Run the suite
+        working-directory: ci/mcp-conformance
+        run: >
+          npx conformance server
+          --url http://127.0.0.1:8931/mcp
+          --requirements ${{ matrix.rev }}
+          --expected-failures baseline-${{ matrix.rev }}.yml
+      - name: Server log
+        if: failure()
+        run: cat server.log
+
   # The one check branch protection requires. It fails if any job above
   # failed, was cancelled or was skipped.
   ci:
     if: always()
-    needs: [fmt, clippy, test, deny]
+    needs: [fmt, clippy, test, deny, mcp-conformance]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -1,0 +1,27 @@
+# Known conformance failures for MCP 2025-11-25. Each is a scenario that needs a fixture a domain server
+# does not have. A scenario that starts passing must be removed here (the suite fails on stale entries).
+server:
+  # Fixture scenarios: the suite expects test tools, resources, prompts, completions, logging, sampling or elicitation.
+  - logging-set-level
+  - completion-complete
+  - tools-call-image
+  - tools-call-audio
+  - tools-call-embedded-resource
+  - tools-call-mixed-content
+  - tools-call-with-logging
+  - tools-call-with-progress
+  - tools-call-sampling
+  - tools-call-elicitation
+  - elicitation-sep1034-defaults
+  - elicitation-sep1330-enums
+  - resources-list
+  - resources-read-text
+  - resources-read-binary
+  - resources-templates-read
+  - resources-subscribe
+  - resources-unsubscribe
+  - prompts-list
+  - prompts-get-simple
+  - prompts-get-with-args
+  - prompts-get-embedded-resource
+  - prompts-get-with-image
