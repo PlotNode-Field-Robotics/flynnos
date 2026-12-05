@@ -9,10 +9,11 @@
 
 use crate::digest::{Digest, payload_hash};
 use crate::header::{
-    FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, LABEL_JOSHUA, LABEL_OUTSIDE, Record,
+    FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, Header, LABEL_JOSHUA, LABEL_OUTSIDE, Record,
 };
 use crate::seal::{SEAL_KIND, SEAL_SV, Seal};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 /// The chain head: sequence number and chain hash of the newest record.
@@ -22,15 +23,34 @@ pub struct Head {
     pub h: [u8; 32],
 }
 
+/// Per-stream bookkeeping: the version and the `seq` of every record, in order.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+struct StreamEntry {
+    version: u32,
+    seqs: Vec<u64>,
+}
+
 /// The ledger as a value. Always ends on a batch seal (or is empty).
+///
+/// Besides the records the state keeps indexes, all maintained by `push` and
+/// undone by `rollback_to`, and all a pure function of the records (so a
+/// replayed state equals the state that was appended):
+/// the chain hash of every record (`seq` -> hash and hash -> `seq`), the `seq`
+/// list of every kind and of every stream, and the first `seq` of every sealed
+/// payload hash. Lookups are `O(log n)`; nothing is rebuilt per append.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
     records: Vec<Record>,
+    /// Chain hash of `records[i]`.
+    hashes: Vec<[u8; 32]>,
     head: Option<Head>,
     t_prev: Option<i64>,
     epoch: u16,
-    streams: BTreeMap<u64, u32>,
-    sealed: BTreeSet<[u8; 32]>,
+    streams: BTreeMap<u64, StreamEntry>,
+    by_kind: BTreeMap<u16, Vec<u64>>,
+    by_hash: BTreeMap<[u8; 32], u64>,
+    /// Payload hash of a non-seal record in a sealed batch -> its first `seq`.
+    sealed: BTreeMap<[u8; 32], u64>,
 }
 
 impl Default for State {
@@ -39,16 +59,28 @@ impl Default for State {
     }
 }
 
+/// Where a state stood, so a failed batch can be undone exactly.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Checkpoint {
+    len: usize,
+    head: Option<Head>,
+    t_prev: Option<i64>,
+    epoch: u16,
+}
+
 impl State {
     /// The empty ledger, writer epoch 1.
     pub fn new() -> State {
         State {
             records: Vec::new(),
+            hashes: Vec::new(),
             head: None,
             t_prev: None,
             epoch: 1,
             streams: BTreeMap::new(),
-            sealed: BTreeSet::new(),
+            by_kind: BTreeMap::new(),
+            by_hash: BTreeMap::new(),
+            sealed: BTreeMap::new(),
         }
     }
 
@@ -57,9 +89,63 @@ impl State {
         &self.records
     }
 
+    /// Number of records (the next `seq`).
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Is the ledger empty?
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
     /// `(seq, h)` of the newest record; `None` for the empty ledger.
     pub fn head(&self) -> Option<Head> {
         self.head
+    }
+
+    /// The record with this `seq`.
+    pub fn record(&self, seq: u64) -> Option<&Record> {
+        self.records.get(usize::try_from(seq).ok()?)
+    }
+
+    /// The chain hash of the record with this `seq`.
+    pub fn hash_of(&self, seq: u64) -> Option<&[u8; 32]> {
+        self.hashes.get(usize::try_from(seq).ok()?)
+    }
+
+    /// The record whose chain hash is `h`.
+    pub fn record_by_hash(&self, h: &[u8; 32]) -> Option<&Record> {
+        self.record(*self.by_hash.get(h)?)
+    }
+
+    /// The `seq` of every record of this kind, ascending (kind 0 lists the seals).
+    pub fn seqs_of_kind(&self, kind: u16) -> &[u64] {
+        self.by_kind.get(&kind).map_or(&[], |v| v.as_slice())
+    }
+
+    /// The records of this kind, oldest first.
+    pub fn records_of_kind(&self, kind: u16) -> impl Iterator<Item = &Record> + '_ {
+        self.seqs_of_kind(kind)
+            .iter()
+            .filter_map(|&s| self.record(s))
+    }
+
+    /// The `seq` of every record of this stream, ascending.
+    pub fn stream_seqs(&self, stream: u64) -> &[u64] {
+        self.streams.get(&stream).map_or(&[], |e| e.seqs.as_slice())
+    }
+
+    /// The records of this stream, oldest first (the stream's versions in order).
+    pub fn stream_records(&self, stream: u64) -> impl Iterator<Item = &Record> + '_ {
+        self.stream_seqs(stream)
+            .iter()
+            .filter_map(|&s| self.record(s))
+    }
+
+    /// The first record, in a sealed batch, whose payload hash is `phash`.
+    pub fn sealed_record(&self, phash: &[u8; 32]) -> Option<&Record> {
+        self.record(*self.sealed.get(phash)?)
     }
 
     /// The `prev` the next record must carry: zeros for seq 0.
@@ -81,26 +167,32 @@ impl State {
     /// The stream's version: the `sver` of its newest record (records are
     /// numbered from 1 within a stream; seals are not counted). 0 if none.
     pub(crate) fn stream_version(&self, stream: u64) -> u32 {
-        self.streams.get(&stream).copied().unwrap_or(0)
+        self.streams.get(&stream).map_or(0, |e| e.version)
     }
 
     /// Is this payload hash that of a non-seal record in a sealed batch?
     pub(crate) fn is_sealed(&self, phash: &[u8; 32]) -> bool {
-        self.sealed.contains(phash)
+        self.sealed.contains_key(phash)
     }
 
     /// Test setup: pretend `stream` already has `v` records.
     #[cfg(test)]
     pub(crate) fn set_stream_version(&mut self, stream: u64, v: u32) {
-        self.streams.insert(stream, v);
+        self.streams.entry(stream).or_default().version = v;
     }
 
     /// Add a validated record whose chain hash is `h`.
     pub(crate) fn push(&mut self, r: Record, h: [u8; 32]) {
         let hd = r.header;
+        let seq = self.records.len() as u64;
         if hd.kind != SEAL_KIND {
-            self.streams.insert(hd.stream, hd.sver);
+            let e = self.streams.entry(hd.stream).or_default();
+            e.version = hd.sver;
+            e.seqs.push(seq);
         }
+        self.by_kind.entry(hd.kind).or_default().push(seq);
+        self.by_hash.insert(h, seq);
+        self.hashes.push(h);
         self.head = Some(Head { seq: hd.seq, h });
         self.t_prev = Some(hd.t);
         self.epoch = hd.epoch;
@@ -109,11 +201,58 @@ impl State {
 
     /// A seal was pushed: the batch from index `first` is now in the ledger.
     pub(crate) fn commit(&mut self, first: usize) {
-        for r in &self.records[first..] {
+        for (i, r) in self.records.iter().enumerate().skip(first) {
             if r.header.kind != SEAL_KIND {
-                self.sealed.insert(r.header.phash);
+                self.sealed.entry(r.header.phash).or_insert(i as u64);
             }
         }
+    }
+
+    fn reserve(&mut self, n: usize) {
+        self.records.reserve(n);
+        self.hashes.reserve(n);
+    }
+
+    pub(crate) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            len: self.records.len(),
+            head: self.head,
+            t_prev: self.t_prev,
+            epoch: self.epoch,
+        }
+    }
+
+    /// Undo every `push` since `cp` (never past a `commit`: a sealed batch is
+    /// final). Costs the size of the undone batch, not of the ledger.
+    pub(crate) fn rollback_to(&mut self, cp: Checkpoint) {
+        while self.records.len() > cp.len {
+            let Some(r) = self.records.pop() else { break };
+            let seq = self.records.len() as u64;
+            if let Some(h) = self.hashes.pop() {
+                self.by_hash.remove(&h);
+            }
+            let hd = r.header;
+            if let Some(v) = self.by_kind.get_mut(&hd.kind) {
+                v.pop();
+                if v.is_empty() {
+                    self.by_kind.remove(&hd.kind);
+                }
+            }
+            if hd.kind != SEAL_KIND
+                && let Some(e) = self.streams.get_mut(&hd.stream)
+            {
+                if e.seqs.last() == Some(&seq) {
+                    e.seqs.pop();
+                }
+                e.version = hd.sver - 1;
+                if e.version == 0 && e.seqs.is_empty() {
+                    self.streams.remove(&hd.stream);
+                }
+            }
+        }
+        self.head = cp.head;
+        self.t_prev = cp.t_prev;
+        self.epoch = cp.epoch;
     }
 }
 
@@ -156,9 +295,25 @@ pub enum VerifyKind {
 /// Fold `records` into a state, checking every rule. Fails at the first bad
 /// record.
 pub fn replay<D: Digest>(records: &[Record], d: &D) -> Result<State, VerifyError> {
+    replay_cows(records.iter().map(Cow::Borrowed), records.len(), d)
+}
+
+/// Like [`replay`], but takes the records by value, so none is copied.
+pub fn replay_owned<D: Digest>(records: Vec<Record>, d: &D) -> Result<State, VerifyError> {
+    let n = records.len();
+    replay_cows(records.into_iter().map(Cow::Owned), n, d)
+}
+
+fn replay_cows<'a, D: Digest>(
+    records: impl Iterator<Item = Cow<'a, Record>>,
+    n: usize,
+    d: &D,
+) -> Result<State, VerifyError> {
     let mut st = State::new();
+    st.reserve(n);
     let mut first = 0usize;
-    for (i, r) in records.iter().enumerate() {
+    let mut prev_hd: Option<Header> = None;
+    for (i, r) in records.enumerate() {
         let seq = i as u64;
         let fail = |kind| VerifyError { seq, kind };
         let hd = &r.header;
@@ -185,7 +340,9 @@ pub fn replay<D: Digest>(records: &[Record], d: &D) -> Result<State, VerifyError
             return Err(fail(VerifyKind::Epoch));
         }
         if i > first {
-            let p = &records[i - 1].header;
+            let p = prev_hd
+                .as_ref()
+                .expect("i > first implies a previous record");
             if hd.t != p.t || (hd.flags ^ p.flags) & FLAG_CLAMPED != 0 || hd.epoch != p.epoch {
                 return Err(fail(VerifyKind::BatchShape));
             }
@@ -215,15 +372,16 @@ pub fn replay<D: Digest>(records: &[Record], d: &D) -> Result<State, VerifyError
             }
         }
         let h = hd.chain_hash(d).map_err(|e| fail(VerifyKind::Format(e)))?;
-        st.push(r.clone(), h);
+        prev_hd = Some(*hd);
+        st.push(r.into_owned(), h);
         if is_seal {
             st.commit(first);
             first = i + 1;
         }
     }
-    if first != records.len() {
+    if first != n {
         return Err(VerifyError {
-            seq: records.len() as u64,
+            seq: n as u64,
             kind: VerifyKind::Incomplete,
         });
     }

@@ -15,9 +15,10 @@ This repository is the OS itself. It is a normal Rust workspace with normal CI.
 
 | Crate | What it is |
 |---|---|
-| [`disc`](crates/disc) | The ledger: record format, hash chain, batches with a seal, append and replay, a `Store` trait. Zero dependencies, no unsafe code, `no_std` with `alloc`. The clock and the hash function are injected. |
+| [`disc`](crates/disc) | The ledger: record format, hash chain, batches with a seal, append (in place with exact rollback, or pure), indexes by seq, hash, kind and stream, replay, a `Store` trait. Zero dependencies, no unsafe code, `no_std` with `alloc`. The clock and the hash function are injected. |
 | [`disc-sha256`](crates/disc-sha256) | The SHA-256 that DISC ships with (FIPS 180-4). No dependencies, no `std`. |
-| [`disc-store-file`](crates/disc-store-file) | Storage behind the `Store` trait: an in-memory store and an append-only segment file with torn-tail recovery. `std` only. Also holds the `soak` example used by background testing. |
+| [`disc-store-file`](crates/disc-store-file) | Storage behind the `Store` trait: an in-memory store and an append-only segment file with torn-tail recovery and a configurable fsync policy (every batch, batched, manual). `std` only. Also holds the `soak` example used by background testing. |
+| [`disc-bench`](crates/disc-bench) | Criterion benchmarks for DISC, dev only (keeps criterion out of `disc`). Run by `.github/workflows/bench.yml` on a schedule, never blocking. |
 | [`trail`](crates/trail) | The event log read through upcasters (old payload versions are upgraded on read), plus a projection fold and a "rebuild from empty equals incremental" check. |
 
 The OS crates use only the Rust standard library. Other code in this

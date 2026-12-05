@@ -1,0 +1,23 @@
+[package]
+name = "disc-bench"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Criterion benchmarks for DISC (append, replay, lookups, file store). Dev only: it keeps `disc` free of dependencies."
+license.workspace = true
+
+[dependencies]
+disc = { path = "../disc" }
+disc-sha256 = { path = "../disc-sha256" }
+disc-store-file = { path = "../disc-store-file" }
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false }
+
+[lib]
+bench = false
+
+[[bench]]
+name = "disc"
+harness = false

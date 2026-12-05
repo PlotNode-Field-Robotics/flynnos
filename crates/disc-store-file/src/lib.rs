@@ -27,9 +27,22 @@
 //!
 //! # Sync policy
 //!
-//! [`SyncPolicy::Always`] (the default for DISC) calls `fdatasync` after every
-//! batch, so a batch that `append_batch` reported as written survives a power
-//! cut. [`SyncPolicy::Manual`] never syncs by itself: the caller decides when
+//! [`SyncPolicy::Always`] (the default, [`SyncPolicy::default`]) calls
+//! `fdatasync` after every batch, so a batch that `append_batch` reported as
+//! written survives a power cut. [`SyncPolicy::Batched`] trades a bounded
+//! window of loss for speed: it syncs once `max_batches` batches have been
+//! written since the last sync, or when the oldest unsynced batch is
+//! `max_delay` old, whichever comes first (checked on each write: there is no
+//! background thread, so an idle store keeps its last batches unsynced until
+//! the next write, an explicit [`Store::sync`], [`FileStore::open`] of the
+//! file, or drop, which syncs best effort). A power cut may lose at most the
+//! unsynced batches, see [`FileStore::pending_batches`]; the loss is always a
+//! suffix of whole batches or a torn tail, which recovery handles, because
+//! the file is only appended to. Caveat: some file systems may write later
+//! pages before earlier ones; then a power cut can leave damage that is not a
+//! clean tail, and open reports it as [`StoreError::Corrupt`] instead of
+//! guessing. Use `Always` when that risk is not acceptable.
+//! [`SyncPolicy::Manual`] never syncs by itself: the caller decides when
 //! with [`Store::sync`]; a power cut may then lose the newest batches (and
 //! leave a torn tail, see below). Creating a new file also syncs its parent
 //! directory so the file itself survives. Data safety is only as good as the
@@ -58,6 +71,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const MAGIC: [u8; 8] = *b"DISCSEG1";
 const FRAME_HEADER: u64 = 12;
@@ -151,10 +165,18 @@ impl Store for MemStore {
 }
 
 /// When [`FileStore`] syncs to disk by itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SyncPolicy {
-    /// `fdatasync` after every batch.
+    /// `fdatasync` after every batch. The safe default.
+    #[default]
     Always,
+    /// `fdatasync` once `max_batches` batches (at least 1) are unsynced, or the
+    /// oldest unsynced batch is at least `max_delay` old. At most that many
+    /// whole batches can be lost to a power cut.
+    Batched {
+        max_batches: u32,
+        max_delay: Duration,
+    },
     /// Only when the caller calls [`Store::sync`].
     Manual,
 }
@@ -178,6 +200,10 @@ pub struct FileStore {
     /// Length of the file: the end of the last whole frame.
     end: u64,
     poisoned: bool,
+    /// Batches written since the last sync.
+    pending: u32,
+    /// When the oldest of those was written.
+    pending_since: Option<Instant>,
 }
 
 impl FileStore {
@@ -201,6 +227,8 @@ impl FileStore {
             index: Vec::new(),
             end: 0,
             poisoned: false,
+            pending: 0,
+            pending_since: None,
         };
         if file_len == 0 {
             store.write_header()?;
@@ -231,6 +259,44 @@ impl FileStore {
                 Ok(store)
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// The sync policy in force.
+    pub fn policy(&self) -> SyncPolicy {
+        self.policy
+    }
+
+    /// Change the sync policy. Batches already written stay pending until the
+    /// new policy (or [`Store::sync`]) syncs them.
+    pub fn set_policy(&mut self, policy: SyncPolicy) {
+        self.policy = policy;
+    }
+
+    /// Batches written but not yet synced (always 0 under `Always`).
+    pub fn pending_batches(&self) -> u32 {
+        self.pending
+    }
+
+    fn sync_now(&mut self) -> io::Result<()> {
+        self.file.sync_data()?;
+        self.pending = 0;
+        self.pending_since = None;
+        Ok(())
+    }
+
+    /// Does the policy want a sync now, after one more batch was written?
+    fn due(&self) -> bool {
+        match self.policy {
+            SyncPolicy::Always => true,
+            SyncPolicy::Manual => false,
+            SyncPolicy::Batched {
+                max_batches,
+                max_delay,
+            } => {
+                self.pending >= max_batches.max(1)
+                    || self.pending_since.is_some_and(|t| t.elapsed() >= max_delay)
+            }
         }
     }
 
@@ -345,11 +411,9 @@ impl Store for FileStore {
         frame.extend_from_slice(&body);
 
         let written = self.file.write_all(&frame).and_then(|()| {
-            if self.policy == SyncPolicy::Always {
-                self.file.sync_data()
-            } else {
-                Ok(())
-            }
+            self.pending = self.pending.saturating_add(1);
+            self.pending_since.get_or_insert_with(Instant::now);
+            if self.due() { self.sync_now() } else { Ok(()) }
         });
         if let Err(e) = written {
             // The file may now end in a partial frame; refuse further writes
@@ -380,8 +444,19 @@ impl Store for FileStore {
     }
 
     fn sync(&mut self) -> Result<(), StoreError> {
-        self.file.sync_data()?;
+        self.sync_now()?;
         Ok(())
+    }
+}
+
+impl Drop for FileStore {
+    /// Best effort: do not leave batches unsynced just because the store went
+    /// away. Errors cannot be reported from here; call [`Store::sync`] first
+    /// when they matter.
+    fn drop(&mut self) {
+        if self.pending > 0 && !self.poisoned {
+            let _ = self.file.sync_data();
+        }
     }
 }
 

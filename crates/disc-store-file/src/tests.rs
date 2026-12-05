@@ -2,6 +2,7 @@ use super::*;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -504,4 +505,157 @@ fn error_messages_name_the_problem() {
     }
     let io: StoreError = io::Error::other("disk gone").into();
     assert_eq!(io, StoreError::Io("disk gone".into()));
+}
+
+// ---- fsync batching ----
+
+fn batched(n: u32, ms: u64) -> SyncPolicy {
+    SyncPolicy::Batched {
+        max_batches: n,
+        max_delay: Duration::from_millis(ms),
+    }
+}
+
+#[test]
+fn the_default_policy_is_always_and_nothing_is_pending() {
+    assert_eq!(SyncPolicy::default(), SyncPolicy::Always);
+    let dir = TempDir::new();
+    let mut s = open(&dir.file("a.seg")).unwrap();
+    assert_eq!(s.policy(), SyncPolicy::Always);
+    put(&mut s, &[b"x"]).unwrap();
+    assert_eq!(s.pending_batches(), 0);
+}
+
+#[test]
+fn batched_syncs_every_n_batches() {
+    let dir = TempDir::new();
+    let mut s =
+        FileStore::open(&dir.file("a.seg"), batched(3, 3_600_000), Recovery::Refuse).unwrap();
+    let mut seen = Vec::new();
+    for i in 0..7u8 {
+        put(&mut s, &[&[i]]).unwrap();
+        seen.push(s.pending_batches());
+    }
+    assert_eq!(seen, [1, 2, 0, 1, 2, 0, 1]);
+    s.sync().unwrap();
+    assert_eq!(s.pending_batches(), 0);
+    assert_eq!(s.len().unwrap(), 7);
+}
+
+#[test]
+fn batched_syncs_when_the_oldest_unsynced_batch_is_too_old() {
+    let dir = TempDir::new();
+    // delay 0: every write is already too old
+    let mut s = FileStore::open(&dir.file("a.seg"), batched(1000, 0), Recovery::Refuse).unwrap();
+    put(&mut s, &[b"a"]).unwrap();
+    assert_eq!(s.pending_batches(), 0);
+    // a real delay: first write stays pending, a later one after the delay syncs both
+    s.set_policy(batched(1000, 40));
+    put(&mut s, &[b"b"]).unwrap();
+    assert_eq!(s.pending_batches(), 1);
+    std::thread::sleep(Duration::from_millis(80));
+    put(&mut s, &[b"c"]).unwrap();
+    assert_eq!(s.pending_batches(), 0);
+}
+
+#[test]
+fn batch_limit_zero_means_every_batch_and_manual_never_syncs_by_itself() {
+    let dir = TempDir::new();
+    let mut s =
+        FileStore::open(&dir.file("a.seg"), batched(0, 3_600_000), Recovery::Refuse).unwrap();
+    put(&mut s, &[b"a"]).unwrap();
+    assert_eq!(s.pending_batches(), 0);
+    s.set_policy(SyncPolicy::Manual);
+    put(&mut s, &[b"b"]).unwrap();
+    put(&mut s, &[b"c"]).unwrap();
+    assert_eq!(s.pending_batches(), 2);
+    // switching to Always syncs at the next write, pending included
+    s.set_policy(SyncPolicy::Always);
+    put(&mut s, &[b"d"]).unwrap();
+    assert_eq!(s.pending_batches(), 0);
+}
+
+#[test]
+fn batched_data_is_all_there_after_drop_and_reopen() {
+    let dir = TempDir::new();
+    let p = dir.file("a.seg");
+    let mut s = FileStore::open(&p, batched(50, 3_600_000), Recovery::Refuse).unwrap();
+    for i in 0..20u8 {
+        put(&mut s, &[&[i], b"tail"]).unwrap();
+    }
+    assert_eq!(s.pending_batches(), 20);
+    drop(s);
+    let s = open(&p).unwrap();
+    assert_eq!(s.len().unwrap(), 40);
+    assert_eq!(read_all(&s)[38], vec![19]);
+}
+
+/// A power cut under `Batched` can leave any prefix of the file: every cut
+/// inside the last frame is a torn tail that truncating recovery fixes, and
+/// the store goes on appending afterwards.
+#[test]
+fn batched_store_recovers_from_a_cut_at_every_byte_of_the_tail() {
+    let dir = TempDir::new();
+    let p = dir.file("a.seg");
+    let mut s = FileStore::open(&p, batched(10, 3_600_000), Recovery::Refuse).unwrap();
+    put(&mut s, &[b"one", b"two"]).unwrap();
+    put(&mut s, &[b"three"]).unwrap();
+    put(&mut s, &[b"four", b"five"]).unwrap();
+    drop(s);
+    let full = fs::read(&p).unwrap();
+    let keep = 8 + frame(&[b"one", b"two"]).len() + frame(&[b"three"]).len();
+    for cut in keep..full.len() {
+        fs::write(&p, &full[..cut]).unwrap();
+        let mut s =
+            FileStore::open(&p, batched(10, 3_600_000), Recovery::TruncateTornTail).unwrap();
+        assert_eq!(s.len().unwrap(), 3, "cut at {cut}");
+        assert_eq!(fs::metadata(&p).unwrap().len(), keep as u64);
+        put(&mut s, &[b"after"]).unwrap();
+        s.sync().unwrap();
+        assert_eq!(read_all(&s)[3], b"after");
+    }
+}
+
+/// A big ledger through the whole stack: DISC appends in place, the store
+/// takes batched writes, a reopen replays everything and agrees.
+#[test]
+fn a_large_ledger_round_trips_through_a_batched_file_store() {
+    use disc::{Ctx, Draft, State, append_in_place, load, persist_new};
+    use disc_sha256::Sha256Digest as D;
+    let ctx = |t| Ctx {
+        t_src: t,
+        tsrc: 1,
+        ceiling: 1,
+        rules: [0; 32],
+        steps: 1,
+        signer: 0,
+    };
+    let dir = TempDir::new();
+    let p = dir.file("big.seg");
+    let mut store = FileStore::open(&p, batched(64, 3_600_000), Recovery::Refuse).unwrap();
+    let mut st = State::new();
+    for i in 0..1500u64 {
+        let d = Draft {
+            kind: 1,
+            sv: 1,
+            stream: i % 7,
+            sver: (i / 7) as u32 + 1,
+            label: 1,
+            credential: false,
+            basis: None,
+            payload: i.to_be_bytes().to_vec(),
+        };
+        append_in_place(&mut st, &[d], &ctx(i as i64), &D).unwrap();
+        if i % 25 == 24 {
+            persist_new(&mut store, &st).unwrap();
+        }
+    }
+    persist_new(&mut store, &st).unwrap();
+    store.sync().unwrap();
+    drop(store);
+    let store = FileStore::open(&p, SyncPolicy::Always, Recovery::Refuse).unwrap();
+    assert_eq!(store.len().unwrap(), 3000);
+    let back = load(&store, &D).unwrap();
+    assert_eq!(back, st);
+    assert_eq!(back.stream_seqs(3).len(), 214);
 }

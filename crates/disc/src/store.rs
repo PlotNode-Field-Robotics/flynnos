@@ -10,7 +10,7 @@
 
 use crate::digest::Digest;
 use crate::header::FormatError;
-use crate::state::{State, VerifyError, replay};
+use crate::state::{State, VerifyError, replay_owned};
 use alloc::vec::Vec;
 
 /// A byte store for the ledger's records, in `seq` order.
@@ -67,10 +67,35 @@ pub fn persist<S: Store>(
     store.sync().map_err(StoreFault::Store)
 }
 
+/// Write whatever `state` holds beyond what `store` already has, then sync.
+///
+/// For a writer that appends in place (`append_in_place`) and so has no
+/// "before" state: the store must hold a whole number of batches that are a
+/// prefix of `state`. Same all-or-nothing and sync rules as `persist`.
+pub fn persist_new<S: Store>(store: &mut S, state: &State) -> Result<(), StoreFault<S::Error>> {
+    let have = store.len().map_err(StoreFault::Store)?;
+    let n = usize::try_from(have).map_err(|_| StoreFault::OutOfStep)?;
+    if n > state.records().len() {
+        return Err(StoreFault::OutOfStep);
+    }
+    if n > 0 && state.records()[n - 1].header.kind != crate::seal::SEAL_KIND {
+        return Err(StoreFault::OutOfStep);
+    }
+    if n == state.records().len() {
+        return Ok(());
+    }
+    let mut batch = Vec::with_capacity(state.records().len() - n);
+    for r in &state.records()[n..] {
+        batch.push(r.encode().map_err(StoreFault::Format)?);
+    }
+    store.append_batch(&batch).map_err(StoreFault::Store)?;
+    store.sync().map_err(StoreFault::Store)
+}
+
 /// Read every record back and replay it into a state.
 pub fn load<S: Store, D: Digest>(store: &S, d: &D) -> Result<State, StoreFault<S::Error>> {
     let n = store.len().map_err(StoreFault::Store)?;
-    let mut records = Vec::new();
+    let mut records = Vec::with_capacity(usize::try_from(n).unwrap_or(0).min(1 << 20));
     for seq in 0..n {
         let bytes = store.read(seq).map_err(StoreFault::Store)?;
         let bytes = bytes.ok_or(StoreFault::OutOfStep)?;
@@ -80,7 +105,7 @@ pub fn load<S: Store, D: Digest>(store: &S, d: &D) -> Result<State, StoreFault<S
         }
         records.push(r);
     }
-    replay(&records, d).map_err(StoreFault::Verify)
+    replay_owned(records, d).map_err(StoreFault::Verify)
 }
 
 #[cfg(test)]
@@ -230,5 +255,36 @@ mod tests {
         assert!(matches!(e, StoreFault::Verify(v) if v.kind == crate::state::VerifyKind::Phash));
         // an empty store loads as the empty ledger
         assert_eq!(load(&Mem::default(), &Sha), Ok(State::new()));
+    }
+
+    #[test]
+    fn persist_new_writes_only_the_missing_tail() {
+        let (_, s1, s2) = two_batches();
+        let mut m = Mem::default();
+        persist_new(&mut m, &s1).unwrap();
+        assert_eq!((m.len(), m.syncs), (Ok(2), 1));
+        // nothing new: no write, no sync
+        persist_new(&mut m, &s1).unwrap();
+        assert_eq!((m.len(), m.syncs), (Ok(2), 1));
+        persist_new(&mut m, &s2).unwrap();
+        assert_eq!((m.len(), m.syncs), (Ok(5), 2));
+        assert_eq!(load(&m, &Sha).unwrap(), s2);
+        // the store is ahead of the state, or stops inside a batch
+        assert_eq!(persist_new(&mut m, &s1), Err(StoreFault::OutOfStep));
+        let mut mid = Mem {
+            recs: m.recs[..3].to_vec(),
+            ..Mem::default()
+        };
+        assert_eq!(persist_new(&mut mid, &s2), Err(StoreFault::OutOfStep));
+        // a failed write changes nothing
+        let mut f = Mem {
+            fail_append: true,
+            ..Mem::default()
+        };
+        assert_eq!(
+            persist_new(&mut f, &s1),
+            Err(StoreFault::Store("disk full"))
+        );
+        assert_eq!(f.len(), Ok(0));
     }
 }
