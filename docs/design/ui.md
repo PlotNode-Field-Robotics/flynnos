@@ -1,0 +1,176 @@
+# FlynnOS UI: design (v0, living document)
+
+Status: **draft, batch 1.** This draft sets the direction from Joshua's first batch of UI thoughts (everything-app `docs/source/2026-12-05-ui-1.md`). More concrete wants are coming, and nothing is final until he agrees to a prototype.
+
+Research behind it:
+- `docs/research/ui-architecture.md`: core and shells, Rust UI, images in a terminal, keyboard patterns.
+- `docs/research/ui-look.md`: plotnode.io tokens, three visual directions, themes as modules.
+- `docs/research/man-pages-2027.md`: the GEM docs system.
+
+## 1. What Joshua asked for
+
+- **Minimal:** everything on screen earns its space.
+- **Modular, Arch-style:** add only what you want; the core systems are the only required parts.
+- **Mac desktop first.** The iPhone and a local web view come later, each a different view into the same system.
+- **A UI core that provides details to view modules.**
+- **Keyboard-first:** vim keys, link hints (one key per link), Cmd-K.
+- **A terminal look on steroids:**
+  - sleek, with thin lines and i3-style gaps;
+  - "riced";
+  - ASCII art and flows;
+  - 80s/90s, BBS and early-Linux spirit;
+  - plotnode.io's style.
+- **Open PDFs, pictures and other files inside the UI and close them, all from the keyboard.**
+- **A man-pages system for the whole OS, designed for 2027.**
+- **Adjustable text size,** and easy to read.
+
+## 2. Layers
+
+```
+L4 shells    Mac window (first) · terminal over SSH · LAN web · iPhone (later)
+L3 lenses    tickets · assets · projects · knowledge · S.A.W. · GEM · themes   ← modules, install what you want
+L2 ui-core   flynnos-ui-core: pure Rust, no I/O
+             layout tree · view-model nodes (small fixed set) · ONE actions registry
+             keymaps as data · data requests · focus/hints · theme roles · text size
+L1 flynnosd  the API + MCP; the UI is just another client of TRON, like Claude
+L0 kernel    TRON · DISC
+```
+
+- **The core describes, the shells draw.**
+  - `flynnos-ui-core` follows the Crux / Elm pattern: event → update → view-model.
+  - We test `crux_core` first and adopt it if it fits, otherwise build our own on the same pattern.
+  - The view vocabulary stays small, to avoid a "god protocol": list, table, detail, form, tree, graph, chart, media, text, status, palette, overlay.
+- **One actions registry drives everything:**
+  - the vim keys and modes;
+  - `f` link hints, computed in the core so every shell gets them;
+  - the `:` / Cmd-K palette, which shows each action's key;
+  - which-key popups;
+  - the key-help footer;
+  - GEM pages: every action carries a page id.
+
+  Defining an action once gives all of them.
+- **Lenses are plugins of the UI.** Each lens registers its screens, actions and keys. Installing the tickets plugin brings the tickets lens; leaving it out leaves no trace.
+- **The UI never writes on its own.** Every change goes through TRON like any other client, with the same previews, receipts and provenance.
+
+## 3. Stack (recommendation, to confirm by prototype)
+
+- **Screens are written once, with ratatui.** It is the main Rust terminal-UI library (0.30 is modular, and widgets build on `ratatui-core`).
+- **The Mac shell is a native GPU window that draws ratatui's grid,** plus:
+  - a media layer for images, PDF pages and video frames, drawn as real GPU images on the grid, with zoom;
+  - tachyonfx for subtle motion;
+  - optional shader effects (a CRT look as a toggle).
+
+  This avoids the limits of real terminals and gives exact control over fonts and text size.
+- **The same screen code runs in two other shells:**
+  - in Ghostty over SSH, which supports kitty's image protocol, so images still work;
+  - in a browser via ratzilla (WASM), for the LAN web view.
+
+  That makes one codebase for three of the four views.
+- **iPhone (later):** a thin Crux-style Swift shell over the same core, or the LAN web view first. The phone gets its own small layouts (quick capture, today) from the same core.
+- **Fallback if the grid feels limiting:** GPUI (Zed's engine) plus gpui-kit. We'll do one short side-by-side comparison before committing.
+- **Licences:** avoid AGPL and GPL in the product (for example tdf, the Rust PDF viewer, is AGPL, so we learn from it but don't build it in).
+
+## 4. Look: three directions (theme modules)
+
+The core has a fixed set of **colour roles**: backgrounds, lines, text levels, accents, states, and provenance tags. Every shell reads roles, never raw colours.
+
+A **theme is a module.** It is a file with:
+- the palette, with 16- and 256-colour fallbacks;
+- borders and spacing;
+- fonts;
+- motifs;
+- motion (as data).
+
+Importers turn existing palettes into themes (Catppuccin, Tokyo Night and others). User overrides sit on top. Themes switch live, and a CI check tests contrast.
+
+**Text size is global, outside every theme.** ⌘+ / ⌘- changes it, it is remembered per screen, and every theme honours it. Contrast is checked with APCA, a contrast method that works for dark themes: body text must reach Lc 75 or more, with a high-legibility variant.
+
+| | A. FIELD KIT (recommended default) | B. AMBER BBS | C. NEON TILING |
+|---|---|---|---|
+| Idea | plotnode.io carried into the terminal | a 1992 BBS on an amber screen | r/unixporn tiling setup |
+| Background | `#07090C`, panes `#0B1015` | `#0D0A06` | `#0C0C14` |
+| Text | `#E8E4D8` / `#CFCABC` | `#F2C46B` | plotnode light |
+| Accents | cyan `#39E6F0`, amber `#FFC247`, danger `#FF4D4D` | amber `#FFB000` (green P1 sibling) | plotnode cyan and amber |
+| Lines | 1-cell graphite hairlines, i3 gaps, borders only when more than one pane | double-line frames, `░▒▓` banners | rounded panes, wide gaps, pill status bar |
+| Motifs | cyan viewfinder corners on the focused pane, `●` `·` `→`, faint grid; scanlines off | ANSI boot art, `[1]` hotkeys, optional scanlines | Nerd Font icons |
+| Font | IBM Plex Mono (Chakra Petch for titles in the Mac shell) | IBM Plex Mono or a VGA-style font | any Nerd Font |
+
+Sketch of the default (Field Kit), main screen:
+```
+ ⌜FLYNNOS⌝                          ● 3 OPEN · 1 BLOCKED                    12:04 MST
+
+  ┌─ TICKETS · 14 ─────────────┐   ⌜─ FT-142 ───────────────────────────────────────⌝
+  │ ● FT-142 modular ui core → │   │ MODULAR UI CORE: PROVIDER + VIEWS             │
+  │   FT-139 man pages 2027    │   │ ──────────────────────────────────────────────│
+  │   FT-137 theme module spec │   │ STATE in progress   HOLDER claude   PROJ flynnos│
+  │ ▲ FT-131 kitty image view  │   │                                               │
+  │   FT-128 link-hint layer   │   │ Core holds state; each view renders it.        │
+  │                            │   │ FLOW  core ──→ lens ──┬──→ mac                │
+  │                            │   │                       ├──→ iphone             │
+  │                            │   │                       └──→ web                │
+  │                            │   │ ATTACHED [a] wiring.pdf [b] bench.jpg  o open  │
+  └────────────────────────────┘   ⌞───────────────────────────────────────────────⌟
+  NORMAL │ tickets › FT-142                              ▲1  ⚠0  ◐ claude: idle  100%
+  j/k move · ⏎ open · f hint · o open file · ⌘K command · space leader · ? help
+```
+
+**Motion and feedback:**
+- effects last 150 ms or less, with an off / subtle / full switch;
+- toasts are also saved to a `:messages` log;
+- a vim-style status line, with a separate key-help footer;
+- focus is never shown by colour alone.
+
+## 5. Keyboard model
+
+- **Modes:** normal, insert and command (`:`).
+- **`space` is the leader key,** and a which-key popup shows what you can press next.
+- **Hints:** `f` labels every link, item and pane with a letter, and `F` opens the target in a new pane.
+- **Files:** `o` opens the attachment or file under the cursor in the media pane; `q` or `Esc` closes it. Inside the pane, `j`/`k` move and `+`/`-` zoom. PDFs page with `J`/`K`.
+- **Panes:** `ctrl-w` plus h/j/k/l moves between panes; `z` makes a pane full-screen and back. Layouts are saved and named.
+- **Palette:** `⌘K` or `:` searches every action, page and record.
+
+## 6. GEM: man pages for 2027
+
+GEM stands for Guide, Examples, Manual. Joshua can rename it; `man` stays as an alias.
+- **Every command, MCP tool, query, kind, rule, connector and lens ships its own pages.**
+  - People write only the name, an ELI5 line, the examples and the "why".
+  - Everything else is generated from the code and schemas: keys, fields, rules, errors with fixes, links and backlinks, an in-page changelog, and a "verified at commit" footer.
+- **Sections keep man's numbering, re-cut for FlynnOS:**
+  1. commands
+  2. MCP tools
+  3. queries
+  4. connectors
+  5. kinds and formats
+  6. tutorials
+  7. concepts
+  8. how-tos
+  9. rules
+- **Examples come first** and are runnable: `r` does a dry run first.
+- **A CI check keeps the pages true:**
+  - no item may be missing a page;
+  - generated parts must match the code;
+  - examples run against a test ledger;
+  - the MCP tool descriptions are generated from the pages, so Claude and Joshua read the same truth.
+- **In the UI:**
+  - `?` shows the keys you can press now;
+  - `??` opens this screen's page;
+  - `K` opens the page for whatever is focused;
+  - search works offline (tantivy).
+- **Claude reads the same pages** over MCP at `gem://plugin/section/name`, with a ~150-token card view and a generated index.
+- **SCAN, "explain this", works on any screen or record:**
+  - the first layer is offline and built from data: which page applies, which rules passed, who changed it and why, and its history;
+  - an optional layer has Claude retell it in plain words, citing its sources.
+- **Packs:** each plugin ships its own GEM pack, so installing a plugin adds its pages and removing it takes them away.
+
+## 7. Build order (UI)
+
+1. **U-0, the UI core:** `flynnos-ui-core` with layout, view-model nodes, the actions registry and keymaps, theme roles and text size. Includes a timeboxed spike on `crux_core`.
+2. **U-1, Mac shell prototype:** one lens, the ticket list and detail.
+   - Prove `f` hints, the `:` palette, which-key, opening an image and a PDF page inline, text size, and the Field Kit theme.
+   - Run the same lens in Ghostty over SSH and in a browser.
+3. **U-2, theme modules:** the three directions plus importers and the contrast check.
+4. **U-3, GEM:** the page format and generator, the CI check, the MCP resources, and the `?`/`K` pager.
+5. **Later:** the LAN web view, which needs sign-in first (F-007, F-015); then iPhone quick capture.
+
+## 8. Open questions for Joshua
+See the reply for the yes/no round. More will follow as he adds concrete wants.
