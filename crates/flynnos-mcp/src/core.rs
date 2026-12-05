@@ -1,0 +1,439 @@
+//! The server core: tool dispatch over an `ItemStore`, independent of the
+//! transport so it can be tested without a client.
+
+use crate::result::{self, error, read_ok};
+use crate::tools::{self, ToolDef};
+use crate::validate::{self, ArgError};
+use flynnos_items::canon::hash_value;
+use flynnos_items::model::{Actor, HistEntry, ItemState, View};
+use flynnos_items::plan::{fmt_id, parse_id};
+use flynnos_items::store::ItemStore;
+use rmcp::model::CallToolResult;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+pub const DEFAULT_MAX_BYTES: usize = 24_000;
+pub const PLAN_TTL_MS: i64 = 600_000;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub read_only: bool,
+    /// Used when the transport gives no identity (stdio: from flags or env).
+    pub default_actor: Option<Actor>,
+}
+
+/// Who is calling. Self-asserted: from config (stdio) or request headers
+/// (HTTP). There is no authentication of the name yet.
+#[derive(Clone, Debug, Default)]
+pub struct Ident {
+    pub actor: Option<Actor>,
+}
+
+pub struct Core<S: disc::Store> {
+    pub store: ItemStore<S>,
+    pub cfg: Config,
+    pub catalog: Vec<ToolDef>,
+    /// INTERIM write machinery (plans, idempotency index). See `interim.rs`.
+    pub interim: Mutex<crate::interim::Interim>,
+}
+
+pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
+where
+    S::Error: std::fmt::Debug,
+{
+    fmt_id(&**core.store.schema(), v, id)
+}
+
+pub(crate) fn vtok(n: u32) -> String {
+    flynnos_items::engine::version_token(n)
+}
+
+pub(crate) fn title_of(it: &ItemState) -> Value {
+    it.fields.get("title").cloned().unwrap_or(Value::Null)
+}
+
+pub(crate) fn parse_marker(s: &str) -> Option<u64> {
+    s.strip_prefix("m:")?.parse().ok()
+}
+
+fn bytes(v: &Value) -> usize {
+    v.to_string().len()
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    pub fn new(store: ItemStore<S>, cfg: Config) -> Self {
+        let interim = crate::interim::Interim::rebuild(&store);
+        Core {
+            store,
+            cfg,
+            catalog: tools::catalog(),
+            interim: Mutex::new(interim),
+        }
+    }
+
+    pub fn instructions(&self) -> String {
+        "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. Errors carry legal_next.".into()
+    }
+
+    /// Dispatch one tool call. `args` is the raw arguments object.
+    pub fn call(
+        &self,
+        name: &str,
+        args: Option<Map<String, Value>>,
+        who: &Ident,
+    ) -> CallToolResult {
+        let Some(def) = self.catalog.iter().find(|t| t.name == name) else {
+            let names: Vec<&str> = self.catalog.iter().map(|t| t.name).collect();
+            return error(
+                "invalid_argument",
+                format!("unknown tool {name}; tools: {}", names.join(", ")),
+                json!({}),
+                &[],
+            );
+        };
+        let args = Value::Object(args.unwrap_or_default());
+        let mut errs = Vec::new();
+        validate::check(&def.schema, &args, "", &mut errs);
+        if !errs.is_empty() {
+            return arg_refused(def, &errs);
+        }
+        match name {
+            "brief" => self.brief(&args),
+            "find" => self.find(&args),
+            "get" => self.get(&args),
+            "history" => self.history(&args),
+            "plan" => self.plan(&args, who),
+            "apply" => self.apply(&args, who),
+            "claim" => self.claim(&args, who),
+            "release" => self.release(&args, who),
+            "comment" => self.comment(&args, who),
+            _ => error("internal_error", "tool has no handler", json!({}), &[]),
+        }
+    }
+
+    /// Parse an id argument, reporting its pointer.
+    pub(crate) fn id_arg(&self, v: &Value, path: &str) -> Result<u64, ArgError> {
+        let s = v.as_str().unwrap_or("");
+        parse_id(&**self.store.schema(), s).map_err(|m| ArgError {
+            argument: path.into(),
+            code: "invalid_argument",
+            message: m,
+        })
+    }
+
+    pub(crate) fn max_bytes(args: &Value) -> usize {
+        args.get("max_bytes")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_MAX_BYTES)
+    }
+
+    // ------------------------------------------------------------ items as JSON
+
+    fn want(fields: &Option<Vec<String>>, f: &str) -> bool {
+        fields.as_ref().is_none_or(|l| l.iter().any(|x| x == f))
+    }
+
+    /// The fields object of an item, limited to `sel` (or the summary fields).
+    fn field_obj(&self, it: &ItemState, sel: &Option<Vec<String>>, all_default: bool) -> Value {
+        let mut m = Map::new();
+        match sel {
+            Some(l) => {
+                for f in l {
+                    if let Some(v) = it.fields.get(f) {
+                        m.insert(f.clone(), v.clone());
+                    }
+                }
+            }
+            None if all_default => m = it.fields.clone(),
+            None => {
+                for f in self.store.schema().summary_fields() {
+                    if let Some(v) = it.fields.get(*f) {
+                        m.insert((*f).to_owned(), v.clone());
+                    }
+                }
+            }
+        }
+        Value::Object(m)
+    }
+
+    fn claim_json(&self, v: &View, id: u64, now: i64) -> Value {
+        match v.live_claim(id, now) {
+            Some(c) => {
+                json!({"id": format!("cl-{}", c.no), "holder": c.holder.agent, "session": c.holder.session,
+                "expires_in_s": ((c.expires_ms - now).max(0) / 1000), "generation": v.item_gen.get(&id), "note": c.note})
+            }
+            None => Value::Null,
+        }
+    }
+
+    fn who_json(m: &flynnos_items::model::Meta) -> Value {
+        json!({"agent": m.agent, "session": m.session, "t": m.t})
+    }
+
+    /// One item in a view. `sel` limits fields.
+    pub(crate) fn item_json(
+        &self,
+        v: &View,
+        it: &ItemState,
+        view: &str,
+        sel: &Option<Vec<String>>,
+        now: i64,
+    ) -> Value {
+        let id = id_str(self, v, it.id);
+        let mut o = Map::new();
+        o.insert("id".into(), json!(id));
+        o.insert("kind".into(), json!(it.kind));
+        o.insert("v".into(), json!(vtok(it.version)));
+        if it.voided {
+            o.insert("voided".into(), json!(true));
+        }
+        if view == "history" {
+            let n = 20;
+            let h: Vec<Value> = it
+                .history
+                .iter()
+                .rev()
+                .take(n)
+                .map(|h| self.hist_json_pub(v, it.id, h))
+                .collect();
+            o.insert("history".into(), json!(h));
+            if it.history.len() > n {
+                o.insert("history_omitted".into(), json!(it.history.len() - n));
+                o.insert(
+                    "history_more".into(),
+                    json!({"tool": "history", "arguments": {"id": id}}),
+                );
+            }
+            return Value::Object(o);
+        }
+        o.insert("fields".into(), self.field_obj(it, sel, view == "full"));
+        if view == "summary" {
+            if Self::want(sel, "state") || sel.is_none() {
+                o.insert(
+                    "state".into(),
+                    json!(if it.closed.is_some() {
+                        "closed"
+                    } else {
+                        "open"
+                    }),
+                );
+            }
+            if let Some(p) = it.parent {
+                o.insert("parent".into(), json!(id_str(self, v, p)));
+            }
+            if let Some(c) = v.live_claim(it.id, now) {
+                o.insert("held_by".into(), json!(c.holder.agent));
+            }
+            return Value::Object(o);
+        }
+        // work and full
+        o.insert(
+            "state".into(),
+            json!(if it.closed.is_some() {
+                "closed"
+            } else {
+                "open"
+            }),
+        );
+        if let Some(c) = &it.closed {
+            o.insert(
+                "closed".into(),
+                json!({"resolution": c.resolution, "by": c.agent, "t": c.t}),
+            );
+        }
+        o.insert(
+            "parent".into(),
+            it.parent
+                .map(|p| json!(id_str(self, v, p)))
+                .unwrap_or(Value::Null),
+        );
+        o.insert(
+            "links".into(),
+            it.links
+                .iter()
+                .map(|l| json!({"type": l.ty, "to": id_str(self, v, l.to)}))
+                .collect(),
+        );
+        let inbound: Vec<Value> = v
+            .inbound
+            .get(&it.id)
+            .map(|s| {
+                s.iter()
+                    .map(|(t, f)| json!({"type": t, "from": id_str(self, v, *f)}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        o.insert("linked_from".into(), json!(inbound));
+        o.insert("claim".into(), self.claim_json(v, it.id, now));
+        let kids: Vec<Value> = v.children.get(&it.id).map(|s| s.iter().filter_map(|c| v.items.get(c)).filter(|c| !c.voided).map(|c| json!({"id": id_str(self, v, c.id), "v": vtok(c.version), "title": title_of(c), "state": if c.closed.is_some() {"closed"} else {"open"}})).collect()).unwrap_or_default();
+        if !kids.is_empty() || view == "full" {
+            o.insert("children".into(), json!(kids));
+        }
+        let blockers: Vec<String> = v
+            .open_blockers(it.id)
+            .into_iter()
+            .map(|b| id_str(self, v, b))
+            .collect();
+        o.insert("blocked_by".into(), json!(blockers));
+        let cs = v.comments.get(&it.id);
+        o.insert("comments".into(), json!({"count": cs.map(Vec::len).unwrap_or(0),
+            "last": cs.and_then(|c| c.last()).map(|c| json!({"no": c.no, "by": c.meta.agent, "t": c.meta.t, "body": c.body}))}));
+        if view == "full" {
+            o.insert("created".into(), Self::who_json(&it.created));
+            o.insert("updated".into(), Self::who_json(&it.updated));
+        }
+        Value::Object(o)
+    }
+
+    pub(crate) fn hist_json_pub(&self, v: &View, id: u64, h: &HistEntry) -> Value {
+        let mut o = json!({"seq": h.seq, "v": vtok(h.version), "t": h.meta.t, "agent": h.meta.agent, "session": h.meta.session,
+            "op": h.ev.name(), "changed": h.ev.changed(), "receipt": format!("rc-{}", h.meta.rc), "id": id_str(self, v, id)});
+        use flynnos_items::model::Event::*;
+        match &h.ev {
+            Patched { set, unset, before } => {
+                o["to"] = json!(set);
+                o["from"] = json!(before);
+                if !unset.is_empty() {
+                    o["unset"] = json!(unset);
+                }
+            }
+            Moved { from, to } => {
+                o["from"] = from
+                    .map(|p| json!(id_str(self, v, p)))
+                    .unwrap_or(Value::Null);
+                o["to"] = to.map(|p| json!(id_str(self, v, p))).unwrap_or(Value::Null);
+            }
+            Closed { resolution } => o["resolution"] = json!(resolution),
+            LinkAdded { link } | LinkRemoved { link } => {
+                o["link"] = json!({"type": link.ty, "to": id_str(self, v, link.to)})
+            }
+            _ => {}
+        }
+        o
+    }
+
+    // ---------------------------------------------------------------- brief
+
+    fn brief(&self, args: &Value) -> CallToolResult {
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+        let since = match args.get("since").and_then(Value::as_str) {
+            None => None,
+            Some(s) => match parse_marker(s) {
+                Some(n) => Some(n),
+                None => {
+                    return error(
+                        "invalid_argument",
+                        format!("{s:?} is not a marker; markers look like \"m:120\""),
+                        json!({}),
+                        &[ArgError {
+                            argument: "/since".into(),
+                            code: "invalid_argument",
+                            message: "use a marker a brief returned".into(),
+                        }],
+                    );
+                }
+            },
+        };
+        let out = self.store.read(|v, now| {
+            let open = |it: &&ItemState| it.closed.is_none() && !it.voided;
+            let mut by_kind: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+            for it in v.items.values().filter(|i| !i.voided) {
+                let e = by_kind.entry(it.kind.as_str()).or_default();
+                if it.closed.is_some() { e.1 += 1 } else { e.0 += 1 }
+            }
+            let counts: Map<String, Value> = by_kind.into_iter().map(|(k, (o, c))| (k.to_owned(), json!({"open": o, "closed": c}))).collect();
+            // in progress: live claims
+            let mut claims: Vec<Value> = Vec::new();
+            for c in v.claims.values().filter(|c| c.live(now)) {
+                let items: Vec<Value> = c.items.keys().filter(|i| v.live_claim(**i, now).is_some_and(|x| x.no == c.no)).filter_map(|i| v.items.get(i)).map(|it| json!({"id": id_str(self, v, it.id), "title": title_of(it)})).collect();
+                if !items.is_empty() {
+                    claims.push(json!({"claim": format!("cl-{}", c.no), "holder": c.holder.agent, "session": c.holder.session, "expires_in_s": (c.expires_ms - now).max(0) / 1000, "items": items}));
+                }
+            }
+            // blocked
+            let blocked: Vec<Value> = v.items.values().filter(open).filter_map(|it| {
+                let b = v.open_blockers(it.id);
+                (!b.is_empty()).then(|| json!({"id": id_str(self, v, it.id), "title": title_of(it), "blocked_by": b.iter().map(|x| id_str(self, v, *x)).collect::<Vec<_>>()}))
+            }).collect();
+            // suggested next: open, unblocked, unclaimed, no open children
+            let next: Vec<Value> = v.items.values().filter(open)
+                .filter(|it| v.open_blockers(it.id).is_empty() && v.live_claim(it.id, now).is_none())
+                .filter(|it| !v.children.get(&it.id).is_some_and(|c| c.iter().any(|k| v.is_open(*k))))
+                .take(limit).map(|it| json!({"id": id_str(self, v, it.id), "v": vtok(it.version), "title": title_of(it)})).collect();
+            // changes since the marker
+            let marker = v.last_seq;
+            let floor = since.unwrap_or_else(|| marker.saturating_sub(40));
+            let mut ch: Vec<(u64, Value)> = Vec::new();
+            for it in v.items.values() {
+                for h in it.history.iter().filter(|h| h.seq > floor) {
+                    ch.push((h.seq, self.hist_json_pub(v, it.id, h)));
+                }
+            }
+            for list in v.comments.values() {
+                for c in list.iter().filter(|c| c.seq > floor) {
+                    ch.push((c.seq, json!({"seq": c.seq, "op": "comment", "agent": c.meta.agent, "t": c.meta.t, "id": id_str(self, v, c.item), "body": c.body.chars().take(120).collect::<String>()})));
+                }
+            }
+            ch.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+            let total = ch.len();
+            let recent: Vec<Value> = ch.into_iter().take(limit).map(|(_, j)| j).collect();
+            // open questions for the owner come from the schema when it has any; none in the generic layer
+            json!({
+                "marker": format!("m:{marker}"),
+                "model": self.store.schema().describe(),
+                "counts": counts,
+                "in_progress": claims,
+                "blocked": blocked.iter().take(limit).collect::<Vec<_>>(),
+                "blocked_total": blocked.len(),
+                "changes": {"since": since.map(|s| format!("m:{s}")), "total": total, "shown": recent.len(), "recent": recent,
+                    "more": if total > limit { json!({"tool": "history", "arguments": {"since": format!("m:{floor}"), "limit": 50}}) } else { Value::Null }},
+                "next": next
+            })
+        });
+        read_ok(out)
+    }
+}
+
+pub(crate) fn arg_refused(def: &ToolDef, errs: &[ArgError]) -> CallToolResult {
+    let msg = if errs.len() == 1 {
+        errs[0].message.clone()
+    } else {
+        format!(
+            "{} problems with the arguments; nothing was done",
+            errs.len()
+        )
+    };
+    if def.write {
+        result::write_refused(
+            def.name,
+            "invalid_argument",
+            msg,
+            json!({}),
+            json!({"argument": errs[0].argument, "argument_errors": errs.iter().map(|a| json!({"argument": a.argument, "code": a.code, "message": a.message})).collect::<Vec<_>>()}),
+        )
+    } else {
+        error(
+            "invalid_argument",
+            msg,
+            json!({"example": def.description.split("Example").nth(1).map(|s| format!("Example{}", s.split(". ").next().unwrap_or(""))) }),
+            errs,
+        )
+    }
+}
+
+pub(crate) fn qhash(args: &Value, skip: &[&str]) -> String {
+    let mut m = args.as_object().cloned().unwrap_or_default();
+    for k in skip {
+        m.remove(*k);
+    }
+    hash_value(&Value::Object(m))[..8].to_owned()
+}
+
+pub(crate) fn size_of(v: &Value) -> usize {
+    bytes(v)
+}
