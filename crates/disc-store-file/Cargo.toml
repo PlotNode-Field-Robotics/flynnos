@@ -9,3 +9,6 @@ license.workspace = true
 
 [dependencies]
 disc = { path = "../disc" }
+
+[dev-dependencies]
+disc-sha256 = { path = "../disc-sha256" }

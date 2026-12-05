@@ -18,6 +18,7 @@ name = "disc-store-file"
 version = "0.1.0"
 dependencies = [
  "disc",
+ "disc-sha256",
 ]
 
 [[package]]
