@@ -101,3 +101,17 @@ Commit timestamps don't matter to Joshua (relaxes the old "commits in UTC" rule)
    - Property tests cover the rules layer.
    - Verus on DISC append comes later.
    - Everything else gets normal tests.
+
+## F-015 (2026-12-05): kernel answers (kernel.md open questions)
+1. Only the owner holds USER RIGHTS. An agent's cancel is an ordinary close that rules can refuse.
+2. The owner's cancel beats any agent's claim and needs no version.
+3. Cancelling an epic leaves its open children open and lists them by default, with an option to close them too in the same action.
+4. Commenting is a third always-works right.
+5. **No protected fact fields.** Agents do ~99% of the work and may change any field, as a person would. When an agent changes a field the owner last set, the write must carry a short reason, recorded with the change as a comment-like note. Provenance is still recorded on every field and shown in history. It informs; it never blocks.
+6. **Owner proof is a signature from an owner key, never self-asserted:**
+   - on the Mac: a Touch ID press, with a Secure Enclave key (the main path for now);
+   - later on the iPhone: Face ID / passkey;
+   - later on the S.A.W.: a physical, lit button.
+   MCP can never stamp owner level without that proof. Claude's SSH access to the home network is a FlynnOS feature (policy-gated, audited), not a way around owner proof.
+7. A new rule only stops new breakage; it never freezes old records or re-judges history.
+8. **Logging and audit underneath everything.** The DISC ledger is the audit trail for every change: who, when, provenance, reason. Operational logging (structured, levelled, rotated, home-zone timestamps) covers the service, plugins and connectors for debugging. An audit query tool answers "who changed what, when and why".
