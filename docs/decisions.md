@@ -89,3 +89,15 @@ Someone else running FlynnOS changes one setting.
 Internally the ledger keeps exact instants (UTC timestamps), so changing the setting never rewrites history. Dates are shown and calculated in the home zone.
 
 Commit timestamps don't matter to Joshua (relaxes the old "commits in UTC" rule). Commits stay under his name.
+
+## F-014 (2026-12-05): build the kernel now, proofs for the kernel only
+1. **The kernel becomes its own wave (K), built now next to links,** so every plugin writes through it. It has four parts:
+   - `flynnos-tron`: the only writer, with one commit path. It hosts the shared mws-engine and the DISC journal.
+   - The plain-Rust rules layer (SARK/LASER). Plugins add rules, and rules can only tighten.
+   - USER RIGHTS: cancel and export always work, and no rule may block them.
+   - Provenance stamped on every write: outside < AI guess < research < document < Joshua.
+2. **Proofs cover the kernel only:**
+   - Kani runs nightly on DISC and TRON's commit path.
+   - Property tests cover the rules layer.
+   - Verus on DISC append comes later.
+   - Everything else gets normal tests.
