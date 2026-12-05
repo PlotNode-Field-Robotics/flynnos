@@ -146,6 +146,9 @@ pub enum OverlayVm {
     Help { entries: Vec<WhichKeyEntry> },
     /// ⌘`: the pop-up terminal (a placeholder until the ARCADE shell lands).
     Terminal { message: String },
+    /// A lens overlay (viewer, editor, question panel); the lens draws its
+    /// content later, the core only knows it is open.
+    Lens { name: String },
 }
 
 /// Everything a shell needs for one frame.

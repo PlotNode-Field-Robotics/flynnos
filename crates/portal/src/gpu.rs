@@ -6,7 +6,7 @@ use flynnos_ui_tui::RenderInfo;
 use ratatui_core::buffer::Buffer;
 use ratatui_core::style::{Color, Modifier};
 
-use crate::glyphs::{ATLAS_SIZE, Glyphs, procedural};
+use crate::glyphs::{ATLAS_SIZE, Glyphs, is_box, procedural};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -52,6 +52,20 @@ fn rgba(c: Color, fallback: [u8; 3], alpha: f32) -> [f32; 4] {
     ]
 }
 
+/// The background of the cell at (x + dx, y + dy); outside the buffer, or
+/// unset, it is the clear colour.
+fn bg_at(buf: &Buffer, x: u16, y: u16, dx: i32, dy: i32, clear: Color) -> Color {
+    let nx = i32::from(x) + dx;
+    let ny = i32::from(y) + dy;
+    let (Ok(nx), Ok(ny)) = (u16::try_from(nx), u16::try_from(ny)) else {
+        return clear;
+    };
+    match buf.cell((nx, ny)) {
+        Some(c) if c.bg != Color::Reset => c.bg,
+        _ => clear,
+    }
+}
+
 /// Builds the quads for `buf`, placed at `origin` (pixels) with the
 /// glyphs' cell size. Colours are sRGB values blended in sRGB space, as a
 /// browser does, so the window matches the mockups.
@@ -74,21 +88,53 @@ pub fn build_frame(
     let mut glyph_quads = Vec::new();
     let area = buf.area;
     let glow_radius = (cell.h * 0.9).round();
+    let clear_color = Color::Rgb(clear[0], clear[1], clear[2]);
+    let norm = |c: Color| if c == Color::Reset { clear_color } else { c };
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             let Some(c) = buf.cell((x, y)) else { continue };
             let px = origin[0] + f32::from(x) * cell.w;
             let py = origin[1] + f32::from(y) * cell.h;
-            let bg = rgba(c.bg, clear, 1.0);
-            if c.bg != Color::Reset && c.bg != Color::Rgb(clear[0], clear[1], clear[2]) {
+            let first = c.symbol().chars().next();
+            let own = norm(c.bg);
+            if first.is_some_and(is_box) {
+                // A border cell: the line runs through its middle, so only
+                // the quarters on the inside of the line take the cell's
+                // fill; the outer quarters take the neighbour's colour. This
+                // keeps a pane's fill from showing as a half-cell band
+                // outside its border.
+                let (hx, hy) = ((cell.w / 2.0).floor(), (cell.h / 2.0).floor());
+                for (dx, dy) in [(-1i32, -1i32), (1, -1), (-1, 1), (1, 1)] {
+                    let h = bg_at(buf, x, y, dx, 0, clear_color);
+                    let v = bg_at(buf, x, y, 0, dy, clear_color);
+                    let colour = if v != own {
+                        v
+                    } else if h != own {
+                        h
+                    } else {
+                        own
+                    };
+                    if colour == clear_color {
+                        continue;
+                    }
+                    let (qx, qw) = if dx < 0 { (0.0, hx) } else { (hx, cell.w - hx) };
+                    let (qy, qh) = if dy < 0 { (0.0, hy) } else { (hy, cell.h - hy) };
+                    solids.push(Quad {
+                        rect: [px + qx, py + qy, qw, qh],
+                        uv: [0.0; 4],
+                        color: rgba(colour, clear, 1.0),
+                        params: [KIND_SOLID, 0.0, 0.0, 0.0],
+                    });
+                }
+            } else if own != clear_color {
                 solids.push(Quad {
                     rect: [px, py, cell.w, cell.h],
                     uv: [0.0; 4],
-                    color: bg,
+                    color: rgba(own, clear, 1.0),
                     params: [KIND_SOLID, 0.0, 0.0, 0.0],
                 });
             }
-            let Some(ch) = c.symbol().chars().next() else {
+            let Some(ch) = first else {
                 continue;
             };
             if ch == ' ' {
@@ -108,7 +154,7 @@ pub fn build_frame(
                     params: [KIND_GLOW, r, 0.0, 0.0],
                 });
             }
-            if let Some(rects) = procedural(ch, cell.w, cell.h) {
+            if let Some(rects) = procedural(ch, &cell) {
                 for r in rects {
                     lines.push(Quad {
                         rect: [px + r[0], py + r[1], r[2], r[3]],
@@ -400,5 +446,63 @@ impl Renderer {
         pass.draw(0..6, frame.glow_start..frame.glyph_start);
         pass.set_pipeline(&self.alpha);
         pass.draw(0..6, frame.glyph_start..n as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui_core::layout::Rect;
+
+    /// A bordered pane over the window background: no pane-coloured fill
+    /// may reach outside the centre of its border lines.
+    #[test]
+    fn pane_fill_stops_at_the_border_line() {
+        let theme = Theme::field_kit();
+        let pane = theme.color(Role::Pane);
+        let pane_c = Color::Rgb(pane.0, pane.1, pane.2);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 7, 5));
+        let rows = [" ┌───┐ ", " │   │ ", " │   │ ", " └───┘ ", "       "];
+        for (y, row) in rows.iter().enumerate() {
+            for (x, ch) in row.chars().enumerate() {
+                let c = buf.cell_mut((x as u16, y as u16)).unwrap();
+                c.set_char(ch);
+                if (1..=5).contains(&x) && y <= 3 {
+                    c.set_bg(pane_c);
+                }
+            }
+        }
+        let mut glyphs = Glyphs::new(20.0);
+        let frame = build_frame(
+            &buf,
+            &RenderInfo::default(),
+            &theme,
+            Role::Bg,
+            &mut glyphs,
+            [0.0, 0.0],
+        );
+        let cell = glyphs.cell;
+        let (hx, hy) = ((cell.w / 2.0).floor(), (cell.h / 2.0).floor());
+        let want = rgba(pane_c, [0, 0, 0], 1.0);
+        let fills: Vec<_> = frame.quads[..frame.glow_start as usize]
+            .iter()
+            .filter(|q| q.color == want)
+            .collect();
+        assert!(!fills.is_empty());
+        let (left, right) = (cell.w + hx, 5.0 * cell.w + hx);
+        let (top, bottom) = (hy, 3.0 * cell.h + hy);
+        for q in fills {
+            let [x, y, w, h] = q.rect;
+            assert!(
+                x >= left && x + w <= right,
+                "x {x}..{} outside {left}..{right}",
+                x + w
+            );
+            assert!(
+                y >= top && y + h <= bottom,
+                "y {y}..{} outside {top}..{bottom}",
+                y + h
+            );
+        }
     }
 }

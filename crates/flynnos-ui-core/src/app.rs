@@ -2,7 +2,9 @@
 //! event -> update -> view-model). Pure: time, sizes and status arrive as
 //! events; the only effect out is a request to quit.
 
-use crate::actions::{Action, ActionId, KeyMatch, Keymap, Registry, RegistryError};
+use crate::actions::{
+    Action, ActionId, FooterHint, KeyMatch, Keymap, PaletteEntry, Registry, RegistryError, Scope,
+};
 use crate::hints::{self, Hint, HintTarget};
 use crate::keys::{Key, KeyPress, KeySeq, Mods};
 use crate::layout::{self, Direction, Layout, PanelId, Rect};
@@ -22,6 +24,8 @@ pub const TAGLINE: &str = "ENTER THE GRID";
 pub const BOOT_MIN_MS: u64 = 1800;
 /// Below this width the main view stacks its panels.
 pub const WIDE_MIN_COLS: u16 = 100;
+/// Lens ids the core keeps for itself.
+pub const RESERVED_LENS_IDS: [&str; 1] = ["ui"];
 
 /// Input to `update`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +102,6 @@ impl Screen {
 /// The UI state.
 pub struct Model {
     registry: Registry,
-    keymap: Keymap,
     lenses: Vec<Box<dyn Lens>>,
     screens: Vec<ScreenSpec>,
     screen: Screen,
@@ -116,6 +119,8 @@ pub struct Model {
     hint_typed: String,
     help_open: bool,
     terminal_open: bool,
+    /// Lens overlays (viewer, editor, question), innermost last.
+    overlays: Vec<String>,
     boot_checks: Vec<BootCheck>,
     boot_done_at: Option<u64>,
     elapsed_ms: u64,
@@ -125,7 +130,8 @@ pub struct Model {
     toast: Option<String>,
 }
 
-/// The core's own actions, in status-bar order.
+/// The core's own actions (all global), in status-bar order. The key map
+/// follows F-022: `?` lists the keys, `K` opens the GEM page.
 fn core_actions() -> Vec<Action> {
     vec![
         Action::new("ui.palette.open", "Command palette")
@@ -151,9 +157,12 @@ fn core_actions() -> Vec<Action> {
         Action::new("ui.widgets", "Widgets")
             .key("w")
             .footer("widgets (none on)"),
-        Action::new("ui.help", "Keys you can press now (GEM)")
-            .key("?")
+        Action::new("ui.gem", "GEM page for what is focused")
+            .key("K")
             .footer("GEM"),
+        Action::new("ui.help", "Keys you can press now")
+            .key("?")
+            .pinned("keys"),
         Action::new("ui.focus.system", "Focus System · ARCADE").key("s"),
         Action::new("ui.focus.claude", "Focus Claude · Live").key("space c"),
         Action::new("ui.focus.left", "Focus the pane to the left").key("ctrl-w h"),
@@ -181,6 +190,14 @@ impl Default for Model {
     }
 }
 
+/// A lens id is a plain name: not empty, no dots, not reserved.
+pub fn valid_lens_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains('.')
+        && !id.chars().any(char::is_whitespace)
+        && !RESERVED_LENS_IDS.contains(&id)
+}
+
 impl Model {
     /// A model with the core actions and no lenses, on the load screen.
     pub fn new() -> Self {
@@ -190,10 +207,8 @@ impl Model {
                 unreachable!("core actions are consistent (tested): {e}");
             }
         }
-        let keymap = registry.keymap();
         Model {
             registry,
-            keymap,
             lenses: Vec::new(),
             screens: Vec::new(),
             screen: Screen::Boot,
@@ -211,6 +226,7 @@ impl Model {
             hint_typed: String::new(),
             help_open: false,
             terminal_open: false,
+            overlays: Vec::new(),
             boot_checks: Vec::new(),
             boot_done_at: None,
             elapsed_ms: 0,
@@ -222,13 +238,21 @@ impl Model {
     }
 
     /// Installs a lens: its actions and screens join the one registry.
+    /// Refuses a bad or reserved id, a second lens with the same id, and
+    /// any clash, leaving the model unchanged.
     pub fn install(&mut self, lens: Box<dyn Lens>) -> Result<(), RegistryError> {
+        let id = lens.id();
+        if !valid_lens_id(id) {
+            return Err(RegistryError::BadLensId(id.to_string()));
+        }
+        if self.lenses.iter().any(|l| l.id() == id) {
+            return Err(RegistryError::DuplicateLens(id.to_string()));
+        }
         let mut registry = self.registry.clone();
         let mut screens = self.screens.clone();
-        lens.register(&mut Registrar::new(lens.id(), &mut registry, &mut screens))?;
+        lens.register(&mut Registrar::new(id, &mut registry, &mut screens))?;
         self.registry = registry;
         self.screens = screens;
-        self.keymap = self.registry.keymap();
         self.lenses.push(lens);
         Ok(())
     }
@@ -238,15 +262,40 @@ impl Model {
         self.lenses.retain(|l| l.id() != id);
         self.registry.remove_owner(id);
         self.screens.retain(|s| s.lens != id);
-        self.keymap = self.registry.keymap();
+        let prefix = format!("{id}.");
+        self.overlays.retain(|o| !o.starts_with(&prefix));
     }
 
     pub fn registry(&self) -> &Registry {
         &self.registry
     }
 
-    pub fn keymap(&self) -> &Keymap {
-        &self.keymap
+    /// The active scopes, outermost first: global, the screen, the focused
+    /// panel (main view only), and the innermost open overlay.
+    pub fn scopes(&self) -> Vec<Scope> {
+        let mut chain = vec![Scope::Global, Scope::screen(self.screen.id())];
+        if self.screen == Screen::Main {
+            chain.push(Scope::panel(self.focus.as_str()));
+        }
+        if let Some(o) = self.overlays.last() {
+            chain.push(Scope::overlay(o));
+        }
+        chain
+    }
+
+    /// The keymap for the active scopes.
+    pub fn keymap(&self) -> Keymap {
+        self.registry.keymap_for(&self.scopes())
+    }
+
+    /// The status-bar key hints for the active scopes.
+    pub fn footer(&self) -> Vec<FooterHint> {
+        self.registry.footer_for(&self.scopes())
+    }
+
+    /// The palette rows for a query in the active scopes.
+    pub fn palette(&self, query: &str) -> Vec<PaletteEntry> {
+        self.registry.palette_for(query, &self.scopes())
     }
 
     pub fn screens(&self) -> &[ScreenSpec] {
@@ -269,16 +318,24 @@ impl Model {
         self.screen == Screen::Main
     }
 
+    /// Open lens overlays, innermost last.
+    pub fn overlays(&self) -> &[String] {
+        &self.overlays
+    }
+
     /// The `:messages` log.
     pub fn messages(&self) -> &[String] {
         &self.messages
     }
 
-    /// Rebinds an action from config text, then rebuilds the keymap.
+    /// Rebinds an action from config text.
     pub fn rebind(&mut self, id: &ActionId, keys: &[&str]) -> Result<(), RegistryError> {
-        self.registry.rebind(id, keys)?;
-        self.keymap = self.registry.keymap();
-        Ok(())
+        self.registry.rebind(id, keys)
+    }
+
+    /// Rebinds several actions, all or nothing.
+    pub fn rebind_many(&mut self, changes: &[(ActionId, Vec<&str>)]) -> Result<(), RegistryError> {
+        self.registry.rebind_many(changes)
     }
 
     /// The text size for the current screen, in points.
@@ -298,6 +355,14 @@ impl Model {
             Event::Resize { cols, rows } => {
                 self.cols = cols;
                 self.rows = rows;
+                if self.mode == Mode::Hints {
+                    // Labels follow the panes to their new places.
+                    self.hints = self.compute_hints();
+                    self.hint_typed.clear();
+                    if self.hints.is_empty() {
+                        self.mode = Mode::Normal;
+                    }
+                }
                 Vec::new()
             }
             Event::Tick { elapsed_ms } => {
@@ -347,7 +412,10 @@ impl Model {
     fn key(&mut self, key: KeyPress) -> Vec<Effect> {
         self.toast = None;
         if self.screen == Screen::Boot {
-            // "any key to skip"
+            // Quit works here too; any other key skips ("any key to skip").
+            if self.keymap().feed(&[], key) == KeyMatch::Action("ui.quit".into()) {
+                return vec![Effect::Quit];
+            }
             self.screen = Screen::Main;
             return Vec::new();
         }
@@ -366,7 +434,7 @@ impl Model {
             self.pending.clear();
             return Vec::new();
         }
-        match self.keymap.feed(&self.pending, key) {
+        match self.keymap().feed(&self.pending, key) {
             KeyMatch::Action(id) => {
                 self.pending.clear();
                 self.run(&id)
@@ -388,7 +456,10 @@ impl Model {
     }
 
     fn palette_key(&mut self, key: KeyPress) -> Vec<Effect> {
-        let entries = self.registry.palette(&self.palette_query);
+        let entries = self.palette(&self.palette_query);
+        let n = entries.len();
+        let down = |s: usize| if n == 0 { 0 } else { (s + 1) % n };
+        let up = |s: usize| if n == 0 { 0 } else { (s + n - 1) % n };
         match (key.key, key.mods) {
             (Key::Esc, _) => self.mode = Mode::Normal,
             (Key::Char('k'), m) if m == Mods::CMD => self.mode = Mode::Normal,
@@ -399,27 +470,13 @@ impl Model {
                     return self.run(&id);
                 }
             }
-            (Key::Down, _) | (Key::Tab, _) => {
-                if !entries.is_empty() {
-                    self.palette_selected = (self.palette_selected + 1) % entries.len();
-                }
-            }
+            (Key::Down | Key::Tab, _) => self.palette_selected = down(self.palette_selected),
             (Key::Char('n'), m) if m == Mods::CTRL => {
-                if !entries.is_empty() {
-                    self.palette_selected = (self.palette_selected + 1) % entries.len();
-                }
+                self.palette_selected = down(self.palette_selected);
             }
-            (Key::Up, _) | (Key::BackTab, _) => {
-                if !entries.is_empty() {
-                    self.palette_selected =
-                        (self.palette_selected + entries.len() - 1) % entries.len();
-                }
-            }
+            (Key::Up | Key::BackTab, _) => self.palette_selected = up(self.palette_selected),
             (Key::Char('p'), m) if m == Mods::CTRL => {
-                if !entries.is_empty() {
-                    self.palette_selected =
-                        (self.palette_selected + entries.len() - 1) % entries.len();
-                }
+                self.palette_selected = up(self.palette_selected);
             }
             (Key::Backspace, _) => {
                 self.palette_query.pop();
@@ -473,9 +530,12 @@ impl Model {
         }
     }
 
+    /// Moves focus. Zoom follows focus: when a pane is zoomed, the newly
+    /// focused pane is shown zoomed instead (one rule for every way of
+    /// moving focus: panel keys, hints, ctrl-w, tab).
     fn set_focus(&mut self, p: PanelId) {
-        if self.zoomed.is_some_and(|z| z != p) {
-            self.zoomed = None;
+        if self.zoomed.is_some() {
+            self.zoomed = Some(p);
         }
         self.focus = p;
     }
@@ -496,9 +556,24 @@ impl Model {
     }
 
     fn move_focus(&mut self, dir: Direction) {
-        let rects = self.panel_rects();
+        // Geometry of the unzoomed layout, so ctrl-w works while zoomed too.
+        let rects = self.layout_rects();
         if let Some(p) = layout::neighbour(&rects, self.focus, dir) {
             self.set_focus(p);
+        }
+    }
+
+    fn apply_lens(&mut self, outcome: LensOutcome) {
+        match outcome {
+            LensOutcome::Message(m) => self.say(m),
+            LensOutcome::OpenOverlay(o) => {
+                self.pending.clear();
+                self.overlays.push(o);
+            }
+            LensOutcome::CloseOverlay => {
+                self.overlays.pop();
+            }
+            LensOutcome::None => {}
         }
     }
 
@@ -520,9 +595,7 @@ impl Model {
                     self.mode = Mode::Hints;
                 }
             }
-            "ui.terminal" => {
-                self.terminal_open = !self.terminal_open;
-            }
+            "ui.terminal" => self.terminal_open = !self.terminal_open,
             "ui.focus.logs" => self.set_focus(PanelId::LOGS),
             "ui.focus.tickets" => self.set_focus(PanelId::TICKETS),
             "ui.focus.system" => self.set_focus(PanelId::SYSTEM),
@@ -533,6 +606,7 @@ impl Model {
             "ui.focus.down" => self.move_focus(Direction::Down),
             "ui.focus.next" => self.cycle_focus(true),
             "ui.focus.prev" => self.cycle_focus(false),
+            // `m` is `z` aimed at Claude · Live.
             "ui.claude.full" => {
                 if self.zoomed == Some(PanelId::CLAUDE) {
                     self.zoomed = None;
@@ -548,6 +622,10 @@ impl Model {
                 };
             }
             "ui.widgets" => self.say("no widgets are on (none by default)"),
+            "ui.gem" => {
+                let page = format!("ui/7/panel.{}", self.focus.as_str());
+                self.say(format!("GEM {page}: the pager arrives with GEM (U-3)"));
+            }
             "ui.help" => self.help_open = !self.help_open,
             "ui.text.bigger" => self.text_size.bigger(screen),
             "ui.text.smaller" => self.text_size.smaller(screen),
@@ -557,6 +635,8 @@ impl Model {
                     self.terminal_open = false;
                 } else if self.help_open {
                     self.help_open = false;
+                } else if !self.overlays.is_empty() {
+                    self.overlays.pop();
                 } else {
                     self.zoomed = None;
                 }
@@ -570,8 +650,7 @@ impl Model {
                     .find(|l| l.id() == owner)
                     .map(|l| l.run(id));
                 match outcome {
-                    Some(LensOutcome::Message(m)) => self.say(m),
-                    Some(LensOutcome::None) => {}
+                    Some(o) => self.apply_lens(o),
                     None => self.say(format!("no action {id}")),
                 }
             }
@@ -590,12 +669,9 @@ impl Model {
         )
     }
 
-    /// The visible panels and their rectangles.
-    pub fn panel_rects(&self) -> Vec<(PanelId, Rect)> {
+    /// The layout's rectangles ignoring zoom.
+    fn layout_rects(&self) -> Vec<(PanelId, Rect)> {
         let area = self.body_area();
-        if let Some(z) = self.zoomed {
-            return vec![(z, area)];
-        }
         if area.width >= WIDE_MIN_COLS - 2 && area.height >= 12 {
             return self.layout.resolve(area);
         }
@@ -604,6 +680,14 @@ impl Model {
             return Layout::stacked().resolve(area);
         }
         vec![(self.focus, area)]
+    }
+
+    /// The visible panels and their rectangles.
+    pub fn panel_rects(&self) -> Vec<(PanelId, Rect)> {
+        match self.zoomed {
+            Some(z) => vec![(z, self.body_area())],
+            None => self.layout_rects(),
+        }
     }
 
     fn compute_hints(&self) -> Vec<Hint> {
@@ -651,13 +735,12 @@ impl Model {
             Screen::Boot => ScreenVm::Boot(self.boot_vm()),
             Screen::Main => ScreenVm::Main(self.main_vm()),
         };
-        let overlay = self.overlay_vm();
         ViewModel {
             cols: self.cols,
             rows: self.rows,
             text_size_pt: self.text_size_pt(),
             screen,
-            overlay,
+            overlay: self.overlay_vm(),
             hints: if self.mode == Mode::Hints {
                 self.hints.clone()
             } else {
@@ -670,12 +753,12 @@ impl Model {
 
     fn boot_vm(&self) -> BootVm {
         let total = self.boot_checks.len();
-        let ok = self
+        let done = self
             .boot_checks
             .iter()
             .filter(|c| c.state != CheckState::Pending)
             .count();
-        let progress = (ok * 100).checked_div(total).unwrap_or(0) as u8;
+        let progress = (done * 100).checked_div(total).unwrap_or(0) as u8;
         BootVm {
             tagline: TAGLINE,
             checks: self.boot_checks.clone(),
@@ -685,17 +768,20 @@ impl Model {
     }
 
     fn main_vm(&self) -> MainVm {
+        let keymap = self.keymap();
         let panels = self
             .panel_rects()
             .into_iter()
             .map(|(p, rect)| {
                 let (title, tag, key_action) = self.panel_meta(p);
+                let id = ActionId::from(key_action);
                 let mut key = self
                     .registry
-                    .get(&ActionId::from(key_action))
-                    .map(|a| format!("[{}]", a.key_label()))
+                    .get(&id)
+                    .and_then(|a| a.keys.iter().find(|k| keymap.get(k) == Some(&id)))
+                    .map(|k| format!("[{k}]"))
                     .unwrap_or_default();
-                if p == PanelId::CLAUDE {
+                if p == PanelId::CLAUDE && !key.is_empty() {
                     key.push_str(" full");
                 }
                 let body = self
@@ -716,7 +802,7 @@ impl Model {
             .collect();
 
         let mut left = vec![
-            Span::bold("┌FLYNNOS┘", Role::Accent),
+            Span::bold("⌜FLYNNOS⌟", Role::Accent),
             Span::new("  INDEX", Role::TextDim),
             Span::new("  • ", Role::Accent),
             Span::new("arcade", Role::Accent),
@@ -735,11 +821,14 @@ impl Model {
             right.push(Span::new(format!("   {}", self.clock), Role::TextSoft));
         }
 
-        let focus_title = self.panel_meta(self.focus).0.to_lowercase();
+        let mut crumb = format!("main › {}", self.panel_meta(self.focus).0.to_lowercase());
+        if let Some(o) = self.overlays.last() {
+            crumb.push_str(&format!(" › {o}"));
+        }
         let status = StatusVm {
             mode: self.mode.label(),
-            breadcrumb: format!("main › {focus_title}"),
-            hints: self.registry.footer(),
+            breadcrumb: crumb,
+            hints: self.footer(),
             right: format!("{}pt", self.text_size_pt()),
         };
         MainVm {
@@ -755,7 +844,7 @@ impl Model {
             return None;
         }
         if self.mode == Mode::Palette {
-            let entries = self.registry.palette(&self.palette_query);
+            let entries = self.palette(&self.palette_query);
             let selected = self.palette_selected.min(entries.len().saturating_sub(1));
             return Some(OverlayVm::Palette {
                 query: self.palette_query.clone(),
@@ -766,7 +855,7 @@ impl Model {
         if !self.pending.is_empty() {
             return Some(OverlayVm::WhichKey {
                 prefix: KeySeq(self.pending.clone()).to_string(),
-                entries: self.keymap.which_key(&self.pending, &self.registry),
+                entries: self.keymap().which_key(&self.pending, &self.registry),
             });
         }
         if self.terminal_open {
@@ -778,8 +867,11 @@ impl Model {
         }
         if self.help_open {
             return Some(OverlayVm::Help {
-                entries: self.keymap.which_key(&[], &self.registry),
+                entries: self.keymap().which_key(&[], &self.registry),
             });
+        }
+        if let Some(o) = self.overlays.last() {
+            return Some(OverlayVm::Lens { name: o.clone() });
         }
         None
     }

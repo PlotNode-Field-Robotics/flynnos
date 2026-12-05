@@ -19,6 +19,10 @@ pub struct ScreenSpec {
 pub enum LensOutcome {
     /// Show a message (also logged in `:messages`).
     Message(String),
+    /// Open one of the lens's overlays (its keys become the innermost scope).
+    OpenOverlay(String),
+    /// Close the innermost overlay.
+    CloseOverlay,
     /// Nothing visible.
     None,
 }

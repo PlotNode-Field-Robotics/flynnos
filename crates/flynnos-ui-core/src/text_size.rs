@@ -1,4 +1,8 @@
 //! Global text size: fixed steps, outside every theme, remembered per screen.
+//!
+//! This keeps the size for the running session only. Saving it between
+//! sessions belongs to `flynnos-config` (F-017: text size lives in
+//! `flynnos.toml`), which will seed and record these values.
 
 use std::collections::BTreeMap;
 

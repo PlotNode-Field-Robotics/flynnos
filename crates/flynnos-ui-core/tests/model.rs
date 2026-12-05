@@ -77,9 +77,9 @@ fn every_action_has_a_gem_page_and_appears_in_the_palette() {
 }
 
 #[test]
-fn footer_hints_match_the_mockup_and_the_keymap() {
+fn footer_hints_match_the_key_map_and_the_keymap() {
     let m = Model::new();
-    let footer = m.registry().footer();
+    let footer = m.footer();
     let shown: Vec<String> = footer
         .iter()
         .map(|h| format!("{} {}", h.keys, h.label))
@@ -94,7 +94,8 @@ fn footer_hints_match_the_mockup_and_the_keymap() {
             "t tickets",
             "m claude live",
             "w widgets (none on)",
-            "? GEM",
+            "K GEM",
+            "? keys",
         ]
     );
     // Each hint's key really runs that action.
@@ -115,14 +116,9 @@ fn rebinding_updates_keymap_palette_and_footer_together() {
         Some(&id)
     );
     assert_eq!(m.keymap().get(&KeySeq::parse("f").unwrap()), None);
-    let entry = m.registry().palette("link hints").remove(0);
+    let entry = m.palette("link hints").remove(0);
     assert_eq!(entry.keys, "space f");
-    let hint = m
-        .registry()
-        .footer()
-        .into_iter()
-        .find(|h| h.id == id)
-        .unwrap();
+    let hint = m.footer().into_iter().find(|h| h.id == id).unwrap();
     assert_eq!(hint.keys, "space f");
     // A clash is refused and changes nothing.
     assert!(m.rebind(&id, &["cmd-k"]).is_err());
@@ -485,4 +481,421 @@ fn owner_and_service_names() {
             ("LOGS", "I/O TOWER"),
         ]
     );
+}
+
+// ---- Key scopes, with the approved ticket keys (F-021 / F-022) ----
+
+use flynnos_ui_core::{Action, Lens, LensOutcome, Registrar, RegistryError, Scope};
+
+/// A lens that registers the approved ticket keys in their scopes. Every
+/// action reports what it did, so tests can see which one a key reached.
+struct TicketKeys;
+
+impl Lens for TicketKeys {
+    fn id(&self) -> &'static str {
+        "tickets"
+    }
+
+    fn register(&self, r: &mut Registrar<'_>) -> Result<(), RegistryError> {
+        let panel = Scope::panel("tickets");
+        let viewer = Scope::overlay("tickets.viewer");
+        let editor = Scope::overlay("tickets.editor");
+        let question = Scope::overlay("tickets.question");
+        r.screen("list", "Tickets");
+        // Panel scope: `s` sorts here (globally it focuses System).
+        r.action(
+            Action::new("tickets.sort", "Sort")
+                .scope(panel.clone())
+                .override_key("s")
+                .footer("sort"),
+        )?;
+        r.action(
+            Action::new("tickets.move.left", "Move card left")
+                .scope(panel.clone())
+                .key("<"),
+        )?;
+        r.action(
+            Action::new("tickets.move.right", "Move card right")
+                .scope(panel.clone())
+                .key(">"),
+        )?;
+        r.action(
+            Action::new("tickets.release", "Release Claude's claim")
+                .scope(panel.clone())
+                .key("R"),
+        )?;
+        r.action(
+            Action::new("tickets.search", "Search")
+                .scope(panel.clone())
+                .key("/"),
+        )?;
+        r.action(
+            Action::new("tickets.jump", "Jump to an ID")
+                .scope(panel.clone())
+                .key("#"),
+        )?;
+        r.action(
+            Action::new("tickets.open", "Open the viewer")
+                .scope(panel.clone())
+                .key("o"),
+        )?;
+        r.action(
+            Action::new("tickets.edit", "Edit")
+                .scope(panel.clone())
+                .key("e"),
+        )?;
+        r.action(
+            Action::new("tickets.ask", "Answer the question")
+                .scope(panel)
+                .key("a"),
+        )?;
+        // Viewer overlay: J/K page (K is GEM elsewhere), esc closes.
+        r.action(
+            Action::new("tickets.viewer.next", "Next page")
+                .scope(viewer.clone())
+                .key("J"),
+        )?;
+        r.action(
+            Action::new("tickets.viewer.prev", "Previous page")
+                .scope(viewer.clone())
+                .override_key("K"),
+        )?;
+        r.action(
+            Action::new("tickets.viewer.close", "Close the viewer")
+                .scope(viewer)
+                .override_key("esc")
+                .footer("close"),
+        )?;
+        // Editor overlay: tab moves between fields.
+        r.action(
+            Action::new("tickets.editor.next", "Next field")
+                .scope(editor.clone())
+                .override_key("tab"),
+        )?;
+        r.action(
+            Action::new("tickets.editor.close", "Close the editor")
+                .scope(editor)
+                .override_key("esc"),
+        )?;
+        // Question panel: 1–8 pick a choice.
+        for n in 1..=8 {
+            r.action(
+                Action::new(&format!("tickets.pick.{n}"), &format!("Pick choice {n}"))
+                    .scope(question.clone())
+                    .key(&n.to_string()),
+            )?;
+        }
+        r.action(
+            Action::new("tickets.question.close", "Close the question")
+                .scope(question)
+                .override_key("esc"),
+        )?;
+        Ok(())
+    }
+
+    fn run(&mut self, action: &flynnos_ui_core::ActionId) -> LensOutcome {
+        match action.as_str() {
+            "tickets.open" => LensOutcome::OpenOverlay("tickets.viewer".into()),
+            "tickets.edit" => LensOutcome::OpenOverlay("tickets.editor".into()),
+            "tickets.ask" => LensOutcome::OpenOverlay("tickets.question".into()),
+            id if id.ends_with(".close") => LensOutcome::CloseOverlay,
+            id => LensOutcome::Message(format!("ran {id}")),
+        }
+    }
+}
+
+fn toast(m: &Model) -> String {
+    m.view().toast.unwrap_or_default()
+}
+
+fn tickets_model() -> Model {
+    let mut m = main_at(200, 50);
+    m.install(Box::new(TicketKeys)).unwrap();
+    m
+}
+
+#[test]
+fn panel_keys_win_only_while_the_panel_has_focus() {
+    let mut m = tickets_model();
+    keys(&mut m, "s");
+    assert_eq!(
+        m.focus(),
+        PanelId::SYSTEM,
+        "outside Tickets, s focuses System"
+    );
+    keys(&mut m, "t");
+    keys(&mut m, "s");
+    assert_eq!(m.focus(), PanelId::TICKETS);
+    assert_eq!(toast(&m), "ran tickets.sort");
+    for (k, id) in [
+        ("<", "tickets.move.left"),
+        (">", "tickets.move.right"),
+        ("R", "tickets.release"),
+        ("/", "tickets.search"),
+        ("#", "tickets.jump"),
+    ] {
+        keys(&mut m, k);
+        assert_eq!(toast(&m), format!("ran {id}"), "{k}");
+    }
+    // Global keys still work from inside the panel.
+    keys(&mut m, "l");
+    assert_eq!(m.focus(), PanelId::LOGS);
+    keys(&mut m, "R");
+    assert!(m.view().toast.is_none(), "R does nothing outside Tickets");
+}
+
+#[test]
+fn viewer_pages_with_j_k_and_k_is_gem_again_once_it_closes() {
+    let mut m = tickets_model();
+    keys(&mut m, "t");
+    keys(&mut m, "o");
+    assert_eq!(m.overlays(), ["tickets.viewer"]);
+    assert!(matches!(m.view().overlay, Some(OverlayVm::Lens { .. })));
+    keys(&mut m, "K");
+    assert_eq!(toast(&m), "ran tickets.viewer.prev");
+    keys(&mut m, "J");
+    assert_eq!(toast(&m), "ran tickets.viewer.next");
+    // The footer shows the viewer's own hint first, and still `? keys`.
+    let footer = m.footer();
+    assert_eq!(footer[0].label, "close");
+    assert!(footer.iter().any(|h| h.keys == "?" && h.label == "keys"));
+    assert!(
+        !footer.iter().any(|h| h.label == "GEM"),
+        "K is the viewer's now"
+    );
+    keys(&mut m, "esc");
+    assert!(m.overlays().is_empty());
+    keys(&mut m, "K");
+    assert!(toast(&m).starts_with("GEM ui/7/panel.tickets"));
+}
+
+#[test]
+fn editor_tab_moves_fields_not_focus() {
+    let mut m = tickets_model();
+    keys(&mut m, "t");
+    keys(&mut m, "e");
+    keys(&mut m, "tab");
+    assert_eq!(m.focus(), PanelId::TICKETS);
+    assert_eq!(toast(&m), "ran tickets.editor.next");
+    keys(&mut m, "esc");
+    keys(&mut m, "tab");
+    assert_eq!(m.focus(), PanelId::LOGS, "tab cycles panes again");
+}
+
+#[test]
+fn question_panel_picks_with_1_to_8() {
+    let mut m = tickets_model();
+    keys(&mut m, "t");
+    keys(&mut m, "a");
+    for n in 1..=8 {
+        keys(&mut m, &n.to_string());
+        assert_eq!(toast(&m), format!("ran tickets.pick.{n}"));
+    }
+    keys(&mut m, "9");
+    assert!(m.view().toast.is_none());
+    keys(&mut m, "esc");
+    assert!(m.overlays().is_empty());
+}
+
+#[test]
+fn help_and_which_key_follow_the_active_scope() {
+    let mut m = tickets_model();
+    keys(&mut m, "t");
+    keys(&mut m, "?");
+    let Some(OverlayVm::Help { entries }) = m.view().overlay else {
+        panic!("help")
+    };
+    let s = entries.iter().find(|e| e.key == KeyPress::ch('s')).unwrap();
+    assert_eq!(s.label, "Sort");
+    assert!(entries.iter().any(|e| e.key == KeyPress::ch('#')));
+    keys(&mut m, "esc");
+    keys(&mut m, "l");
+    keys(&mut m, "?");
+    let Some(OverlayVm::Help { entries }) = m.view().overlay else {
+        panic!("help")
+    };
+    let s = entries.iter().find(|e| e.key == KeyPress::ch('s')).unwrap();
+    assert_eq!(s.label, "Focus System · ARCADE");
+    assert!(!entries.iter().any(|e| e.key == KeyPress::ch('#')));
+}
+
+#[test]
+fn palette_lists_actions_of_the_active_scopes() {
+    let mut m = tickets_model();
+    assert!(
+        !m.palette("sort")
+            .iter()
+            .any(|e| e.id.as_str() == "tickets.sort"),
+        "not while Tickets is unfocused"
+    );
+    keys(&mut m, "t");
+    assert_eq!(m.palette("sort")[0].keys, "s");
+    // The shadowed global action shows no key here.
+    let sys = m
+        .palette("focus system")
+        .into_iter()
+        .find(|e| e.id.as_str() == "ui.focus.system")
+        .unwrap();
+    assert_eq!(sys.keys, "");
+}
+
+#[test]
+fn scoped_clashes_need_an_override() {
+    struct Bad(&'static str, Scope, &'static str);
+    impl Lens for Bad {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+        fn register(&self, r: &mut Registrar<'_>) -> Result<(), RegistryError> {
+            r.action(
+                Action::new(&format!("{}.x", self.0), "x")
+                    .scope(self.1.clone())
+                    .key(self.2),
+            )
+        }
+    }
+    let mut m = tickets_model();
+    // `s` in a panel without override: refused (global s).
+    assert!(
+        m.install(Box::new(Bad("b1", Scope::panel("logs"), "s")))
+            .is_err()
+    );
+    // A global K: refused (ui.gem has it).
+    assert!(m.install(Box::new(Bad("b2", Scope::Global, "K"))).is_err());
+    // A global J: refused, the viewer uses J without an override.
+    assert!(m.install(Box::new(Bad("b3", Scope::Global, "J"))).is_err());
+    // A key in a sibling panel is fine.
+    m.install(Box::new(Bad("b4", Scope::panel("logs"), "<")))
+        .unwrap();
+}
+
+/// `space` is a leader today; whether it becomes "select" is Flynn's call
+/// (pending). Both work as data, without code changes.
+#[test]
+fn space_can_be_leader_or_select() {
+    struct Select(Scope, bool);
+    impl Lens for Select {
+        fn id(&self) -> &'static str {
+            "sel"
+        }
+        fn register(&self, r: &mut Registrar<'_>) -> Result<(), RegistryError> {
+            let a = Action::new("sel.select", "Select").scope(self.0.clone());
+            r.action(if self.1 {
+                a.override_key("space")
+            } else {
+                a.key("space")
+            })
+        }
+    }
+    // Leader (default): space opens which-key.
+    let mut m = tickets_model();
+    keys(&mut m, "space");
+    assert!(matches!(m.view().overlay, Some(OverlayVm::WhichKey { .. })));
+    keys(&mut m, "esc");
+
+    // Select in one panel only: an override there; the leader stays elsewhere.
+    m.install(Box::new(Select(Scope::panel("tickets"), true)))
+        .unwrap();
+    keys(&mut m, "t");
+    keys(&mut m, "space");
+    assert!(m.view().overlay.is_none());
+    keys(&mut m, "l");
+    keys(&mut m, "space");
+    assert!(matches!(m.view().overlay, Some(OverlayVm::WhichKey { .. })));
+    keys(&mut m, "esc");
+    m.uninstall("sel");
+
+    // Select everywhere: move the leader actions off space in one batch,
+    // then space is free for a global select.
+    let mut m = tickets_model();
+    assert!(m.install(Box::new(Select(Scope::Global, false))).is_err());
+    m.rebind_many(&[
+        ("ui.palette.open".into(), vec!["cmd-k", ":"]),
+        ("ui.focus.claude".into(), vec!["g c"]),
+        ("ui.zoom".into(), vec!["z"]),
+    ])
+    .unwrap();
+    m.install(Box::new(Select(Scope::Global, false))).unwrap();
+    keys(&mut m, "space");
+    assert_eq!(m.view().overlay, None);
+    assert!(m.messages().is_empty());
+}
+
+#[test]
+fn lens_ids_are_checked() {
+    struct Named(&'static str);
+    impl Lens for Named {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+        fn register(&self, _: &mut Registrar<'_>) -> Result<(), RegistryError> {
+            Ok(())
+        }
+    }
+    let mut m = Model::new();
+    for bad in ["", "ui", "a.b", "a b"] {
+        assert!(
+            matches!(
+                m.install(Box::new(Named(bad))),
+                Err(RegistryError::BadLensId(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    m.install(Box::new(Named("fine"))).unwrap();
+    assert!(matches!(
+        m.install(Box::new(Named("fine"))),
+        Err(RegistryError::DuplicateLens(_))
+    ));
+}
+
+#[test]
+fn zoom_follows_focus() {
+    let mut m = main_at(200, 50);
+    keys(&mut m, "z");
+    assert_eq!(m.zoomed(), Some(PanelId::CLAUDE));
+    keys(&mut m, "t");
+    assert_eq!(
+        m.zoomed(),
+        Some(PanelId::TICKETS),
+        "panel keys move the zoom"
+    );
+    keys(&mut m, "ctrl-w h");
+    assert_eq!(
+        m.zoomed(),
+        Some(PanelId::CLAUDE),
+        "ctrl-w works while zoomed"
+    );
+    keys(&mut m, "tab");
+    assert_eq!(m.zoomed(), Some(PanelId::TICKETS));
+    keys(&mut m, "m");
+    assert_eq!(m.zoomed(), Some(PanelId::CLAUDE));
+    keys(&mut m, "m");
+    assert_eq!(m.zoomed(), None);
+    keys(&mut m, "t");
+    assert_eq!(m.zoomed(), None, "no zoom, focus alone moves");
+}
+
+#[test]
+fn cmd_q_quits_from_the_load_screen() {
+    let mut m = Model::new();
+    assert_eq!(keys(&mut m, "cmd-q"), vec![Effect::Quit]);
+    assert!(!m.on_main());
+}
+
+#[test]
+fn hints_follow_a_resize() {
+    let mut m = main_at(200, 50);
+    keys(&mut m, "f");
+    m.update(Event::Resize { cols: 80, rows: 24 });
+    let vm = m.view();
+    let rects = m.panel_rects();
+    assert_eq!(vm.hints.len(), rects.len());
+    for h in &vm.hints {
+        let flynnos_ui_core::HintTarget::Panel(p) = h.target else {
+            panic!("panel hint")
+        };
+        let r = rects.iter().find(|(q, _)| *q == p).unwrap().1;
+        assert_eq!((h.x, h.y), (r.x + 1, r.y));
+    }
 }

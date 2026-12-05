@@ -76,7 +76,10 @@ pub struct Upload {
 pub struct CellMetrics {
     pub w: f32,
     pub h: f32,
+    /// Baseline, from the cell top.
     pub baseline: f32,
+    /// Height of capitals above the baseline.
+    pub cap: f32,
 }
 
 pub struct Glyphs {
@@ -119,6 +122,7 @@ impl Glyphs {
                 w: 1.0,
                 h: 1.0,
                 baseline: 1.0,
+                cap: 1.0,
             },
             slots: HashMap::new(),
             shelf_x: 0,
@@ -149,10 +153,16 @@ impl Glyphs {
         // A little extra line height reads better and matches the mockups.
         let h = ((m.ascent + m.descent + m.leading) * 1.18).ceil();
         let pad = ((h - (m.ascent + m.descent)) / 2.0).floor();
+        let cap = if m.cap_height > 0.0 {
+            m.cap_height
+        } else {
+            m.ascent * 0.7
+        };
         self.cell = CellMetrics {
             w: adv.round().max(1.0),
             h: h.max(1.0),
             baseline: (pad + m.ascent).round(),
+            cap: cap.round().max(1.0),
         };
         self.clear();
     }
@@ -171,8 +181,16 @@ impl Glyphs {
         if let Some(s) = self.slots.get(&(ch, bold)) {
             return *s;
         }
+        let was_reset = self.reset;
+        self.reset = false;
         let s = self.rasterise(ch, bold);
-        self.slots.insert((ch, bold), s);
+        let full = self.reset;
+        self.reset |= was_reset;
+        // A full atlas was just cleared: do not remember this miss, the
+        // glyph gets a slot when the frame is built again.
+        if !full {
+            self.slots.insert((ch, bold), s);
+        }
         s
     }
 
@@ -223,6 +241,40 @@ impl Glyphs {
     }
 }
 
+/// The viewfinder corners ⌜ ⌝ ⌞ ⌟ (U+231C–231F): two light strokes set
+/// against the cap height (top corners) or the baseline (bottom corners),
+/// so `⌜FLYNNOS⌟` brackets the capitals exactly.
+fn viewfinder(ch: char, cell: &CellMetrics) -> Option<Vec<[f32; 4]>> {
+    let (left, top) = match ch {
+        '⌜' => (true, true),
+        '⌝' => (false, true),
+        '⌞' => (true, false),
+        '⌟' => (false, false),
+        _ => return None,
+    };
+    let cw = cell.w;
+    let t = (cw / 9.0).round().max(1.0);
+    let cap_top = (cell.baseline - cell.cap).round().max(0.0);
+    let base = cell.baseline.min(cell.h);
+    let inset = (cw * 0.3).round();
+    let arm_h = (cw - inset).max(t);
+    let arm_v = (cell.cap * 0.45).round().max(t);
+    // The corner's x (left edge of the vertical stroke).
+    let x = if left { inset } else { cw - inset - t };
+    let hx = if left { x } else { x + t - arm_h };
+    let (hy, vy) = if top {
+        (cap_top, cap_top)
+    } else {
+        (base - t, base - arm_v)
+    };
+    Some(vec![[hx.max(0.0), hy, arm_h, t], [x, vy, t, arm_v]])
+}
+
+/// Is this a box-drawing character the renderer draws as lines?
+pub fn is_box(ch: char) -> bool {
+    box_arms(ch).is_some()
+}
+
 /// Arms of a box-drawing character: left, right, up, down. 0 none,
 /// 1 light, 2 heavy, 3 double.
 fn box_arms(ch: char) -> Option<[u8; 4]> {
@@ -256,8 +308,12 @@ fn box_arms(ch: char) -> Option<[u8; 4]> {
 
 /// Rectangles (x, y, w, h in pixels, relative to the cell) that draw `ch`,
 /// or `None` when the font should draw it.
-pub fn procedural(ch: char, cw: f32, chh: f32) -> Option<Vec<[f32; 4]>> {
+pub fn procedural(ch: char, cell: &CellMetrics) -> Option<Vec<[f32; 4]>> {
+    let (cw, chh) = (cell.w, cell.h);
     let full = |x0: f32, y0: f32, x1: f32, y1: f32| [x0, y0, x1 - x0, y1 - y0];
+    if let Some(r) = viewfinder(ch, cell) {
+        return Some(r);
+    }
     match ch {
         '█' => return Some(vec![full(0.0, 0.0, cw, chh)]),
         '▀' => return Some(vec![full(0.0, 0.0, cw, (chh / 2.0).round())]),
@@ -372,20 +428,26 @@ mod tests {
     #[test]
     fn box_lines_reach_the_cell_edges() {
         let (cw, ch) = (17.0, 36.0);
+        let cell = CellMetrics {
+            w: cw,
+            h: ch,
+            baseline: 27.0,
+            cap: 19.0,
+        };
         for c in ['─', '━', '═'] {
-            let rects = procedural(c, cw, ch).unwrap();
+            let rects = procedural(c, &cell).unwrap();
             let x0 = rects.iter().map(|r| r[0]).fold(f32::MAX, f32::min);
             let x1 = rects.iter().map(|r| r[0] + r[2]).fold(0.0, f32::max);
             assert_eq!((x0, x1), (0.0, cw), "{c}");
         }
         for c in ['│', '┃', '║'] {
-            let rects = procedural(c, cw, ch).unwrap();
+            let rects = procedural(c, &cell).unwrap();
             let y0 = rects.iter().map(|r| r[1]).fold(f32::MAX, f32::min);
             let y1 = rects.iter().map(|r| r[1] + r[3]).fold(0.0, f32::max);
             assert_eq!((y0, y1), (0.0, ch), "{c}");
         }
-        for c in "┌┐└┘┏┓┗┛╔╗╚╝█▀▄▌▐".chars() {
-            let rects = procedural(c, cw, ch).unwrap();
+        for c in "┌┐└┘┏┓┗┛╔╗╚╝█▀▄▌▐⌜⌝⌞⌟".chars() {
+            let rects = procedural(c, &cell).unwrap();
             assert!(
                 rects.iter().all(|r| r[2] > 0.0 && r[3] > 0.0),
                 "{c}: {rects:?}"
@@ -397,6 +459,50 @@ mod tests {
                 "{c} stays in its cell"
             );
         }
-        assert!(procedural('a', cw, ch).is_none());
+        assert!(procedural('a', &cell).is_none());
+    }
+
+    #[test]
+    fn viewfinder_corners_sit_on_cap_height_and_baseline() {
+        let g = Glyphs::new(28.0);
+        let cell = g.cell;
+        let top = (cell.baseline - cell.cap).round();
+        for (c, left, upper) in [
+            ('⌜', true, true),
+            ('⌝', false, true),
+            ('⌞', true, false),
+            ('⌟', false, false),
+        ] {
+            let rects = procedural(c, &cell).unwrap();
+            assert_eq!(rects.len(), 2, "{c}: two strokes");
+            let y0 = rects.iter().map(|r| r[1]).fold(f32::MAX, f32::min);
+            let y1 = rects.iter().map(|r| r[1] + r[3]).fold(0.0, f32::max);
+            let x0 = rects.iter().map(|r| r[0]).fold(f32::MAX, f32::min);
+            let x1 = rects.iter().map(|r| r[0] + r[2]).fold(0.0, f32::max);
+            if upper {
+                assert_eq!(y0, top, "{c} starts at cap height");
+                assert!(y1 < cell.baseline, "{c} stays above the baseline");
+            } else {
+                assert_eq!(y1, cell.baseline, "{c} ends on the baseline");
+                assert!(y0 > top, "{c} stays below cap height");
+            }
+            // The open side reaches the cell edge towards the text.
+            if left {
+                assert_eq!(x1, cell.w, "{c}");
+                assert!(x0 > 0.0);
+            } else {
+                assert_eq!(x0, 0.0, "{c}");
+                assert!(x1 < cell.w);
+            }
+        }
+        // The real font's capitals line up with the corner: F's top is the
+        // cap height.
+        let mut g = Glyphs::new(28.0);
+        let f = g.slot('F', true).unwrap();
+        let f_top = cell.baseline - f.top as f32;
+        assert!(
+            (f_top - top).abs() <= 1.0,
+            "F top {f_top} vs cap line {top}"
+        );
     }
 }

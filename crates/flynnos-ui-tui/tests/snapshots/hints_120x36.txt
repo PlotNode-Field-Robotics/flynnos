@@ -1,7 +1,7 @@
- ┌FLYNNOS┘  INDEX  • arcade  gridd not connected                                                      Flynn   14:22 MST
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd not connected                                                      Flynn   14:22 MST
 
  ┌a─────────────────────────┐ ┏s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓ ┌d───────────────────────────┐
- │ SYSTEM · ARCADE      [s] │ ┃ CLAUDE · LIVE  LIGHTCYCLE                     [m] full ┃ │ TICKETS                [t] │
+ │ SYSTEM · ARCADE      [s] │ ┃⌜CLAUDE · LIVE  LIGHTCYCLE                     [m] full⌝┃ │ TICKETS                [t] │
  │                          │ ┃                                                        ┃ │                            │
  │                          │ ┃                                                        ┃ │                            │
  │                          │ ┃                                                        ┃ │                            │
@@ -16,7 +16,7 @@
  │                          │ ┃                                                        ┃ │                            │
  │                          │ ┃                                                        ┃ │                            │
  │                          │ ┃                                                        ┃ │                            │
- │ no data · gridd not conn │ ┃                                                        ┃ │                            │
+ │ no data · gridd not conn │ ┃⌞                                                      ⌟┃ │                            │
  │                          │ ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛ └────────────────────────────┘
  │                          │
  │                          │ ┌f──────────────────────────────────────────────────────────────────────────────────────┐
@@ -33,4 +33,4 @@
  │                          │ │                                                                                       │
  └──────────────────────────┘ └───────────────────────────────────────────────────────────────────────────────────────┘
 
- HINTS  main › claude · live   ⌘K command   f hints   ⌘` terminal   l logs   t tickets   m claude live             14pt
+ HINTS  main › claude · live   ⌘K command   f hints   ⌘` terminal   l logs   t tickets   m claude live   ? keys    14pt

@@ -16,6 +16,8 @@
 //! - **Lenses** ([`Lens`]) register their screens, actions and keys; leaving a
 //!   lens out leaves no trace.
 
+#![forbid(unsafe_code)]
+
 pub mod actions;
 pub mod app;
 pub mod hints;
@@ -26,7 +28,9 @@ pub mod text_size;
 pub mod theme;
 pub mod view;
 
-pub use actions::{Action, ActionId, FooterHint, KeyMatch, Keymap, PaletteEntry, Registry};
+pub use actions::{
+    Action, ActionId, FooterHint, KeyMatch, Keymap, PaletteEntry, Registry, RegistryError, Scope,
+};
 pub use app::{Effect, Event, GriddStatus, Mode, Model, OWNER, TAGLINE};
 pub use hints::{Hint, HintTarget};
 pub use keys::{Key, KeyPress, KeySeq, Mods};

@@ -5,15 +5,16 @@ use winit::event::KeyEvent;
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
-/// Maps a pressed key. With ⌘ or ctrl held, the key without modifiers is
-/// used (so ctrl-w is `w`, not a control character).
+/// Maps a pressed key. With ⌘, ctrl or ⌥ held, the key without modifiers
+/// is used (so ctrl-w is `w`, not a control character, and ⌥h is `h`, not
+/// the Mac's `˙`).
 pub fn map(event: &KeyEvent, state: ModifiersState) -> Option<KeyPress> {
     let mods = Mods {
         cmd: state.super_key(),
         ctrl: state.control_key(),
         alt: state.alt_key(),
     };
-    let logical = if mods.cmd || mods.ctrl {
+    let logical = if mods.cmd || mods.ctrl || mods.alt {
         event.key_without_modifiers()
     } else {
         event.logical_key.clone()

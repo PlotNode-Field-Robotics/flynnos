@@ -1,9 +1,9 @@
- ┌FLYNNOS┘  INDEX  • arcade  gridd not connected              Flynn   14:22 MST
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd not connected              Flynn   14:22 MST
 
  ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
- ┃ CLAUDE · LIVE  LIGHTCYCLE                                         [m] full ┃
+ ┃⌜CLAUDE · LIVE  LIGHTCYCLE                                         [m] full⌝┃
  ┃                                                                            ┃
- ┃              no session · the Claude · Live lens comes later               ┃
+ ┃⌞             no session · the Claude · Live lens comes later              ⌟┃
  ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
  ┌────────────────────────────────────────────────────────────────────────────┐
  │ TICKETS                                                                [t] │
@@ -21,4 +21,4 @@
  │                              no log feed yet                               │
  └────────────────────────────────────────────────────────────────────────────┘
 
- NORMAL  main › claude · live   ⌘K command   f hints   ⌘` terminal         14pt
+ NORMAL  main › claude · live   ⌘K command   f hints             ? keys    14pt

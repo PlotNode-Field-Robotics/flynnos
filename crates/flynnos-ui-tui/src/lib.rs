@@ -5,6 +5,8 @@
 //! window) draws the buffer's cells on the GPU, a terminal shell would hand
 //! it to a terminal backend, and tests render into `TestBackend`.
 
+#![forbid(unsafe_code)]
+
 use flynnos_ui_core::view::{Line, OverlayVm, StatusVm, TopBarVm};
 use flynnos_ui_core::{
     Body, BootVm, CheckState, Hint, MainVm, PanelVm, Role, ScreenVm, Span, Theme, ViewModel,
@@ -315,6 +317,16 @@ fn render_panel(p: &PanelVm, theme: &Theme, buf: &mut Buffer) {
     if r.width < 4 || r.height < 3 {
         return;
     }
+    if p.focused && r.width >= 6 && r.height >= 4 {
+        // Viewfinder corners just inside the focused pane (Field Kit motif).
+        let st = style(theme, Role::Accent, Role::Pane);
+        let (l, rt, t, b) = (r.x + 1, r.right() - 2, r.y + 1, r.bottom() - 2);
+        for (x, y, c) in [(l, t, '⌜'), (rt, t, '⌝'), (l, b, '⌞'), (rt, b, '⌟')] {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_char(c).set_style(st);
+            }
+        }
+    }
     let inner = Rect::new(r.x + 2, r.y + 1, r.width - 4, r.height - 2);
     let title_role = if p.focused { Role::Accent } else { Role::Text };
     let key_w = p.key.chars().count() as u16;
@@ -402,55 +414,88 @@ fn render_status(st: &StatusVm, theme: &Theme, buf: &mut Buffer) {
         return;
     }
     let y = area.bottom() - 1;
+    let hint_spans = |keys: &str, label: &str| {
+        [
+            Span::new(keys.to_string(), Role::Accent),
+            Span::new(format!(" {label}   "), Role::TextDim),
+        ]
+    };
+    let hint_w =
+        |keys: &str, label: &str| (keys.chars().count() + label.chars().count() + 4) as u16;
+
+    // Right end: the text size, then the pinned hints (always shown; the
+    // help key must stay findable at any width).
     let right = format!(" {} ", st.right);
-    let rw = right.chars().count() as u16;
-    let right_x = area.right().saturating_sub(rw);
+    let mut right_x = area.right().saturating_sub(right.chars().count() as u16);
+    let pinned: Vec<_> = st.hints.iter().filter(|h| h.pinned).collect();
+    let pinned_w: u16 = pinned.iter().map(|h| hint_w(&h.keys, &h.label)).sum();
+    let show_size = right_x >= pinned_w + 10;
+    if !show_size {
+        right_x = area.right();
+    }
+    let pinned_x = right_x.saturating_sub(pinned_w);
+
     let mode = format!(" {} ", st.mode);
     let mut x = put(
         buf,
         0,
         y,
-        right_x,
+        pinned_x,
         &[Span::bold(mode, Role::Bg)],
         theme,
         Role::Accent,
     );
-    x = put(
-        buf,
-        x,
-        y,
-        right_x,
-        &[Span::new(format!(" {}   ", st.breadcrumb), Role::TextDim)],
-        theme,
-        Role::Bg,
-    );
-    for h in &st.hints {
-        let need = (h.keys.chars().count() + h.label.chars().count() + 4) as u16;
-        if x + need > right_x {
+    let crumb = format!(" {}   ", st.breadcrumb);
+    if x + crumb.chars().count() as u16 <= pinned_x {
+        x = put(
+            buf,
+            x,
+            y,
+            pinned_x,
+            &[Span::new(crumb, Role::TextDim)],
+            theme,
+            Role::Bg,
+        );
+    } else {
+        x = x.saturating_add(1);
+    }
+    for h in st.hints.iter().filter(|h| !h.pinned) {
+        if x + hint_w(&h.keys, &h.label) > pinned_x {
             break;
         }
         x = put(
             buf,
             x,
             y,
-            right_x,
-            &[
-                Span::new(h.keys.clone(), Role::Accent),
-                Span::new(format!(" {}   ", h.label), Role::TextDim),
-            ],
+            pinned_x,
+            &hint_spans(&h.keys, &h.label),
             theme,
             Role::Bg,
         );
     }
-    put(
-        buf,
-        right_x,
-        y,
-        area.right(),
-        &[Span::new(right, Role::TextMuted)],
-        theme,
-        Role::Bg,
-    );
+    let mut px = pinned_x;
+    for h in &pinned {
+        px = put(
+            buf,
+            px,
+            y,
+            right_x,
+            &hint_spans(&h.keys, &h.label),
+            theme,
+            Role::Bg,
+        );
+    }
+    if show_size {
+        put(
+            buf,
+            right_x,
+            y,
+            area.right(),
+            &[Span::new(right, Role::TextMuted)],
+            theme,
+            Role::Bg,
+        );
+    }
 }
 
 /// A bordered pop-up box; returns the inner area.
@@ -619,6 +664,21 @@ fn render_overlay(o: &OverlayVm, theme: &Theme, buf: &mut Buffer) {
                     inner.y + i as u16,
                     inner.right(),
                     &left,
+                    theme,
+                    Role::Pane,
+                );
+            }
+        }
+        OverlayVm::Lens { name } => {
+            let r = centered(area, 48, 5);
+            let inner = popup(r, &name.to_uppercase(), theme, buf);
+            if inner.height > 0 {
+                put(
+                    buf,
+                    inner.x,
+                    inner.y + inner.height / 2,
+                    inner.right(),
+                    &[Span::new("open · esc to close", Role::TextDim)],
                     theme,
                     Role::Pane,
                 );

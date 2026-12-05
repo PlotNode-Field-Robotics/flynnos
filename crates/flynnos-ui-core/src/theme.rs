@@ -145,7 +145,7 @@ impl Theme {
             (Role::LineStrong, "#2A343D", 8),
             (Role::LineFocus, "#39E6F0", 14),
             (Role::Text, "#E8E4D8", 15),
-            (Role::TextSoft, "#CFCABC", 7),
+            (Role::TextSoft, "#D1CCBE", 7),
             (Role::TextDim, "#7E8A94", 7),
             (Role::TextMuted, "#5E6A74", 8),
             (Role::Accent, "#39E6F0", 14),
@@ -205,21 +205,45 @@ mod tests {
 
     #[test]
     fn field_kit_body_text_reaches_lc_75() {
+        // ui.md §4: body text Lc 75 or more. Both body roles, on the window,
+        // the panes and the load screen.
         let t = Theme::field_kit();
-        for bg in [Role::Bg, Role::Pane, Role::BootBg] {
-            // Body text: Lc 75 or more (ui.md §4).
-            let lc = apca_lc(t.color(Role::Text), t.color(bg)).abs();
-            assert!(lc >= 75.0, "Text on {bg:?}: Lc {lc:.1}");
-            // Secondary text (#CFCABC) sits just under 75 on the window
-            // background (Lc 74.4), so it is not used for body copy; it
-            // must clear the APCA level for secondary content text.
-            let lc = apca_lc(t.color(Role::TextSoft), t.color(bg)).abs();
-            assert!(lc >= 70.0, "TextSoft on {bg:?}: Lc {lc:.1}");
+        for text in [Role::Text, Role::TextSoft] {
+            for bg in [Role::Bg, Role::Pane, Role::BootBg] {
+                let lc = apca_lc(t.color(text), t.color(bg)).abs();
+                assert!(lc >= 75.0, "{text:?} on {bg:?}: Lc {lc:.1}");
+            }
         }
-        // Accents carry state and titles: they must still read clearly.
-        for accent in [Role::Accent, Role::Warn] {
-            let lc = apca_lc(t.color(accent), t.color(Role::Pane)).abs();
-            assert!(lc >= 60.0, "{accent:?}: Lc {lc:.1}");
+    }
+
+    /// The other text roles are not body text. Each has a floor just under
+    /// its current Field Kit value (lowest of the three backgrounds, which
+    /// is the pane), so a palette edit cannot quietly make it harder to read:
+    ///
+    /// | role         | colour  | Lc (min) | floor | used for                     |
+    /// |--------------|---------|---------:|------:|------------------------------|
+    /// | Accent       | #39E6F0 |     78.8 |    75 | titles, keys, ok             |
+    /// | AccentBright | #8FF3F8 |     89.4 |    85 | hover, glow cores            |
+    /// | Warn         | #FFC247 |     75.4 |    75 | waiting, warnings            |
+    /// | Danger       | #FF4D4D |     42.6 |    40 | errors (always with a glyph) |
+    /// | TextDim      | #7E8A94 |     38.4 |    35 | labels, quiet values         |
+    /// | TextMuted    | #5E6A74 |     23.7 |    20 | placeholders, footnotes      |
+    #[test]
+    fn field_kit_other_text_roles_keep_their_floors() {
+        let t = Theme::field_kit();
+        let floors = [
+            (Role::Accent, 75.0),
+            (Role::AccentBright, 85.0),
+            (Role::Warn, 75.0),
+            (Role::Danger, 40.0),
+            (Role::TextDim, 35.0),
+            (Role::TextMuted, 20.0),
+        ];
+        for (role, floor) in floors {
+            for bg in [Role::Bg, Role::Pane, Role::BootBg] {
+                let lc = apca_lc(t.color(role), t.color(bg)).abs();
+                assert!(lc >= floor, "{role:?} on {bg:?}: Lc {lc:.1} < {floor}");
+            }
         }
     }
 

@@ -139,7 +139,7 @@ fn status_bar_shows_registry_hints() {
     let (buf, _) = draw(&m);
     let last = buffer_text(&buf).pop().unwrap();
     assert!(last.starts_with(" NORMAL "));
-    for h in m.registry().footer() {
+    for h in m.footer() {
         assert!(
             last.contains(&format!("{} {}", h.keys, h.label)),
             "{last:?} lacks {}",
@@ -182,4 +182,34 @@ fn every_size_renders_without_panicking() {
             draw(&boot_model(cols, rows));
         }
     }
+}
+
+#[test]
+fn help_key_stays_in_the_footer_when_narrow() {
+    for (cols, rows) in [(80u16, 24u16), (60, 20), (40, 12), (24, 8)] {
+        let (buf, _) = draw(&main_model(cols, rows));
+        let last = buffer_text(&buf).pop().unwrap();
+        assert!(last.contains("? keys"), "{cols}x{rows}: {last:?}");
+    }
+}
+
+#[test]
+fn focused_pane_has_viewfinder_corners() {
+    let m = main_model(160, 45);
+    let (buf, _) = draw(&m);
+    let theme = Theme::field_kit();
+    for (p, r) in m.panel_rects() {
+        let tl = buf.cell((r.x + 1, r.y + 1)).unwrap();
+        let br = buf.cell((r.right() - 2, r.bottom() - 2)).unwrap();
+        if p == m.focus() {
+            assert_eq!((tl.symbol(), br.symbol()), ("⌜", "⌟"), "{p:?}");
+            assert_eq!(tl.fg, color(&theme, Role::Accent));
+            assert_eq!(buf.cell((r.right() - 2, r.y + 1)).unwrap().symbol(), "⌝");
+            assert_eq!(buf.cell((r.x + 1, r.bottom() - 2)).unwrap().symbol(), "⌞");
+        } else {
+            assert_eq!(tl.symbol(), " ", "{p:?}");
+        }
+    }
+    let top = buffer_text(&buf).remove(0);
+    assert!(top.starts_with(" ⌜FLYNNOS⌟"), "{top:?}");
 }

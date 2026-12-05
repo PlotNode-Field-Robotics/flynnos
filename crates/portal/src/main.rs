@@ -12,6 +12,8 @@
 //! ratatui-wgpu crate pulls rustybuzz and ttf-parser, which carry RustSec
 //! "unmaintained" advisories that `cargo deny` refuses.
 
+#![forbid(unsafe_code)]
+
 mod glyphs;
 mod gpu;
 mod keys;
@@ -112,8 +114,6 @@ fn compose(
     glyphs.set_px(px);
     let (cols, rows, origin) = fit(size, glyphs);
     model.update(Event::Resize { cols, rows });
-    // A new text size can change the grid; settle once more.
-    glyphs.set_px(f32::from(model.text_size_pt()) * scale);
     let vm = model.view();
     let mut buf = Buffer::empty(Rect::new(0, 0, vm.cols, vm.rows));
     let info = flynnos_ui_tui::render(&vm, theme, &mut buf);
@@ -145,6 +145,8 @@ struct App {
     theme: Theme,
     glyphs: Glyphs,
     gpu: Option<Gpu>,
+    /// Set when the window or GPU could not start; the process exits 1.
+    failed: bool,
     mods: ModifiersState,
     started: Instant,
     last_clock: Instant,
@@ -157,6 +159,7 @@ impl App {
             theme: Theme::field_kit(),
             glyphs: Glyphs::new(28.0),
             gpu: None,
+            failed: false,
             mods: ModifiersState::empty(),
             started: Instant::now(),
             last_clock: Instant::now(),
@@ -272,6 +275,7 @@ impl ApplicationHandler for App {
             && let Err(e) = self.init_gpu(event_loop)
         {
             eprintln!("portal: cannot open the GPU window: {e}");
+            self.failed = true;
             event_loop.exit();
         }
     }
@@ -344,8 +348,14 @@ fn screenshot(args: &[String]) -> Result<(), String> {
             Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
         })
         .unwrap_or((1440, 900));
-    let scale: f32 = get("--scale").and_then(|s| s.parse().ok()).unwrap_or(2.0);
-    let size = [w * scale as u32, h * scale as u32];
+    let scale: f32 = get("--scale")
+        .and_then(|s| s.parse().ok())
+        .filter(|s: &f32| *s > 0.0)
+        .unwrap_or(2.0);
+    let size = [
+        (w as f32 * scale).round().max(1.0) as u32,
+        (h as f32 * scale).round().max(1.0) as u32,
+    ];
 
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -468,6 +478,9 @@ fn main() {
     let mut app = App::new();
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("portal: {e}");
+        std::process::exit(1);
+    }
+    if app.failed {
         std::process::exit(1);
     }
 }
