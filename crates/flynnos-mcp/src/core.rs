@@ -43,6 +43,9 @@ pub struct Core<S: disc::Store> {
     pub tron: Arc<flynnos_tron::Tron<S>>,
     pub cfg: Config,
     pub catalog: Vec<ToolDef>,
+    /// RECOGNIZER, read by `system.status`. Read-only telemetry: it never
+    /// touches the store and does not go through TRON.
+    pub system: Arc<recognizer::SystemStatus>,
 }
 
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
@@ -78,7 +81,14 @@ where
             tron,
             cfg,
             catalog: tools::catalog(),
+            system: Arc::new(recognizer::SystemStatus::platform()),
         }
+    }
+
+    /// Use another system status (tests: the fake ARCADE twin).
+    pub fn with_system(mut self, system: Arc<recognizer::SystemStatus>) -> Self {
+        self.system = system;
+        self
     }
 
     pub fn instructions(&self) -> String {
@@ -123,8 +133,16 @@ where
             "claim" => self.claim(&args, who),
             "release" => self.release(&args, who),
             "comment" => self.comment(&args, who),
+            "system.status" => self.system_status(&args),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         }
+    }
+
+    /// `system.status`: collect whatever RECOGNIZER's schedule says is due,
+    /// then return the snapshot.
+    fn system_status(&self, args: &Value) -> CallToolResult {
+        let history = args.get("history").and_then(Value::as_bool).unwrap_or(true);
+        read_ok(self.system.refresh_json(history))
     }
 
     /// Parse an id argument, reporting its pointer.

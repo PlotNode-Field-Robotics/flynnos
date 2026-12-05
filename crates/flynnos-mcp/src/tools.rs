@@ -166,5 +166,14 @@ pub fn catalog() -> Vec<ToolDef> {
                 "idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true,
         },
+        ToolDef {
+            name: "system.status",
+            title: "System status",
+            description: "This box: CPU, RAM, disk, SoC temp, Pi power flags, uptime, OS, links, failed units, clock, sparklines; null if unknown. Example: {}. Read-only.".into(),
+            schema: obj(json!({
+                "history":{"type":"boolean","description":"Default true."}
+            }), vec![]),
+            read_only: true, destructive: false, idempotent: true, write: false,
+        },
     ]
 }

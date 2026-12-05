@@ -22,6 +22,8 @@ disc = { path = "../disc" }
 disc-store-file = { path = "../disc-store-file" }
 # HomeZone (the home time zone, F-013): one value type, no global state.
 flynnos-platform = { path = "../flynnos-platform" }
+# RECOGNIZER: the read-only system status behind the system.status tool.
+recognizer = { path = "../recognizer" }
 serde_json = "1"
 # default-features = false turns off chrono (RUSTSEC-2026-0543).
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }

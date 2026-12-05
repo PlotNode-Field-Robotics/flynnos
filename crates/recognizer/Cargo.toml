@@ -1,0 +1,16 @@
+[package]
+name = "recognizer"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "RECOGNIZER, the FlynnOS system monitor (M-1): a pure snapshot model with history rings for sparklines, a staggered polling schedule on an injected clock, and read-only collectors (Linux/ARM, macOS subset, and a fake ARCADE twin for tests)."
+license.workspace = true
+
+[dependencies]
+# The status is handed to flynnosd and the MCP tool as a JSON value; the same
+# serde_json the core crates use (no derive, no proc macros).
+serde_json = "1"
+# statvfs(3) for disk usage. std has no binding; libc is already in the
+# workspace graph (through signal-hook) and is bindings only, no C compiled.
+libc = "0.2"
