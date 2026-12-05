@@ -515,6 +515,8 @@ fn link_to_ref(to: u64, extra: &LinkExtra) -> Result<Ref, String> {
 struct LinkReplay {
     missing_unlink: Option<usize>,
     moved: Option<u64>,
+    /// what each expected number got (`None`: the link was already there)
+    pins: BTreeMap<u64, Option<u64>>,
 }
 
 fn replay_links(view: &View, table: &LinkTable, recs: &[WriteRec]) -> LinkReplay {
@@ -574,6 +576,7 @@ fn replay_links(view: &View, table: &LinkTable, recs: &[WriteRec]) -> LinkReplay
             _ => {}
         }
     }
+    out.pins = lk.pins;
     out
 }
 
@@ -596,6 +599,21 @@ pub fn first_missing_unlink(view: &View, table: &LinkTable, recs: &[WriteRec]) -
 /// name only a number, is still refused when that number has moved.
 pub fn link_ids_moved(view: &View, table: &LinkTable, recs: &[WriteRec]) -> Option<u64> {
     replay_links(view, table, recs).moved
+}
+
+/// The link numbers the store will give a batch's link records, over `view`
+/// under the writer lock: for each `LK-n` (internal id) a record expected,
+/// the `LK-n` it gets. A record whose link is already there gets none. The
+/// numbers the journal reports as final, never the expected ones.
+pub fn link_numbers(view: &View, table: &LinkTable, recs: &[WriteRec]) -> BTreeMap<u64, u64> {
+    replay_links(view, table, recs)
+        .pins
+        .into_iter()
+        .filter_map(|(p, n)| {
+            n.and_then(|n| crate::ids::make_id(flynnos_links::LINK_PREFIX, n))
+                .map(|n| (p, n))
+        })
+        .collect()
 }
 
 /// The `LK-n` (internal id) the next link added after `earlier` would get

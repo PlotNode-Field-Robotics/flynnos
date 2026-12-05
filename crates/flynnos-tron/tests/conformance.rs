@@ -564,17 +564,19 @@ fn inverses_use_before_values() {
     // is only what the step expected, so a link between two items is undone
     // by its ends; a link to an outside end, which has none to name, by number
     assert!(r.domain.inverse(&l, None, None).is_none());
-    let made = json!({"link_made": "LK-4"});
+    let made = json!({"link_made": "LK-4", "link_made_by": {"by": "a", "session": "a-s1"}});
     let il = r.domain.inverse(&l, Some(&made), None).unwrap();
+    assert_eq!(il.kind, "item.unlink");
     assert_eq!(
-        (il.kind.as_str(), il.args.clone()),
-        (
-            "item.unlink",
-            json!({"type": "blocks", "to": "FT-3"})
-                .as_object()
-                .unwrap()
-                .clone()
-        )
+        Value::Object(il.args.clone()),
+        json!({"type": "blocks", "to": "FT-3",
+            "made": {"floor": "LK-4", "by": "a", "session": "a-s1"}})
+    );
+    // no record of who made it: no undo to offer
+    assert!(
+        r.domain
+            .inverse(&l, Some(&json!({"link_made": "LK-4"})), None)
+            .is_none()
     );
     let ext = step(
         "item.link",
@@ -583,6 +585,13 @@ fn inverses_use_before_values() {
     );
     let il = r.domain.inverse(&ext, Some(&made), None).unwrap();
     assert_eq!(il.args["link"], json!("LK-4"));
+    // neither an item nor a real outside end: nothing to undo by
+    let odd = step(
+        "item.link",
+        Some("FT-2"),
+        json!({"type": "blocks", "to": "nonsense"}),
+    );
+    assert!(r.domain.inverse(&odd, Some(&made), None).is_none());
     // an unlink's inverse puts the link back whole
     let gone = json!({"link_removed": {"link": "LK-4", "from": "FT-2", "type": "blocks",
         "to": "FT-3", "note": "n"}});
@@ -675,6 +684,8 @@ fn a_batch_is_one_disc_append_with_versions_echoed() {
             ("FT-1".to_owned(), Version("v:1".into())),
             ("FT-2".to_owned(), Version("v:1".into())),
             ("FT-3".to_owned(), Version("v:1".into())),
+            // the link record the batch minted, under its real number
+            ("LK-1".to_owned(), Version("v:1".into())),
         ]
     );
     r.store.read(|v, _| {
@@ -2262,9 +2273,17 @@ fn unrelated_links_prepared_together_all_commit() {
         assert_eq!(p.before.as_ref().unwrap()["link_made"], json!("LK-1"));
     }
     for (n, (p, prep)) in [&a, &b, &c].iter().zip(&preps).enumerate() {
-        r.journal
+        let done = r
+            .journal
             .commit_atomic(&atomic(p, 12 + n as u64, vec![prep.records.clone()]))
             .unwrap_or_else(|e| panic!("writer {n}: {e:?}"));
+        // the minted number is reported, not the expected LK-1
+        let lk = format!("LK-{}", n + 1);
+        assert!(
+            done.versions.iter().any(|(t, _)| *t == lk),
+            "{lk} in {:?}",
+            done.versions
+        );
     }
     r.store.read(|v, _| {
         let live: Vec<(u64, String, String)> = v
@@ -2322,6 +2341,54 @@ fn the_same_link_made_concurrently_is_one_link_and_the_loser_has_no_inverse() {
     let undo = r.domain.inverse(&blocks, pa.before.as_ref(), None).unwrap();
     r.run(&a, 16, "undo", &[undo]).unwrap();
     r.store.read(|v, _| assert_eq!(v.links.live().count(), 0));
+}
+
+#[test]
+fn an_undo_refuses_a_link_that_is_not_the_one_it_made() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let (a, b) = (who("a"), who("b"));
+    let blocks = step(
+        "item.link",
+        Some("FT-2"),
+        json!({"type": "blocks", "to": "FT-3"}),
+    );
+    let prep = prepare_one(&r, &a, 11, &blocks).unwrap();
+    r.journal
+        .commit_atomic(&atomic(&a, 12, vec![prep.records.clone()]))
+        .unwrap();
+    // B removes it and makes the same pair again
+    let unlink = step(
+        "item.unlink",
+        Some("FT-2"),
+        json!({"type": "blocks", "to": "FT-3"}),
+    );
+    r.run(&b, 13, "b-unlink", &[unlink]).unwrap();
+    r.run(&b, 14, "b-link", std::slice::from_ref(&blocks))
+        .unwrap();
+    let undo = r
+        .domain
+        .inverse(&blocks, prep.before.as_ref(), None)
+        .unwrap();
+    let refused = r.domain.prepare(
+        &Ctx {
+            principal: &a,
+            now_ms: 15,
+        },
+        &Resolved {
+            index: 0,
+            step: undo,
+        },
+        &[],
+        &StagedMap::default(),
+    );
+    let p = refused.unwrap_err();
+    assert_eq!(p.code, "conflict", "{p:?}");
+    // B's link survives
+    r.store.read(|v, _| {
+        let live: Vec<_> = v.links.live().map(|l| (l.no, l.by.clone())).collect();
+        assert_eq!(live, [(2, "b".to_string())]);
+    });
 }
 
 #[test]
