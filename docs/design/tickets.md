@@ -108,10 +108,18 @@ First set:
 - typed links: PR, CI run, commit, test result, document, picture;
 - short readable IDs (`FT-21`).
 
-## 5. Open questions for Joshua
-1. **Which hardware standard?** "HWS" turned out to be two different things:
-   - **Anthropic's Model Hardware Standard (MHS):** a research preview announced 2026-08-27, with no public spec or SDK yet.
-   - **Hardware Write Safety 0.1:** Joshua's own standard in the S.A.W. repo.
+## 5. Standards we must build against
+- **MWS (MCP Write Safety, isokron.ai/mws), 0.9 or newer.** Applies to every write; see 2.4.
+- **MCP 2026-07-28, the newest spec.** Applies to everything.
+- **HWS, Hardware Write Safety 0.1.** Joshua's standard, in the S.A.W. repo (`standards/hws/0.1`). Required for any ticket action that drives hardware.
+- **Anthropic's Model Hardware Standard (MHS).** A research preview, with no public spec or SDK yet. Required where FlynnOS exposes hardware to a model once MHS is published; check its status when the first hardware-driving feature starts (stage 7).
 
-   Which did he mean? Either way it only applies from stage 7.
-2. **S.A.W. contract timing.** D-165.1 makes the S.A.W. contract binding only when App Safety opens (before stage 7), and D-073 bars S.A.W.-specific work. Recommendation: copy S.A.W.'s general patterns into tickets now and keep anything S.A.W.-specific out. Yes?
+## 6. One MCP engine, shared with S.A.W.
+FlynnOS and S.A.W. use one write-safety MCP engine, not two. The engine covers:
+- plan and commit;
+- idempotency keys;
+- the write journal;
+- version tokens;
+- the write-result shape.
+
+S.A.W. Phase B already has most of it (`sawbones-mvp-host` plan and journal, `sawbones-mcp`). The ask to the S.A.W. team: split the generic parts into a crate that doesn't depend on the bench. FlynnOS depends on it as a git dependency pinned to a commit. FlynnOS's own code is the item store over DISC and the ticket model.
