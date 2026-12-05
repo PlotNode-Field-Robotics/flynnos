@@ -19,6 +19,7 @@ This repository is the OS itself. It is a normal Rust workspace with normal CI.
 | [`disc-sha256`](crates/disc-sha256) | The SHA-256 that DISC ships with (FIPS 180-4). No dependencies, no `std`. |
 | [`disc-store-file`](crates/disc-store-file) | Storage behind the `Store` trait: an in-memory store and an append-only segment file with torn-tail recovery and a configurable fsync policy (every batch, batched, manual). `std` only. Also holds the `soak` example used by background testing. |
 | [`disc-bench`](crates/disc-bench) | Criterion benchmarks for DISC, dev only (keeps criterion out of `disc`). Run by `.github/workflows/bench.yml` on a schedule, never blocking. |
+| [`privacy-hash`](tools/privacy-hash) | Not an OS crate: the private-data check. `privacy-hash` (on the owner's Mac) turns his list into salted hashes; `privacy-scan` (nightly) finds matches in the repository and its GitHub text without printing them. See [Private-data check](#private-data-check). |
 | [`trail`](crates/trail) | The event log read through upcasters (old payload versions are upgraded on read), plus a projection fold and a "rebuild from empty equals incremental" check. |
 | [`flynnos-platform`](crates/flynnos-platform) | Everything that differs between macOS and Linux, in one small crate: data/config/log directories per OS (with overrides), launchd and systemd service install/uninstall/status, the single-instance lock on the data dir, clean shutdown on signals. One dependency (`signal-hook`). |
 | [`flynnosd`](crates/flynnosd) | The service binary: TOML config, opens the DISC file store in the data dir, health endpoint, structured logs, and `install`, `uninstall`, `run`, `status`, `export`, `import`. Dependencies: `toml` (config parser) and `flynnos-platform`. |
@@ -72,8 +73,59 @@ Background testing that never blocks a pull request:
   and a QEMU arm64 boot smoke. See `.github/workflows/virtual-arcade.yml`.
 - `nightly`: mutation testing with cargo-mutants and the Kani proof harnesses
   in `crates/disc/kani/`. See `.github/workflows/nightly.yml`.
+- `privacy`: looks for the owner's private data in every branch, every commit
+  message and all pull request and issue text, and reports where, never what.
+  See [Private-data check](#private-data-check).
 
 A failing background job opens or updates an issue labelled `nightly`.
+
+## Private-data check
+
+The owner's private data (names, addresses, numbers, anything on his list) must
+never be on GitHub in plain text, in any branch, commit, pull request or issue.
+The list stays on his Mac. This repository only ever sees salted hashes of it.
+
+**The tools** (`tools/privacy-hash`, std only plus the repository's own SHA-256):
+
+- `privacy-hash` runs on the Mac. It reads the list (one entry per line), picks
+  a random salt and prints one line, the value for the GitHub secret
+  `PRIVACY_HASHES`. It never prints or writes the entries; warnings name line
+  numbers only.
+- `privacy-scan` runs in the nightly `privacy` workflow. It reads the secret from the
+  environment, walks every ref's commit messages, file names and file contents
+  (all history, text files up to 5 MiB; binaries are skipped and counted) and the text
+  of pull requests, issues and comments, and prints counts only.
+
+**How matching works.** Text and entries are split into words (letters and
+digits), lowercased, and compared as `SHA-256(salt, words joined by a space)`.
+Punctuation and spacing do not matter: `(555) 123-4567` also finds `555.123.4567`
+(but not `5551234567`, so list variants as separate lines). An entry of three
+words is hashed as a three-word phrase and matches only those words together;
+a one-word entry matches that word anywhere, so entries under 4 characters
+warn when you hash them. Unicode is lowercased with std; NFKC is not applied
+(it would need a dependency). A GitHub secret holds 48 KB, about 750 entries.
+
+**Turn it on (the exact command for the Mac).** Keep the list outside the
+repository, for example `~/private-list.txt`. From a clone of this repository:
+
+```sh
+cargo run --release -q -p privacy-hash -- ~/private-list.txt \
+  | gh secret set PRIVACY_HASHES --repo PlotNode-Field-Robotics/flynnos
+```
+
+The pipe sends the blob straight into the secret, so it is never shown or saved.
+Run it again whenever the list changes (a new salt each time; the secret is
+replaced). Without the secret the workflow prints a notice and ends green. To
+check it, run the workflow from the Actions tab (`privacy`, "Run workflow").
+
+**When something matches** the workflow opens or updates the issue
+"nightly: private data found" (label `nightly`; only the `report` job has
+`issues: write`). It lists places like `notes/a.md:12 (blob ..., first in commit
+...)`, `commit message: commit ...`, `PR #7 title+body: line 3`. A file name that
+matches is not shown; the issue gives the git object and commit instead. The
+matched text is never in the log, the report or the issue. It never blocks a pull
+request. Removing data from history is a decision for the owner (a rewrite is
+disruptive), so the issue is never closed by the workflow.
 
 ## Stages
 

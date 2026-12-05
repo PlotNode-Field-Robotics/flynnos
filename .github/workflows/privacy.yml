@@ -1,0 +1,172 @@
+# Nightly private-data check. NOT a required check and never blocks anything:
+# it runs on a schedule and on dispatch, and a match opens or updates an issue
+# labelled `nightly` that says WHERE (file:line, commit, PR or issue number),
+# never WHAT.
+#
+# The owner's private list never leaves his machine. He turns it into salted
+# hashes with `privacy-hash` (see the README) and stores them as the secret
+# PRIVACY_HASHES. Without the secret this workflow prints a notice and ends
+# green.
+#
+#   scan    read-only token. Checks out every branch with full history, gathers
+#           the text of pull requests, issues and comments through the REST API,
+#           and runs `privacy-scan` with the secret. Uploads a report of places
+#           (no matched text) only when something matched.
+#   report  the only job with issues: write. Never sees the secret.
+name: privacy
+
+on:
+  schedule:
+    - cron: "11 2 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash # -eo pipefail
+
+concurrency:
+  group: privacy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      status: ${{ steps.scan.outputs.status || steps.key.outputs.status }}
+    steps:
+      - name: Is the secret set?
+        id: key
+        env:
+          PRIVACY_HASHES: ${{ secrets.PRIVACY_HASHES }}
+        run: |
+          if [ -z "${PRIVACY_HASHES//[[:space:]]/}" ]; then
+            echo "::notice::PRIVACY_HASHES is not set, so the private-data check was skipped. Create the secret (see the README) to turn it on."
+            echo "have=false" >> "$GITHUB_OUTPUT"
+            echo "status=skipped" >> "$GITHUB_OUTPUT"
+          else
+            echo "have=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Every branch and tag, the whole history.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.key.outputs.have == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Pull request heads too, so a deleted branch's commits are still read.
+      - name: Fetch pull request heads
+        if: steps.key.outputs.have == 'true'
+        run: git fetch --no-tags --quiet origin '+refs/pull/*/head:refs/remotes/pull/*' || echo "::warning::could not fetch pull request heads"
+
+      - name: Install the pinned toolchain
+        if: steps.key.outputs.have == 'true'
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.key.outputs.have == 'true'
+
+      - name: Build the scanner
+        if: steps.key.outputs.have == 'true'
+        run: cargo build --release --locked -p privacy-hash --bin privacy-scan
+
+      # Text from GitHub as `label NUL text NUL` pairs. The labels are made here
+      # and hold only a kind and a number.
+      - name: Gather pull request, issue and comment text
+        if: steps.key.outputs.have == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/priv"
+          out="$RUNNER_TEMP/priv/records"
+          : > "$out"
+          # Issues and pull requests (the issues endpoint returns both).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" \
+            | jq -j '.[] | "\(if .pull_request then "PR" else "issue" end) #\(.number) title+body\u0000\(.title)\n\(.body // "")\u0000"' >> "$out"
+          # Comments on both.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/comments?per_page=100" \
+            | jq -j '.[] | "comment on #\(.issue_url | split("/") | last)\u0000\(.body // "")\u0000"' >> "$out"
+          # Review comments on pull request diffs.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/comments?per_page=100" \
+            | jq -j '.[] | "review comment on PR #\(.pull_request_url | split("/") | last)\u0000\(.body // "")\u0000"' >> "$out"
+          echo "text records file: $(wc -c < "$out") bytes"
+
+      - name: Scan
+        id: scan
+        if: steps.key.outputs.have == 'true'
+        env:
+          PRIVACY_HASHES: ${{ secrets.PRIVACY_HASHES }}
+        run: |
+          ./target/release/privacy-scan --repo . --records "$RUNNER_TEMP/priv/records" \
+            --report "$RUNNER_TEMP/priv/report.md" --status "$RUNNER_TEMP/priv/status"
+          status=$(cat "$RUNNER_TEMP/priv/status")
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          {
+            echo "### privacy check: $status"
+            if [ "$status" = found ]; then
+              echo; echo 'Matches were found. The places (never the text) are in the issue "nightly: private data found".'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.scan.outputs.status == 'found'
+        with:
+          name: privacy-report
+          path: ${{ runner.temp }}/priv/report.md
+          retention-days: 14
+          if-no-files-found: error
+
+  report:
+    needs: [scan]
+    if: needs.scan.outputs.status == 'found'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: privacy-report
+          path: ${{ runner.temp }}/report
+
+      - name: File the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          repo="$GITHUB_REPOSITORY"
+          run_url="$GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID"
+          gh label create nightly --repo "$repo" --color D93F0B --description "Findings from non-blocking nightly jobs" 2>/dev/null || true
+          title="nightly: private data found"
+          report="$RUNNER_TEMP/report/report.md"
+          total=$(grep -oE '^[0-9]+' "$report" | head -1)
+          {
+            echo "The nightly private-data check found matches against the owner's private list. It lists where, never what. Run: $run_url"
+            echo
+            echo "What to do: look at each place, remove the data, and for history (files, commit messages) decide with the owner whether a history rewrite is needed. This issue is rewritten on each run and never closed by the workflow."
+            echo
+            cat "$report"
+            echo
+            echo "<!-- matches:${total:-0} -->"
+          } > "$RUNNER_TEMP/body.md"
+          num=$(TITLE="$title" gh issue list --repo "$repo" --label nightly --state open --limit 100 --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')
+          if [ -n "$num" ]; then
+            old=$(gh issue view "$num" --repo "$repo" --json body --jq .body | grep -oE 'matches:[0-9]+' | head -1 || true)
+            gh issue edit "$num" --repo "$repo" --body-file "$RUNNER_TEMP/body.md"
+            if [ "$old" != "matches:${total:-0}" ]; then
+              gh issue comment "$num" --repo "$repo" --body "The number of matches changed to ${total:-0} in $run_url (the issue body has the places)."
+            fi
+          else
+            gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/body.md"
+          fi
