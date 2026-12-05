@@ -1,6 +1,6 @@
 # FlynnOS tickets: build spec (v1)
 
-Status: **buildable spec** for issue #31. It turns `tickets.md` (all sections) and decisions F-004 to F-011 into crate boundaries, exact fields, the MCP contract and work packages that agents can build in parallel. Where this spec picks something the decisions left open, it says so in §9 and gives a recommendation; those points are the only ones that need the owner.
+Status: **buildable spec** for issue #31. It turns `tickets.md` (all sections) and decisions F-004 to F-011 (with F-020/F-021 for the tickets view, §11; items new in round 2 are marked "F-021") into crate boundaries, exact fields, the MCP contract and work packages that agents can build in parallel. Where this spec picks something the decisions left open, it says so in §9 and gives a recommendation; those points are the only ones that need the owner.
 
 Inputs: `docs/design/tickets.md`, `docs/decisions.md`, `docs/research/*.md`, the code on `main` (`flynnos-items`, `flynnos-mcp`, `disc`, `trail`) and the shared engine traits in `mws-engine` (S.A.W. #545, used by open PR #30).
 
@@ -62,7 +62,15 @@ Rules:
 
 **Kind change.** `update` may set `kind`. Fields the new kind lacks move to `extra` (an object visible in `view=full`); status maps to the new kind's first status in the same group. The preview lists both.
 
-**Merge-safe ops.** `tag`, `untag`, `link`, `attach`, `comment`, `record_meter`, `record_location` take no version and never conflict. A stale `expected_version` on any other op is refused as `conflict` **unless** every change since that version came from merge-safe ops and none of them touched a pointer the op wants. (Uses the existing `changed`/`wanted` lists in `Conflict`.) See §9 Q2.
+**Merge-safe ops.** `tag`, `untag`, `link`, `attach`, `comment`, `record_meter`, `record_location` take no version and never conflict.
+
+**Per-field conflicts (F-021 #3).** A stale `expected_version` on any other op is **re-planned automatically** on the current head when the changes since that version don't touch the fields the op wants; it is refused as `conflict` only on a real overlap. It uses the existing lists in `Conflict`:
+- `changed` = the union of the fields written by every record after the op's version (link records count as `link:<type>`, a kind change counts as every field);
+- `wanted` = the fields the op reads or writes: `update` its `set`/`unset` keys (setting `kind` wants every field); `close`/`reopen` `status`, `resolution`, `waiting_on`; `move` `parent`; `answer` `answer`, `status`; `assess`/`confirm`/`ignore` `review`, `confirm`; `void` every field.
+- `changed ∩ wanted = ∅` → the op is re-validated on the head, CLU runs again, and the preview and the result carry `replanned:[{id, from:"v:3", to:"v:5", others_changed:["planned"]}]`. Otherwise `conflict` with the overlap fields, their current values and who wrote them; the UI shows the side-by-side view (§11.6). Fields are compared whole: there is no text merge inside `body`.
+- The same rule runs at `apply` under the writer lock. If the re-planned effects (knock-ons) differ from the ones previewed, `apply` is refused `conflict` with the fresh plan, so nobody applies a preview they didn't see.
+
+**Reasons and owner-set fields (F-021, F-015 #5).** Every write op takes `reason?` (Text ≤300). The projection keeps, per item and field, the **last setter** (`owner` or the agent actor), rebuilt the same on replay from the role TRON writes into each record. An agent op that changes or unsets a field whose last setter is the owner must carry a `reason`; without one CLU rule `KR-001` refuses it `not_permitted` at the step (`fix: "add a reason"`). The reason is stored on the write's record and shown in `history` (`reason` column), in the "since you last looked" marker (§11.4) and in the history pane. Owner writes may carry one; it is never required.
 
 **Bulk targets.** Every op that takes `id` also takes either `targets: {"FT-12":"v:3","FT-13":"v:5"}` or `where: <find query>`. `where` with an empty or match-all filter needs `"all":true`; more than 200 matches is refused `too_many`. Plan resolves `where` to concrete ids and the versions read, and lists them in the preview; apply then checks those versions as usual.
 
@@ -229,13 +237,13 @@ Core (always loaded): `brief`, `find`, `get`, `history`, `plan`, `apply`, `captu
 | `brief` | `{since?:"m:120", limit?:1..50, sections?:[]}` | §8.4 | sections chosen in one call |
 | `find` | `{queries:[Query]≤10}` or one `Query`; `Query = {view?, kinds?, state?:open\|closed\|unconfirmed\|any, filter?, text?, fields?, order?, group_by?, limit?, cursor?, count_only?}` | `{results:[{q:0, cols:[…], rows:[[…]], count, next_cursor?, truncated?, narrow?}]}` | many queries, one budget split evenly; an unused share passes on |
 | `get` | `{ids:[…]≤100, view?:summary\|work\|full\|history, fields?, include?:["links","backlinks","comments","attachments","meters","readings","location","log","instances"]}` | `{items:[{id, v, …}], missing:[]}` | ids may mix namespaces and `@registries` |
-| `history` | `{targets?:[…]≤50, since?:"m:N", limit?}` | `{entries:[{id, v, seq, by, at, op, changed}]}`; with `since` a feed and `next` marker | many targets |
+| `history` | `{targets?:[…]≤50, since?:"m:N", limit?}` | `{entries:[{id, v, seq, by, at, op, changed, reason?, receipt}]}`; with `since` a feed and `next` marker | many targets |
 | `plan` | `{ops:[Op]≤200, claim?}` | `{plan_id, expires_in_s, preview:[…], effects:{created, updated, linked, closed, spawned}, warnings:[], apply:{…}}` or `{problems:[…], conflicts:[…]}` | the batch |
 | `apply` | `{plan_id, idempotency_key}` | write-result + `{created:{"$e":"FT-41"}, versions:{}}` | — |
-| `capture` | `{ideas:[{subject, body?, tags?, category?, start?, planned?, due?, sparked?:ref, origin_note?, links?}]≤20, idempotency_key}` | write-result + `{created:["FT-90",…]}` | many |
+| `capture` | `{ideas:[{subject, body?, tags?, category?, start?, planned?, due?, sparked?:ref, origin_note?, links?}]≤200 (was ≤20; F-021 paste-many), idempotency_key}` | write-result + `{created:["FT-90",…]}` | many |
 | `comment` | `{comments:[{id, body, reply_to?}]≤50, idempotency_key}` | write-result + ids `FT-21#c4` | many, all or nothing |
 | `claim` | `{ids?:[…]≤50, renew?:[{id,token}]≤20, ttl_s?, note?, idempotency_key}` | `{claims:[{claim, token, items:{id:gen}, expires_in_s}]}` | many |
-| `release` | `{claims:[{claim, token?}]≤20, idempotency_key}` | write-result per claim | many |
+| `release` | `{claims:[{claim, token?}]≤20, reason?, idempotency_key}` | write-result per claim | many; token-less only for the owner (§8.2.2) |
 | `record` | `{readings:[Reading]≤500, idempotency_key}` | `{created:["RD-…"], warnings}` | many (devices, imports) |
 | `upload` | `{files:[{path} \| {base64, filename}]≤20, idempotency_key}` | `{blobs:[{blob, size, mime, existed}]}` | many |
 | `show` | `{what:"tree\|graph\|board\|roadmap\|burnup\|map\|asset_log", ids?, query?, format?:app\|png\|mermaid}` | MCP App or image + text legend | — (after the UI decision, #36) |
@@ -244,7 +252,7 @@ Core (always loaded): `brief`, `find`, `get`, `history`, `plan`, `apply`, `captu
 
 ### 8.2 Plan ops
 
-Common keys: `op`, `as?` (handle `$x`), `id` | `targets` | `where`(+`all`), `expected_version` (single `id` form), `for_each` + `template` (expanded before validation; `{i}`, `{value}`, `{prev}`). Limits: 200 ops, 50 creates, 100 links, 200 targets per op (tuned later).
+Common keys: `op`, `as?` (handle `$x`), `id` | `targets` | `where`(+`all`), `expected_version` (single `id` form), `reason?` (≤300; required for an agent changing an owner-set field, §2; F-021), `for_each` + `template` (expanded before validation; `{i}`, `{value}`, `{prev}`). Limits: 200 ops, 50 creates, 100 links, 200 targets per op (tuned later).
 
 | Op | Args | Version? |
 |---|---|---|
@@ -263,10 +271,35 @@ Common keys: `op`, `as?` (handle `$x`), `id` | `targets` | `where`(+`all`), `exp
 | `locate` / `record_location` | `asset, place` / a location Reading | no |
 | `assess` / `confirm` / `ignore` | `confidence, reason` / — / — | yes |
 | `create_series` / `update_series` | `fields` / `set, apply_to_open?` | — / yes |
-| `ask` / `answer` | `on?, subject, choices, recommendation` (creates a `question`, sets `on` to waiting `owner`) / `answer` (owner only, verbatim) | — / yes |
+| `ask` / `answer` | `on?, subject, choices, recommendation` (creates a `question` that `blocks` each `on` ticket, and sets each `on` ticket that has a waiting status to waiting `owner`) / `answer` (owner only, verbatim; clears the wait, §8.2.1) | — / yes |
 | `comment` | `id, body` (so a close and its note are one batch) | no |
 | `save_view` / `delete_view` | `name, query, fields?, group_by?, order?, shared?` | — / yes |
-| `undo` | `receipt:"rc-N"` (within 15 min; inverse ops from `mws-engine` `Domain::inverse`) | checks every version since |
+| `undo` | `receipt:"rc-N"` (within 15 min; interim inverse ops now, §8.2.3; `mws-engine` `Domain::inverse` after WP-12) | conditional, per field |
+
+#### 8.2.1 `answer` clears waiting on the owner (F-021 #4)
+
+`answer` closes the question as `answered` and, in the **same batch**, for each ticket the question `blocks` (its `ask.on`) whose `waiting_on` is `owner`: unsets `waiting_on` and puts the status back to the one before the `ask` (read from history; if none, the kind's first `todo` status). A ticket still blocked by another open question stays waiting, and the preview says why. The preview lists each knock-on (`FT-97 asked→answered`, `FT-88 waiting(owner)→doing`, `FT-88 unblocked`), so the UI always previews an answer. `waiting_on=owner` set by hand, without a question, is not touched.
+
+#### 8.2.2 Owner release (F-021 #4, F-015 #2)
+
+The owner may `release` any claim without its token: owner beats claims. The claim ends, its generation moves on so the holder's next write gets `stale_generation` and re-reads, and the release is a ledger record shown in each item's `history` (`op:"release", by: owner, holder, reason?`). A non-owner without the token is refused `not_permitted`. The plan preview of any owner edit on a claimed item says "ends claude's claim" (F-020 #3).
+
+#### 8.2.3 Interim `undo` (F-021 #5)
+
+Built now on the interim engine, for the ops the tickets view uses. `undo {receipt}` is a plan op like any other: TRON reads the receipt's journal record and builds inverse ops, previews them, CLU judges them, and they apply all or nothing with their own receipt (so undoing an undo redoes).
+
+| Op in the receipt | Inverse | Refused (with the reason) when |
+|---|---|---|
+| `update` `set`/`unset` | set each field back to its before value, or unset it | a field it would revert no longer holds the value the receipt wrote (per field, as §2: "claude changed `planned` after; undo would revert it") |
+| `update` that set `kind` | — | always `not_supported` in the interim |
+| `close` | `reopen` to the status before, `resolution` unset; a spawned series copy is voided if untouched since | the item was reopened, edited in a closed field, or the spawned copy changed |
+| `reopen` | `close` with the resolution and status before | the item changed status since |
+| `tag` / `untag` | `untag` / `tag` of only the tags the receipt actually added / removed | that tag was changed again since |
+| `link` / `unlink` | `unlink` that `LK-n` / a new link with the same type, ends, note, anchor, meta (a new `LK-n`, #107) | the link is gone already / re-adding it breaks a rule (cycle, cardinality) |
+| `comment` | **not undoable**: it stays, and the preview lists it under `kept` | — |
+| any other op (`create`, `capture`, `void`, `move`, series, …) | — | `not_supported`, naming the op |
+
+Limits: 15 minutes from the receipt; only the receipt's actor or the owner may undo it; an agent's undo that changes an owner-set field needs a `reason`. A refusal is a `conflict` (state moved) or `not_supported` with the op and field, never a silent partial undo. WP-12 swaps the inverse builder for the engine's `Domain::inverse` with the same tests.
 
 ### 8.3 Errors and warnings
 
@@ -294,15 +327,15 @@ Default ≈600 tokens, ids and one-line rows only:
 ### 8.7 What waits on `mws-engine`
 
 Today `flynnos-mcp` uses its marked interim plan/apply (`interim.rs`). PR #30 implements the engine traits (`Domain`, Atomic `Journal`, `HoldStore`) but the engine itself has no `plan`/`invoke_safe` yet. Until it does:
-- **Built now on the interim engine:** every op in §8.2 except `undo`, all reads, `capture`/`comment`/`record`/`upload`, batch `claim`/`release`.
-- **Wait for engine `plan`/`invoke_safe`:** the switch of `plan`/`apply` and the fused writers to the engine (WP-12); `undo` (needs `inverse` in the engine's commit path); `for_each` through the engine (reserved there as `not_supported`; FlynnOS keeps expanding it before handing steps over); engine-minted `v:` tokens if they differ from the ledger counters.
+- **Built now on the interim engine:** every op in §8.2, including the interim `undo` of §8.2.3 (F-021 #5), all reads, `capture`/`comment`/`record`/`upload`, batch `claim`/`release`.
+- **Wait for engine `plan`/`invoke_safe`:** the switch of `plan`/`apply` and the fused writers to the engine (WP-12); `undo` for every op (needs `inverse` in the engine's commit path); `for_each` through the engine (reserved there as `not_supported`; FlynnOS keeps expanding it before handing steps over); engine-minted `v:` tokens if they differ from the ledger counters.
 - **Naming bridge:** the MCP surface keeps `expected_version` and `claim`; `flynnos-mws` maps them to the engine's `if_version` and fenced holds.
 
 ## 9. Points for the owner (yes/no, Claude's recommendation)
 
 No external AI has been asked about these yet; each needs that round before the owner decides.
 1. `capture`, `comment` and `record` write in one call (create or append only, same idempotency and journal) instead of plan then apply? **Yes**: idea capture must be the fastest action (F-011 #1), and these cannot conflict.
-2. A stale version is not a conflict when only merge-safe changes (tags, links, comments, readings, attachments) happened in between and they don't overlap? **Yes**: two agents tagging the same ticket shouldn't fight (tickets.md 2.5).
+2. ~~A stale version is not a conflict when only merge-safe changes happened in between?~~ **Decided wider by F-021 #3:** any non-overlapping change is re-planned; only a real field overlap conflicts (§2).
 3. Category: two levels, top level owner-only, agents may add second-level codes, default `unsorted`? **Yes** (§4.4).
 4. A non-owner may confirm an imported asset only at confidence ≥ 0.9? **Yes** (F-008 leaves the number open).
 5. Add `in_project` as a link type and a minimal project item now, owned by the Projects crate? **Yes**: tickets need a project link before the Projects design (F-006).
@@ -335,4 +368,73 @@ Each is one PR with its own tests, sized for one agent. `∥` = can run in paral
 **Waits on S.A.W.**
 - **WP-12 switch to `mws-engine`.** After the engine ships `plan` and `invoke_safe`: move `plan`/`apply` and the fused writers onto it through `flynnos-mws`, delete `interim.rs`, add `undo`. *Accept:* the whole MCP test suite passes unchanged on the engine; idempotency survives a restart.
 
+**Wave T: the tickets view (F-020, F-021)** — engine pieces first (∥), then the UI in order T-1 … T-5.
+- **Interim undo** (§8.2.3, #109), **per-field re-plan** (§2, #110), **answer clears waiting** (§8.2.1, #111), **owner release without token** (§8.2.2, #112), **reason + last setter** (§2, #113; KR-001 lands with K-2, PR #106), **seen marker storage** (§11.4, #114).
+- **T-1** (#115) list + full ticket + kind editors · **T-2** (#116) lanes + moves (§11.1–11.2) · **T-3** (#117) quick capture + question panel (§11.3) · **T-4** (#118) search, saved views, bulk (§11.5) · **T-5** (#119) since-you-looked + clash banner (§11.4, §11.6).
+
 **After the UI discussion (#36):** `show` and the web view.
+
+## 11. Human view: the tickets view (F-020, F-021)
+
+The Mac tickets view (F-020) on the same store and the same TRON ops as agents; it adds no write path of its own. Single-field edits without knock-ons apply at once with undo; anything with a knock-on (close, unblock, spawn, ending a claim, answer, kind change, bulk) shows the plan preview first (F-020 #3).
+
+### 11.1 Lanes (F-021 #2)
+
+Every open ticket is in exactly one lane, picked in this order (first match wins):
+
+| Order | Lane | Rule |
+|---|---|---|
+| 1 | **Needs Flynn** | `waiting_on = owner`, or a `question` in status `asked` |
+| 2 | **Blocked / Waiting** | an open inward `blocks`, or group `waiting` with `waiting_on` not `owner` (part, weather, `agent:…`); the card says which |
+| 3 | **Ideas** | group `backlog` (the whole group, not only `idea`) |
+| 3 | **To do** | group `todo` |
+| 3 | **In progress** | group `active` |
+| — | **Done** | group `done` or `canceled` (canceled dimmed, with its resolution), within the Done window (setting: today / 7d / 30d). A closed ticket is always in Done, whatever its links. |
+
+Voided tickets are in no lane. Order within a lane is `urgency`; there is no manual rank, so a card can't be dragged to reorder within a lane.
+
+### 11.2 Lane moves (F-020 #4, F-021)
+
+A move is a plan. A plain status change applies at once with undo; a close, a promote or a link previews. `—` = refused with the reason shown.
+
+| Kind | → Ideas | → To do | → In progress | → Blocked / Waiting | → Needs Flynn | → Done |
+|---|---|---|---|---|---|---|
+| idea | — | promote | `exploring` or promote | blocker, or `parked` + `waiting_on` | `parked` + owner | close: `promoted`/`dropped` |
+| task | `backlog` | `todo` | `doing` | blocker, or `waiting` | `waiting` + owner | close |
+| chore | — no backlog | `todo` | `doing` | blocker only | suggest a question | close |
+| errand | — no backlog | `todo` | — goes straight to done | blocker only | suggest a question | close |
+| maintenance | — no backlog | `todo`/`scheduled` (picker) | `doing` | blocker, or `waiting_parts` | `waiting_parts` + owner | close (+ spawn) |
+| purchase | `wanted` | — no to-do | `researching` | blocker, or `ordered` | `ordered` + owner | close |
+| build | `backlog` | `todo` | `doing`/`review` (picker) | blocker, or `waiting` | `waiting` + owner | close |
+| bug | `new` | `confirmed` | `fixing`/`review` (picker) | blocker, or `waiting` | `waiting` + owner | close |
+| question | — no backlog | `open` | — ask or answer it | blocker only | `asked` + owner | close: `answered` = answer panel / `dropped` |
+| decision | — no backlog | `proposed` | `discussing` | blocker only | suggest a question | close: `decided`/`rejected` |
+| epic | `backlog` | `todo` | `active` | blocker only | suggest a question | close (open children listed, F-015 #3) |
+
+- **Into Blocked / Waiting** asks "blocked by which ticket, or waiting on what?": a ticket adds a `blocks` link (status unchanged); a reason (part, weather, `agent:…`) sets the kind's waiting status and `waiting_on`. Kinds with no waiting status get the blocker link only.
+- **Into Needs Flynn** sets the kind's waiting status and `waiting_on = owner`. Kinds with no waiting status get "ask a question about it instead" (`ask on=…`): the question shows in Needs Flynn and the ticket in Blocked / Waiting, blocked by the question.
+- **Into Done** is `close` with its preview: resolution/status picker, spawned copy, tickets it unblocks, the claim it ends.
+- **Out of Ideas** into To do or In progress for an `idea` = **promote**: kind picker, then the kind-change preview (§2).
+- **Out of Blocked** (open blocker): a plain drag is refused, naming the blockers, with one-key choices: close the blocker, remove the link, cancel. Out of a waiting not on Flynn: sets the target status and unsets `waiting_on`.
+- **Out of Needs Flynn**: a question opens the answer panel (§8.2.1); any other ticket sets the target status and unsets `waiting_on`.
+
+### 11.3 Capture and questions (F-021 #1)
+
+- **Quick capture** from anywhere: one line = one idea, written by `capture` (no preview; receipt + undo). Pasting several lines makes **one idea per non-empty line, in one `capture` call** (≤200 lines; more is refused before sending, with the count).
+- **`n`** asks the kind first, then only that kind's required fields (maintenance: the asset).
+- **Question panel:** keys `1`–`8` pick a choice, Claude's recommendation is highlighted, `a` writes a free answer; sending previews the `answer` with its knock-ons (§8.2.1).
+
+### 11.4 "Since you last looked" (F-021 #1)
+
+- The **seen marker** is a per-ticket last-seen version for Flynn: `{FT-n: v}`. It is a **per-user view setting**, kept with the user's saved views, **not in the ticket**: writing it never bumps a ticket version, never appears in a ticket's `history` and never conflicts. It is updated when Flynn opens a ticket, and by "mark all seen".
+- A row whose version is above its marker gets a dot; the detail pane highlights the fields changed since (from `history`), with who changed them and the `reason` (§2).
+
+### 11.5 Search, saved views, bulk (F-021 #1)
+
+- Full-text search over subject, body and comments (`find.text`; sensitive fields excluded); typing `88` or `FT-88` jumps to the ticket.
+- Switching between saved views (`VW-n` and the built-ins), in both list and lanes.
+- **Bulk:** select, then one op with `targets` (≤200, more is `too_many`). Bulk is **always previewed**, even for a plain field change, and undoes as one receipt.
+
+### 11.6 Clash banner (F-021 #3)
+
+When an agent writes a ticket Flynn has open, a banner says who changed which fields and why; fields not being edited refresh in place. On save, a non-overlapping change is re-planned (§2) and the result notes it. Only a real field overlap shows the side-by-side view (yours / theirs / original): keep mine, take theirs, or edit. Never a silent overwrite.
