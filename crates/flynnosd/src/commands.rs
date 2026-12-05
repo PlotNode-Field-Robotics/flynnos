@@ -154,12 +154,17 @@ fn status(ctx: &Ctx) -> Result<u8, String> {
         Err(e) => println!("service:  unavailable ({e})"),
     }
     if !ctx.config.health_enabled {
-        let held = DataLock::is_held(&ctx.dirs.data);
-        println!(
-            "health:   disabled in the config; data dir lock is {}",
-            if held { "held" } else { "free" }
-        );
-        return Ok(if held { 0 } else { 3 });
+        // Only reads the lock file; taking the lock could make a starting daemon fail.
+        let pid = DataLock::recorded_pid(&ctx.dirs.data).filter(|p| process_exists(*p));
+        match pid {
+            Some(p) => println!(
+                "health:   disabled in the config; pid {p} is recorded in the data dir lock and exists"
+            ),
+            None => println!(
+                "health:   disabled in the config; no running process recorded in the data dir lock"
+            ),
+        }
+        return Ok(if pid.is_some() { 0 } else { 3 });
     }
     match health::query(ctx.config.health_listen) {
         Ok(body) => {
@@ -176,6 +181,14 @@ fn status(ctx: &Ctx) -> Result<u8, String> {
     }
 }
 
+fn process_exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn lock_for_copy(data: &Path, what: &str) -> Result<DataLock, String> {
     DataLock::acquire(data).map_err(|e| match e {
         LockError::Held { .. } => format!(
@@ -184,6 +197,10 @@ fn lock_for_copy(data: &Path, what: &str) -> Result<DataLock, String> {
         ),
         e => e.to_string(),
     })
+}
+
+fn abs_parent_dir(p: &Path) -> &Path {
+    p.parent().unwrap_or(Path::new("/"))
 }
 
 fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
@@ -206,11 +223,19 @@ fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
         return Err("the archive must be written outside the data dir".into());
     }
     let _lock = lock_for_copy(data, "exporting")?;
+    if archive::import_unfinished(data) {
+        return Err(format!(
+            "{} holds an unfinished import; it is not a complete data dir",
+            data.display()
+        ));
+    }
     match store::check(data).map_err(|e| e.to_string())? {
         Some(s) => println!("store verified: {} records", s.records),
         None => println!("no DISC store file in the data dir yet"),
     }
     let part = PathBuf::from(format!("{}.part", abs_file.display()));
+    // A leftover from an earlier failed export of the same name.
+    let _ = fs::remove_file(&part);
     let result = (|| {
         let written = archive::export(data, &part).map_err(|e| e.to_string())?;
         // Read it back: only an archive that verifies counts as exported.
@@ -219,6 +244,9 @@ fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
             return Err("read-back does not match what was written".to_string());
         }
         fs::rename(&part, &abs_file).map_err(|e| e.to_string())?;
+        fs::File::open(abs_parent_dir(&abs_file))
+            .and_then(|d| d.sync_all())
+            .map_err(|e| e.to_string())?;
         Ok(back)
     })();
     match result {
@@ -242,6 +270,18 @@ fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
 fn import(ctx: &Ctx, file: &Path, expect: Option<&str>) -> Result<u8, String> {
     logging::init(logging::Level::Info, logging::Format::Text);
     let data = &ctx.dirs.data;
+    // The service must find what we unpack: refuse to fill a different dir than
+    // the installed system service reads.
+    if let Some(installed) = service::installed_data_dir()
+        && installed != *data
+    {
+        return Err(format!(
+            "the installed system service uses the data dir {}, but this import would unpack into {}; run it with sudo, or pass --data-dir {}",
+            installed.display(),
+            data.display(),
+            installed.display()
+        ));
+    }
     // Verify before touching the destination at all.
     let summary = archive::verify(file).map_err(|e| e.to_string())?;
     if let Some(want) = expect
@@ -253,6 +293,12 @@ fn import(ctx: &Ctx, file: &Path, expect: Option<&str>) -> Result<u8, String> {
         ));
     }
     let _lock = lock_for_copy(data, "importing")?;
+    if archive::import_unfinished(data) {
+        return Err(format!(
+            "{} holds an unfinished import (an earlier import was interrupted); empty the directory (keeping nothing in it) and import again",
+            data.display()
+        ));
+    }
     let others: Vec<_> = fs::read_dir(data)
         .map_err(|e| e.to_string())?
         .flatten()
@@ -264,24 +310,57 @@ fn import(ctx: &Ctx, file: &Path, expect: Option<&str>) -> Result<u8, String> {
             data.display()
         ));
     }
-    archive::extract(file, data).map_err(|e| e.to_string())?;
-    match store::check(data) {
-        Ok(Some(s)) => println!("store verified: {} records", s.records),
-        Ok(None) => println!("no DISC store file in the archive"),
+    match unpack(file, data) {
+        Ok(records) => {
+            println!("store verified: {records}");
+            println!("imported {} files, {} bytes", summary.files, summary.bytes);
+            println!("sha256 {}", summary.digest_hex());
+            println!("IMPORTED INTO: {}", data.display());
+            println!(
+                "next: flynnosd install   (the service must use that data dir), or flynnosd run"
+            );
+            Ok(0)
+        }
         Err(e) => {
             archive::remove_written(data);
-            return Err(format!(
-                "unpacked data does not verify, removed it again: {e}"
-            ));
+            Err(format!("import failed, nothing was kept: {e}"))
         }
     }
-    println!(
-        "imported {} files, {} bytes into {}",
-        summary.files,
-        summary.bytes,
-        data.display()
-    );
-    println!("sha256 {}", summary.digest_hex());
-    println!("next: flynnosd install   (or flynnosd run)");
-    Ok(0)
+}
+
+/// Unpack into a staging dir inside `data`, verify it there, then move it into
+/// place. The `IMPORT-INCOMPLETE` marker stays until the very end, so a kill at
+/// any point leaves a data dir that `run` refuses to start on, never a
+/// silently shortened history.
+fn unpack(file: &Path, data: &Path) -> Result<String, String> {
+    let e = |x: std::io::Error| x.to_string();
+    let marker = data.join(archive::IMPORT_MARKER);
+    let m = fs::File::create(&marker).map_err(e)?;
+    m.sync_all().map_err(e)?;
+    sync_dir(data)?;
+    let staging = data.join(archive::IMPORT_STAGING);
+    flynnos_platform::lock::create_private_dir(&staging).map_err(e)?;
+    archive::extract(file, &staging).map_err(|x| x.to_string())?;
+    let found =
+        match store::check(&staging).map_err(|x| format!("unpacked data does not verify: {x}"))? {
+            Some(s) => format!("{} records", s.records),
+            None => "no DISC store file in the archive".to_string(),
+        };
+    // Keep the data dir's owner (sudo import into a service-owned dir).
+    flynnos_platform::paths::match_owner_recursive(data, &staging).map_err(e)?;
+    for entry in fs::read_dir(&staging).map_err(e)? {
+        let entry = entry.map_err(e)?;
+        fs::rename(entry.path(), data.join(entry.file_name())).map_err(e)?;
+    }
+    fs::remove_dir(&staging).map_err(e)?;
+    sync_dir(data)?;
+    fs::remove_file(&marker).map_err(e)?;
+    sync_dir(data)?;
+    Ok(found)
+}
+
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| e.to_string())
 }

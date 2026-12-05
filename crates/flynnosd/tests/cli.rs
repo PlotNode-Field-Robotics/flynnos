@@ -326,3 +326,41 @@ fn export_refuses_a_store_whose_history_does_not_verify() {
     assert_eq!(o.status.code(), Some(1));
     assert!(!out.exists());
 }
+
+#[test]
+fn an_unfinished_import_blocks_run_export_and_import() {
+    let b = Box_::new("unfinished");
+    fill(&b.data(), 2);
+    // What a kill in the middle of an import leaves behind.
+    fs::write(b.data().join("IMPORT-INCOMPLETE"), b"").unwrap();
+    fs::create_dir_all(b.data().join(".import-staging")).unwrap();
+    let before = fs::read(b.data().join("disc.seg")).unwrap();
+
+    let o = b.run(&["run"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o).contains("unfinished import"), "{}", text(&o));
+    let out = b.root.join("x.flynnosx");
+    let o = b.run(&["export", out.to_str().unwrap()]);
+    assert!(text(&o).contains("unfinished import"), "{}", text(&o));
+    assert!(!out.exists());
+    // Nothing was truncated or changed by any of that.
+    assert_eq!(fs::read(b.data().join("disc.seg")).unwrap(), before);
+}
+
+#[test]
+fn a_successful_import_leaves_no_marker_or_staging_and_the_lock_free() {
+    let from = Box_::new("clean-from");
+    let to = Box_::new("clean-to");
+    fill(&from.data(), 2);
+    let archive = from.root.join("a.flynnosx");
+    assert!(
+        from.run(&["export", archive.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let o = to.run(&["import", archive.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("IMPORTED INTO:"));
+    assert!(!to.data().join("IMPORT-INCOMPLETE").exists());
+    assert!(!to.data().join(".import-staging").exists());
+}

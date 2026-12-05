@@ -23,6 +23,11 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+/// Present in a data dir while an import is unfinished; `run` and `export` refuse such a dir.
+pub const IMPORT_MARKER: &str = "IMPORT-INCOMPLETE";
+/// Where an import unpacks before moving into place (inside the data dir, so the same filesystem).
+pub const IMPORT_STAGING: &str = ".import-staging";
+
 const MAGIC: &[u8; 8] = b"FLYNNOSX";
 const VERSION: u32 = 1;
 const MAX_PATH: usize = 1024;
@@ -106,7 +111,12 @@ fn list_files(root: &Path) -> Result<Vec<String>, ArchiveError> {
     fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), ArchiveError> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = entry.file_name().into_string().map_err(|n| {
+                ArchiveError::Unsupported(format!(
+                    "file name {n:?} under {} is not valid UTF-8",
+                    dir.display()
+                ))
+            })?;
             let rel = if prefix.is_empty() {
                 name.clone()
             } else {
@@ -363,7 +373,7 @@ pub fn extract(archive: &Path, dest: &Path) -> Result<Summary, ArchiveError> {
     });
     match result {
         Ok(again) if again == summary => {
-            File::open(dest)?.sync_all()?;
+            sync_dirs(dest)?;
             Ok(summary)
         }
         Ok(_) => {
@@ -375,6 +385,22 @@ pub fn extract(archive: &Path, dest: &Path) -> Result<Summary, ArchiveError> {
             Err(e)
         }
     }
+}
+
+/// fsync `dir` and every directory below it.
+fn sync_dirs(dir: &Path) -> io::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            sync_dirs(&e.path())?;
+        }
+    }
+    File::open(dir)?.sync_all()
+}
+
+/// Whether `data_dir` holds the leftovers of an import that did not finish.
+pub fn import_unfinished(data_dir: &Path) -> bool {
+    data_dir.join(IMPORT_MARKER).exists() || data_dir.join(IMPORT_STAGING).exists()
 }
 
 /// Remove everything under `dest` except the lock file. Only called on a dir

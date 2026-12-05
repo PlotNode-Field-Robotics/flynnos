@@ -12,6 +12,12 @@ use std::path::{Path, PathBuf};
 /// The DISC segment file inside the data dir.
 pub const STORE_FILE: &str = "disc.seg";
 
+/// The most bytes a torn tail may have for start-up to cut it by itself. One
+/// partial batch is the only thing a crash can leave; a bigger "tail" means a
+/// damaged length field in the middle of a large store, which must be looked at
+/// by a person and never truncated automatically.
+pub const MAX_AUTO_TRUNCATE: u64 = 16 * 1024 * 1024;
+
 /// What the store holds, as far as the checks went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Summary {
@@ -33,6 +39,10 @@ pub enum OpenError {
     /// The stored history does not verify (chain, format or order).
     Verify(String),
     Io(String),
+    /// A torn tail too big to be one interrupted write.
+    TailTooLarge {
+        bytes: u64,
+    },
 }
 
 impl fmt::Display for OpenError {
@@ -41,6 +51,10 @@ impl fmt::Display for OpenError {
             OpenError::Store(e) => write!(f, "cannot open the DISC store: {e}"),
             OpenError::Verify(e) => write!(f, "the DISC history does not verify: {e}"),
             OpenError::Io(e) => write!(f, "{e}"),
+            OpenError::TailTooLarge { bytes } => write!(
+                f,
+                "the store ends in {bytes} unreadable bytes, more than one interrupted write can explain; not truncating automatically (restore from an export, or inspect the file)"
+            ),
         }
     }
 }
@@ -80,6 +94,11 @@ pub fn open(data_dir: &Path, cfg: &Config) -> Result<Opened, OpenError> {
             valid_len,
             file_len,
         }) if cfg.recovery == Recovery::TruncateTornTail => {
+            if file_len - valid_len > MAX_AUTO_TRUNCATE {
+                return Err(OpenError::TailTooLarge {
+                    bytes: file_len - valid_len,
+                });
+            }
             let saved = save_tail(data_dir, &path, valid_len, file_len)?;
             logging::warn(
                 "torn tail at the end of the store; truncating (a copy of the cut bytes was kept)",
@@ -111,13 +130,15 @@ fn save_tail(data_dir: &Path, path: &Path, valid: u64, len: u64) -> Result<PathB
     let dir = data_dir.join("recovered");
     flynnos_platform::lock::create_private_dir(&dir).map_err(io)?;
     let out = dir.join(format!("disc-tail-{}.bin", logging::now_ms()));
-    let mut f = fs::File::open(path).map_err(io)?;
-    f.seek(SeekFrom::Start(valid)).map_err(io)?;
-    let mut buf = Vec::new();
-    f.take(len.saturating_sub(valid))
-        .read_to_end(&mut buf)
+    let mut src = fs::File::open(path).map_err(io)?;
+    src.seek(SeekFrom::Start(valid)).map_err(io)?;
+    let mut dst = fs::File::create(&out).map_err(io)?;
+    std::io::copy(&mut src.take(len.saturating_sub(valid)), &mut dst).map_err(io)?;
+    // The copy must be on disk before the original bytes are cut away.
+    dst.sync_all().map_err(io)?;
+    fs::File::open(&dir)
+        .and_then(|d| d.sync_all())
         .map_err(io)?;
-    fs::write(&out, buf).map_err(io)?;
     Ok(out)
 }
 
@@ -236,6 +257,26 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().len(), good);
         let kept: Vec<_> = fs::read_dir(dir.join("recovered")).unwrap().collect();
         assert_eq!(kept.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_huge_unreadable_tail_is_never_cut_automatically() {
+        let dir = tmpdir("store-huge");
+        fill(&dir, 2);
+        let path = store_path(&dir);
+        let before = fs::read(&path).unwrap();
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        // A frame header claiming 100 MiB, followed by 17 MiB of junk.
+        f.write_all(&1u32.to_be_bytes()).unwrap();
+        f.write_all(&(100u32 << 20).to_be_bytes()).unwrap();
+        f.write_all(&0u32.to_be_bytes()).unwrap();
+        f.write_all(&vec![7u8; 17 << 20]).unwrap();
+        drop(f);
+        let err = open(&dir, &Config::default()).err().unwrap();
+        assert!(matches!(err, OpenError::TailTooLarge { .. }), "{err}");
+        assert!(fs::read(&path).unwrap().starts_with(&before));
+        assert!(!dir.join("recovered").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

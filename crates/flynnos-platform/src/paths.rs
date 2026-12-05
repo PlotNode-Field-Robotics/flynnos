@@ -188,6 +188,28 @@ pub fn running_as_root() -> bool {
     }
 }
 
+/// When running as root, give `target` the owner and group of `reference`
+/// (the data dir), so files root creates stay usable by the service account.
+pub fn match_owner(reference: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !running_as_root() {
+        return Ok(());
+    }
+    let m = std::fs::metadata(reference)?;
+    std::os::unix::fs::chown(target, Some(m.uid()), Some(m.gid()))
+}
+
+/// [`match_owner`] for a whole tree (the target and everything below it).
+pub fn match_owner_recursive(reference: &Path, target: &Path) -> std::io::Result<()> {
+    match_owner(reference, target)?;
+    if std::fs::symlink_metadata(target)?.is_dir() {
+        for e in std::fs::read_dir(target)? {
+            match_owner_recursive(reference, &e?.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// The config file inside a config directory.
 pub fn config_file(config_dir: &Path) -> PathBuf {
     config_dir.join("flynnosd.toml")

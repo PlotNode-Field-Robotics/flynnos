@@ -36,8 +36,10 @@ flynnosd status         # service manager state plus the health endpoint
 ```
 
 The data dir is the only thing that matters: moving from the Mac to ARCADE is
-`flynnosd export f.flynnosx` (service stopped), copy the file, `flynnosd import
-f.flynnosx` into an empty data dir, `sudo flynnosd install`. The archive carries
+`flynnosd export f.flynnosx` (service stopped), copy the file, `sudo flynnosd import
+f.flynnosx` on ARCADE (as root, so it fills `/var/lib/flynnos`; a plain-user
+import is refused while the system service is installed), then `sudo flynnosd
+install`. The archive carries
 a checksum per file and one for the whole stream, and import verifies it, then
 replays the DISC hash chain, before it reports success. `flynnosd help` lists
 the flags and the directories used on each OS. Tagged releases (`v*`) attach

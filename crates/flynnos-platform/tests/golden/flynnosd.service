@@ -12,6 +12,8 @@ ExecStart=/usr/local/bin/flynnosd run --config /etc/flynnos/flynnosd.toml --data
 WorkingDirectory=/var/lib/flynnos
 Restart=on-failure
 RestartSec=2s
+# Start-up replays the whole hash chain, which grows with the history.
+TimeoutStartSec=infinity
 TimeoutStopSec=30s
 UMask=0077
 
@@ -37,6 +39,10 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
+# Loopback only for now (health endpoint). Widen this when the phone/MCP
+# listener arrives and is meant to be reached from the LAN.
+IPAddressDeny=any
+IPAddressAllow=localhost
 
 # Resources, for a 2 GB box shared with Home Assistant: throttle at 640 MB,
 # hard stop at 768 MB.

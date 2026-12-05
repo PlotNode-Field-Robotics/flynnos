@@ -51,6 +51,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # the tag-is-on-main check needs history
 
       - name: Work out the version
         id: version
@@ -65,6 +66,11 @@ jobs:
           if [ "$REF_TYPE" = tag ]; then
             if [ "$REF_NAME" != "v$crate" ]; then
               echo "tag $REF_NAME does not match the flynnosd crate version $crate" >&2
+              exit 1
+            fi
+            # Only commits that went through the PR flow into main get released.
+            if ! git merge-base --is-ancestor "$SHA" origin/main; then
+              echo "tag $REF_NAME ($SHA) is not on main" >&2
               exit 1
             fi
             echo "version=$crate" >> "$GITHUB_OUTPUT"
@@ -97,8 +103,16 @@ jobs:
               apt-get update -qq
               apt-get install -y -qq --no-install-recommends curl ca-certificates gcc libc6-dev >/dev/null
               export CARGO_HOME=/tmp/cargo RUSTUP_HOME=/tmp/rustup PATH=/tmp/cargo/bin:$PATH
-              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
-                | sh -s -- -y --profile minimal --default-toolchain none >/dev/null
+              # rustup-init 1.29.3, checked against pinned hashes (not fetched from the same host).
+              case "$(uname -m)" in
+                x86_64) triple=x86_64-unknown-linux-gnu; sum=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;;
+                aarch64) triple=aarch64-unknown-linux-gnu; sum=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 ;;
+              esac
+              curl --proto "=https" --tlsv1.2 -sSfo /tmp/rustup-init \
+                "https://static.rust-lang.org/rustup/archive/1.29.3/$triple/rustup-init"
+              echo "$sum  /tmp/rustup-init" | sha256sum -c -
+              chmod +x /tmp/rustup-init
+              /tmp/rustup-init -y --profile minimal --default-toolchain none >/dev/null
               cargo build --release --locked -p flynnosd --target "$TARGET"
             '
 
@@ -178,9 +192,17 @@ jobs:
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
-          gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1 \
-            || gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" --generate-notes
-          gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            # Published files are never replaced.
+            n=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets | length')
+            if [ "$n" != 0 ]; then
+              echo "release $TAG already has $n assets; refusing to touch them" >&2
+              exit 1
+            fi
+          else
+            gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" dist/* --repo "$REPO"
 
       - name: Keep the files (manual runs)
         if: ${{ github.ref_type != 'tag' }}

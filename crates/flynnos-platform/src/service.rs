@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The launchd label.
-pub const LAUNCHD_LABEL: &str = "flynnos.flynnosd";
+pub const LAUNCHD_LABEL: &str = "io.plotnode.flynnosd";
 /// The systemd unit name.
 pub const SYSTEMD_UNIT: &str = "flynnosd.service";
 /// Where the systemd unit is written.
@@ -54,6 +54,8 @@ pub enum ServiceError {
     NeedsRoot,
     /// The binary is somewhere the hardened unit cannot reach.
     ExeNotReachable(PathBuf),
+    /// A configured path the unit's ProtectHome would hide.
+    PathHidden(PathBuf),
     UnsupportedOs,
     NoHome,
 }
@@ -69,6 +71,11 @@ impl fmt::Display for ServiceError {
             ServiceError::ExeNotReachable(p) => write!(
                 f,
                 "{} is under /home or /root, which the hardened unit hides; copy the binary to /usr/local/bin and run install from there",
+                p.display()
+            ),
+            ServiceError::PathHidden(p) => write!(
+                f,
+                "{} is under /home or /root, which the hardened unit hides; use a path such as /etc/flynnos or /var/lib/flynnos",
                 p.display()
             ),
             ServiceError::UnsupportedOs => write!(f, "this operating system is not supported"),
@@ -197,6 +204,8 @@ ExecStart={exe} run --config {cfg} --data-dir {data}
 WorkingDirectory={data}
 Restart=on-failure
 RestartSec=2s
+# Start-up replays the whole hash chain, which grows with the history.
+TimeoutStartSec=infinity
 TimeoutStopSec=30s
 UMask=0077
 
@@ -222,6 +231,10 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
+# Loopback only for now (health endpoint). Widen this when the phone/MCP
+# listener arrives and is meant to be reached from the LAN.
+IPAddressDeny=any
+IPAddressAllow=localhost
 
 # Resources, for a 2 GB box shared with Home Assistant: throttle at 640 MB,
 # hard stop at 768 MB.
@@ -339,6 +352,15 @@ pub fn uninstall() -> Result<String, ServiceError> {
     }
 }
 
+/// The data dir of the installed system unit (its `ReadWritePaths=`), if a
+/// unit is installed.
+pub fn installed_data_dir() -> Option<PathBuf> {
+    let text = fs::read_to_string(SYSTEMD_UNIT_PATH).ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("ReadWritePaths="))
+        .map(|v| PathBuf::from(v.trim().trim_matches('"')))
+}
+
 /// Ask the service manager how the service is doing.
 pub fn status() -> Result<ServiceState, ServiceError> {
     match paths::Os::current().map_err(|_| ServiceError::UnsupportedOs)? {
@@ -352,24 +374,33 @@ fn install_launchd(spec: &ServiceSpec, start: bool) -> Result<String, ServiceErr
     fs::create_dir_all(plist.parent().expect("plist has a parent"))?;
     crate::lock::create_private_dir(&spec.log_dir)?;
     fs::write(&plist, launchd_plist(spec))?;
-    let domain = format!("gui/{}", mac_uid()?);
-    // Reinstalling: drop any loaded copy first (fails harmlessly when not loaded).
-    let _ = run(
-        "launchctl",
-        &["bootout", &format!("{domain}/{LAUNCHD_LABEL}")],
-    );
-    if start {
-        run_ok(
-            "launchctl",
-            &["bootstrap", &domain, &plist.display().to_string()],
-        )?;
-        Ok(format!(
-            "installed and started {} ({LAUNCHD_LABEL})",
+    if !start {
+        return Ok(format!(
+            "installed {} (not started; an already loaded copy keeps the old settings until it is reloaded)",
             plist.display()
-        ))
-    } else {
-        Ok(format!("installed {} (not started)", plist.display()))
+        ));
     }
+    let domain = format!("gui/{}", mac_uid()?);
+    let target = format!("{domain}/{LAUNCHD_LABEL}");
+    // Reinstalling: unload any loaded copy and wait until launchd has really
+    // dropped it, or the bootstrap below fails with an I/O error.
+    if run("launchctl", &["print", &target])?.ok {
+        let _ = run("launchctl", &["bootout", &target]);
+        for _ in 0..100 {
+            if !run("launchctl", &["print", &target])?.ok {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    run_ok(
+        "launchctl",
+        &["bootstrap", &domain, &plist.display().to_string()],
+    )?;
+    Ok(format!(
+        "installed and started {} ({LAUNCHD_LABEL})",
+        plist.display()
+    ))
 }
 
 fn uninstall_launchd() -> Result<String, ServiceError> {
@@ -408,8 +439,14 @@ fn install_systemd(spec: &ServiceSpec, start: bool) -> Result<String, ServiceErr
     if !paths::running_as_root() {
         return Err(ServiceError::NeedsRoot);
     }
-    if spec.exe.starts_with("/home") || spec.exe.starts_with("/root") {
+    let hidden = |p: &Path| p.starts_with("/home") || p.starts_with("/root");
+    if hidden(&spec.exe) {
         return Err(ServiceError::ExeNotReachable(spec.exe.clone()));
+    }
+    for p in [&spec.config_file, &spec.data_dir] {
+        if hidden(p) {
+            return Err(ServiceError::PathHidden(p.clone()));
+        }
     }
     if !run("id", &["-u", &spec.user])?.ok {
         run_ok(
@@ -532,7 +569,7 @@ mod tests {
 
     #[test]
     fn launchd_plist_matches_golden() {
-        golden("flynnos.flynnosd.plist", &launchd_plist(&mac_spec()));
+        golden("io.plotnode.flynnosd.plist", &launchd_plist(&mac_spec()));
     }
 
     #[test]
@@ -542,6 +579,8 @@ mod tests {
             "NoNewPrivileges=yes",
             "ProtectSystem=strict",
             "ReadWritePaths=/var/lib/flynnos",
+            "TimeoutStartSec=infinity",
+            "IPAddressDeny=any",
             "MemoryMax=768M",
             "User=flynnos",
         ] {
@@ -565,7 +604,7 @@ mod tests {
 
     #[test]
     fn parses_launchctl_print() {
-        let text = "gui/501/flynnos.flynnosd = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n}\n";
+        let text = "gui/501/io.plotnode.flynnosd = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n}\n";
         assert_eq!(parse_launchctl_print(text), (true, Some(4242)));
         assert_eq!(parse_launchctl_print("\tstate = waiting\n"), (false, None));
     }
@@ -582,7 +621,7 @@ mod tests {
     fn plist_path_is_under_launch_agents() {
         assert_eq!(
             plist_path(Path::new("/Users/test")),
-            PathBuf::from("/Users/test/Library/LaunchAgents/flynnos.flynnosd.plist")
+            PathBuf::from("/Users/test/Library/LaunchAgents/io.plotnode.flynnosd.plist")
         );
     }
 }

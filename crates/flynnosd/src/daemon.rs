@@ -62,6 +62,12 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         ],
     );
     let lock = DataLock::acquire(data).map_err(|e| e.to_string())?;
+    if crate::archive::import_unfinished(data) {
+        return Err(format!(
+            "{} holds an unfinished import (IMPORT-INCOMPLETE); empty the directory and import again",
+            data.display()
+        ));
+    }
     let opened = store::open(data, &ctx.config).map_err(|e| e.to_string())?;
     logging::info(
         "store open",
