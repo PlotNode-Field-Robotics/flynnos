@@ -27,7 +27,36 @@ pub mod kinds {
     pub const CLAIM_RELEASED: u16 = 26;
     pub const COMMENTED: u16 = 27;
     pub const JOURNAL: u16 = 28;
-    pub const ALL: [u16; 13] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+    pub const TAGGED: u16 = 29;
+    pub const KIND_CHANGED: u16 = 30;
+    pub const ALL: [u16; 15] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30];
+
+    /// The payload version events of `kind` are written at now. `Created`
+    /// is at 2 (it carries its id prefix); every other record is at 1.
+    pub fn current_sv(kind: u16) -> u16 {
+        if kind == CREATED { 2 } else { 1 }
+    }
+}
+
+/// TRAIL upcaster for `Created` records: version 1 had no id prefix. Every
+/// such item was an `E-n` or `T-n` item whose number was the bare ledger
+/// stream; those are now the `FT-n` items (see [`crate::ids`]).
+pub fn upcast_created_v1(payload: &[u8]) -> Result<Vec<u8>, trail::TrailError> {
+    let mut v: Value =
+        serde_json::from_slice(payload).map_err(|_| trail::TrailError::BadPayload {
+            kind: kinds::CREATED,
+            sv: 1,
+        })?;
+    let o = v.as_object_mut().ok_or(trail::TrailError::BadPayload {
+        kind: kinds::CREATED,
+        sv: 1,
+    })?;
+    o.entry("prefix")
+        .or_insert_with(|| Value::String(crate::ids::LEGACY_PREFIX.into()));
+    serde_json::to_vec(&v).map_err(|_| trail::TrailError::BadPayload {
+        kind: kinds::CREATED,
+        sv: 1,
+    })
 }
 
 /// Stream number spaces, so an item's version counts only its own events.
@@ -61,6 +90,8 @@ pub struct Meta {
 pub enum Event {
     Created {
         kind: String,
+        /// the id prefix the item was numbered under (`FT` for `FT-21`)
+        prefix: String,
         fields: FieldMap,
         parent: Option<u64>,
         links: Vec<Link>,
@@ -87,6 +118,21 @@ pub enum Event {
         was: Option<String>,
     },
     Voided {},
+    /// Tags added and removed in one record. Merge-safe: it commutes with
+    /// every other writer's changes except another edit of the same field.
+    Tagged {
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    /// A kind change in place. Fields the new kind lacks were moved into
+    /// `extra` by the planner; `set` and `unset` carry the whole result.
+    KindChanged {
+        from: String,
+        to: String,
+        set: FieldMap,
+        unset: Vec<String>,
+        before: FieldMap,
+    },
     ClaimAcquired {
         claim: u64,
         items: Vec<(u64, u32)>,
@@ -131,6 +177,8 @@ impl Event {
             Event::Closed { .. } => CLOSED,
             Event::Reopened { .. } => REOPENED,
             Event::Voided {} => VOIDED,
+            Event::Tagged { .. } => TAGGED,
+            Event::KindChanged { .. } => KIND_CHANGED,
             Event::ClaimAcquired { .. } => CLAIM_ACQUIRED,
             Event::ClaimRenewed { .. } => CLAIM_RENEWED,
             Event::ClaimReleased { .. } => CLAIM_RELEASED,
@@ -166,8 +214,23 @@ impl Event {
             Event::LinkAdded { .. } | Event::LinkRemoved { .. } => vec!["/links".into()],
             Event::Closed { .. } | Event::Reopened { .. } => vec!["/closed".into()],
             Event::Voided {} => vec!["/voided".into()],
+            Event::Tagged { .. } => vec!["/fields/tags".into()],
+            Event::KindChanged { set, unset, .. } => std::iter::once("/kind".to_owned())
+                .chain(
+                    set.keys()
+                        .chain(unset.iter())
+                        .map(|k| format!("/fields/{k}")),
+                )
+                .collect(),
             _ => vec![],
         }
+    }
+
+    /// Does this change commute with changes by other writers? A stale
+    /// version is not a conflict when everything since was merge-safe and
+    /// touched nothing the stale write wants (see `plan`).
+    pub fn merge_safe(&self) -> bool {
+        matches!(self, Event::Tagged { .. } | Event::LinkAdded { .. })
     }
 
     pub fn name(&self) -> &'static str {
@@ -180,6 +243,9 @@ impl Event {
             Event::Closed { .. } => "close",
             Event::Reopened { .. } => "reopen",
             Event::Voided {} => "void",
+            Event::Tagged { add, .. } if add.is_empty() => "untag",
+            Event::Tagged { .. } => "tag",
+            Event::KindChanged { .. } => "update",
             Event::ClaimAcquired { .. } => "claim",
             Event::ClaimRenewed { .. } => "renew",
             Event::ClaimReleased { .. } => "release",
@@ -289,7 +355,8 @@ pub struct View {
     /// item id -> current generation (rises on every acquire)
     pub item_gen: BTreeMap<u64, u32>,
     pub journal: BTreeMap<u64, JournalRec>,
-    pub next_item: u64,
+    /// prefix code -> the next number to hand out (never lowered)
+    pub next_num: BTreeMap<u64, u64>,
     pub next_claim: u64,
     pub next_comment: u64,
     pub next_jn: u64,
@@ -306,6 +373,13 @@ impl View {
         } else {
             None
         }
+    }
+
+    /// The next number of `prefix` (1 for a prefix with no items yet).
+    pub fn next_number(&self, prefix: &str) -> u64 {
+        crate::ids::prefix_code(prefix)
+            .and_then(|c| self.next_num.get(&c).copied())
+            .unwrap_or(1)
     }
 
     pub fn is_open(&self, id: u64) -> bool {
@@ -335,7 +409,6 @@ impl Projection for ItemsProjection {
     type State = View;
     fn empty() -> View {
         View {
-            next_item: 1,
             next_claim: 1,
             next_comment: 1,
             next_jn: 1,
@@ -354,10 +427,17 @@ impl Projection for ItemsProjection {
         match &ev {
             Event::Created {
                 kind,
+                prefix,
                 fields,
                 parent,
                 links,
             } => {
+                // the stream must be the id of this prefix: a ledger that
+                // disagrees is not one this version can read
+                if crate::ids::split_id(id).map(|(p, _)| p).as_deref() != Some(prefix.as_str()) {
+                    v.bad.push(e.seq);
+                    return;
+                }
                 let st = ItemState {
                     id,
                     kind: kind.clone(),
@@ -385,7 +465,8 @@ impl Projection for ItemsProjection {
                         .or_default()
                         .insert((l.ty.clone(), id));
                 }
-                v.next_item = v.next_item.max(id + 1);
+                let n = v.next_num.entry(crate::ids::code_of(id)).or_insert(1);
+                *n = (*n).max(crate::ids::num_of(id) + 1);
                 v.items.insert(id, st);
             }
             Event::Patched { .. }
@@ -394,7 +475,9 @@ impl Projection for ItemsProjection {
             | Event::LinkRemoved { .. }
             | Event::Closed { .. }
             | Event::Reopened { .. }
-            | Event::Voided {} => {
+            | Event::Voided {}
+            | Event::Tagged { .. }
+            | Event::KindChanged { .. } => {
                 let Some(it) = v.items.get_mut(&id) else {
                     v.bad.push(e.seq);
                     return;
@@ -408,6 +491,34 @@ impl Projection for ItemsProjection {
                         }
                         for k in unset {
                             it.fields.remove(k);
+                        }
+                    }
+                    Event::KindChanged { to, set, unset, .. } => {
+                        it.kind = to.clone();
+                        for (k, x) in set {
+                            it.fields.insert(k.clone(), x.clone());
+                        }
+                        for k in unset {
+                            it.fields.remove(k);
+                        }
+                    }
+                    Event::Tagged { add, remove } => {
+                        let mut tags: Vec<Value> = it
+                            .fields
+                            .get("tags")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        tags.retain(|t| !t.as_str().is_some_and(|s| remove.iter().any(|r| r == s)));
+                        for a in add {
+                            if !tags.iter().any(|t| t.as_str() == Some(a.as_str())) {
+                                tags.push(Value::String(a.clone()));
+                            }
+                        }
+                        if tags.is_empty() {
+                            it.fields.remove("tags");
+                        } else {
+                            it.fields.insert("tags".into(), Value::Array(tags));
                         }
                     }
                     Event::Moved { from, to } => {
@@ -533,5 +644,115 @@ impl Projection for ItemsProjection {
                 v.next_jn = v.next_jn.max(no + 1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use trail::Projection;
+
+    fn entry(seq: u64, stream: u64, payload: Value) -> Entry {
+        Entry {
+            seq,
+            kind: kinds::CREATED,
+            sv: 2,
+            stream,
+            payload: serde_json::to_vec(&payload).unwrap(),
+        }
+    }
+
+    fn created(prefix: &str) -> Value {
+        json!({"m":{"rc":1,"t":0,"agent":"a","session":"s"},"e":"created","kind":"task","prefix":prefix,"fields":{},"parent":null,"links":[]})
+    }
+
+    #[test]
+    fn the_projection_counts_per_prefix_and_never_lowers() {
+        let mut v = ItemsProjection::empty();
+        let id = |p: &str, n: u64| crate::ids::make_id(p, n).unwrap();
+        ItemsProjection::apply(&mut v, &entry(0, id("FT", 1), created("FT")));
+        ItemsProjection::apply(&mut v, &entry(1, id("AS", 1), created("AS")));
+        // a gap (FT-5 with no FT-2..4) still raises the next number past it
+        ItemsProjection::apply(&mut v, &entry(2, id("FT", 5), created("FT")));
+        assert_eq!(
+            (
+                v.next_number("FT"),
+                v.next_number("AS"),
+                v.next_number("PL")
+            ),
+            (6, 2, 1)
+        );
+        assert!(v.bad.is_empty());
+    }
+
+    #[test]
+    fn a_stream_that_is_not_its_prefixs_id_is_unreadable() {
+        let mut v = ItemsProjection::empty();
+        // an AS item on an FT stream, and a stream that is no item at all
+        ItemsProjection::apply(&mut v, &entry(0, 3, created("AS")));
+        ItemsProjection::apply(&mut v, &entry(1, CLAIM_BASE + 1, created("FT")));
+        assert_eq!(v.bad, [0, 1]);
+        assert!(v.items.is_empty());
+    }
+
+    #[test]
+    fn only_tags_and_link_adds_commute() {
+        let safe = [
+            Event::Tagged {
+                add: vec![],
+                remove: vec![],
+            },
+            Event::LinkAdded {
+                link: Link {
+                    ty: "x".into(),
+                    to: 1,
+                },
+            },
+        ];
+        assert!(safe.iter().all(Event::merge_safe));
+        let unsafe_ = [
+            Event::Patched {
+                set: FieldMap::new(),
+                unset: vec![],
+                before: FieldMap::new(),
+            },
+            Event::LinkRemoved {
+                link: Link {
+                    ty: "x".into(),
+                    to: 1,
+                },
+            },
+            Event::Closed { resolution: None },
+            Event::Voided {},
+            Event::Moved {
+                from: None,
+                to: None,
+            },
+            Event::KindChanged {
+                from: "a".into(),
+                to: "b".into(),
+                set: FieldMap::new(),
+                unset: vec![],
+                before: FieldMap::new(),
+            },
+        ];
+        assert!(unsafe_.iter().all(|e| !e.merge_safe()));
+        assert_eq!(
+            Event::Tagged {
+                add: vec![],
+                remove: vec!["x".into()]
+            }
+            .name(),
+            "untag"
+        );
+        assert_eq!(
+            Event::Tagged {
+                add: vec!["x".into()],
+                remove: vec![]
+            }
+            .name(),
+            "tag"
+        );
     }
 }

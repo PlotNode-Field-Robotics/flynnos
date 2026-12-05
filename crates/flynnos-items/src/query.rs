@@ -1,0 +1,287 @@
+//! A small selector over items, used by bulk plan ops (`where`).
+//!
+//! `{"kinds":["task"],"state":"open","filter":{"status":"todo"},"text":"fix"}`.
+//! It follows the `find` filter language (equality, `eq`, `ne`, `in`, `lt`,
+//! `lte`, `gt`, `gte`, `exists`, `contains`) so a `where` selects what the
+//! same `find` would show.
+
+use crate::model::{ItemState, View};
+use crate::schema::{Problem, Schema};
+use serde_json::{Map, Value, json};
+
+/// Fields every item has besides its own: usable in a filter.
+pub const PSEUDO: [&str; 7] = [
+    "kind",
+    "id",
+    "parent",
+    "closed",
+    "claimed",
+    "blocked",
+    "has_children",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Open,
+    Closed,
+    Any,
+}
+
+#[derive(Clone, Debug)]
+pub struct Where {
+    pub kinds: Option<Vec<String>>,
+    pub state: State,
+    pub filter: Map<String, Value>,
+    pub text: Vec<String>,
+}
+
+fn bad(path: &str, msg: impl Into<String>) -> Problem {
+    Problem::new(path, "invalid_argument", msg)
+}
+
+impl Where {
+    /// Parse and check a `where` object. Every problem is reported.
+    pub fn parse(
+        schema: &dyn Schema,
+        v: &Value,
+        path: &str,
+        default_state: State,
+    ) -> Result<Where, Vec<Problem>> {
+        let Some(o) = v.as_object() else {
+            return Err(vec![bad(
+                path,
+                "where must be an object like {\"kinds\":[...],\"filter\":{...}}",
+            )]);
+        };
+        let mut errs = Vec::new();
+        for k in o.keys() {
+            if !["kinds", "state", "filter", "text"].contains(&k.as_str()) {
+                errs.push(
+                    bad(&format!("{path}/{k}"), format!("unknown property {k}"))
+                        .fix("allowed in where: kinds, state, filter, text"),
+                );
+            }
+        }
+        let kinds = match o.get("kinds") {
+            None => None,
+            Some(Value::Array(a)) => {
+                let mut out = Vec::new();
+                for (i, x) in a.iter().enumerate() {
+                    match x.as_str() {
+                        Some(k) if schema.kind(k).is_some() => out.push(k.to_owned()),
+                        Some(k) => errs.push(bad(
+                            &format!("{path}/kinds/{i}"),
+                            format!(
+                                "unknown kind {k:?}; kinds: {}",
+                                schema
+                                    .kinds()
+                                    .iter()
+                                    .map(|k| k.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        )),
+                        None => errs.push(bad(&format!("{path}/kinds/{i}"), "a kind is a string")),
+                    }
+                }
+                Some(out)
+            }
+            Some(_) => {
+                errs.push(bad(
+                    &format!("{path}/kinds"),
+                    "kinds must be a list of kind names",
+                ));
+                None
+            }
+        };
+        let state = match o.get("state").map(|s| s.as_str()) {
+            None => default_state,
+            Some(Some("open")) => State::Open,
+            Some(Some("closed")) => State::Closed,
+            Some(Some("any")) => State::Any,
+            Some(_) => {
+                errs.push(bad(
+                    &format!("{path}/state"),
+                    "state is open, closed or any",
+                ));
+                default_state
+            }
+        };
+        let filter = match o.get("filter") {
+            None => Map::new(),
+            Some(Value::Object(f)) => f.clone(),
+            Some(_) => {
+                errs.push(bad(&format!("{path}/filter"), "filter must be an object"));
+                Map::new()
+            }
+        };
+        let mut known: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
+        for kind in schema.kinds() {
+            for f in &kind.fields {
+                if !known.contains(&f.name) {
+                    known.push(f.name.clone());
+                }
+            }
+        }
+        for (k, w) in &filter {
+            let p = format!("{path}/filter/{k}");
+            if !known.contains(k) {
+                errs.push(
+                    bad(&p, format!("unknown filter key {k}"))
+                        .fix(format!("keys: {}", known.join(", "))),
+                );
+            }
+            if let Some(ops) = w.as_object() {
+                for (op, arg) in ops {
+                    match op.as_str() {
+                        "eq" | "ne" | "contains" | "lt" | "lte" | "gt" | "gte" | "exists" => {}
+                        "in" if arg.is_array() => {}
+                        "in" => errs.push(bad(&format!("{p}/in"), "in needs a list")),
+                        other => errs.push(bad(
+                            &format!("{p}/{other}"),
+                            format!("unknown operator {other}; use eq, ne, in, lt, lte, gt, gte, exists, contains"),
+                        )),
+                    }
+                }
+            }
+        }
+        let text = match o.get("text") {
+            None => Vec::new(),
+            Some(Value::String(t)) => t
+                .to_lowercase()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            Some(_) => {
+                errs.push(bad(&format!("{path}/text"), "text must be a string"));
+                Vec::new()
+            }
+        };
+        if errs.is_empty() {
+            Ok(Where {
+                kinds,
+                state,
+                filter,
+                text,
+            })
+        } else {
+            Err(errs)
+        }
+    }
+
+    /// Does this select everything it can see (no kinds, filter or text)?
+    pub fn is_match_all(&self) -> bool {
+        self.kinds.is_none() && self.filter.is_empty() && self.text.is_empty()
+    }
+
+    fn pseudo(&self, v: &View, it: &ItemState, key: &str, now: i64) -> Value {
+        match key {
+            "kind" => json!(it.kind),
+            "id" => json!(crate::ids::display(it.id)),
+            "parent" => it
+                .parent
+                .map(|p| json!(crate::ids::display(p)))
+                .unwrap_or(Value::Null),
+            "closed" => json!(it.closed.is_some()),
+            "claimed" => json!(v.live_claim(it.id, now).is_some()),
+            "blocked" => json!(!v.open_blockers(it.id).is_empty()),
+            "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
+            _ => Value::Null,
+        }
+    }
+
+    pub fn matches(&self, v: &View, it: &ItemState, now: i64) -> bool {
+        if it.voided {
+            return false;
+        }
+        match self.state {
+            State::Open if it.closed.is_some() => return false,
+            State::Closed if it.closed.is_none() => return false,
+            _ => {}
+        }
+        if self.kinds.as_ref().is_some_and(|k| !k.contains(&it.kind)) {
+            return false;
+        }
+        for (k, w) in &self.filter {
+            let have = if PSEUDO.contains(&k.as_str()) {
+                Some(self.pseudo(v, it, k, now))
+            } else {
+                it.fields.get(k).cloned()
+            };
+            if !cond(have.as_ref(), w) {
+                return false;
+            }
+        }
+        if !self.text.is_empty() {
+            let mut hay = crate::ids::display(it.id).to_lowercase();
+            for x in it.fields.values() {
+                match x {
+                    Value::String(s) => {
+                        hay.push(' ');
+                        hay.push_str(&s.to_lowercase());
+                    }
+                    Value::Array(a) => a.iter().filter_map(Value::as_str).for_each(|s| {
+                        hay.push(' ');
+                        hay.push_str(&s.to_lowercase());
+                    }),
+                    _ => {}
+                }
+            }
+            if !self.text.iter().all(|t| hay.contains(t)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Every match as `(id, version)`, in id order.
+    pub fn select(&self, v: &View, now: i64) -> Vec<(u64, u32)> {
+        v.items
+            .values()
+            .filter(|i| self.matches(v, i, now))
+            .map(|i| (i.id, i.version))
+            .collect()
+    }
+}
+
+fn cond(have: Option<&Value>, want: &Value) -> bool {
+    use std::cmp::Ordering::*;
+    let cmp = |a: &Value, b: &Value| -> Option<std::cmp::Ordering> {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?),
+            (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
+            _ => None,
+        }
+    };
+    let eq = |h: Option<&Value>, w: &Value| match h {
+        Some(Value::Array(a)) => a.contains(w),
+        Some(x) => x == w,
+        None => w.is_null(),
+    };
+    let Some(ops) = want.as_object() else {
+        return eq(have, want);
+    };
+    ops.iter().all(|(op, w)| match op.as_str() {
+        "eq" => eq(have, w),
+        "ne" => !eq(have, w),
+        "in" => w.as_array().is_some_and(|l| l.iter().any(|x| eq(have, x))),
+        "exists" => have.is_some_and(|x| !x.is_null()) == w.as_bool().unwrap_or(true),
+        "contains" => match (have, w) {
+            (Some(Value::String(h)), Value::String(x)) => {
+                h.to_lowercase().contains(&x.to_lowercase())
+            }
+            (Some(Value::Array(a)), x) => a.contains(x),
+            _ => false,
+        },
+        "lt" | "lte" | "gt" | "gte" => match have.and_then(|h| cmp(h, w)) {
+            Some(o) => match op.as_str() {
+                "lt" => o == Less,
+                "lte" => o != Greater,
+                "gt" => o == Greater,
+                _ => o != Less,
+            },
+            None => false,
+        },
+        _ => false,
+    })
+}

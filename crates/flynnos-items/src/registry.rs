@@ -1,0 +1,179 @@
+//! The plugin registry.
+//!
+//! A plugin is a [`Schema`]: it names kinds (each with an id prefix), link
+//! types and checks. [`Registry::add`] puts plugins side by side; the
+//! registry is itself a [`Schema`], so the store, the planner and the MCP
+//! layer see one model. Every plugin item lives in the one store and one
+//! ledger, so a single plan can touch tickets, assets and links all or
+//! nothing.
+//!
+//! Rules checked at `add`: kind names are unique, a prefix is one to three
+//! capital letters, and a prefix belongs to one plugin (kinds of one plugin
+//! may share a prefix and then share a counter, as ticket kinds share `FT`).
+
+use crate::ids::valid_prefix;
+use crate::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[derive(Default)]
+pub struct Registry {
+    plugins: Vec<Arc<dyn Schema>>,
+    kinds: Vec<KindSpec>,
+    /// kind name -> index of the plugin that owns it
+    owner: BTreeMap<String, usize>,
+    /// prefix -> index of the plugin that owns it
+    prefix_owner: BTreeMap<String, usize>,
+    links: Vec<LinkType>,
+    /// old prefix -> current prefix
+    legacy: BTreeMap<String, String>,
+    name: String,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Registry {
+            name: "registry/1".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Register a plugin. Refuses (and changes nothing) on a duplicate kind
+    /// name, an unusable prefix, a prefix another plugin owns, or a link
+    /// type of the same name that means something else.
+    pub fn add(&mut self, plugin: Arc<dyn Schema>) -> Result<(), String> {
+        let idx = self.plugins.len();
+        let mut seen_kinds = Vec::new();
+        for k in plugin.kinds() {
+            if !valid_prefix(&k.prefix) {
+                return Err(format!(
+                    "kind {} has prefix {:?}; a prefix is one to three capital letters",
+                    k.name, k.prefix
+                ));
+            }
+            if self.owner.contains_key(&k.name) || seen_kinds.contains(&&k.name) {
+                return Err(format!("kind {} is already registered", k.name));
+            }
+            if let Some(o) = self.prefix_owner.get(&k.prefix)
+                && *o != idx
+            {
+                return Err(format!(
+                    "prefix {} of kind {} belongs to plugin {}",
+                    k.prefix,
+                    k.name,
+                    self.plugins[*o].name()
+                ));
+            }
+            seen_kinds.push(&k.name);
+        }
+        for l in plugin.link_types() {
+            if let Some(have) = self.links.iter().find(|x| x.name == l.name)
+                && have != l
+            {
+                return Err(format!(
+                    "link type {} is already registered with a different meaning",
+                    l.name
+                ));
+            }
+        }
+        for k in plugin.kinds() {
+            self.owner.insert(k.name.clone(), idx);
+            self.prefix_owner.insert(k.prefix.clone(), idx);
+            self.kinds.push(k.clone());
+        }
+        for l in plugin.link_types() {
+            if !self.links.iter().any(|x| x.name == l.name) {
+                self.links.push(l.clone());
+            }
+        }
+        for (old, now) in plugin.legacy_prefixes() {
+            self.legacy.insert(old, now);
+        }
+        self.name = format!(
+            "registry/1[{}{}{}]",
+            self.plugins
+                .iter()
+                .map(|p| p.name().to_owned())
+                .collect::<Vec<_>>()
+                .join("+"),
+            if self.plugins.is_empty() { "" } else { "+" },
+            plugin.name()
+        );
+        self.plugins.push(plugin);
+        Ok(())
+    }
+
+    /// Builder form of [`Registry::add`].
+    pub fn with(mut self, plugin: Arc<dyn Schema>) -> Result<Self, String> {
+        self.add(plugin)?;
+        Ok(self)
+    }
+
+    /// Accept `old` on input as a stand-in for the registered prefix `now`.
+    pub fn alias(&mut self, old: &str, now: &str) -> Result<(), String> {
+        if !valid_prefix(old) || !self.prefix_owner.contains_key(now) {
+            return Err(format!(
+                "cannot alias {old:?} to {now:?}: {now} is not a registered prefix"
+            ));
+        }
+        if self.prefix_owner.contains_key(old) {
+            return Err(format!(
+                "{old} is a registered prefix and cannot be an alias"
+            ));
+        }
+        self.legacy.insert(old.to_owned(), now.to_owned());
+        Ok(())
+    }
+
+    pub fn plugins(&self) -> &[Arc<dyn Schema>] {
+        &self.plugins
+    }
+
+    fn plugin_of(&self, kind: &KindSpec) -> Option<&Arc<dyn Schema>> {
+        self.owner.get(&kind.name).map(|i| &self.plugins[*i])
+    }
+}
+
+impl Schema for Registry {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn kinds(&self) -> &[KindSpec] {
+        &self.kinds
+    }
+    fn link_types(&self) -> &[LinkType] {
+        &self.links
+    }
+    /// The first plugin's columns; a read that names no fields uses these.
+    fn summary_fields(&self) -> &[&str] {
+        self.plugins.first().map_or(&[], |p| p.summary_fields())
+    }
+    fn validate(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
+        self.plugin_of(kind)
+            .map(|p| p.validate(kind, fields, path))
+            .unwrap_or_default()
+    }
+    fn text_key(&self, kind: &KindSpec, fields: &FieldMap) -> Option<String> {
+        self.plugin_of(kind)?.text_key(kind, fields)
+    }
+    fn create_warnings(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Warning> {
+        self.plugin_of(kind)
+            .map(|p| p.create_warnings(kind, fields, path))
+            .unwrap_or_default()
+    }
+    fn legacy_prefix(&self, old: &str) -> Option<String> {
+        self.legacy.get(old).cloned()
+    }
+    fn legacy_prefixes(&self) -> Vec<(String, String)> {
+        self.legacy
+            .iter()
+            .map(|(a, b)| (a.clone(), b.clone()))
+            .collect()
+    }
+    fn map_status(&self, from: &KindSpec, to: &KindSpec, status: &str) -> Option<String> {
+        match self.plugin_of(to) {
+            Some(p) => p.map_status(from, to, status),
+            None => None,
+        }
+    }
+}

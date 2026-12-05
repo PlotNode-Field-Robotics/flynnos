@@ -25,6 +25,9 @@ pub const CODES: &[&str] = &[
     "cursor_invalid",
     "unavailable",
     "internal_error",
+    "too_many",
+    "not_supported",
+    "payload_too_large",
 ];
 
 /// What to call next after a code. `args` is a hint, not a promise.
@@ -55,6 +58,7 @@ pub fn legal_next(code: &str) -> Vec<Value> {
         "read_only" => vec![t("find", "reads still work"), t("get", "reads still work")],
         "cursor_invalid" => vec![t("find", "run the query again without a cursor")],
         "not_found" => vec![t("find", "search by text")],
+        "too_many" => vec![t("find", "count what the filter matches, then narrow it")],
         "illegal_state" | "cycle" => vec![t("get", "read the current state")],
         "invalid_argument" => vec![],
         _ => vec![t("brief", "orient again")],

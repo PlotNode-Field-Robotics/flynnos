@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 pub struct DomainPlan {
     /// Digest over the canonical ops, the principal and every version read.
     pub digest: String,
-    /// subject -> version token it was read at (`T-12` -> `v:3`).
+    /// subject -> version token it was read at (`FT-12` -> `v:3`).
     pub reads: Vec<(String, String)>,
     /// Compact, per-op "what would change" for the preview.
     pub preview: Vec<Value>,

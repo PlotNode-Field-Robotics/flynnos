@@ -247,12 +247,24 @@ where
         clock: Arc<dyn Clock>,
         rng: Arc<dyn Rng>,
     ) -> Result<Self, String> {
+        for k in schema.kinds() {
+            if !crate::ids::valid_prefix(&k.prefix) {
+                return Err(format!(
+                    "kind {} has id prefix {:?}; a prefix is one to three capital letters",
+                    k.name, k.prefix
+                ));
+            }
+        }
         let state = disc::load(&store, &Sha256Digest)
             .map_err(|e| format!("ledger does not load: {e:?}"))?;
         let mut registry = Registry::new();
         for k in kinds::ALL {
             registry.set_current(k, 1).map_err(|e| format!("{e:?}"))?;
         }
+        // Created records written before per-prefix numbering carry no prefix
+        registry
+            .add_step(kinds::CREATED, 1, 2, crate::model::upcast_created_v1)
+            .map_err(|e| format!("{e:?}"))?;
         let mut stream_ver = BTreeMap::new();
         let mut entries = Vec::new();
         for r in state.records() {
@@ -317,13 +329,14 @@ where
         presented: Option<&Presented>,
         ops: &Value,
     ) -> Result<Planned, Refused> {
-        // Parse and expand templates first, without the lock: only the
-        // simulation needs the read model.
-        let parsed = plan::parse_ops(&*self.schema, ops).map_err(|problems| Refused {
-            problems,
-            ..Default::default()
-        })?;
+        // `where` selects from the live state, so parse under the lock.
         let g = self.lock();
+        let parsed = plan::parse_ops_in(&*self.schema, &g.view, self.clock.now_ms(), ops).map_err(
+            |problems| Refused {
+                problems,
+                ..Default::default()
+            },
+        )?;
         plan::plan_parsed(
             &*self.schema,
             &g.view,
@@ -396,10 +409,36 @@ where
                 ..Default::default()
             });
         }
-        let first_id = g.view.next_item;
+        // Hand out numbers: per prefix, one more than the highest ever held.
+        let mut new_ids: Vec<u64> = Vec::new();
+        {
+            let mut next: BTreeMap<String, u64> = BTreeMap::new();
+            for e in &live.effects {
+                if let Effect::Create { kind, .. } = e {
+                    let prefix = self
+                        .schema
+                        .kind(kind)
+                        .map(|k| k.prefix.clone())
+                        .ok_or_else(|| {
+                            Failure::new("internal_error", format!("kind {kind} vanished"))
+                        })?;
+                    let n = next
+                        .entry(prefix.clone())
+                        .or_insert_with(|| g.view.next_number(&prefix));
+                    let id = crate::ids::make_id(&prefix, *n).ok_or_else(|| {
+                        Failure::new(
+                            "internal_error",
+                            format!("prefix {prefix} has run out of numbers; nothing was written"),
+                        )
+                    })?;
+                    *n += 1;
+                    new_ids.push(id);
+                }
+            }
+        }
         let id_of = |t: Tgt| match t {
             Tgt::Item(i) => i,
-            Tgt::New(n) => first_id + n as u64,
+            Tgt::New(n) => new_ids[n],
         };
         let mut created = Vec::new();
         let mut recs: Vec<WriteRec> = Vec::new();
@@ -412,7 +451,7 @@ where
                     parent,
                     links,
                 } => {
-                    let id = first_id + *idx as u64;
+                    let id = new_ids[*idx];
                     created.push((id, kind.clone()));
                     WriteRec::Create {
                         id,
@@ -449,13 +488,25 @@ where
                     resolution: resolution.clone(),
                 },
                 Effect::Reopen { id } => WriteRec::Reopen { id: *id },
+                Effect::KindChange { id, to, set, unset } => WriteRec::KindChange {
+                    id: *id,
+                    to: to.clone(),
+                    set: set.clone(),
+                    unset: unset.clone(),
+                },
+                Effect::Tag { id, add, remove } => WriteRec::Tag {
+                    id: *id,
+                    add: add.clone(),
+                    remove: remove.clone(),
+                },
+                Effect::Void { id } => WriteRec::Void { id: *id },
             });
         }
         let evs = events_for(&g.view, &recs).map_err(|m| Failure::new("internal_error", m))?;
         let handles = live
             .handles
             .iter()
-            .map(|(h, i)| (h.clone(), first_id + *i as u64))
+            .map(|(h, i)| (h.clone(), new_ids[*i]))
             .collect();
         let mut c = self.write(&mut g, actor, now, evs, journal)?;
         c.created = created;
@@ -479,7 +530,7 @@ where
             _ => {
                 return Err(Failure::new(
                     "not_found",
-                    format!("item {item} does not exist"),
+                    format!("item {} does not exist", crate::ids::display(item)),
                 ));
             }
         }
@@ -607,17 +658,17 @@ where
                 None => problems.push(Problem::new(
                     p,
                     "not_found",
-                    format!("item {id} does not exist"),
+                    format!("item {} does not exist", crate::ids::display(*id)),
                 )),
                 Some(it) if it.voided => problems.push(Problem::new(
                     p,
                     "not_found",
-                    format!("item {id} was undone"),
+                    format!("item {} was undone", crate::ids::display(*id)),
                 )),
                 Some(it) if it.closed.is_some() => problems.push(Problem::new(
                     p,
                     "illegal_state",
-                    format!("item {id} is closed"),
+                    format!("item {} is closed", crate::ids::display(*id)),
                 )),
                 Some(_) => {
                     if let Some(c) = g.view.live_claim(*id, now) {
@@ -627,8 +678,11 @@ where
                                 p,
                                 "locked",
                                 format!(
-                                    "item {id} is held by {} until t={} ms (cl-{})",
-                                    c.holder.agent, c.expires_ms, c.no
+                                    "item {} is held by {} until t={} ms (cl-{})",
+                                    crate::ids::display(*id),
+                                    c.holder.agent,
+                                    c.expires_ms,
+                                    c.no
                                 ),
                             )
                             .fix("renew your own claim with its token, or wait for expiry"),
@@ -731,7 +785,10 @@ where
             if g.view.item_gen.get(id) != Some(gen_no) {
                 return Err(Failure::new(
                     "stale_generation",
-                    format!("item {id} was claimed again since; cl-{claim} no longer holds it"),
+                    format!(
+                        "item {} was claimed again since; cl-{claim} no longer holds it",
+                        crate::ids::display(*id)
+                    ),
                 ));
             }
         }
@@ -860,17 +917,25 @@ where
         let mut g = self.lock();
         check(&g.view).map_err(CommitErr::Check)?;
         let mut created = Vec::new();
-        let mut want = g.view.next_item;
+        // per prefix, the next number the store would hand out
+        let mut want: BTreeMap<String, u64> = BTreeMap::new();
         for r in recs {
             if let WriteRec::Create { id, kind, .. } = r {
-                if *id != want {
+                let prefix = crate::ids::split_id(*id)
+                    .map(|(p, _)| p)
+                    .unwrap_or_default();
+                let n = want
+                    .entry(prefix.clone())
+                    .or_insert_with(|| g.view.next_number(&prefix));
+                let next = crate::ids::make_id(&prefix, *n).unwrap_or(0);
+                if *id != next {
                     return Err(CommitErr::IdsMoved {
                         chosen: *id,
-                        next_free: want,
+                        next_free: next,
                     });
                 }
                 created.push((*id, kind.clone()));
-                want += 1;
+                *n += 1;
             }
         }
         let evs = events_for(&g.view, recs)
@@ -1052,7 +1117,7 @@ where
                 .encode();
                 drafts.push(Draft {
                     kind,
-                    sv: 1,
+                    sv: kinds::current_sv(kind),
                     stream,
                     sver: *v,
                     label: LABEL_AI_GUESS,
@@ -1186,7 +1251,7 @@ fn drift_conflict(view: &View, id: u64, expected: u32, current: u32) -> Conflict
     };
     Conflict {
         id,
-        path: format!("/reads/{id}"),
+        path: format!("/reads/{}", crate::ids::display(id)),
         expected,
         current,
         changed_by,

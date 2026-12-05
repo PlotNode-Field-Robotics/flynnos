@@ -13,11 +13,47 @@ pub type FieldMap = Map<String, Value>;
 /// The type of one field. Values are checked strictly: no coercion.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldType {
-    Text { max: usize },
-    Int { min: i64, max: i64 },
+    Text {
+        max: usize,
+    },
+    Int {
+        min: i64,
+        max: i64,
+    },
     Bool,
     Enum(Vec<String>),
-    TextList { max_items: usize, max_len: usize },
+    TextList {
+        max_items: usize,
+        max_len: usize,
+    },
+    /// Text meant to be read as Markdown, at most `max` characters.
+    Markdown {
+        max: usize,
+    },
+    /// `[a-z0-9][a-z0-9-]{0,39}`
+    Slug,
+    SlugList {
+        max_items: usize,
+    },
+    /// `"2026-12-08"` (all day) or `"2026-12-08T09:00-05:00[America/New_York]"`
+    /// (RFC 9557: the offset is required, the zone name optional).
+    When,
+    /// `{"amount":"42.50","currency":"USD"}`
+    Money,
+    /// `[{"text":"at most 200 characters","done":false}]`
+    Checklist {
+        max_items: usize,
+    },
+    /// An item id such as `AS-7`, of one of the listed prefixes.
+    Ref {
+        namespaces: Vec<String>,
+    },
+    /// A nested map checked strictly against its own field list.
+    Object {
+        fields: Vec<FieldSpec>,
+    },
+    /// Any other type, flagged: kept out of logs and masked in text mirrors.
+    Sensitive(Box<FieldType>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -43,7 +79,7 @@ impl FieldSpec {
 pub struct KindSpec {
     /// The kind name, e.g. `task`.
     pub name: String,
-    /// The id prefix, e.g. `T` for `T-21`.
+    /// The id prefix, e.g. `FT` for `FT-21`. Kinds may share a prefix (they then share one counter).
     pub prefix: String,
     /// Kinds this kind may sit under. Empty means it cannot have a parent.
     pub parent_kinds: Vec<String>,
@@ -154,6 +190,32 @@ pub trait Schema: Send + Sync {
     fn kind_for_prefix(&self, prefix: &str) -> Option<&KindSpec> {
         self.kinds().iter().find(|k| k.prefix == prefix)
     }
+    /// Does this schema number items under `prefix`?
+    fn prefix_known(&self, prefix: &str) -> bool {
+        self.kinds().iter().any(|k| k.prefix == prefix)
+    }
+    /// An old id prefix this schema still accepts on input (`T` for `FT`),
+    /// and the prefix it stands for now.
+    fn legacy_prefix(&self, old: &str) -> Option<String> {
+        self.legacy_prefixes()
+            .into_iter()
+            .find(|(o, _)| o == old)
+            .map(|(_, n)| n)
+    }
+    /// All `(old, current)` prefix pairs this schema accepts on input.
+    fn legacy_prefixes(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// The status an item takes when its kind changes from `from` to `to`.
+    /// Default: keep the value if the new kind allows it, else the new
+    /// kind's first status. `None` when the new kind has no status field.
+    fn map_status(&self, _from: &KindSpec, to: &KindSpec, status: &str) -> Option<String> {
+        match &to.field("status")?.ty {
+            FieldType::Enum(v) if v.iter().any(|x| x == status) => Some(status.to_owned()),
+            FieldType::Enum(v) => v.first().cloned(),
+            _ => None,
+        }
+    }
     /// A short description of the model for tool descriptions.
     fn describe(&self) -> String {
         let mut s = format!("Model {}. Kinds: ", self.name());
@@ -195,46 +257,249 @@ pub fn type_name(t: &FieldType) -> String {
         FieldType::Bool => "bool".into(),
         FieldType::Enum(v) => v.join("|"),
         FieldType::TextList { max_items, .. } => format!("list<={max_items} of text"),
+        FieldType::Markdown { max } => format!("markdown<={max}"),
+        FieldType::Slug => "slug".into(),
+        FieldType::SlugList { max_items } => format!("list<={max_items} of slug"),
+        FieldType::When => "when".into(),
+        FieldType::Money => "money".into(),
+        FieldType::Checklist { max_items } => format!("checklist<={max_items}"),
+        FieldType::Ref { namespaces } => format!("ref {}", namespaces.join("|")),
+        FieldType::Object { fields } => format!(
+            "object{{{}}}",
+            fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        FieldType::Sensitive(t) => format!("sensitive {}", type_name(t)),
     }
+}
+
+/// The text a masked value shows.
+pub const MASK: &str = "\u{2022}\u{2022}\u{2022}";
+
+/// Is the field marked sensitive?
+pub fn is_sensitive(ty: &FieldType) -> bool {
+    matches!(ty, FieldType::Sensitive(_))
+}
+
+/// A copy of `fields` for text mirrors and logs: sensitive values shown as
+/// [`MASK`] unless `full`. Fields the kind does not know are kept as they are.
+pub fn mask_fields(kind: &KindSpec, fields: &FieldMap, full: bool) -> FieldMap {
+    fields
+        .iter()
+        .map(|(k, v)| {
+            let hide = !full && kind.field(k).is_some_and(|f| is_sensitive(&f.ty));
+            (k.clone(), if hide { json!(MASK) } else { v.clone() })
+        })
+        .collect()
+}
+
+fn is_slug(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 40
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+fn digits(s: &str, n: usize) -> Option<u32> {
+    (s.len() == n && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
+}
+
+fn valid_date(s: &str) -> bool {
+    let (Some(y), Some(m), Some(d)) = (
+        s.get(0..4).and_then(|x| digits(x, 4)),
+        s.get(5..7).and_then(|x| digits(x, 2)),
+        s.get(8..10).and_then(|x| digits(x, 2)),
+    ) else {
+        return false;
+    };
+    if s.len() != 10 || &s[4..5] != "-" || &s[7..8] != "-" || !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    d <= dim
+}
+
+fn valid_when(s: &str) -> bool {
+    if s.len() == 10 {
+        return valid_date(s);
+    }
+    let Some((date, rest)) = s.split_once('T') else {
+        return false;
+    };
+    if !valid_date(date) {
+        return false;
+    }
+    // time, then the offset (required), then an optional [zone]
+    let (rest, zone) = match rest.split_once('[') {
+        Some((r, z)) => match z.strip_suffix(']') {
+            Some(z) => (r, Some(z)),
+            None => return false,
+        },
+        None => (rest, None),
+    };
+    if let Some(z) = zone
+        && (z.is_empty()
+            || z.len() > 64
+            || !z
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_+-/.".contains(&b)))
+    {
+        return false;
+    }
+    let (time, off) = if let Some(t) = rest.strip_suffix('Z') {
+        (t, None)
+    } else if let Some(i) = rest.rfind(['+', '-']) {
+        (&rest[..i], Some(&rest[i + 1..]))
+    } else {
+        return false;
+    };
+    let (hm, frac) = match time.split_once('.') {
+        Some((a, f)) => (a, Some(f)),
+        None => (time, None),
+    };
+    if frac.is_some_and(|f| f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    let parts: Vec<&str> = hm.split(':').collect();
+    let ok_time = match parts.as_slice() {
+        [h, m] => digits(h, 2).is_some_and(|h| h < 24) && digits(m, 2).is_some_and(|m| m < 60),
+        [h, m, sec] => {
+            digits(h, 2).is_some_and(|h| h < 24)
+                && digits(m, 2).is_some_and(|m| m < 60)
+                && digits(sec, 2).is_some_and(|x| x < 60)
+        }
+        _ => false,
+    };
+    if !ok_time || (frac.is_some() && parts.len() != 3) {
+        return false;
+    }
+    match off {
+        None => true,
+        Some(o) => match o.split_once(':') {
+            Some((h, m)) => {
+                digits(h, 2).is_some_and(|h| h < 24) && digits(m, 2).is_some_and(|m| m < 60)
+            }
+            None => false,
+        },
+    }
+}
+
+fn valid_amount(s: &str) -> bool {
+    let (int, frac) = match s.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (s, None),
+    };
+    (1..=15).contains(&int.len())
+        && int.bytes().all(|b| b.is_ascii_digit())
+        && frac.is_none_or(|f| (1..=4).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn valid_ref(s: &str, namespaces: &[String]) -> bool {
+    let Some((p, n)) = s.split_once('-') else {
+        return false;
+    };
+    namespaces.iter().any(|x| x == p)
+        && !n.is_empty()
+        && n.len() <= 12
+        && !n.starts_with('0')
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && n.parse::<u64>().is_ok_and(|n| n <= crate::ids::MAX_NUM)
+}
+
+/// Check a nested map strictly against `fields`.
+fn check_object(fields: &[FieldSpec], v: &Value, path: &str, label: &str) -> Vec<Problem> {
+    let Some(o) = v.as_object() else {
+        return vec![Problem::new(
+            path,
+            "invalid_argument",
+            format!("{label} must be an object"),
+        )];
+    };
+    let mut out = Vec::new();
+    for (k, x) in o {
+        let p = format!("{path}/{k}");
+        match fields.iter().find(|f| &f.name == k) {
+            None => out.push(
+                Problem::new(
+                    p,
+                    "invalid_argument",
+                    format!("unknown field {k} in {label}"),
+                )
+                .fix(format!(
+                    "fields of {label}: {}",
+                    fields
+                        .iter()
+                        .map(|f| f.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            ),
+            Some(spec) => out.extend(check_value(spec, x, &p)),
+        }
+    }
+    for f in fields.iter().filter(|f| f.required) {
+        if !o.contains_key(&f.name) {
+            out.push(Problem::new(
+                format!("{path}/{}", f.name),
+                "invalid_argument",
+                format!("{} is required in {label}", f.name),
+            ));
+        }
+    }
+    out
 }
 
 /// Check one value against its field type. Strict: a number is not a string,
 /// nothing is coerced.
-pub fn check_value(spec: &FieldSpec, v: &Value, path: &str) -> Option<Problem> {
+pub fn check_value(spec: &FieldSpec, v: &Value, path: &str) -> Vec<Problem> {
+    check_type(&spec.name, &spec.ty, v, path)
+}
+
+fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem> {
     let bad = |msg: String| Some(Problem::new(path, "invalid_argument", msg));
-    match &spec.ty {
-        FieldType::Text { max } => match v {
+    let one = |p: Option<Problem>| p.into_iter().collect::<Vec<_>>();
+    match ty {
+        FieldType::Text { max } => one(match v {
             Value::String(s) if s.chars().count() <= *max => None,
-            Value::String(_) => bad(format!("{} must be at most {max} characters", spec.name)),
-            _ => bad(format!("{} must be a string", spec.name)),
-        },
-        FieldType::Int { min, max } => match v.as_i64() {
+            Value::String(_) => bad(format!("{} must be at most {max} characters", name)),
+            _ => bad(format!("{} must be a string", name)),
+        }),
+        FieldType::Int { min, max } => one(match v.as_i64() {
             Some(n) if n >= *min && n <= *max => None,
-            Some(_) => bad(format!("{} must be between {min} and {max}", spec.name)),
-            None => bad(format!("{} must be an integer", spec.name)),
-        },
-        FieldType::Bool => {
-            if v.is_boolean() {
-                None
-            } else {
-                bad(format!("{} must be true or false", spec.name))
-            }
-        }
-        FieldType::Enum(values) => match v.as_str() {
+            Some(_) => bad(format!("{} must be between {min} and {max}", name)),
+            None => bad(format!("{} must be an integer", name)),
+        }),
+        FieldType::Bool => one(if v.is_boolean() {
+            None
+        } else {
+            bad(format!("{} must be true or false", name))
+        }),
+        FieldType::Enum(values) => one(match v.as_str() {
             Some(s) if values.iter().any(|x| x == s) => None,
             _ => Some(
                 Problem::new(
                     path,
                     "invalid_argument",
-                    format!("{} must be one of {}", spec.name, values.join(", ")),
+                    format!("{} must be one of {}", name, values.join(", ")),
                 )
                 .fix(format!(
                     "use \"{}\"",
                     values.first().map(String::as_str).unwrap_or("")
                 )),
             ),
-        },
-        FieldType::TextList { max_items, max_len } => match v.as_array() {
+        }),
+        FieldType::TextList { max_items, max_len } => one(match v.as_array() {
             Some(a) if a.len() <= *max_items => {
                 if a.iter()
                     .all(|x| x.as_str().is_some_and(|s| s.chars().count() <= *max_len))
@@ -243,16 +508,129 @@ pub fn check_value(spec: &FieldSpec, v: &Value, path: &str) -> Option<Problem> {
                 } else {
                     bad(format!(
                         "{} must be a list of strings of at most {max_len} characters",
-                        spec.name
+                        name
                     ))
                 }
             }
-            Some(_) => bad(format!(
-                "{} must have at most {max_items} entries",
-                spec.name
+            Some(_) => bad(format!("{} must have at most {max_items} entries", name)),
+            None => bad(format!("{} must be a list of strings", name)),
+        }),
+        FieldType::Markdown { max } => one(match v {
+            Value::String(s) if s.chars().count() <= *max => None,
+            Value::String(_) => bad(format!("{} must be at most {max} characters", name)),
+            _ => bad(format!("{} must be a string", name)),
+        }),
+        FieldType::Slug => one(match v.as_str() {
+            Some(s) if is_slug(s) => None,
+            _ => bad(format!(
+                "{} must be a slug: lower-case letters, digits and hyphens, at most 40, not starting with a hyphen",
+                name
             )),
-            None => bad(format!("{} must be a list of strings", spec.name)),
-        },
+        }),
+        FieldType::SlugList { max_items } => one(match v.as_array() {
+            Some(a) if a.len() > *max_items => {
+                bad(format!("{} must have at most {max_items} entries", name))
+            }
+            Some(a) if a.iter().all(|x| x.as_str().is_some_and(is_slug)) => None,
+            Some(_) => bad(format!("{} must be a list of slugs", name)),
+            None => bad(format!("{} must be a list of slugs", name)),
+        }),
+        FieldType::When => one(match v.as_str() {
+            Some(s) if valid_when(s) => None,
+            _ => Some(
+                Problem::new(
+                    path,
+                    "invalid_argument",
+                    format!("{} must be a date or a date-time with an offset", name),
+                )
+                .fix("\"2026-12-08\" or \"2026-12-08T09:00-05:00[America/New_York]\""),
+            ),
+        }),
+        FieldType::Money => {
+            let Some(o) = v.as_object() else {
+                return one(bad(format!(
+                    "{} must be an object {{amount, currency}}",
+                    name
+                )));
+            };
+            let mut out = Vec::new();
+            for k in o.keys().filter(|k| *k != "amount" && *k != "currency") {
+                out.push(Problem::new(
+                    format!("{path}/{k}"),
+                    "invalid_argument",
+                    format!("unknown field {k} in {}", name),
+                ));
+            }
+            match o.get("amount").and_then(Value::as_str) {
+                Some(a) if valid_amount(a) => {}
+                _ => out.push(
+                    Problem::new(
+                        format!("{path}/amount"),
+                        "invalid_argument",
+                        format!("{} amount must be a decimal string", name),
+                    )
+                    .fix("{\"amount\":\"42.50\",\"currency\":\"USD\"}"),
+                ),
+            }
+            match o.get("currency").and_then(Value::as_str) {
+                Some(c) if c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()) => {}
+                _ => out.push(Problem::new(
+                    format!("{path}/currency"),
+                    "invalid_argument",
+                    format!("{} currency must be three capital letters", name),
+                )),
+            }
+            out
+        }
+        FieldType::Checklist { max_items } => {
+            let Some(a) = v.as_array() else {
+                return one(bad(format!("{} must be a list of {{text, done}}", name)));
+            };
+            if a.len() > *max_items {
+                return one(bad(format!(
+                    "{} must have at most {max_items} entries",
+                    name
+                )));
+            }
+            let mut out = Vec::new();
+            for (i, e) in a.iter().enumerate() {
+                let p = format!("{path}/{i}");
+                let ok = e.as_object().is_some_and(|o| {
+                    o.len() == 2
+                        && o.get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| !t.is_empty() && t.chars().count() <= 200)
+                        && o.get("done").is_some_and(Value::is_boolean)
+                });
+                if !ok {
+                    out.push(
+                        Problem::new(
+                            p,
+                            "invalid_argument",
+                            format!("{} entries are {{text (1 to 200 characters), done (true or false)}}", name),
+                        )
+                        .fix("{\"text\":\"torque checked\",\"done\":false}"),
+                    );
+                }
+            }
+            out
+        }
+        FieldType::Ref { namespaces } => one(match v.as_str() {
+            Some(s) if valid_ref(s, namespaces) => None,
+            _ => Some(
+                Problem::new(
+                    path,
+                    "invalid_argument",
+                    format!("{} must be an id of {}", name, namespaces.join(" or ")),
+                )
+                .fix(format!(
+                    "like \"{}-7\"",
+                    namespaces.first().map(String::as_str).unwrap_or("AS")
+                )),
+            ),
+        }),
+        FieldType::Object { fields } => check_object(fields, v, path, name),
+        FieldType::Sensitive(inner) => check_type(name, inner, v, path),
     }
 }
 
@@ -349,13 +727,13 @@ impl Default for TestSchema {
             kinds: vec![
                 KindSpec {
                     name: "epic".into(),
-                    prefix: "E".into(),
+                    prefix: "FT".into(),
                     parent_kinds: vec![],
                     fields: common(false),
                 },
                 KindSpec {
                     name: "task".into(),
-                    prefix: "T".into(),
+                    prefix: "FT".into(),
                     parent_kinds: vec!["epic".into()],
                     fields: common(false),
                 },
@@ -388,6 +766,11 @@ impl Schema for TestSchema {
     }
     fn summary_fields(&self) -> &[&str] {
         &["title", "status"]
+    }
+    /// Before per-prefix numbering this schema's epics were `E-n` and its
+    /// tasks `T-n`, one shared counter; they are all `FT-n` now.
+    fn legacy_prefixes(&self) -> Vec<(String, String)> {
+        vec![("E".into(), "FT".into()), ("T".into(), "FT".into())]
     }
     fn create_warnings(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Warning> {
         if kind.name == "task" && !fields.contains_key("description") {
@@ -441,5 +824,256 @@ mod tests {
         let p = validate_fields(&s, k, &f, "/f", true);
         assert_eq!(p.len(), 3);
         assert!(p.iter().all(|x| x.code == "invalid_argument"));
+    }
+
+    fn ok(ty: FieldType, v: Value) -> bool {
+        check_value(&FieldSpec::new("f", ty, false, ""), &v, "/f").is_empty()
+    }
+
+    #[test]
+    fn markdown_and_slugs() {
+        assert!(ok(FieldType::Markdown { max: 5 }, json!("# hi")));
+        assert!(!ok(FieldType::Markdown { max: 3 }, json!("# hi")));
+        assert!(!ok(FieldType::Markdown { max: 9 }, json!(5)));
+        for good in ["a", "home-solar", "0day", &"a".repeat(40)] {
+            assert!(ok(FieldType::Slug, json!(good)), "{good}");
+        }
+        for bad in ["", "-a", "A", "a_b", "a b", &"a".repeat(41)] {
+            assert!(!ok(FieldType::Slug, json!(bad)), "{bad}");
+        }
+        assert!(!ok(FieldType::Slug, json!(1)));
+        assert!(ok(FieldType::SlugList { max_items: 2 }, json!(["a", "b"])));
+        assert!(!ok(FieldType::SlugList { max_items: 1 }, json!(["a", "b"])));
+        assert!(!ok(FieldType::SlugList { max_items: 2 }, json!(["a", "B"])));
+        assert!(!ok(FieldType::SlugList { max_items: 2 }, json!("a")));
+    }
+
+    #[test]
+    fn when_dates_and_datetimes() {
+        for good in [
+            "2026-12-08",
+            "2024-02-29",
+            "2026-12-08T09:00-05:00",
+            "2026-12-08T09:00:30+00:00",
+            "2026-12-08T09:00Z",
+            "2026-12-08T09:00:30.123Z",
+            "2026-12-08T09:00-05:00[America/New_York]",
+            "2026-06-01T00:00+09:00[Asia/Tokyo]",
+        ] {
+            assert!(ok(FieldType::When, json!(good)), "{good}");
+        }
+        for bad in [
+            "",
+            "2026-13-01",
+            "2026-02-29",
+            "2026-00-10",
+            "2026-12-00",
+            "2026-12-32",
+            "2026-1-8",
+            "26-12-08",
+            "2026-12-08T09:00", // offset is required
+            "2026-12-08T09:00[America/New_York]",
+            "2026-12-08T24:00Z",
+            "2026-12-08T09:60Z",
+            "2026-12-08T09:00:61Z",
+            "2026-12-08T09:00-0500",
+            "2026-12-08T09:00-05:00[]",
+            "2026-12-08T09:00-05:00[bad zone]",
+            "2026-12-08T09:00-05:00[America/New_York",
+            "2026-12-08T09.5Z",
+            "2026-12-08 09:00Z",
+        ] {
+            assert!(!ok(FieldType::When, json!(bad)), "{bad}");
+        }
+        assert!(!ok(FieldType::When, json!(20261208)));
+    }
+
+    #[test]
+    fn money_is_a_decimal_string_and_a_currency() {
+        assert!(ok(
+            FieldType::Money,
+            json!({"amount":"42.50","currency":"USD"})
+        ));
+        assert!(ok(FieldType::Money, json!({"amount":"0","currency":"EUR"})));
+        for bad in [
+            json!({"amount":42.5,"currency":"USD"}),
+            json!({"amount":"42.","currency":"USD"}),
+            json!({"amount":".5","currency":"USD"}),
+            json!({"amount":"-1","currency":"USD"}),
+            json!({"amount":"1,000","currency":"USD"}),
+            json!({"amount":"1.23456","currency":"USD"}),
+            json!({"amount":"1","currency":"usd"}),
+            json!({"amount":"1","currency":"US"}),
+            json!({"amount":"1"}),
+            json!({"currency":"USD"}),
+            json!({"amount":"1","currency":"USD","note":"x"}),
+            json!("42.50 USD"),
+        ] {
+            assert!(!ok(FieldType::Money, bad.clone()), "{bad}");
+        }
+        // every bad part is reported, each at its own place
+        let p = check_value(
+            &FieldSpec::new("cost", FieldType::Money, false, ""),
+            &json!({"amount":"x","currency":"usd"}),
+            "/cost",
+        );
+        let paths: Vec<_> = p.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(paths, ["/cost/amount", "/cost/currency"]);
+    }
+
+    #[test]
+    fn checklists_are_text_and_done() {
+        let ty = FieldType::Checklist { max_items: 2 };
+        assert!(ok(ty.clone(), json!([])));
+        assert!(ok(
+            ty.clone(),
+            json!([{"text":"a","done":false},{"text":"b","done":true}])
+        ));
+        assert!(!ok(
+            ty.clone(),
+            json!([{"text":"a","done":false},{"text":"b","done":true},{"text":"c","done":true}])
+        ));
+        assert!(!ok(ty.clone(), json!([{"text":"","done":false}])));
+        assert!(!ok(
+            ty.clone(),
+            json!([{"text":"x".repeat(201),"done":false}])
+        ));
+        assert!(ok(
+            ty.clone(),
+            json!([{"text":"x".repeat(200),"done":false}])
+        ));
+        assert!(!ok(ty.clone(), json!([{"text":"a"}])));
+        assert!(!ok(ty.clone(), json!([{"text":"a","done":"no"}])));
+        assert!(!ok(ty.clone(), json!([{"text":"a","done":false,"by":"x"}])));
+        assert!(!ok(ty.clone(), json!("a")));
+        // the bad entry is located
+        let p = check_value(
+            &FieldSpec::new("c", ty, false, ""),
+            &json!([{"text":"a","done":false},{"text":1,"done":false}]),
+            "/c",
+        );
+        assert_eq!(p[0].path, "/c/1");
+    }
+
+    #[test]
+    fn refs_name_a_prefix_and_a_number() {
+        let ty = FieldType::Ref {
+            namespaces: vec!["AS".into(), "PL".into()],
+        };
+        assert!(ok(ty.clone(), json!("AS-7")));
+        assert!(ok(ty.clone(), json!("PL-123")));
+        for bad in [
+            "FT-7",
+            "AS-",
+            "AS-0",
+            "AS-07",
+            "AS-x",
+            "as-7",
+            "AS7",
+            "AS-7-1",
+            "AS-9999999999999",
+            "",
+        ] {
+            assert!(!ok(ty.clone(), json!(bad)), "{bad}");
+        }
+        assert!(!ok(ty, json!(7)));
+    }
+
+    #[test]
+    fn objects_are_strict_and_nest() {
+        let ty = FieldType::Object {
+            fields: vec![
+                FieldSpec::new("ha_device", FieldType::Text { max: 10 }, true, ""),
+                FieldSpec::new("rssi", FieldType::Int { min: -150, max: 0 }, false, ""),
+                FieldSpec::new(
+                    "inner",
+                    FieldType::Object {
+                        fields: vec![FieldSpec::new("on", FieldType::Bool, true, "")],
+                    },
+                    false,
+                    "",
+                ),
+            ],
+        };
+        assert!(ok(ty.clone(), json!({"ha_device":"x"})));
+        assert!(ok(
+            ty.clone(),
+            json!({"ha_device":"x","rssi":-80,"inner":{"on":true}})
+        ));
+        assert!(!ok(ty.clone(), json!({})));
+        assert!(!ok(ty.clone(), json!({"ha_device":"x","other":1})));
+        assert!(!ok(ty.clone(), json!({"ha_device":"x","rssi":5})));
+        assert!(!ok(ty.clone(), json!([])));
+        let p = check_value(
+            &FieldSpec::new("ids", ty, false, ""),
+            &json!({"ha_device":"x","inner":{"on":1,"nope":2}}),
+            "/ids",
+        );
+        let mut paths: Vec<_> = p.iter().map(|p| p.path.clone()).collect();
+        paths.sort();
+        assert_eq!(paths, ["/ids/inner/nope", "/ids/inner/on"]);
+    }
+
+    #[test]
+    fn sensitive_checks_the_inner_type_and_masks() {
+        let ty = FieldType::Sensitive(Box::new(FieldType::Slug));
+        assert!(ok(ty.clone(), json!("abc")));
+        assert!(!ok(ty.clone(), json!("ABC")));
+        assert!(is_sensitive(&ty) && !is_sensitive(&FieldType::Slug));
+        assert_eq!(type_name(&ty), "sensitive slug");
+        let k = KindSpec {
+            name: "k".into(),
+            prefix: "AS".into(),
+            parent_kinds: vec![],
+            fields: vec![
+                FieldSpec::new("serial", ty, false, ""),
+                FieldSpec::new("name", FieldType::Text { max: 5 }, false, ""),
+            ],
+        };
+        let f = json!({"serial":"abc","name":"n","stray":"s"});
+        let f = f.as_object().unwrap();
+        let m = mask_fields(&k, f, false);
+        assert_eq!(
+            (
+                m["serial"].as_str(),
+                m["name"].as_str(),
+                m["stray"].as_str()
+            ),
+            (Some(MASK), Some("n"), Some("s"))
+        );
+        assert_eq!(mask_fields(&k, f, true), *f);
+    }
+
+    #[test]
+    fn type_names_describe_every_type() {
+        for t in [
+            FieldType::Markdown { max: 3 },
+            FieldType::Slug,
+            FieldType::SlugList { max_items: 2 },
+            FieldType::When,
+            FieldType::Money,
+            FieldType::Checklist { max_items: 2 },
+            FieldType::Ref {
+                namespaces: vec!["AS".into()],
+            },
+            FieldType::Object { fields: vec![] },
+        ] {
+            assert!(!type_name(&t).is_empty());
+        }
+        assert_eq!(
+            type_name(&FieldType::Ref {
+                namespaces: vec!["AS".into(), "PL".into()]
+            }),
+            "ref AS|PL"
+        );
+    }
+
+    #[test]
+    fn map_status_keeps_a_status_the_new_kind_has_else_its_first() {
+        let s = TestSchema::default();
+        let a = s.kind("task").unwrap();
+        let b = s.kind("epic").unwrap();
+        assert_eq!(s.map_status(a, b, "doing").as_deref(), Some("doing"));
+        assert_eq!(s.map_status(a, b, "gone").as_deref(), Some("todo"));
     }
 }

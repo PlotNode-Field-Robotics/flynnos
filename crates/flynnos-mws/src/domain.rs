@@ -224,7 +224,7 @@ fn snap_after(view: &View, recs: &[WriteRec], id: u64) -> Option<Snap> {
     sn
 }
 
-/// `T-12` for an id that exists or that `recs` create.
+/// `FT-12` for an id that exists or that `recs` create.
 fn name_after(schema: &dyn Schema, view: &View, recs: &[WriteRec], id: u64) -> String {
     for r in recs {
         if let WriteRec::Create { id: x, kind, .. } = r
@@ -687,11 +687,23 @@ where
                         problem(i, "/args/kind", "invalid_argument", "kind is required")
                     })?;
                     // The next free id past the creates earlier in this batch.
+                    let prefix = schema
+                        .kind(kind)
+                        .map(|k| k.prefix.clone())
+                        .ok_or_else(|| {
+                            problem(i, "/args/kind", "invalid_argument", format!("unknown kind {kind:?}"))
+                        })?;
                     let made = earlier
                         .iter()
-                        .filter(|r| matches!(r, WriteRec::Create { .. }))
+                        .filter(|r| {
+                            matches!(r, WriteRec::Create { id, .. }
+                                if flynnos_items::ids::split_id(*id).is_some_and(|(p, _)| p == prefix))
+                        })
                         .count() as u64;
-                    let id = view.next_item + made;
+                    let id = flynnos_items::ids::make_id(&prefix, view.next_number(&prefix) + made)
+                        .ok_or_else(|| {
+                            problem(i, "/args/kind", "internal_error", "this prefix has run out of numbers")
+                        })?;
                     let mut links = Vec::new();
                     for (li, l) in s
                         .args

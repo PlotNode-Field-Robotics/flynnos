@@ -11,13 +11,17 @@
 
 pub mod canon;
 pub mod engine;
+pub mod ids;
 pub mod model;
 pub mod plan;
+pub mod query;
 pub mod rec;
+pub mod registry;
 pub mod schema;
 pub mod store;
 
 pub use model::{Actor, View};
 pub use plan::{Planned, Presented, Refused};
+pub use registry::Registry;
 pub use schema::{Schema, TestSchema};
 pub use store::{ItemStore, ManualClock, SystemClock};

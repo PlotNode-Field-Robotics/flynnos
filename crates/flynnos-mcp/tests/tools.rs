@@ -157,7 +157,7 @@ fn strict_input_names_the_argument() {
         .collect();
     assert!(args.contains(&"/limit") && args.contains(&"/bogus"));
     // a write refused on input is a not_applied write-result
-    let (sc, err, _) = t.call("comment", json!({"id": "T-1", "body": "x"}), &who("a"));
+    let (sc, err, _) = t.call("comment", json!({"id": "FT-1", "body": "x"}), &who("a"));
     assert!(err);
     assert_eq!(sc["mws"]["outcome"], "not_applied");
     assert_eq!(
@@ -191,16 +191,16 @@ fn epic_with_children_is_one_plan_and_one_apply() {
     assert_eq!(r["mws"]["shape"], "write-result/0.1");
     assert_eq!(
         r["data"]["created_ids"],
-        json!(["E-1", "T-2", "T-3", "T-4"])
+        json!(["FT-1", "FT-2", "FT-3", "FT-4"])
     );
-    assert_eq!(r["data"]["created"]["$e"], "E-1");
+    assert_eq!(r["data"]["created"]["$e"], "FT-1");
     assert!(r["data"]["ledger"]["head"].as_str().unwrap().len() == 64);
-    let w = t.ok("get", json!({"ids": ["E-1"], "view": "work"}), &a);
+    let w = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}), &a);
     assert_eq!(w["items"][0]["children"].as_array().unwrap().len(), 3);
-    let w = t.ok("get", json!({"ids": ["T-3"], "view": "work"}), &a);
-    assert_eq!(w["items"][0]["blocked_by"], json!(["T-2"]));
+    let w = t.ok("get", json!({"ids": ["FT-3"], "view": "work"}), &a);
+    assert_eq!(w["items"][0]["blocked_by"], json!(["FT-2"]));
     // a refused batch: every problem at once, no plan id
-    let (sc, err, _) = t.call("plan", json!({"ops": [{"op":"create","kind":"nope"},{"op":"update","id":"T-2","set":{"status":"x"}}]}), &a);
+    let (sc, err, _) = t.call("plan", json!({"ops": [{"op":"create","kind":"nope"},{"op":"update","id":"FT-2","set":{"status":"x"}}]}), &a);
     assert!(err);
     assert!(sc.get("plan_id").is_none());
     assert!(sc["error"]["problems"].as_array().unwrap().len() >= 2);
@@ -286,16 +286,16 @@ fn concurrent_agents_conflict_with_state_who_and_a_safe_replan() {
         "key-seed-0001",
         &a,
     );
-    let v1 = t.ok("get", json!({"ids": ["T-1"]}), &b)["items"][0]["v"].clone();
+    let v1 = t.ok("get", json!({"ids": ["FT-1"]}), &b)["items"][0]["v"].clone();
     // both plan against v1
     let pa = t.ok(
         "plan",
-        json!({"ops": [{"op":"update","id":"T-1","expected_version":v1,"set":{"status":"doing"}}]}),
+        json!({"ops": [{"op":"update","id":"FT-1","expected_version":v1,"set":{"status":"doing"}}]}),
         &a,
     );
     let pb = t.ok(
         "plan",
-        json!({"ops": [{"op":"update","id":"T-1","expected_version":v1,"set":{"priority":1}}]}),
+        json!({"ops": [{"op":"update","id":"FT-1","expected_version":v1,"set":{"priority":1}}]}),
         &b,
     );
     t.ok(
@@ -312,7 +312,7 @@ fn concurrent_agents_conflict_with_state_who_and_a_safe_replan() {
     assert_eq!(sc["mws"]["outcome"], "not_applied");
     assert_eq!(sc["mws"]["code"], "conflict");
     let c = &sc["error"]["conflicts"][0];
-    assert_eq!(c["id"], "T-1");
+    assert_eq!(c["id"], "FT-1");
     assert_eq!(c["changed_by"]["agent"], "claude-a");
     assert_eq!(c["changed"], json!(["/fields/status"]));
     assert_eq!(
@@ -332,7 +332,7 @@ fn concurrent_agents_conflict_with_state_who_and_a_safe_replan() {
         json!({"plan_id": p["plan_id"], "idempotency_key": "key-b-apply2"}),
         &b,
     );
-    let it = &t.ok("get", json!({"ids": ["T-1"], "view": "full"}), &b)["items"][0];
+    let it = &t.ok("get", json!({"ids": ["FT-1"], "view": "full"}), &b)["items"][0];
     assert_eq!(
         (
             it["fields"]["status"].as_str(),
@@ -342,15 +342,15 @@ fn concurrent_agents_conflict_with_state_who_and_a_safe_replan() {
         "both writers' changes survive"
     );
     // same field: no re-plan is offered
-    let v = t.ok("get", json!({"ids": ["T-1"]}), &a)["items"][0]["v"].clone();
+    let v = t.ok("get", json!({"ids": ["FT-1"]}), &a)["items"][0]["v"].clone();
     let pa = t.ok(
         "plan",
-        json!({"ops": [{"op":"update","id":"T-1","expected_version":v,"set":{"status":"done"}}]}),
+        json!({"ops": [{"op":"update","id":"FT-1","expected_version":v,"set":{"status":"done"}}]}),
         &a,
     );
     let pb = t.ok(
         "plan",
-        json!({"ops": [{"op":"update","id":"T-1","expected_version":v,"set":{"status":"todo"}}]}),
+        json!({"ops": [{"op":"update","id":"FT-1","expected_version":v,"set":{"status":"todo"}}]}),
         &b,
     );
     t.ok(
@@ -373,14 +373,14 @@ fn concurrent_agents_conflict_with_state_who_and_a_safe_replan() {
     // a stale version at plan time is refused the same way, with no plan id
     let (sc, err, _) = t.call(
         "plan",
-        json!({"ops": [{"op":"update","id":"T-1","expected_version":v,"set":{"status":"todo"}}]}),
+        json!({"ops": [{"op":"update","id":"FT-1","expected_version":v,"set":{"status":"todo"}}]}),
         &b,
     );
     assert!(err && sc["error"]["code"] == "conflict" && sc["mws"]["outcome"] == "not_applied");
     // missing version is a typed error that says how to fix it
     let (sc, _, _) = t.call(
         "plan",
-        json!({"ops": [{"op":"update","id":"T-1","set":{"status":"todo"}}]}),
+        json!({"ops": [{"op":"update","id":"FT-1","set":{"status":"todo"}}]}),
         &b,
     );
     assert_eq!(sc["error"]["problems"][0]["code"], "version_required");
@@ -397,26 +397,26 @@ fn leases_expire_and_stale_generations_are_refused() {
     );
     let c1 = t.ok(
         "claim",
-        json!({"ids": ["T-1"], "ttl_s": 30, "idempotency_key": "key-claim-a1"}),
+        json!({"ids": ["FT-1"], "ttl_s": 30, "idempotency_key": "key-claim-a1"}),
         &a,
     );
     let token = c1["data"]["token"].as_str().unwrap().to_owned();
-    assert_eq!(c1["data"]["generations"]["T-1"], 1);
+    assert_eq!(c1["data"]["generations"]["FT-1"], 1);
     // B is locked out and told who holds it
     let (sc, _, _) = t.call(
         "plan",
-        json!({"ops": [{"op":"update","id":"T-1","expected_version":"v:1","set":{"priority":2}}]}),
+        json!({"ops": [{"op":"update","id":"FT-1","expected_version":"v:1","set":{"priority":2}}]}),
         &b,
     );
     assert_eq!(sc["error"]["problems"][0]["code"], "locked");
     // comments are never locked
     t.ok(
         "comment",
-        json!({"id": "T-1", "body": "hello from b", "idempotency_key": "key-cmt-0001"}),
+        json!({"id": "FT-1", "body": "hello from b", "idempotency_key": "key-cmt-0001"}),
         &b,
     );
     // A writes with its claim
-    let p = t.ok("plan", json!({"ops": [{"op":"update","id":"T-1","expected_version":"v:1","set":{"priority":2}}], "claim": {"id": "cl-1", "token": token}}), &a);
+    let p = t.ok("plan", json!({"ops": [{"op":"update","id":"FT-1","expected_version":"v:1","set":{"priority":2}}], "claim": {"id": "cl-1", "token": token}}), &a);
     t.ok(
         "apply",
         json!({"plan_id": p["plan_id"], "idempotency_key": "key-a-write1"}),
@@ -425,7 +425,7 @@ fn leases_expire_and_stale_generations_are_refused() {
     // a replay while the lease is live returns the same token again
     let replay = t.ok(
         "claim",
-        json!({"ids": ["T-1"], "ttl_s": 30, "idempotency_key": "key-claim-a1"}),
+        json!({"ids": ["FT-1"], "ttl_s": 30, "idempotency_key": "key-claim-a1"}),
         &a,
     );
     assert_eq!(replay["mws"]["replayed"], true);
@@ -433,16 +433,16 @@ fn leases_expire_and_stale_generations_are_refused() {
 
     // the lease runs out
     t.clock.advance(31_000);
-    let (sc, _, _) = t.call("plan", json!({"ops": [{"op":"update","id":"T-1","expected_version":"v:2","set":{"priority":3}}], "claim": {"id": "cl-1", "token": token}}), &a);
+    let (sc, _, _) = t.call("plan", json!({"ops": [{"op":"update","id":"FT-1","expected_version":"v:2","set":{"priority":3}}], "claim": {"id": "cl-1", "token": token}}), &a);
     assert_eq!(sc["error"]["problems"][0]["code"], "claim_expired");
     // B takes it over: generation 2
     let c2 = t.ok(
         "claim",
-        json!({"ids": ["T-1"], "idempotency_key": "key-claim-b1"}),
+        json!({"ids": ["FT-1"], "idempotency_key": "key-claim-b1"}),
         &b,
     );
-    assert_eq!(c2["data"]["generations"]["T-1"], 2);
-    let (sc, _, _) = t.call("plan", json!({"ops": [{"op":"update","id":"T-1","expected_version":"v:2","set":{"priority":3}}], "claim": {"id": "cl-1", "token": token}}), &a);
+    assert_eq!(c2["data"]["generations"]["FT-1"], 2);
+    let (sc, _, _) = t.call("plan", json!({"ops": [{"op":"update","id":"FT-1","expected_version":"v:2","set":{"priority":3}}], "claim": {"id": "cl-1", "token": token}}), &a);
     assert_eq!(sc["error"]["problems"][0]["code"], "stale_generation");
     let (sc, _, _) = t.call(
         "claim",
@@ -463,11 +463,11 @@ fn leases_expire_and_stale_generations_are_refused() {
         &b,
     );
     t.apply_ops(
-        json!([{"op":"update","id":"T-1","expected_version":"v:2","set":{"priority":3}}]),
+        json!([{"op":"update","id":"FT-1","expected_version":"v:2","set":{"priority":3}}]),
         "key-a-write2",
         &a,
     );
-    let w = t.ok("get", json!({"ids": ["T-1"], "view": "work"}), &a);
+    let w = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}), &a);
     assert_eq!(w["items"][0]["comments"]["count"], 1);
 }
 
@@ -538,7 +538,7 @@ fn budgets_cursors_fields_and_cost_hints() {
     assert_eq!(r["narrow"]["argument"], "ids");
     let r = t.ok(
         "get",
-        json!({"ids": ["T-1", "T-999"], "view": "summary", "cost_hint": true}),
+        json!({"ids": ["FT-1", "FT-999"], "view": "summary", "cost_hint": true}),
         &a,
     );
     assert_eq!(r["not_found"].as_array().unwrap().len(), 1);
@@ -570,18 +570,18 @@ fn brief_history_and_the_change_feed() {
     t.apply_ops(epic(), "key-brief-001", &a);
     t.ok(
         "claim",
-        json!({"ids": ["T-2"], "idempotency_key": "key-brief-002"}),
+        json!({"ids": ["FT-2"], "idempotency_key": "key-brief-002"}),
         &b,
     );
     t.ok(
         "comment",
-        json!({"id": "T-3", "body": "note", "idempotency_key": "key-brief-003"}),
+        json!({"id": "FT-3", "body": "note", "idempotency_key": "key-brief-003"}),
         &a,
     );
     let r = t.ok("brief", json!({"since": m0}), &a);
     assert_eq!(r["counts"]["task"]["open"], 3);
     assert_eq!(r["in_progress"][0]["holder"], "b");
-    assert_eq!(r["blocked"][0]["id"], "T-3");
+    assert_eq!(r["blocked"][0]["id"], "FT-3");
     assert!(r["changes"]["total"].as_u64().unwrap() >= 5);
     // suggested next: open, unblocked, unclaimed leaves
     let next: Vec<&str> = r["next"]
@@ -590,7 +590,7 @@ fn brief_history_and_the_change_feed() {
         .iter()
         .map(|n| n["id"].as_str().unwrap())
         .collect();
-    assert_eq!(next, ["T-4"]);
+    assert_eq!(next, ["FT-4"]);
     let h = t.ok("history", json!({"since": m0}), &a);
     let ops: Vec<&str> = h["entries"]
         .as_array()
@@ -600,10 +600,10 @@ fn brief_history_and_the_change_feed() {
         .collect();
     assert!(ops.contains(&"create") && ops.contains(&"link"));
     assert!(h["next_since"].as_str().unwrap().starts_with("m:"));
-    let h = t.ok("history", json!({"id": "T-2"}), &a);
+    let h = t.ok("history", json!({"id": "FT-2"}), &a);
     assert_eq!(h["entries"][0]["op"], "link");
     assert_eq!(h["entries"][0]["agent"], "a");
-    let g = t.ok("get", json!({"ids": ["T-2"], "view": "history"}), &a);
+    let g = t.ok("get", json!({"ids": ["FT-2"], "view": "history"}), &a);
     assert_eq!(g["items"][0]["history"].as_array().unwrap().len(), 2);
 }
 
@@ -624,7 +624,7 @@ fn read_only_mode_blocks_every_write_and_identity_is_required() {
         ),
         (
             "claim",
-            json!({"ids": ["E-1"], "idempotency_key": "key-ro-00002"}),
+            json!({"ids": ["FT-1"], "idempotency_key": "key-ro-00002"}),
         ),
         (
             "release",
@@ -632,7 +632,7 @@ fn read_only_mode_blocks_every_write_and_identity_is_required() {
         ),
         (
             "comment",
-            json!({"id": "E-1", "body": "x", "idempotency_key": "key-ro-00004"}),
+            json!({"id": "FT-1", "body": "x", "idempotency_key": "key-ro-00004"}),
         ),
     ] {
         let (sc, err, _) = t.call(name, args, &a);
@@ -644,7 +644,7 @@ fn read_only_mode_blocks_every_write_and_identity_is_required() {
     let t = self::t();
     let (sc, err, _) = t.call(
         "comment",
-        json!({"id": "E-1", "body": "x", "idempotency_key": "key-id-00001"}),
+        json!({"id": "FT-1", "body": "x", "idempotency_key": "key-id-00001"}),
         &Ident::default(),
     );
     assert!(err);
@@ -656,8 +656,8 @@ fn closed_error_codes_only() {
     let t = t();
     let a = who("a");
     for (name, args) in [
-        ("get", json!({"ids": ["T-9"]})),
-        ("history", json!({"id": "T-9"})),
+        ("get", json!({"ids": ["FT-9"]})),
+        ("history", json!({"id": "FT-9"})),
         ("history", json!({})),
         ("find", json!({"cursor": "x"})),
         ("brief", json!({"since": "x"})),
@@ -681,13 +681,13 @@ fn claim_replay_token_and_tokenless_release() {
     );
     let c = t.ok(
         "claim",
-        json!({"ids": ["T-1"], "ttl_s": 60, "idempotency_key": "key-claim-nt1"}),
+        json!({"ids": ["FT-1"], "ttl_s": 60, "idempotency_key": "key-claim-nt1"}),
         &a,
     );
     let token = c["data"]["token"].clone();
     let r = t.ok(
         "claim",
-        json!({"ids": ["T-1"], "ttl_s": 60, "idempotency_key": "key-claim-nt1"}),
+        json!({"ids": ["FT-1"], "ttl_s": 60, "idempotency_key": "key-claim-nt1"}),
         &a,
     );
     assert_eq!(r["data"]["token"], token);
@@ -695,7 +695,7 @@ fn claim_replay_token_and_tokenless_release() {
     t.core.interim.lock().unwrap().tokens.clear();
     let r = t.ok(
         "claim",
-        json!({"ids": ["T-1"], "ttl_s": 60, "idempotency_key": "key-claim-nt1"}),
+        json!({"ids": ["FT-1"], "ttl_s": 60, "idempotency_key": "key-claim-nt1"}),
         &a,
     );
     assert!(r["data"].get("token").is_none());
@@ -711,7 +711,7 @@ fn claim_replay_token_and_tokenless_release() {
         &a,
     );
     assert_eq!(
-        t.ok("get", json!({"ids": ["T-1"], "view": "work"}), &a)["items"][0]["claim"],
+        t.ok("get", json!({"ids": ["FT-1"], "view": "work"}), &a)["items"][0]["claim"],
         Value::Null
     );
 }
@@ -768,7 +768,7 @@ fn an_over_budget_first_row_is_marked_truncated() {
     t.apply_ops(json!([{"op":"create","kind":"task","fields":{"title":"x","description":"d".repeat(3000)}}]), "key-trunc-001", &a);
     let r = t.ok(
         "get",
-        json!({"ids": ["T-1"], "view": "full", "max_bytes": 500}),
+        json!({"ids": ["FT-1"], "view": "full", "max_bytes": 500}),
         &a,
     );
     assert_eq!(r["items"].as_array().unwrap().len(), 1);
@@ -780,7 +780,7 @@ fn an_over_budget_first_row_is_marked_truncated() {
 fn seeded() -> (T, Ident) {
     let t = t();
     let a = who("a");
-    t.apply_ops(epic(), "key-batch-seed", &a); // E-1, T-2..T-4
+    t.apply_ops(epic(), "key-batch-seed", &a); // FT-1, FT-2..FT-4
     (t, a)
 }
 
@@ -794,7 +794,7 @@ fn comment_batch_writes_every_comment_in_one_ledger_batch() {
     let r = t.ok(
         "comment",
         json!({"comments": [
-            {"id": "T-2", "body": "one"}, {"id": "T-3", "body": "two"}, {"id": "T-2", "body": "three"}],
+            {"id": "FT-2", "body": "one"}, {"id": "FT-3", "body": "two"}, {"id": "FT-2", "body": "three"}],
             "idempotency_key": "key-cbatch-001"}),
         &a,
     );
@@ -804,7 +804,7 @@ fn comment_batch_writes_every_comment_in_one_ledger_batch() {
     // one receipt: a single ledger batch
     assert_eq!(r["data"]["ledger"]["records"], 5); // 3 comments + journal + seal
     assert_ne!(t.ok("brief", json!({}), &a)["marker"], before);
-    let g = t.ok("get", json!({"ids": ["T-2"], "view": "work"}), &a);
+    let g = t.ok("get", json!({"ids": ["FT-2"], "view": "work"}), &a);
     assert!(g.to_string().contains("three"));
 }
 
@@ -816,10 +816,10 @@ fn comment_batch_failing_in_the_middle_writes_nothing() {
     let (sc, err, _) = t.call(
         "comment",
         json!({"comments": [
-            {"id": "T-2", "body": "fine"},
-            {"id": "T-99", "body": "no such item"},
-            {"id": "T-3", "body": "   "},
-            {"id": "T-4", "body": "fine too"}],
+            {"id": "FT-2", "body": "fine"},
+            {"id": "FT-99", "body": "no such item"},
+            {"id": "FT-3", "body": "   "},
+            {"id": "FT-4", "body": "fine too"}],
             "idempotency_key": "key-cbatch-002"}),
         &a,
     );
@@ -833,14 +833,14 @@ fn comment_batch_failing_in_the_middle_writes_nothing() {
         .collect();
     assert_eq!(paths, ["/comments/1/id", "/comments/2/body"]);
     assert_eq!(marker(&t), m0, "the ledger did not move");
-    for id in ["T-2", "T-3", "T-4"] {
+    for id in ["FT-2", "FT-3", "FT-4"] {
         let g = t.ok("get", json!({"ids": [id], "view": "work"}), &a);
         assert!(!g.to_string().contains("fine"), "{id} must have no comment");
     }
     // a bad id is refused as an argument, also before anything is written
     let (sc, err, _) = t.call(
         "comment",
-        json!({"comments": [{"id": "T-2", "body": "x"}, {"id": "nope", "body": "y"}], "idempotency_key": "key-cbatch-003"}),
+        json!({"comments": [{"id": "FT-2", "body": "x"}, {"id": "nope", "body": "y"}], "idempotency_key": "key-cbatch-003"}),
         &a,
     );
     assert!(err);
@@ -854,7 +854,7 @@ fn comment_batch_failing_in_the_middle_writes_nothing() {
 #[test]
 fn comment_batch_replay_and_key_reuse() {
     let (t, a) = seeded();
-    let args = json!({"comments": [{"id": "T-2", "body": "once"}, {"id": "T-3", "body": "twice"}], "idempotency_key": "key-cbatch-004"});
+    let args = json!({"comments": [{"id": "FT-2", "body": "once"}, {"id": "FT-3", "body": "twice"}], "idempotency_key": "key-cbatch-004"});
     let first = t.ok("comment", args.clone(), &a);
     let m1 = t.ok("brief", json!({}), &a)["marker"].clone();
     let again = t.ok("comment", args, &a);
@@ -871,7 +871,7 @@ fn comment_batch_replay_and_key_reuse() {
     // same key, different batch
     let (sc, err, _) = t.call(
         "comment",
-        json!({"comments": [{"id": "T-2", "body": "other"}], "idempotency_key": "key-cbatch-004"}),
+        json!({"comments": [{"id": "FT-2", "body": "other"}], "idempotency_key": "key-cbatch-004"}),
         &a,
     );
     assert!(err);
@@ -883,17 +883,17 @@ fn comment_forms_are_exclusive_and_strict() {
     let (t, a) = seeded();
     for args in [
         json!({"idempotency_key": "key-cform-001"}),
-        json!({"id": "T-2", "idempotency_key": "key-cform-002"}),
-        json!({"id": "T-2", "body": "x", "comments": [{"id": "T-3", "body": "y"}], "idempotency_key": "key-cform-003"}),
+        json!({"id": "FT-2", "idempotency_key": "key-cform-002"}),
+        json!({"id": "FT-2", "body": "x", "comments": [{"id": "FT-3", "body": "y"}], "idempotency_key": "key-cform-003"}),
         json!({"comments": [], "idempotency_key": "key-cform-004"}),
-        json!({"comments": [{"id": "T-2", "body": "x", "extra": 1}], "idempotency_key": "key-cform-005"}),
+        json!({"comments": [{"id": "FT-2", "body": "x", "extra": 1}], "idempotency_key": "key-cform-005"}),
     ] {
         let (sc, err, _) = t.call("comment", args.clone(), &a);
         assert!(err, "{args} must be refused");
         assert_eq!(sc["error"]["code"], "invalid_argument");
     }
     let many: Vec<Value> = (0..51)
-        .map(|i| json!({"id": "T-2", "body": format!("c{i}")}))
+        .map(|i| json!({"id": "FT-2", "body": format!("c{i}")}))
         .collect();
     let (_, err, _) = t.call(
         "comment",
@@ -902,7 +902,7 @@ fn comment_forms_are_exclusive_and_strict() {
     );
     assert!(err, "51 comments is over the limit");
     let fifty: Vec<Value> = (0..50)
-        .map(|i| json!({"id": "T-2", "body": format!("c{i}")}))
+        .map(|i| json!({"id": "FT-2", "body": format!("c{i}")}))
         .collect();
     let r = t.ok(
         "comment",
@@ -914,7 +914,7 @@ fn comment_forms_are_exclusive_and_strict() {
 
 fn claim_three(t: &T, a: &Ident) -> Vec<(String, String)> {
     let mut out = vec![];
-    for (i, id) in ["T-2", "T-3", "T-4"].iter().enumerate() {
+    for (i, id) in ["FT-2", "FT-3", "FT-4"].iter().enumerate() {
         let c = t.ok(
             "claim",
             json!({"ids": [id], "ttl_s": 600, "idempotency_key": format!("key-claim-b{i}-xx")}),
@@ -959,7 +959,7 @@ fn release_batch_is_all_or_nothing() {
         .collect();
     assert_eq!(paths, ["/claims/1", "/claims/2", "/claims/3"]);
     assert_eq!(t.ok("brief", json!({}), &a)["marker"], m0);
-    let g = t.ok("get", json!({"ids": ["T-2", "T-4"], "view": "work"}), &a);
+    let g = t.ok("get", json!({"ids": ["FT-2", "FT-4"], "view": "work"}), &a);
     assert!(
         g["items"][0]["claim"].is_object() && g["items"][1]["claim"].is_object(),
         "still held"
@@ -976,7 +976,7 @@ fn release_batch_releases_all_and_replays() {
     let r = t.ok("release", args.clone(), &a);
     assert_eq!(r["data"]["released"].as_array().unwrap().len(), 3);
     assert_eq!(r["data"]["ledger"]["records"], 5);
-    for id in ["T-2", "T-3", "T-4"] {
+    for id in ["FT-2", "FT-3", "FT-4"] {
         assert_eq!(
             t.ok("get", json!({"ids": [id], "view": "work"}), &a)["items"][0]["claim"],
             Value::Null
@@ -1006,25 +1006,25 @@ fn release_batch_releases_all_and_replays() {
 fn history_ids_share_one_budget() {
     let (t, a) = seeded();
     for i in 0..6 {
-        t.ok("comment", json!({"id": "T-2", "body": format!("note number {i} with some padding text to take space"), "idempotency_key": format!("key-hist-b{i}-xx")}), &a);
+        t.ok("comment", json!({"id": "FT-2", "body": format!("note number {i} with some padding text to take space"), "idempotency_key": format!("key-hist-b{i}-xx")}), &a);
     }
     let r = t.ok(
         "history",
-        json!({"ids": ["T-2", "T-3", "E-1"], "limit": 3}),
+        json!({"ids": ["FT-2", "FT-3", "FT-1"], "limit": 3}),
         &a,
     );
     let items = r["items"].as_array().unwrap();
     assert_eq!(items.len(), 3);
-    assert_eq!(items[0]["id"], "T-2");
+    assert_eq!(items[0]["id"], "FT-2");
     assert!(items[0]["entries"].as_array().unwrap().len() <= 3);
     // the single form is unchanged
-    let one = t.ok("history", json!({"id": "T-2"}), &a);
+    let one = t.ok("history", json!({"id": "FT-2"}), &a);
     assert!(one.get("items").is_none() && one["entries"].is_array());
     // a small budget: cut items say so, the ones it cannot afford are named in
     // omitted_ids, and the response stays near max_bytes
     let r = t.ok(
         "history",
-        json!({"ids": ["T-2", "T-3", "E-1"], "max_bytes": 900}),
+        json!({"ids": ["FT-2", "FT-3", "FT-1"], "max_bytes": 900}),
         &a,
     );
     let omitted = r
@@ -1038,18 +1038,18 @@ fn history_ids_share_one_budget() {
         r.to_string().len()
     );
     // the same item twice is answered once
-    let r = t.ok("history", json!({"ids": ["T-2", "T-2"]}), &a);
+    let r = t.ok("history", json!({"ids": ["FT-2", "FT-2"]}), &a);
     assert_eq!(r["items"].as_array().unwrap().len(), 1);
     // unknown items are named, not fatal
-    let r = t.ok("history", json!({"ids": ["T-2", "T-77"]}), &a);
+    let r = t.ok("history", json!({"ids": ["FT-2", "FT-77"]}), &a);
     assert_eq!(r["not_found"].as_array().unwrap().len(), 1);
     assert_eq!(r["items"].as_array().unwrap().len(), 1);
-    let (sc, err, _) = t.call("history", json!({"ids": ["T-77"]}), &a);
+    let (sc, err, _) = t.call("history", json!({"ids": ["FT-77"]}), &a);
     assert!(err);
     assert_eq!(sc["error"]["code"], "not_found");
-    let (_, err, _) = t.call("history", json!({"ids": ["T-2"], "since": "m:0"}), &a);
+    let (_, err, _) = t.call("history", json!({"ids": ["FT-2"], "since": "m:0"}), &a);
     assert!(err);
-    let fifty_one: Vec<String> = (0..51).map(|_| "T-2".to_owned()).collect();
+    let fifty_one: Vec<String> = (0..51).map(|_| "FT-2".to_owned()).collect();
     let (_, err, _) = t.call("history", json!({"ids": fifty_one}), &a);
     assert!(err);
 }
@@ -1191,7 +1191,7 @@ fn batch_reads_stay_within_the_budget() {
     assert!(r.to_string().len() <= 2500 + 400, "{}", r.to_string().len());
     // history: 50 ids at the smallest budget
     let mut ids: Vec<String> = (2..=31).map(|i| format!("T-{i}")).collect();
-    ids.extend((0..2).map(|_| "E-1".to_owned()));
+    ids.extend((0..2).map(|_| "FT-1".to_owned()));
     let r = t.ok("history", json!({"ids": ids, "max_bytes": 500}), &a);
     let n = r.to_string().len();
     assert!(
@@ -1213,7 +1213,7 @@ fn replayed_batch_release_and_comment_name_what_the_first_call_did() {
     assert_eq!(again["data"]["released"], first["data"]["released"]);
     assert_eq!(again["mws"]["items"], first["mws"]["items"]);
     assert_eq!(again["mws"]["items"].as_array().unwrap().len(), 2);
-    let args = json!({"comments": [{"id": "T-2", "body": "a"}, {"id": "T-3", "body": "b"}, {"id": "T-2", "body": "c"}], "idempotency_key": "key-cbatch-rp2"});
+    let args = json!({"comments": [{"id": "FT-2", "body": "a"}, {"id": "FT-3", "body": "b"}, {"id": "FT-2", "body": "c"}], "idempotency_key": "key-cbatch-rp2"});
     let first = t.ok("comment", args.clone(), &a);
     let again = t.ok("comment", args, &a);
     assert_eq!(again["mws"]["replayed"], true);
@@ -1235,7 +1235,7 @@ fn batch_responses_never_exceed_max_bytes_plus_64() {
         .collect();
     t.apply_ops(json!(many), "key-fq-seed-03", &a);
     for i in 0..8 {
-        t.ok("comment", json!({"id": "T-2", "body": format!("history padding {i}"), "idempotency_key": format!("key-hp-b{i}-xxx")}), &a);
+        t.ok("comment", json!({"id": "FT-2", "body": format!("history padding {i}"), "idempotency_key": format!("key-hp-b{i}-xxx")}), &a);
     }
     let long = "L".repeat(70);
     for max in [500usize, 800, 2500, 12000] {
@@ -1267,7 +1267,7 @@ fn batch_responses_never_exceed_max_bytes_plus_64() {
         }
         // history: 50 ids, some unknown, some repeated
         let mut ids: Vec<String> = (2..=31).map(|i| format!("T-{i}")).collect();
-        ids.extend(["T-900", "T-901", "E-1", "T-2"].map(str::to_owned));
+        ids.extend(["FT-900", "FT-901", "FT-1", "FT-2"].map(str::to_owned));
         ids.extend((0..16).map(|i| format!("T-{}", 100 + i)));
         let (sc, err, text) = t.call("history", json!({"ids": ids, "max_bytes": max}), &a);
         if err {
