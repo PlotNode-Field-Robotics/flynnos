@@ -27,3 +27,5 @@ conformance = []
 disc-store-file = { path = "../disc-store-file" }
 flynnos-tron = { path = ".", features = ["conformance"] }
 flynnos-items = { path = "../flynnos-items", features = ["test-writer"] }
+# `one_writer` parses every manifest and Cargo config as Cargo does.
+toml = "1"

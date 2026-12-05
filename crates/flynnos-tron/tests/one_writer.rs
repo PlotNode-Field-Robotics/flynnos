@@ -5,14 +5,21 @@
 //! ledger). The types are defense in depth only: `ItemStore::open` accepts
 //! only a key named `flynnos_tron::KernelKey` and pins the first key type it
 //! accepts, but a type name can be copied by any crate whose library is also
-//! called `flynnos_tron`, and a build script or `include!` can bring in code
-//! no reviewer reads. So outside the allowed crates this scan also refuses
-//! any `build.rs`, any `include!` or `OUT_DIR`, and any library, package or
-//! binary named `flynnos_tron`. The test-only doors
+//! called `flynnos_tron`, and a build script, `include` or `#[path]` can
+//! bring in code no reviewer reads. So outside the allowed crates this scan
+//! also refuses any `build.rs` or build script, procedural macro, `include`,
+//! `#[path]` attribute or `OUT_DIR`, any package or target named
+//! `flynnos_tron`, and any target `path` that is not a scanned `.rs` file;
+//! anywhere, a `.cargo/config*` with an `[env]` table. The test-only doors
 //! (`ItemStore::open_for_tests`, the `conformance` accessors) sit behind
 //! features that only dev-dependencies may enable. This test keeps it that
 //! way: it fails if any crate outside the kernel names a way to write, or if
 //! a manifest turns a test-only feature on for a normal build.
+//!
+//! **This guards against accidents, not a determined attacker.** It is a
+//! text scan, not a compiler: a contributor who sets out to hide a write can
+//! still find a way past it. Review is what catches that; this catches the
+//! honest mistake of reaching for the writer from the wrong crate.
 //!
 //! Allowed to write: `flynnos-items` (the store), `flynnos-tron` (the kernel),
 //! the `disc*` crates (the ledger), `flynnosd/src/archive.rs` (import restores
@@ -271,17 +278,51 @@ fn scan_path(rel: &str) -> Vec<String> {
     out
 }
 
-/// `word` used as a macro (`include!`, `include !`), not `include_str!`.
-fn macro_at(hay: &str, word: &str) -> bool {
-    let mut from = 0;
-    while let Some(k) = hay[from..].find(word) {
-        let s = from + k;
-        let e = s + word.len();
-        let id = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-        if !id(hay[..s].chars().next_back()) && hay[e..].trim_start().starts_with('!') {
-            return true;
+/// Whether any attribute (`#[...]`, `#![...]`, `cfg_attr` included) sets
+/// `path = ...`: a module loaded from a file the scan may not read.
+fn path_attr(code: &str) -> bool {
+    let b: Vec<char> = code.chars().collect();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != '#' {
+            i += 1;
+            continue;
         }
-        from = e;
+        let mut j = i + 1;
+        while j < b.len() && (b[j].is_whitespace() || b[j] == '!') {
+            j += 1;
+        }
+        if b.get(j) != Some(&'[') {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut end = b.len();
+        for (k, c) in b.iter().enumerate().skip(j) {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = k;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let attr: String = b[j..end].iter().collect();
+        let mut from = 0;
+        while let Some(k) = attr[from..].find("path") {
+            let s = from + k;
+            let e = s + "path".len();
+            let id = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if !id(attr[..s].chars().next_back()) && attr[e..].trim_start().starts_with('=') {
+                return true;
+            }
+            from = e;
+        }
+        i = end.max(i + 1);
     }
     false
 }
@@ -295,14 +336,18 @@ fn scan(rel: &str, src: &str) -> Vec<String> {
     if is_test_dir(rel) {
         return out;
     }
-    let strings = code_and_strings(src);
-    if macro_at(&strings, "include") {
-        out.push(format!("{rel}: uses include!"));
-    }
-    if word_at(&strings, "OUT_DIR") {
+    if word_at(&code_and_strings(src), "OUT_DIR") {
         out.push(format!("{rel}: uses OUT_DIR"));
     }
-    let code = squeeze(&without_test_items(&code_only(src)));
+    let bare = code_only(src);
+    // the bare word: `include!`, and `include` handed to a macro as an ident
+    if word_at(&bare, "include") {
+        out.push(format!("{rel}: names include"));
+    }
+    if path_attr(&bare) {
+        out.push(format!("{rel}: a #[path] attribute"));
+    }
+    let code = squeeze(&without_test_items(&bare));
     for f in FORBIDDEN {
         if word_at(&code, f) && !BOOT_SITES.contains(&(rel, f)) {
             out.push(format!("{rel}: names {f}"));
@@ -325,67 +370,130 @@ fn scan(rel: &str, src: &str) -> Vec<String> {
     out
 }
 
-/// The string values of every `key = "..."` in a TOML line, inline tables
-/// included (`bin = [{ name = "x" }]`).
-fn values_of<'a>(l: &'a str, key: &str) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(k) = l[from..].find(key) {
-        let s = from + k;
-        let e = s + key.len();
-        from = e;
-        let id = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
-        if id(l[..s].chars().next_back()) || id(l[e..].chars().next()) {
-            continue;
+/// A test-only feature turned on outside `dev-dependencies` (in a normal or
+/// build dependency, a target table or the `[features]` table).
+fn test_features(v: &toml::Value, at: &str, out: &mut Vec<String>) {
+    match v {
+        toml::Value::String(f) => {
+            let f = f.rsplit('/').next().unwrap_or(f);
+            if f == "test-writer" || f == "conformance" {
+                out.push(format!("{at}: enables {f}"));
+            }
         }
-        let Some(v) = l[e..].trim_start().strip_prefix('=') else {
-            continue;
-        };
-        let v = v.trim_start();
-        if let Some(v) = v.strip_prefix('"').or_else(|| v.strip_prefix('\'')) {
-            let end = v.find(['"', '\'']).unwrap_or(v.len());
-            out.push(&v[..end]);
-        } else {
-            out.push(v.split([',', '}', ' ']).next().unwrap_or(""));
+        toml::Value::Array(a) => a.iter().for_each(|x| test_features(x, at, out)),
+        toml::Value::Table(t) => {
+            for (k, x) in t {
+                if k == "dev-dependencies" || k == "dev_dependencies" {
+                    continue;
+                }
+                test_features(x, &format!("{at}.{k}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A target `path` the source scan reads: a relative `.rs` file that does not
+/// leave the crate, and, for a library or binary, one under `src/`.
+fn scanned_target_path(path: &str, in_src: bool) -> bool {
+    let p = path.replace('\\', "/");
+    p.ends_with(".rs")
+        && !p.starts_with('/')
+        && !p.contains(':')
+        && !p.split('/').any(|c| c == "..")
+        && (!in_src || p.starts_with("src/") || p.starts_with("./src/"))
+}
+
+/// A manifest, parsed as Cargo parses it. Anywhere: a test-only feature
+/// outside `dev-dependencies`. Outside the crates allowed to write: a
+/// package or target (lib, bin, example, test, bench) named `flynnos_tron`;
+/// a build script; a procedural macro; a target `path` the scan does not
+/// read. A manifest that does not parse is refused.
+fn scan_manifest(rel: &str, text: &str) -> Vec<String> {
+    let doc: toml::Table = match text.parse() {
+        Ok(d) => d,
+        Err(e) => return vec![format!("{rel}: not valid TOML ({e})")],
+    };
+    let mut out = Vec::new();
+    for (k, v) in &doc {
+        if k != "dev-dependencies" && k != "dev_dependencies" {
+            test_features(v, &format!("{rel}: {k}"), &mut out);
+        }
+    }
+    if may_write(rel) {
+        return out;
+    }
+    let str_of =
+        |t: &toml::Table, k: &str| t.get(k).and_then(toml::Value::as_str).map(str::to_owned);
+    if let Some(pkg) = doc.get("package").and_then(toml::Value::as_table) {
+        if str_of(pkg, "name").is_some_and(|n| is_tron_name(&n)) {
+            out.push(format!("{rel}: a package named flynnos_tron"));
+        }
+        if pkg.get("build").is_some_and(|b| b.as_bool() != Some(false)) {
+            out.push(format!("{rel}: declares a build script"));
+        }
+    }
+    let mut targets: Vec<(&str, &toml::Table)> = Vec::new();
+    if let Some(lib) = doc.get("lib").and_then(toml::Value::as_table) {
+        targets.push(("lib", lib));
+    }
+    for kind in ["bin", "example", "test", "bench"] {
+        if let Some(list) = doc.get(kind).and_then(toml::Value::as_array) {
+            targets.extend(
+                list.iter()
+                    .filter_map(toml::Value::as_table)
+                    .map(|t| (kind, t)),
+            );
+        }
+    }
+    for (kind, t) in targets {
+        if str_of(t, "name").is_some_and(|n| is_tron_name(&n)) {
+            out.push(format!("{rel}: a {kind} named flynnos_tron"));
+        }
+        for pm in ["proc-macro", "proc_macro"] {
+            if t.get(pm).and_then(toml::Value::as_bool) == Some(true) {
+                out.push(format!("{rel}: a procedural macro"));
+            }
+        }
+        if let Some(p) = t.get("path") {
+            let in_src = kind == "lib" || kind == "bin";
+            if !p.as_str().is_some_and(|p| scanned_target_path(p, in_src)) {
+                out.push(format!("{rel}: {kind} path {p} is not a scanned .rs file"));
+            }
         }
     }
     out
 }
 
-/// A manifest that enables a test-only feature outside `[dev-dependencies]`,
-/// or, outside the crates allowed to write, one that names a library,
-/// package or binary `flynnos_tron`, declares a build script or is a
-/// procedural macro (each brings in code the source scan cannot read, or
-/// passes for the kernel).
-fn scan_manifest(rel: &str, toml: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut section = String::new();
-    let outside = !may_write(rel);
-    for (n, line) in toml.lines().enumerate() {
-        let l = line.split('#').next().unwrap_or("").trim();
-        if l.starts_with('[') {
-            section = l.to_owned();
-            continue;
-        }
-        let at = || format!("{rel}:{}: {l} (in {section})", n + 1);
-        let uses = l.contains("\"test-writer\"") || l.contains("\"conformance\"");
-        if uses && section != "[dev-dependencies]" {
-            out.push(at());
-        }
-        if !outside || section.contains("dependencies") {
-            continue;
-        }
-        if values_of(l, "name").into_iter().any(is_tron_name) {
-            out.push(format!("{}: names a crate or binary flynnos_tron", at()));
-        }
-        if values_of(l, "build").into_iter().any(|v| v != "false") {
-            out.push(format!("{}: declares a build script", at()));
-        }
-        if values_of(l, "proc-macro").contains(&"true") {
-            out.push(format!("{}: a procedural macro", at()));
+/// A Cargo config that sets environment variables for every build.
+fn scan_cargo_config(rel: &str, text: &str) -> Vec<String> {
+    match text.parse::<toml::Table>() {
+        Ok(d) if d.contains_key("env") => vec![format!("{rel}: an [env] table")],
+        Ok(_) => Vec::new(),
+        Err(e) => vec![format!("{rel}: not valid TOML ({e})")],
+    }
+}
+
+/// Every `.cargo/config*` under `dir`.
+fn cargo_configs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if p.is_dir() {
+            if name != "target" && name != ".git" {
+                cargo_configs(&p, out);
+            }
+        } else if name.starts_with("config")
+            && p.parent()
+                .and_then(Path::file_name)
+                .is_some_and(|d| d == ".cargo")
+        {
+            out.push(p);
         }
     }
-    out
 }
 
 fn files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
@@ -429,8 +537,17 @@ fn nothing_outside_the_kernel_can_write() {
     for f in &rs {
         bad.extend(scan(&rel(&root, f), &std::fs::read_to_string(f).unwrap()));
     }
+    toml.push(root.join("Cargo.toml"));
     for f in &toml {
         bad.extend(scan_manifest(
+            &rel(&root, f),
+            &std::fs::read_to_string(f).unwrap(),
+        ));
+    }
+    let mut configs = Vec::new();
+    cargo_configs(&root, &mut configs);
+    for f in &configs {
+        bad.extend(scan_cargo_config(
             &rel(&root, f),
             &std::fs::read_to_string(f).unwrap(),
         ));
@@ -548,4 +665,84 @@ fn a_binary_file_named_flynnos_tron_is_caught() {
     }
     assert!(scan("crates/flynnos-mcp/src/bin/flynnos-mcp.rs", "fn main() {}").is_empty());
     assert!(scan("crates/flynnos-mcp/src/bin/other/flynnos_tron.rs", "").is_empty());
+}
+
+#[test]
+fn manifests_are_read_as_cargo_reads_them() {
+    let caught = |m: &str| !scan_manifest("crates/x/Cargo.toml", m).is_empty();
+    // the reviewer's repro: a quoted key and a target path to a non-Rust file
+    assert!(caught(
+        "[lib]\n\"name\" = \"flynnos_tron\"\npath = \"src/helper.txt\"\n"
+    ));
+    assert!(caught("[lib]\n\"name\" = \"flynnos_tron\"\n"));
+    assert!(caught("[lib]\npath = \"src/helper.txt\"\n"));
+    assert!(caught("[lib]\n'name' = '''flynnos-tron'''\n"));
+    assert!(caught("[package]\n\"name\" = 'flynnos_tron'\n"));
+    assert!(caught("lib = { name = \"flynnos_tron\" }\n"));
+    for kind in ["bin", "example", "test", "bench"] {
+        assert!(
+            caught(&format!("[[{kind}]]\nname = \"flynnos-tron\"\n")),
+            "{kind}"
+        );
+    }
+    // target paths outside what the scan reads
+    assert!(caught("[[bin]]\nname = \"b\"\npath = \"tests/b.rs\"\n"));
+    assert!(caught(
+        "[[bin]]\nname = \"b\"\npath = \"src/../../y/b.rs\"\n"
+    ));
+    assert!(caught("[[bin]]\nname = \"b\"\npath = \"/tmp/b.rs\"\n"));
+    assert!(caught(
+        "[[example]]\nname = \"e\"\npath = \"examples/e.txt\"\n"
+    ));
+    assert!(!caught("[[bin]]\nname = \"b\"\npath = \"src/bin/b.rs\"\n"));
+    assert!(!caught("[[test]]\nname = \"t\"\npath = \"tests/t.rs\"\n"));
+    // build scripts and proc macros in any spelling
+    assert!(caught("[package]\nname = \"x\"\n\"build\" = 'gen.rs'\n"));
+    assert!(caught("lib = { proc_macro = true }\n"));
+    // a test-only feature in a target-specific or forwarded spot
+    assert!(caught(
+        "[target.'cfg(unix)'.dependencies]\nflynnos-tron = { path = \"../flynnos-tron\", features = ['conformance'] }\n"
+    ));
+    assert!(caught(
+        "[features]\ndefault = [\"flynnos-tron/conformance\"]\n"
+    ));
+    assert!(!caught(
+        "[target.'cfg(unix)'.dev-dependencies]\nflynnos-tron = { path = \"../flynnos-tron\", features = [\"conformance\"] }\n"
+    ));
+    // a manifest that does not parse is refused
+    assert!(caught("[lib\nname = \"x\"\n"));
+}
+
+#[test]
+fn a_bare_include_or_path_attribute_is_caught() {
+    let x = "crates/flynnos-mcp/src/gen.rs";
+    let caught = |src: &str| !scan(x, src).is_empty();
+    // the reviewer's repro: include handed to a macro as an ident
+    assert!(caught(
+        "macro_rules! m { ($i:ident) => { $i!(\"helper.txt\"); } }\nm!(include);"
+    ));
+    assert!(caught("use std::include as inc;"));
+    assert!(caught("#[path = \"helper.txt\"]\nmod helper;"));
+    assert!(caught("#[ path\n = \"h.rs\" ] mod h;"));
+    assert!(caught("#![path = \"h.rs\"]"));
+    assert!(caught("#[cfg_attr(unix, path = \"h.rs\")]\nmod h;"));
+    // other attributes and words that only contain the names are fine
+    assert!(!caught("#[derive(Debug)]\nstruct S { path: String }"));
+    assert!(!caught(
+        "let path = p; let included = 1; let b = include_bytes!(\"x\");"
+    ));
+    assert!(!caught("#[doc = \"path = x\"]\nfn f() {}"));
+    assert!(scan("crates/flynnos-tron/src/x.rs", "#[path = \"h.rs\"] mod h;").is_empty());
+}
+
+#[test]
+fn a_cargo_config_with_env_is_caught() {
+    let c = ".cargo/config.toml";
+    assert_eq!(
+        scan_cargo_config(c, "[env]\nOUT_DIR = \"/tmp/x\"\n").len(),
+        1
+    );
+    assert_eq!(scan_cargo_config(c, "env = { X = \"1\" }\n").len(), 1);
+    assert_eq!(scan_cargo_config(c, "[env\n").len(), 1);
+    assert!(scan_cargo_config(c, "[build]\nrustflags = [\"-Dwarnings\"]\n").is_empty());
 }
