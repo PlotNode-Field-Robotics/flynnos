@@ -358,7 +358,30 @@ pub fn installed_data_dir() -> Option<PathBuf> {
     let text = fs::read_to_string(SYSTEMD_UNIT_PATH).ok()?;
     text.lines()
         .find_map(|l| l.strip_prefix("ReadWritePaths="))
-        .map(|v| PathBuf::from(v.trim().trim_matches('"')))
+        .map(|v| PathBuf::from(systemd_unword(v.trim())))
+}
+
+/// Undo [`systemd_word`]: strip the quotes and the escapes it added.
+fn systemd_unword(s: &str) -> String {
+    let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+        return s.to_string();
+    };
+    let mut out = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some(&n)) if n == '\\' || n == '"' => {
+                out.push(n);
+                chars.next();
+            }
+            ('%', Some('%')) | ('$', Some('$')) => {
+                out.push(c);
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Ask the service manager how the service is doing.
@@ -593,6 +616,13 @@ mod tests {
         assert_eq!(systemd_word("/a/b"), "/a/b");
         assert_eq!(systemd_word("/a b/c"), "\"/a b/c\"");
         assert_eq!(systemd_word("/a%b"), "\"/a%%b\"");
+    }
+
+    #[test]
+    fn systemd_words_round_trip() {
+        for w in ["/a/b", "/a b/c", "/a%b", "/a\\b c", "/q\"x y", "/d$e f"] {
+            assert_eq!(systemd_unword(&systemd_word(w)), w, "{w}");
+        }
     }
 
     #[test]

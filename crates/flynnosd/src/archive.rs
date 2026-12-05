@@ -267,6 +267,12 @@ fn read_all(
         if !valid_rel_path(&path) {
             return bad(format!("unsafe file name {path:?}"));
         }
+        let top = path.split('/').next().unwrap_or("");
+        if [LOCK_FILE, IMPORT_MARKER, IMPORT_STAGING].contains(&top) {
+            return bad(format!(
+                "{path} uses a name reserved for the data dir itself"
+            ));
+        }
         if !seen.insert(path.clone()) {
             return bad(format!("{path} appears twice"));
         }
@@ -538,11 +544,39 @@ mod tests {
     fn a_hostile_archive_with_a_traversal_path_is_refused() {
         let base = tmpdir("arch-evil");
         let file = base.join("evil.flynnosx");
-        // Hand-build a well-formed (hashes right) archive naming "../escape".
+        write_archive_naming(&file, "../escape");
+        let err = verify(&file).unwrap_err();
+        assert!(err.to_string().contains("unsafe file name"), "{err}");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn reserved_top_level_names_are_refused() {
+        let base = tmpdir("arch-reserved");
+        let file = base.join("r.flynnosx");
+        for name in [
+            "flynnosd.lock",
+            "IMPORT-INCOMPLETE",
+            ".import-staging",
+            ".import-staging/disc.seg",
+        ] {
+            write_archive_naming(&file, name);
+            let err = verify(&file).unwrap_err();
+            assert!(err.to_string().contains("reserved"), "{name}: {err}");
+        }
+        // The same names deeper down are ordinary files.
+        write_archive_naming(&file, "sub/flynnosd.lock");
+        verify(&file).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Hand-build a well-formed (all hashes right) one-file archive.
+    fn write_archive_naming(file: &Path, name: &str) {
+        let _ = fs::remove_file(file);
         let mut body = Vec::new();
         body.extend_from_slice(MAGIC);
         body.extend_from_slice(&VERSION.to_be_bytes());
-        let name = b"../escape";
+        let name = name.as_bytes();
         body.extend_from_slice(&(name.len() as u16).to_be_bytes());
         body.extend_from_slice(name);
         body.extend_from_slice(&1u64.to_be_bytes());
@@ -552,10 +586,7 @@ mod tests {
         body.extend_from_slice(&1u32.to_be_bytes());
         let d = disc_sha256::sha256(&body);
         body.extend_from_slice(&d);
-        fs::write(&file, &body).unwrap();
-        let err = verify(&file).unwrap_err();
-        assert!(err.to_string().contains("unsafe file name"), "{err}");
-        fs::remove_dir_all(&base).unwrap();
+        fs::write(file, &body).unwrap();
     }
 
     #[test]

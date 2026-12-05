@@ -129,10 +129,30 @@ fn save_tail(data_dir: &Path, path: &Path, valid: u64, len: u64) -> Result<PathB
     let io = |e: std::io::Error| OpenError::Io(format!("saving the torn tail: {e}"));
     let dir = data_dir.join("recovered");
     flynnos_platform::lock::create_private_dir(&dir).map_err(io)?;
-    let out = dir.join(format!("disc-tail-{}.bin", logging::now_ms()));
+    // Never overwrite an earlier copy: add a counter on a name collision.
+    let stamp = logging::now_ms();
+    let (out, mut dst) = (0u32..)
+        .find_map(|n| {
+            let name = if n == 0 {
+                format!("disc-tail-{stamp}.bin")
+            } else {
+                format!("disc-tail-{stamp}-{n}.bin")
+            };
+            let out = dir.join(name);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out)
+            {
+                Ok(f) => Some(Ok((out, f))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .expect("unbounded range")
+        .map_err(io)?;
     let mut src = fs::File::open(path).map_err(io)?;
     src.seek(SeekFrom::Start(valid)).map_err(io)?;
-    let mut dst = fs::File::create(&out).map_err(io)?;
     std::io::copy(&mut src.take(len.saturating_sub(valid)), &mut dst).map_err(io)?;
     // The copy must be on disk before the original bytes are cut away.
     dst.sync_all().map_err(io)?;

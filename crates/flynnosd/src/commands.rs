@@ -20,6 +20,8 @@ pub struct Ctx {
     pub dirs: Dirs,
     pub config_file: PathBuf,
     pub config: Config,
+    /// The data dir came from `--data-dir` or `FLYNNOS_DATA_DIR`, not a default.
+    pub data_explicit: bool,
 }
 
 /// Flags beat environment beats config file beats the OS default, for the data dir.
@@ -47,6 +49,7 @@ pub fn context(cli: &Cli) -> Result<Ctx, String> {
         dirs,
         config_file,
         config,
+        data_explicit: cli.overrides.data.is_some() || env_data,
     })
 }
 
@@ -119,6 +122,15 @@ fn install(ctx: &Ctx, user: Option<&str>, start: bool) -> Result<u8, String> {
             .map_err(|e| format!("{}: {e}", ctx.config_file.display()))?;
         println!("wrote a default config to {}", ctx.config_file.display());
     }
+    let empty = fs::read_dir(&ctx.dirs.data)
+        .map(|rd| rd.flatten().all(|e| e.file_name() == LOCK_FILE))
+        .unwrap_or(true);
+    if empty {
+        eprintln!(
+            "WARNING: the data dir {} is empty. If you are moving from another machine, do not start the service yet:\n  run `flynnosd install --no-start`, then `flynnosd import <file>` (import needs an empty dir), then start the service.\n  Starting it now creates a new empty history there.",
+            ctx.dirs.data.display()
+        );
+    }
     let exe = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|e| format!("cannot find this binary: {e}"))?;
@@ -182,11 +194,19 @@ fn status(ctx: &Ctx) -> Result<u8, String> {
 }
 
 fn process_exists(pid: u32) -> bool {
-    std::process::Command::new("kill")
+    // `kill -0` succeeds for a process we may signal. Permission denied still
+    // means the process exists (it belongs to another user, e.g. the service account).
+    match std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .output()
+    {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).to_lowercase();
+            err.contains("not permitted") || err.contains("permission denied")
+        }
+        Err(_) => false,
+    }
 }
 
 fn lock_for_copy(data: &Path, what: &str) -> Result<DataLock, String> {
@@ -270,6 +290,12 @@ fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
 fn import(ctx: &Ctx, file: &Path, expect: Option<&str>) -> Result<u8, String> {
     logging::init(logging::Level::Info, logging::Format::Text);
     let data = &ctx.dirs.data;
+    if cfg!(target_os = "linux") && !paths::running_as_root() && !ctx.data_explicit {
+        return Err(format!(
+            "refusing to import into the per-user default {} on Linux: the service reads /var/lib/flynnos. Run it with sudo, or say where with --data-dir",
+            data.display()
+        ));
+    }
     // The service must find what we unpack: refuse to fill a different dir than
     // the installed system service reads.
     if let Some(installed) = service::installed_data_dir()

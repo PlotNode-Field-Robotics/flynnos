@@ -108,6 +108,8 @@ impl DataLock {
 
 impl Drop for DataLock {
     fn drop(&mut self) {
+        // A clean stop leaves no pid behind for `status` to mistake for a live one.
+        let _ = self.file.set_len(0);
         let _ = self.file.unlock();
     }
 }
@@ -141,6 +143,7 @@ mod tests {
             other => panic!("expected Held, got {other:?}"),
         }
         drop(first);
+        assert_eq!(DataLock::recorded_pid(&dir), None);
         let again = DataLock::acquire(&dir).unwrap();
         assert!(again.path().ends_with(LOCK_FILE));
         drop(again);
