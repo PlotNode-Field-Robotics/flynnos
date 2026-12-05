@@ -1,0 +1,663 @@
+//! INTERIM write machinery, hosted by TRON. Removed at WP-12, when the shared
+//! write engine ships `plan` and `invoke_safe`; then this becomes a change
+//! inside TRON only and the MCP server does not change.
+//!
+//! Moved here from `flynnos-mcp` (K-1): the MCP server no longer writes. It
+//! calls the [`Tron`] methods below and renders their answers. Until the
+//! engine lands, this is the smallest thing that is safe to run:
+//!
+//! - plan records in memory (`pl-N`): single use, bound to the agent, expire
+//!   after 10 minutes, void at restart;
+//! - an idempotency index `(agent, key) -> (request hash, receipt number)`
+//!   rebuilt at start from the engine records stored in the ledger.
+//!
+//! The ledger batch of every write carries `{"interim":1,"op","key","hash"}`
+//! as its engine record (plus `"reasons"` when ops of the batch gave one).
+//! The request hashes are the ones the MCP server used before the move, so
+//! keys used before this change still replay.
+
+use crate::Tron;
+use crate::core::{self, Decision, KeyState as Key};
+use crate::principal::Principal;
+use flynnos_items::canon::hash_value;
+use flynnos_items::model::JournalRec;
+use flynnos_items::plan::{Planned, Presented, Refused};
+use flynnos_items::schema::Problem;
+use flynnos_items::store::{ClaimGrant, Committed, Failure, ItemReader, Rng};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+/// How long a plan id lives.
+pub const PLAN_TTL_MS: i64 = 600_000;
+/// The longest `reason` an op may carry.
+pub const MAX_REASON_CHARS: usize = 500;
+
+pub(crate) struct PlanRec {
+    agent: String,
+    planned: Planned,
+    /// the request as sent, for the re-plan after a conflict
+    ops: Value,
+    presented: Option<Presented>,
+    /// op index -> the reason the op gave
+    reasons: BTreeMap<usize, String>,
+    expires_ms: i64,
+}
+
+pub(crate) enum KeyState {
+    Fresh,
+    Replay(u64),
+    Reused(u64),
+}
+
+/// What a keyed write call did.
+#[derive(Debug)]
+pub enum Done<T> {
+    /// Written now.
+    Applied(T),
+    /// The key was already used for this same request: nothing was written;
+    /// `rc` is the first receipt. `token` is a claim's token, kept in memory
+    /// while its lease is live and the server has not restarted.
+    Replay { rc: u64, token: Option<String> },
+    /// The key was already used for a different request: nothing was written.
+    Reused { rc: u64 },
+}
+
+/// A new plan.
+#[derive(Debug)]
+pub struct PlanOut {
+    /// The plan number (`pl-N`).
+    pub n: u64,
+    pub planned: Planned,
+    pub ttl_ms: i64,
+}
+
+/// An applied plan.
+#[derive(Debug)]
+pub struct ApplyOk {
+    pub committed: Committed,
+    /// How many ops the plan had.
+    pub ops: usize,
+    pub warnings: Vec<Value>,
+}
+
+/// Why an apply wrote nothing.
+#[derive(Debug)]
+pub enum ApplyErr {
+    /// Never made, already used, someone else's, or void after a restart.
+    NotFound,
+    Expired,
+    /// The store refused; `ops` and `presented` are the plan's request, for a
+    /// re-plan.
+    Failed {
+        failure: Failure,
+        ops: Value,
+        presented: Option<Presented>,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct Interim {
+    /// Plan ids count up from a random start, so they never depend on the
+    /// clock and are not reused after a restart.
+    next_plan: u64,
+    plans: BTreeMap<u64, PlanRec>,
+    /// plan number -> digest of every plan applied (from the ledger), so a
+    /// replay can be checked against the plan it was made for
+    applied: BTreeMap<u64, String>,
+    /// claim receipt -> token, in memory only: never in the ledger or a log
+    tokens: BTreeMap<u64, String>,
+    keys: BTreeMap<(String, String), (String, u64)>,
+}
+
+impl Interim {
+    pub(crate) fn rebuild<S: disc::Store>(store: &ItemReader<S>, rng: &dyn Rng) -> Self
+    where
+        S::Error: std::fmt::Debug,
+    {
+        let mut raw = [0u8; 6];
+        rng.fill(&mut raw);
+        let start = raw.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b)) | 1;
+        let mut im = Interim {
+            next_plan: start,
+            ..Default::default()
+        };
+        store.read(|v, _| {
+            for j in v.journal.values() {
+                im.absorb(j);
+            }
+        });
+        im
+    }
+
+    fn absorb(&mut self, j: &JournalRec) {
+        let b = &j.blob;
+        if b.get("interim").and_then(Value::as_u64) != Some(1) {
+            return;
+        }
+        if let (Some(n), Some(d)) = (
+            b.get("plan")
+                .and_then(Value::as_str)
+                .and_then(|p| p.strip_prefix("pl-"))
+                .and_then(|p| p.parse::<u64>().ok()),
+            b.get("digest").and_then(Value::as_str),
+        ) {
+            self.applied.insert(n, d.to_owned());
+        }
+        if let (Some(k), Some(h)) = (
+            b.get("key").and_then(Value::as_str),
+            b.get("hash").and_then(Value::as_str),
+        ) {
+            self.keys
+                .insert((j.meta.agent.clone(), k.to_owned()), (h.to_owned(), j.no));
+        }
+    }
+
+    /// The digest of plan `n`, live or already applied.
+    fn digest_of(&self, n: u64) -> Option<String> {
+        self.plans
+            .get(&n)
+            .map(|p| p.planned.digest.clone())
+            .or_else(|| self.applied.get(&n).cloned())
+    }
+
+    fn note_applied(&mut self, n: u64, digest: &str) {
+        self.applied.insert(n, digest.to_owned());
+    }
+
+    fn check(&self, agent: &str, key: &str, hash: &str) -> KeyState {
+        match self.keys.get(&(agent.to_owned(), key.to_owned())) {
+            None => KeyState::Fresh,
+            Some((h, rc)) if h == hash => KeyState::Replay(*rc),
+            Some((_, rc)) => KeyState::Reused(*rc),
+        }
+    }
+
+    fn bind(&mut self, agent: &str, key: &str, hash: &str, rc: u64) {
+        self.keys
+            .insert((agent.to_owned(), key.to_owned()), (hash.to_owned(), rc));
+    }
+
+    fn prune(&mut self, now: i64) {
+        self.plans.retain(|_, p| p.expires_ms > now);
+        // at most 32 live plans per agent: drop the oldest
+        let mut per: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for (n, p) in &self.plans {
+            per.entry(p.agent.clone()).or_default().push(*n);
+        }
+        for (_, ns) in per {
+            if ns.len() > 32 {
+                for n in &ns[..ns.len() - 32] {
+                    self.plans.remove(n);
+                }
+            }
+        }
+    }
+}
+
+/// The idempotency gate, through the kernel's one decision function: `None`
+/// when the call should write.
+fn gate<T>(im: &Interim, st: KeyState) -> Option<Done<T>> {
+    let (key, rc) = match st {
+        KeyState::Fresh => (Key::Fresh, 0),
+        KeyState::Replay(rc) => (Key::Same, rc),
+        KeyState::Reused(rc) => (Key::Other, rc),
+    };
+    let b = core::Batch {
+        key,
+        fences: &[],
+        reads: &[],
+        cycle: false,
+        verdicts: &[],
+        rights: false,
+    };
+    match core::decide(&b) {
+        Decision::Replay => Some(Done::Replay {
+            rc,
+            token: im.tokens.get(&rc).cloned(),
+        }),
+        Decision::Refuse(core::Refusal::KeyReused) => Some(Done::Reused { rc }),
+        _ => None,
+    }
+}
+
+impl<S: disc::Store> Tron<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    fn im(&self) -> std::sync::MutexGuard<'_, Interim> {
+        self.interim.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `agent`'s `key` would be known after a restart: the
+    /// idempotency index rebuilt from the ledger alone.
+    pub fn key_known_after_restart(&self, agent: &str, key: &str) -> bool {
+        let rebuilt = Interim::rebuild(&self.reader, &flynnos_items::store::CounterRng::default());
+        rebuilt
+            .keys
+            .contains_key(&(agent.to_owned(), key.to_owned()))
+    }
+
+    /// Drop everything the interim engine keeps only in memory (plans and
+    /// claim tokens) and rebuild the rest from the ledger, as a restart does.
+    pub fn forget_memory(&self) {
+        let mut im = self.im();
+        let next = im.next_plan;
+        *im = Interim::rebuild(&self.reader, &flynnos_items::store::CounterRng::default());
+        im.next_plan = next;
+    }
+
+    /// One comment, one batch. Comments are append-only: never locked, never
+    /// versioned.
+    pub fn comment(
+        &self,
+        who: &Principal,
+        item: u64,
+        body: &str,
+        key: &str,
+    ) -> Result<Done<Committed>, Failure> {
+        let actor = who.actor();
+        let hash = hash_value(&json!({"op": "comment", "id": item, "body": body}));
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        let blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "item": item});
+        let c = self
+            .writer
+            .comment(&actor, &self.stamp(who), item, body, blob)?;
+        im.bind(&actor.agent, key, &hash, c.no);
+        Ok(Done::Applied(c))
+    }
+
+    /// Many comments, one batch, one key: all or nothing.
+    pub fn comment_many(
+        &self,
+        who: &Principal,
+        list: &[(u64, String)],
+        key: &str,
+    ) -> Result<Done<Committed>, Failure> {
+        let actor = who.actor();
+        let hash = hash_value(&json!({"op": "comment", "comments": list}));
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        let blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "items": list.iter().map(|(i, _)| *i).collect::<Vec<_>>()});
+        let c = self
+            .writer
+            .comment_many(&actor, &self.stamp(who), list, blob)?;
+        im.bind(&actor.agent, key, &hash, c.no);
+        Ok(Done::Applied(c))
+    }
+
+    /// Lease items. The token is returned once (and again on a replay while
+    /// the lease is live and the process has not restarted).
+    pub fn claim(
+        &self,
+        who: &Principal,
+        ids: &[u64],
+        ttl_ms: i64,
+        note: Option<String>,
+        key: &str,
+    ) -> Result<Done<ClaimGrant>, Failure> {
+        let actor = who.actor();
+        // the token is a secret: it is not part of the request hash
+        let hash = hash_value(
+            &json!({"op": "claim", "ids": ids, "renew": Value::Null, "ttl_ms": ttl_ms, "note": note}),
+        );
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        let blob =
+            json!({"interim": 1, "op": "claim", "key": key, "hash": hash, "claim": Value::Null});
+        let g = self
+            .writer
+            .claim(&actor, &self.stamp(who), ids, ttl_ms, note, blob)?;
+        im.bind(&actor.agent, key, &hash, g.committed.no);
+        // kept in memory only, for a replay of this same call
+        im.tokens.insert(g.committed.no, g.token.clone());
+        let live: Vec<u64> = self.reader.read(|v, now| {
+            v.claims
+                .values()
+                .filter(|c| c.live(now))
+                .map(|c| c.rc)
+                .collect()
+        });
+        im.tokens.retain(|rc, _| live.contains(rc));
+        Ok(Done::Applied(g))
+    }
+
+    /// Extend a claim held with `token`. `note` is the call's note, part of
+    /// the request hash only. Returns the new expiry.
+    pub fn renew(
+        &self,
+        who: &Principal,
+        claim: u64,
+        token: &str,
+        ttl_ms: i64,
+        note: Option<String>,
+        key: &str,
+    ) -> Result<Done<(i64, Committed)>, Failure> {
+        let actor = who.actor();
+        let hash = hash_value(
+            &json!({"op": "claim", "ids": Vec::<u64>::new(), "renew": claim, "ttl_ms": ttl_ms, "note": note}),
+        );
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        let blob = json!({"interim": 1, "op": "claim", "key": key, "hash": hash, "claim": claim});
+        let r = self
+            .writer
+            .renew(&actor, &self.stamp(who), claim, token, ttl_ms, blob)?;
+        im.bind(&actor.agent, key, &hash, r.1.no);
+        Ok(Done::Applied(r))
+    }
+
+    /// Give a claim back (without the token only its own agent may).
+    pub fn release(
+        &self,
+        who: &Principal,
+        claim: u64,
+        token: Option<&str>,
+        key: &str,
+    ) -> Result<Done<Committed>, Failure> {
+        let actor = who.actor();
+        let hash = hash_value(&json!({"op": "release", "claim": claim}));
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        let blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claim": claim});
+        let c = self
+            .writer
+            .release(&actor, &self.stamp(who), claim, token, blob)?;
+        im.bind(&actor.agent, key, &hash, c.no);
+        Ok(Done::Applied(c))
+    }
+
+    /// Release many claims, one batch, one key: all or nothing.
+    pub fn release_many(
+        &self,
+        who: &Principal,
+        list: &[(u64, Option<String>)],
+        key: &str,
+    ) -> Result<Done<Committed>, Failure> {
+        let actor = who.actor();
+        let ids: Vec<u64> = list.iter().map(|(c, _)| *c).collect();
+        // tokens are secrets: only the claim ids are part of the request hash
+        let hash = hash_value(&json!({"op": "release", "claims": ids}));
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        let blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claims": ids});
+        let c = self
+            .writer
+            .release_many(&actor, &self.stamp(who), list, blob)?;
+        im.bind(&actor.agent, key, &hash, c.no);
+        Ok(Done::Applied(c))
+    }
+
+    /// Plan a batch: caps and plugin ops first (§2.4), then the item planner.
+    /// Nothing is written; the plan is kept in memory for [`Tron::apply`].
+    ///
+    /// Each op may carry `reason` (a short text, up to
+    /// [`MAX_REASON_CHARS`]): it is taken off before planning and recorded
+    /// with the change when the plan is applied (F-015 #5).
+    pub fn plan(
+        &self,
+        who: &Principal,
+        ops: &Value,
+        presented: Option<Presented>,
+    ) -> Result<PlanOut, Refused> {
+        let (expanded, reasons) = self.expand(who, ops)?;
+        let planned = self
+            .reader
+            .plan(&who.actor(), presented.as_ref(), &expanded)?;
+        let now = self.reader.now_ms();
+        let mut im = self.im();
+        im.prune(now);
+        let n = im.next_plan;
+        im.next_plan += 1;
+        im.plans.insert(
+            n,
+            PlanRec {
+                agent: who.agent().to_owned(),
+                planned: planned.clone(),
+                ops: ops.clone(),
+                presented,
+                reasons,
+                expires_ms: now + PLAN_TTL_MS,
+            },
+        );
+        Ok(PlanOut {
+            n,
+            planned,
+            ttl_ms: PLAN_TTL_MS,
+        })
+    }
+
+    /// Apply plan `n` once, under `key`: one DISC batch or nothing.
+    pub fn apply(&self, who: &Principal, n: u64, key: &str) -> Result<Done<ApplyOk>, ApplyErr> {
+        let actor = who.actor();
+        let now = self.reader.now_ms();
+        let mut im = self.im();
+        // The request is the plan and what it was made from: its digest covers
+        // the ops and the versions it read.
+        let hash = hash_value(&json!({"op": "apply", "plan_id": n, "digest": im.digest_of(n)}));
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        // single use: gone after this call, whatever happens
+        let rec = match im.plans.remove(&n) {
+            Some(p) if p.agent == actor.agent => p,
+            _ => return Err(ApplyErr::NotFound),
+        };
+        if rec.expires_ms <= now {
+            return Err(ApplyErr::Expired);
+        }
+        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest});
+        if !rec.reasons.is_empty() {
+            blob["reasons"] = Value::Object(
+                rec.reasons
+                    .iter()
+                    .map(|(i, r)| (i.to_string(), json!(r)))
+                    .collect::<Map<_, _>>(),
+            );
+        }
+        match self.writer.commit(
+            &actor,
+            &self.stamp(who),
+            rec.presented.as_ref(),
+            &rec.planned,
+            blob,
+        ) {
+            Err(failure) => Err(ApplyErr::Failed {
+                failure,
+                ops: rec.ops,
+                presented: rec.presented,
+            }),
+            Ok(c) => {
+                im.bind(&actor.agent, key, &hash, c.no);
+                im.note_applied(n, &rec.planned.digest);
+                Ok(Done::Applied(ApplyOk {
+                    committed: c,
+                    ops: rec.planned.ops.len(),
+                    warnings: rec.planned.warnings.iter().map(|w| w.to_json()).collect(),
+                }))
+            }
+        }
+    }
+
+    /// Caps and plugin ops, op by op, before the planner sees the batch.
+    /// Returns the batch with plugin ops replaced by their core ops and
+    /// `reason`s taken off.
+    fn expand(
+        &self,
+        who: &Principal,
+        ops: &Value,
+    ) -> Result<(Value, BTreeMap<usize, String>), Refused> {
+        let mut reasons = BTreeMap::new();
+        let Some(list) = ops.as_array() else {
+            // the planner says what is wrong with it
+            return Ok((ops.clone(), reasons));
+        };
+        let schema = &**self.plugins.schema();
+        let mut problems = Vec::new();
+        let mut out = Vec::with_capacity(list.len());
+        for (i, op) in list.iter().enumerate() {
+            let path = format!("/ops/{i}");
+            let mut op = op.clone();
+            if let Some(o) = op.as_object_mut()
+                && let Some(r) = o.remove("reason")
+            {
+                match r.as_str() {
+                    Some(t) if !t.trim().is_empty() && t.chars().count() <= MAX_REASON_CHARS => {
+                        reasons.insert(i, t.to_owned());
+                    }
+                    _ => problems.push(Problem::new(
+                        format!("{path}/reason"),
+                        "invalid_argument",
+                        format!("reason must be 1 to {MAX_REASON_CHARS} characters and not blank"),
+                    )),
+                }
+            }
+            let name = op
+                .get("op")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if !self.plugins.is_op(&name) {
+                out.push(op);
+                continue;
+            }
+            match self.plugin_op(who, &name, &op, list, &path, schema) {
+                Ok(core) => out.push(core),
+                Err(ps) => {
+                    problems.extend(ps);
+                    out.push(op);
+                }
+            }
+        }
+        if problems.is_empty() {
+            Ok((Value::Array(out), reasons))
+        } else {
+            Err(Refused {
+                problems,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// One plugin op: the kind it is about, the caps, then its handler.
+    fn plugin_op(
+        &self,
+        who: &Principal,
+        name: &str,
+        op: &Value,
+        all: &[Value],
+        path: &str,
+        schema: &dyn flynnos_items::Schema,
+    ) -> Result<Value, Vec<Problem>> {
+        for k in ["targets", "where"] {
+            if op.get(k).is_some() {
+                return Err(vec![Problem::new(
+                    format!("{path}/{k}"),
+                    "not_supported",
+                    format!("op {name} takes one item; send one op per item"),
+                )]);
+            }
+        }
+        let kind: Option<String> = match (op.get("id").and_then(Value::as_str), op.get("kind")) {
+            (Some(id), _) if id.starts_with('$') => all
+                .iter()
+                .find(|o| o.get("as").and_then(Value::as_str) == Some(id))
+                .and_then(|o| o.get("kind").and_then(Value::as_str))
+                .map(str::to_owned),
+            (Some(id), _) => {
+                let n = flynnos_items::plan::parse_id(schema, id)
+                    .map_err(|m| vec![Problem::new(format!("{path}/id"), "invalid_argument", m)])?;
+                self.reader
+                    .read(|v, _| {
+                        v.items
+                            .get(&n)
+                            .filter(|i| !i.voided)
+                            .map(|i| i.kind.clone())
+                    })
+                    .ok_or_else(|| {
+                        vec![Problem::new(
+                            format!("{path}/id"),
+                            "not_found",
+                            format!("{id} does not exist"),
+                        )]
+                    })
+                    .map(Some)?
+            }
+            (None, Some(k)) => k.as_str().map(str::to_owned),
+            (None, None) => None,
+        };
+        let Some(kind) = kind else {
+            return Err(vec![Problem::new(
+                path.to_owned(),
+                "invalid_argument",
+                format!("op {name} needs id (an item) or kind"),
+            )]);
+        };
+        let Some(spec) = self.plugins.spec(name, &kind) else {
+            let kinds: Vec<&str> = self
+                .plugins
+                .ops()
+                .iter()
+                .filter(|o| o.op == name)
+                .flat_map(|o| o.kinds.iter().copied())
+                .collect();
+            return Err(vec![
+                Problem::new(
+                    format!("{path}/op"),
+                    "not_supported",
+                    format!("op {name} does not apply to kind {kind}"),
+                )
+                .fix(format!("op {name} applies to: {}", kinds.join(", "))),
+            ]);
+        };
+        if !spec.roles.contains(&who.role()) {
+            return Err(vec![
+                Problem::new(
+                    format!("{path}/op"),
+                    "not_permitted",
+                    format!(
+                        "op {name} is for {}; this caller is {} on {}",
+                        spec.roles
+                            .iter()
+                            .map(|r| r.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        who.role().as_str(),
+                        who.channel().as_str()
+                    ),
+                )
+                .fix("ask the owner (op ask)"),
+            ]);
+        }
+        let core = self.reader.read(|v, _| {
+            let ctx = crate::plugin::OpCtx {
+                view: v,
+                schema,
+                who,
+                path,
+                kind: &kind,
+            };
+            (spec.handler)(&ctx, op)
+        })?;
+        match core.get("op").and_then(Value::as_str) {
+            Some(c) if crate::plugin::CORE_OPS.contains(&c) => Ok(core),
+            _ => Err(vec![Problem::new(
+                path.to_owned(),
+                "internal_error",
+                format!("the handler of op {name} did not return a core op"),
+            )]),
+        }
+    }
+}

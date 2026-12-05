@@ -1,5 +1,6 @@
-//! The server core: tool dispatch over an `ItemStore`, independent of the
-//! transport so it can be tested without a client.
+//! The server core: tool dispatch over the kernel, independent of the
+//! transport so it can be tested without a client. Reads go through an
+//! `ItemReader`; every write is a call to `Tron` (the only writer).
 
 use crate::result::{self, error, read_ok};
 use crate::tools::{self, ToolDef};
@@ -7,15 +8,15 @@ use crate::validate::{self, ArgError};
 use flynnos_items::canon::hash_value;
 use flynnos_items::model::{Actor, HistEntry, ItemState, View};
 use flynnos_items::plan::{fmt_id, parse_id};
-use flynnos_items::store::ItemStore;
+use flynnos_items::store::ItemReader;
 use flynnos_platform::HomeZone;
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::Arc;
 
 pub const DEFAULT_MAX_BYTES: usize = 24_000;
-pub const PLAN_TTL_MS: i64 = 600_000;
+pub use flynnos_tron::PLAN_TTL_MS;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -36,11 +37,12 @@ pub struct Ident {
 }
 
 pub struct Core<S: disc::Store> {
-    pub store: ItemStore<S>,
+    /// Reads only.
+    pub store: ItemReader<S>,
+    /// The kernel: every write goes through it.
+    pub tron: Arc<flynnos_tron::Tron<S>>,
     pub cfg: Config,
     pub catalog: Vec<ToolDef>,
-    /// INTERIM write machinery (plans, idempotency index). See `interim.rs`.
-    pub interim: Mutex<crate::interim::Interim>,
 }
 
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
@@ -70,13 +72,12 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
-    pub fn new(store: ItemStore<S>, cfg: Config) -> Self {
-        let interim = crate::interim::Interim::rebuild(&store);
+    pub fn new(tron: Arc<flynnos_tron::Tron<S>>, cfg: Config) -> Self {
         Core {
-            store,
+            store: tron.reader(),
+            tron,
             cfg,
             catalog: tools::catalog(),
-            interim: Mutex::new(interim),
         }
     }
 

@@ -1,7 +1,9 @@
 use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
 use flynnos_items::engine::{Committer, ItemsDomain, PlanSource};
 use flynnos_items::store::CounterRng;
-use flynnos_items::{Actor, ItemStore, ManualClock, Presented, Schema, TestSchema};
+use flynnos_items::{
+    Actor, ItemStore, ItemWriter, ManualClock, Presented, Schema, Stamp, TestSchema,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -12,7 +14,7 @@ fn actor(n: &str) -> Actor {
     }
 }
 
-fn mem() -> (ItemStore<MemStore>, Arc<ManualClock>) {
+fn mem() -> (ItemWriter<MemStore>, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(1_000_000));
     let s = ItemStore::open(
         MemStore::new(),
@@ -20,7 +22,8 @@ fn mem() -> (ItemStore<MemStore>, Arc<ManualClock>) {
         clock.clone(),
         Arc::new(CounterRng::default()),
     )
-    .unwrap();
+    .unwrap()
+    .1;
     (s, clock)
 }
 
@@ -33,9 +36,9 @@ fn epic_ops() -> Value {
     ])
 }
 
-fn commit(s: &ItemStore<MemStore>, who: &Actor, ops: &Value) -> flynnos_items::store::Committed {
+fn commit(s: &ItemWriter<MemStore>, who: &Actor, ops: &Value) -> flynnos_items::store::Committed {
     let p = s.plan(who, None, ops).expect("plan");
-    s.commit(who, None, &p, json!({"note":"test"}))
+    s.commit(who, &Stamp::AI_GUESS, None, &p, json!({"note":"test"}))
         .expect("commit")
 }
 
@@ -49,7 +52,9 @@ fn epic_with_children_is_one_atomic_batch() {
     // plan wrote nothing
     assert!(s.read(|v, _| v.items.is_empty()));
     let before = s.head();
-    let c = s.commit(&a, None, &p, json!({"k":1})).unwrap();
+    let c = s
+        .commit(&a, &Stamp::AI_GUESS, None, &p, json!({"k":1}))
+        .unwrap();
     assert_eq!(c.created.len(), 4);
     assert_eq!(c.handles["$e"], 1);
     assert_eq!(c.handles["$t3"], 4);
@@ -102,9 +107,12 @@ fn concurrent_agents_second_writer_gets_a_conflict_as_data() {
     let pa = s.plan(&a, None, &mk("doing")).unwrap();
     let pb = s.plan(&b, None, &mk("done")).unwrap();
     assert_ne!(pa.digest, pb.digest);
-    s.commit(&a, None, &pa, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &pa, Value::Null)
+        .unwrap();
     // B's plan is now stale: refused at commit, nothing applied
-    let f = s.commit(&b, None, &pb, Value::Null).unwrap_err();
+    let f = s
+        .commit(&b, &Stamp::AI_GUESS, None, &pb, Value::Null)
+        .unwrap_err();
     assert_eq!(f.code, "conflict");
     assert_eq!(f.conflicts.len(), 1);
     let c = &f.conflicts[0];
@@ -133,7 +141,9 @@ fn a_dependency_changing_invalidates_the_plan() {
         &json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"priority":1}}]),
     );
     assert_eq!(c.touched[&1], 2);
-    let f = s.commit(&a, None, &p, Value::Null).unwrap_err();
+    let f = s
+        .commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap_err();
     assert_eq!(f.code, "conflict");
     assert!(f.conflicts[0].wanted.is_empty());
 }
@@ -147,7 +157,9 @@ fn claims_fence_writes_lease_expiry_and_generation() {
         &a,
         &json!([{"op":"create","kind":"task","fields":{"title":"X","description":"d"}}]),
     );
-    let g1 = s.claim(&a, &[1], 60_000, None, Value::Null).unwrap();
+    let g1 = s
+        .claim(&a, &Stamp::AI_GUESS, &[1], 60_000, None, Value::Null)
+        .unwrap();
     assert_eq!(g1.items[&1], 1);
     let upd = |v: u32| json!([{"op":"update","id":"FT-1","expected_version":format!("v:{v}"),"set":{"priority":2}}]);
     // B is locked out, and told who holds it
@@ -160,7 +172,8 @@ fn claims_fence_writes_lease_expiry_and_generation() {
         token: g1.token.clone(),
     };
     let p = s.plan(&a, Some(&mine), &upd(1)).unwrap();
-    s.commit(&a, Some(&mine), &p, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, Some(&mine), &p, Value::Null)
+        .unwrap();
     // a wrong token is not permitted
     let bad = Presented {
         claim: g1.claim,
@@ -176,7 +189,9 @@ fn claims_fence_writes_lease_expiry_and_generation() {
         s.plan(&a, Some(&mine), &upd(2)).unwrap_err().problems[0].code,
         "claim_expired"
     );
-    let g2 = s.claim(&b, &[1], 60_000, None, Value::Null).unwrap();
+    let g2 = s
+        .claim(&b, &Stamp::AI_GUESS, &[1], 60_000, None, Value::Null)
+        .unwrap();
     assert_eq!(g2.items[&1], 2, "generation rises on each claim");
     // now A's token names a stale generation
     let r = s.plan(&a, Some(&mine), &upd(2)).unwrap_err();
@@ -187,14 +202,22 @@ fn claims_fence_writes_lease_expiry_and_generation() {
     );
     // A cannot renew either
     let f = s
-        .renew(&a, g1.claim, &g1.token, 60_000, Value::Null)
+        .renew(
+            &a,
+            &Stamp::AI_GUESS,
+            g1.claim,
+            &g1.token,
+            60_000,
+            Value::Null,
+        )
         .unwrap_err();
     assert_eq!(f.code, "stale_generation");
     // B releases; the item is free again
-    s.release(&b, g2.claim, Some(&g2.token), Value::Null)
+    s.release(&b, &Stamp::AI_GUESS, g2.claim, Some(&g2.token), Value::Null)
         .unwrap();
     let p = s.plan(&a, None, &upd(2)).unwrap();
-    s.commit(&a, None, &p, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     // the token is stored only as a hash
     s.read(|v, _| {
         assert!(
@@ -214,24 +237,36 @@ fn renew_extends_a_live_lease_and_comments_are_never_locked() {
         &a,
         &json!([{"op":"create","kind":"task","fields":{"title":"X","description":"d"}}]),
     );
-    let g = s.claim(&a, &[1], 10_000, None, Value::Null).unwrap();
+    let g = s
+        .claim(&a, &Stamp::AI_GUESS, &[1], 10_000, None, Value::Null)
+        .unwrap();
     clock.advance(9_000);
-    let (exp, _) = s.renew(&a, g.claim, &g.token, 10_000, Value::Null).unwrap();
+    let (exp, _) = s
+        .renew(&a, &Stamp::AI_GUESS, g.claim, &g.token, 10_000, Value::Null)
+        .unwrap();
     clock.advance(5_000);
     assert!(s.read(|v, now| v.live_claim(1, now).is_some() && exp > now));
-    s.comment(&b, 1, "looks fine", Value::Null).unwrap();
-    s.comment(&a, 1, "thanks", Value::Null).unwrap();
+    s.comment(&b, &Stamp::AI_GUESS, 1, "looks fine", Value::Null)
+        .unwrap();
+    s.comment(&a, &Stamp::AI_GUESS, 1, "thanks", Value::Null)
+        .unwrap();
     s.read(|v, _| assert_eq!(v.comments[&1].len(), 2));
     assert_eq!(
-        s.comment(&b, 1, "  ", Value::Null).unwrap_err().code,
+        s.comment(&b, &Stamp::AI_GUESS, 1, "  ", Value::Null)
+            .unwrap_err()
+            .code,
         "invalid_argument"
     );
     assert_eq!(
-        s.comment(&b, 99, "x", Value::Null).unwrap_err().code,
+        s.comment(&b, &Stamp::AI_GUESS, 99, "x", Value::Null)
+            .unwrap_err()
+            .code,
         "not_found"
     );
     // claiming a claimed item is refused with the holder named
-    let f = s.claim(&b, &[1], 10_000, None, Value::Null).unwrap_err();
+    let f = s
+        .claim(&b, &Stamp::AI_GUESS, &[1], 10_000, None, Value::Null)
+        .unwrap_err();
     assert_eq!(f.code, "locked");
     assert_eq!(f.details["held_by"], "a");
 }
@@ -257,7 +292,8 @@ fn close_move_reopen_and_cycles() {
         .unwrap();
     assert!(p.warnings.iter().any(|w| w.code == "open_children"));
     assert_eq!(p.preview[1]["unblocks"], json!(["FT-3"]));
-    s.commit(&a, None, &p, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     // closed items are frozen until reopened
     let r = s
         .plan(
@@ -300,11 +336,13 @@ fn file_store_survives_reopen_and_rebuild_equals_incremental() {
             Arc::new(CounterRng::default()),
         )
         .unwrap()
+        .1
     };
     let a = actor("a");
     let s = open();
     let p = s.plan(&a, None, &epic_ops()).unwrap();
-    s.commit(&a, None, &p, json!({"x":1})).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({"x":1}))
+        .unwrap();
     let p = s
         .plan(
             &a,
@@ -312,10 +350,19 @@ fn file_store_survives_reopen_and_rebuild_equals_incremental() {
             &json!([{"op":"update","id":"FT-2","expected_version":"v:2","set":{"status":"done"}}]),
         )
         .unwrap();
-    s.commit(&a, None, &p, Value::Null).unwrap();
-    s.comment(&a, 2, "hi", Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
+    s.comment(&a, &Stamp::AI_GUESS, 2, "hi", Value::Null)
+        .unwrap();
     let g = s
-        .claim(&a, &[3], 60_000, Some("n".into()), Value::Null)
+        .claim(
+            &a,
+            &Stamp::AI_GUESS,
+            &[3],
+            60_000,
+            Some("n".into()),
+            Value::Null,
+        )
         .unwrap();
     let head = s.head();
     let snap = s.read(|v, _| v.clone());
@@ -331,7 +378,9 @@ fn file_store_survives_reopen_and_rebuild_equals_incremental() {
             &json!([{"op":"create","kind":"task","fields":{"title":"later","description":"d"}}]),
         )
         .unwrap();
-    let c = s2.commit(&a, None, &p, Value::Null).unwrap();
+    let c = s2
+        .commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     assert_eq!(c.created[0].0, 5);
     assert_eq!(s2.read(|v, _| v.next_claim), g.claim + 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -343,6 +392,7 @@ fn engine_seam_round_trips() {
     let a = actor("a");
     let d = ItemsDomain {
         store: &s,
+        stamp: Stamp::AI_GUESS,
         presented: None,
     };
     let (plan, dp) = d.plan(&a, &epic_ops()).unwrap();

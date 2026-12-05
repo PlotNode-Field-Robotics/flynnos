@@ -41,6 +41,6 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# The shared MCP write-safety engine (S.A.W. PR #545), pinned by rev in
-# crates/flynnos-mws/Cargo.toml. Nothing broader is allowed.
+# The shared MCP write-safety engine (S.A.W. PR #564), pinned by rev in
+# crates/flynnos-tron/Cargo.toml. Nothing broader is allowed.
 allow-git = ["https://github.com/rafe-walker/sawbones-labs"]

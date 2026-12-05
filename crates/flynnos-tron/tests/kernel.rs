@@ -1,0 +1,442 @@
+//! K-1 acceptance: caps on plugin ops (role and kind), owner only through a
+//! verified proof, reasons carried with the change, the kernel's checks at
+//! start, and idempotency across a real restart.
+
+use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
+use flynnos_items::schema::{FieldSpec, FieldType, KindSpec, LinkType, Problem};
+use flynnos_items::store::{CounterRng, ItemStore};
+use flynnos_items::{ManualClock, Schema, TestSchema};
+use flynnos_tron::{
+    Done, OpCtx, OpSpec, OwnerProof, OwnerVerifier, Plugin, Plugins, Principal, Role, RulePack,
+    Tron, TronConfig,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// A tiny plugin: questions (`QA-n`) the owner answers.
+struct Questions(Vec<KindSpec>);
+
+impl Questions {
+    fn new() -> Self {
+        Questions(vec![KindSpec {
+            name: "question".into(),
+            prefix: "QA".into(),
+            parent_kinds: vec![],
+            fields: vec![
+                FieldSpec::new("title", FieldType::Text { max: 200 }, true, ""),
+                FieldSpec::new("answer", FieldType::Text { max: 200 }, false, ""),
+                FieldSpec::new("flag", FieldType::Text { max: 20 }, false, ""),
+            ],
+        }])
+    }
+}
+
+impl Schema for Questions {
+    fn name(&self) -> &str {
+        "questions-test/1"
+    }
+    fn kinds(&self) -> &[KindSpec] {
+        &self.0
+    }
+    fn link_types(&self) -> &[LinkType] {
+        &[]
+    }
+    fn summary_fields(&self) -> &[&str] {
+        &["title"]
+    }
+}
+
+fn answer(_: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
+    Ok(
+        json!({"op": "update", "id": op["id"], "expected_version": op["expected_version"], "set": {"answer": op["text"]}}),
+    )
+}
+
+fn flag(_: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
+    Ok(
+        json!({"op": "update", "id": op["id"], "expected_version": op["expected_version"], "set": {"flag": "flagged"}}),
+    )
+}
+
+fn plugins() -> Plugins {
+    let mut b = Plugins::builder();
+    b.add(Plugin {
+        schema: Arc::new(TestSchema::default()),
+        ops: vec![],
+        rules: RulePack::default(),
+    })
+    .unwrap();
+    b.add(Plugin {
+        schema: Arc::new(Questions::new()),
+        ops: vec![
+            OpSpec {
+                op: "answer",
+                kinds: &["question"],
+                roles: &[Role::Owner],
+                handler: answer,
+            },
+            OpSpec {
+                op: "flag",
+                kinds: &["question"],
+                roles: Role::ALL,
+                handler: flag,
+            },
+        ],
+        rules: RulePack::default(),
+    })
+    .unwrap();
+    b.build()
+}
+
+/// Accepts the one signature `b"ok"` from key `owner-key`.
+struct TestVerifier;
+impl OwnerVerifier for TestVerifier {
+    fn verify(&self, session: &str, p: &OwnerProof) -> bool {
+        p.key_id == "owner-key" && p.signature == b"ok" && p.signed == session.as_bytes()
+    }
+}
+
+fn boot<S: disc::Store>(s: S) -> Tron<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    Tron::boot(
+        s,
+        plugins(),
+        TronConfig {
+            owner_verifier: Some(Arc::new(TestVerifier)),
+            exporter: None,
+        },
+        Arc::new(ManualClock::new(1_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap()
+}
+
+fn applied<T: std::fmt::Debug>(d: Done<T>) -> T {
+    match d {
+        Done::Applied(t) => t,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn run<S: disc::Store>(t: &Tron<S>, who: &Principal, ops: Value, key: &str)
+where
+    S::Error: std::fmt::Debug,
+{
+    let p = t.plan(who, &ops, None).unwrap();
+    applied(t.apply(who, p.n, key).unwrap());
+}
+
+fn seed<S: disc::Store>(t: &Tron<S>)
+where
+    S::Error: std::fmt::Debug,
+{
+    run(
+        t,
+        &Principal::mcp("a", "s"),
+        json!([
+            {"op": "create", "kind": "question", "fields": {"title": "Which panel?"}},
+            {"op": "create", "kind": "task", "fields": {"title": "Fit it", "description": "d"}}
+        ]),
+        "seed",
+    );
+}
+
+fn owner<S: disc::Store>(t: &Tron<S>) -> Principal
+where
+    S::Error: std::fmt::Debug,
+{
+    let cli = Principal::cli("owner-cli", "cli-1");
+    let proof = OwnerProof {
+        key_id: "owner-key".into(),
+        signed: b"cli-1".to_vec(),
+        signature: b"ok".to_vec(),
+    };
+    t.owner(&cli, &proof).expect("a valid proof")
+}
+
+#[test]
+fn an_agent_plan_of_an_owner_only_op_is_not_permitted() {
+    let t = boot(MemStore::new());
+    seed(&t);
+    let agent = Principal::mcp("a", "s");
+    let r = t
+        .plan(
+            &agent,
+            &json!([{"op": "answer", "id": "QA-1", "expected_version": "v:1", "text": "the 400 W one"}]),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(r.problems.len(), 1, "{r:?}");
+    assert_eq!(r.problems[0].code, "not_permitted");
+    assert_eq!(r.problems[0].path, "/ops/0/op");
+    // an op open to every role passes for the same agent
+    run(
+        &t,
+        &agent,
+        json!([{"op": "flag", "id": "QA-1", "expected_version": "v:1"}]),
+        "flag-1",
+    );
+    // the owner may answer; the plugin op became an ordinary update
+    let o = owner(&t);
+    assert_eq!(o.role(), Role::Owner);
+    run(
+        &t,
+        &o,
+        json!([{"op": "answer", "id": "QA-1", "expected_version": "v:2", "text": "the 400 W one"}]),
+        "answer-1",
+    );
+    t.reader().read(|v, _| {
+        let q = v.items.values().find(|i| i.kind == "question").unwrap();
+        assert_eq!(q.fields["answer"], "the 400 W one");
+        assert_eq!(q.fields["flag"], "flagged");
+    });
+}
+
+#[test]
+fn an_op_on_a_kind_no_plugin_registered_it_for_is_not_supported() {
+    let t = boot(MemStore::new());
+    seed(&t);
+    let o = owner(&t);
+    // FT-1 is a task: `answer` is registered for questions only
+    let r = t
+        .plan(
+            &o,
+            &json!([{"op": "answer", "id": "FT-1", "text": "x"}]),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(r.problems[0].code, "not_supported", "{r:?}");
+    // a kind no plugin owns at all
+    let r = t
+        .plan(&o, &json!([{"op": "flag", "kind": "widget"}]), None)
+        .unwrap_err();
+    assert_eq!(r.problems[0].code, "not_supported", "{r:?}");
+    // caps run before the handler and the planner: nothing else is reported
+    assert_eq!(r.problems.len(), 1);
+}
+
+#[test]
+fn owner_only_through_a_verified_proof_and_never_over_mcp() {
+    let t = boot(MemStore::new());
+    let good = OwnerProof {
+        key_id: "owner-key".into(),
+        signed: b"s".to_vec(),
+        signature: b"ok".to_vec(),
+    };
+    let bad = OwnerProof {
+        signature: b"forged".to_vec(),
+        ..good.clone()
+    };
+    assert!(t.owner(&Principal::cli("x", "s"), &bad).is_none());
+    assert!(t.owner(&Principal::mcp("owner", "s"), &good).is_none());
+    assert!(
+        t.owner(&Principal::connector("conn:x", "s"), &good)
+            .is_none()
+    );
+    assert_eq!(
+        t.owner(&Principal::web("x", "s"), &good).unwrap().role(),
+        Role::Owner
+    );
+    // with no verifier configured, nobody is the owner
+    let plain = Tron::boot(
+        MemStore::new(),
+        plugins(),
+        TronConfig::default(),
+        Arc::new(ManualClock::new(1)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    assert!(plain.owner(&Principal::cli("x", "s"), &good).is_none());
+}
+
+#[test]
+fn a_reason_travels_with_the_change_and_a_bad_one_is_refused() {
+    let t = boot(MemStore::new());
+    seed(&t);
+    let a = Principal::mcp("a", "s");
+    run(
+        &t,
+        &a,
+        json!([{"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"title": "Fit it today"}, "reason": "the owner asked in chat"}]),
+        "why-1",
+    );
+    t.reader().read(|v, _| {
+        let j = v.journal.values().last().unwrap();
+        assert_eq!(j.blob["reasons"]["0"], "the owner asked in chat");
+    });
+    let r = t
+        .plan(
+            &a,
+            &json!([{"op": "update", "id": "FT-1", "expected_version": "v:2", "set": {"title": "x"}, "reason": "  "}]),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(r.problems[0].path, "/ops/0/reason");
+    // without reasons the journal record is as before
+    run(
+        &t,
+        &a,
+        json!([{"op": "update", "id": "FT-1", "expected_version": "v:2", "set": {"title": "y"}}]),
+        "why-2",
+    );
+    t.reader().read(|v, _| {
+        assert!(
+            v.journal
+                .values()
+                .last()
+                .unwrap()
+                .blob
+                .get("reasons")
+                .is_none()
+        )
+    });
+}
+
+#[test]
+fn idempotency_survives_a_restart() {
+    let dir = std::env::temp_dir().join(format!("flynnos-tron-k1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.disc");
+    let _ = std::fs::remove_file(&path);
+    let file = || FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
+    let a = Principal::mcp("a", "s1");
+    let (rc, head) = {
+        let t = boot(file());
+        seed(&t);
+        let p = t
+            .plan(&a, &json!([{"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"title": "z"}}]), None)
+            .unwrap();
+        let ok = applied(t.apply(&a, p.n, "once").unwrap());
+        let c = applied(
+            t.comment(
+                &a,
+                ok.committed.touched.keys().next().copied().unwrap(),
+                "hi",
+                "c-once",
+            )
+            .unwrap(),
+        );
+        t.sync().unwrap();
+        (c.no, t.reader().head())
+    };
+    // a new process, a new session label: the same agent's keys still hold
+    let t = boot(file());
+    let a2 = Principal::mcp("a", "s2");
+    let item = t
+        .reader()
+        .read(|v, _| *v.items.keys().find(|k| v.items[k].kind == "task").unwrap());
+    match t.comment(&a2, item, "hi", "c-once").unwrap() {
+        Done::Replay { rc: r, .. } => assert_eq!(r, rc),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        t.comment(&a2, item, "something else", "c-once").unwrap(),
+        Done::Reused { .. }
+    ));
+    assert_eq!(t.reader().head(), head, "a replay writes nothing");
+    assert!(t.key_known_after_restart("a", "once"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn the_kernel_takes_only_its_own_store_and_schema() {
+    let p = plugins();
+    let (r1, _w1) = ItemStore::open(
+        MemStore::new(),
+        p.schema().clone(),
+        Arc::new(ManualClock::new(1)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let (_r2, w2) = ItemStore::open(
+        MemStore::new(),
+        p.schema().clone(),
+        Arc::new(ManualClock::new(1)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let e = Tron::open(
+        r1,
+        w2,
+        p,
+        TronConfig::default(),
+        Arc::new(CounterRng::default()),
+    );
+    assert!(matches!(e, Err(flynnos_tron::OpenErr::NotOneStore)));
+    let (r, w) = ItemStore::open(
+        MemStore::new(),
+        Arc::new(TestSchema::default()),
+        Arc::new(ManualClock::new(1)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let e = Tron::open(
+        r,
+        w,
+        plugins(),
+        TronConfig::default(),
+        Arc::new(CounterRng::default()),
+    );
+    assert!(matches!(e, Err(flynnos_tron::OpenErr::SchemaMismatch)));
+}
+
+#[test]
+fn registration_refuses_clashing_ops_and_rules() {
+    let q = || -> Arc<dyn Schema> { Arc::new(Questions::new()) };
+    let op = |name: &'static str, kinds: &'static [&'static str]| OpSpec {
+        op: name,
+        kinds,
+        roles: Role::ALL,
+        handler: flag,
+    };
+    // a core op name
+    let mut b = Plugins::builder();
+    assert!(
+        b.add(Plugin {
+            schema: q(),
+            ops: vec![op("close", &["question"])],
+            rules: RulePack::default()
+        })
+        .is_err()
+    );
+    // a kind the plugin does not own
+    let mut b = Plugins::builder();
+    assert!(
+        b.add(Plugin {
+            schema: q(),
+            ops: vec![op("flag", &["task"])],
+            rules: RulePack::default()
+        })
+        .is_err()
+    );
+    // the same op twice for one kind
+    let mut b = Plugins::builder();
+    assert!(
+        b.add(Plugin {
+            schema: q(),
+            ops: vec![op("flag", &["question"]), op("flag", &["question"])],
+            rules: RulePack::default()
+        })
+        .is_err()
+    );
+    // a duplicate rule id
+    let rule = flynnos_tron::Rule {
+        id: "QA-001",
+        rev: 1,
+        mode: flynnos_tron::Mode::Enforce,
+    };
+    let mut b = Plugins::builder();
+    assert!(
+        b.add(Plugin {
+            schema: q(),
+            ops: vec![],
+            rules: RulePack {
+                plugin: "qa",
+                rules: vec![rule.clone(), rule]
+            }
+        })
+        .is_err()
+    );
+}

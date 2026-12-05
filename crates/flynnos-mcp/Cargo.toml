@@ -16,6 +16,8 @@ path = "src/bin/flynnos-mcp.rs"
 
 [dependencies]
 flynnos-items = { path = "../flynnos-items" }
+# The kernel: the only writer. Every write tool is a call to it.
+flynnos-tron = { path = "../flynnos-tron" }
 disc = { path = "../disc" }
 disc-store-file = { path = "../disc-store-file" }
 # HomeZone (the home time zone, F-013): one value type, no global state.

@@ -7,16 +7,20 @@
 //! fence compare runs under the store lock immediately before the append, so
 //! no other writer can slip in between, and a refusal appends nothing.
 //!
-//! ## Outcome unknown
+//! ## Refusals
 //!
-//! If the store fails after the batch was handed to it, it is not known
-//! whether the batch is durable. The store then stops writing (it is
-//! poisoned) until restart, and the restart replays whatever really reached
-//! the file, so a lookup of the idempotency key in [`Journal::records`]
-//! after the restart settles it. `JournalError` has no variant for this, so
-//! it comes back as `Unavailable` with the message prefix
-//! [`OUTCOME_UNKNOWN`]; callers must not treat that one as "not written".
-//! An `OutcomeUnknown` variant is asked for upstream.
+//! - a stale read: [`JournalError::Conflict`] (re-plan);
+//! - a held target: [`JournalError::Fenced`];
+//! - a batch that would close a parent or acyclic-link loop with the live
+//!   edges: [`JournalError::Refused`] with code `cycle` (a rule of the store,
+//!   not a race);
+//! - an id `prepare` chose that another writer took: [`JournalError::IdTaken`]
+//!   (the engine prepares again, once);
+//! - an effect record that is not an item record: [`JournalError::Invalid`];
+//! - a store failure after the batch was handed over: [`JournalError::Unknown`]
+//!   (the store stops writing until restart; the restart replays what really
+//!   reached the file, and a lookup of the key in [`Journal::records`]
+//!   settles it).
 //!
 //! ## Clock
 //!
@@ -28,13 +32,13 @@
 //! records written by the interim server or by holds carry no tag and are
 //! skipped by [`Journal::records`].
 
-use crate::batch::Batches;
-use crate::{actor_of, ms, version_of};
+use super::{actor_of, ms, version_of};
+use crate::core::{self, Decision, FenceCheck, KeyState, ReadCheck, Refusal};
+use flynnos_items::Actor;
 use flynnos_items::model::View;
 use flynnos_items::plan::{fmt_id_kind, parse_id};
 use flynnos_items::rec::{WriteRec, check_acyclic};
-use flynnos_items::store::{CommitErr, is_engine_hold};
-use flynnos_items::{Actor, ItemStore};
+use flynnos_items::store::{CommitErr, ItemWriter, Stamp, is_engine_hold};
 use mws_engine::hold::Fence;
 use mws_engine::journal::{
     AtomicBatch, AtomicResult, Expect, Intent, Journal, JournalError, Mode, Outcome, Record, Seq,
@@ -44,14 +48,6 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The message prefix of an `Unavailable` whose outcome is not known.
-pub const OUTCOME_UNKNOWN: &str = "outcome unknown:";
-
-/// The `Conflict` target when the effects are not the batch the writer prepared
-/// (another batch of the writer was prepared in between, or steps were
-/// prepared out of order); the caller re-plans and commits again.
-pub const PREPARED_MISMATCH: &str = "prepared batch (re-plan)";
-
 /// The tag on the journal blob of an engine atomic batch.
 pub const ATOMIC_TAG: &str = "mws.atomic/1";
 
@@ -60,26 +56,26 @@ pub struct DiscJournal<S: disc::Store>
 where
     S::Error: std::fmt::Debug,
 {
-    store: Arc<ItemStore<S>>,
-    batches: Arc<Batches>,
+    store: Arc<ItemWriter<S>>,
+    stamp: Stamp,
 }
 
 impl<S: disc::Store> DiscJournal<S>
 where
     S::Error: std::fmt::Debug,
 {
-    /// A journal over `store`, checking each commit against the batches the
-    /// domain prepared (`ItemsMws::batches`; `ItemsMws::journal` does this).
-    pub fn new(store: Arc<ItemStore<S>>, batches: Arc<Batches>) -> Self {
-        Self { store, batches }
+    /// A journal over the kernel's writer (built by [`crate::Tron::mws_journal`]).
+    pub(crate) fn new(store: Arc<ItemWriter<S>>, stamp: Stamp) -> Self {
+        Self { store, stamp }
     }
 
     fn id(&self, target: &str) -> Option<u64> {
         parse_id(&**self.store.schema(), target).ok()
     }
 
-    /// The refusal for `expect`, if the live state breaks it. Fences first
-    /// (who may write), then versions (what they read).
+    /// The refusal for `expect`, if the live state breaks it: the facts are
+    /// gathered here, under the store lock, and [`core::decide`] judges them
+    /// (fences first, then versions, then loops).
     fn compare(
         &self,
         view: &View,
@@ -89,52 +85,102 @@ where
     ) -> Result<(), JournalError> {
         let now = ms(expect.now_ms);
         let me = actor_of(&expect.principal);
+        let mut fences = Vec::with_capacity(expect.fences.len());
+        let mut holders: Vec<Option<String>> = Vec::with_capacity(expect.fences.len());
         for f in &expect.fences {
             let Some(id) = self.id(&f.target) else {
-                continue; // not an item: nothing can hold it
-            };
-            let refuse = |held_by: Option<String>| JournalError::Fenced {
-                target: f.target.clone(),
-                held_by,
+                // not an item: nothing can hold it
+                fences.push(FenceCheck::Free);
+                holders.push(None);
+                continue;
             };
             match view.live_claim(id, now) {
-                None if f.presented.is_some() => return Err(refuse(None)),
-                None => {}
+                None if f.presented.is_some() => {
+                    fences.push(FenceCheck::Lapsed);
+                    holders.push(None);
+                }
+                None => {
+                    fences.push(FenceCheck::Free);
+                    holders.push(None);
+                }
                 Some(c) => {
                     let current = c.items.get(&id).map(|g| Fence(u64::from(*g)));
                     // An interim claim is guarded by its token, which the
                     // engine never sees: no principal and fence open it.
-                    if !is_engine_hold(c) || c.holder != me || f.presented != current {
-                        return Err(refuse(Some(c.holder.agent.clone())));
-                    }
+                    let mine = is_engine_hold(c) && c.holder == me && f.presented == current;
+                    fences.push(if mine {
+                        FenceCheck::Mine
+                    } else {
+                        FenceCheck::Other
+                    });
+                    holders.push(Some(c.holder.agent.clone()));
                 }
             }
         }
+        let mut reads = Vec::with_capacity(expect.versions.len());
+        let mut currents = Vec::with_capacity(expect.versions.len());
         for (target, read) in &expect.versions {
             let item = self
                 .id(target)
                 .and_then(|id| view.items.get(&id))
                 .filter(|i| !i.voided);
             let current = item.map(|i| version_of(i.version));
-            if current.as_ref() != Some(read) {
-                return Err(JournalError::Conflict {
-                    target: target.clone(),
-                    current,
-                    changed_by: item.map(|i| i.updated.agent.clone()),
-                });
-            }
+            // a token this store never minted cannot match any version
+            let expected = read
+                .0
+                .strip_prefix("v:")
+                .and_then(|n| n.parse::<u32>().ok());
+            reads.push(ReadCheck {
+                expected: expected.unwrap_or(u32::MAX),
+                current: match (item, expected) {
+                    (Some(i), Some(_)) => Some(i.version),
+                    (Some(_), None) => Some(0),
+                    (None, _) => None,
+                },
+                merge_safe_only: false,
+            });
+            currents.push((current, item.map(|i| i.updated.agent.clone())));
         }
         // What the reads cannot show: the planner walks parent and acyclic-link
         // edges of items it never records as reads, so a writer that closed a
         // loop since the plan leaves every read version unchanged. Check the
         // records themselves against the live edges, here under the lock.
-        // `Conflict` has no reason field, so the target says what happened and
-        // there is no current version to echo.
-        check_acyclic(&**self.store.schema(), view, recs).map_err(|c| JournalError::Conflict {
-            target: format!("{} (cycle via {})", name_of(c.item), c.edge),
-            current: None,
-            changed_by: None,
-        })
+        let cycle = check_acyclic(&**self.store.schema(), view, recs).err();
+        let b = core::Batch {
+            key: KeyState::Fresh,
+            fences: &fences,
+            reads: &reads,
+            cycle: cycle.is_some(),
+            verdicts: &[],
+            rights: false,
+        };
+        match core::decide(&b) {
+            Decision::Commit | Decision::Replay => Ok(()),
+            Decision::Refuse(Refusal::Fenced(i)) => Err(JournalError::Fenced {
+                target: expect.fences[i].target.clone(),
+                held_by: holders[i].clone(),
+            }),
+            Decision::Refuse(Refusal::Conflict(i)) => Err(JournalError::Conflict {
+                target: expect.versions[i].0.clone(),
+                current: currents[i].0.clone(),
+                changed_by: currents[i].1.clone(),
+            }),
+            Decision::Refuse(Refusal::Cycle) => {
+                let c = cycle.expect("a cycle was found");
+                let name = name_of(c.item);
+                Err(JournalError::Refused {
+                    message: format!(
+                        "{name} would become its own ancestor via {}; nothing was written",
+                        c.edge
+                    ),
+                    target: Some(name),
+                    code: "cycle".into(),
+                })
+            }
+            Decision::Refuse(r) => Err(JournalError::Invalid(format!(
+                "unexpected refusal {r:?} under the lock"
+            ))),
+        }
     }
 
     /// `FT-12` for each id a batch writes (kinds of new items come from the
@@ -185,30 +231,9 @@ where
         for (i, step) in batch.effects.iter().enumerate() {
             for e in step {
                 let r = serde_json::from_value::<WriteRec>(e.clone()).map_err(|e| {
-                    unavailable(format!("step {i}: not an item effect record: {e}"))
+                    JournalError::Invalid(format!("step {i}: not an item effect record: {e}"))
                 })?;
                 recs.push(r);
-            }
-        }
-        // The effects must be exactly what this writer's prepare calls
-        // produced; anything else (another batch of the same writer in
-        // between, steps out of order) is refused. The entry ends here.
-        let key = (
-            batch.expect.principal.agent.clone(),
-            batch.expect.principal.session.clone(),
-        );
-        match self.batches.take(&key) {
-            Some((steps, prepared)) if steps == batch.effects.len() && prepared == recs => {}
-            _ => {
-                // Nothing is wrong with the store: the batch has to be
-                // prepared again, so this is a conflict, not an outage.
-                // `Conflict` has no reason field (see the feedback notes), so
-                // the target says it.
-                return Err(JournalError::Conflict {
-                    target: PREPARED_MISMATCH.to_owned(),
-                    current: None,
-                    changed_by: None,
-                });
             }
         }
         let names = self.names(&recs);
@@ -231,6 +256,7 @@ where
             .store
             .commit_checked(
                 &actor,
+                &self.stamp,
                 ms(batch.expect.now_ms),
                 &recs,
                 |view| self.compare(view, &batch.expect, &recs, &name_of),
@@ -238,13 +264,12 @@ where
             )
             .map_err(|e| match e {
                 CommitErr::Check(e) => e,
-                CommitErr::IdsMoved { chosen, .. } => JournalError::Conflict {
+                CommitErr::IdsMoved { chosen, .. } => JournalError::IdTaken {
                     target: name_of(chosen),
-                    current: None,
-                    changed_by: None,
                 },
-                CommitErr::Failed(f) if f.unknown => {
-                    unavailable(format!("{OUTCOME_UNKNOWN} {}", f.message))
+                CommitErr::Failed(f) if f.unknown => JournalError::Unknown(f.message),
+                CommitErr::Failed(f) if f.code == "invalid_argument" => {
+                    JournalError::Invalid(f.message)
                 }
                 CommitErr::Failed(f) => unavailable(f.message),
             })?;

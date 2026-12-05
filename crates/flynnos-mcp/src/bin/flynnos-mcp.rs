@@ -14,11 +14,12 @@ use disc::Store;
 use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
 use flynnos_items::TestSchema;
 use flynnos_items::model::Actor;
-use flynnos_items::store::{ItemStore, OsRng, SystemClock};
+use flynnos_items::store::{OsRng, SystemClock};
 use flynnos_mcp::cli::{
     self, EnvSeed, Opts, Parsed, USAGE, bearer_ok, http_config, ok_name, parse_args,
 };
 use flynnos_mcp::{Config, Core, FlynnServer};
+use flynnos_tron::{Plugins, Tron, TronConfig};
 use rmcp::ServiceExt;
 use std::sync::Arc;
 
@@ -84,18 +85,21 @@ where
     S: Store + Send + 'static,
     S::Error: std::fmt::Debug,
 {
-    let items = ItemStore::open(
+    // The kernel opens the store and keeps its one writer; the server only
+    // reads and calls the kernel to write.
+    let tron = Arc::new(Tron::boot(
         store,
-        Arc::new(TestSchema::default()),
+        Plugins::schema_only(Arc::new(TestSchema::default())),
+        TronConfig::default(),
         Arc::new(SystemClock),
         Arc::new(OsRng),
-    )?;
+    )?);
     let default_actor = o.agent.as_ref().map(|a| Actor {
         agent: a.clone(),
         session: o.session.clone(),
     });
     let core = Arc::new(Core::new(
-        items,
+        tron,
         Config {
             read_only: o.read_only,
             default_actor,
