@@ -1,0 +1,330 @@
+# FlynnOS tickets: build spec (v1)
+
+Status: **buildable spec** for issue #31. It turns `tickets.md` (all sections) and decisions F-004 to F-011 into crate boundaries, exact fields, the MCP contract and work packages that agents can build in parallel. Where this spec picks something the decisions left open, it says so in §9 and gives a recommendation; those points are the only ones that need the owner.
+
+Inputs: `docs/design/tickets.md`, `docs/decisions.md`, `docs/research/*.md`, the code on `main` (`flynnos-items`, `flynnos-mcp`, `disc`, `trail`) and the shared engine traits in `mws-engine` (S.A.W. #545, used by open PR #30).
+
+Notation: `T?` optional, `T[]` list, `A|B` closed choice, `≤n` max length or count. All JSON is compact (no indentation) on the wire.
+
+---
+
+## 1. Crates and the dependency graph
+
+```
+disc, disc-sha256, disc-store-file, trail          (ledger, unchanged)
+        │
+flynnos-items      generic item store: ids, kinds, fields, parent, plan, claims, comments,
+        │          query engine, saved views, plugin registry      (WP-1, WP-9)
+flynnos-links      one typed link graph for every plugin            (WP-2)
+   ┌────┼──────────────┬───────────────┬──────────────┐
+flynnos-tickets   flynnos-assets   flynnos-projects   flynnos-blobs
+ (WP-4)            (WP-5)           (stub, WP-6)       (WP-3, WP-8)
+   └────┬──────────────┘
+flynnos-recur      series, triggers, next-copy spawning             (WP-7)
+        │
+flynnos-mws        bridge to mws-engine (PR #30)                    (WP-12)
+flynnos-mcp        tools, results, budgets, transports              (WP-10, WP-11)
+```
+
+| Crate | Owns | Deps beyond std + workspace crates |
+|---|---|---|
+| `flynnos-items` | store, plan/effects, claims, comments, numbering per id prefix, plugin `Registry`, query engine (moved out of `flynnos-mcp/src/reads.rs`), saved views (`VW-n`) | `serde`, `serde_json` (as today) |
+| `flynnos-links` | link types, ref namespaces, link storage, backlink index, cycle and cardinality checks, dangling report | same |
+| `flynnos-tickets` | ticket kinds, statuses, fields, categories, tags, computed fields | same |
+| `flynnos-assets` | assets, places, meters, readings, location history, import review | same |
+| `flynnos-projects` | the project item (`PJ-n`), minimal now; the Projects plugin grows it (F-006, F-009) | same |
+| `flynnos-blobs` | content-addressed store, blob records, refcount, cleanup; previews in a separate worker binary | store: `disc-sha256` only; worker: see WP-8b |
+| `flynnos-recur` | series rules and evaluation | `jiff` (time zones, RFC 9557; MIT/Unlicense), needs a `deny.toml` entry |
+| `flynnos-mcp` | the MCP surface only: no domain rules | as today |
+
+Rules:
+- **Plugins are kinds plus namespaces.** A plugin registers with `Registry::add(plugin)`: its `KindSpec`s (with id prefix), op handlers, link rules, computed fields and brief sections. The current single `Schema` trait becomes one entry in the registry; `TestSchema` stays for tests.
+- **One store.** Every plugin item lives in the one item store and one DISC ledger, so a plan can touch tickets, assets and links in one all-or-nothing batch.
+- **Later plugins** (lists `LI-n`, calendar `EV-n`, reminders `RM-n`, notes `NO-n`, knowledge store `KS-n`) join by registering kinds and a namespace. Until a namespace is registered, a link to it is refused with `not_supported`. Two namespaces are external and need no plugin: `url:` and `gh:owner/repo#n`; they are stored as given and marked `unverified`.
+- **Projects owns the project.** Tickets only link to it (`in_project`). `flynnos-projects` ships only `subject`, `status` (`active|paused|done|dropped`) and `body`, so tickets can link now; the Projects plugin extends the kind later through TRAIL upcasters, never a second project type.
+
+## 2. Shared pieces in `flynnos-items` (WP-1)
+
+**Ids.** One counter per prefix, dense, never reused: `FT-n` tickets (all kinds share it), `AS-n` assets, `PL-n` places, `RS-n` series, `PJ-n` projects, `VW-n` views, `LK-n` links, `RD-n` readings. The internal `u64` stays; the store keeps `(prefix, n) ↔ u64`. Comments are `FT-21#c3`. Blobs are `blob:sha256:<hex>`. Registries are read as pseudo-ids: `@kinds`, `@categories`, `@tags`, `@views`, `@places`, `@link_types`, `@meters`.
+
+**New field types** (strict, no coercion), added to `FieldType`:
+
+| Type | Wire form |
+|---|---|
+| `Markdown{max}` | string |
+| `Slug` / `SlugList{max_items}` | `[a-z0-9][a-z0-9-]{0,39}` |
+| `When` | `"2026-12-08"` (all day, owner's zone) or `"2026-12-08T09:00-05:00[America/New_York]"` (RFC 9557; offset required, zone optional) |
+| `Money` | `{"amount":"42.50","currency":"USD"}` (decimal string) |
+| `Checklist{max_items}` | `[{"text":"≤200","done":false}]` |
+| `Ref{namespaces}` | `"AS-7"`, `"PL-3"`, `"PJ-2"` |
+| `Object{fields}` | nested strict map |
+| `Sensitive<T>` | any of the above, flagged: never in logs, the text mirror shows `"•••"` unless `view=full`, excluded from `show` exports |
+
+**Kind change.** `update` may set `kind`. Fields the new kind lacks move to `extra` (an object visible in `view=full`); status maps to the new kind's first status in the same group. The preview lists both.
+
+**Merge-safe ops.** `tag`, `untag`, `link`, `attach`, `comment`, `record_meter`, `record_location` take no version and never conflict. A stale `expected_version` on any other op is refused as `conflict` **unless** every change since that version came from merge-safe ops and none of them touched a pointer the op wants. (Uses the existing `changed`/`wanted` lists in `Conflict`.) See §9 Q2.
+
+**Bulk targets.** Every op that takes `id` also takes either `targets: {"FT-12":"v:3","FT-13":"v:5"}` or `where: <find query>`. `where` with an empty or match-all filter needs `"all":true`; more than 200 matches is refused `too_many`. Plan resolves `where` to concrete ids and the versions read, and lists them in the preview; apply then checks those versions as usual.
+
+## 3. Links (`flynnos-links`, WP-2)
+
+A link is stored **once**, as its own record: `LK-n {from, type, to, note? ≤500, anchor?, meta?, by, at, removed?}`. Wording in both directions comes from the type. The backlink index (`to → [LK]`) is a TRAIL projection, never a second write. Adding or removing a link does not bump either endpoint's version; `unlink` names the `LK-n` (links are immutable, so the id is the version).
+
+| Type | Outward / inward | Ends (from → to) | Rules |
+|---|---|---|---|
+| `parent` | parent of / child of | ticket → ticket; asset → asset (shown contains / part of); place → place | set by `create.parent` or `move` only (`link type=parent` is refused with that fix); one parent; acyclic; idea cannot be a parent |
+| `blocks` | blocks / blocked by | ticket → ticket | acyclic (batch edges included); feeds `ready` |
+| `relates` | relates to | any → any | symmetric, stored once with `from < to` |
+| `duplicates` | duplicates / duplicated by | ticket → ticket | closing with `resolution=duplicate` requires one |
+| `supersedes` | supersedes / superseded by | same kind family | none |
+| `sparked` | sparked / sparked by | any → ticket | a ticket's `sparked_by` is the inward side |
+| `references` | references / referenced by | any → `KS`, `url:`, `gh:`, blob, any | `anchor` allowed |
+| `about` | is about / subject of | ticket, series → asset, place | maintenance requires ≥1 to an asset |
+| `in_project` | in project / holds | ticket → `PJ` | ≤1 per ticket; a child created under a parent with a project inherits it (shown in preview) |
+| `instance_of` | instance of / has instances | ticket → series | server-written only |
+| `scheduled_as` | scheduled as / schedules | ticket → `EV`, `RM` | waits for calendar plugin |
+| `attachment` | has attachment / attached to | any → blob | `meta {filename ≤255, caption? ≤500}` |
+
+`anchor` (from W3C Web Annotation): `{"page":212}` or `{"quote":"torque spec","prefix?":"…","suffix?":"…"}`.
+
+**Soft delete.** `void` hides an item; its links stay stored, are hidden from normal reads, and each one is listed in `brief.dangling` until someone unlinks it or reopens the item. Nothing is ever erased except blob bytes on `forget` (§6).
+
+**Registry API.** `LinkRule {type, from: Namespaces, to: Namespaces, max_out?, max_in?, acyclic, requires?}`; `Namespace {prefix, plugin, resolve(&ref) -> Exists|Voided|Missing, title(&ref)}`.
+
+## 4. Tickets (`flynnos-tickets`, WP-4)
+
+### 4.1 Base fields (every kind)
+
+| Field | Type | Set by | Notes |
+|---|---|---|---|
+| `id` | `FT-n` | server | never reused |
+| `subject` | Text ≤200, required | caller | no separate name (F-004 #6) |
+| `kind` | enum, required | caller | §4.2 |
+| `status` | enum per kind | caller | default: kind's first status |
+| `category` | Ref to `@categories`, default `unsorted` | caller | §4.4 |
+| `tags` | SlugList ≤20 | `tag`/`untag` or create | §4.4 |
+| `priority` | `none|low|normal|high|urgent`, default `none` | caller | |
+| `body` | Markdown ≤64 KiB (idea ≤4 KiB) | caller | |
+| `origin_note` | Text ≤500 | caller | when the spark is not an item ("heard a squeal on the drive home") |
+| `start`, `planned`, `due` | When | caller | start hides from `ready` until then (F-004 #1) |
+| `waiting_on` | Text ≤80 | caller | required when status group is `waiting`: `owner`, `part`, `weather`, `agent:<name>` or free text |
+| `resolution` | `done|wont_do|duplicate|obsolete` | `close` | |
+| `extra` | Object | server | after a kind change |
+| `created`, `updated`, `closed` | timestamps | server | `updated` is "last edited" |
+| `created_by`, `updated_by` | actor `{agent, session}` | server | |
+| `holder` | actor | derived | from the live claim |
+| `project` | derived | links | the `in_project` target |
+| `epic` | derived | links | nearest ancestor of kind `epic` |
+| `sparked_by` | derived | links | inward `sparked` links |
+| `comments` | append-only `{no, body ≤8 KiB, by, at, reply_to?}` | `comment` | never edited |
+
+### 4.2 Kinds, statuses and groups
+
+Groups: `backlog`, `todo`, `active`, `waiting`, `done`, `canceled`. `close` moves to the kind's first done/canceled status (or the one named); `done` group ⇒ `resolution=done`; `canceled` ⇒ `wont_do|duplicate|obsolete`.
+
+| Kind | Statuses (group) | Extra fields |
+|---|---|---|
+| `idea` | new(backlog), exploring(active), parked(waiting), promoted(done), dropped(canceled) | none (F-011 #1); can't have children |
+| `task` | backlog, todo, doing(active), waiting, done, canceled | none |
+| `chore` | todo, doing(active), done, skipped(canceled) | none |
+| `errand` | todo, done, canceled | none |
+| `maintenance` | todo, scheduled(todo), doing(active), waiting_parts(waiting), done, skipped(canceled) | `parts` TextList, `cost` Money; requires `about` → asset |
+| `purchase` | wanted(backlog), researching(active), ordered(waiting), received(done), canceled | `vendor` Text ≤100, `cost` Money, `url` Text, `qty` Int 1..9999 |
+| `build` | backlog, todo, doing(active), review(active), waiting, done, canceled | `repo` Slug, `acceptance` Checklist ≤30, `prs` TextList ≤20 |
+| `bug` | new(backlog), confirmed(todo), fixing(active), review(active), waiting, fixed(done), wont_fix(canceled) | `severity` low/normal/high/critical, `repro` Markdown ≤8 KiB, `repo` Slug |
+| `question` | open(todo), asked(waiting), answered(done), dropped(canceled) | `choices` TextList ≤8, `recommendation` Text ≤500, `answer` Text ≤8 KiB (owner only, verbatim) |
+| `decision` | proposed(todo), discussing(active), decided(done), rejected(canceled) | `options` TextList ≤8, `outcome` Text ≤2000 |
+| `epic` | backlog, todo, active, done, canceled | `goal` Text ≤500, `acceptance` Checklist ≤30 |
+
+Promoting an idea is a kind change in place (`update kind=build`), so the FT number and links survive; or create + `sparked` link + close as `promoted`. Adding a kind or status is a design change (owner).
+
+### 4.3 Computed fields (never stored)
+
+- `group`: the status group.
+- `ready`: group `todo`, no open `blocks` inward, `start` passed or absent, no live claim by someone else.
+- `overdue`: `due` < now and group not done/canceled; or the series meter point passed (§5.2).
+- `due_soon`: within the warn window (default 3 days; series may set its own, in days or meter units).
+- `urgency` (Taskwarrior-style, weights in config): overdue +12 (scaled down to +6 at 14 days out), priority urgent +6 / high +4 / normal +2, blocking others +8, blocked −5, active +4, age up to +2, idea −3.
+
+Every computed field can be filtered, sorted and grouped like a stored one.
+
+### 4.4 Category and tags
+
+**Category: one per ticket, two levels** (`area` or `area.sub`, e.g. `home`, `home.solar`, `vehicles`, `flynnos.plugins`). Why two and not a deeper tree: the specific thing (a vehicle, a charge controller) is now an **asset** linked by `about`, so a third level would duplicate assets; two levels still make a phone dropdown short (top level with grouped options) while giving the sort the research asked for. Registry `@categories`: `{code, label, parent?, archived}`; codes never change (labels can). Top-level codes are the owner's (`add_category` without parent is owner-only); agents may add second-level codes, and each addition is listed in `brief`. New tickets without one get `unsorted`, so idea capture never blocks; `brief` counts `unsorted`.
+
+**Tags:** free slugs. `plan` warns `similar_tag` (score) when a new tag is within edit distance 2 of, or equal after dropping hyphens and a trailing `s` to, an existing tag. `merge_tags {from[], into}` retags everything in one plan.
+
+## 5. Assets, places, meters (`flynnos-assets`, WP-5)
+
+### 5.1 Records
+
+**Asset `AS-n`:** `name` Text ≤120 (required), `handle?` Slug unique, `type` (`vehicle|power|appliance|computer|network|phone|camera|generator|tool|home_system|property|software`, extendable by design change), `lifecycle` (`in_service|stored|broken|retired|sold`), `make`, `model` Text ≤100, `serial` Sensitive Text, `purchase_date` When, `price` Money, `warranty_end` When, `notes` Markdown ≤16 KiB, `external_ids` Sensitive Object (`ha_device`, `victron`, `saw_instrument`, `mac`, `vin`, `eero`), `confirm` (`unconfirmed|confirmed|ignored`), `import?` `{source, external_id, seen_at}`, `review?` `{confidence 0..1, reason ≤300, by, at}`. Nesting is the `parent` link (contains / part of). Per-type fields: vehicle `plate` Sensitive, `tire_size`, `fuel`; power `battery_profile`; computer and network: none (facts are readings). Derived: `location`, `meters` (latest of each), `log` (tickets `about` it, newest first).
+
+**Place `PL-n`:** `name` ≤80, `kind` (`building|room|area|outdoor|vehicle|site`), `parent?` place, `geo?` Sensitive `{lat, lon, radius_m}`. A simple shared list, not an asset.
+
+**Meter definition** (on the asset, set at create or by `add_meter`): `{name Slug, unit (mi|km|h|cycles|°C|%|V|kWh|text), kind counter|gauge|text}`. Network facts (`ip`, `hostname`, `mac`) and `firmware` are `text` meters.
+
+**Reading `RD-n`** (append-only, never edited or deleted):
+```
+{asset:"AS-7", meter:"odometer", value:104230 | "1.4.2", unit:"mi", at:When, recorded_at:server,
+ source:{type:"manual"|"ha"|"saw"|"victron"|"photo"|"radio"|"import"|"device", ref?:"…",
+         receiver?:"AS-3", rssi_dbm?:-87, snr_db?:7.5, gps?:{lat,lon,acc_m}},
+ by:actor, note?:≤300, blob?:"blob:sha256:…", confidence?:0..1, corrects?:"RD-n"}
+```
+A wrong reading is fixed by a new one with `corrects`; reads then skip the old one. A `counter` that goes down warns `meter_went_backwards` unless `reset:true`.
+
+### 5.2 Location history
+
+Every location change is a **location reading** (`meter:"@location"`): `place?`, `gps?`, plus the source fields above (F-010). Manual `locate` writes one with `source.type="manual"`, `confidence=1`. Current location = the latest manual reading, **until** a newer non-manual reading disagrees with it and either has `confidence ≥ 0.8` or is the third disagreeing reading in a row within 30 minutes (both in config). The derived `location` carries `{place, since, source, confirmed:bool}`.
+
+### 5.3 Imports and review (F-008)
+
+Imports create assets with `confirm=unconfirmed`, hidden from default finds (`state` filter `unconfirmed`). Claude's first pass writes `assess` (confidence + reason) on each, then `confirm` those it can. The server allows a non-owner `confirm` only when its own `review.confidence ≥ auto_confirm_min` (default 0.9); otherwise `not_permitted`. The rest wait in `brief.review` for the owner, who confirms or ignores in bulk (`where` + `all`). Matching on `external_ids` makes re-imports update `import.seen_at` instead of duplicating. Claude suggests a new asset (warning `suggest_asset`) when ≥3 open tickets share a noun phrase with no `about` link; it never creates one without a plan.
+
+## 6. Attachments (`flynnos-blobs`, WP-3, WP-8)
+
+- **Store:** `<data_dir>/blobs/sha256/ab/cdef…`, write-once (temp file, fsync, rename, fsync dir). The id carries the algorithm. Same bytes are stored once.
+- **Blob record** (a ledger event, not an item): `{hash, size, mime (sniffed from bytes, never the extension), first_seen, by}`.
+- **Attaching** is a link `attachment` with `meta{filename, caption}`; `detach` unlinks. A blob with no live attachment links for 30 days (config) is removed by cleanup. `forget` (owner only) removes the bytes now and leaves the record marked `forgotten`.
+- **Limits:** 512 MiB per blob, store quota in config; over the limit is `payload_too_large`.
+- **Upload paths:** a local path (stdio agents, only under configured roots), base64 ≤1 MiB inline, or `POST /blobs` on the HTTP transport (web view, phone). URL fetch comes later (needs an HTTP client).
+- **Derivatives**, keyed `(hash, deriver, version)`, made by a separate worker process with time and memory limits: image thumbnail (EXIF stripped; GPS dropped unless the owner turns it on per item), PDF page count + text + first-page render, archive manifest from the central directory or tar headers only. Archive guards: entry cap 10,000, total uncompressed cap 4 GiB, ratio cap 100, no nested expansion, refuse `..`, absolute paths, symlinks and overlapping entries.
+- **Reads:** `get` returns `{blob, filename, mime, size, caption, preview?}` and a `resource_link` `flynn://blob/sha256:…`; image bytes only with `view=full` or `show`; always a text line too.
+
+## 7. Recurrence (`flynnos-recur`, WP-7)
+
+**Series `RS-n`:** `template` (kind, subject, fields, tags, category, links such as `about AS-7`), `triggers[]` (≥1, combined whichever first), `anchor` `start|planned|due` (default `due`; the other dates keep their offset from it), `missed` `keep|catch_up|skip`, `warn` `{days?, units?}`, `end` `never | {until:When} | {after:n}`, `state` `active|paused|ended`, server-kept `last_done {at, meters{}}`, `open` (the one open instance), `count`.
+
+Triggers:
+- `{"calendar":{"freq":"daily|weekly|monthly|yearly","interval":1,"by_day?":["SA"],"by_month_day?":[1],"by_month?":[3]}}` (an RRULE subset);
+- `{"since_done":"P6M"}` (ISO 8601 duration, from `last_done.at`);
+- `{"meter":{"asset":"AS-7","meter":"odometer","every":5000}}` (from `last_done.meters`).
+
+Rules:
+1. **One open instance.** Closing it (any resolution) spawns the next in the **same ledger batch**; the plan preview shows it ("closing FT-40 opens FT-41, due 2027-06-05 or at 109,230 mi").
+2. A `done` close records `last_done.at` and the latest reading of each meter used by a trigger (or the `record_meter` in the same plan). `wont_do` does not move `last_done`.
+3. The instance's anchor date = the earliest date among calendar and since-done triggers. Meter triggers set the instance's computed `due_meter {asset, meter, at_value}`; a projected date from usage rate is shown as `estimate`, never written as `due`.
+4. Missed calendar dates: `keep` = next occurrence after the previous anchor, even if already past (stays overdue); `catch_up` = first occurrence on or after now; `skip` = like `catch_up`, and each skipped occurrence is recorded on the series.
+5. Changing a date on an instance is an exception for that copy only. `update_series` changes the rule; `apply_to_open:true` also re-dates the open copy.
+6. Pausing closes nothing; resuming spawns an instance if none is open.
+
+Evaluation is a pure function `next(series, now, readings) -> Next` with an injected clock, so it is tested without a store.
+
+## 8. The MCP contract (WP-9 to WP-11)
+
+### 8.1 Tools
+
+Core (always loaded): `brief`, `find`, `get`, `history`, `plan`, `apply`, `capture`, `comment`, `claim`, `release`. Deferred (tool search): `record`, `upload`, `show`. Every tool: strict input (`additionalProperties:false`), `structuredContent` plus a text mirror, `max_bytes` (default 24000, 500..200000), `cost_hint`. Every write takes `idempotency_key` and returns MWS `write-result/0.1` at `structuredContent.mws`.
+
+| Tool | Input (sketch) | Output (sketch) | Batch form |
+|---|---|---|---|
+| `brief` | `{since?:"m:120", limit?:1..50, sections?:[]}` | §8.4 | sections chosen in one call |
+| `find` | `{queries:[Query]≤10}` or one `Query`; `Query = {view?, kinds?, state?:open\|closed\|unconfirmed\|any, filter?, text?, fields?, order?, group_by?, limit?, cursor?, count_only?}` | `{results:[{q:0, cols:[…], rows:[[…]], count, next_cursor?, truncated?, narrow?}]}` | many queries, one budget split evenly; an unused share passes on |
+| `get` | `{ids:[…]≤100, view?:summary\|work\|full\|history, fields?, include?:["links","backlinks","comments","attachments","meters","readings","location","log","instances"]}` | `{items:[{id, v, …}], missing:[]}` | ids may mix namespaces and `@registries` |
+| `history` | `{targets?:[…]≤50, since?:"m:N", limit?}` | `{entries:[{id, v, seq, by, at, op, changed}]}`; with `since` a feed and `next` marker | many targets |
+| `plan` | `{ops:[Op]≤200, claim?}` | `{plan_id, expires_in_s, preview:[…], effects:{created, updated, linked, closed, spawned}, warnings:[], apply:{…}}` or `{problems:[…], conflicts:[…]}` | the batch |
+| `apply` | `{plan_id, idempotency_key}` | write-result + `{created:{"$e":"FT-41"}, versions:{}}` | — |
+| `capture` | `{ideas:[{subject, body?, tags?, category?, start?, planned?, due?, sparked?:ref, origin_note?, links?}]≤20, idempotency_key}` | write-result + `{created:["FT-90",…]}` | many |
+| `comment` | `{comments:[{id, body, reply_to?}]≤50, idempotency_key}` | write-result + ids `FT-21#c4` | many, all or nothing |
+| `claim` | `{ids?:[…]≤50, renew?:[{id,token}]≤20, ttl_s?, note?, idempotency_key}` | `{claims:[{claim, token, items:{id:gen}, expires_in_s}]}` | many |
+| `release` | `{claims:[{claim, token?}]≤20, idempotency_key}` | write-result per claim | many |
+| `record` | `{readings:[Reading]≤500, idempotency_key}` | `{created:["RD-…"], warnings}` | many (devices, imports) |
+| `upload` | `{files:[{path} \| {base64, filename}]≤20, idempotency_key}` | `{blobs:[{blob, size, mime, existed}]}` | many |
+| `show` | `{what:"tree\|graph\|board\|roadmap\|burnup\|map\|asset_log", ids?, query?, format?:app\|png\|mermaid}` | MCP App or image + text legend | — (after the UI decision, #36) |
+
+`capture`, `comment` and `record` write straight away because they only create or append and cannot conflict; inside they run the same plan and apply in one engine call, with the same idempotency, journal and receipt (§9 Q1). Everything else that changes state goes through `plan` then `apply`.
+
+### 8.2 Plan ops
+
+Common keys: `op`, `as?` (handle `$x`), `id` | `targets` | `where`(+`all`), `expected_version` (single `id` form), `for_each` + `template` (expanded before validation; `{i}`, `{value}`, `{prev}`). Limits: 200 ops, 50 creates, 100 links, 200 targets per op (tuned later).
+
+| Op | Args | Version? |
+|---|---|---|
+| `create` | `kind, fields, parent?, links?:[{type, to}], tags?` | — |
+| `update` | `set?, unset?` (may set `kind`) | yes |
+| `move` | `parent` (ref, handle or null) | yes |
+| `close` / `reopen` | `resolution?, status?` / — | yes |
+| `void` | — (soft delete) | yes |
+| `link` / `unlink` | `from, type, to, note?, anchor?, meta?` / `link:"LK-n"` | no / link id |
+| `tag` / `untag` | `tags[]` | no |
+| `merge_tags` | `from[], into` | no |
+| `add_category` / `archive_category` | `code, label, parent?` / `code` | owner for top level |
+| `attach` / `detach` | `blob, filename, caption?` / `link:"LK-n"` | no / link id |
+| `add_meter` | `asset, name, unit, kind` | asset version |
+| `record_meter` | a Reading | no |
+| `locate` / `record_location` | `asset, place` / a location Reading | no |
+| `assess` / `confirm` / `ignore` | `confidence, reason` / — / — | yes |
+| `create_series` / `update_series` | `fields` / `set, apply_to_open?` | — / yes |
+| `ask` / `answer` | `on?, subject, choices, recommendation` (creates a `question`, sets `on` to waiting `owner`) / `answer` (owner only, verbatim) | — / yes |
+| `comment` | `id, body` (so a close and its note are one batch) | no |
+| `save_view` / `delete_view` | `name, query, fields?, group_by?, order?, shared?` | — / yes |
+| `undo` | `receipt:"rc-N"` (within 15 min; inverse ops from `mws-engine` `Domain::inverse`) | checks every version since |
+
+### 8.3 Errors and warnings
+
+Closed codes: today's 18 (`invalid_argument`, `not_found`, `conflict`, `locked`, `stale_generation`, `claim_expired`, `claim_not_found`, `version_required`, `idempotency_key_reused`, `plan_not_found`, `plan_expired`, `not_permitted`, `read_only`, `illegal_state`, `cycle`, `cursor_invalid`, `unavailable`, `internal_error`) plus `too_many`, `not_supported`, `payload_too_large`. Each carries `path` (JSON Pointer into the request), `fix`, and `legal_next`. Warnings (never block): `likely_duplicate` (score), `similar_tag` (score), `missing_acceptance`, `meter_went_backwards`, `suggest_asset`, `idle_claims`, `category_added`, `inherits_project`.
+
+### 8.4 `brief`
+
+Default ≈600 tokens, ids and one-line rows only:
+`marker`; `changed` (counts by kind and the top rows since the marker); `mine` (claims held, expiring soon); `active` (by holder); `blocked` (with blockers); `waiting_on_owner` (open questions with their choices); `overdue` and `due_soon` (date and meter); `new_ideas` (count + newest 3); `unsorted` (count); `review` (unconfirmed assets, count + top by confidence); `dangling` (links to voided items); `categories_added`; `next` (3 suggestions by urgency, each with a reason); `warnings`.
+
+### 8.5 Saved views
+
+`VW-n {name Slug unique per owner, query (a find Query), fields?, group_by?, order?, shared:bool, by}`. `find {view:"overdue"}` runs one; extra filter keys narrow it. Built in: `inbox` (new ideas, unsorted), `ready`, `overdue`, `waiting-on-owner`, `review` (unconfirmed assets), `asset-log` (needs `filter.about`). The web view reads the same records.
+
+### 8.6 Token rules
+
+1. `find` rows are columnar (`cols` once, `rows` as arrays); `get` objects omit nulls, defaults and empty lists.
+2. Ids are short handles; never internal numbers or hashes beyond the blob id.
+3. Default views are small: `summary` = id, v, subject, status, due, holder.
+4. A cut result says `truncated` and names the narrowing argument; `cost_hint` gives the estimate and the cheaper call.
+5. Plan results are compact (`{created:{"$e":"FT-41"}}`) unless `verbose`.
+6. Tool descriptions carry one or two examples each; the model summary (`Registry::describe`) stays under 1.5 KB; `tools/list` for the core profile stays under 12 KB (CI check).
+7. Bodies and comment threads appear only when asked for (`view=full` or `include`).
+
+### 8.7 What waits on `mws-engine`
+
+Today `flynnos-mcp` uses its marked interim plan/apply (`interim.rs`). PR #30 implements the engine traits (`Domain`, Atomic `Journal`, `HoldStore`) but the engine itself has no `plan`/`invoke_safe` yet. Until it does:
+- **Built now on the interim engine:** every op in §8.2 except `undo`, all reads, `capture`/`comment`/`record`/`upload`, batch `claim`/`release`.
+- **Wait for engine `plan`/`invoke_safe`:** the switch of `plan`/`apply` and the fused writers to the engine (WP-12); `undo` (needs `inverse` in the engine's commit path); `for_each` through the engine (reserved there as `not_supported`; FlynnOS keeps expanding it before handing steps over); engine-minted `v:` tokens if they differ from the ledger counters.
+- **Naming bridge:** the MCP surface keeps `expected_version` and `claim`; `flynnos-mws` maps them to the engine's `if_version` and fenced holds.
+
+## 9. Points for the owner (yes/no, Claude's recommendation)
+
+No external AI has been asked about these yet; each needs that round before the owner decides.
+1. `capture`, `comment` and `record` write in one call (create or append only, same idempotency and journal) instead of plan then apply? **Yes**: idea capture must be the fastest action (F-011 #1), and these cannot conflict.
+2. A stale version is not a conflict when only merge-safe changes (tags, links, comments, readings, attachments) happened in between and they don't overlap? **Yes**: two agents tagging the same ticket shouldn't fight (tickets.md 2.5).
+3. Category: two levels, top level owner-only, agents may add second-level codes, default `unsorted`? **Yes** (§4.4).
+4. A non-owner may confirm an imported asset only at confidence ≥ 0.9? **Yes** (F-008 leaves the number open).
+5. Add `in_project` as a link type and a minimal project item now, owned by the Projects crate? **Yes**: tickets need a project link before the Projects design (F-006).
+
+## 10. Work packages
+
+Each is one PR with its own tests, sized for one agent. `∥` = can run in parallel with the others in its wave.
+
+**Wave A (start now, all ∥)**
+- **WP-1 `flynnos-items` registry and numbering.** `Registry` of plugins; per-prefix dense numbering; new field types (§2); kind change with `extra`; `void`; bulk `targets`/`where`; merge-safe conflict rule. *Accept:* two kinds share `FT` numbering 1..n with no gaps; `FT-3` survives replay; a `where` close over 3 items fails with `conflict` if one changed between plan and apply; a tag by agent B does not make agent A's status update conflict, a status change does; kind change moves unknown fields to `extra`; existing tests pass.
+- **WP-3 `flynnos-blobs` store.** Content-addressed write-once store, blob records, refcount, 30-day cleanup, `forget`. *Accept:* same bytes twice give one file; a crash between temp write and rename leaves no blob and no record; cleanup keeps a blob attached anywhere; sniffing labels a PDF renamed `.jpg` as PDF.
+- **WP-7a `flynnos-recur` rule engine (pure).** `next()` for the three triggers, anchors, missed styles, warn and end. *Accept:* table tests: 6-month-or-5,000-mi, whichever first; `keep` vs `catch_up` vs `skip` after a 3-period gap; month-end and DST in `America/New_York` and a no-DST zone (`Asia/Tokyo`); `after:n` ends the series.
+- **WP-9 batch reads and coordination (#34).** `find.queries[]`, `history.targets[]`, `comment.comments[]`, `release.claims[]`, `claim.renew[]`, one split budget. *Accept:* 3 queries in one call share `max_bytes` and each reports its own `truncated`; a 50-comment batch with one bad id writes nothing and names `/comments/17/id`; replay by key returns the first receipt.
+
+**Wave B (after WP-1)**
+- **WP-2 `flynnos-links`.** Link records, namespaces, rules table, backlink projection, cycles (batch-aware), cardinality, dangling report; existing item links migrate through a TRAIL upcaster. *Accept:* a `blocks` cycle made across two ops in one plan is refused `cycle` at both locations; a backlink appears with no second write and survives rebuild-from-empty; voiding an item lists its links in `dangling`; `link type=parent` is refused with the `move` fix.
+
+**Wave C (after WP-2; all ∥)**
+- **WP-4 `flynnos-tickets`.** Kinds, statuses, groups, fields, categories, tags with `similar_tag`, computed fields, `ask`/`answer`. *Accept:* close of a `bug` picks `fixed` and `resolution=done`; `waiting` without `waiting_on` is refused; `maintenance` without `about` is refused; `ready` excludes a ticket with an open blocker or a future `start`; `tagx` vs `tags` warns; non-owner top-level category refused.
+- **WP-5 `flynnos-assets`.** Assets, places, meters, readings, corrections, location rule, imports/assess/confirm. *Accept:* a reading is never changed by any op; `corrects` hides the old one in reads, not in history; manual location holds against one weak radio reading, yields to a 0.9 one and to three in 30 minutes; non-owner confirm at 0.85 is `not_permitted`; re-import with the same external id does not duplicate; sensitive fields are masked in the text mirror.
+- **WP-6 `flynnos-projects` stub.** `PJ-n` kind and `in_project` rule with inheritance. *Accept:* a second `in_project` on one ticket is refused; a child created under a parent with a project inherits it and the preview says so.
+- **WP-8a attachments.** `attach`/`detach` ops, `upload` tool (path roots, base64, `POST /blobs`), `get` attachment rows and `resource_link`. *Accept:* the same file attached to two tickets is one blob and two links; detach of the last link starts the cleanup clock; a path outside the roots is `not_permitted`.
+
+**Wave D (after C)**
+- **WP-7b recurrence wiring.** Series kind, `create_series`/`update_series`, spawn-on-close in the same batch, `due_meter`, brief entries. *Accept:* closing an instance shows the spawned one in the preview and creates it atomically; `wont_do` leaves `last_done` alone; a meter reading past the point makes the instance `overdue`.
+- **WP-10 MCP surface for the model.** Plan ops of §8.2 through the registry, `capture`, `record`, `get.include`, registries (`@categories` etc.), error codes and warnings, tool descriptions with examples, `tools/list` size check in CI. *Accept:* an epic with 12 children, tags, a project link and blockers is one `plan` + one `apply`; a 20-idea `capture` returns 20 ids; MWS `writecheck` and the MCP conformance suite pass.
+- **WP-11 brief v2 and saved views.** §8.4 sections, urgency ordering, `VW-n`, built-in views. *Accept:* default brief under 2,400 bytes on the 500-ticket fixture; `find {view:"overdue"}` equals the same query written out.
+- **WP-8b preview worker.** Archive manifests (std only) first; image thumbnails and PDF text after a dependency choice (§9 follow-up). *Accept:* zip-slip, symlink, overlapping-entry and ratio-bomb fixtures are refused within the time limit.
+
+**Waits on S.A.W.**
+- **WP-12 switch to `mws-engine`.** After the engine ships `plan` and `invoke_safe`: move `plan`/`apply` and the fused writers onto it through `flynnos-mws`, delete `interim.rs`, add `undo`. *Accept:* the whole MCP test suite passes unchanged on the engine; idempotency survives a restart.
+
+**After the UI discussion (#36):** `show` and the web view.
