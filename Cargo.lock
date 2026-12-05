@@ -431,6 +431,7 @@ dependencies = [
  "disc",
  "disc-sha256",
  "disc-store-file",
+ "flynnos-links",
  "serde",
  "serde_json",
  "trail",
@@ -443,6 +444,14 @@ dependencies = [
  "disc",
  "disc-sha256",
  "disc-store-file",
+]
+
+[[package]]
+name = "flynnos-links"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

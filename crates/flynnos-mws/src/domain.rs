@@ -208,10 +208,20 @@ fn snap_after(view: &View, recs: &[WriteRec], id: u64) -> Option<Snap> {
                 }
             }
             (WriteRec::Move { id: x, to }, Some(s)) if *x == id => s.parent = *to,
-            (WriteRec::Link { from, ty, to }, Some(s)) if *from == id => {
-                s.links.push((ty.clone(), *to));
+            (
+                WriteRec::Link {
+                    from,
+                    ty,
+                    to,
+                    extra,
+                },
+                Some(s),
+            ) if *from == id => {
+                if extra.to_ext.is_none() {
+                    s.links.push((ty.clone(), *to));
+                }
             }
-            (WriteRec::Unlink { id: x, ty, to }, Some(s)) if *x == id => {
+            (WriteRec::Unlink { id: x, ty, to, .. }, Some(s)) if *x == id => {
                 s.links.retain(|(t, o)| !(t == ty && o == to));
             }
             (WriteRec::Close { id: x, resolution }, Some(s)) if *x == id => {
@@ -775,6 +785,7 @@ where
                             from: id,
                             ty: ty.clone(),
                             to,
+                            extra: Default::default(),
                         });
                     }
                     target_name = name_of(id);
@@ -788,6 +799,7 @@ where
                         id,
                         ty: ty.clone(),
                         to,
+                        lk: None,
                     });
                     target_name = name_of(id);
                     summary = format!("unlinked {target_name} {ty} {}", name_of(to));

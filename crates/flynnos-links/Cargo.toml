@@ -1,0 +1,12 @@
+[package]
+name = "flynnos-links"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS typed link graph: link records (LK-n), ref namespaces, the rules table per link type, a derived backlink index, and pure batch checks (cycles, cardinality, dangling). No I/O, no store."
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

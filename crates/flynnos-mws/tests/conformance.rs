@@ -599,7 +599,7 @@ fn a_batch_is_one_disc_append_with_versions_echoed() {
         res.versions,
         vec![
             ("FT-1".to_owned(), Version("v:1".into())),
-            ("FT-2".to_owned(), Version("v:2".into())),
+            ("FT-2".to_owned(), Version("v:1".into())),
             ("FT-3".to_owned(), Version("v:1".into())),
         ]
     );

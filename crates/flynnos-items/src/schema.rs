@@ -189,6 +189,26 @@ pub trait Schema: Send + Sync {
     fn link_type(&self, name: &str) -> Option<&LinkType> {
         self.link_types().iter().find(|l| l.name == name)
     }
+    /// The rules table every link is checked against: the standard link
+    /// types of the tickets spec, with whatever this schema declares folded
+    /// in (see `LinkTable::declare`).
+    fn link_table(&self) -> flynnos_links::LinkTable {
+        let mut t = flynnos_links::LinkTable::standard();
+        for l in self.link_types() {
+            t.declare(&l.name, l.acyclic, &l.description);
+        }
+        t
+    }
+    /// The namespaces a link may point into: the id prefix of each kind
+    /// (owned by this schema) plus `url:` and `gh:`. A prefix nobody
+    /// registered is `not_supported`.
+    fn namespaces(&self) -> flynnos_links::Namespaces {
+        let mut n = flynnos_links::Namespaces::new();
+        for k in self.kinds() {
+            let _ = n.register(&k.prefix, self.name());
+        }
+        n
+    }
     /// The kind that owns an id prefix.
     fn kind_for_prefix(&self, prefix: &str) -> Option<&KindSpec> {
         self.kinds().iter().find(|k| k.prefix == prefix)

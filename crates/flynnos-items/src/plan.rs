@@ -13,17 +13,22 @@
 //! S.A.W.'s `plan` (a refused list gets no id, a digest binds the versions).
 
 use crate::canon::hash_value;
-use crate::model::{Actor, FieldMap, ItemState, Link, View};
+use crate::model::{Actor, FieldMap, ItemState, Link, View, id_of_ref, ref_of_id};
 use crate::query::{State, Where};
 use crate::schema::{
     FieldType, KindSpec, Problem, Schema, Warning, check_value, similarity, validate_fields,
 };
+use flynnos_links::check::Extras;
+use flynnos_links::{Change, LinkExtra, LinkTable, Namespaces, Ref as LRef};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_OPS: usize = 200;
 pub const MAX_CREATES: usize = 50;
 pub const MAX_LINKS: usize = 100;
+/// Stand-in number for an item the batch creates, in link checks (real
+/// numbers never get this far).
+const NEW_BASE: u64 = 1_000_000_000_000;
 /// The most items one `targets` or `where` may name.
 pub const MAX_TARGETS: usize = 200;
 /// Largest for_each template (serialized bytes) and longest substituted value.
@@ -62,13 +67,21 @@ pub enum Op {
         from: Ref,
         expected: Option<u32>,
         ty: String,
-        to: Ref,
+        to: LinkEnd,
+        /// note, anchor and meta (the far end, when it is not an item, is
+        /// in `to`)
+        extra: LinkExtra,
     },
     Unlink {
         id: u64,
         expected: u32,
         ty: String,
         to: u64,
+    },
+    /// Remove a link by its record, `LK-n`. No version: links are immutable,
+    /// so the id is the version.
+    UnlinkLk {
+        link: u64,
     },
     Close {
         id: u64,
@@ -97,6 +110,15 @@ pub enum Op {
 pub enum Ref {
     Id(u64),
     Handle(String),
+}
+
+/// The far end of a `link` op: an item (or a handle of one made in the same
+/// batch), or something outside the store (`url:`, `gh:`, `blob:`), kept in
+/// its canonical text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkEnd {
+    Ref(Ref),
+    Ext(String),
 }
 
 /// An expanded op with the pointer it came from.
@@ -140,15 +162,21 @@ pub enum Effect {
         id: u64,
         to: Option<Tgt>,
     },
+    /// A link. When `extra.to_ext` is set the far end is not an item and
+    /// `to` is only a placeholder (the source again).
     Link {
         from: Tgt,
         ty: String,
         to: Tgt,
+        extra: LinkExtra,
     },
+    /// Remove a link: the record `lk` (internal id of `LK-n`) when given,
+    /// else the live link `id --ty--> to`.
     Unlink {
         id: u64,
         ty: String,
         to: u64,
+        lk: Option<u64>,
     },
     Close {
         id: u64,
@@ -414,6 +442,118 @@ impl<'a> Parser<'a> {
                 None
             }
         }
+    }
+
+    /// A link end: an item id, a $handle, or an outside reference
+    /// (`url:`, `gh:`, `blob:`). A namespace no plugin registered is
+    /// `not_supported`, not a typo.
+    fn link_end_of(&mut self, v: &Value, path: &str) -> Option<LinkEnd> {
+        if let Value::String(s) = v
+            && !s.starts_with('$')
+            && let Ok(r) = LRef::parse(s)
+        {
+            return match r {
+                LRef::Item { prefix, .. } => {
+                    if self.schema.prefix_known(&prefix)
+                        || self.schema.legacy_prefix(&prefix).is_some()
+                    {
+                        self.ref_of(v, path).map(LinkEnd::Ref)
+                    } else {
+                        let ns = self.schema.namespaces();
+                        let known: Vec<&str> = ns.prefixes().collect();
+                        self.problems.push(
+                            Problem::new(
+                                path,
+                                "not_supported",
+                                format!(
+                                    "the {prefix} namespace is not registered (registered: {}); a link into it waits for its plugin",
+                                    known.join(", ")
+                                ),
+                            )
+                            .fix("link to a registered namespace, or url:/gh: for something outside"),
+                        );
+                        None
+                    }
+                }
+                ext => Some(LinkEnd::Ext(ext.to_string())),
+            };
+        }
+        self.ref_of(v, path).map(LinkEnd::Ref)
+    }
+
+    /// `LK-4` as the number 4.
+    fn lk_of(&mut self, v: Option<&Value>, path: &str) -> Option<u64> {
+        match v.and_then(Value::as_str).map(LRef::parse) {
+            Some(Ok(LRef::Item { prefix, num })) if prefix == flynnos_links::LINK_PREFIX => {
+                Some(num)
+            }
+            _ => {
+                self.bad(path, "a link is named by its record id, like LK-4");
+                None
+            }
+        }
+    }
+
+    /// The optional parts of a `link` op: note, anchor, meta, and the
+    /// outside far end.
+    fn link_extra(
+        &mut self,
+        o: &serde_json::Map<String, Value>,
+        path: &str,
+        to: Option<&LinkEnd>,
+    ) -> LinkExtra {
+        let mut x = LinkExtra::default();
+        if let Some(LinkEnd::Ext(t)) = to {
+            x.to_ext = Some(t.clone());
+        }
+        match o.get("note") {
+            None => {}
+            Some(Value::String(n)) => x.note = Some(n.clone()),
+            Some(_) => self.bad(&format!("{path}/note"), "note must be a string"),
+        }
+        if let Some(a) = o.get("anchor") {
+            let ok = a.as_object().is_some_and(|m| {
+                let page = m.get("page").and_then(Value::as_u64).filter(|p| *p >= 1);
+                let quote = m
+                    .get("quote")
+                    .and_then(Value::as_str)
+                    .filter(|q| !q.is_empty());
+                let only = |allowed: &[&str]| m.keys().all(|k| allowed.contains(&k.as_str()));
+                let text = |k: &str| m.get(k).is_none_or(Value::is_string);
+                (page.is_some() && m.len() == 1)
+                    || (quote.is_some()
+                        && only(&["quote", "prefix", "suffix"])
+                        && text("prefix")
+                        && text("suffix"))
+            });
+            if ok {
+                x.anchor = Some(a.clone());
+            } else {
+                self.problems.push(
+                    Problem::new(
+                        format!("{path}/anchor"),
+                        "invalid_argument",
+                        "an anchor is {\"page\":N} or {\"quote\":\"...\",\"prefix\":\"...\",\"suffix\":\"...\"}",
+                    ),
+                );
+            }
+        }
+        if let Some(m) = o.get("meta") {
+            let ok = m.as_object().is_some_and(|m| {
+                m.keys().all(|k| k == "filename" || k == "caption")
+                    && m.get("filename").is_some_and(Value::is_string)
+                    && m.get("caption").is_none_or(Value::is_string)
+            });
+            if ok {
+                x.meta = Some(m.clone());
+            } else {
+                self.bad(
+                    &format!("{path}/meta"),
+                    "meta is {\"filename\":\"...\",\"caption\":\"...\"} (caption is optional)",
+                );
+            }
+        }
+        x
     }
 
     fn fields_of(&mut self, v: Option<&Value>, path: &str) -> FieldMap {
@@ -750,69 +890,128 @@ impl<'a> Parser<'a> {
             "link" | "unlink" => {
                 self.only_keys(
                     o,
-                    &["op", "from", "id", "expected_version", "type", "to"],
+                    &[
+                        "op",
+                        "from",
+                        "id",
+                        "expected_version",
+                        "type",
+                        "to",
+                        "link",
+                        "note",
+                        "anchor",
+                        "meta",
+                    ],
                     path,
                 );
-                let ty = match o.get("type").and_then(Value::as_str) {
-                    Some(t) => Some(t.to_owned()),
-                    None => {
-                        self.bad(&format!("{path}/type"), "type is required");
-                        None
-                    }
-                };
-                if name == "link" {
-                    if o.contains_key("id") {
-                        self.bad(&format!("{path}/id"), "a link names its source with from");
-                    }
-                    let from = match o.get("from") {
-                        Some(f) => self.ref_of(f, &format!("{path}/from")),
-                        None => {
-                            self.bad(&format!("{path}/from"), "from is required");
-                            None
+                if name == "unlink" && o.contains_key("link") {
+                    // by record: {"op":"unlink","link":"LK-4"}
+                    for k in [
+                        "id",
+                        "from",
+                        "expected_version",
+                        "type",
+                        "to",
+                        "note",
+                        "anchor",
+                        "meta",
+                    ] {
+                        if o.contains_key(k) {
+                            self.bad(
+                                &format!("{path}/{k}"),
+                                "an unlink by link names only the link, like {\"op\":\"unlink\",\"link\":\"LK-4\"}",
+                            );
                         }
-                    };
-                    let to = match o.get("to") {
-                        Some(t) => self.ref_of(t, &format!("{path}/to")),
-                        None => {
-                            self.bad(&format!("{path}/to"), "to is required");
-                            None
-                        }
-                    };
-                    // a link takes no version: it commutes with other writers
-                    let expected = self.expected_of(o, path, false);
-                    if matches!(from, Some(Ref::Handle(_))) && o.contains_key("expected_version") {
-                        self.bad(
-                            &format!("{path}/expected_version"),
-                            "a $handle item is created in this batch and has no version yet",
-                        );
                     }
-                    match (from, to, ty) {
-                        (Some(from), Some(to), Some(ty)) => Op::Link {
-                            from,
-                            expected,
-                            ty,
-                            to,
-                        },
-                        _ => return None,
-                    }
+                    let link = self.lk_of(o.get("link"), &format!("{path}/link"))?;
+                    Op::UnlinkLk { link }
                 } else {
-                    if o.contains_key("from") {
-                        self.bad(
-                            &format!("{path}/from"),
-                            "an unlink names its source with id",
-                        );
-                    }
-                    let id = self.id_of(o, "id", path);
-                    let expected = self.expected_of(o, path, true);
-                    let to = self.id_of(o, "to", path);
-                    match (id, expected, to, ty) {
-                        (Some(id), Some(expected), Some(to), Some(ty)) => Op::Unlink {
-                            id,
-                            expected,
-                            ty,
-                            to,
-                        },
-                        _ => return None,
+                    let ty = match o.get("type").and_then(Value::as_str) {
+                        Some(t) => Some(t.to_owned()),
+                        None => {
+                            self.bad(&format!("{path}/type"), "type is required");
+                            None
+                        }
+                    };
+                    if name == "link" {
+                        if o.contains_key("id") {
+                            self.bad(&format!("{path}/id"), "a link names its source with from");
+                        }
+                        if o.contains_key("link") {
+                            self.bad(
+                                &format!("{path}/link"),
+                                "link is for unlink; a link op names from, type and to",
+                            );
+                        }
+                        let from = match o.get("from") {
+                            Some(f) => match self.link_end_of(f, &format!("{path}/from")) {
+                                Some(LinkEnd::Ref(r)) => Some(r),
+                                Some(LinkEnd::Ext(_)) => {
+                                    self.bad(&format!("{path}/from"), "a link starts at an item");
+                                    None
+                                }
+                                None => None,
+                            },
+                            None => {
+                                self.bad(&format!("{path}/from"), "from is required");
+                                None
+                            }
+                        };
+                        let to = match o.get("to") {
+                            Some(t) => self.link_end_of(t, &format!("{path}/to")),
+                            None => {
+                                self.bad(&format!("{path}/to"), "to is required");
+                                None
+                            }
+                        };
+                        let extra = self.link_extra(o, path, to.as_ref());
+                        // a link takes no version: it commutes with other writers
+                        let expected = self.expected_of(o, path, false);
+                        if matches!(from, Some(Ref::Handle(_)))
+                            && o.contains_key("expected_version")
+                        {
+                            self.bad(
+                                &format!("{path}/expected_version"),
+                                "a $handle item is created in this batch and has no version yet",
+                            );
+                        }
+                        match (from, to, ty) {
+                            (Some(from), Some(to), Some(ty)) => Op::Link {
+                                from,
+                                expected,
+                                ty,
+                                to,
+                                extra,
+                            },
+                            _ => return None,
+                        }
+                    } else {
+                        if o.contains_key("from") {
+                            self.bad(
+                                &format!("{path}/from"),
+                                "an unlink names its source with id",
+                            );
+                        }
+                        for k in ["note", "anchor", "meta"] {
+                            if o.contains_key(k) {
+                                self.bad(
+                                    &format!("{path}/{k}"),
+                                    "an unlink takes no note, anchor or meta",
+                                );
+                            }
+                        }
+                        let id = self.id_of(o, "id", path);
+                        let expected = self.expected_of(o, path, true);
+                        let to = self.id_of(o, "to", path);
+                        match (id, expected, to, ty) {
+                            (Some(id), Some(expected), Some(to), Some(ty)) => Op::Unlink {
+                                id,
+                                expected,
+                                ty,
+                                to,
+                            },
+                            _ => return None,
+                        }
                     }
                 }
             }
@@ -1135,6 +1334,16 @@ struct Sim<'a> {
     /// the op being run came from a `where`: no merge-safe tolerance, because
     /// the set it was picked from is only as fresh as its versions
     strict: bool,
+    table: LinkTable,
+    ns: Namespaces,
+    /// the link changes of this batch, in order (item ends only), for the
+    /// cycle and cardinality checks at the end
+    lchanges: Vec<Change<Tgt>>,
+    /// the items (overlay) and new items' links as they stood before this run
+    base_items: BTreeMap<u64, ItemState>,
+    base_new: Vec<Vec<(String, Tgt)>>,
+    /// link records removed so far in this batch
+    unlinked: BTreeSet<u64>,
 }
 
 /// An item created earlier in the batch (not in the view yet).
@@ -1309,59 +1518,6 @@ impl<'a> Sim<'a> {
             .get(&id)
             .or_else(|| self.view.items.get(&id))
             .is_some_and(|i| i.closed.is_some())
-    }
-
-    fn edges(&self, t: Tgt, ty: &str) -> Vec<Tgt> {
-        let mut out: Vec<Tgt> = Vec::new();
-        match t {
-            Tgt::Item(id) => {
-                if let Some(it) = self.cur.get(&id).or_else(|| self.view.items.get(&id)) {
-                    out.extend(
-                        it.links
-                            .iter()
-                            .filter(|l| l.ty == ty)
-                            .map(|l| Tgt::Item(l.to)),
-                    );
-                }
-                // links added in this batch from this existing item to a new item
-                for e in &self.effects {
-                    if let Effect::Link {
-                        from: Tgt::Item(f),
-                        ty: t2,
-                        to,
-                    } = e
-                        && *f == id
-                        && t2 == ty
-                        && matches!(to, Tgt::New(_))
-                    {
-                        out.push(*to);
-                    }
-                }
-            }
-            Tgt::New(i) => out.extend(
-                self.new[i]
-                    .links
-                    .iter()
-                    .filter(|(t2, _)| t2 == ty)
-                    .map(|(_, to)| *to),
-            ),
-        }
-        out
-    }
-
-    fn reaches(&self, from: Tgt, target: Tgt, ty: &str) -> bool {
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![from];
-        while let Some(n) = stack.pop() {
-            if n == target {
-                return true;
-            }
-            if !seen.insert(n) {
-                continue;
-            }
-            stack.extend(self.edges(n, ty));
-        }
-        false
     }
 
     fn name_t(&self, t: Tgt) -> String {
@@ -1596,6 +1752,10 @@ impl<'a> Sim<'a> {
     }
 
     fn run(&mut self, ops: &[SrcOp]) {
+        // what the links looked like before this batch (earlier steps of an
+        // engine overlay included), for the batch checks at the end
+        self.base_items = self.cur.clone();
+        self.base_new = self.new.iter().map(|n| n.links.clone()).collect();
         for (i, so) in ops.iter().enumerate() {
             let path = so.src.as_str();
             self.strict = so.bound.is_some();
@@ -1623,7 +1783,9 @@ impl<'a> Sim<'a> {
                     expected,
                     ty,
                     to,
-                } => self.link(i, path, from, *expected, ty, to),
+                    extra,
+                } => self.link(i, path, from, *expected, ty, to, extra),
+                Op::UnlinkLk { link } => self.unlink_lk(i, path, *link),
                 Op::Unlink {
                     id,
                     expected,
@@ -1645,6 +1807,7 @@ impl<'a> Sim<'a> {
                 } => self.tag(i, path, *id, *expected, tags, *remove),
             }
         }
+        self.finish_links();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1704,28 +1867,37 @@ impl<'a> Sim<'a> {
             }
         }
         let mut ltgt = Vec::new();
+        let from_ref = LRef::Item {
+            prefix: ks.prefix.clone(),
+            num: NEW_BASE + self.new.len() as u64,
+        };
         for (li, (ty, to)) in links.iter().enumerate() {
             let lp = format!("{path}/links/{li}");
-            if self.schema.link_type(ty).is_none() {
-                let ls: Vec<&str> = self
-                    .schema
-                    .link_types()
-                    .iter()
-                    .map(|l| l.name.as_str())
-                    .collect();
-                self.errp(
-                    Problem::new(
-                        format!("{lp}/type"),
-                        "invalid_argument",
-                        format!("unknown link type {ty:?}"),
-                    )
-                    .fix(format!("link types: {}", ls.join(", "))),
-                );
+            let early = flynnos_links::check::check_type(&self.table, &lp, ty);
+            if !early.is_empty() {
+                self.link_problems(early);
                 continue;
             }
-            if let Some(t) = self.resolve(to, &format!("{lp}/to"), i) {
-                ltgt.push((ty.clone(), t));
+            let Some(t) = self.resolve(to, &format!("{lp}/to"), i) else {
+                continue;
+            };
+            let Some(to_ref) = self.end_ref(t) else {
+                continue;
+            };
+            let probs = flynnos_links::check::check_shape(
+                &self.table,
+                &self.ns,
+                &lp,
+                ty,
+                &from_ref,
+                &to_ref,
+                Extras::default(),
+            );
+            if !probs.is_empty() {
+                self.link_problems(probs);
+                continue;
             }
+            ltgt.push((ty.clone(), t));
         }
         if self.r.problems.len() > n0 {
             return;
@@ -1782,16 +1954,13 @@ impl<'a> Sim<'a> {
         if let Some(h) = handle {
             self.handles.insert(h.clone(), idx);
         }
-        for (ty, t) in &ltgt {
-            if self.schema.link_type(ty).is_some_and(|l| l.acyclic)
-                && self.reaches(*t, Tgt::New(idx), ty)
-            {
-                self.err(
-                    format!("{path}/links"),
-                    "cycle",
-                    format!("a {ty} link to {} would make a cycle", self.name_t(*t)),
-                );
-            }
+        for (li, (ty, t)) in ltgt.iter().enumerate() {
+            self.lchanges.push(Change::Add {
+                at: format!("{path}/links/{li}"),
+                from: Tgt::New(idx),
+                ty: ty.clone(),
+                to: *t,
+            });
         }
         self.effects.push(Effect::Create {
             idx,
@@ -2200,7 +2369,16 @@ impl<'a> Sim<'a> {
         }
         self.cur.get_mut(&id).unwrap().voided = true;
         self.effects.push(Effect::Void { id });
-        self.preview.push(json!({"i": i, "op": "void", "at": path, "id": self.id_s(id), "open_children": open_children, "note": "hidden, not erased; its links stay stored"}));
+        // links stay stored and are listed as dangling until unlinked
+        let dangling: Vec<String> = self
+            .view
+            .links_out(id)
+            .into_iter()
+            .chain(self.view.backlinks(id))
+            .filter(|r| !self.unlinked.contains(&r.no))
+            .map(|r| format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to))
+            .collect();
+        self.preview.push(json!({"i": i, "op": "void", "at": path, "id": self.id_s(id), "open_children": open_children, "dangling": dangling, "note": "hidden, not erased; its links stay stored and are listed as dangling until unlinked"}));
     }
 
     fn tag(
@@ -2392,6 +2570,66 @@ impl<'a> Sim<'a> {
         false
     }
 
+    /// The link end of a target, for the link checks. A new item has no
+    /// number yet: it gets a stand-in far above any real one.
+    fn end_ref(&self, t: Tgt) -> Option<LRef> {
+        match t {
+            Tgt::Item(id) => ref_of_id(id),
+            Tgt::New(i) => {
+                let prefix = self.schema.kind(&self.new[i].kind)?.prefix.clone();
+                Some(LRef::Item {
+                    prefix,
+                    num: NEW_BASE + i as u64,
+                })
+            }
+        }
+    }
+
+    fn link_problems(&mut self, probs: Vec<flynnos_links::LinkProblem>) {
+        for p in probs {
+            let mut pr = Problem::new(p.at, p.code, p.message);
+            if let Some(f) = p.fix {
+                pr = pr.fix(f);
+            }
+            self.errp(pr);
+        }
+    }
+
+    /// Is this link already live (or already added earlier in this batch)?
+    /// A symmetric type counts both orders.
+    fn link_exists(&self, f: Tgt, ty: &str, t: Tgt, ext: Option<&str>) -> bool {
+        let symmetric = self.table.get(ty).is_some_and(|r| r.symmetric);
+        let in_batch = self.effects.iter().any(|e| {
+            matches!(e, Effect::Link { from, ty: t2, to, extra }
+                if t2 == ty
+                    && extra.to_ext.as_deref() == ext
+                    && ((*from == f && *to == t) || (ext.is_none() && symmetric && *from == t && *to == f)))
+        });
+        if in_batch {
+            return true;
+        }
+        let has = |id: u64, other: u64| {
+            self.cur
+                .get(&id)
+                .or_else(|| self.view.items.get(&id))
+                .is_some_and(|s| s.links.iter().any(|l| l.ty == ty && l.to == other))
+        };
+        match (f, t, ext) {
+            (Tgt::Item(fid), _, Some(e)) => {
+                let (Some(fr), Ok(er)) = (ref_of_id(fid), LRef::parse(e)) else {
+                    return false;
+                };
+                self.view
+                    .links
+                    .find(&fr, ty, &er)
+                    .is_some_and(|r| !self.unlinked.contains(&r.no))
+            }
+            (Tgt::Item(fid), Tgt::Item(tid), None) => has(fid, tid) || (symmetric && has(tid, fid)),
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn link(
         &mut self,
         i: usize,
@@ -2399,26 +2637,15 @@ impl<'a> Sim<'a> {
         from: &Ref,
         expected: Option<u32>,
         ty: &str,
-        to: &Ref,
+        to: &LinkEnd,
+        extra: &LinkExtra,
     ) {
         self.add_count("link");
-        let Some(lt) = self.schema.link_type(ty).cloned() else {
-            let ls: Vec<&str> = self
-                .schema
-                .link_types()
-                .iter()
-                .map(|l| l.name.as_str())
-                .collect();
-            self.errp(
-                Problem::new(
-                    format!("{path}/type"),
-                    "invalid_argument",
-                    format!("unknown link type {ty:?}"),
-                )
-                .fix(format!("link types: {}", ls.join(", "))),
-            );
+        let early = flynnos_links::check::check_type(&self.table, path, ty);
+        if !early.is_empty() {
+            self.link_problems(early);
             return;
-        };
+        }
         let n0 = self.r.problems.len();
         let f = match from {
             Ref::Id(id) => {
@@ -2431,59 +2658,103 @@ impl<'a> Sim<'a> {
             Ref::Handle(_) => self.resolve(from, &format!("{path}/from"), i),
         };
         // the target of a link is referenced, not changed: its version is not read
-        let t = self.resolve_r(to, &format!("{path}/to"), i, false);
+        let t = match to {
+            LinkEnd::Ref(r) => self.resolve_r(r, &format!("{path}/to"), i, false),
+            // outside the store: nothing to resolve; the source stands in
+            LinkEnd::Ext(_) => f,
+        };
         let (Some(f), Some(t)) = (f, t) else { return };
         if self.r.problems.len() > n0 {
             return;
         }
-        if f == t {
+        let ext = extra.to_ext.as_deref();
+        if ext.is_none() && f == t {
             self.err(path, "cycle", "an item cannot link to itself");
             return;
         }
-        if let (Tgt::Item(fid), Tgt::Item(tid)) = (f, t)
-            && self
-                .cur
-                .get(&fid)
-                .is_some_and(|s| s.links.iter().any(|l| l.ty == ty && l.to == tid))
-        {
+        let Some(from_ref) = self.end_ref(f) else {
+            return;
+        };
+        let to_ref = match ext {
+            Some(e) => match LRef::parse(e) {
+                Ok(r) => r,
+                Err(m) => {
+                    self.err(format!("{path}/to"), "invalid_argument", m.to_string());
+                    return;
+                }
+            },
+            None => match self.end_ref(t) {
+                Some(r) => r,
+                None => return,
+            },
+        };
+        let probs = flynnos_links::check::check_shape(
+            &self.table,
+            &self.ns,
+            path,
+            ty,
+            &from_ref,
+            &to_ref,
+            Extras {
+                note: extra.note.as_deref(),
+                has_anchor: extra.anchor.is_some(),
+                meta_filename: extra
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("filename"))
+                    .and_then(Value::as_str),
+                has_meta: extra.meta.is_some(),
+            },
+        );
+        if !probs.is_empty() {
+            self.link_problems(probs);
+            return;
+        }
+        if self.link_exists(f, ty, t, ext) {
             self.warnings.push(Warning {
                 path: path.to_owned(),
                 code: "no_change",
-                message: format!("{} already has this {ty} link", self.id_s(fid)),
+                message: format!("{} already has this {ty} link", self.name_t(f)),
                 score: None,
             });
             self.preview
                 .push(json!({"i": i, "op": "link", "at": path, "no_change": true}));
             return;
         }
-        if lt.acyclic && self.reaches(t, f, ty) {
-            self.err(
-                path,
-                "cycle",
-                format!(
-                    "a {ty} link from {} to {} would make a cycle",
-                    self.name_t(f),
-                    self.name_t(t)
-                ),
-            );
-            return;
-        }
-        if let Tgt::Item(fid) = f {
-            if let Tgt::Item(tid) = t {
+        if ext.is_none() {
+            if let (Tgt::Item(fid), Tgt::Item(tid)) = (f, t) {
                 self.cur.get_mut(&fid).unwrap().links.push(Link {
                     ty: ty.to_owned(),
                     to: tid,
                 });
+            } else if let Tgt::New(ni) = f {
+                self.new[ni].links.push((ty.to_owned(), t));
             }
-        } else if let Tgt::New(ni) = f {
-            self.new[ni].links.push((ty.to_owned(), t));
+            self.lchanges.push(Change::Add {
+                at: path.to_owned(),
+                from: f,
+                ty: ty.to_owned(),
+                to: t,
+            });
         }
         self.effects.push(Effect::Link {
             from: f,
             ty: ty.to_owned(),
             to: t,
+            extra: extra.clone(),
         });
-        self.preview.push(json!({"i": i, "op": "link", "at": path, "from": self.name_t(f), "type": ty, "to": self.name_t(t)}));
+        let to_name = match ext {
+            Some(e) => e.to_owned(),
+            None => self.name_t(t),
+        };
+        let mut row = json!({"i": i, "op": "link", "at": path, "from": self.name_t(f), "type": ty, "to": to_name});
+        if let Some(n) = &extra.note {
+            row["note"] = json!(n);
+        }
+        if ext.is_some() {
+            row["unverified"] = json!(true);
+        }
+        self.preview.push(row);
     }
 
     fn unlink(&mut self, i: usize, path: &str, id: u64, expected: u32, ty: &str, to: u64) {
@@ -2491,11 +2762,20 @@ impl<'a> Sim<'a> {
         if !self.target(id, expected, path, vec!["/links".into()], false) {
             return;
         }
+        let symmetric = self.table.get(ty).is_some_and(|r| r.symmetric);
         let has = self
             .cur
             .get(&id)
             .is_some_and(|s| s.links.iter().any(|l| l.ty == ty && l.to == to));
-        if !has {
+        // a symmetric link is stored once, in the order of the two ids
+        let reversed = !has
+            && symmetric
+            && self
+                .cur
+                .get(&to)
+                .or_else(|| self.view.items.get(&to))
+                .is_some_and(|s| s.links.iter().any(|l| l.ty == ty && l.to == id));
+        if !has && !reversed {
             self.err(
                 path,
                 "not_found",
@@ -2503,17 +2783,139 @@ impl<'a> Sim<'a> {
             );
             return;
         }
-        self.cur
-            .get_mut(&id)
-            .unwrap()
-            .links
-            .retain(|l| !(l.ty == ty && l.to == to));
+        let (src, dst) = if reversed { (to, id) } else { (id, to) };
+        let _ = self.state(src);
+        if let Some(s) = self.cur.get_mut(&src) {
+            s.links.retain(|l| !(l.ty == ty && l.to == dst));
+        }
+        self.lchanges.push(Change::Remove {
+            at: path.to_owned(),
+            from: Tgt::Item(src),
+            ty: ty.to_owned(),
+            to: Tgt::Item(dst),
+        });
         self.effects.push(Effect::Unlink {
             id,
             ty: ty.to_owned(),
             to,
+            lk: None,
         });
         self.preview.push(json!({"i": i, "op": "unlink", "at": path, "id": self.id_s(id), "type": ty, "to": self.id_s(to)}));
+    }
+
+    /// Remove a link by its record. Needs no version: links are immutable,
+    /// so `LK-n` names exactly one thing. A link whose end was voided can be
+    /// removed too; that is how a dangling link is cleared.
+    fn unlink_lk(&mut self, i: usize, path: &str, no: u64) {
+        self.add_count("unlink");
+        let at = format!("{path}/link");
+        let Some(rec) = self
+            .view
+            .links
+            .get(no)
+            .filter(|r| r.live() && !self.unlinked.contains(&no))
+            .cloned()
+        else {
+            self.errp(
+                Problem::new(
+                    at,
+                    "not_found",
+                    format!("link LK-{no} does not exist or is already removed"),
+                )
+                .fix("read the item with include links to see its LK ids"),
+            );
+            return;
+        };
+        let Some(fid) = id_of_ref(&rec.from) else {
+            return;
+        };
+        if self.view.items.contains_key(&fid) && !self.gate(fid, &at) {
+            return;
+        }
+        self.unlinked.insert(no);
+        let tid = id_of_ref(&rec.to);
+        if let Some(tid) = tid {
+            let _ = self.state(fid);
+            if let Some(s) = self.cur.get_mut(&fid) {
+                s.links.retain(|l| !(l.ty == rec.ty && l.to == tid));
+            }
+            self.lchanges.push(Change::Remove {
+                at: path.to_owned(),
+                from: Tgt::Item(fid),
+                ty: rec.ty.clone(),
+                to: Tgt::Item(tid),
+            });
+        }
+        self.effects.push(Effect::Unlink {
+            id: fid,
+            ty: rec.ty.clone(),
+            to: tid.unwrap_or(0),
+            lk: crate::ids::make_id(flynnos_links::LINK_PREFIX, no),
+        });
+        self.preview.push(json!({"i": i, "op": "unlink", "at": path, "link": format!("LK-{no}"), "from": rec.from.to_string(), "type": rec.ty, "to": rec.to.to_string()}));
+    }
+
+    /// The checks that judge the batch's net effect on the links: a loop in
+    /// an acyclic type (each added edge on a loop is reported at its own
+    /// op), and the cardinality of each type. Pure functions of
+    /// `flynnos-links` over the links as they stood before the batch.
+    fn finish_links(&mut self) {
+        if self.lchanges.is_empty() {
+            return;
+        }
+        let probs = {
+            let base_out = |ty: &str, n: &Tgt| -> Vec<Tgt> {
+                match n {
+                    Tgt::Item(id) => self
+                        .base_items
+                        .get(id)
+                        .or_else(|| self.view.items.get(id))
+                        .map(|s| {
+                            s.links
+                                .iter()
+                                .filter(|l| l.ty == ty)
+                                .map(|l| Tgt::Item(l.to))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    Tgt::New(i) => self
+                        .base_new
+                        .get(*i)
+                        .map(|ls| {
+                            ls.iter()
+                                .filter(|(t, _)| t == ty)
+                                .map(|(_, to)| *to)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                }
+            };
+            let base_in = |ty: &str, n: &Tgt| -> Vec<Tgt> {
+                match n {
+                    Tgt::Item(id) => self
+                        .view
+                        .inbound
+                        .get(id)
+                        .map(|s| {
+                            s.iter()
+                                .filter(|(t, _)| t == ty)
+                                .map(|(_, f)| Tgt::Item(*f))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    Tgt::New(_) => Vec::new(),
+                }
+            };
+            let name = |t: &Tgt| self.name_t(*t);
+            flynnos_links::check::check_batch(
+                &self.table,
+                &base_out,
+                &base_in,
+                &self.lchanges,
+                &name,
+            )
+        };
+        self.link_problems(probs);
     }
 
     fn close(&mut self, i: usize, path: &str, id: u64, expected: u32, resolution: &Option<String>) {
@@ -2641,7 +3043,15 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             expected,
             ty,
             to,
-        } => json!({"op":"link","from":r(from),"v":expected,"type":ty,"to":r(to)}),
+            extra,
+        } => {
+            let to_j = match to {
+                LinkEnd::Ref(x) => r(x),
+                LinkEnd::Ext(t) => json!(t),
+            };
+            json!({"op":"link","from":r(from),"v":expected,"type":ty,"to":to_j,"extra":extra})
+        }
+        Op::UnlinkLk { link } => json!({"op":"unlink","link":link}),
         Op::Unlink {
             id,
             expected,
@@ -2856,6 +3266,12 @@ fn plan_inner(
         ungated,
         r: Refused::default(),
         strict: false,
+        table: schema.link_table(),
+        ns: schema.namespaces(),
+        lchanges: Vec::new(),
+        base_items: BTreeMap::new(),
+        base_new: Vec::new(),
+        unlinked: BTreeSet::new(),
     };
     s.run(&ops);
     if !s.r.problems.is_empty() {

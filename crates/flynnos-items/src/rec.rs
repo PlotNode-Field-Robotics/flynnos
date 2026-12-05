@@ -7,7 +7,8 @@
 //! lock ([`events_for`]), where the `before` values are computed from the
 //! live state.
 
-use crate::model::{Event, FieldMap, Link, View};
+use crate::model::{Event, FieldMap, View, id_of_ref, ref_of_id};
+use flynnos_links::{LinkBody, LinkExtra, LinkTable, Ref};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -34,15 +35,23 @@ pub enum WriteRec {
         id: u64,
         to: Option<u64>,
     },
+    /// A link. `to` is the far item; when the far end is not an item
+    /// (`url:`, `gh:`, `blob:`) `extra.to_ext` names it and `to` is not used.
     Link {
         from: u64,
         ty: String,
         to: u64,
+        #[serde(default, skip_serializing_if = "LinkExtra::is_empty")]
+        extra: LinkExtra,
     },
+    /// Remove a link: the record `lk` (the internal id of `LK-n`) when it is
+    /// named, else the live link `id --ty--> to`.
     Unlink {
         id: u64,
         ty: String,
         to: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lk: Option<u64>,
     },
     Close {
         id: u64,
@@ -89,8 +98,13 @@ impl WriteRec {
 /// The ledger events for `recs`, in order, with `before` values taken from
 /// `view` and from the records before them. Errors when a record names an
 /// item that neither exists nor is created earlier in `recs`.
-pub fn events_for(view: &View, recs: &[WriteRec]) -> Result<Vec<(u64, Event)>, String> {
+pub fn events_for(
+    view: &View,
+    table: &LinkTable,
+    recs: &[WriteRec],
+) -> Result<Vec<(u64, Event)>, String> {
     let mut evs: Vec<(u64, Event)> = Vec::new();
+    let mut lk = LkBatch::new(view);
     let mut fields: BTreeMap<u64, FieldMap> = BTreeMap::new();
     let mut parents: BTreeMap<u64, Option<u64>> = BTreeMap::new();
     let mut closed: BTreeMap<u64, Option<String>> = BTreeMap::new();
@@ -125,15 +139,21 @@ pub fn events_for(view: &View, recs: &[WriteRec]) -> Result<Vec<(u64, Event)>, S
                         prefix,
                         fields: f.clone(),
                         parent: *parent,
-                        links: links
-                            .iter()
-                            .map(|(t, to)| Link {
-                                ty: t.clone(),
-                                to: *to,
-                            })
-                            .collect(),
+                        // links are their own records now, written just after
+                        links: vec![],
                     },
                 ));
+                for (ty, to) in links {
+                    let to_ref = ref_of_id(*to).ok_or_else(|| format!("{to} is not an item id"))?;
+                    lk.add(
+                        &mut evs,
+                        table,
+                        ref_of_id(*id),
+                        ty,
+                        to_ref,
+                        &LinkExtra::default(),
+                    )?;
+                }
             }
             WriteRec::Patch { id, set, unset } => {
                 let cur = fields.entry(*id).or_insert_with(|| {
@@ -220,27 +240,20 @@ pub fn events_for(view: &View, recs: &[WriteRec]) -> Result<Vec<(u64, Event)>, S
                 parents.insert(*id, *to);
                 evs.push((*id, Event::Moved { from, to: *to }));
             }
-            WriteRec::Link { from, ty, to } => {
-                evs.push((
-                    *from,
-                    Event::LinkAdded {
-                        link: Link {
-                            ty: ty.clone(),
-                            to: *to,
-                        },
-                    },
-                ));
+            WriteRec::Link {
+                from,
+                ty,
+                to,
+                extra,
+            } => {
+                let to_ref = match &extra.to_ext {
+                    Some(t) => Ref::parse(t).map_err(|e| e.to_string())?,
+                    None => ref_of_id(*to).ok_or_else(|| format!("{to} is not an item id"))?,
+                };
+                lk.add(&mut evs, table, ref_of_id(*from), ty, to_ref, extra)?;
             }
-            WriteRec::Unlink { id, ty, to } => {
-                evs.push((
-                    *id,
-                    Event::LinkRemoved {
-                        link: Link {
-                            ty: ty.clone(),
-                            to: *to,
-                        },
-                    },
-                ));
+            WriteRec::Unlink { id, ty, to, lk: n } => {
+                lk.remove(&mut evs, view, ref_of_id(*id), ty, *to, *n)?;
             }
             WriteRec::Close { id, resolution } => {
                 closed.insert(*id, resolution.clone());
@@ -266,6 +279,150 @@ pub fn events_for(view: &View, recs: &[WriteRec]) -> Result<Vec<(u64, Event)>, S
     Ok(evs)
 }
 
+/// Numbers and finds the link records of one batch of write records: the
+/// next `LK-n` to hand out, the links this batch has added (so a later record
+/// can remove or repeat one), and the ones it has removed.
+struct LkBatch<'a> {
+    view: &'a View,
+    next: u64,
+    added: Vec<(u64, LinkBody)>,
+    removed: BTreeMap<u64, ()>,
+}
+
+impl<'a> LkBatch<'a> {
+    fn new(view: &'a View) -> Self {
+        LkBatch {
+            view,
+            next: view.next_number(flynnos_links::LINK_PREFIX),
+            added: Vec::new(),
+            removed: BTreeMap::new(),
+        }
+    }
+
+    fn stream(no: u64) -> Result<u64, String> {
+        crate::ids::make_id(flynnos_links::LINK_PREFIX, no)
+            .ok_or_else(|| "link numbers have run out; nothing was written".to_owned())
+    }
+
+    /// Is `from --ty--> to` live (before the batch, or added by it)?
+    fn exists(&self, from: &Ref, ty: &str, to: &Ref) -> bool {
+        let (f, t) = (from.to_string(), to.to_string());
+        if let Some(r) = self.view.links.find(from, ty, to)
+            && !self.removed.contains_key(&r.no)
+        {
+            return true;
+        }
+        self.added.iter().any(|(no, b)| {
+            !self.removed.contains_key(no)
+                && b.ty == ty
+                && b.from.as_deref() == Some(f.as_str())
+                && b.to == t
+        })
+    }
+
+    fn add(
+        &mut self,
+        evs: &mut Vec<(u64, Event)>,
+        table: &LinkTable,
+        from: Option<Ref>,
+        ty: &str,
+        to: Ref,
+        extra: &LinkExtra,
+    ) -> Result<(), String> {
+        let from = from.ok_or("a link starts at an item")?;
+        let (from, to) = match table.get(ty) {
+            Some(r) => r.canonical_ends(from, to),
+            None => (from, to),
+        };
+        if self.exists(&from, ty, &to) {
+            // already linked: writing it again would only duplicate it
+            return Ok(());
+        }
+        let no = self.next;
+        self.next += 1;
+        let body = LinkBody {
+            ty: ty.to_owned(),
+            to: to.to_string(),
+            from: Some(from.to_string()),
+            note: extra.note.clone(),
+            anchor: extra.anchor.clone(),
+            meta: extra.meta.clone(),
+        };
+        evs.push((Self::stream(no)?, Event::LinkAdded { link: body.clone() }));
+        self.added.push((no, body));
+        Ok(())
+    }
+
+    fn remove(
+        &mut self,
+        evs: &mut Vec<(u64, Event)>,
+        view: &View,
+        from: Option<Ref>,
+        ty: &str,
+        to: u64,
+        named: Option<u64>,
+    ) -> Result<(), String> {
+        let found: Option<(u64, LinkBody)> = if let Some(lk) = named {
+            let no = crate::ids::num_of(lk);
+            view.links.get(no).filter(|r| r.live()).map(|r| {
+                (
+                    no,
+                    LinkBody {
+                        ty: r.ty.clone(),
+                        to: r.to.to_string(),
+                        from: Some(r.from.to_string()),
+                        note: r.note.clone(),
+                        anchor: r.anchor.clone(),
+                        meta: r.meta.clone(),
+                    },
+                )
+            })
+        } else {
+            let from = from.ok_or("a link starts at an item")?;
+            let to_ref = ref_of_id(to).ok_or_else(|| format!("{to} is not an item id"))?;
+            // the symmetric order may differ from the order the caller gave
+            let flipped = (to_ref.clone(), from.clone());
+            view.links
+                .find(&from, ty, &to_ref)
+                .or_else(|| view.links.find(&flipped.0, ty, &flipped.1))
+                .map(|r| {
+                    (
+                        r.no,
+                        LinkBody {
+                            ty: r.ty.clone(),
+                            to: r.to.to_string(),
+                            from: Some(r.from.to_string()),
+                            note: r.note.clone(),
+                            anchor: r.anchor.clone(),
+                            meta: r.meta.clone(),
+                        },
+                    )
+                })
+                .or_else(|| {
+                    let (f, t) = (from.to_string(), to_ref.to_string());
+                    let ft = (t.clone(), f.clone());
+                    self.added
+                        .iter()
+                        .find(|(n, b)| {
+                            !self.removed.contains_key(n)
+                                && b.ty == ty
+                                && ((b.from.as_deref() == Some(f.as_str()) && b.to == t)
+                                    || (b.from.as_deref() == Some(ft.0.as_str()) && b.to == ft.1))
+                        })
+                        .map(|(n, b)| (*n, b.clone()))
+                })
+        };
+        let Some((no, body)) = found else {
+            return Err(format!("there is no {ty} link to remove"));
+        };
+        if self.removed.insert(no, ()).is_some() {
+            return Ok(());
+        }
+        evs.push((Self::stream(no)?, Event::LinkRemoved { link: body }));
+        Ok(())
+    }
+}
+
 /// A write that would close a loop the planner forbids.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CycleError {
@@ -281,16 +438,16 @@ pub struct CycleError {
 /// The planner's cycle checks walk edges of items they never record as
 /// reads, so a version compare alone cannot see a concurrent writer closing
 /// a loop between plan and commit. The commit runs this under the store lock
-/// instead, over the records it is about to write.
+/// instead, over the records it is about to write. The link half is the pure
+/// check of `flynnos-links` (`check_cycles`) over the live link view and the
+/// batch's link changes; the rules layer (K-2) takes it over from here.
 pub fn check_acyclic(
     schema: &dyn crate::schema::Schema,
     view: &View,
     recs: &[WriteRec],
 ) -> Result<(), CycleError> {
-    use std::collections::BTreeSet;
+    use flynnos_links::Change;
     let mut parents: BTreeMap<u64, Option<u64>> = BTreeMap::new();
-    let mut added: BTreeSet<(String, u64, u64)> = BTreeSet::new();
-    let mut removed: BTreeSet<(String, u64, u64)> = BTreeSet::new();
     let parent_of = |parents: &BTreeMap<u64, Option<u64>>, id: u64| match parents.get(&id) {
         Some(p) => *p,
         None => view.items.get(&id).and_then(|i| i.parent),
@@ -310,48 +467,11 @@ pub fn check_acyclic(
         }
         false
     };
-    let edges = |added: &BTreeSet<(String, u64, u64)>,
-                 removed: &BTreeSet<(String, u64, u64)>,
-                 ty: &str,
-                 n: u64| {
-        let mut out: Vec<u64> = view
-            .items
-            .get(&n)
-            .map(|i| {
-                i.links
-                    .iter()
-                    .filter(|l| l.ty == ty && !removed.contains(&(ty.to_owned(), n, l.to)))
-                    .map(|l| l.to)
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.extend(
-            added
-                .iter()
-                .filter(|(t, f, _)| t == ty && *f == n)
-                .map(|(_, _, to)| *to),
-        );
-        out
-    };
-    let reaches = |added: &BTreeSet<(String, u64, u64)>,
-                   removed: &BTreeSet<(String, u64, u64)>,
-                   ty: &str,
-                   from: u64,
-                   target: u64| {
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![from];
-        while let Some(n) = stack.pop() {
-            if n == target {
-                return true;
-            }
-            if seen.insert(n) {
-                stack.extend(edges(added, removed, ty, n));
-            }
-        }
-        false
-    };
-    let acyclic = |ty: &str| schema.link_type(ty).is_some_and(|l| l.acyclic);
-    for r in recs {
+    let table = schema.link_table();
+    // the link changes of the batch, in order, each tagged with its record
+    let mut batch: Vec<Change<u64>> = Vec::new();
+    for (i, r) in recs.iter().enumerate() {
+        let at = i.to_string();
         match r {
             WriteRec::Create {
                 id, parent, links, ..
@@ -366,13 +486,12 @@ pub fn check_acyclic(
                 }
                 parents.insert(*id, *parent);
                 for (ty, to) in links {
-                    if acyclic(ty) && reaches(&added, &removed, ty, *to, *id) {
-                        return Err(CycleError {
-                            item: *id,
-                            edge: ty.clone(),
-                        });
-                    }
-                    added.insert((ty.clone(), *id, *to));
+                    batch.push(Change::Add {
+                        at: at.clone(),
+                        from: *id,
+                        ty: ty.clone(),
+                        to: *to,
+                    });
                 }
             }
             WriteRec::Move { id, to } => {
@@ -386,19 +505,36 @@ pub fn check_acyclic(
                 }
                 parents.insert(*id, *to);
             }
-            WriteRec::Link { from, ty, to } => {
-                if acyclic(ty) && (from == to || reaches(&added, &removed, ty, *to, *from)) {
-                    return Err(CycleError {
-                        item: *from,
-                        edge: ty.clone(),
+            WriteRec::Link {
+                from,
+                ty,
+                to,
+                extra,
+            } => {
+                // a link to something that is not an item has no edge to loop
+                if extra.to_ext.is_none() {
+                    batch.push(Change::Add {
+                        at,
+                        from: *from,
+                        ty: ty.clone(),
+                        to: *to,
                     });
                 }
-                removed.remove(&(ty.clone(), *from, *to));
-                added.insert((ty.clone(), *from, *to));
             }
-            WriteRec::Unlink { id, ty, to } => {
-                added.remove(&(ty.clone(), *id, *to));
-                removed.insert((ty.clone(), *id, *to));
+            WriteRec::Unlink { id, ty, to, lk } => {
+                let (from, to) = match lk.and_then(|l| view.links.get(crate::ids::num_of(l))) {
+                    Some(r) => match (id_of_ref(&r.from), id_of_ref(&r.to)) {
+                        (Some(f), Some(t)) => (f, t),
+                        _ => continue,
+                    },
+                    None => (*id, *to),
+                };
+                batch.push(Change::Remove {
+                    at,
+                    from,
+                    ty: ty.clone(),
+                    to,
+                });
             }
             WriteRec::Patch { .. }
             | WriteRec::Close { .. }
@@ -407,6 +543,35 @@ pub fn check_acyclic(
             | WriteRec::Tag { .. }
             | WriteRec::Void { .. } => {}
         }
+    }
+    let live_out = |ty: &str, n: &u64| -> Vec<u64> {
+        view.items
+            .get(n)
+            .map(|i| {
+                i.links
+                    .iter()
+                    .filter(|l| l.ty == ty)
+                    .map(|l| l.to)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let name = |n: &u64| crate::ids::display(*n);
+    if let Some(p) = flynnos_links::check::check_cycles(&table, &live_out, &batch, &name).first() {
+        let item =
+            p.at.parse::<usize>()
+                .ok()
+                .and_then(|i| recs.get(i))
+                .map(WriteRec::stream)
+                .unwrap_or_default();
+        let edge = batch
+            .iter()
+            .find_map(|c| match c {
+                Change::Add { at, ty, .. } if *at == p.at => Some(ty.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        return Err(CycleError { item, edge });
     }
     Ok(())
 }
