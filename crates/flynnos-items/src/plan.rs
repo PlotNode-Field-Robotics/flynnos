@@ -1007,6 +1007,20 @@ impl<'a> Sim<'a> {
             if mine {
                 return true;
             }
+            // a claim of ours that was superseded is the more useful answer
+            if let Some(pc) = self.presented
+                && let Some(oc) = v.claims.get(&pc.claim)
+                && let Some(g) = oc.items.get(&id)
+                && v.item_gen.get(&id) != Some(g)
+            {
+                self.errp(Problem::new(
+                    path,
+                    "stale_generation",
+                    format!("claim cl-{} no longer holds {}: it was claimed again since (generation {} now, yours {}), now held by {}", oc.no, self.id_s(id), v.item_gen.get(&id).copied().unwrap_or(0), g, c.holder.agent),
+                )
+                .fix("read the item again and claim it anew before writing"));
+                return false;
+            }
             let mut p = Problem::new(
                 path,
                 "locked",

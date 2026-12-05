@@ -235,6 +235,7 @@ pub struct ItemState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Comment {
     pub no: u64,
+    pub seq: u64,
     pub item: u64,
     pub body: String,
     pub meta: Meta,
@@ -243,6 +244,9 @@ pub struct Comment {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClaimRec {
     pub no: u64,
+    /// the write (journal number) and ledger seq that made the claim
+    pub rc: u64,
+    pub seq: u64,
     pub holder: Actor,
     pub token_hash: String,
     /// item id -> the generation this claim holds it at
@@ -467,6 +471,8 @@ impl Projection for ItemsProjection {
                     *claim,
                     ClaimRec {
                         no: *claim,
+                        rc: m.rc,
+                        seq: e.seq,
                         holder: Actor {
                             agent: m.agent.clone(),
                             session: m.session.clone(),
@@ -499,6 +505,7 @@ impl Projection for ItemsProjection {
             Event::Commented { item, no, body } => {
                 v.comments.entry(*item).or_default().push(Comment {
                     no: *no,
+                    seq: e.seq,
                     item: *item,
                     body: body.clone(),
                     meta: m,

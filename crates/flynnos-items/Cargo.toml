@@ -1,10 +1,11 @@
 [package]
 name = "flynnos-items"
 version = "0.1.0"
-edition = "2024"
-publish = false
-description = "FlynnOS generic item store: id, kind, fields with a pluggable schema, links, version token, claims, comments, idempotent receipts, over DISC append and a TRAIL projection. Product crate."
-license = "MIT OR Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS generic item store: id, kind, fields with a pluggable schema, links, version token, claims, comments, over DISC append and a TRAIL projection. Product crate."
+license.workspace = true
 
 [dependencies]
 disc = { path = "../disc" }
