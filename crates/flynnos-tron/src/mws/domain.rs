@@ -924,12 +924,22 @@ where
                         summary =
                             format!("no change: {target_name} already has a {ty} link to {to_name}");
                     } else {
-                        // Choose the record's LK-n now, like a create's id:
-                        // under the lock it must still be the next one, so
-                        // a link another writer made since (this one too)
-                        // sends the step back to prepare, where it shows as
-                        // no change. The inverse removes this record only.
-                        let lk = next_link_id(view, &table, &earlier);
+                        // The number the record expects (the next one over
+                        // what this batch has made so far). Under the lock
+                        // only this very link being live sends the step back
+                        // to prepare, where it shows as no change; any other
+                        // link made since just takes an earlier number and
+                        // the store numbers this one itself. So the number
+                        // is a hint, never the record's identity: the undo
+                        // of an item-to-item link finds it by its ends.
+                        let lk = next_link_id(view, &table, &earlier).ok_or_else(|| {
+                            problem(
+                                i,
+                                "",
+                                "internal_error",
+                                "the earlier steps of this batch cannot be replayed over the live links, or link numbers have run out, so this link cannot be planned; nothing was written",
+                            )
+                        })?;
                         let extra = LinkExtra {
                             to_ext: (to == 0).then(|| to_ref.to_string()),
                             note: s.args.get("note").and_then(Value::as_str).map(str::to_owned),
@@ -941,16 +951,11 @@ where
                             ty: ty.clone(),
                             to,
                             extra,
-                            lk,
+                            lk: Some(lk),
                         });
-                        let lk_name = lk.map(flynnos_items::ids::display);
-                        if let Some(n) = &lk_name {
-                            b[LINK_MADE] = json!(n);
-                        }
-                        summary = format!(
-                            "linked {target_name} {ty} {to_name}{}",
-                            lk_name.map(|n| format!(" ({n})")).unwrap_or_default()
-                        );
+                        let lk_name = flynnos_items::ids::display(lk);
+                        b[LINK_MADE] = json!(lk_name);
+                        summary = format!("linked {target_name} {ty} {to_name} ({lk_name})");
                     }
                     before = Some(b);
                 }
@@ -1191,7 +1196,12 @@ where
                 Some(mk("item.move", args))
             }
             // Only the record this step made is removed; a link that was
-            // already there (no change) has no inverse.
+            // already there (no change) has no inverse. The number in
+            // `before` is what the step expected, not what the store gave
+            // it, so a link between two items is undone by its ends (at
+            // most one such link is live) and never by that number. A link
+            // to an end outside the store has no ends to name, so it is
+            // undone by its number, which the journal keeps exact for it.
             "item.link" => {
                 let b = before?;
                 if b.get(NO_CHANGE) == Some(&json!(true)) {
@@ -1199,7 +1209,16 @@ where
                 }
                 let lk = b.get(LINK_MADE)?.as_str()?;
                 let mut args = Map::new();
-                args.insert("link".into(), json!(lk));
+                let far = a("to").and_then(Value::as_str).filter(|s| !is_handle(s));
+                match far.filter(|f| flynnos_items::plan::parse_id(self.schema(), f).is_ok()) {
+                    Some(f) => {
+                        args.insert("type".into(), a("type")?.clone());
+                        args.insert("to".into(), json!(f));
+                    }
+                    None => {
+                        args.insert("link".into(), json!(lk));
+                    }
+                }
                 Some(Step {
                     // a link record has no version
                     if_version: None,

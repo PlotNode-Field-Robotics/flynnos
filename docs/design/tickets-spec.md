@@ -70,6 +70,8 @@ Rules:
 
 A link is stored **once**, as its own record: `LK-n {from, type, to, note? ≤500, anchor?, meta?, by, at, removed?}`. Wording in both directions comes from the type. The backlink index (`to → [LK]`) is a TRAIL projection, never a second write. Adding or removing a link does not bump either endpoint's version; `unlink` names the `LK-n` (links are immutable, so the id is the version).
 
+**Links never conflict with each other.** A link batch is refused under the lock only when the very link it asks for (same ends and type) is live by then, and then the caller prepares again and sees "no change" with no inverse. Any other link made meanwhile takes an earlier number and the store numbers this record itself, so the `LK-n` a plan shows is what it expects, not a promise. A link's undo therefore removes the record this batch made by its ends (a link to an outside end, which has none to name, by its number, which stays exact for that case), never by a number picked at plan time, and `unlink` by `LK-n` cannot remove another writer's link. An unlink of a link that is already gone is a `conflict` at plan and at commit (`not_found` only for a number that never was a link). An undone unlink comes back as a **new** `LK-n`: numbers are never reused, so the restored link is not the old record.
+
 | Type | Outward / inward | Ends (from → to) | Rules |
 |---|---|---|---|
 | `parent` | parent of / child of | ticket → ticket; asset → asset (shown contains / part of); place → place | set by `create.parent` or `move` only (`link type=parent` is refused with that fix); one parent; acyclic; idea cannot be a parent |
