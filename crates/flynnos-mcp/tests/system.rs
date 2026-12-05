@@ -116,3 +116,59 @@ fn is_read_only_and_strict() {
     let (_, err) = call(&c, json!({"history": "yes"}));
     assert!(err);
 }
+
+#[test]
+fn deferred_discoverable_and_callable() {
+    use flynnos_mcp::tools::{DEFERRED_META_KEY, search};
+    let c = core(false, Arc::new(AtomicU64::new(T0)));
+    let def = c
+        .catalog
+        .iter()
+        .find(|d| d.name == "system.status")
+        .unwrap();
+    assert!(
+        def.deferred(),
+        "system.status is a deferred tool (tickets-spec 8.1)"
+    );
+    // The core tools stay always loaded.
+    for name in ["brief", "find", "get", "plan", "apply", "comment"] {
+        let d = c.catalog.iter().find(|d| d.name == name).unwrap();
+        assert!(!d.deferred(), "{name} must stay always loaded");
+        assert!(
+            serde_json::to_value(d.to_tool())
+                .unwrap()
+                .get("_meta")
+                .is_none()
+        );
+    }
+    // Listed, with the defer marker in _meta.
+    let listed = serde_json::to_value(def.to_tool()).unwrap();
+    assert_eq!(listed["name"], "system.status");
+    assert_eq!(listed["_meta"][DEFERRED_META_KEY], true);
+    assert_eq!(listed["annotations"]["readOnlyHint"], true);
+    // Found by tool search on its name or on what it reports.
+    for q in [
+        "system.status",
+        "system status",
+        "SoC temperature",
+        "under-voltage power flags",
+        "failed systemd units",
+    ] {
+        let hits: Vec<&str> = search(&c.catalog, q).iter().map(|d| d.name).collect();
+        assert!(hits.contains(&"system.status"), "{q:?} found {hits:?}");
+    }
+    assert!(search(&c.catalog, "no such zebra tool").is_empty());
+    // Callable once found.
+    let found = search(&c.catalog, "system status")[0].name;
+    let (sc, err) = call_named(&c, found, json!({"history": false}));
+    assert!(!err, "{sc}");
+    assert_eq!(sc["source"], "fake");
+}
+
+fn call_named(c: &Core<MemStore>, name: &str, args: Value) -> (Value, bool) {
+    let r = c.call(name, args.as_object().cloned(), &Ident::default());
+    (
+        r.structured_content.clone().unwrap_or(Value::Null),
+        r.is_error.unwrap_or(false),
+    )
+}

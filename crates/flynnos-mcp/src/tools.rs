@@ -17,7 +17,21 @@ pub struct ToolDef {
     pub write: bool,
 }
 
+/// Deferred tools (tickets-spec §8.1): listed by `tools/list` and callable
+/// like any other, but marked with [`DEFERRED_META_KEY`] so a client with
+/// tool search loads them on demand instead of up front. They do not count
+/// toward the always-loaded tool budget.
+pub const DEFERRED: &[&str] = &["system.status"];
+
+/// The `_meta` key on a deferred tool's listing (value `true`).
+pub const DEFERRED_META_KEY: &str = "io.flynnos/deferred";
+
 impl ToolDef {
+    /// Loaded on demand through tool search rather than always.
+    pub fn deferred(&self) -> bool {
+        DEFERRED.contains(&self.name)
+    }
+
     pub fn to_tool(&self) -> Tool {
         let schema = match &self.schema {
             Value::Object(m) => Arc::new(m.clone()),
@@ -28,10 +42,32 @@ impl ToolDef {
             .destructive(self.destructive)
             .idempotent(self.idempotent)
             .open_world(false);
-        Tool::new(self.name, self.description.clone(), schema)
+        let tool = Tool::new(self.name, self.description.clone(), schema)
             .with_title(self.title)
-            .with_annotations(ann)
+            .with_annotations(ann);
+        if self.deferred() {
+            let mut meta = serde_json::Map::new();
+            meta.insert(DEFERRED_META_KEY.into(), Value::Bool(true));
+            tool.with_meta(meta.into())
+        } else {
+            tool
+        }
     }
+}
+
+/// Tool search: the tools whose name, title or description contains every
+/// word of `query` (case-insensitive; dots and underscores count as spaces),
+/// in catalog order. How a deferred tool is found.
+pub fn search<'a>(catalog: &'a [ToolDef], query: &str) -> Vec<&'a ToolDef> {
+    let norm = |s: &str| s.to_lowercase().replace(['.', '_'], " ");
+    let words: Vec<String> = norm(query).split_whitespace().map(str::to_owned).collect();
+    catalog
+        .iter()
+        .filter(|d| {
+            let hay = norm(&format!("{} {} {}", d.name, d.title, d.description));
+            words.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .collect()
 }
 
 fn key_prop() -> Value {
@@ -168,10 +204,10 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "system.status",
-            title: "System status",
-            description: "This box: CPU, RAM, disk, SoC temp, Pi power flags, uptime, OS, links, failed units, clock, sparklines; null if unknown. Example: {}. Read-only.".into(),
+            title: "System status of this machine (RECOGNIZER)",
+            description: "Deferred (tool search). The System panel's data for the machine the server runs on: CPU percent and load, memory, disk, SoC temperature, Raspberry Pi power flags (under-voltage, throttling; now and since boot), uptime, OS, network links (names and up/down only), failed systemd units and clock sync, plus sparkline history (oldest first). A value is null where the platform does not provide it or it has not been read yet; not_collected lists what this tool does not cover; collected_ms says when each value was read. Examples: {}; {\"history\":false} for the current values only. Read-only; touches no items.".into(),
             schema: obj(json!({
-                "history":{"type":"boolean","description":"Default true."}
+                "history":{"type":"boolean","description":"Include the sparkline history (default true)."}
             }), vec![]),
             read_only: true, destructive: false, idempotent: true, write: false,
         },
