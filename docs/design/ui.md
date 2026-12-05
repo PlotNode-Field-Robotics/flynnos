@@ -162,7 +162,21 @@ GEM stands for Guide, Examples, Manual. There is no `man` alias.
   - an optional layer has Claude retell it in plain words, citing its sources.
 - **Packs:** each plugin ships its own GEM pack, so installing a plugin adds its pages and removing it takes them away.
 
-## 7. Build order (UI)
+## 6a. Index lens and one config file (batch 1b)
+- **The landing view is an Index lens:** a lens that lists the other lenses (installed, recent, pinned) and opens them. It is what you see first after login from any shell, unless the config says otherwise.
+- **One declarative config file defines the whole environment, NixOS-style:**
+  - which lenses, themes and plugins are installed;
+  - the default landing view per shell (Mac, SSH, web, iPhone);
+  - layouts;
+  - keymap overrides;
+  - text size;
+  - the home time zone;
+  - and so on.
+
+  Applying the file makes the system match it. It is versioned, and you can roll back to an earlier version. Research and design to follow; nothing is built yet.
+
+## 7. Build order (UI): ON HOLD
+UI building is paused by Joshua (2026-12-05 13:46) until the UI design discussion is done. The packages below are the plan, not active work.
 
 1. **U-0, the UI core:** `flynnos-ui-core` with layout, view-model nodes, the actions registry and keymaps, theme roles and text size. Includes a timeboxed spike on `crux_core`.
 2. **U-1, Mac shell prototype:** one lens, the ticket list and detail.
