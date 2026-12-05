@@ -1,0 +1,22 @@
+//! FlynnOS generic item store.
+//!
+//! Items (id, kind, fields checked by a pluggable [`schema::Schema`], links,
+//! parent, version token, change history) over DISC append with a TRAIL
+//! projection, in memory or in a file. Pure FlynnOS: no MCP, no plan ids, no
+//! idempotency keys. The write-safety engine lives in a shared crate and plugs
+//! in through [`engine`].
+#![forbid(unsafe_code)]
+// Failure carries the refusal as data (problems, conflicts); it is the rare path.
+#![allow(clippy::result_large_err)]
+
+pub mod canon;
+pub mod engine;
+pub mod model;
+pub mod plan;
+pub mod schema;
+pub mod store;
+
+pub use model::{Actor, View};
+pub use plan::{Planned, Presented, Refused};
+pub use schema::{Schema, TestSchema};
+pub use store::{ItemStore, ManualClock, SystemClock};

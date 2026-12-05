@@ -1,0 +1,15 @@
+[package]
+name = "flynnos-items"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "FlynnOS generic item store: id, kind, fields with a pluggable schema, links, version token, claims, comments, idempotent receipts, over DISC append and a TRAIL projection. Product crate."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+disc = { path = "../disc" }
+disc-sha256 = { path = "../disc-sha256" }
+disc-store-file = { path = "../disc-store-file" }
+trail = { path = "../trail" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
