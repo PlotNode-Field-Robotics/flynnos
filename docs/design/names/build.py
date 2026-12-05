@@ -31,7 +31,7 @@ NAMES = [
   "CLU is the referee. Before TRON writes anything, CLU checks the rules: a ticket can't be in two places at once, you can always cancel something even if Claude has it claimed, and an agent changing one of your fields has to say why. CLU only stops new breakage. If something was already a bit wrong before, it won't block unrelated work.",
   ["Called by TRON, under the lock, for every change.", "Rules are data, each with a code and a GEM page that explains it.", "Uses FLYNN KEY to know when it is really you.", "Refusals show up in LIGHTCYCLE and I/O TOWER."],
   ("TRON", "GEM · I/O TOWER"), "change ─▶ CLU: rule ok? ─▶ yes: TRON writes · no: refused + why"),
- ("SENTRY", "who may do what, and who did what", "proposed", "sentry · was USER RIGHTS (name not yet approved)",
+ ("SENTRY", "who may do what, and who did what", "planned", "sentry (crate) · was USER RIGHTS",
   "SENTRY is the guard at the door with a clipboard. It knows who is asking (you, Claude, a plugin), what each one is allowed to do, and stamps every change with who made it, when, and why. Later you can ask 'who changed this and why?' and get a straight answer.",
   ["Checked by TRON alongside CLU.", "Its stamps are stored in DISC with every change.", "FLYNN KEY proves when a request is really Flynn.", "Feeds the audit side of I/O TOWER."],
   ("TRON · CLU", "DISC · I/O TOWER"), "who? ─▶ allowed? ─▶ stamp(who, when, why)"),
@@ -151,7 +151,7 @@ LAYOUT = f"""<div class="page">
 <div style="font-family:Chakra Petch;font-weight:700;letter-spacing:3px;color:{C['cyan']};font-size:12px;margin-bottom:8px">GRID · gridd · runs on ARCADE and the Mac</div>
 <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:8px">{b('tickets','plugin')}{b('assets','plugin')}{b('projects','plugin')}{b('knowledge','plugin')}</div>
 <div style="text-align:center;color:{C['amber']};margin-bottom:6px">▼ every change is a request</div>
-<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:6px">{b('CLU','rules: no new breakage',C['cyan'])}{b('SENTRY*','who may · who did',C['cyan'])}{b('FLYNN KEY','is it really Flynn?',C['cyan'])}</div>
+<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:6px">{b('CLU','rules: no new breakage',C['cyan'])}{b('SENTRY','who may · who did',C['cyan'])}{b('FLYNN KEY','is it really Flynn?',C['cyan'])}</div>
 <div style="text-align:center;color:{C['amber']};margin-bottom:6px">▼ checked</div>
 {b('TRON','the only writer · all-or-nothing · receipts + undo',C['cyan'],'text-align:center')}
 <div style="text-align:center;color:{C['amber']};margin:6px 0">▼ writes &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ▲ reads</div>
@@ -168,7 +168,7 @@ LAYOUT = f"""<div class="page">
 <div style="color:{C['mute']};font-size:10px;line-height:1.5;margin-top:4px">They read from everything and change nothing. TRON is the only way in.</div>
 </div>
 </div>
-<div class="foot"><span>* SENTRY: name proposed, not yet approved</span><span>END OF LINE</span><span>2026-12-05</span></div>
+<div class="foot"><span>all names approved by Flynn</span><span>END OF LINE</span><span>2026-12-05</span></div>
 </div>"""
 
 BIG = """███████╗██╗  ██╗   ██╗███╗   ██╗███╗   ██╗     ██████╗ ███████╗

@@ -164,7 +164,5 @@ Flynn's words: everything-app `docs/source/2026-12-05-ui-2.md` (15:23, 15:35). E
    - **DEREZ**: the junk-data tester, replacing `flynnos-junk`.
    - **OUTLANDS**: radios and mesh in the field.
    - ARCADE and GEM stay as they are.
-3. **Still open:**
-   - TRAIL is explained, waiting on Flynn's yes.
-   - The rights and provenance layer: USERS was rejected, and SENTRY is proposed.
+3. **Also approved (15:42):** **TRAIL** stays (the views built from DISC). **SENTRY** is the rights and provenance layer: who may do what, and who did what. It replaces USER RIGHTS.
 4. **The owner is Flynn.** Renames of existing code (`flynnosd` → `gridd`, `flynnos-tron` → `tron`, `flynnos-junk` → `derez`) land in one PR once the builds in flight have merged. New crates use the new names from the start.
