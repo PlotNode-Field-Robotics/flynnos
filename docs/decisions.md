@@ -26,3 +26,6 @@ FlynnOS and S.A.W. share one write-safety MCP engine. The S.A.W. team is asked t
 
 ## F-005 (2026-12-05): private-data report goes to the private repo
 The nightly private-data check posts only a count publicly. The detailed report (places) is filed as an issue in the private design repo, PlotNode-Field-Robotics/everything-app.
+
+## F-006 (2026-12-05): Projects is its own plugin
+Projects is a separate plugin, not part of tickets. It is an AI-first visual playground: flow charts, design layouts, roadmaps, brainstorming, design notes linked to parts of a project (3D prints, plugin designs, circuit boards for S.A.W. or TABLE, ESP32/Pi breadboard wiring). Claude must be able to do anything in it that Joshua can. Tickets and epics link to a project through the shared link model. Amends F-004 #5: the project is a Projects-plugin item, not a ticket-plugin item. Design to follow after research.
