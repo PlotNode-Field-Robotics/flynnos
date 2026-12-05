@@ -795,14 +795,6 @@ where
                 }
             },
         };
-        if id.is_none() && since.is_none() {
-            return error(
-                "invalid_argument",
-                "pass id (one item's history) or since (the change feed)",
-                json!({}),
-                &[aerr("", "give id or since")],
-            );
-        }
         let out = self.store.read(|v, _| {
             let mut all: Vec<(u64, Value)> = Vec::new();
             let mut consider = |it: &ItemState| {
@@ -819,7 +811,8 @@ where
                 },
                 None => v.items.values().for_each(&mut consider),
             }
-            if since.is_none() || id.is_some() && since.is_none() {
+            // one item without since: newest first; a feed (from the start or since): oldest first
+            if id.is_some() && since.is_none() {
                 all.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
             } else {
                 all.sort_by_key(|(s, _)| *s);
@@ -840,7 +833,7 @@ where
             cut |= used > max_bytes;
             let last = rows.iter().filter_map(|r| r["seq"].as_u64()).max();
             let mut o = json!({"total": total, "shown": rows.len(), "entries": rows, "marker": format!("m:{}", v.last_seq)});
-            if since.is_some() && id.is_none()
+            if id.is_none()
                 && let Some(l) = last {
                     o["next_since"] = json!(format!("m:{l}"));
                 }

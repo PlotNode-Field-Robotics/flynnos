@@ -115,3 +115,24 @@ Commit timestamps don't matter to Joshua (relaxes the old "commits in UTC" rule)
    MCP can never stamp owner level without that proof. Claude's SSH access to the home network is a FlynnOS feature (policy-gated, audited), not a way around owner proof.
 7. A new rule only stops new breakage; it never freezes old records or re-judges history.
 8. **Logging and audit underneath everything.** The DISC ledger is the audit trail for every change: who, when, provenance, reason. Operational logging (structured, levelled, rotated, home-zone timestamps) covers the service, plugins and connectors for debugging. An audit query tool answers "who changed what, when and why".
+
+## F-016 (2026-12-05): UI round 1
+1. **Shape:** a UI core that only describes screens, lenses as add-on UI modules, shells that draw them.
+2. **Mac first:** a GPU window that looks like a terminal. Reduced shells (Ghostty over SSH, LAN browser) come later and do less. More detail is coming from Joshua.
+3. **Themes:** Field Kit (from plotnode.io) is the default. Amber BBS and Neon Tiling ship as the first example theme modules.
+4. **GEM is the docs system,** with no `man` alias. Pages are generated and tested in CI, and Claude reads the same pages over MCP.
+5. **First prototype:** the ticket list and detail on the Mac, with `f` hints, Cmd-K, which-key, an inline image and PDF, and text-size keys. Joshua will add more items to it.
+
+## F-017 (2026-12-05): one config file, TOML only
+Joshua's words: everything-app `docs/source/2026-12-05-ui-1.md` (13:55, 14:01, 14:10). Research: `docs/research/config-and-index.md`, plus Gemini, Grok and ChatGPT (Gemini picked Nickel; Grok and ChatGPT picked TOML).
+1. **One file, `flynnos.toml`, defines the whole environment:** plugins, lenses and pins, themes, connectors, the landing view per device, layouts, keymaps, text size and time zone (the F-013 time zone setting lives here).
+2. **TOML only.** Rust does everything else: defaults, per-device merging, checks, the preview, generations and rollback. There's no Nickel or other config language.
+3. **Edits keep comments.** It's checked against the real Rust types, so an unknown key or a typo is an error.
+4. **`flynnos apply` previews first.** Each line is marked: applies live / reload view / restart / needs Joshua's yes. Apply goes through TRON as one recorded change.
+5. **Numbered generations.** `flynnos rollback N` is recorded as a new generation, so history is never erased. Only the setup rolls back, never data.
+6. **Secrets by name only.** Values stay in the Mac Keychain or a store on ARCADE.
+7. **Per-device sections** (Mac, ARCADE, iPhone) override the base.
+8. **`--try 120`** undoes itself unless confirmed.
+9. **Every option has a GEM page** showing which config line set it.
+10. **Packaging: one crate, `flynnos-config`** (14:12). It holds the parsing (comments kept), the checks against the real types (plugins register their own settings types), per-device merging (one rule per setting, in Rust), the preview, generations, rollback, `--try`, and error messages. It is reached through the `flynnos` CLI (`apply`, `rollback`, `check`) and MCP tools (read, propose a change, preview); Claude never writes the file directly. TRON records each apply. It is not part of the kernel.
+11. **The landing view is not designed.** It waits for Joshua.

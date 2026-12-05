@@ -656,7 +656,7 @@ fn closed_error_codes_only() {
     for (name, args) in [
         ("get", json!({"ids": ["FT-9"]})),
         ("history", json!({"id": "FT-9"})),
-        ("history", json!({})),
+        ("history", json!({"since": "x"})),
         ("find", json!({"cursor": "x"})),
         ("brief", json!({"since": "x"})),
     ] {
