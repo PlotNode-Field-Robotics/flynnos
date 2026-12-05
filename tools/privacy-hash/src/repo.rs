@@ -306,12 +306,17 @@ pub fn scan_records(bytes: &[u8], blob: &Blob, into: &mut Scan) {
     }
 }
 
+/// Zero-width, bidi and other format characters that can hide or reorder text.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}')
+}
+
 /// A path as a markdown code span with control characters written out, so a
 /// hostile name cannot add lines, links or mentions to a report.
 pub fn esc_path(path: &str) -> String {
     let mut clean = String::new();
     for c in path.chars() {
-        if c.is_control() {
+        if c.is_control() || is_invisible(c) {
             clean.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             clean.push(c);

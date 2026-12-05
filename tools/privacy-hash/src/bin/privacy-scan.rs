@@ -56,7 +56,6 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
     }
     let write_status = |s: &str| -> Result<(), String> {
-        println!("privacy-scan status: {s}");
         match &status_path {
             Some(p) => fs::write(p, s).map_err(|e| format!("cannot write {}: {e}", p.display())),
             None => Ok(()),
@@ -91,15 +90,6 @@ fn run(args: Vec<String>) -> Result<(), String> {
     if let Some(p) = &report_path {
         fs::write(p, &text).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
     }
-    // The log gets the counts only.
-    println!(
-        "scanned {} commit message(s), {} file version(s), {} text record(s): {} match(es) in {} place(s)",
-        scan.commits,
-        scan.files,
-        scan.text_records,
-        scan.matches(),
-        scan.places.len()
-    );
     write_places(scan.places.len())?;
     write_status(if scan.places.is_empty() {
         "clean"

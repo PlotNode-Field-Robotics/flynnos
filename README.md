@@ -75,8 +75,8 @@ Background testing that never blocks a pull request:
 - `nightly`: mutation testing with cargo-mutants and the Kani proof harnesses
   in `crates/disc/kani/`. See `.github/workflows/nightly.yml`.
 - `privacy`: looks for the owner's private data in every branch, every commit
-  message and all pull request and issue text. The public issue only says how many
-  places matched; the places go to a private report, never the text.
+  message and all pull request and issue text. Nothing public says whether
+  anything matched; the places go to a private issue, never the text.
   See [Private-data check](#private-data-check).
 
 - `fuzz`: cargo-fuzz targets for DISC decoding, replay and the file store's
@@ -99,7 +99,7 @@ The list stays on his Mac. This repository only ever sees salted hashes of it.
 - `privacy-scan` runs in the nightly `privacy` workflow. It reads the secret from the
   environment, walks every ref's commit messages, file names and file contents
   (all history, text files up to 5 MiB) and the text of pull requests, issues,
-  comments and review bodies, and prints counts only.
+  comments and review bodies, and prints nothing about what matched.
 
 **How matching works.** Text and entries are split into words (letters and
 digits), lowercased, and compared as `SHA-256(salt, words joined by a space)`.
@@ -123,35 +123,39 @@ applied (it would need a dependency). A GitHub secret holds 48 KB, about 750 ent
   edit history of issues and comments, comments that were deleted, and commits
   that were force-pushed away (unless a pull request head still holds them).
 
-**Where results go.** This repository is public, and a public "where" confirms
-"what". So nothing public says where a match is. The public issue
-"nightly: private-data check found matches" says only how many places matched.
-The places (file and line, commit, pull request or issue number; never the text;
-file names are escaped, and a name that itself matches is withheld) go to one
-open issue in the private repo `PlotNode-Field-Robotics/everything-app`, titled
-`privacy check: N places (run <id>)`. Each run edits that issue (title and body)
-instead of opening another. Set the repository variable `PRIVACY_REPORT_MODE` to
-`none` to turn the private report off and keep only the public count.
+**Where results go.** This repository is public, so anything public that depends
+on what matched leaks something. Nothing public does: no issue, no comment, no
+count, no artifact, no job output and no step summary. The places (file and line,
+commit, pull request or issue number; never the text; file names are escaped,
+including bidi and zero-width characters, and a name that itself matches is
+withheld) go to one open issue in the private repo
+`PlotNode-Field-Robotics/everything-app`, titled `privacy check: N places (run <id>)`.
+Each run edits that issue (title and body) instead of opening another. Set the
+repository variable `PRIVACY_REPORT_MODE` to `none` to turn the private report off.
 
-The report is cut at 60,000 bytes (GitHub stops at 65,536 characters) with a note
-saying how many places were left out. It reaches the filing job as a job output,
-which is not shown in logs or on the run page; no artifact holds it, because
-artifacts of a public repository can be downloaded. It never blocks a pull
-request, and the workflow never closes the issues; removing data from history is
-the owner's call.
-
-**Two environments, two secrets, never in one job.**
-
-| Environment | Secret | Used by |
-|---|---|---|
-| `privacy` (main only) | `PRIVACY_HASHES` | the `scan` job, which reads the repository |
-| `privacy-report` (main only) | `PRIVACY_REPORT_TOKEN` | the `private_report` job, which files the issue |
+The whole check is one job, `scan`, in the Environment `privacy`, and its last step
+files the issue on every run (it does nothing when nothing matched), so the public
+shape of a run does not change with the result. `PRIVACY_HASHES` is in the
+environment of the scan step only, and `PRIVACY_REPORT_TOKEN` in the environment of
+the filing step only. The report goes from the scanner to that step as a file on
+the runner, not as a job output (step and job env values are printed in the log
+header of a step, and job outputs reach later jobs), and the step's output is
+discarded. The report is cut at 60,000 bytes (GitHub stops at 65,536 characters)
+with a note saying how many places were left out.
 
 `PRIVACY_REPORT_TOKEN` is a fine-grained personal access token with resource owner
 `PlotNode-Field-Robotics`, repository access to `everything-app` only, and the single
-permission Issues: read and write (nothing else).
+permission Issues: read and write (nothing else). Both secrets live in the
+Environment `privacy` (main only).
 
-**Turn it on.** The hashes secret lives in the GitHub Environment `privacy`. Keep the list outside the
+**What still leaks.** One bit, at most: if the private repository or the token is
+unusable the filing step fails (a red run), but that happens whether or not
+anything matched, because the token and the issue list are checked first. Run
+timing can differ a little between a clean run and one that files an issue. Nothing
+public says whether anything matched. It never blocks a pull request, and the
+workflow never closes the issue; removing data from history is the owner's call.
+
+**Turn it on.** The secrets live in the GitHub Environment `privacy`. Keep the list outside the
 repository, for example `~/private-list.txt`. Run this from a clone of this
 repository, on a commit you have reviewed (a tagged release or `main` after review:
 the tool reads your list, so do not run unreviewed code on it):

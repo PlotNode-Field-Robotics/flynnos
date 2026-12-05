@@ -200,6 +200,16 @@ fn paths_in_a_report_are_escaped() {
 }
 
 #[test]
+fn bidi_and_zero_width_characters_in_paths_are_written_out() {
+    use crate::repo::esc_path;
+    let e = esc_path("a\u{202E}b\u{200B}c\u{2066}d\u{FEFF}");
+    for bad in ['\u{202E}', '\u{200B}', '\u{2066}', '\u{FEFF}'] {
+        assert!(!e.contains(bad));
+    }
+    assert!(e.contains("\\u{202e}") && e.contains("\\u{200b}") && e.contains("\\u{2066}"));
+}
+
+#[test]
 fn the_report_is_capped_in_bytes() {
     use crate::repo::{Place, Scan, report};
     let mut scan = Scan::default();
