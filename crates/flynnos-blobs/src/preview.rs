@@ -87,9 +87,9 @@ impl Gate {
         }
     }
     pub(crate) fn acquire(&self) -> Permit<'_> {
-        let mut free = self.free.lock().unwrap();
+        let mut free = crate::blob::lock(&self.free);
         while *free == 0 {
-            free = self.cv.wait(free).unwrap();
+            free = self.cv.wait(free).unwrap_or_else(|e| e.into_inner());
         }
         *free -= 1;
         Permit(self)
@@ -98,7 +98,7 @@ impl Gate {
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        *self.0.free.lock().unwrap() += 1;
+        *crate::blob::lock(&self.0.free) += 1;
         self.0.cv.notify_one();
     }
 }

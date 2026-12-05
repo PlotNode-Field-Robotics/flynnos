@@ -5,20 +5,20 @@
 //! ledger events (WP-8a); the encoded bytes of [`Attachment`] are meant to move
 //! there unchanged, and this directory is then only a cache or a migration source.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::blob::{BlobStore, PutOutcome, sync_dir, write_atomic};
+use crate::blob::{BlobStore, PutOutcome, lock, sync_dir, write_atomic};
 use crate::clock::{Clock, SystemClock};
 use crate::config::StoreConfig;
 use crate::error::{Error, Result};
 use crate::exif::gps_from_jpeg;
 use crate::id::BlobId;
 use crate::preview::{Gate, Preview, make_preview};
-use crate::record::{Attachment, AttachmentId, check_text, clean_filename};
+use crate::record::{Attachment, AttachmentId, MAGIC, VERSION, check_text, clean_filename};
 use crate::sniff::sniff_media_type;
 
 /// Per-attach choices.
@@ -36,8 +36,12 @@ pub struct GcReport {
     pub bytes_freed: u64,
     /// Unreferenced blobs still inside their grace period.
     pub waiting: usize,
-    /// The clock was below `min_sane_time`, so nothing was deleted.
+    /// The clock was below `min_sane_time` or reported itself unsynced, so
+    /// nothing was deleted.
     pub clock_untrusted: bool,
+    /// A quarantined record could not be read well enough to tell which blob
+    /// it points at, so nothing was deleted until it is dealt with.
+    pub quarantine_blocked: bool,
 }
 
 /// A record file that could not be decoded at open. It was moved aside to
@@ -72,6 +76,11 @@ pub struct AttachmentStore {
     state: Mutex<State>,
     previews: Gate,
     quarantined: Vec<Quarantined>,
+    /// Blobs named by quarantined records whose header was readable. They
+    /// count as referenced, so GC never deletes them.
+    pinned: HashSet<BlobId>,
+    /// Some quarantined record names no readable blob: GC deletes nothing.
+    quarantine_blocks_gc: bool,
 }
 
 impl AttachmentStore {
@@ -92,7 +101,7 @@ impl AttachmentStore {
         fs::create_dir_all(root.join("forget"))?;
         crate::blob::clean_tmp_files(&root)?;
         let mut st = State::default();
-        let mut quarantined = Vec::new();
+        let mut reasons: HashMap<PathBuf, String> = HashMap::new();
         for e in fs::read_dir(root.join("records"))? {
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
@@ -112,12 +121,35 @@ impl AttachmentStore {
                     fs::create_dir_all(&qdir)?;
                     let dest = qdir.join(&name);
                     fs::rename(e.path(), &dest)?;
-                    quarantined.push(Quarantined {
-                        file: dest,
-                        reason: format!("{name}: {err}"),
-                    });
+                    reasons.insert(dest, format!("{name}: {err}"));
                 }
             }
+        }
+        // Everything in quarantine, from this open and earlier ones, still
+        // protects what it points at: a record we cannot read may be the only
+        // reference to a blob.
+        let mut quarantined = Vec::new();
+        let mut pinned = HashSet::new();
+        let mut blocks = false;
+        let qdir = root.join("records").join("quarantine");
+        if qdir.is_dir() {
+            for e in fs::read_dir(&qdir)? {
+                let path = e?.path();
+                if !path.is_file() {
+                    continue;
+                }
+                match blob_of_damaged(&fs::read(&path)?) {
+                    Some(b) => {
+                        pinned.insert(b);
+                    }
+                    None => blocks = true,
+                }
+                let reason = reasons
+                    .remove(&path)
+                    .unwrap_or_else(|| format!("{}: quarantined earlier", path.display()));
+                quarantined.push(Quarantined { file: path, reason });
+            }
+            quarantined.sort_by(|a, b| a.file.cmp(&b.file));
         }
         // Ids are never reused, even after the newest record is deleted.
         if let Ok(b) = fs::read(root.join("next_id"))
@@ -134,6 +166,8 @@ impl AttachmentStore {
             clock,
             state: Mutex::new(st),
             quarantined,
+            pinned,
+            quarantine_blocks_gc: blocks,
         };
         store.replay_forgets()?;
         Ok(store)
@@ -182,12 +216,16 @@ impl AttachmentStore {
     /// was not believable at the time (the first sweep with a good clock then
     /// starts the grace period).
     fn stamp(&self) -> u64 {
-        let now = self.clock.now_secs();
-        if now >= self.cfg.min_sane_time {
-            now
+        if self.time_ok() {
+            self.clock.now_secs()
         } else {
             0
         }
+    }
+
+    /// The clock is at or past the floor and says it is synchronised.
+    fn time_ok(&self) -> bool {
+        self.clock.now_secs() >= self.cfg.min_sane_time && self.clock.synced()
     }
 
     /// Store bytes without attaching them (upload first, attach by hash later).
@@ -196,7 +234,7 @@ impl AttachmentStore {
     /// attach arrives.
     pub fn put_blob(&self, src: impl Read) -> Result<PutOutcome> {
         self.blobs.put_then(src, |out| {
-            let st = self.state.lock().unwrap();
+            let st = lock(&self.state);
             if st.refs.get(&out.id).copied().unwrap_or(0) == 0 {
                 write_atomic(&self.marker_path(&out.id), &self.stamp().to_le_bytes())?;
             }
@@ -257,7 +295,12 @@ impl AttachmentStore {
     ) -> Result<Attachment> {
         // GC deletions hold the commit lock, so the blob cannot vanish between
         // this check and the record being written.
-        let _c = self.blobs.commit.lock().unwrap();
+        let _c = lock(&self.blobs.commit);
+        if self.intent_path(&blob).exists() {
+            // A forget for this blob was interrupted: finish it first, so
+            // nothing new attaches to bytes that are being removed.
+            self.finish_forget(&blob)?;
+        }
         if !self.blobs.contains(&blob) {
             return Err(Error::NotFound(format!("{blob} (removed; upload again)")));
         }
@@ -266,7 +309,7 @@ impl AttachmentStore {
         } else {
             None
         };
-        let mut st = self.state.lock().unwrap();
+        let mut st = lock(&self.state);
         let id = AttachmentId(st.next_id);
         let rec = Attachment {
             id,
@@ -277,6 +320,7 @@ impl AttachmentStore {
             caption: caption.to_string(),
             added_by: added_by.to_string(),
             added_at: self.clock.now_secs(),
+            added_at_untrusted: !self.time_ok(),
             gps_microdeg: gps,
             forgotten: false,
         };
@@ -295,7 +339,7 @@ impl AttachmentStore {
     /// Remove an attachment record ("delete = unlink"). The blob stays until
     /// GC finds it unreferenced past the grace period.
     pub fn unlink(&self, id: AttachmentId) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = lock(&self.state);
         let rec = st
             .records
             .get(&id)
@@ -320,7 +364,7 @@ impl AttachmentStore {
     }
 
     pub fn get(&self, id: AttachmentId) -> Option<Attachment> {
-        self.state.lock().unwrap().records.get(&id).cloned()
+        lock(&self.state).records.get(&id).cloned()
     }
 
     pub fn list(&self) -> Vec<Attachment> {
@@ -351,19 +395,25 @@ impl AttachmentStore {
     /// as soon as a sweep runs with a believable clock; until then nothing is
     /// deleted.
     pub fn gc(&self) -> Result<GcReport> {
-        let _c = self.blobs.commit.lock().unwrap();
-        let st = self.state.lock().unwrap();
+        let _c = lock(&self.blobs.commit);
+        let st = lock(&self.state);
         let now = self.clock.now_secs();
         let floor = self.cfg.min_sane_time;
-        let sane = now >= floor;
+        let sane = self.time_ok();
         let mut rep = GcReport {
             clock_untrusted: !sane,
+            quarantine_blocked: self.quarantine_blocks_gc,
             ..GcReport::default()
         };
+        let may_delete = sane && !self.quarantine_blocks_gc;
         for b in self.blobs.list()? {
             let mp = self.marker_path(&b);
             if st.refs.get(&b).copied().unwrap_or(0) > 0 {
                 let _ = fs::remove_file(&mp);
+                continue;
+            }
+            if self.pinned.contains(&b) {
+                // Referenced by a record we could not fully read.
                 continue;
             }
             let since = fs::read(&mp)
@@ -372,7 +422,7 @@ impl AttachmentStore {
                 .map(u64::from_le_bytes);
             match since {
                 Some(t) if t >= floor => {
-                    if sane && now.saturating_sub(t) >= self.cfg.gc_grace_secs {
+                    if may_delete && now.saturating_sub(t) >= self.cfg.gc_grace_secs {
                         rep.bytes_freed += self.blobs.size_of(&b)?;
                         self.blobs.delete(&b)?;
                         let _ = fs::remove_file(&mp);
@@ -413,13 +463,13 @@ impl AttachmentStore {
     /// Crash safe: an intent file is written first, and `open` finishes any
     /// forget that was interrupted. Calling it again also finishes it.
     pub fn forget(&self, blob: &BlobId) -> Result<usize> {
-        let _c = self.blobs.commit.lock().unwrap();
+        let _c = lock(&self.blobs.commit);
         write_atomic(&self.intent_path(blob), b"1")?;
         self.finish_forget(blob)
     }
 
     fn replay_forgets(&self) -> Result<()> {
-        let _c = self.blobs.commit.lock().unwrap();
+        let _c = lock(&self.blobs.commit);
         for e in fs::read_dir(self.root.join("forget"))? {
             if let Some(b) = e?.file_name().to_str().and_then(BlobId::from_hex) {
                 self.finish_forget(&b)?;
@@ -430,7 +480,7 @@ impl AttachmentStore {
 
     /// Caller holds the commit lock. Idempotent.
     fn finish_forget(&self, blob: &BlobId) -> Result<usize> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = lock(&self.state);
         let ids: Vec<AttachmentId> = st
             .records
             .values()
@@ -474,22 +524,34 @@ impl AttachmentStore {
         Ok(done)
     }
 
-    /// Preview of an attachment's blob.
+    /// Preview of an attachment's blob. Waits for a preview slot first, then
+    /// checks the record is not forgotten, then opens the file, so a forget
+    /// that lands while waiting is honoured.
     pub fn preview(&self, id: AttachmentId) -> Result<Preview> {
+        let _permit = self.previews.acquire();
         let rec = self
             .get(id)
             .ok_or_else(|| Error::NotFound(id.to_string()))?;
         if rec.forgotten {
             return Err(Error::Forgotten(id.to_string()));
         }
-        self.preview_blob(&rec.blob, &rec.media_type)
+        make_preview(self.blobs.open_blob(&rec.blob)?, &rec.media_type, &self.cfg)
     }
 
     /// Preview of a stored blob of the given (sniffed) media type. At most
     /// `max_concurrent_previews` run at once; others wait.
     pub fn preview_blob(&self, blob: &BlobId, media_type: &str) -> Result<Preview> {
-        let f = self.blobs.open_blob(blob)?;
         let _permit = self.previews.acquire();
-        make_preview(f, media_type, &self.cfg)
+        make_preview(self.blobs.open_blob(blob)?, media_type, &self.cfg)
     }
+}
+
+/// For a record that failed to decode: the blob hash it names, if its header
+/// is a readable version 1 one (magic, version, id, then the 32 byte hash).
+fn blob_of_damaged(bytes: &[u8]) -> Option<BlobId> {
+    if bytes.get(0..4)? != MAGIC || *bytes.get(4)? != VERSION {
+        return None;
+    }
+    let h: [u8; 32] = bytes.get(13..45)?.try_into().ok()?;
+    Some(BlobId(h))
 }

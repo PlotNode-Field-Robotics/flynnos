@@ -254,6 +254,7 @@ fn sample() -> Attachment {
         added_at: 1_700_000_000,
         gps_microdeg: Some((-12_500_000, 45_250_000)),
         forgotten: false,
+        added_at_untrusted: true,
     }
 }
 

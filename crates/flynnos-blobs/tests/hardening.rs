@@ -290,3 +290,119 @@ fn concurrent_previews_all_complete() {
         ));
     }
 }
+
+// ---- quarantine protects references ----
+
+#[test]
+fn readable_header_of_a_damaged_record_pins_its_blob() {
+    let d = TempDir::new();
+    let c = Arc::new(ManualClock::new(T0));
+    let blob;
+    {
+        let s = open(&d, &c);
+        let a = attach(&s, b"only reference is a damaged record", "x.txt");
+        blob = a.blob;
+        // A stray orphan to show GC still works for everything else.
+        s.put_bytes(b"true orphan").unwrap();
+    }
+    // Damage the filename (invalid utf-8) but leave the header intact.
+    let rec = std::fs::read_dir(d.path().join("records"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().ends_with(".rec"))
+        .unwrap()
+        .path();
+    let mut b = std::fs::read(&rec).unwrap();
+    b[65] = 0xff;
+    std::fs::write(&rec, b).unwrap();
+    for round in 0..2 {
+        // The second round reopens with the file already in quarantine.
+        let c = Arc::new(ManualClock::new(T0 + round * 100 * DAY));
+        let s = open(&d, &c);
+        assert_eq!(s.quarantined().len(), 1);
+        s.gc().unwrap();
+        c.advance(60 * DAY);
+        let r = s.gc().unwrap();
+        assert!(!r.quarantine_blocked);
+        assert!(s.contains_blob(&blob), "pinned by the damaged record");
+        // The real orphan goes in the first round only.
+        assert_eq!(r.deleted.len(), usize::from(round == 0));
+        drop(s);
+    }
+}
+
+#[test]
+fn unreadable_quarantine_blocks_all_deletion() {
+    let d = TempDir::new();
+    let c = Arc::new(ManualClock::new(T0));
+    let orphan;
+    {
+        let s = open(&d, &c);
+        orphan = s.put_bytes(b"orphan").unwrap().id;
+    }
+    std::fs::write(d.path().join("records/0000000000000009.rec"), b"???").unwrap();
+    let s = open(&d, &c);
+    s.gc().unwrap();
+    c.advance(90 * DAY);
+    let r = s.gc().unwrap();
+    assert!(r.quarantine_blocked && r.deleted.is_empty());
+    assert!(s.contains_blob(&orphan));
+    // A newer format version is just as unreadable to us.
+    let d2 = TempDir::new();
+    {
+        let s = open(&d2, &c);
+        attach(&s, b"x", "x");
+    }
+    let rec = std::fs::read_dir(d2.path().join("records"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().ends_with(".rec"))
+        .unwrap()
+        .path();
+    let mut b = std::fs::read(&rec).unwrap();
+    b[4] = 2;
+    std::fs::write(&rec, b).unwrap();
+    assert!(open(&d2, &c).gc().unwrap().quarantine_blocked);
+}
+
+// ---- unsynced clock ----
+
+#[test]
+fn stamps_made_while_unsynced_are_unknown() {
+    let d = TempDir::new();
+    let c = Arc::new(ManualClock::new(T0)); // above the floor but wrong
+    c.set_synced(false);
+    let s = open(&d, &c);
+    let a = attach(&s, b"stamped at a bad time", "x");
+    assert!(a.added_at_untrusted);
+    assert_eq!(a.added_at, T0, "raw value kept");
+    s.unlink(a.id).unwrap();
+    assert!(s.gc().unwrap().clock_untrusted);
+    // Time gets synced, 40 days "later": the stamp is unknown, so this sweep
+    // starts the grace period instead of deleting.
+    c.set_synced(true);
+    c.advance(40 * DAY);
+    let r = s.gc().unwrap();
+    assert!(r.deleted.is_empty() && !r.clock_untrusted);
+    assert!(s.contains_blob(&a.blob));
+    c.advance(30 * DAY - 1);
+    assert!(s.gc().unwrap().deleted.is_empty());
+    c.advance(1);
+    assert_eq!(s.gc().unwrap().deleted, vec![a.blob]);
+    let ok = attach(&s, b"stamped fine", "y");
+    assert!(!ok.added_at_untrusted);
+}
+
+#[test]
+fn attach_waits_for_an_interrupted_forget() {
+    let d = TempDir::new();
+    let c = Arc::new(ManualClock::new(T0));
+    let s = open(&d, &c);
+    let a = attach(&s, b"being forgotten", "x");
+    // An intent exists (as if forget crashed right after writing it).
+    std::fs::write(d.path().join("forget").join(a.blob.hex()), b"1").unwrap();
+    let r = s.attach_existing(&a.blob, "y", "", "t", &AttachOptions::default());
+    assert!(matches!(r, Err(Error::NotFound(_))));
+    assert!(!s.contains_blob(&a.blob));
+    assert!(s.get(a.id).unwrap().forgotten);
+}

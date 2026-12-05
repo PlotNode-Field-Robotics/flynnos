@@ -1,10 +1,19 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Source of "now" in whole seconds since the Unix epoch. Injected so GC
 /// timing can be tested without sleeping.
 pub trait Clock: Send + Sync {
     fn now_secs(&self) -> u64;
+    /// Whether the time is known to be right (for example, NTP has
+    /// synchronised it). A Raspberry Pi without a real-time clock restores the
+    /// last shutdown time at boot, which is above any floor but wrong, so a
+    /// platform clock should report `false` until it is synchronised. The
+    /// store treats stamps made while this is `false` as unknown. The default
+    /// is `true`.
+    fn synced(&self) -> bool {
+        true
+    }
 }
 
 /// The wall clock.
@@ -22,28 +31,44 @@ impl Clock for SystemClock {
 
 /// A clock that only moves when told to. Share it with `Arc`.
 #[derive(Debug, Default)]
-pub struct ManualClock(AtomicU64);
+pub struct ManualClock {
+    now: AtomicU64,
+    unsynced: AtomicBool,
+}
 
 impl ManualClock {
     pub fn new(start: u64) -> Self {
-        ManualClock(AtomicU64::new(start))
+        ManualClock {
+            now: AtomicU64::new(start),
+            unsynced: AtomicBool::new(false),
+        }
     }
     pub fn set(&self, secs: u64) {
-        self.0.store(secs, Ordering::SeqCst);
+        self.now.store(secs, Ordering::SeqCst);
+    }
+    /// Pretend NTP has (true) or has not (false) set the time.
+    pub fn set_synced(&self, synced: bool) {
+        self.unsynced.store(!synced, Ordering::SeqCst);
     }
     pub fn advance(&self, secs: u64) {
-        self.0.fetch_add(secs, Ordering::SeqCst);
+        self.now.fetch_add(secs, Ordering::SeqCst);
     }
 }
 
 impl Clock for ManualClock {
     fn now_secs(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.now.load(Ordering::SeqCst)
+    }
+    fn synced(&self) -> bool {
+        !self.unsynced.load(Ordering::SeqCst)
     }
 }
 
 impl<T: Clock + ?Sized> Clock for std::sync::Arc<T> {
     fn now_secs(&self) -> u64 {
         (**self).now_secs()
+    }
+    fn synced(&self) -> bool {
+        (**self).synced()
     }
 }

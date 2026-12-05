@@ -15,8 +15,8 @@ impl fmt::Display for AttachmentId {
     }
 }
 
-const MAGIC: &[u8; 4] = b"FATT";
-const VERSION: u8 = 1;
+pub(crate) const MAGIC: &[u8; 4] = b"FATT";
+pub(crate) const VERSION: u8 = 1;
 /// Longest accepted text field in an encoded record.
 const MAX_FIELD: usize = 64 * 1024;
 /// Longest accepted whole record.
@@ -58,6 +58,9 @@ pub struct Attachment {
     pub gps_microdeg: Option<(i32, i32)>,
     /// `forget` removed the bytes. The record stays as a tombstone.
     pub forgotten: bool,
+    /// `added_at` was read while the clock was unsynced or below the sane
+    /// floor, so the value (kept as read) may be wrong.
+    pub added_at_untrusted: bool,
 }
 
 impl Attachment {
@@ -92,7 +95,7 @@ impl Attachment {
             }
             None => o.push(0),
         }
-        o.push(u8::from(self.forgotten));
+        o.push(u8::from(self.forgotten) | (u8::from(self.added_at_untrusted) << 1));
         o
     }
 
@@ -131,11 +134,11 @@ impl Attachment {
             }
             _ => return Err(bad("bad gps flag")),
         };
-        let forgotten = match r.take(1).ok_or_else(|| bad("short"))?[0] {
-            0 => false,
-            1 => true,
-            _ => return Err(bad("bad flags")),
-        };
+        let flags = r.take(1).ok_or_else(|| bad("short"))?[0];
+        if flags & !0b11 != 0 {
+            return Err(bad("bad flags"));
+        }
+        let (forgotten, added_at_untrusted) = (flags & 1 != 0, flags & 2 != 0);
         if r.at != bytes.len() {
             return Err(bad("trailing bytes"));
         }
@@ -154,6 +157,7 @@ impl Attachment {
             added_at,
             gps_microdeg: gps,
             forgotten,
+            added_at_untrusted,
         })
     }
 }

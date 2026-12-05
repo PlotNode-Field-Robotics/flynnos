@@ -14,6 +14,14 @@ use crate::id::BlobId;
 /// How many leading bytes `put` keeps for media-type sniffing.
 pub(crate) const HEAD_LEN: usize = 512;
 
+/// Lock a mutex, ignoring poison. Every guarded value here is either a plain
+/// counter or a cache of what is on disk, and each disk step is atomic, so a
+/// panic in another thread cannot leave them half-updated in a way that
+/// matters; refusing all later calls would be worse.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// What `put` learned about the bytes it stored.
@@ -87,7 +95,7 @@ impl BlobStore {
         for id in self.list()? {
             sum += fs::metadata(self.path_of(&id))?.len();
         }
-        *self.total.lock().unwrap() = sum;
+        *lock(&self.total) = sum;
         Ok(())
     }
 
@@ -97,7 +105,7 @@ impl BlobStore {
 
     /// Bytes of all stored blobs.
     pub fn total_bytes(&self) -> u64 {
-        *self.total.lock().unwrap()
+        *lock(&self.total)
     }
 
     pub(crate) fn path_of(&self, id: &BlobId) -> PathBuf {
@@ -201,7 +209,7 @@ impl BlobStore {
         let dest = self.path_of(&id);
 
         // Everything from here is one step as far as GC is concerned.
-        let _g = self.commit.lock().unwrap();
+        let _g = lock(&self.commit);
         if dest.is_file() {
             // Dedup: the bytes are already here (costs no space, so the total
             // limit does not apply). Our copy is removed by the caller.
@@ -215,7 +223,7 @@ impl BlobStore {
             return Ok(out);
         }
         // The quota is checked here, under the lock, against the live total.
-        let mut total = self.total.lock().unwrap();
+        let mut total = lock(&self.total);
         if total.saturating_add(size) > self.max_total {
             return Err(Error::StoreFull {
                 limit: self.max_total,
@@ -299,7 +307,7 @@ impl BlobStore {
         if let Some(dir) = p.parent() {
             sync_dir(dir)?;
         }
-        let mut t = self.total.lock().unwrap();
+        let mut t = lock(&self.total);
         *t = t.saturating_sub(size);
         Ok(())
     }
