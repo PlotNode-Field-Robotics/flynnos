@@ -98,6 +98,25 @@ where
         )
     }
 
+    /// Replace the value of every Sensitive field in the ops' `set` and
+    /// `fields` objects, so a re-plan never echoes a secret back.
+    fn mask_sensitive_sets(&self, ops: &mut Value) {
+        let Some(list) = ops.as_array_mut() else {
+            return;
+        };
+        for o in list {
+            for key in ["set", "fields"] {
+                if let Some(m) = o.get_mut(key).and_then(Value::as_object_mut) {
+                    for (k, v) in m.iter_mut() {
+                        if self.is_sensitive_name(k) {
+                            *v = json!("<sensitive>");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A stale write: current state as JSON, who changed it, the read to run,
     /// and a ready re-plan only when it cannot overwrite the other change.
     fn conflict_result(
@@ -158,6 +177,7 @@ where
                 }
             }
             if safe {
+                self.mask_sensitive_sets(&mut patched);
                 let mut args = json!({"ops": patched});
                 if let Some(p) = presented {
                     args["claim"] = json!({"id": format!("cl-{}", p.claim), "token": p.token});

@@ -154,3 +154,76 @@ fn a_sensitive_field_cannot_be_filtered_or_found_by_text() {
     let (sc, _, _) = call(&c, "find", json!({"text":"gen"}));
     assert_eq!(sc["counts"]["total"], 1);
 }
+
+#[test]
+fn a_conflict_replan_masks_sensitive_values_in_the_json_and_the_text_mirror() {
+    let c = core();
+    let (p, _, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"create","kind":"asset","fields":{"name":"gen","serial":"SECRET-1"}}]}),
+    );
+    call(
+        &c,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-sens-1001"}),
+    );
+    // two writers plan against v:1; the first changes a different field
+    let (pa, _, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:1","set":{"name":"gen2"}}]}),
+    );
+    let (pb, _, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"SECRET-9"}}]}),
+    );
+    let (_, err, _) = call(
+        &c,
+        "apply",
+        json!({"plan_id": pa["plan_id"], "idempotency_key": "key-sens-1002"}),
+    );
+    assert!(!err);
+    let (sc, err, text) = call(
+        &c,
+        "apply",
+        json!({"plan_id": pb["plan_id"], "idempotency_key": "key-sens-1003"}),
+    );
+    assert!(err);
+    assert_eq!(sc["mws"]["code"], "conflict");
+    let replan = &sc["error"]["replan"];
+    assert_eq!(
+        replan["tool"], "plan",
+        "a safe re-plan is still offered: {sc}"
+    );
+    assert_eq!(replan["arguments"]["ops"][0]["expected_version"], "v:2");
+    assert_eq!(
+        replan["arguments"]["ops"][0]["set"]["serial"],
+        "<sensitive>"
+    );
+    assert!(
+        !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
+        "{text}"
+    );
+}
+
+#[test]
+fn brief_without_since_shows_the_first_event_of_a_single_item_ledger() {
+    let c = core();
+    let (p, _, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"create","kind":"asset","fields":{"name":"gen"}}]}),
+    );
+    call(
+        &c,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-sens-2001"}),
+    );
+    let (sc, err, text) = call(&c, "brief", json!({}));
+    assert!(!err, "{text}");
+    assert_eq!(sc["changes"]["total"], 1, "{sc}");
+    assert_eq!(sc["changes"]["recent"].as_array().unwrap().len(), 1);
+    assert_eq!(sc["changes"]["recent"][0]["seq"], 0);
+}

@@ -427,15 +427,17 @@ where
                 .take(limit).map(|it| json!({"id": id_str(self, v, it.id), "v": vtok(it.version), "title": title_of(it)})).collect();
             // changes since the marker
             let marker = v.last_seq;
-            let floor = since.unwrap_or_else(|| marker.saturating_sub(40));
+            // inclusive lower bound: seq 0 is a real event, so a young ledger shows it
+            let lo = since.map_or_else(|| marker.saturating_sub(39), |s| s.saturating_add(1));
+            let floor = lo.saturating_sub(1);
             let mut ch: Vec<(u64, Value)> = Vec::new();
             for it in v.items.values() {
-                for h in it.history.iter().filter(|h| h.seq > floor) {
+                for h in it.history.iter().filter(|h| h.seq >= lo) {
                     ch.push((h.seq, self.hist_json_pub(v, it.id, h)));
                 }
             }
             for list in v.comments.values() {
-                for c in list.iter().filter(|c| c.seq > floor) {
+                for c in list.iter().filter(|c| c.seq >= lo) {
                     ch.push((c.seq, json!({"seq": c.seq, "op": "comment", "agent": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "id": id_str(self, v, c.item), "body": c.body.chars().take(120).collect::<String>()})));
                 }
             }
