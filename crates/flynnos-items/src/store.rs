@@ -31,8 +31,9 @@ use crate::schema::{Problem, Schema};
 use disc::{Ctx, Draft, LABEL_AI_GUESS, State, Store};
 use disc_sha256::Sha256Digest;
 use serde_json::Value;
+use std::any::TypeId;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use trail::{Entry, Registry};
 
 pub trait Clock: Send + Sync {
@@ -266,9 +267,37 @@ pub struct ItemStore;
 
 /// The type a caller of [`ItemStore::open`] must hand over: the kernel's key,
 /// `flynnos_tron::KernelKey`, which only `flynnos-tron` can construct (its
-/// field is private). No other type is accepted, so no crate but the kernel
-/// can make a writer (outside tests, see `test-writer`).
+/// field is private).
+///
+/// This check is defense in depth, not a seal: a type name is only a string,
+/// and another crate whose library is also named `flynnos_tron` could define
+/// a type with the same name. So the first key type accepted is also pinned
+/// by its `TypeId`, and any other type is refused for the rest of the
+/// process. The real guarantee that only the kernel writes is the
+/// `one_writer` source scan (no crate outside the kernel names a write path,
+/// a test door, a build script, `include!`, or a crate or binary called
+/// `flynnos_tron`) together with the data-dir lock (one kernel per ledger).
 pub const KERNEL_KEY: &str = "flynnos_tron::KernelKey";
+
+/// The `TypeId` of the first key [`ItemStore::open`] accepted.
+static KERNEL_KEY_TYPE: OnceLock<TypeId> = OnceLock::new();
+
+/// Accept `K` only if its type name is `want` and it is the same type as the
+/// first key accepted through `seen`.
+fn key_gate<K: 'static>(want: &str, seen: &OnceLock<TypeId>) -> Result<(), String> {
+    let name = std::any::type_name::<K>();
+    if name != want {
+        return Err(format!(
+            "only the kernel (flynnos-tron) opens an item store for writing; {name} is not its key"
+        ));
+    }
+    if *seen.get_or_init(TypeId::of::<K>) != TypeId::of::<K>() {
+        return Err(format!(
+            "only the kernel (flynnos-tron) opens an item store for writing; {name} is not the key first accepted in this process"
+        ));
+    }
+    Ok(())
+}
 
 impl ItemStore {
     /// Open over `store`, replaying whatever it holds, and split it into its
@@ -286,12 +315,7 @@ impl ItemStore {
     where
         S::Error: std::fmt::Debug,
     {
-        if std::any::type_name::<K>() != KERNEL_KEY {
-            return Err(format!(
-                "only the kernel (flynnos-tron) opens an item store for writing; {} is not its key",
-                std::any::type_name::<K>()
-            ));
-        }
+        key_gate::<K>(KERNEL_KEY, &KERNEL_KEY_TYPE)?;
         drop(key);
         Self::split(store, schema, clock, rng)
     }
@@ -1653,5 +1677,27 @@ fn drift_conflict(view: &View, id: u64, expected: u32, current: u32) -> Conflict
         changed_by,
         changed,
         wanted: vec![],
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::{OnceLock, TypeId, key_gate};
+
+    struct First;
+    struct Second;
+
+    #[test]
+    fn the_first_accepted_key_type_is_pinned() {
+        let seen = OnceLock::<TypeId>::new();
+        let first = std::any::type_name::<First>();
+        let second = std::any::type_name::<Second>();
+        // a wrong name is refused before anything is pinned
+        assert!(key_gate::<Second>(first, &seen).is_err());
+        assert!(seen.get().is_none());
+        assert!(key_gate::<First>(first, &seen).is_ok());
+        assert!(key_gate::<First>(first, &seen).is_ok());
+        // another type is refused afterwards even when its name passes
+        assert!(key_gate::<Second>(second, &seen).is_err());
     }
 }

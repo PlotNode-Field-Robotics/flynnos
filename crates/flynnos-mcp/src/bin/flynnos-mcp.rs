@@ -79,12 +79,7 @@ fn lock_ledger(path: &std::path::Path) -> std::fs::File {
 /// this server and a running flynnosd can never both start a kernel on one
 /// ledger. Refused while flynnosd (or another server) holds it.
 fn lock_data_dir(path: &std::path::Path) -> Option<flynnos_platform::DataLock> {
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty())?;
-    let is_flynnosd = path.file_name().is_some_and(|n| n == "disc.seg")
-        || dir.join(flynnos_platform::lock::LOCK_FILE).exists();
-    if !is_flynnosd {
-        return None;
-    }
+    let dir = flynnosd_dir(path)?;
     match flynnos_platform::DataLock::acquire(dir) {
         Ok(l) => Some(l),
         Err(e) => die(&format!(
@@ -92,6 +87,19 @@ fn lock_data_dir(path: &std::path::Path) -> Option<flynnos_platform::DataLock> {
             dir.display()
         )),
     }
+}
+
+/// The flynnosd data dir `path` lives in, if it is a flynnosd store. A bare
+/// file name (`--data disc.seg`) has an empty parent: that is the current
+/// directory, so the lock is still taken there.
+fn flynnosd_dir(path: &std::path::Path) -> Option<&std::path::Path> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    let is_flynnosd = path.file_name().is_some_and(|n| n == "disc.seg")
+        || dir.join(flynnos_platform::lock::LOCK_FILE).exists();
+    is_flynnosd.then_some(dir)
 }
 
 /// The bearer token from the environment, checked against the bind address.
@@ -222,7 +230,7 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::lock_path;
+    use super::{flynnosd_dir, lock_path};
     use std::path::Path;
 
     #[test]
@@ -232,5 +240,26 @@ mod tests {
         // A ledger that ends in .lock must not get its own file as the lock.
         assert_eq!(lock_path(Path::new("x.lock")), Path::new("x.lock.lock"));
         assert_ne!(lock_path(Path::new("x.lock")), Path::new("x.lock"));
+    }
+
+    #[test]
+    fn a_bare_disc_seg_takes_the_lock_in_the_current_dir() {
+        assert_eq!(flynnosd_dir(Path::new("disc.seg")), Some(Path::new(".")));
+        assert_eq!(flynnosd_dir(Path::new("d/disc.seg")), Some(Path::new("d")));
+        assert_eq!(
+            flynnosd_dir(Path::new("/d/disc.seg")),
+            Some(Path::new("/d"))
+        );
+    }
+
+    #[test]
+    fn any_ledger_in_a_flynnosd_dir_takes_the_lock() {
+        let dir = std::env::temp_dir().join(format!("flynnos-mcp-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("items.db");
+        assert_eq!(flynnosd_dir(&other), None);
+        std::fs::write(dir.join(flynnos_platform::lock::LOCK_FILE), b"").unwrap();
+        assert_eq!(flynnosd_dir(&other), Some(dir.as_path()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

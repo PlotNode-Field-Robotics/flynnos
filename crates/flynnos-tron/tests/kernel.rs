@@ -4,7 +4,7 @@
 
 use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
 use flynnos_items::schema::{FieldSpec, FieldType, KindSpec, LinkType, Problem};
-use flynnos_items::store::{CounterRng, ItemStore};
+use flynnos_items::store::{CounterRng, ItemStore, Rng};
 use flynnos_items::{ManualClock, Schema, TestSchema};
 use flynnos_tron::{
     Done, OpCtx, OpSpec, OwnerProof, OwnerVerifier, Plugin, Plugins, Principal, Role, RulePack,
@@ -505,4 +505,33 @@ fn only_the_kernel_key_opens_a_store_for_writing() {
         Arc::new(CounterRng::default()),
     );
     assert!(e.is_err());
+}
+
+/// A random source stuck at zero.
+struct Zeros;
+impl Rng for Zeros {
+    fn fill(&self, buf: &mut [u8]) {
+        buf.fill(0);
+    }
+}
+
+#[test]
+fn a_stuck_random_source_refuses_a_plan_instead_of_hanging() {
+    let t = Tron::boot(
+        MemStore::new(),
+        plugins(),
+        TronConfig::default(),
+        Arc::new(ManualClock::new(1_000)),
+        Arc::new(Zeros),
+    )
+    .unwrap();
+    let e = t
+        .plan(
+            &Principal::mcp("a", "s"),
+            &json!([{"op": "create", "kind": "task", "fields": {"title": "t"}}]),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(e.problems.len(), 1);
+    assert_eq!(e.problems[0].code, "unavailable");
 }

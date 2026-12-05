@@ -16,7 +16,10 @@
 //!   the `conformance` feature (dev-dependencies), since the journal appends
 //!   whatever batch it is handed.
 //! - The writer itself: `ItemStore::open` takes only [`KernelKey`], which
-//!   only this crate can construct.
+//!   only this crate can construct. That check is defense in depth (a type
+//!   name, pinned to the first `TypeId` accepted). The real guarantee that
+//!   only TRON writes is the `one_writer` source scan plus the data-dir lock
+//!   taken by the two places that boot a kernel.
 //! - [`core::decide`] is the decision under the writer lock as a pure
 //!   function, for the K-4 proofs.
 //! - [`plugin`] is registration: kinds, ops and the roles that may call them.
@@ -42,8 +45,9 @@ use flynnos_items::store::{Clock, ItemReader, ItemStore, ItemWriter, Rng, Stamp}
 use std::sync::{Arc, Mutex};
 
 /// The kernel's key: the only type [`ItemStore::open`] accepts. Its field is
-/// private, so only this crate can make one, and so only TRON can make an
-/// item store's writer.
+/// private, so only this crate can make one. A guard, not a seal: the
+/// `one_writer` scan and the data-dir lock are what keep TRON the only
+/// writer.
 pub struct KernelKey(());
 
 /// Writes the export archive (kernel spec §4.2). K-1 stubs the online path

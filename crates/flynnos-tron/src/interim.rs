@@ -35,6 +35,10 @@ pub const PLAN_TTL_MS: i64 = 600_000;
 /// The longest `reason` an op may carry.
 pub const MAX_REASON_CHARS: usize = 500;
 
+/// How many random draws [`Tron::plan`] makes for a fresh plan number before
+/// it refuses with `unavailable`.
+pub const PLAN_NUMBER_TRIES: usize = 64;
+
 pub(crate) struct PlanRec {
     /// The whole principal the plan was made for; apply needs the same one.
     who: Principal,
@@ -244,16 +248,25 @@ where
     }
 
     /// A fresh plan number: random (48 bits, never 0), so a plan id cannot be
-    /// guessed from another, and never one in use or already applied.
-    fn plan_number(&self, im: &Interim) -> u64 {
-        loop {
+    /// guessed from another, and never one in use or already applied. Gives
+    /// up after [`PLAN_NUMBER_TRIES`] draws (a stuck or broken random source)
+    /// instead of looping forever under the kernel's lock.
+    fn plan_number(&self, im: &Interim) -> Result<u64, Refused> {
+        for _ in 0..PLAN_NUMBER_TRIES {
             let mut raw = [0u8; 6];
             self.rng.fill(&mut raw);
             let n = raw.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b));
             if n != 0 && !im.plans.contains_key(&n) && !im.applied.contains_key(&n) {
-                return n;
+                return Ok(n);
             }
         }
+        Err(Refused::one(Problem::new(
+            "",
+            "unavailable",
+            format!(
+                "no fresh plan number after {PLAN_NUMBER_TRIES} draws; the random source looks stuck"
+            ),
+        )))
     }
 
     /// One comment, one batch. Comments are append-only: never locked, never
@@ -431,7 +444,7 @@ where
         let now = self.reader.now_ms();
         let mut im = self.im();
         im.prune(now);
-        let n = self.plan_number(&im);
+        let n = self.plan_number(&im)?;
         im.plans.insert(
             n,
             PlanRec {
