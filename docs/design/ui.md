@@ -1,13 +1,15 @@
 # FlynnOS UI: design (v0, living document)
 
-Status: **draft, batch 1.** This draft sets the direction from Joshua's first batch of UI thoughts (everything-app `docs/source/2026-12-05-ui-1.md`). More concrete wants are coming, and nothing is final until he agrees to a prototype.
+Status: **main view designed and approved (F-018), build started** (issues #88 to #95). All other UI stays on hold until it is designed. The rest of this document is the earlier direction (batch 1, Flynn's words in everything-app `docs/source/2026-12-05-ui-1.md`) and is not final until he agrees to each piece.
+
+Names (F-019): see `docs/design/names/names-of-the-grid.pdf`. GRID (`gridd`, replaces `flynnosd`), TRON, DISC, TRAIL, CLU (was SARK/LASER), SENTRY (was USER RIGHTS), FLYNN KEY, I/O TOWER, RECOGNIZER, PORTAL (the shells), LIGHTCYCLE, DEREZ, OUTLANDS, ARCADE and GEM. The owner is "Flynn".
 
 Research behind it:
 - `docs/research/ui-architecture.md`: core and shells, Rust UI, images in a terminal, keyboard patterns.
 - `docs/research/ui-look.md`: plotnode.io tokens, three visual directions, themes as modules.
 - `docs/research/man-pages-2027.md`: the GEM docs system.
 
-## 1. What Joshua asked for
+## 1. What Flynn asked for
 
 - **Minimal:** everything on screen earns its space.
 - **Modular, Arch-style:** add only what you want; the core systems are the only required parts.
@@ -27,13 +29,13 @@ Research behind it:
 ## 2. Layers
 
 ```
-L4 shells    Mac window (first) · terminal over SSH · LAN web · iPhone (later)
-L3 lenses    tickets · assets · projects · knowledge · S.A.W. · GEM · themes   ← modules, install what you want
-L2 ui-core   flynnos-ui-core: pure Rust, no I/O
-             layout tree · view-model nodes (small fixed set) · ONE actions registry
-             keymaps as data · data requests · focus/hints · theme roles · text size
-L1 flynnosd  the API + MCP; the UI is just another client of TRON, like Claude
-L0 kernel    TRON · DISC
+L4 PORTAL     shells: Mac window (first) · terminal over SSH · LAN web · iPhone (later)
+L3 lenses     tickets · assets · projects · knowledge · S.A.W. · GEM · themes   ← modules, install what you want
+L2 ui-core     flynnos-ui-core: pure Rust, no I/O
+              layout tree · view-model nodes (small fixed set) · ONE actions registry
+              keymaps as data · data requests · focus/hints · theme roles · text size
+L1 GRID       gridd: the API + MCP; the UI is just another client of TRON, like Claude
+L0 kernel     TRON · DISC (CLU rules and SENTRY rights run inside TRON)
 ```
 
 - **The core describes, the shells draw.**
@@ -150,7 +152,7 @@ GEM stands for Guide, Examples, Manual. There is no `man` alias.
   - no item may be missing a page;
   - generated parts must match the code;
   - examples run against a test ledger;
-  - the MCP tool descriptions are generated from the pages, so Claude and Joshua read the same truth.
+  - the MCP tool descriptions are generated from the pages, so Claude and Flynn read the same truth.
 - **In the UI:**
   - `?` shows the keys you can press now;
   - `??` opens this screen's page;
@@ -162,23 +164,29 @@ GEM stands for Guide, Examples, Manual. There is no `man` alias.
   - an optional layer has Claude retell it in plain words, citing its sources.
 - **Packs:** each plugin ships its own GEM pack, so installing a plugin adds its pages and removing it takes them away.
 
-## 6a. Index lens and one config file
-Owner's words (2026-12-05):
-- "the default layout that we drop into should have I think an index as a Lens of what other Lenses to open or interact with"
-- "a config file that works like NixOS, where a single file defines the entire environment ... including the default view that we land on when we log in from wherever."
+## 6a. Main view (approved)
+Approved in F-018; Flynn's words in everything-app `docs/source/2026-12-05-ui-2.md`. Mockups: `docs/design/mockups/main-view-r1/`.
+- **Four panels:** System · ARCADE, Claude · Live (LIGHTCYCLE), Tickets, Logs.
+- **Load screen** on start.
+- **Full-screen LIGHTCYCLE on `m`** (Circuit plus Flight recorder).
+- **Pop-up terminal on ⌘`**: a PORTAL shell on ARCADE (the `arcade` toolkit, `--json` and `--dry-run`, same commands as MCP tools).
+- **Logs** (I/O TOWER feed) show info and above by default.
+- **Tickets:** "waiting on Flynn" comes first, in amber.
+- **Widgets are off by default.**
 
-Config file decisions: see F-017 (to be added). Landing view: not designed yet.
+Still open: the index lens and the landing view. One config file, `flynnos.toml`: see F-017.
 
-## 7. Build order (UI): ON HOLD
-UI building is paused by Joshua (2026-12-05 13:46) until the UI design discussion is done. The packages below are the plan, not active work.
+## 7. Build order (UI)
+The main view is being built (F-018): U-0 and U-1 are superseded by **M-5, UI core and Mac window skeleton (#92)**, with M-1 system stats (#88), M-2 log feed (#89), M-3 LIGHTCYCLE feed (#90), M-4 arcade toolkit (#91), M-6 main view lenses (#93), M-7 pop-up terminal (#94) and M-8 snapshot tests (#95). Everything below stays on hold until designed.
 
-1. **U-0, the UI core:** `flynnos-ui-core` with layout, view-model nodes, the actions registry and keymaps, theme roles and text size. Includes a timeboxed spike on `crux_core`.
-2. **U-1, Mac shell prototype:** one lens, the ticket list and detail.
-   - Prove `f` hints, the `:` palette, which-key, opening an image and a PDF page inline, text size, and the Field Kit theme.
-   - Run the same lens in Ghostty over SSH and in a browser.
-3. **U-2, theme modules:** the three directions plus importers and the contrast check.
-4. **U-3, GEM:** the page format and generator, the CI check, the MCP resources, and the `?`/`K` pager.
-5. **Later:** the LAN web view, which needs sign-in first (F-007, F-015); then iPhone quick capture.
+1. **U-2, theme modules:** the three directions plus importers and the contrast check.
+2. **U-3, GEM:** the page format and generator, the CI check, the MCP resources, and the `?`/`K` pager.
+3. **Later:** the LAN web view, which needs sign-in first (F-007, F-015); then iPhone quick capture.
 
-## 8. Open questions for Joshua
-See the reply for the yes/no round. More will follow as he adds concrete wants.
+## 8. Next designs
+1. **Tickets view (in design now).** Flynn's wants are in everything-app `docs/source/2026-12-05-ui-3.md`: status lanes (idea, todo, in progress, done, blocked, needs Flynn); a list on the left and the full ticket on the right; filters and sorts on all fields; edit any part of a ticket. See `tickets.md`.
+2. **Shared media viewer.** One system-wide viewer for PDFs, images, HTML, occasional video and Projects' design-tool files. The knowledge store viewer is its biggest user. To be discussed with Flynn before building.
+3. **Projects.**
+
+## 9. Open questions for Flynn
+More will follow as he adds concrete wants.
