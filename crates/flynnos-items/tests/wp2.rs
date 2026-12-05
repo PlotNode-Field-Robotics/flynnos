@@ -8,7 +8,9 @@ use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
 use flynnos_items::model::View;
 use flynnos_items::schema::{FieldSpec, FieldType, KindSpec, LinkType};
 use flynnos_items::store::CounterRng;
-use flynnos_items::{Actor, ItemStore, ManualClock, Refused, Registry, Schema, TestSchema};
+use flynnos_items::{
+    Actor, ItemStore, ItemWriter, ManualClock, Refused, Registry, Schema, Stamp, TestSchema,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -72,17 +74,18 @@ fn registry() -> Arc<Registry> {
     Arc::new(r)
 }
 
-fn mem() -> ItemStore<MemStore> {
-    ItemStore::open(
+fn mem() -> ItemWriter<MemStore> {
+    ItemStore::open_for_tests(
         MemStore::new(),
         registry(),
         Arc::new(ManualClock::new(1_000_000)),
         Arc::new(CounterRng::default()),
     )
     .unwrap()
+    .1
 }
 
-fn run<S: disc::Store>(s: &ItemStore<S>, ops: Value) -> flynnos_items::store::Committed
+fn run<S: disc::Store>(s: &ItemWriter<S>, ops: Value) -> flynnos_items::store::Committed
 where
     S::Error: std::fmt::Debug,
 {
@@ -90,10 +93,11 @@ where
     let p = s
         .plan(&a, None, &ops)
         .unwrap_or_else(|e| panic!("plan refused: {:?}", e.problems));
-    s.commit(&a, None, &p, json!({})).expect("commit")
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({}))
+        .expect("commit")
 }
 
-fn refused<S: disc::Store>(s: &ItemStore<S>, ops: Value) -> Refused
+fn refused<S: disc::Store>(s: &ItemWriter<S>, ops: Value) -> Refused
 where
     S::Error: std::fmt::Debug,
 {
@@ -105,7 +109,7 @@ fn id(s: &str) -> u64 {
     flynnos_items::plan::parse_id(&*registry(), s).unwrap()
 }
 
-fn version<S: disc::Store>(s: &ItemStore<S>, i: &str) -> u32
+fn version<S: disc::Store>(s: &ItemWriter<S>, i: &str) -> u32
 where
     S::Error: std::fmt::Debug,
 {
@@ -113,7 +117,7 @@ where
 }
 
 /// FT-1..FT-4 tickets, AS-1 asset, PJ-1 and PJ-2 projects.
-fn world<S: disc::Store>(s: &ItemStore<S>)
+fn world<S: disc::Store>(s: &ItemWriter<S>)
 where
     S::Error: std::fmt::Debug,
 {
@@ -222,7 +226,9 @@ fn a_loop_through_a_create_and_a_stale_plan_are_refused_too() {
         &s,
         json!([{"op":"link","from":"FT-2","type":"blocks","to":"FT-1"}]),
     );
-    let f = s.commit(&a, None, &plan_a, Value::Null).unwrap_err();
+    let f = s
+        .commit(&a, &Stamp::AI_GUESS, None, &plan_a, Value::Null)
+        .unwrap_err();
     assert!(f.problems.iter().any(|p| p.code == "cycle"), "{f:?}");
     s.read(|v, _| assert_eq!(v.links.live().count(), 1));
 }
@@ -235,13 +241,14 @@ fn a_backlink_appears_with_no_second_write_and_survives_rebuild_from_empty() {
     let _ = std::fs::remove_file(&path);
     let open = || {
         let fs = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
-        ItemStore::open(
+        ItemStore::open_for_tests(
             fs,
             registry(),
             Arc::new(ManualClock::new(5)),
             Arc::new(CounterRng::default()),
         )
         .unwrap()
+        .1
     };
     let s = open();
     world(&s);
@@ -306,7 +313,8 @@ fn voiding_an_item_lists_its_links_as_dangling_until_unlinked() {
     // the plan says what will dangle
     let row = p.preview.iter().find(|r| r["op"] == "void").unwrap();
     assert_eq!(row["dangling"].as_array().unwrap().len(), 2);
-    s.commit(&a, None, &p, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     s.read(|v, _| {
         let d = v.dangling();
         assert_eq!(d.iter().map(|d| d.no).collect::<Vec<_>>(), [1, 2]);
@@ -585,13 +593,14 @@ fn old_item_links_migrate_through_the_trail_upcaster() {
     };
     disc::append_in_place(&mut state, &drafts, &ctx, &Sha256Digest).unwrap();
     disc::persist_new(&mut store, &state).unwrap();
-    let s = ItemStore::open(
+    let s = ItemStore::open_for_tests(
         store,
         Arc::new(TestSchema::default()),
         Arc::new(ManualClock::new(9)),
         Arc::new(CounterRng::default()),
     )
-    .unwrap();
+    .unwrap()
+    .1;
     s.read(|v, _| {
         // every old link is a record, numbered in ledger order
         let all: Vec<(u64, String, String, String, bool)> = v
@@ -633,7 +642,9 @@ fn old_item_links_migrate_through_the_trail_upcaster() {
             &json!([{"op":"link","from":"FT-3","type":"relates","to":"FT-2"}]),
         )
         .unwrap();
-    let c = s.commit(&a, None, &p, Value::Null).unwrap();
+    let c = s
+        .commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     assert_eq!(flynnos_items::ids::display(c.links[0]), "LK-4");
     s.read(|v, _| assert_eq!(v.items[&3].version, 1));
     // the upcaster names the far end by its id text and leaves the rest alone
@@ -714,13 +725,14 @@ fn an_old_ledger_that_repeats_a_link_replays_with_the_index_and_the_item_agreein
     };
     disc::append_in_place(&mut state, &drafts, &ctx, &Sha256Digest).unwrap();
     disc::persist_new(&mut store, &state).unwrap();
-    let s = ItemStore::open(
+    let s = ItemStore::open_for_tests(
         store,
         Arc::new(TestSchema::default()),
         Arc::new(ManualClock::new(9)),
         Arc::new(CounterRng::default()),
     )
-    .unwrap();
+    .unwrap()
+    .1;
     s.read(|v, _| {
         // the blocks link was added twice and removed once: it is gone, in the
         // index and on the item, and nothing is left in the inbound set

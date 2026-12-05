@@ -12,7 +12,13 @@ disc = { path = "../disc" }
 disc-sha256 = { path = "../disc-sha256" }
 disc-store-file = { path = "../disc-store-file" }
 flynnos-platform = { path = "../flynnos-platform" }
+# The kernel: flynnosd opens the store through it and never writes itself.
+flynnos-items = { path = "../flynnos-items" }
+flynnos-tron = { path = "../flynnos-tron" }
 # Config file parser. Parsed into a generic table (no serde derive, no proc macros).
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
 [dev-dependencies]
+serde_json = "1"
+# The integration tests fill a ledger with item records before the daemon starts.
+flynnos-items = { path = "../flynnos-items", features = ["test-writer"] }

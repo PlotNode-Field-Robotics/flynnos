@@ -18,23 +18,22 @@
 //! Holds are the engine's job (the journal compares fences inside the commit),
 //! so the planner's own claim gate is off for these steps.
 
-use crate::batch::{Batches, NotBatched};
-use crate::{actor_of, ms, version_of};
+use super::{actor_of, ms, version_of};
+use flynnos_items::Schema;
 use flynnos_items::model::{Closed, ItemState, Link, View};
 use flynnos_items::plan::{
     NewItem, Overlay, SrcOp, Stepped, Tgt, fmt_id, fmt_id_kind, parse_id, parse_ops, plan_overlay,
 };
 use flynnos_items::rec::WriteRec;
 use flynnos_items::schema::{Problem as ItemProblem, Warning};
-use flynnos_items::{ItemStore, Schema};
+use flynnos_items::store::ItemReader;
 use mws_engine::domain::{
-    Check, Ctx, Domain, Prepared, Problem, Resolved, Staged, StagedState, Vocabulary,
+    BatchCheck, Check, Ctx, Domain, Prepared, Problem, Resolved, Staged, StagedState, Vocabulary,
 };
 use mws_engine::step::{Step, is_handle};
 use mws_engine::version::Version;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 /// The vocabulary's id; the part after the slash is bumped when a step kind
 /// or argument changes.
@@ -55,33 +54,17 @@ pub struct ItemsMws<S: disc::Store>
 where
     S::Error: std::fmt::Debug,
 {
-    store: Arc<ItemStore<S>>,
-    /// Per writer: how many steps of the batch being prepared are done, and
-    /// their records (see `prepare`).
-    batches: Arc<Batches>,
+    store: ItemReader<S>,
 }
 
 impl<S: disc::Store> ItemsMws<S>
 where
     S::Error: std::fmt::Debug,
 {
-    /// The domain over `store`.
-    pub fn new(store: Arc<ItemStore<S>>) -> Self {
-        Self {
-            store,
-            batches: Arc::new(Batches::default()),
-        }
-    }
-
-    /// The table of batches in preparation, shared with the journal.
-    pub fn batches(&self) -> Arc<Batches> {
-        self.batches.clone()
-    }
-
-    /// A journal over the same store that checks its commits against this
-    /// domain's prepared batches.
-    pub fn journal(&self) -> crate::DiscJournal<S> {
-        crate::DiscJournal::new(self.store.clone(), self.batches.clone())
+    /// The domain over `store`. It only reads: effects are written by the
+    /// journal.
+    pub fn new(store: ItemReader<S>) -> Self {
+        Self { store }
     }
 
     fn schema(&self) -> &dyn Schema {
@@ -258,12 +241,13 @@ fn snap_json(name: &dyn Fn(u64) -> String, s: &Snap) -> Value {
 
 // ------------------------------------------------------------ step <-> op
 
-fn problem(index: usize, at: &str, code: &str, fix: impl Into<String>) -> Problem {
+fn problem(index: usize, at: &str, code: &str, message: impl Into<String>) -> Problem {
     Problem {
         step: Some(index),
         at: at.to_owned(),
         code: code.to_owned(),
-        fix: fix.into(),
+        message: message.into(),
+        fix: String::new(),
     }
 }
 
@@ -385,10 +369,8 @@ fn problems_of(ps: Vec<ItemProblem>, only: Option<usize>) -> Vec<Problem> {
                 step,
                 at,
                 code: p.code.to_owned(),
-                fix: match p.fix {
-                    Some(f) => format!("{}. {f}", p.message),
-                    None => p.message,
-                },
+                message: p.message,
+                fix: p.fix.unwrap_or_default(),
             }
         })
         .collect()
@@ -568,17 +550,21 @@ where
         })
     }
 
-    fn validate_batch(&self, ctx: &Ctx<'_>, steps: &[Step], _staged: &dyn Staged) -> Vec<Problem> {
+    fn validate_batch(&self, ctx: &Ctx<'_>, steps: &[Step], _staged: &dyn Staged) -> BatchCheck {
+        let refused = |problems| BatchCheck {
+            problems,
+            warnings: Vec::new(),
+        };
         let mut ops = Vec::new();
         for (i, st) in steps.iter().enumerate() {
             match step_to_op(i, st) {
                 Ok(o) => ops.push(o),
-                Err(p) => return vec![p],
+                Err(p) => return refused(vec![p]),
             }
         }
         let parsed = match parse_ops(self.schema(), &Value::Array(ops)) {
             Ok(p) => p,
-            Err(ps) => return problems_of(ps, None),
+            Err(ps) => return refused(problems_of(ps, None)),
         };
         let actor = actor_of(ctx.principal);
         self.store.read(|view, _| {
@@ -590,8 +576,8 @@ where
                 parsed,
                 Overlay::default(),
             ) {
-                Ok(_) => Vec::new(),
-                Err(r) => problems_of(r.problems, None),
+                Ok(_) => BatchCheck::default(),
+                Err(r) => refused(problems_of(r.problems, None)),
             }
         })
     }
@@ -618,34 +604,43 @@ where
 
     fn prepare(
         &self,
-        ctx: &Ctx<'_>,
+        _ctx: &Ctx<'_>,
         step: &Resolved,
+        earlier: &[Prepared],
         _staged: &dyn Staged,
     ) -> Result<Prepared, Problem> {
         let i = step.index;
         let s = &step.step;
         let schema = self.schema();
-        // The records of the earlier steps of this batch, kept per writer.
-        // Prepare does not trust the staged view for them: ids and `before`
-        // values are folded from the records themselves over the live state.
-        let key = (ctx.principal.agent.clone(), ctx.principal.session.clone());
-        let (batch_id, earlier) =
-            self.batches
-                .earlier(&key, i, ctx.now_ms)
-                .map_err(|e| match e {
-                    NotBatched::OutOfOrder => problem(
+        // The records of the earlier steps of this batch, as the engine hands
+        // them back. Prepare does not trust the staged view for them: ids and
+        // `before` values are folded from the records themselves over the
+        // live state. Nothing is kept between calls.
+        if earlier.len() != i {
+            return Err(problem(
+                i,
+                "",
+                "internal_error",
+                format!(
+                    "prepare of step {i} got {} earlier steps; nothing was written",
+                    earlier.len()
+                ),
+            ));
+        }
+        let mut done: Vec<WriteRec> = Vec::new();
+        for (k, p) in earlier.iter().enumerate() {
+            for r in &p.records {
+                done.push(serde_json::from_value(r.clone()).map_err(|e| {
+                    problem(
                         i,
                         "",
                         "internal_error",
-                        "prepare was called out of order for this batch; nothing was written",
-                    ),
-                    NotBatched::Full => problem(
-                        i,
-                        "",
-                        "unavailable",
-                        "too many batches are being prepared; try again shortly",
-                    ),
-                })?;
+                        format!("step {k} prepared a record that is not an item record: {e}"),
+                    )
+                })?);
+            }
+        }
+        let earlier = done;
         let out = self.store.read(|view, _| {
             let name_of = |id: u64| name_after(schema, view, &earlier, id);
             let id_arg = |at: &str, v: Option<&Value>| -> Result<Option<u64>, Problem> {
@@ -833,39 +828,44 @@ where
                     ));
                 }
             }
-            Ok((target_name, before, summary, recs))
+            // The target as this step leaves it, for the staged view.
+            let mut all = earlier.clone();
+            all.extend(recs.iter().cloned());
+            let tid = flynnos_items::plan::parse_id(schema, &target_name).ok();
+            let after = tid.and_then(|id| {
+                let name_all = |x: u64| name_after(schema, view, &all, x);
+                snap_after(view, &all, id).map(|sn| snap_json(&name_all, &sn))
+            });
+            Ok((target_name, before, after, summary, recs))
         });
-        let (target_name, before, summary, recs) = out?;
+        let (target_name, before, after, summary, recs) = out?;
         let records = recs
             .iter()
             .map(|r| serde_json::to_value(r).expect("records serialize"))
             .collect();
-        self.batches
-            .done(&key, batch_id, i, &recs, ctx.now_ms)
-            .map_err(|_| {
-                problem(
-                    i,
-                    "",
-                    "conflict",
-                    "another batch of this writer was prepared meanwhile; prepare again",
-                )
-            })?;
         Ok(Prepared {
             target: Some(target_name),
             before,
+            after,
             version: None,
             records,
             summary,
         })
     }
 
-    fn inverse(&self, step: &Step, before: Option<&Value>) -> Option<Step> {
+    fn inverse(
+        &self,
+        step: &Step,
+        before: Option<&Value>,
+        after_version: Option<&Version>,
+    ) -> Option<Step> {
         let target = step.target.clone().filter(|t| !is_handle(t))?;
         let mk = |kind: &str, args: Map<String, Value>| Step {
             kind: kind.to_owned(),
             target: Some(target.clone()),
             args,
-            if_version: None,
+            // the reverse applies only over what this step left behind
+            if_version: after_version.cloned(),
             bind: None,
             fences: BTreeMap::new(),
             for_each: None,

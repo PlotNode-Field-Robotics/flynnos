@@ -190,3 +190,18 @@ fn host_and_origin_are_refused_when_not_listed() {
     assert_eq!(post(&s, &[("Origin", "http://localhost:3000")]), 403);
     assert_ne!(post(&s, &[("Origin", "https://app.example")]), 403);
 }
+
+#[test]
+fn a_ledger_in_a_running_flynnosd_data_dir_is_refused() {
+    let dir = std::env::temp_dir().join(format!("flynnos-mcp-datadir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // flynnosd holds its data-dir lock
+    let held = flynnos_platform::DataLock::acquire(&dir).unwrap();
+    let ledger = dir.join("disc.seg");
+    let (code, err) = refused(&["--data", ledger.to_str().unwrap(), "--agent", "a"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("flynnosd data dir"), "{err}");
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}

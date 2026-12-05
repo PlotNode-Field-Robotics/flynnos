@@ -6,7 +6,9 @@ use disc_sha256::Sha256Digest;
 use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
 use flynnos_items::schema::{FieldSpec, FieldType, KindSpec, LinkType};
 use flynnos_items::store::CounterRng;
-use flynnos_items::{Actor, ItemStore, ManualClock, Registry, Schema, TestSchema};
+use flynnos_items::{
+    Actor, ItemStore, ItemWriter, ManualClock, Registry, Schema, Stamp, TestSchema,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -181,35 +183,37 @@ fn registry() -> Arc<Registry> {
     Arc::new(r)
 }
 
-fn mem() -> ItemStore<MemStore> {
-    ItemStore::open(
+fn mem() -> ItemWriter<MemStore> {
+    ItemStore::open_for_tests(
         MemStore::new(),
         registry(),
         Arc::new(ManualClock::new(1_000_000)),
         Arc::new(CounterRng::default()),
     )
     .unwrap()
+    .1
 }
 
-fn run(s: &ItemStore<MemStore>, who: &str, ops: Value) -> flynnos_items::store::Committed {
+fn run(s: &ItemWriter<MemStore>, who: &str, ops: Value) -> flynnos_items::store::Committed {
     let a = actor(who);
     let p = s
         .plan(&a, None, &ops)
         .unwrap_or_else(|e| panic!("plan refused: {:?}", e.problems));
-    s.commit(&a, None, &p, json!({})).expect("commit")
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({}))
+        .expect("commit")
 }
 
-fn version(s: &ItemStore<MemStore>, id: &str) -> u32 {
+fn version(s: &ItemWriter<MemStore>, id: &str) -> u32 {
     let n = flynnos_items::plan::parse_id(&*registry(), id).unwrap();
     s.read(|v, _| v.items[&n].version)
 }
 
-fn fields(s: &ItemStore<MemStore>, id: &str) -> serde_json::Map<String, Value> {
+fn fields(s: &ItemWriter<MemStore>, id: &str) -> serde_json::Map<String, Value> {
     let n = flynnos_items::plan::parse_id(&*registry(), id).unwrap();
     s.read(|v, _| v.items[&n].fields.clone())
 }
 
-fn kind(s: &ItemStore<MemStore>, id: &str) -> String {
+fn kind(s: &ItemWriter<MemStore>, id: &str) -> String {
     let n = flynnos_items::plan::parse_id(&*registry(), id).unwrap();
     s.read(|v, _| v.items[&n].kind.clone())
 }
@@ -252,21 +256,23 @@ fn numbers_are_never_reused_even_after_void_and_a_replay() {
     let _ = std::fs::remove_file(&path);
     let open = || {
         let fs = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
-        ItemStore::open(
+        ItemStore::open_for_tests(
             fs,
             registry(),
             Arc::new(ManualClock::new(5)),
             Arc::new(CounterRng::default()),
         )
         .unwrap()
+        .1
     };
     let a = actor("a");
     let s = open();
-    let go = |s: &ItemStore<FileStore>, ops: Value| {
+    let go = |s: &ItemWriter<FileStore>, ops: Value| {
         let p = s
             .plan(&a, None, &ops)
             .unwrap_or_else(|e| panic!("{:?}", e.problems));
-        s.commit(&a, None, &p, Value::Null).unwrap()
+        s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+            .unwrap()
     };
     go(
         &s,
@@ -299,7 +305,8 @@ fn numbers_are_never_reused_even_after_void_and_a_replay() {
             &json!([{"op":"update","id":"FT-2","expected_version":"v:1","set":{"status":"doing"}}]),
         )
         .unwrap();
-    s.commit(&a, None, &p, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -379,7 +386,9 @@ fn a_where_close_over_three_items_conflicts_if_one_changed_between_plan_and_appl
         "b",
         json!([{"op":"update","id":"FT-2","expected_version":"v:1","set":{"body":"hi"}}]),
     );
-    let e = s.commit(&a, None, &plan, Value::Null).unwrap_err();
+    let e = s
+        .commit(&a, &Stamp::AI_GUESS, None, &plan, Value::Null)
+        .unwrap_err();
     assert_eq!(e.code, "conflict");
     // nothing was closed
     assert!(s.read(|v, _| v.items.values().all(|i| i.closed.is_none())));
@@ -391,7 +400,8 @@ fn a_where_close_over_three_items_conflicts_if_one_changed_between_plan_and_appl
             &json!([{"op":"close","where":{"filter":{"status":"todo"}}}]),
         )
         .unwrap();
-    s.commit(&a, None, &plan, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &plan, Value::Null)
+        .unwrap();
     assert_eq!(
         s.read(|v, _| v.items.values().filter(|i| i.closed.is_some()).count()),
         3
@@ -523,7 +533,7 @@ fn a_tag_by_b_does_not_conflict_a_status_update_but_a_status_change_does() {
         .expect("tag since v:1 must not conflict");
     // and another tag between plan and apply still does not disturb the apply
     run(&s, "b", json!([{"op":"tag","id":"FT-1","tags":["urgent"]}]));
-    s.commit(&a, None, &plan, Value::Null)
+    s.commit(&a, &Stamp::AI_GUESS, None, &plan, Value::Null)
         .expect("apply after a later tag");
     let f = fields(&s, "FT-1");
     assert_eq!(f["status"], "doing");
@@ -690,7 +700,8 @@ fn a_kind_change_moves_unknown_fields_to_extra_and_the_preview_says_so() {
     );
     // task `doing` is not a bug status: the new kind's first one
     assert_eq!(row["status"], json!({"from":"doing","to":"new"}));
-    s.commit(&a, None, &p, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     assert_eq!(kind(&s, "FT-1"), "bug");
     let f = fields(&s, "FT-1");
     assert_eq!(
@@ -727,7 +738,8 @@ fn a_kind_change_moves_unknown_fields_to_extra_and_the_preview_says_so() {
         p.preview[0]["restored_from_extra"],
         json!(["body", "estimate"])
     );
-    s.commit(&a, None, &p, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     let f = fields(&s, "FT-1");
     assert_eq!(
         (f["estimate"].clone(), f["body"].clone()),
@@ -909,7 +921,7 @@ fn registry_refuses_what_would_corrupt_numbering() {
             &[]
         }
     }
-    let e = ItemStore::open(
+    let e = ItemStore::open_for_tests(
         MemStore::new(),
         Arc::new(Bad(vec![k("z", "lower")])),
         Arc::new(ManualClock::new(1)),
@@ -989,13 +1001,14 @@ fn old_e_and_t_ledgers_replay_as_ft_items_and_old_ids_still_parse() {
     disc::append_in_place(&mut state, &drafts, &ctx, &Sha256Digest).unwrap();
     disc::persist_new(&mut store, &state).unwrap();
 
-    let s = ItemStore::open(
+    let s = ItemStore::open_for_tests(
         store,
         Arc::new(TestSchema::default()),
         Arc::new(ManualClock::new(9)),
         Arc::new(CounterRng::default()),
     )
-    .unwrap();
+    .unwrap()
+    .1;
     assert_eq!(ids_of(&s), ["FT-1", "FT-2"]);
     // old E-1 / T-2 still name the items on input
     let a = actor("a");
@@ -1006,7 +1019,8 @@ fn old_e_and_t_ledgers_replay_as_ft_items_and_old_ids_still_parse() {
             &json!([{"op":"update","id":"T-2","expected_version":"v:2","set":{"status":"done"}}]),
         )
         .unwrap();
-    s.commit(&a, None, &p, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     // the next item is FT-3: nothing renumbered, nothing reused
     let p = s
         .plan(
@@ -1015,7 +1029,9 @@ fn old_e_and_t_ledgers_replay_as_ft_items_and_old_ids_still_parse() {
             &json!([{"op":"create","kind":"task","fields":{"title":"New","description":"d"}}]),
         )
         .unwrap();
-    let c = s.commit(&a, None, &p, Value::Null).unwrap();
+    let c = s
+        .commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     assert_eq!(flynnos_items::ids::display(c.created[0].0), "FT-3");
     // the upcaster adds the prefix and leaves everything else alone
     let up =
@@ -1027,7 +1043,7 @@ fn old_e_and_t_ledgers_replay_as_ft_items_and_old_ids_still_parse() {
     assert!(flynnos_items::model::upcast_created_v1(b"not json").is_err());
 }
 
-fn ids_of<S: disc::Store>(s: &ItemStore<S>) -> Vec<String>
+fn ids_of<S: disc::Store>(s: &ItemWriter<S>) -> Vec<String>
 where
     S::Error: std::fmt::Debug,
 {
@@ -1064,14 +1080,14 @@ fn sensitive_fields_are_masked_for_mirrors_and_checked_like_their_inner_type() {
     assert_eq!(e.problems[0].code, "invalid_argument");
 }
 
-fn tagged(s: &ItemStore<MemStore>, n: usize, tags: &[&str]) {
+fn tagged(s: &ItemWriter<MemStore>, n: usize, tags: &[&str]) {
     let ops: Vec<Value> = (0..n)
         .map(|i| json!({"op":"create","kind":"task","fields":{"subject":format!("t{i}"),"tags":tags}}))
         .collect();
     run(s, "a", Value::Array(ops));
 }
 
-fn stale_close(s: &ItemStore<MemStore>) -> flynnos_items::Planned {
+fn stale_close(s: &ItemWriter<MemStore>) -> flynnos_items::Planned {
     s.plan(
         &actor("a"),
         None,
@@ -1093,7 +1109,9 @@ fn a_stale_where_does_not_close_an_item_that_stopped_matching() {
         "b",
         json!([{"op":"untag","id":"FT-2","tags":["stale"]}]),
     );
-    let e = s.commit(&a, None, &plan, Value::Null).unwrap_err();
+    let e = s
+        .commit(&a, &Stamp::AI_GUESS, None, &plan, Value::Null)
+        .unwrap_err();
     assert_eq!(e.code, "conflict");
     assert!(
         e.problems
@@ -1103,7 +1121,8 @@ fn a_stale_where_does_not_close_an_item_that_stopped_matching() {
     assert!(s.read(|v, _| v.items.values().all(|i| i.closed.is_none())));
     // planned again from the live state it closes only FT-1
     let plan = stale_close(&s);
-    s.commit(&a, None, &plan, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &plan, Value::Null)
+        .unwrap();
     assert_eq!(
         s.read(|v, _| v.items.values().filter(|i| i.closed.is_some()).count()),
         1
@@ -1117,7 +1136,9 @@ fn a_stale_where_does_not_miss_an_item_that_started_matching() {
     tagged(&s, 1, &[]);
     let plan = stale_close(&s);
     run(&s, "b", json!([{"op":"tag","id":"FT-2","tags":["stale"]}]));
-    let e = s.commit(&actor("a"), None, &plan, Value::Null).unwrap_err();
+    let e = s
+        .commit(&actor("a"), &Stamp::AI_GUESS, None, &plan, Value::Null)
+        .unwrap_err();
     assert_eq!(e.code, "conflict");
     assert!(
         e.problems
@@ -1134,7 +1155,9 @@ fn where_ops_get_no_merge_safe_tolerance() {
     let plan = stale_close(&s);
     // an unrelated tag: the same items still match, but their versions moved
     run(&s, "b", json!([{"op":"tag","id":"FT-1","tags":["other"]}]));
-    let e = s.commit(&actor("a"), None, &plan, Value::Null).unwrap_err();
+    let e = s
+        .commit(&actor("a"), &Stamp::AI_GUESS, None, &plan, Value::Null)
+        .unwrap_err();
     assert_eq!(e.code, "conflict");
     // while a single id with the same stale version is tolerated
     s.plan(
@@ -1180,7 +1203,7 @@ fn a_where_on_other_items_state_is_rechecked_too() {
         "the parent's own version did not move"
     );
     assert_eq!(
-        s.commit(&actor("a"), None, &plan, Value::Null)
+        s.commit(&actor("a"), &Stamp::AI_GUESS, None, &plan, Value::Null)
             .unwrap_err()
             .code,
         "conflict"
@@ -1199,7 +1222,7 @@ fn a_where_on_other_items_state_is_rechecked_too() {
     );
     assert_eq!(version(&s, "FT-2"), 1);
     assert_eq!(
-        s.commit(&actor("a"), None, &plan, Value::Null)
+        s.commit(&actor("a"), &Stamp::AI_GUESS, None, &plan, Value::Null)
             .unwrap_err()
             .code,
         "conflict"
@@ -1211,9 +1234,18 @@ fn a_where_on_other_items_state_is_rechecked_too() {
     let w =
         json!([{"op":"tag","where":{"kinds":["task"],"filter":{"claimed":false}},"tags":["x"]}]);
     let plan = s.plan(&actor("a"), None, &w).unwrap();
-    s.claim(&actor("b"), &[2], 60_000, None, Value::Null)
-        .unwrap();
-    let e = s.commit(&actor("a"), None, &plan, Value::Null).unwrap_err();
+    s.claim(
+        &actor("b"),
+        &Stamp::AI_GUESS,
+        &[2],
+        60_000,
+        None,
+        Value::Null,
+    )
+    .unwrap();
+    let e = s
+        .commit(&actor("a"), &Stamp::AI_GUESS, None, &plan, Value::Null)
+        .unwrap_err();
     assert_eq!(e.code, "conflict");
 }
 
@@ -1237,7 +1269,8 @@ fn sensitive_values_are_masked_in_previews_and_never_filterable() {
             .unwrap()
             .contains("SECRET")
     );
-    s.commit(&a, None, &p, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     let p = s
         .plan(&a, None, &json!([{"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"SECRET-2"}}]))
         .unwrap();
@@ -1296,7 +1329,8 @@ fn a_kind_change_never_moves_a_sensitive_value_into_plain_extra() {
             .unwrap()
             .contains("SECRET")
     );
-    s.commit(&a, None, &p, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     run(
         &s,
         "a",
@@ -1330,7 +1364,8 @@ fn a_kind_change_keeps_the_old_status_in_extra_and_restores_it_on_the_way_back()
         )
         .unwrap();
     assert_eq!(p.preview[0]["status"], json!({"from":"todo","to":"fixing"}));
-    s.commit(&a, None, &p, Value::Null).unwrap();
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
     let f = fields(&s, "FT-1");
     assert_eq!(f["status"], "fixing");
     // what it held in between is kept the same way, so the trip is symmetric
@@ -1364,6 +1399,7 @@ fn commit_checked_refuses_an_id_of_the_wrong_prefix_for_its_kind() {
     };
     let r = s.commit_checked(
         &actor("a"),
+        &Stamp::AI_GUESS,
         1,
         &[rec],
         |_| Ok::<(), ()>(()),

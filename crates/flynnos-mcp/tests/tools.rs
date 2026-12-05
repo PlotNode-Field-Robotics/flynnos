@@ -1,9 +1,10 @@
 use disc_store_file::MemStore;
 use flynnos_items::TestSchema;
 use flynnos_items::model::Actor;
-use flynnos_items::store::{CounterRng, ItemStore, ManualClock};
+use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::{Config, Core, Ident};
 use flynnos_platform::HomeZone;
+use flynnos_tron::{Plugins, Tron, TronConfig};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -18,16 +19,17 @@ fn t_with(read_only: bool) -> T {
 
 fn t_in(read_only: bool, time_zone: HomeZone) -> T {
     let clock = Arc::new(ManualClock::new(10_000_000));
-    let store = ItemStore::open(
+    let tron = Tron::boot(
         MemStore::new(),
-        Arc::new(TestSchema::default()),
+        Plugins::schema_only(Arc::new(TestSchema::default())),
+        TronConfig::default(),
         clock.clone(),
         Arc::new(CounterRng::default()),
     )
     .unwrap();
     T {
         core: Core::new(
-            store,
+            Arc::new(tron),
             Config {
                 read_only,
                 default_actor: None,
@@ -266,15 +268,11 @@ fn idempotent_replay_and_key_reuse() {
     );
     assert_eq!(sc["mws"]["code"], "plan_not_found");
     // the key can be looked up in the ledger by the same agent after a restart-like rebuild
-    let rebuilt = flynnos_mcp::interim::Interim::rebuild(&t.core.store);
-    assert!(matches!(
-        rebuilt.check(
-            "claude",
-            "key-replay-01",
-            &flynnos_items::canon::hash_value(&json!({"op":"apply","plan_id": 0}))
-        ),
-        flynnos_mcp::interim::KeyState::Reused(_) | flynnos_mcp::interim::KeyState::Replay(_)
-    ));
+    assert!(
+        t.core
+            .tron
+            .key_known_after_restart("claude", "key-replay-01")
+    );
 }
 
 #[test]
@@ -689,7 +687,7 @@ fn closed_error_codes_only() {
     for (name, args) in [
         ("get", json!({"ids": ["FT-9"]})),
         ("history", json!({"id": "FT-9"})),
-        ("history", json!({})),
+        ("history", json!({"since": "x"})),
         ("find", json!({"cursor": "x"})),
         ("brief", json!({"since": "x"})),
     ] {
@@ -723,7 +721,7 @@ fn claim_replay_token_and_tokenless_release() {
     );
     assert_eq!(r["data"]["token"], token);
     // restart: the token is only in memory
-    t.core.interim.lock().unwrap().tokens.clear();
+    t.core.tron.forget_memory();
     let r = t.ok(
         "claim",
         json!({"ids": ["FT-1"], "ttl_s": 60, "idempotency_key": "key-claim-nt1"}),
@@ -763,7 +761,10 @@ fn unknown_tool_is_known_to_nobody_and_plans_ignore_the_clock() {
         .unwrap()
         .to_owned();
     let n = |p: &str| p[3..].parse::<u64>().unwrap();
-    assert_eq!(n(&p2), n(&p1) + 1);
+    // plan ids are drawn from the injected random source, not the clock, and
+    // are not sequential (so one cannot be guessed from another)
+    assert_ne!(n(&p2), n(&p1));
+    assert_ne!(n(&p2), n(&p1) + 1);
 }
 
 #[test]

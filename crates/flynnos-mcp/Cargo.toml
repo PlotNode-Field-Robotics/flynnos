@@ -16,6 +16,8 @@ path = "src/bin/flynnos-mcp.rs"
 
 [dependencies]
 flynnos-items = { path = "../flynnos-items" }
+# The kernel: the only writer. Every write tool is a call to it.
+flynnos-tron = { path = "../flynnos-tron" }
 disc = { path = "../disc" }
 disc-store-file = { path = "../disc-store-file" }
 # HomeZone (the home time zone, F-013): one value type, no global state.
@@ -28,3 +30,7 @@ tokio-util = "0.7"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 http = "1"
 
+
+[dev-dependencies]
+# The restart hooks of the kernel's interim engine, for the restart tests.
+flynnos-tron = { path = "../flynnos-tron", features = ["conformance"] }

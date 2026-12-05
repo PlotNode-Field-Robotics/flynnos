@@ -11,6 +11,15 @@
 //!
 //! Writes append in place (`disc::append_in_place`) and persist only the new
 //! tail (`disc::persist_new`): the cost of a write is the size of the batch.
+//!
+//! ## One writer
+//!
+//! [`ItemStore::open`] returns the store split in two, once: an
+//! [`ItemReader`] (cheap to clone: reads, the head, pure planning) and the one
+//! [`ItemWriter`] (not `Clone`; every write method, each taking a [`Stamp`]).
+//! There is no other way to make a writer, and `open` takes the kernel's key,
+//! which only `flynnos-tron` can construct. The kernel keeps the writer;
+//! everything else gets readers.
 
 use crate::canon::{hex, sha256_hex};
 use crate::model::{
@@ -22,8 +31,9 @@ use crate::schema::{Problem, Schema};
 use disc::{Ctx, Draft, LABEL_AI_GUESS, State, Store};
 use disc_sha256::Sha256Digest;
 use serde_json::Value;
+use std::any::TypeId;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use trail::{Entry, Registry};
 
 pub trait Clock: Send + Sync {
@@ -221,11 +231,347 @@ struct Inner<S: Store> {
     poisoned: Option<String>,
 }
 
-pub struct ItemStore<S: Store> {
+/// The store's shared core: the ledger, the read model and the one lock.
+/// Never handed out: reads go through [`ItemReader`], writes through the one
+/// [`ItemWriter`] that [`ItemStore::open`] returns.
+struct Shared<S: Store> {
     inner: Mutex<Inner<S>>,
     schema: Arc<dyn Schema>,
     clock: Arc<dyn Clock>,
     rng: Arc<dyn Rng>,
+}
+
+/// The provenance stamp of a write: the label each record asks for, the
+/// ceiling DISC clamps it to (`min(label, ceiling)`), and the fingerprint of
+/// the rule set that judged the batch, written into the seal. The kernel
+/// decides all three; nothing in this crate does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    /// The label each record of the batch asks for (`disc::LABEL_*`).
+    pub label: u8,
+    /// The highest label the writer may stamp.
+    pub ceiling: u8,
+    /// The rule fingerprint stamped into the seal's `rules` field.
+    pub rules: [u8; 32],
+}
+
+impl Stamp {
+    /// `ai_guess` under an `ai_guess` ceiling, no rule fingerprint: what every
+    /// write was stamped before the kernel decided labels.
+    pub const AI_GUESS: Stamp = Stamp {
+        label: LABEL_AI_GUESS,
+        ceiling: LABEL_AI_GUESS,
+        rules: [0; 32],
+    };
+}
+
+/// Opens a ledger as an item store. A namespace: the store itself is the
+/// pair [`ItemReader`] and [`ItemWriter`] that [`ItemStore::open`] returns.
+pub struct ItemStore;
+
+/// The type a caller of [`ItemStore::open`] must hand over: the kernel's key,
+/// `flynnos_tron::KernelKey`, which only `flynnos-tron` can construct (its
+/// field is private).
+///
+/// This check is defense in depth, not a seal: a type name is only a string,
+/// and another crate whose library is also named `flynnos_tron` could define
+/// a type with the same name. So the first key type accepted is also pinned
+/// by its `TypeId`, and any other type is refused for the rest of the
+/// process. The real guarantee that only the kernel writes is the
+/// `one_writer` source scan (no crate outside the kernel names a write path,
+/// a test door, a build script, `include!`, or a crate or binary called
+/// `flynnos_tron`) together with the data-dir lock (one kernel per ledger).
+pub const KERNEL_KEY: &str = "flynnos_tron::KernelKey";
+
+/// The `TypeId` of the first key [`ItemStore::open`] accepted.
+static KERNEL_KEY_TYPE: OnceLock<TypeId> = OnceLock::new();
+
+/// Accept `K` only if its type name is `want` and it is the same type as the
+/// first key accepted through `seen`.
+fn key_gate<K: 'static>(want: &str, seen: &OnceLock<TypeId>) -> Result<(), String> {
+    let name = std::any::type_name::<K>();
+    if name != want {
+        return Err(format!(
+            "only the kernel (flynnos-tron) opens an item store for writing; {name} is not its key"
+        ));
+    }
+    if *seen.get_or_init(TypeId::of::<K>) != TypeId::of::<K>() {
+        return Err(format!(
+            "only the kernel (flynnos-tron) opens an item store for writing; {name} is not the key first accepted in this process"
+        ));
+    }
+    Ok(())
+}
+
+impl ItemStore {
+    /// Open over `store`, replaying whatever it holds, and split it into its
+    /// readers and its one writer. This is the only constructor of an
+    /// [`ItemWriter`], and only the kernel can call it: `key` must be the
+    /// kernel's key ([`KERNEL_KEY`]).
+    #[allow(clippy::new_ret_no_self)]
+    pub fn open<S: Store, K: 'static>(
+        key: K,
+        store: S,
+        schema: Arc<dyn Schema>,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn Rng>,
+    ) -> Result<(ItemReader<S>, ItemWriter<S>), String>
+    where
+        S::Error: std::fmt::Debug,
+    {
+        key_gate::<K>(KERNEL_KEY, &KERNEL_KEY_TYPE)?;
+        drop(key);
+        Self::split(store, schema, clock, rng)
+    }
+
+    /// [`ItemStore::open`] without the kernel's key, for test code only: the
+    /// `test-writer` feature is enabled by dev-dependencies, never by a
+    /// crate's normal dependencies (`one_writer` checks).
+    #[cfg(feature = "test-writer")]
+    pub fn open_for_tests<S: Store>(
+        store: S,
+        schema: Arc<dyn Schema>,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn Rng>,
+    ) -> Result<(ItemReader<S>, ItemWriter<S>), String>
+    where
+        S::Error: std::fmt::Debug,
+    {
+        Self::split(store, schema, clock, rng)
+    }
+
+    fn split<S: Store>(
+        store: S,
+        schema: Arc<dyn Schema>,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn Rng>,
+    ) -> Result<(ItemReader<S>, ItemWriter<S>), String>
+    where
+        S::Error: std::fmt::Debug,
+    {
+        let shared = Arc::new(Shared::open(store, schema, clock, rng)?);
+        let reader = ItemReader { s: shared.clone() };
+        Ok((reader.clone(), ItemWriter { s: shared, reader }))
+    }
+}
+
+/// The read side of an item store. Cheap to clone; never writes.
+pub struct ItemReader<S: Store> {
+    s: Arc<Shared<S>>,
+}
+
+impl<S: Store> Clone for ItemReader<S> {
+    fn clone(&self) -> Self {
+        ItemReader { s: self.s.clone() }
+    }
+}
+
+impl<S: Store> ItemReader<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    pub fn schema(&self) -> &Arc<dyn Schema> {
+        &self.s.schema
+    }
+
+    pub fn now_ms(&self) -> i64 {
+        self.s.clock.now_ms()
+    }
+
+    /// Run `f` over the current read model and the current time.
+    pub fn read<R>(&self, f: impl FnOnce(&View, i64) -> R) -> R {
+        self.s.read(f)
+    }
+
+    /// The chain head `(seq, hash hex)`, if the ledger has records.
+    pub fn head(&self) -> Option<(u64, String)> {
+        self.s.head()
+    }
+
+    /// Validate a batch of item operations against the current state. Changes
+    /// nothing.
+    pub fn plan(
+        &self,
+        actor: &Actor,
+        presented: Option<&Presented>,
+        ops: &Value,
+    ) -> Result<Planned, Refused> {
+        self.s.plan(actor, presented, ops)
+    }
+
+    /// Whether `other` reads the same store as this reader.
+    pub fn same_store(&self, other: &ItemReader<S>) -> bool {
+        Arc::ptr_eq(&self.s, &other.s)
+    }
+}
+
+/// The one write side of an item store. Not `Clone`; made only by
+/// [`ItemStore::open`]. Every method appends at most one DISC batch, stamped
+/// with the caller's [`Stamp`]. Derefs to its [`ItemReader`] for reads.
+#[must_use = "the store's only writer; dropping it leaves the store read-only"]
+pub struct ItemWriter<S: Store> {
+    s: Arc<Shared<S>>,
+    reader: ItemReader<S>,
+}
+
+impl<S: Store> std::ops::Deref for ItemWriter<S> {
+    type Target = ItemReader<S>;
+    fn deref(&self) -> &ItemReader<S> {
+        &self.reader
+    }
+}
+
+impl<S: Store> ItemWriter<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// A reader of the same store.
+    pub fn reader(&self) -> ItemReader<S> {
+        self.reader.clone()
+    }
+
+    /// Commit a planned batch. The batch is checked again against the live
+    /// state under the lock: if anything the plan read has changed, nothing
+    /// is written and the conflict comes back as data.
+    pub fn commit(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        presented: Option<&Presented>,
+        planned: &Planned,
+        journal: Value,
+    ) -> Result<Committed, Failure> {
+        self.s.commit(actor, stamp, presented, planned, journal)
+    }
+
+    /// Append a comment. Never locked, never versioned.
+    pub fn comment(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        item: u64,
+        body: &str,
+        journal: Value,
+    ) -> Result<Committed, Failure> {
+        self.s.comment(actor, stamp, item, body, journal)
+    }
+
+    /// Append many comments in one ledger batch: all or nothing.
+    pub fn comment_many(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        comments: &[(u64, String)],
+        journal: Value,
+    ) -> Result<Committed, Failure> {
+        self.s.comment_many(actor, stamp, comments, journal)
+    }
+
+    /// Lease `items` to `actor` for `ttl_ms`. All or nothing.
+    pub fn claim(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        items: &[u64],
+        ttl_ms: i64,
+        note: Option<String>,
+        journal: Value,
+    ) -> Result<ClaimGrant, Failure> {
+        self.s.claim(actor, stamp, items, ttl_ms, note, journal)
+    }
+
+    /// Extend a claim.
+    pub fn renew(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        claim: u64,
+        token: &str,
+        ttl_ms: i64,
+        journal: Value,
+    ) -> Result<(i64, Committed), Failure> {
+        self.s.renew(actor, stamp, claim, token, ttl_ms, journal)
+    }
+
+    pub fn release(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        claim: u64,
+        token: Option<&str>,
+        journal: Value,
+    ) -> Result<Committed, Failure> {
+        self.s.release(actor, stamp, claim, token, journal)
+    }
+
+    /// Release many claims in one ledger batch: all or nothing.
+    pub fn release_many(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        claims: &[(u64, Option<String>)],
+        journal: Value,
+    ) -> Result<Committed, Failure> {
+        self.s.release_many(actor, stamp, claims, journal)
+    }
+
+    /// Append a journal-only record with no item writes.
+    pub fn journal_only(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        journal: Value,
+    ) -> Result<Committed, Failure> {
+        self.s.journal_only(actor, stamp, journal)
+    }
+
+    /// The shared engine's commit: under the store lock, run `check` against
+    /// the live state, then append `recs` and the journal blob as one DISC
+    /// batch, or append nothing.
+    pub fn commit_checked<E>(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        now_ms: i64,
+        recs: &[WriteRec],
+        check: impl FnOnce(&View) -> Result<(), E>,
+        blob: impl FnOnce(u64, &BTreeMap<u64, u32>) -> Value,
+    ) -> Result<Committed, CommitErr<E>> {
+        self.s
+            .commit_checked(actor, stamp, now_ms, recs, check, blob)
+    }
+
+    /// Take a hold on one item for the shared engine, or renew the caller's own.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hold_acquire(
+        &self,
+        who: &Actor,
+        stamp: &Stamp,
+        item: u64,
+        ttl_ms: i64,
+        now_ms: i64,
+        max_ttl_ms: i64,
+        max_per_holder: usize,
+    ) -> Result<HoldInfo, HoldErr> {
+        self.s
+            .hold_acquire(who, stamp, item, ttl_ms, now_ms, max_ttl_ms, max_per_holder)
+    }
+
+    /// Give back a hold the caller has and that is still live.
+    pub fn hold_release(
+        &self,
+        who: &Actor,
+        stamp: &Stamp,
+        claim: u64,
+        now_ms: i64,
+    ) -> Result<(), HoldErr> {
+        self.s.hold_release(who, stamp, claim, now_ms)
+    }
+
+    /// Flush everything appended so far to stable storage.
+    pub fn sync(&self) -> Result<(), String> {
+        self.s.sync()
+    }
 }
 
 /// The note on a claim made through the shared write engine's hold calls. It
@@ -240,12 +586,12 @@ pub const MAX_COMMENT_CHARS: usize = 4000;
 /// The most targets one batch call takes (comments, releases).
 pub const MAX_BATCH: usize = 50;
 
-impl<S: Store> ItemStore<S>
+impl<S: Store> Shared<S>
 where
     S::Error: std::fmt::Debug,
 {
     /// Open over `store`, replaying whatever it holds.
-    pub fn open(
+    fn open(
         store: S,
         schema: Arc<dyn Schema>,
         clock: Arc<dyn Clock>,
@@ -300,7 +646,7 @@ where
                 view.bad[0]
             ));
         }
-        Ok(ItemStore {
+        Ok(Shared {
             inner: Mutex::new(Inner {
                 store,
                 state,
@@ -313,14 +659,6 @@ where
             clock,
             rng,
         })
-    }
-
-    pub fn schema(&self) -> &Arc<dyn Schema> {
-        &self.schema
-    }
-
-    pub fn now_ms(&self) -> i64 {
-        self.clock.now_ms()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner<S>> {
@@ -379,6 +717,7 @@ where
     pub fn commit(
         &self,
         actor: &Actor,
+        stamp: &Stamp,
         presented: Option<&Presented>,
         planned: &Planned,
         journal: Value,
@@ -545,7 +884,7 @@ where
             .iter()
             .map(|(h, i)| (h.clone(), new_ids[*i]))
             .collect();
-        let mut c = self.write(&mut g, actor, now, evs, journal)?;
+        let mut c = self.write(&mut g, actor, stamp, now, evs, journal)?;
         c.created = created;
         c.handles = handles;
         Ok(c)
@@ -556,6 +895,7 @@ where
     pub fn comment(
         &self,
         actor: &Actor,
+        stamp: &Stamp,
         item: u64,
         body: &str,
         journal: Value,
@@ -584,7 +924,14 @@ where
             no,
             body: body.to_owned(),
         };
-        self.write_streams(&mut g, actor, now, vec![(COMMENT_BASE + item, ev)], journal)
+        self.write_streams(
+            &mut g,
+            actor,
+            stamp,
+            now,
+            vec![(COMMENT_BASE + item, ev)],
+            journal,
+        )
     }
 
     /// Append many comments in one ledger batch: all or nothing. Every
@@ -592,6 +939,7 @@ where
     pub fn comment_many(
         &self,
         actor: &Actor,
+        stamp: &Stamp,
         comments: &[(u64, String)],
         journal: Value,
     ) -> Result<Committed, Failure> {
@@ -649,7 +997,7 @@ where
                 )
             })
             .collect();
-        self.write_streams(&mut g, actor, now, evs, journal)
+        self.write_streams(&mut g, actor, stamp, now, evs, journal)
     }
 
     /// Lease `items` to `actor` for `ttl_ms`. All or nothing. The token is
@@ -657,6 +1005,7 @@ where
     pub fn claim(
         &self,
         actor: &Actor,
+        stamp: &Stamp,
         items: &[u64],
         ttl_ms: i64,
         note: Option<String>,
@@ -757,8 +1106,14 @@ where
             expires_ms: expires,
             note,
         };
-        let committed =
-            self.write_streams(&mut g, actor, now, vec![(CLAIM_BASE + no, ev)], journal)?;
+        let committed = self.write_streams(
+            &mut g,
+            actor,
+            stamp,
+            now,
+            vec![(CLAIM_BASE + no, ev)],
+            journal,
+        )?;
         Ok(ClaimGrant {
             claim: no,
             token,
@@ -794,6 +1149,7 @@ where
     pub fn renew(
         &self,
         actor: &Actor,
+        stamp: &Stamp,
         claim: u64,
         token: &str,
         ttl_ms: i64,
@@ -834,8 +1190,14 @@ where
             claim,
             expires_ms: expires,
         };
-        let committed =
-            self.write_streams(&mut g, actor, now, vec![(CLAIM_BASE + claim, ev)], journal)?;
+        let committed = self.write_streams(
+            &mut g,
+            actor,
+            stamp,
+            now,
+            vec![(CLAIM_BASE + claim, ev)],
+            journal,
+        )?;
         Ok((expires, committed))
     }
 
@@ -880,6 +1242,7 @@ where
     pub fn release(
         &self,
         actor: &Actor,
+        stamp: &Stamp,
         claim: u64,
         token: Option<&str>,
         journal: Value,
@@ -888,7 +1251,14 @@ where
         let now = self.clock.now_ms();
         self.release_check(&g, actor, claim, token)?;
         let ev = Event::ClaimReleased { claim };
-        self.write_streams(&mut g, actor, now, vec![(CLAIM_BASE + claim, ev)], journal)
+        self.write_streams(
+            &mut g,
+            actor,
+            stamp,
+            now,
+            vec![(CLAIM_BASE + claim, ev)],
+            journal,
+        )
     }
 
     /// Release many claims in one ledger batch: all or nothing. Every problem
@@ -896,6 +1266,7 @@ where
     pub fn release_many(
         &self,
         actor: &Actor,
+        stamp: &Stamp,
         claims: &[(u64, Option<String>)],
         journal: Value,
     ) -> Result<Committed, Failure> {
@@ -926,15 +1297,20 @@ where
             .iter()
             .map(|(c, _)| (CLAIM_BASE + c, Event::ClaimReleased { claim: *c }))
             .collect();
-        self.write_streams(&mut g, actor, now, evs, journal)
+        self.write_streams(&mut g, actor, stamp, now, evs, journal)
     }
 
     /// Append a journal-only record (the write engine's refusal or outcome
     /// note) with no item writes.
-    pub fn journal_only(&self, actor: &Actor, journal: Value) -> Result<Committed, Failure> {
+    pub fn journal_only(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        journal: Value,
+    ) -> Result<Committed, Failure> {
         let mut g = self.lock();
         let now = self.clock.now_ms();
-        self.write_streams(&mut g, actor, now, vec![], journal)
+        self.write_streams(&mut g, actor, stamp, now, vec![], journal)
     }
 
     /// The shared engine's commit: under the store lock, run `check` against
@@ -946,6 +1322,7 @@ where
     pub fn commit_checked<E>(
         &self,
         actor: &Actor,
+        stamp: &Stamp,
         now_ms: i64,
         recs: &[WriteRec],
         check: impl FnOnce(&View) -> Result<(), E>,
@@ -989,7 +1366,7 @@ where
         let evs = events_for(&g.view, &self.schema.link_table(), recs)
             .map_err(|m| CommitErr::Failed(Failure::new("invalid_argument", m)))?;
         let mut c = self
-            .write_streams_with(&mut g, actor, now_ms, evs, blob)
+            .write_streams_with(&mut g, actor, stamp, now_ms, evs, blob)
             .map_err(CommitErr::Failed)?;
         c.created = created;
         Ok(c)
@@ -998,9 +1375,11 @@ where
     /// Take a hold on one item for the shared engine, or renew the caller's
     /// own (same fence). The fence is the item's claim generation: it rises
     /// with every acquire and lives in the ledger, so it never repeats.
+    #[allow(clippy::too_many_arguments)]
     pub fn hold_acquire(
         &self,
         who: &Actor,
+        stamp: &Stamp,
         item: u64,
         ttl_ms: i64,
         now_ms: i64,
@@ -1033,6 +1412,7 @@ where
             self.write_streams(
                 &mut g,
                 who,
+                stamp,
                 now_ms,
                 vec![(CLAIM_BASE + claim, ev)],
                 serde_json::json!({"mws": "hold.renew", "claim": claim}),
@@ -1070,6 +1450,7 @@ where
         self.write_streams(
             &mut g,
             who,
+            stamp,
             now_ms,
             vec![(CLAIM_BASE + no, ev)],
             serde_json::json!({"mws": "hold.acquire", "claim": no}),
@@ -1085,7 +1466,13 @@ where
     }
 
     /// Give back a hold the caller has and that is still live.
-    pub fn hold_release(&self, who: &Actor, claim: u64, now_ms: i64) -> Result<(), HoldErr> {
+    pub fn hold_release(
+        &self,
+        who: &Actor,
+        stamp: &Stamp,
+        claim: u64,
+        now_ms: i64,
+    ) -> Result<(), HoldErr> {
         let mut g = self.lock();
         match g.view.claims.get(&claim) {
             Some(c) if is_engine_hold(c) && c.live(now_ms) && c.holder == *who => {}
@@ -1094,6 +1481,7 @@ where
         self.write_streams(
             &mut g,
             who,
+            stamp,
             now_ms,
             vec![(CLAIM_BASE + claim, Event::ClaimReleased { claim })],
             serde_json::json!({"mws": "hold.release", "claim": claim}),
@@ -1102,26 +1490,34 @@ where
         Ok(())
     }
 
+    /// Flush everything appended so far to stable storage.
+    fn sync(&self) -> Result<(), String> {
+        let mut g = self.lock();
+        g.store.sync().map_err(|e| format!("{e:?}"))
+    }
+
     fn write(
         &self,
         g: &mut Inner<S>,
         actor: &Actor,
+        stamp: &Stamp,
         now: i64,
         evs: Vec<(u64, Event)>,
         journal: Value,
     ) -> Result<Committed, Failure> {
-        self.write_streams(g, actor, now, evs, journal)
+        self.write_streams(g, actor, stamp, now, evs, journal)
     }
 
     fn write_streams(
         &self,
         g: &mut Inner<S>,
         actor: &Actor,
+        stamp: &Stamp,
         now: i64,
         evs: Vec<(u64, Event)>,
         blob: Value,
     ) -> Result<Committed, Failure> {
-        self.write_streams_with(g, actor, now, evs, |_, _| blob)
+        self.write_streams_with(g, actor, stamp, now, evs, |_, _| blob)
     }
 
     /// As `write_streams`, with the journal blob made once the write's number
@@ -1130,6 +1526,7 @@ where
         &self,
         g: &mut Inner<S>,
         actor: &Actor,
+        stamp: &Stamp,
         now: i64,
         evs: Vec<(u64, Event)>,
         blob: impl FnOnce(u64, &BTreeMap<u64, u32>) -> Value,
@@ -1168,7 +1565,7 @@ where
                     sv: kinds::current_sv(kind),
                     stream,
                     sver: *v,
-                    label: LABEL_AI_GUESS,
+                    label: stamp.label,
                     credential: false,
                     basis: None,
                     payload,
@@ -1215,8 +1612,8 @@ where
         let ctx = Ctx {
             t_src: now,
             tsrc: 1,
-            ceiling: LABEL_AI_GUESS,
-            rules: [0; 32],
+            ceiling: stamp.ceiling,
+            rules: stamp.rules,
             steps: drafts.len() as u8,
             signer: 0,
         };
@@ -1313,5 +1710,27 @@ fn drift_conflict(view: &View, id: u64, expected: u32, current: u32) -> Conflict
         changed_by,
         changed,
         wanted: vec![],
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::{OnceLock, TypeId, key_gate};
+
+    struct First;
+    struct Second;
+
+    #[test]
+    fn the_first_accepted_key_type_is_pinned() {
+        let seen = OnceLock::<TypeId>::new();
+        let first = std::any::type_name::<First>();
+        let second = std::any::type_name::<Second>();
+        // a wrong name is refused before anything is pinned
+        assert!(key_gate::<Second>(first, &seen).is_err());
+        assert!(seen.get().is_none());
+        assert!(key_gate::<First>(first, &seen).is_ok());
+        assert!(key_gate::<First>(first, &seen).is_ok());
+        // another type is refused afterwards even when its name passes
+        assert!(key_gate::<Second>(second, &seen).is_err());
     }
 }
