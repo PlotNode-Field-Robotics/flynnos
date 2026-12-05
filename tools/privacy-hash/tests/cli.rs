@@ -52,9 +52,16 @@ fn hash_list(list: &str) -> String {
     let out = String::from_utf8(o.stdout).unwrap();
     let err = String::from_utf8(o.stderr).unwrap();
     for s in SECRETS {
-        assert!(!out.to_lowercase().contains(s) && !err.to_lowercase().contains(s));
+        assert!(!err.to_lowercase().contains(s));
     }
+    // The blob is all hex after its `PH1:<n>:` prefix, so a short numeric entry
+    // can appear in it by chance; check the shape instead of searching it.
     assert_eq!(out.trim().lines().count(), 1);
+    let blob = out.trim();
+    let rest = blob.strip_prefix("PH1:").expect("PH1 prefix");
+    let (n, hex) = rest.split_once(':').expect("max words field");
+    assert!(n.chars().all(|c| c.is_ascii_digit()));
+    assert!(hex.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == ','));
     out.trim().to_string()
 }
 
