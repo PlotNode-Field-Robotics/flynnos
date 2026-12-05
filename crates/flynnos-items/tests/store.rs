@@ -68,7 +68,9 @@ fn epic_with_children_is_one_atomic_batch() {
         assert_eq!(v.open_blockers(3), vec![2]);
         assert_eq!(v.journal[&c.no].blob, json!({"k":1}));
         assert_eq!(v.items[&1].version, 1);
-        assert_eq!(v.items[&2].version, 2); // created + link
+        assert_eq!(v.items[&2].version, 1); // a link changes no item's version
+        assert_eq!(v.items[&2].history.len(), 2); // created + link
+        assert_eq!(v.links.live().count(), 2);
     });
 }
 
@@ -286,7 +288,7 @@ fn close_move_reopen_and_cycles() {
             None,
             &json!([
                 {"op":"close","id":"FT-1","expected_version":"v:1","resolution":"cut"},
-                {"op":"close","id":"FT-2","expected_version":"v:2","resolution":"done"}
+                {"op":"close","id":"FT-2","expected_version":"v:1","resolution":"done"}
             ]),
         )
         .unwrap();
@@ -299,14 +301,14 @@ fn close_move_reopen_and_cycles() {
         .plan(
             &a,
             None,
-            &json!([{"op":"update","id":"FT-2","expected_version":"v:3","set":{"priority":1}}]),
+            &json!([{"op":"update","id":"FT-2","expected_version":"v:2","set":{"priority":1}}]),
         )
         .unwrap_err();
     assert_eq!(r.problems[0].code, "illegal_state");
     commit(
         &s,
         &a,
-        &json!([{"op":"reopen","id":"FT-2","expected_version":"v:3"},{"op":"move","id":"FT-3","expected_version":"v:2","parent":null}]),
+        &json!([{"op":"reopen","id":"FT-2","expected_version":"v:2"},{"op":"move","id":"FT-3","expected_version":"v:1","parent":null}]),
     );
     s.read(|v, _| {
         assert!(v.items[&2].closed.is_none());
@@ -347,7 +349,7 @@ fn file_store_survives_reopen_and_rebuild_equals_incremental() {
         .plan(
             &a,
             None,
-            &json!([{"op":"update","id":"FT-2","expected_version":"v:2","set":{"status":"done"}}]),
+            &json!([{"op":"update","id":"FT-2","expected_version":"v:1","set":{"status":"done"}}]),
         )
         .unwrap();
     s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
@@ -400,15 +402,15 @@ fn engine_seam_round_trips() {
     assert_eq!(dp.digest.len(), 64);
     d.commit(&a, &plan, json!({"intent":"i-1","key":"k"}))
         .unwrap();
-    assert_eq!(d.version_of("FT-2"), Some("v:2".into()));
+    assert_eq!(d.version_of("FT-2"), Some("v:1".into()));
     assert_eq!(d.engine_records().len(), 1);
     // reads are named like the caller sees them
     let (_, dp) = d
         .plan(
             &a,
-            &json!([{"op":"update","id":"FT-2","expected_version":"v:2","set":{"priority":1}}]),
+            &json!([{"op":"update","id":"FT-2","expected_version":"v:1","set":{"priority":1}}]),
         )
         .unwrap();
-    assert_eq!(dp.reads, vec![("FT-2".to_string(), "v:2".to_string())]);
+    assert_eq!(dp.reads, vec![("FT-2".to_string(), "v:1".to_string())]);
     let _ = TestSchema::default().describe();
 }

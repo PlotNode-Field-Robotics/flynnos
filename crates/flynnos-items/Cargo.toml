@@ -12,6 +12,7 @@ disc = { path = "../disc" }
 disc-sha256 = { path = "../disc-sha256" }
 disc-store-file = { path = "../disc-store-file" }
 trail = { path = "../trail" }
+flynnos-links = { path = "../flynnos-links" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

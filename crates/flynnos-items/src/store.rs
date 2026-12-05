@@ -161,6 +161,10 @@ pub struct Committed {
     pub handles: BTreeMap<String, u64>,
     /// item -> version after the write
     pub touched: BTreeMap<u64, u32>,
+    /// the link records (`LK-n`, as internal ids) this write added or
+    /// removed, in order; they change no item's version, so they are not in
+    /// `touched`
+    pub links: Vec<u64>,
     pub first_seq: u64,
     /// records in the batch including the seal
     pub count: u32,
@@ -611,6 +615,19 @@ where
         registry
             .add_step(kinds::CREATED, 1, 2, crate::model::upcast_created_v1)
             .map_err(|e| format!("{e:?}"))?;
+        // Link records written before links had their own `LK-n` stream sat
+        // on the source item's stream and named the far end by number
+        registry
+            .add_step(kinds::LINK_ADDED, 1, 2, crate::model::upcast_link_added_v1)
+            .map_err(|e| format!("{e:?}"))?;
+        registry
+            .add_step(
+                kinds::LINK_REMOVED,
+                1,
+                2,
+                crate::model::upcast_link_removed_v1,
+            )
+            .map_err(|e| format!("{e:?}"))?;
         let mut stream_ver = BTreeMap::new();
         let mut entries = Vec::new();
         for r in state.records() {
@@ -824,15 +841,23 @@ where
                     id: *id,
                     to: to.map(id_of),
                 },
-                Effect::Link { from, ty, to } => WriteRec::Link {
+                Effect::Link {
+                    from,
+                    ty,
+                    to,
+                    extra,
+                } => WriteRec::Link {
+                    lk: None,
                     from: id_of(*from),
                     ty: ty.clone(),
                     to: id_of(*to),
+                    extra: extra.clone(),
                 },
-                Effect::Unlink { id, ty, to } => WriteRec::Unlink {
+                Effect::Unlink { id, ty, to, lk } => WriteRec::Unlink {
                     id: *id,
                     ty: ty.clone(),
                     to: *to,
+                    lk: *lk,
                 },
                 Effect::Close { id, resolution } => WriteRec::Close {
                     id: *id,
@@ -853,7 +878,8 @@ where
                 Effect::Void { id } => WriteRec::Void { id: *id },
             });
         }
-        let evs = events_for(&g.view, &recs).map_err(|m| Failure::new("internal_error", m))?;
+        let evs = events_for(&g.view, &self.schema.link_table(), &recs)
+            .map_err(|m| Failure::new("internal_error", m))?;
         let handles = live
             .handles
             .iter()
@@ -1338,7 +1364,7 @@ where
                 *n += 1;
             }
         }
-        let evs = events_for(&g.view, recs)
+        let evs = events_for(&g.view, &self.schema.link_table(), recs)
             .map_err(|m| CommitErr::Failed(Failure::new("invalid_argument", m)))?;
         let mut c = self
             .write_streams_with(&mut g, actor, stamp, now_ms, evs, blob)
@@ -1546,11 +1572,18 @@ where
                     payload,
                 });
             };
+        let mut link_streams: Vec<u64> = Vec::new();
         for (stream, ev) in evs {
-            let is_item = stream < CLAIM_BASE;
+            let is_link =
+                crate::ids::split_id(stream).is_some_and(|(p, _)| p == flynnos_links::LINK_PREFIX);
+            let is_item = stream < CLAIM_BASE && !is_link;
             push(stream, ev, &mut ver, &mut drafts);
             if is_item {
                 touched.insert(stream, ver[&stream]);
+            } else if is_link && !link_streams.contains(&stream) {
+                // a link record changes neither end's version; it is listed
+                // on its own
+                link_streams.push(stream);
             }
         }
         let count = drafts.len() as u32 + 2; // + journal record + seal
@@ -1636,6 +1669,7 @@ where
             created: vec![],
             handles: BTreeMap::new(),
             touched,
+            links: link_streams,
             first_seq,
             count,
             head,

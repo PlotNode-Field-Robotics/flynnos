@@ -161,6 +161,14 @@ impl Schema for Registry {
             .map(|p| p.create_warnings(kind, fields, path))
             .unwrap_or_default()
     }
+    /// Every plugin's prefixes, each under its own plugin's name.
+    fn namespaces(&self) -> flynnos_links::Namespaces {
+        let mut n = flynnos_links::Namespaces::new();
+        for (prefix, idx) in &self.prefix_owner {
+            let _ = n.register(prefix, self.plugins[*idx].name());
+        }
+        n
+    }
     fn legacy_prefix(&self, old: &str) -> Option<String> {
         self.legacy.get(old).cloned()
     }

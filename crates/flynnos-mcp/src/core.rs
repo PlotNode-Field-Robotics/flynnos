@@ -295,22 +295,54 @@ where
                 .map(|p| json!(id_str(self, v, p)))
                 .unwrap_or(Value::Null),
         );
-        o.insert(
-            "links".into(),
-            it.links
-                .iter()
-                .map(|l| json!({"type": l.ty, "to": id_str(self, v, l.to)}))
-                .collect(),
-        );
-        let inbound: Vec<Value> = v
-            .inbound
-            .get(&it.id)
-            .map(|s| {
-                s.iter()
-                    .map(|(t, f)| json!({"type": t, "from": id_str(self, v, *f)}))
-                    .collect()
+        let table = self.store.schema().link_table();
+        // judged per link, so a read of one item does not scan every link
+        let is_gone = |no: u64| v.links.get(no).is_some_and(|r| v.link_dangles(r));
+        let out_links: Vec<Value> = v
+            .links_out(it.id)
+            .into_iter()
+            .map(|r| {
+                let mut j = json!({"lk": r.display(), "type": r.ty, "to": r.to.to_string()});
+                if let Some(rule) = table.get(&r.ty) {
+                    j["says"] = json!(rule.phrase(false));
+                }
+                if let Some(n) = &r.note {
+                    j["note"] = json!(n);
+                }
+                if let Some(a) = &r.anchor {
+                    j["anchor"] = a.clone();
+                }
+                if let Some(m) = &r.meta {
+                    j["meta"] = m.clone();
+                }
+                if r.unverified {
+                    j["unverified"] = json!(true);
+                }
+                if is_gone(r.no) {
+                    j["dangling"] = json!(true);
+                }
+                j
             })
-            .unwrap_or_default();
+            .collect();
+        o.insert("links".into(), json!(out_links));
+        // the backlinks are derived from the same records, not a second write
+        let inbound: Vec<Value> = v
+            .backlinks(it.id)
+            .into_iter()
+            .map(|r| {
+                let mut j = json!({"lk": r.display(), "type": r.ty, "from": r.from.to_string()});
+                if let Some(rule) = table.get(&r.ty) {
+                    j["says"] = json!(rule.phrase(true));
+                }
+                if let Some(n) = &r.note {
+                    j["note"] = json!(n);
+                }
+                if is_gone(r.no) {
+                    j["dangling"] = json!(true);
+                }
+                j
+            })
+            .collect();
         o.insert("linked_from".into(), json!(inbound));
         o.insert("claim".into(), self.claim_json(v, it.id, now));
         let kids: Vec<Value> = v.children.get(&it.id).map(|s| s.iter().filter_map(|c| v.items.get(c)).filter(|c| !c.voided).map(|c| json!({"id": id_str(self, v, c.id), "v": vtok(c.version), "title": title_of(c), "state": if c.closed.is_some() {"closed"} else {"open"}})).collect()).unwrap_or_default();
@@ -371,7 +403,14 @@ where
             }
             Closed { resolution } => o["resolution"] = json!(resolution),
             LinkAdded { link } | LinkRemoved { link } => {
-                o["link"] = json!({"type": link.ty, "to": id_str(self, v, link.to)})
+                o["link"] = json!({"type": link.ty, "to": link.to});
+                if let Some(r) = v
+                    .links
+                    .records()
+                    .find(|r| r.seq == h.seq || r.removed.as_ref().is_some_and(|x| x.seq == h.seq))
+                {
+                    o["link"]["lk"] = json!(r.display());
+                }
             }
             _ => {}
         }
@@ -421,6 +460,14 @@ where
                 let b = v.open_blockers(it.id);
                 (!b.is_empty()).then(|| json!({"id": id_str(self, v, it.id), "title": title_of(it), "blocked_by": b.iter().map(|x| id_str(self, v, *x)).collect::<Vec<_>>()}))
             }).collect();
+            // links with an end that was voided: stored, hidden, listed here
+            // until someone unlinks them or reopens the item
+            let dangling: Vec<Value> = v.dangling().into_iter().map(|d| json!({
+                "link": format!("LK-{}", d.no), "type": d.ty,
+                "from": d.from.to_string(), "to": d.to.to_string(),
+                "gone": d.end.to_string(),
+                "fix": {"op": "unlink", "link": format!("LK-{}", d.no)}
+            })).collect();
             // suggested next: open, unblocked, unclaimed, no open children
             let next: Vec<Value> = v.items.values().filter(open)
                 .filter(|it| v.open_blockers(it.id).is_empty() && v.live_claim(it.id, now).is_none())
@@ -456,6 +503,8 @@ where
                 "in_progress": claims,
                 "blocked": blocked.iter().take(limit).collect::<Vec<_>>(),
                 "blocked_total": blocked.len(),
+                "dangling": dangling.iter().take(limit).collect::<Vec<_>>(),
+                "dangling_total": dangling.len(),
                 "changes": {"since": since.map(|s| format!("m:{s}")), "total": total, "shown": recent.len(), "recent": recent,
                     "more": if total > limit {
                         // history's since is exclusive: before seq 0 there is no marker, so omit it

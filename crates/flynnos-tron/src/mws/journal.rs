@@ -33,11 +33,11 @@
 //! skipped by [`Journal::records`].
 
 use super::{actor_of, caller_of, ms, version_of};
-use crate::core::{self, Decision, FenceCheck, KeyState, ReadCheck, Refusal};
+use crate::core::{self, Decision, FenceCheck, KeyState, ReadCheck, Refusal, Verdict};
 use flynnos_items::Actor;
 use flynnos_items::model::View;
 use flynnos_items::plan::{fmt_id_kind, parse_id};
-use flynnos_items::rec::{WriteRec, check_acyclic};
+use flynnos_items::rec::{WriteRec, check_live, first_missing_unlink, link_ids_moved};
 use flynnos_items::store::{CommitErr, ItemWriter, is_engine_hold};
 use mws_engine::hold::Fence;
 use mws_engine::journal::{
@@ -147,16 +147,95 @@ where
         // edges of items it never records as reads, so a writer that closed a
         // loop since the plan leaves every read version unchanged. Check the
         // records themselves against the live edges, here under the lock.
-        let cycle = check_acyclic(&**self.store.schema(), view, recs).err();
+        // What has gone since the plan, judged after fences and versions and
+        // before loops and limits: a link's far end voided (a new link to a
+        // hidden item would be dangling from the start), or a link an unlink
+        // names already removed by another writer. Either is a conflict:
+        // `Conflict` has no reason field, so the target says what happened
+        // and there is no current version to echo.
+        let schema = &**self.store.schema();
+        let gone = recs
+            .iter()
+            .find_map(|r| match r {
+                WriteRec::Link { to, extra, .. }
+                    if extra.to_ext.is_none() && view.items.get(to).is_some_and(|i| i.voided) =>
+                {
+                    Some(format!("{} (voided)", name_of(*to)))
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                first_missing_unlink(view, &schema.link_table(), recs).map(|i| match &recs[i] {
+                    WriteRec::Unlink {
+                        id,
+                        ty,
+                        lk: Some(l),
+                        ..
+                    } => format!(
+                        "{} ({ty} link {} already removed)",
+                        name_of(*id),
+                        flynnos_items::ids::display(*l)
+                    ),
+                    WriteRec::Unlink { id, ty, to, .. } => format!(
+                        "{} ({ty} link to {} already removed)",
+                        name_of(*id),
+                        name_of(*to)
+                    ),
+                    r => format!("{} (link already removed)", name_of(r.stream())),
+                })
+            });
+        // The batch checks of `flynnos-links` (loops, and the before/after
+        // cardinality of each link type) run here, over the live state under
+        // the lock, not only at plan time: a concurrent writer can fill a
+        // limit or close a loop without changing any version this plan read.
+        let live = check_live(schema, view, recs);
+        // `check_live` reports only new violations, so each limit is a rule
+        // that holds before the batch and fails after it. Note the inverted
+        // wording: `Verdict` fields say whether the rule is *violated*, so
+        // "holds before, fails after" is `before: false, after: true`.
+        let verdicts: Vec<Verdict> = live
+            .limits
+            .iter()
+            .map(|_| Verdict {
+                before: false,
+                after: true,
+            })
+            .collect();
+        // A link record whose chosen LK-n another writer has taken since
+        // prepare (perhaps by making this very link): nothing is written and
+        // the engine prepares again, as for a taken create id.
+        let moved = link_ids_moved(view, &schema.link_table(), recs);
         let b = core::Batch {
             key: KeyState::Fresh,
             fences: &fences,
             reads: &reads,
-            cycle: cycle.is_some(),
-            verdicts: &[],
+            cycle: live.cycle.is_some(),
+            verdicts: &verdicts,
             rights: false,
         };
         match core::decide(&b) {
+            Decision::Commit
+            | Decision::Replay
+            | Decision::Refuse(Refusal::Cycle)
+            | Decision::Refuse(Refusal::Rule(_))
+                if gone.is_some() =>
+            {
+                Err(JournalError::Conflict {
+                    target: gone.expect("checked"),
+                    current: None,
+                    changed_by: None,
+                })
+            }
+            Decision::Commit
+            | Decision::Replay
+            | Decision::Refuse(Refusal::Cycle)
+            | Decision::Refuse(Refusal::Rule(_))
+                if moved.is_some() =>
+            {
+                Err(JournalError::IdTaken {
+                    target: flynnos_items::ids::display(moved.expect("checked")),
+                })
+            }
             Decision::Commit | Decision::Replay => Ok(()),
             Decision::Refuse(Refusal::Fenced(i)) => Err(JournalError::Fenced {
                 target: expect.fences[i].target.clone(),
@@ -168,7 +247,7 @@ where
                 changed_by: currents[i].1.clone(),
             }),
             Decision::Refuse(Refusal::Cycle) => {
-                let c = cycle.expect("a cycle was found");
+                let c = live.cycle.expect("a cycle was found");
                 let name = name_of(c.item);
                 Err(JournalError::Refused {
                     message: format!(
@@ -177,6 +256,14 @@ where
                     ),
                     target: Some(name),
                     code: "cycle".into(),
+                })
+            }
+            Decision::Refuse(Refusal::Rule(i)) => {
+                let l = &live.limits[i];
+                Err(JournalError::Refused {
+                    message: format!("{}; nothing was written", l.message),
+                    target: Some(name_of(l.item)),
+                    code: l.code.into(),
                 })
             }
             Decision::Refuse(r) => Err(JournalError::Invalid(format!(

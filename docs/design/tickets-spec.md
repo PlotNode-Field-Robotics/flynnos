@@ -91,6 +91,14 @@ A link is stored **once**, as its own record: `LK-n {from, type, to, note? ≤50
 
 **Registry API.** `LinkRule {type, from: Namespaces, to: Namespaces, max_out?, max_in?, acyclic, requires?}`; `Namespace {prefix, plugin, resolve(&ref) -> Exists|Voided|Missing, title(&ref)}`.
 
+**As built (WP-2, PR for #47).**
+- `flynnos-links` is a leaf crate (std, `serde`, `serde_json`): refs and namespaces, the rules table, `LinkIndex` (records plus the derived backlink index) and the checks. `flynnos-items` depends on it, not the other way round, because the one TRAIL projection (`View`) has to fold link events. Items calls the checks from the planner and from the commit path it already has; there is no second writer.
+- Ledger: link records are kinds 19 (added) and 20 (removed) at payload version 2, each on its own `LK-n` stream, so a link bumps neither end's version. They appear in the source item's `history` at the version it was at. Version 1 records (on the source item's stream, far end by number) are upcast, and a link written inline on an old `Created` record is folded into a record; both are numbered `LK-n` in ledger order, and keep counting as the source item's versions on replay.
+- The checks are pure functions over a link view (closures) and a batch of `Change`s: `check_type`, `check_shape`, `check_cycles`, `check_cardinality`. Cycles and cardinality judge the net graph (live links, minus the batch's removals, plus its adds) and report every add that lies on a loop at its own location.
+- `unlink` takes `{"link":"LK-4"}` (no version) or the old `{id, expected_version, type, to}` form. `link` takes `note`, `anchor`, `meta` and a far end of `url:`, `gh:owner/repo#n` or `blob:sha256:<hex>`; `url:`/`gh:` are stored as given and marked `unverified`, `blob:` and any unregistered prefix are `not_supported` until their plugin registers.
+- `instance_of` is refused for the `link` op (`not_permitted`): its writer (WP-7b) is the server. The `requires` column is carried in the table but enforced by the plugin's rule pack (WP-4, K-2).
+
+
 ## 4. Tickets (`flynnos-tickets`, WP-4)
 
 ### 4.1 Base fields (every kind)

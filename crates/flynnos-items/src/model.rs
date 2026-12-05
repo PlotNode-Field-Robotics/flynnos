@@ -5,6 +5,7 @@
 //! first answer. The [`View`] is rebuilt by folding the events (TRAIL), and
 //! the store applies new events to it one batch at a time.
 
+use flynnos_links::{LinkBody, LinkIndex, LinkRecord, Ref, Removal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,9 +33,15 @@ pub mod kinds {
     pub const ALL: [u16; 15] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30];
 
     /// The payload version events of `kind` are written at now. `Created`
-    /// is at 2 (it carries its id prefix); every other record is at 1.
+    /// is at 2 (it carries its id prefix); the link records are at 2 (they
+    /// are their own `LK-n` records with the source end named in the
+    /// payload); every other record is at 1.
     pub fn current_sv(kind: u16) -> u16 {
-        if kind == CREATED { 2 } else { 1 }
+        if kind == CREATED || kind == LINK_ADDED || kind == LINK_REMOVED {
+            2
+        } else {
+            1
+        }
     }
 }
 
@@ -57,6 +64,36 @@ pub fn upcast_created_v1(payload: &[u8]) -> Result<Vec<u8>, trail::TrailError> {
         kind: kinds::CREATED,
         sv: 1,
     })
+}
+
+/// TRAIL upcasters for the link records (`LinkAdded` and `LinkRemoved`):
+/// version 1 sat on the source item's stream and named the far end by its
+/// internal number (`{"ty":"blocks","to":5}`). Version 2 names the far end by
+/// its canonical text (`"FT-5"`, which also has room for `url:` and friends).
+/// A version 2 payload with no `from` is such an old record: the projection
+/// reads the source from the stream it sits on and numbers the link `LK-n` in
+/// ledger order, so replaying an old ledger gives every old link a record.
+fn upcast_link(kind: u16, payload: &[u8]) -> Result<Vec<u8>, trail::TrailError> {
+    let bad = || trail::TrailError::BadPayload { kind, sv: 1 };
+    let mut v: Value = serde_json::from_slice(payload).map_err(|_| bad())?;
+    let link = v
+        .get_mut("link")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(bad)?;
+    if let Some(n) = link.get("to").and_then(Value::as_u64) {
+        link.insert("to".into(), Value::String(crate::ids::display(n)));
+    }
+    serde_json::to_vec(&v).map_err(|_| bad())
+}
+
+/// The `LinkAdded` upcaster (see [`upcast_link`]).
+pub fn upcast_link_added_v1(payload: &[u8]) -> Result<Vec<u8>, trail::TrailError> {
+    upcast_link(kinds::LINK_ADDED, payload)
+}
+
+/// The `LinkRemoved` upcaster.
+pub fn upcast_link_removed_v1(payload: &[u8]) -> Result<Vec<u8>, trail::TrailError> {
+    upcast_link(kinds::LINK_REMOVED, payload)
 }
 
 /// Stream number spaces, so an item's version counts only its own events.
@@ -105,11 +142,16 @@ pub enum Event {
         from: Option<u64>,
         to: Option<u64>,
     },
+    /// A link record `LK-n`. Its own stream, so it bumps neither end's
+    /// version. (Records written before links had their own stream sit on the
+    /// source item's stream; see `upcast_link_added_v1`.)
     LinkAdded {
-        link: Link,
+        link: LinkBody,
     },
+    /// The same record removed. Links are immutable: the removal names the
+    /// record, the record is never edited.
     LinkRemoved {
-        link: Link,
+        link: LinkBody,
     },
     Closed {
         resolution: Option<String>,
@@ -346,8 +388,11 @@ pub struct JournalRec {
 pub struct View {
     pub items: BTreeMap<u64, ItemState>,
     pub children: BTreeMap<u64, BTreeSet<u64>>,
-    /// target id -> (link type, source id)
+    /// target id -> (link type, source id). Derived from `links`: the item
+    /// side of the backlinks, kept for the reads that want item ids.
     pub inbound: BTreeMap<u64, BTreeSet<(String, u64)>>,
+    /// Every link record `LK-n` and the derived backlink index.
+    pub links: LinkIndex,
     pub comments: BTreeMap<u64, Vec<Comment>>,
     pub claims: BTreeMap<u64, ClaimRec>,
     /// item id -> newest claim number holding it
@@ -402,6 +447,111 @@ impl View {
     }
 }
 
+/// The link end for an internal item id (`FT-7`), if the id is an item's.
+pub fn ref_of_id(id: u64) -> Option<Ref> {
+    crate::ids::split_id(id).map(|(prefix, num)| Ref::Item { prefix, num })
+}
+
+/// The internal item id of a link end, if it is an item.
+pub fn id_of_ref(r: &Ref) -> Option<u64> {
+    match r {
+        Ref::Item { prefix, num } => crate::ids::make_id(prefix, *num),
+        _ => None,
+    }
+}
+
+fn is_lk(id: u64) -> bool {
+    crate::ids::split_id(id).is_some_and(|(p, _)| p == flynnos_links::LINK_PREFIX)
+}
+
+/// How the read model answers "does this link end exist": an item is there,
+/// voided, or never was.
+pub struct ViewResolver<'a>(pub &'a View);
+
+impl flynnos_links::Resolve for ViewResolver<'_> {
+    fn resolve(&self, r: &Ref) -> flynnos_links::Existence {
+        use flynnos_links::Existence::*;
+        match id_of_ref(r) {
+            Some(id) => match self.0.items.get(&id) {
+                Some(i) if i.voided => Voided,
+                Some(_) => Exists,
+                None => Missing,
+            },
+            None => Unverified,
+        }
+    }
+}
+
+impl View {
+    /// The live links into item `id`: the derived backlinks, in link order.
+    pub fn backlinks(&self, id: u64) -> Vec<&LinkRecord> {
+        ref_of_id(id).map_or_else(Vec::new, |r| self.links.backlinks(&r))
+    }
+
+    /// The live links out of item `id`, in link order.
+    pub fn links_out(&self, id: u64) -> Vec<&LinkRecord> {
+        ref_of_id(id).map_or_else(Vec::new, |r| self.links.out_of(&r))
+    }
+
+    /// Does this link have an end that was voided or never existed?
+    pub fn link_dangles(&self, r: &LinkRecord) -> bool {
+        use flynnos_links::{Existence, Resolve};
+        let res = ViewResolver(self);
+        [&r.from, &r.to]
+            .into_iter()
+            .any(|e| matches!(res.resolve(e), Existence::Voided | Existence::Missing))
+    }
+
+    /// Live links with an end that was voided: each stays stored and is
+    /// listed here until someone unlinks it or reopens the item.
+    pub fn dangling(&self) -> Vec<flynnos_links::Dangling> {
+        self.links.dangling(&ViewResolver(self))
+    }
+}
+
+/// Fold one link record in and number it. The number is the `LK-n` of the
+/// stream for a record written as its own stream, else the next free one
+/// (an old record that sat on its source item's stream).
+#[allow(clippy::too_many_arguments)]
+fn add_link_record(
+    links: &mut LinkIndex,
+    next_num: &mut BTreeMap<u64, u64>,
+    no: u64,
+    from: Ref,
+    to: Ref,
+    body: &LinkBody,
+    m: &Meta,
+    seq: u64,
+) -> bool {
+    let unverified = matches!(to, Ref::Url(_) | Ref::Gh { .. });
+    let ok = links.add(LinkRecord {
+        no,
+        from,
+        ty: body.ty.clone(),
+        to,
+        note: body.note.clone(),
+        anchor: body.anchor.clone(),
+        meta: body.meta.clone(),
+        by: m.agent.clone(),
+        session: m.session.clone(),
+        at: m.t,
+        seq,
+        removed: None,
+        unverified,
+    });
+    if ok && let Some(code) = crate::ids::prefix_code(flynnos_links::LINK_PREFIX) {
+        let n = next_num.entry(code).or_insert(1);
+        *n = (*n).max(no + 1);
+    }
+    ok
+}
+
+fn next_lk(next_num: &BTreeMap<u64, u64>) -> u64 {
+    crate::ids::prefix_code(flynnos_links::LINK_PREFIX)
+        .and_then(|c| next_num.get(&c).copied())
+        .unwrap_or(1)
+}
+
 /// The projection TRAIL folds.
 pub struct ItemsProjection;
 
@@ -443,7 +593,16 @@ impl Projection for ItemsProjection {
                     kind: kind.clone(),
                     fields: fields.clone(),
                     parent: *parent,
-                    links: links.clone(),
+                    links: {
+                        // an old ledger may repeat a link; the read model holds each once
+                        let mut seen: Vec<Link> = Vec::new();
+                        for l in links {
+                            if !seen.contains(l) {
+                                seen.push(l.clone());
+                            }
+                        }
+                        seen
+                    },
                     closed: None,
                     voided: false,
                     version: 1,
@@ -465,9 +624,123 @@ impl Projection for ItemsProjection {
                         .or_default()
                         .insert((l.ty.clone(), id));
                 }
+                // links written inline on a Created record (older ledgers)
+                // become link records, numbered in ledger order
+                if let (Some(from), false) = (ref_of_id(id), links.is_empty()) {
+                    for l in links {
+                        if let Some(to) = ref_of_id(l.to) {
+                            if v.links.find(&from, &l.ty, &to).is_some() {
+                                continue;
+                            }
+                            let no = next_lk(&v.next_num);
+                            let body = LinkBody {
+                                ty: l.ty.clone(),
+                                to: to.to_string(),
+                                from: None,
+                                note: None,
+                                anchor: None,
+                                meta: None,
+                            };
+                            add_link_record(
+                                &mut v.links,
+                                &mut v.next_num,
+                                no,
+                                from.clone(),
+                                to,
+                                &body,
+                                &m,
+                                e.seq,
+                            );
+                        }
+                    }
+                }
                 let n = v.next_num.entry(crate::ids::code_of(id)).or_insert(1);
                 *n = (*n).max(crate::ids::num_of(id) + 1);
                 v.items.insert(id, st);
+            }
+            // a link record on its own stream (`LK-n`): it changes neither
+            // end's version, and the backlink side is folded from this same
+            // record, never written
+            Event::LinkAdded { link } if is_lk(id) => {
+                let no = crate::ids::num_of(id);
+                let (Some(Ok(from)), Ok(to)) =
+                    (link.from.as_deref().map(Ref::parse), Ref::parse(&link.to))
+                else {
+                    v.bad.push(e.seq);
+                    return;
+                };
+                let Some(fid) = id_of_ref(&from).filter(|f| v.items.contains_key(f)) else {
+                    v.bad.push(e.seq);
+                    return;
+                };
+                if !add_link_record(
+                    &mut v.links,
+                    &mut v.next_num,
+                    no,
+                    from,
+                    to.clone(),
+                    link,
+                    &m,
+                    e.seq,
+                ) {
+                    v.bad.push(e.seq);
+                    return;
+                }
+                if let Some(tid) = id_of_ref(&to) {
+                    v.inbound
+                        .entry(tid)
+                        .or_default()
+                        .insert((link.ty.clone(), fid));
+                    if let Some(it) = v.items.get_mut(&fid) {
+                        it.links.push(Link {
+                            ty: link.ty.clone(),
+                            to: tid,
+                        });
+                    }
+                }
+                if let Some(it) = v.items.get_mut(&fid) {
+                    let version = it.version;
+                    it.history.push(HistEntry {
+                        version,
+                        seq: e.seq,
+                        meta: m,
+                        ev,
+                    });
+                }
+            }
+            Event::LinkRemoved { link } if is_lk(id) => {
+                let no = crate::ids::num_of(id);
+                let Some(rec) = v.links.get(no).filter(|r| r.live()).cloned() else {
+                    v.bad.push(e.seq);
+                    return;
+                };
+                v.links.remove(
+                    no,
+                    Removal {
+                        by: m.agent.clone(),
+                        at: m.t,
+                        seq: e.seq,
+                    },
+                );
+                let fid = id_of_ref(&rec.from);
+                if let Some(tid) = id_of_ref(&rec.to) {
+                    if let (Some(s), Some(fid)) = (v.inbound.get_mut(&tid), fid) {
+                        s.remove(&(rec.ty.clone(), fid));
+                    }
+                    if let Some(it) = fid.and_then(|f| v.items.get_mut(&f)) {
+                        it.links.retain(|l| !(l.ty == rec.ty && l.to == tid));
+                    }
+                }
+                let _ = link;
+                if let Some(it) = fid.and_then(|f| v.items.get_mut(&f)) {
+                    let version = it.version;
+                    it.history.push(HistEntry {
+                        version,
+                        seq: e.seq,
+                        meta: m,
+                        ev,
+                    });
+                }
             }
             Event::Patched { .. }
             | Event::Moved { .. }
@@ -532,17 +805,63 @@ impl Projection for ItemsProjection {
                             v.children.entry(*t).or_default().insert(id);
                         }
                     }
+                    // an old link: it sat on the source item's stream and
+                    // counted as one of its versions. It still does, on
+                    // replay; it also becomes a link record.
                     Event::LinkAdded { link } => {
-                        it.links.push(link.clone());
-                        v.inbound
-                            .entry(link.to)
-                            .or_default()
-                            .insert((link.ty.clone(), id));
+                        let (Some(from), Ok(to)) = (ref_of_id(id), Ref::parse(&link.to)) else {
+                            v.bad.push(e.seq);
+                            return;
+                        };
+                        let mut return_dup = false;
+                        // a repeat of a link that is already live adds nothing
+                        if v.links.find(&from, &link.ty, &to).is_some() {
+                            return_dup = true;
+                        }
+                        if return_dup {
+                            // keep the version bump and history below
+                        } else if let Some(tid) = id_of_ref(&to) {
+                            it.links.push(Link {
+                                ty: link.ty.clone(),
+                                to: tid,
+                            });
+                            v.inbound
+                                .entry(tid)
+                                .or_default()
+                                .insert((link.ty.clone(), id));
+                        }
+                        if !return_dup {
+                            let no = next_lk(&v.next_num);
+                            add_link_record(
+                                &mut v.links,
+                                &mut v.next_num,
+                                no,
+                                from,
+                                to,
+                                link,
+                                &m,
+                                e.seq,
+                            );
+                        }
                     }
                     Event::LinkRemoved { link } => {
-                        it.links.retain(|l| l != link);
-                        if let Some(s) = v.inbound.get_mut(&link.to) {
-                            s.remove(&(link.ty.clone(), id));
+                        if let (Some(from), Ok(to)) = (ref_of_id(id), Ref::parse(&link.to)) {
+                            if let Some(tid) = id_of_ref(&to) {
+                                it.links.retain(|l| !(l.ty == link.ty && l.to == tid));
+                                if let Some(s) = v.inbound.get_mut(&tid) {
+                                    s.remove(&(link.ty.clone(), id));
+                                }
+                            }
+                            while let Some(no) = v.links.find(&from, &link.ty, &to).map(|r| r.no) {
+                                v.links.remove(
+                                    no,
+                                    Removal {
+                                        by: m.agent.clone(),
+                                        at: m.t,
+                                        seq: e.seq,
+                                    },
+                                );
+                            }
                         }
                     }
                     Event::Closed { resolution } => {
@@ -704,9 +1023,13 @@ mod tests {
                 remove: vec![],
             },
             Event::LinkAdded {
-                link: Link {
+                link: LinkBody {
                     ty: "x".into(),
-                    to: 1,
+                    to: "FT-1".into(),
+                    from: None,
+                    note: None,
+                    anchor: None,
+                    meta: None,
                 },
             },
         ];
@@ -718,9 +1041,13 @@ mod tests {
                 before: FieldMap::new(),
             },
             Event::LinkRemoved {
-                link: Link {
+                link: LinkBody {
                     ty: "x".into(),
-                    to: 1,
+                    to: "FT-1".into(),
+                    from: None,
+                    note: None,
+                    anchor: None,
+                    meta: None,
                 },
             },
             Event::Closed { resolution: None },
