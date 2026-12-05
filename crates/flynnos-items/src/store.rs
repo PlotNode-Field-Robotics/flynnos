@@ -159,6 +159,12 @@ pub struct ClaimGrant {
     pub committed: Committed,
 }
 
+/// Whether a claim was made through the engine's hold calls (one item, the
+/// engine note) and not with the interim claim tool.
+pub fn is_engine_hold(c: &crate::model::ClaimRec) -> bool {
+    c.items.len() == 1 && c.note.as_deref() == Some(ENGINE_HOLD_NOTE)
+}
+
 /// Why a checked commit wrote nothing.
 #[derive(Debug)]
 pub enum CommitErr<E> {
@@ -207,6 +213,11 @@ pub struct ItemStore<S: Store> {
     clock: Arc<dyn Clock>,
     rng: Arc<dyn Rng>,
 }
+
+/// The note on a claim made through the shared write engine's hold calls. It
+/// tells an engine hold from a claim made with the interim `claim` tool; the
+/// interim tool refuses notes that start with it.
+pub const ENGINE_HOLD_NOTE: &str = "mws.hold";
 
 pub const MIN_TTL_MS: i64 = 1_000;
 pub const DEFAULT_TTL_MS: i64 = 900_000;
@@ -488,6 +499,15 @@ where
     ) -> Result<ClaimGrant, Failure> {
         let mut g = self.lock();
         let now = self.clock.now_ms();
+        if note
+            .as_deref()
+            .is_some_and(|n| n.starts_with(ENGINE_HOLD_NOTE))
+        {
+            return Err(Failure::new(
+                "invalid_argument",
+                format!("a claim note cannot start with {ENGINE_HOLD_NOTE}"),
+            ));
+        }
         if items.is_empty() || items.len() > 50 {
             return Err(Failure::new("invalid_argument", "claim 1 to 50 items"));
         }
@@ -757,7 +777,9 @@ where
         }
         let expires = now_ms.saturating_add(ttl_ms);
         if let Some(c) = g.view.live_claim(item, now_ms) {
-            if c.holder != *who {
+            // An interim claim is never renewed or taken over here, not even
+            // by its own holder: it keeps its token rules.
+            if !is_engine_hold(c) || c.holder != *who {
                 return Err(HoldErr::Locked {
                     held_by: Some(c.holder.clone()),
                 });
@@ -786,13 +808,9 @@ where
         }
         let mine = g
             .view
-            .item_claim
-            .keys()
-            .filter(|i| {
-                g.view
-                    .live_claim(**i, now_ms)
-                    .is_some_and(|c| c.holder == *who)
-            })
+            .claims
+            .values()
+            .filter(|c| is_engine_hold(c) && c.live(now_ms) && c.holder == *who)
             .count();
         if mine >= max_per_holder {
             return Err(HoldErr::TooMany);
@@ -807,7 +825,7 @@ where
             token_hash: sha256_hex(hex(&raw).as_bytes()),
             ttl_ms,
             expires_ms: expires,
-            note: None,
+            note: Some(ENGINE_HOLD_NOTE.to_owned()),
         };
         self.write_streams(
             &mut g,
@@ -830,7 +848,7 @@ where
     pub fn hold_release(&self, who: &Actor, claim: u64, now_ms: i64) -> Result<(), HoldErr> {
         let mut g = self.lock();
         match g.view.claims.get(&claim) {
-            Some(c) if c.live(now_ms) && c.holder == *who => {}
+            Some(c) if is_engine_hold(c) && c.live(now_ms) && c.holder == *who => {}
             _ => return Err(HoldErr::NoSuchHold),
         }
         self.write_streams(

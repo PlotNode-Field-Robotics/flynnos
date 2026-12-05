@@ -33,7 +33,7 @@ use mws_engine::step::{Step, is_handle};
 use mws_engine::version::Version;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The vocabulary's id; the part after the slash is bumped when a step kind
 /// or argument changes.
@@ -49,12 +49,18 @@ const KINDS: [&str; 7] = [
     "item.update",
 ];
 
+/// Per writer (agent, session): steps prepared so far and their records.
+type Scratch = BTreeMap<(String, String), (usize, Vec<WriteRec>)>;
+
 /// Items as an `mws-engine` domain.
 pub struct ItemsMws<S: disc::Store>
 where
     S::Error: std::fmt::Debug,
 {
     store: Arc<ItemStore<S>>,
+    /// Per writer: how many steps of the batch being prepared are done, and
+    /// their records (see `prepare`).
+    scratch: Mutex<Scratch>,
 }
 
 impl<S: disc::Store> ItemsMws<S>
@@ -63,7 +69,10 @@ where
 {
     /// The domain over `store`.
     pub fn new(store: Arc<ItemStore<S>>) -> Self {
-        Self { store }
+        Self {
+            store,
+            scratch: Mutex::new(BTreeMap::new()),
+        }
     }
 
     fn schema(&self) -> &dyn Schema {
@@ -140,6 +149,92 @@ fn step_refs(step: &Step) -> Vec<String> {
         }
     }
     out
+}
+
+/// An item as the steps before the current one in a batch left it.
+struct Snap {
+    kind: String,
+    fields: Map<String, Value>,
+    parent: Option<u64>,
+    links: Vec<(String, u64)>,
+    closed: Option<Option<String>>,
+}
+
+/// The state of `id` after `recs` are applied over the live `view`; `None`
+/// if it neither exists nor is created by `recs`.
+fn snap_after(view: &View, recs: &[WriteRec], id: u64) -> Option<Snap> {
+    let mut sn = view.items.get(&id).filter(|i| !i.voided).map(|i| Snap {
+        kind: i.kind.clone(),
+        fields: i.fields.clone(),
+        parent: i.parent,
+        links: i.links.iter().map(|l| (l.ty.clone(), l.to)).collect(),
+        closed: i.closed.as_ref().map(|c| c.resolution.clone()),
+    });
+    for r in recs {
+        match (r, sn.as_mut()) {
+            (
+                WriteRec::Create {
+                    id: cid,
+                    kind,
+                    fields,
+                    parent,
+                    links,
+                },
+                _,
+            ) if *cid == id => {
+                sn = Some(Snap {
+                    kind: kind.clone(),
+                    fields: fields.clone(),
+                    parent: *parent,
+                    links: links.clone(),
+                    closed: None,
+                });
+            }
+            (WriteRec::Patch { id: x, set, unset }, Some(s)) if *x == id => {
+                for (k, v) in set {
+                    s.fields.insert(k.clone(), v.clone());
+                }
+                for k in unset {
+                    s.fields.remove(k);
+                }
+            }
+            (WriteRec::Move { id: x, to }, Some(s)) if *x == id => s.parent = *to,
+            (WriteRec::Link { from, ty, to }, Some(s)) if *from == id => {
+                s.links.push((ty.clone(), *to));
+            }
+            (WriteRec::Unlink { id: x, ty, to }, Some(s)) if *x == id => {
+                s.links.retain(|(t, o)| !(t == ty && o == to));
+            }
+            (WriteRec::Close { id: x, resolution }, Some(s)) if *x == id => {
+                s.closed = Some(resolution.clone());
+            }
+            (WriteRec::Reopen { id: x }, Some(s)) if *x == id => s.closed = None,
+            _ => {}
+        }
+    }
+    sn
+}
+
+/// `T-12` for an id that exists or that `recs` create.
+fn name_after(schema: &dyn Schema, view: &View, recs: &[WriteRec], id: u64) -> String {
+    for r in recs {
+        if let WriteRec::Create { id: x, kind, .. } = r
+            && *x == id
+        {
+            return fmt_id_kind(schema, kind, id);
+        }
+    }
+    fmt_id(schema, view, id)
+}
+
+fn snap_json(name: &dyn Fn(u64) -> String, s: &Snap) -> Value {
+    json!({
+        "kind": s.kind,
+        "fields": s.fields,
+        "parent": s.parent.map(name),
+        "links": s.links.iter().map(|(t, to)| json!([t, name(*to)])).collect::<Vec<_>>(),
+        "closed": s.closed.as_ref().map(|r| json!({"resolution": r})),
+    })
 }
 
 // ------------------------------------------------------------ step <-> op
@@ -504,14 +599,34 @@ where
 
     fn prepare(
         &self,
-        _ctx: &Ctx<'_>,
+        ctx: &Ctx<'_>,
         step: &Resolved,
-        staged: &dyn Staged,
+        _staged: &dyn Staged,
     ) -> Result<Prepared, Problem> {
         let i = step.index;
         let s = &step.step;
         let schema = self.schema();
-        self.store.read(|view, _| {
+        // The records of the earlier steps of this batch, kept per writer.
+        // Prepare does not trust the staged view for them: ids and `before`
+        // values are folded from the records themselves over the live state.
+        let key = (ctx.principal.agent.clone(), ctx.principal.session.clone());
+        let earlier: Vec<WriteRec> = {
+            let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            let e = sc.entry(key.clone()).or_default();
+            if i == 0 {
+                *e = (0, Vec::new());
+            } else if e.0 != i {
+                return Err(problem(
+                    i,
+                    "",
+                    "internal_error",
+                    "prepare was called out of order for this batch; nothing was written",
+                ));
+            }
+            e.1.clone()
+        };
+        let out = self.store.read(|view, _| {
+            let name_of = |id: u64| name_after(schema, view, &earlier, id);
             let id_arg = |at: &str, v: Option<&Value>| -> Result<Option<u64>, Problem> {
                 match v {
                     None | Some(Value::Null) => Ok(None),
@@ -521,33 +636,24 @@ where
                     Some(_) => Err(problem(i, at, "invalid_argument", "must be an item id")),
                 }
             };
-            // A link may start at an item an earlier step of this batch made
-            // (its id is not in the ledger yet); every other step needs one.
-            let target = || -> Result<(u64, String), Problem> {
+            // The item this step writes, as earlier steps of the batch left it.
+            let target = || -> Result<(u64, Snap), Problem> {
                 let t = s.target.as_deref().ok_or_else(|| {
                     problem(i, "/target", "invalid_argument", "this step needs a target")
                 })?;
                 let id = parse_id(schema, t)
                     .map_err(|m| problem(i, "/target", "invalid_argument", m))?;
-                if !view.items.contains_key(&id) {
-                    if s.kind == "item.link" {
-                        return Ok((id, t.to_owned()));
-                    }
-                    return Err(problem(
+                match snap_after(view, &earlier, id) {
+                    Some(sn) => Ok((id, sn)),
+                    None => Err(problem(
                         i,
                         "/target",
                         "not_found",
                         format!("{t} does not exist"),
-                    ));
+                    )),
                 }
-                Ok((id, fmt_id(schema, view, id)))
             };
-            let current = |name: &str, id: u64| match (staged.state(name), view.items.get(&id)) {
-                (StagedState::Present(v), _) => v,
-                (_, Some(it)) => item_json(schema, view, it),
-                _ => json!({"fields": {}, "parent": null, "links": [], "closed": null}),
-            };
-            let rec_kv = |k: &str| {
+            let obj = |k: &str| {
                 s.args
                     .get(k)
                     .and_then(Value::as_object)
@@ -569,14 +675,12 @@ where
                     let kind = s.args.get("kind").and_then(Value::as_str).ok_or_else(|| {
                         problem(i, "/args/kind", "invalid_argument", "kind is required")
                     })?;
-                    // The next free id, past what earlier steps of this batch
-                    // already took (the staged view knows their targets).
-                    let mut id = view.next_item;
-                    while schema.kinds().iter().any(|k| {
-                        staged.state(&format!("{}-{id}", k.prefix)) != StagedState::Untouched
-                    }) {
-                        id += 1;
-                    }
+                    // The next free id past the creates earlier in this batch.
+                    let made = earlier
+                        .iter()
+                        .filter(|r| matches!(r, WriteRec::Create { .. }))
+                        .count() as u64;
+                    let id = view.next_item + made;
                     let mut links = Vec::new();
                     for (li, l) in s
                         .args
@@ -587,22 +691,15 @@ where
                         .enumerate()
                     {
                         let ty = l.get("type").and_then(Value::as_str).unwrap_or_default();
-                        let to = id_arg(&format!("/args/links/{li}/to"), l.get("to"))?.ok_or_else(
-                            || {
-                                problem(
-                                    i,
-                                    &format!("/args/links/{li}/to"),
-                                    "invalid_argument",
-                                    "to is required",
-                                )
-                            },
-                        )?;
+                        let at = format!("/args/links/{li}/to");
+                        let to = id_arg(&at, l.get("to"))?
+                            .ok_or_else(|| problem(i, &at, "invalid_argument", "to is required"))?;
                         links.push((ty.to_owned(), to));
                     }
                     recs.push(WriteRec::Create {
                         id,
                         kind: kind.to_owned(),
-                        fields: rec_kv("fields"),
+                        fields: obj("fields"),
                         parent: id_arg("/args/parent", s.args.get("parent"))?,
                         links,
                     });
@@ -611,12 +708,10 @@ where
                     summary = format!("created {target_name} ({kind})");
                 }
                 "item.update" => {
-                    let (id, name) = target()?;
-                    let cur = current(&name, id);
-                    let have = cur["fields"].as_object().cloned().unwrap_or_default();
-                    let set: Map<String, Value> = rec_kv("set")
+                    let (id, cur) = target()?;
+                    let set: Map<String, Value> = obj("set")
                         .into_iter()
-                        .filter(|(k, v)| have.get(k) != Some(v))
+                        .filter(|(k, v)| cur.fields.get(k) != Some(v))
                         .collect();
                     let unset: Vec<String> = s
                         .args
@@ -625,83 +720,74 @@ where
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
-                        .filter(|k| have.contains_key(*k))
+                        .filter(|k| cur.fields.contains_key(*k))
                         .map(str::to_owned)
                         .collect();
-                    summary = format!("updated {name}: {} set, {} unset", set.len(), unset.len());
+                    target_name = name_of(id);
+                    summary = format!(
+                        "updated {target_name}: {} set, {} unset",
+                        set.len(),
+                        unset.len()
+                    );
+                    before = Some(snap_json(&name_of, &cur));
                     if !set.is_empty() || !unset.is_empty() {
                         recs.push(WriteRec::Patch { id, set, unset });
                     }
-                    before = Some(cur);
-                    target_name = name;
                 }
                 "item.move" => {
-                    let (id, name) = target()?;
-                    let cur = current(&name, id);
+                    let (id, cur) = target()?;
                     let to = id_arg("/args/parent", s.args.get("parent"))?;
-                    let now_parent = cur["parent"]
-                        .as_str()
-                        .and_then(|p| parse_id(schema, p).ok());
-                    if now_parent != to {
+                    if cur.parent != to {
                         recs.push(WriteRec::Move { id, to });
                     }
-                    summary = format!("moved {name}");
-                    before = Some(cur);
-                    target_name = name;
+                    target_name = name_of(id);
+                    summary = format!("moved {target_name}");
+                    before = Some(snap_json(&name_of, &cur));
                 }
                 "item.link" => {
-                    let (id, name) = target()?;
-                    let cur = current(&name, id);
+                    let (id, cur) = target()?;
                     let (ty, to) = ty_to()?;
-                    let to_name = fmt_id(schema, view, to);
-                    let has = cur["links"].as_array().is_some_and(|ls| {
-                        ls.iter()
-                            .any(|l| l[0] == json!(ty) && l[1] == json!(to_name))
-                    });
-                    if !has {
+                    if !cur.links.iter().any(|(t, x)| *t == ty && *x == to) {
                         recs.push(WriteRec::Link {
                             from: id,
                             ty: ty.clone(),
                             to,
                         });
                     }
-                    summary = format!("linked {name} {ty} {to_name}");
-                    before = Some(cur);
-                    target_name = name;
+                    target_name = name_of(id);
+                    summary = format!("linked {target_name} {ty} {}", name_of(to));
+                    before = Some(snap_json(&name_of, &cur));
                 }
                 "item.unlink" => {
-                    let (id, name) = target()?;
-                    let cur = current(&name, id);
+                    let (id, cur) = target()?;
                     let (ty, to) = ty_to()?;
                     recs.push(WriteRec::Unlink {
                         id,
                         ty: ty.clone(),
                         to,
                     });
-                    summary = format!("unlinked {name} {ty} {}", fmt_id(schema, view, to));
-                    before = Some(cur);
-                    target_name = name;
+                    target_name = name_of(id);
+                    summary = format!("unlinked {target_name} {ty} {}", name_of(to));
+                    before = Some(snap_json(&name_of, &cur));
                 }
                 "item.close" => {
-                    let (id, name) = target()?;
-                    let cur = current(&name, id);
+                    let (id, cur) = target()?;
                     let resolution = s
                         .args
                         .get("resolution")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                     recs.push(WriteRec::Close { id, resolution });
-                    summary = format!("closed {name}");
-                    before = Some(cur);
-                    target_name = name;
+                    target_name = name_of(id);
+                    summary = format!("closed {target_name}");
+                    before = Some(snap_json(&name_of, &cur));
                 }
                 "item.reopen" => {
-                    let (id, name) = target()?;
-                    let cur = current(&name, id);
+                    let (id, cur) = target()?;
                     recs.push(WriteRec::Reopen { id });
-                    summary = format!("reopened {name}");
-                    before = Some(cur);
-                    target_name = name;
+                    target_name = name_of(id);
+                    summary = format!("reopened {target_name}");
+                    before = Some(snap_json(&name_of, &cur));
                 }
                 other => {
                     return Err(problem(
@@ -712,16 +798,23 @@ where
                     ));
                 }
             }
-            Ok(Prepared {
-                target: Some(target_name),
-                before,
-                version: None,
-                records: recs
-                    .iter()
-                    .map(|r| serde_json::to_value(r).expect("records serialize"))
-                    .collect(),
-                summary,
-            })
+            Ok((target_name, before, summary, recs))
+        });
+        let (target_name, before, summary, recs) = out?;
+        let records = recs
+            .iter()
+            .map(|r| serde_json::to_value(r).expect("records serialize"))
+            .collect();
+        let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let e = sc.entry(key).or_default();
+        e.0 = i + 1;
+        e.1.extend(recs);
+        Ok(Prepared {
+            target: Some(target_name),
+            before,
+            version: None,
+            records,
+            summary,
         })
     }
 

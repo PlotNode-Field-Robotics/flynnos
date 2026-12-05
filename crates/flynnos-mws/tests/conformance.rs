@@ -1116,14 +1116,388 @@ fn principals_come_from_meta_config_or_the_connection_and_are_self_asserted() {
         default_session: None,
     };
     assert!(half.principal(None, &none).is_none());
-    // overlong and empty values are ignored, not trusted
+    // a stated value that is overlong, empty or not a string refuses the
+    // request; it does not fall back to the defaults
     let long = "x".repeat(129);
-    let m = meta(json!({"io.mws/principal": {"agent": long, "session": ""}}));
-    let p = cfg.principal(Some("c"), &m).unwrap();
-    assert_eq!((p.agent.as_str(), p.session.as_str()), ("claude-main", "c"));
+    for bad in [
+        json!({"agent": long, "session": "s"}),
+        json!({"agent": "a", "session": ""}),
+        json!({"agent": 7, "session": "s"}),
+    ] {
+        assert!(
+            cfg.principal(Some("c"), &meta(json!({"io.mws/principal": bad})))
+                .is_none()
+        );
+    }
     // never authenticated
     assert_eq!(
         cfg.principal(Some("c"), &none).unwrap().assurance,
         Assurance::SelfAsserted
     );
+}
+
+// ------------------------------------------------- review fixes (PR #30)
+
+struct NestSchema {
+    kinds: Vec<flynnos_items::schema::KindSpec>,
+    links: Vec<flynnos_items::schema::LinkType>,
+}
+
+impl NestSchema {
+    fn new() -> Self {
+        use flynnos_items::schema::{FieldSpec, FieldType, KindSpec, LinkType};
+        NestSchema {
+            kinds: vec![KindSpec {
+                name: "task".into(),
+                prefix: "T".into(),
+                parent_kinds: vec!["task".into()],
+                fields: vec![FieldSpec::new(
+                    "title",
+                    FieldType::Text { max: 100 },
+                    true,
+                    "t",
+                )],
+            }],
+            links: vec![LinkType {
+                name: "blocks".into(),
+                acyclic: true,
+                description: "b".into(),
+            }],
+        }
+    }
+}
+
+impl flynnos_items::Schema for NestSchema {
+    fn name(&self) -> &str {
+        "nest/1"
+    }
+    fn kinds(&self) -> &[flynnos_items::schema::KindSpec] {
+        &self.kinds
+    }
+    fn link_types(&self) -> &[flynnos_items::schema::LinkType] {
+        &self.links
+    }
+    fn summary_fields(&self) -> &[&str] {
+        &["title"]
+    }
+}
+
+fn open_nest() -> Arc<ItemStore<Mem>> {
+    Arc::new(
+        ItemStore::open(
+            Mem::new(),
+            Arc::new(NestSchema::new()),
+            Arc::new(ManualClock::new(1_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn a_concurrent_link_that_closes_a_loop_is_refused_though_every_read_is_unchanged() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r); // E-1, T-2, T-3
+    r.run(
+        &who("s"),
+        11,
+        "t4",
+        &[create(
+            None,
+            "task",
+            json!({"title": "fourth"}),
+            Some("E-1"),
+        )],
+    )
+    .unwrap();
+    // T-3 blocks T-4
+    r.run(
+        &who("s"),
+        12,
+        "l34",
+        &[at(
+            step(
+                "item.link",
+                Some("T-3"),
+                json!({"type": "blocks", "to": "T-4"}),
+            ),
+            "v:1",
+        )],
+    )
+    .unwrap();
+    // A plans T-2 blocks T-3 (reads T-2 and T-3)
+    let a = who("a");
+    let a_steps = [at(
+        step(
+            "item.link",
+            Some("T-2"),
+            json!({"type": "blocks", "to": "T-3"}),
+        ),
+        "v:1",
+    )];
+    let reads = r.plan(&a, 20, &a_steps).unwrap();
+    // B commits T-4 blocks T-2: T-2 and T-3 keep their versions
+    r.run(
+        &who("b"),
+        21,
+        "l42",
+        &[at(
+            step(
+                "item.link",
+                Some("T-4"),
+                json!({"type": "blocks", "to": "T-2"}),
+            ),
+            "v:1",
+        )],
+    )
+    .unwrap();
+    assert_eq!(r.domain.current_version("T-2"), Some(Version("v:1".into())));
+    assert_eq!(r.domain.current_version("T-3"), Some(Version("v:2".into())));
+    let mid = snapshot(&r.store);
+    let err = r.commit(&a, 22, "ka", &a_steps, reads).unwrap_err();
+    assert!(
+        matches!(err, JournalError::Conflict { ref target, .. } if target == "T-2"),
+        "{err:?}"
+    );
+    assert_eq!(mid, snapshot(&r.store));
+    // re-planned against the new state, the planner refuses it as a cycle
+    let ps = r.plan(&a, 23, &a_steps).unwrap_err();
+    assert_eq!(ps[0].code, "cycle");
+}
+
+#[test]
+fn a_concurrent_move_that_closes_a_parent_loop_is_refused_too() {
+    let mut r = Rig::new(open_nest());
+    let s = who("s");
+    // T-1 top; T-2 under T-1; T-3 top; T-4 under T-3
+    r.run(
+        &s,
+        1,
+        "seed",
+        &[
+            create(Some("$a"), "task", json!({"title": "a"}), None),
+            create(None, "task", json!({"title": "b"}), Some("$a")),
+            create(Some("$c"), "task", json!({"title": "c"}), None),
+            create(None, "task", json!({"title": "d"}), Some("$c")),
+        ],
+    )
+    .unwrap();
+    // A: move T-1 under T-4 (reads T-1 and T-4)
+    let a = who("a");
+    let a_steps = [at(
+        step("item.move", Some("T-1"), json!({"parent": "T-4"})),
+        "v:1",
+    )];
+    let reads = r.plan(&a, 5, &a_steps).unwrap();
+    // B: move T-3 under T-2 (only T-3 changes)
+    r.run(
+        &who("b"),
+        6,
+        "mv",
+        &[at(
+            step("item.move", Some("T-3"), json!({"parent": "T-2"})),
+            "v:1",
+        )],
+    )
+    .unwrap();
+    assert_eq!(r.domain.current_version("T-1"), Some(Version("v:1".into())));
+    assert_eq!(r.domain.current_version("T-4"), Some(Version("v:1".into())));
+    let mid = snapshot(&r.store);
+    let err = r.commit(&a, 7, "ka", &a_steps, reads).unwrap_err();
+    assert!(
+        matches!(err, JournalError::Conflict { ref target, .. } if target == "T-1"),
+        "{err:?}"
+    );
+    assert_eq!(mid, snapshot(&r.store));
+    assert_eq!(r.plan(&a, 8, &a_steps).unwrap_err()[0].code, "cycle");
+}
+
+#[test]
+fn prepare_folds_earlier_records_so_before_is_right_for_two_updates_to_one_item() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    let ctx = Ctx {
+        principal: &p,
+        now_ms: 9,
+    };
+    // an empty staged view: prepare must not depend on it
+    let empty = StagedMap::default();
+    let u1 = at(
+        step(
+            "item.update",
+            Some("T-2"),
+            json!({"set": {"title": "one", "priority": 2}}),
+        ),
+        "v:1",
+    );
+    let u2 = at(
+        step(
+            "item.update",
+            Some("T-2"),
+            json!({"set": {"title": "two"}, "unset": ["priority"]}),
+        ),
+        "v:1",
+    );
+    let p1 = r
+        .domain
+        .prepare(
+            &ctx,
+            &Resolved {
+                index: 0,
+                step: u1.clone(),
+            },
+            &empty,
+        )
+        .unwrap();
+    let p2 = r
+        .domain
+        .prepare(
+            &ctx,
+            &Resolved {
+                index: 1,
+                step: u2.clone(),
+            },
+            &empty,
+        )
+        .unwrap();
+    assert_eq!(
+        p1.before.as_ref().unwrap()["fields"],
+        json!({"title": "first"})
+    );
+    assert_eq!(
+        p2.before.as_ref().unwrap()["fields"],
+        json!({"title": "one", "priority": 2})
+    );
+    // and the ledger's own undo data agrees
+    let steps = [u1, u2.clone()];
+    let reads = vec![("T-2".to_owned(), Version("v:1".into()))];
+    let res = r.commit(&p, 10, "two-updates", &steps, reads).unwrap();
+    assert_eq!(
+        res.versions,
+        vec![("T-2".to_owned(), Version("v:3".into()))]
+    );
+    r.store.read(|v, _| {
+        let h = &v.items[&2].history;
+        let flynnos_items::model::Event::Patched { before, .. } = &h[2].ev else {
+            panic!()
+        };
+        assert_eq!(before["title"], json!("one"));
+        assert_eq!(before["priority"], json!(2));
+        assert_eq!(
+            v.items[&2].fields,
+            json!({"title": "two"}).as_object().unwrap().clone()
+        );
+    });
+    // out-of-order prepare is refused, not guessed
+    let late = r
+        .domain
+        .prepare(&ctx, &Resolved { index: 5, step: u2 }, &empty);
+    assert_eq!(late.unwrap_err().code, "internal_error");
+}
+
+#[test]
+fn created_ids_are_tracked_by_prepare_not_taken_from_the_staged_view() {
+    let r = Rig::new(open(Mem::new()));
+    let p = who("a");
+    let ctx = Ctx {
+        principal: &p,
+        now_ms: 1,
+    };
+    let empty = StagedMap::default();
+    let mut ids = Vec::new();
+    for (i, k) in ["epic", "epic", "task"].iter().enumerate() {
+        let parent = (*k == "task").then_some("E-2");
+        let prep = r
+            .domain
+            .prepare(
+                &ctx,
+                &Resolved {
+                    index: i,
+                    step: create(None, k, json!({"title": "x"}), parent),
+                },
+                &empty,
+            )
+            .unwrap();
+        ids.push(prep.target.unwrap());
+    }
+    assert_eq!(ids, ["E-1", "E-2", "T-3"]);
+    // a second batch starts over from the ledger
+    let again = r
+        .domain
+        .prepare(
+            &ctx,
+            &Resolved {
+                index: 0,
+                step: create(None, "epic", json!({"title": "y"}), None),
+            },
+            &empty,
+        )
+        .unwrap();
+    assert_eq!(again.target.as_deref(), Some("E-1"));
+}
+
+#[test]
+fn engine_holds_never_touch_interim_claims() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let a = who("a");
+    let a_actor = flynnos_items::Actor {
+        agent: "a".into(),
+        session: "a-s1".into(),
+    };
+    let now = r.store.now_ms() as u64;
+    let grant = r
+        .store
+        .claim(&a_actor, &[2, 3], 10_000, None, json!({}))
+        .unwrap();
+    // not even its own holder can take, renew or release it through the engine
+    assert_eq!(
+        r.holds.acquire(&a, "T-2", 1_000, now),
+        Err(HoldRefusal::Locked {
+            held_by: Some("a".into())
+        })
+    );
+    assert_eq!(
+        r.holds.release(&a, &format!("cl-{}", grant.claim), now),
+        Err(HoldRefusal::NoSuchHold)
+    );
+    assert!(
+        r.store.read(|v, _| v.live_claim(2, now as i64).is_some()),
+        "still held"
+    );
+    // it still blocks engine writes
+    assert!(r.holds.on("T-2", now).is_some());
+    // interim claims cannot pose as engine holds
+    let sneaky = r
+        .store
+        .claim(&a_actor, &[1], 10_000, Some("mws.hold".into()), json!({}));
+    assert_eq!(sneaky.unwrap_err().code, "invalid_argument");
+    // the per-holder limit counts holds, not items, and ignores interim claims
+    r.holds = DiscHolds::new(r.store.clone(), 900_000, 1);
+    let e1 = r.holds.acquire(&a, "E-1", 1_000, now).unwrap();
+    assert_eq!(
+        r.holds.acquire(&a, "T-99", 1_000, now),
+        Err(HoldRefusal::NoSuchHold)
+    );
+    assert_eq!(
+        r.holds.acquire(&a, "T-3", 1_000, now),
+        Err(HoldRefusal::Locked {
+            held_by: Some("a".into())
+        }) // T-3 is in the interim claim
+    );
+    r.holds.release(&a, &e1.id, now).unwrap();
+}
+
+#[test]
+fn records_with_a_zero_limit_return_one() {
+    let mut r = Rig::new(open(Mem::new()));
+    r.run(
+        &who("a"),
+        1,
+        "k",
+        &[create(None, "epic", json!({"title": "E"}), None)],
+    )
+    .unwrap();
+    assert_eq!(r.journal.records(1, 0).unwrap().len(), 1);
 }

@@ -190,3 +190,143 @@ pub fn events_for(view: &View, recs: &[WriteRec]) -> Result<Vec<(u64, Event)>, S
     }
     Ok(evs)
 }
+
+/// A write that would close a loop the planner forbids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CycleError {
+    /// The item whose parent or link would close the loop.
+    pub item: u64,
+    /// What would loop: `parent` or the acyclic link type.
+    pub edge: String,
+}
+
+/// Re-check, against the live `view`, that applying `recs` in order leaves
+/// no parent loop and no loop in an acyclic link type.
+///
+/// The planner's cycle checks walk edges of items they never record as
+/// reads, so a version compare alone cannot see a concurrent writer closing
+/// a loop between plan and commit. The commit runs this under the store lock
+/// instead, over the records it is about to write.
+pub fn check_acyclic(
+    schema: &dyn crate::schema::Schema,
+    view: &View,
+    recs: &[WriteRec],
+) -> Result<(), CycleError> {
+    use std::collections::BTreeSet;
+    let mut parents: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+    let mut added: BTreeSet<(String, u64, u64)> = BTreeSet::new();
+    let mut removed: BTreeSet<(String, u64, u64)> = BTreeSet::new();
+    let parent_of = |parents: &BTreeMap<u64, Option<u64>>, id: u64| match parents.get(&id) {
+        Some(p) => *p,
+        None => view.items.get(&id).and_then(|i| i.parent),
+    };
+    let ancestor_loop = |parents: &BTreeMap<u64, Option<u64>>, start: u64, target: u64| {
+        let mut cur = Some(start);
+        let mut guard = 0usize;
+        while let Some(c) = cur {
+            if c == target {
+                return true;
+            }
+            guard += 1;
+            if guard > 100_000 {
+                return true;
+            }
+            cur = parent_of(parents, c);
+        }
+        false
+    };
+    let edges = |added: &BTreeSet<(String, u64, u64)>,
+                 removed: &BTreeSet<(String, u64, u64)>,
+                 ty: &str,
+                 n: u64| {
+        let mut out: Vec<u64> = view
+            .items
+            .get(&n)
+            .map(|i| {
+                i.links
+                    .iter()
+                    .filter(|l| l.ty == ty && !removed.contains(&(ty.to_owned(), n, l.to)))
+                    .map(|l| l.to)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.extend(
+            added
+                .iter()
+                .filter(|(t, f, _)| t == ty && *f == n)
+                .map(|(_, _, to)| *to),
+        );
+        out
+    };
+    let reaches = |added: &BTreeSet<(String, u64, u64)>,
+                   removed: &BTreeSet<(String, u64, u64)>,
+                   ty: &str,
+                   from: u64,
+                   target: u64| {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![from];
+        while let Some(n) = stack.pop() {
+            if n == target {
+                return true;
+            }
+            if seen.insert(n) {
+                stack.extend(edges(added, removed, ty, n));
+            }
+        }
+        false
+    };
+    let acyclic = |ty: &str| schema.link_type(ty).is_some_and(|l| l.acyclic);
+    for r in recs {
+        match r {
+            WriteRec::Create {
+                id, parent, links, ..
+            } => {
+                if let Some(p) = parent
+                    && ancestor_loop(&parents, *p, *id)
+                {
+                    return Err(CycleError {
+                        item: *id,
+                        edge: "parent".into(),
+                    });
+                }
+                parents.insert(*id, *parent);
+                for (ty, to) in links {
+                    if acyclic(ty) && reaches(&added, &removed, ty, *to, *id) {
+                        return Err(CycleError {
+                            item: *id,
+                            edge: ty.clone(),
+                        });
+                    }
+                    added.insert((ty.clone(), *id, *to));
+                }
+            }
+            WriteRec::Move { id, to } => {
+                if let Some(p) = to
+                    && ancestor_loop(&parents, *p, *id)
+                {
+                    return Err(CycleError {
+                        item: *id,
+                        edge: "parent".into(),
+                    });
+                }
+                parents.insert(*id, *to);
+            }
+            WriteRec::Link { from, ty, to } => {
+                if acyclic(ty) && (from == to || reaches(&added, &removed, ty, *to, *from)) {
+                    return Err(CycleError {
+                        item: *from,
+                        edge: ty.clone(),
+                    });
+                }
+                removed.remove(&(ty.clone(), *from, *to));
+                added.insert((ty.clone(), *from, *to));
+            }
+            WriteRec::Unlink { id, ty, to } => {
+                added.remove(&(ty.clone(), *id, *to));
+                removed.insert((ty.clone(), *id, *to));
+            }
+            WriteRec::Patch { .. } | WriteRec::Close { .. } | WriteRec::Reopen { .. } => {}
+        }
+    }
+    Ok(())
+}

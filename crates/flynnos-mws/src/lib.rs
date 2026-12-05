@@ -16,6 +16,13 @@
 //!   session from `_meta`, configuration or the transport session, always
 //!   `self_asserted`.
 //!
+//! ## Clock
+//!
+//! Every `now_ms` the engine passes (`Ctx`, `Expect`, hold calls) must be
+//! wall-clock epoch milliseconds from the same clock as the
+//! [`flynnos_items::ItemStore`]'s: hold expiries are stored in the ledger and
+//! compared with it.
+//!
 //! Nothing here replaces the interim `plan`/`apply` in `flynnos-mcp`; the
 //! server switches over once `mws-engine` ships its plan and `invoke_safe`.
 //!
@@ -43,8 +50,8 @@ pub mod journal;
 pub mod principal;
 
 pub use domain::{ItemsMws, VOCABULARY_ID};
-pub use holds::DiscHolds;
-pub use journal::{ATOMIC_TAG, DiscJournal};
+pub use holds::{DiscHolds, HoldFailure};
+pub use journal::{ATOMIC_TAG, DiscJournal, OUTCOME_UNKNOWN};
 pub use principal::ConfigPrincipals;
 
 use flynnos_items::Actor;

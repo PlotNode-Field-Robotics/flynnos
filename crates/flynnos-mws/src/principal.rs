@@ -7,7 +7,8 @@ use serde_json::{Map, Value};
 const MAX_LEN: usize = 128;
 
 /// Agent: the request's `_meta["io.mws/principal"]`, else `default_agent`.
-/// Session: the same `_meta`, else the transport's connection id (for HTTP,
+/// A stated value that is empty, over-long or not a string refuses the
+/// request. Session: the same `_meta`, else the transport's connection id (for HTTP,
 /// the MCP session header the server hands in as `connection`), else
 /// `default_session`. With no agent or no session the request is refused
 /// (`None`). The assurance
@@ -29,9 +30,19 @@ fn clean(s: Option<&str>) -> Option<String> {
 impl PrincipalSource for ConfigPrincipals {
     fn principal(&self, connection: Option<&str>, meta: &Map<String, Value>) -> Option<Principal> {
         let stated = meta.get(PRINCIPAL_META_KEY).and_then(Value::as_object);
-        let field = |k: &str| clean(stated.and_then(|o| o.get(k)).and_then(Value::as_str));
-        let agent = field("agent").or_else(|| clean(self.default_agent.as_deref()))?;
+        // A value the caller sent but that is empty, over-long or not a
+        // string refuses the request; it never falls back to a default.
+        let field = |k: &str| -> Result<Option<String>, ()> {
+            match stated.and_then(|o| o.get(k)) {
+                None => Ok(None),
+                Some(v) => clean(v.as_str()).map(Some).ok_or(()),
+            }
+        };
+        let agent = field("agent")
+            .ok()?
+            .or_else(|| clean(self.default_agent.as_deref()))?;
         let session = field("session")
+            .ok()?
             .or_else(|| clean(connection))
             .or_else(|| clean(self.default_session.as_deref()))?;
         Some(Principal {

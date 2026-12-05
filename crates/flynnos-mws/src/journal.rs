@@ -7,6 +7,23 @@
 //! fence compare runs under the store lock immediately before the append, so
 //! no other writer can slip in between, and a refusal appends nothing.
 //!
+//! ## Outcome unknown
+//!
+//! If the store fails after the batch was handed to it, it is not known
+//! whether the batch is durable. The store then stops writing (it is
+//! poisoned) until restart, and the restart replays whatever really reached
+//! the file, so a lookup of the idempotency key in [`Journal::records`]
+//! after the restart settles it. `JournalError` has no variant for this, so
+//! it comes back as `Unavailable` with the message prefix
+//! [`OUTCOME_UNKNOWN`]; callers must not treat that one as "not written".
+//! An `OutcomeUnknown` variant is asked for upstream.
+//!
+//! ## Clock
+//!
+//! `Expect::now_ms` must be wall-clock epoch milliseconds from the same
+//! clock the [`ItemStore`] uses: hold expiries in the ledger are written
+//! from it and compared with it.
+//!
 //! Sequence numbers are the ledger's journal numbers (from 1). Journal
 //! records written by the interim server or by holds carry no tag and are
 //! skipped by [`Journal::records`].
@@ -14,7 +31,7 @@
 use crate::{actor_of, ms, version_of};
 use flynnos_items::model::View;
 use flynnos_items::plan::{fmt_id_kind, parse_id};
-use flynnos_items::rec::WriteRec;
+use flynnos_items::rec::{WriteRec, check_acyclic};
 use flynnos_items::store::CommitErr;
 use flynnos_items::{Actor, ItemStore};
 use mws_engine::hold::Fence;
@@ -25,6 +42,9 @@ use mws_engine::version::Version;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// The message prefix of an `Unavailable` whose outcome is not known.
+pub const OUTCOME_UNKNOWN: &str = "outcome unknown:";
 
 /// The tag on the journal blob of an engine atomic batch.
 pub const ATOMIC_TAG: &str = "mws.atomic/1";
@@ -52,7 +72,13 @@ where
 
     /// The refusal for `expect`, if the live state breaks it. Fences first
     /// (who may write), then versions (what they read).
-    fn compare(&self, view: &View, expect: &Expect) -> Result<(), JournalError> {
+    fn compare(
+        &self,
+        view: &View,
+        expect: &Expect,
+        recs: &[WriteRec],
+        name_of: &dyn Fn(u64) -> String,
+    ) -> Result<(), JournalError> {
         let now = ms(expect.now_ms);
         let me = actor_of(&expect.principal);
         for f in &expect.fences {
@@ -88,7 +114,18 @@ where
                 });
             }
         }
-        Ok(())
+        // What the reads cannot show: the planner walks parent and acyclic-link
+        // edges of items it never records as reads, so a writer that closed a
+        // loop since the plan leaves every read version unchanged. Check the
+        // records themselves against the live edges, here under the lock.
+        check_acyclic(&**self.store.schema(), view, recs).map_err(|c| {
+            let item = view.items.get(&c.item);
+            JournalError::Conflict {
+                target: name_of(c.item),
+                current: item.map(|i| version_of(i.version)),
+                changed_by: item.map(|i| i.updated.agent.clone()),
+            }
+        })
     }
 
     /// `T-12` for each id a batch writes (kinds of new items come from the
@@ -166,18 +203,18 @@ where
                 &actor,
                 ms(batch.expect.now_ms),
                 &recs,
-                |view| self.compare(view, &batch.expect),
+                |view| self.compare(view, &batch.expect, &recs, &name_of),
                 blob,
             )
             .map_err(|e| match e {
                 CommitErr::Check(e) => e,
-                CommitErr::IdsMoved { chosen, next_free } => JournalError::Conflict {
+                CommitErr::IdsMoved { chosen, .. } => JournalError::Conflict {
                     target: name_of(chosen),
-                    current: Some(Version(format!("next_free:{next_free}"))),
+                    current: None,
                     changed_by: None,
                 },
                 CommitErr::Failed(f) if f.unknown => {
-                    unavailable(format!("outcome unknown: {}", f.message))
+                    unavailable(format!("{OUTCOME_UNKNOWN} {}", f.message))
                 }
                 CommitErr::Failed(f) => unavailable(f.message),
             })?;
@@ -199,7 +236,7 @@ where
         self.store.read(|v, _| {
             let mut out = Vec::new();
             for (no, rec) in v.journal.range(from.max(1)..) {
-                if out.len() >= limit {
+                if out.len() >= limit.max(1) {
                     break;
                 }
                 let b = &rec.blob;
