@@ -1,0 +1,51 @@
+# cargo-fuzz targets for the DISC crates. Its own workspace (the empty
+# [workspace] table below keeps it out of the root one), so the nightly
+# compiler and libFuzzer never touch the normal build, CI or cargo-deny.
+[package]
+name = "flynnos-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+disc = { path = "../crates/disc" }
+disc-sha256 = { path = "../crates/disc-sha256" }
+disc-store-file = { path = "../crates/disc-store-file" }
+
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "header_decode"
+path = "fuzz_targets/header_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_replay"
+path = "fuzz_targets/decode_replay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify_chain"
+path = "fuzz_targets/verify_chain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store_torn_tail"
+path = "fuzz_targets/store_torn_tail.rs"
+test = false
+doc = false
+bench = false

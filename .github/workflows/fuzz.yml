@@ -1,0 +1,203 @@
+# Nightly fuzzing. NOT a required check and never blocks a pull request: it
+# runs on a schedule and on dispatch. A crash opens or updates an issue
+# labelled `nightly`.
+#
+#   fuzz    one job per cargo-fuzz target (fuzz/fuzz_targets), each capped in time.
+#           The corpus is restored from and saved to the actions cache between
+#           runs; a crash uploads its input as an artifact and fails the job.
+#   report  the only job with issues: write. Files the issue.
+#
+# The fuzz crate is its own workspace (fuzz/) on a pinned nightly compiler. The
+# one place the nightly is named is fuzz/rust-toolchain.toml.
+name: fuzz
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds to fuzz each target"
+        default: "600"
+        type: string
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash # -eo pipefail
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  FUZZ_SECONDS_INPUT: ${{ inputs.seconds || '600' }}
+  # The job allows 60 minutes: build and corpus handling take well under 15.
+  FUZZ_MAX_SECONDS: "2400"
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [header_decode, decode_replay, verify_chain, store_torn_tail]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchains
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          # The nightly (and rust-src, for the sanitizer std build) come from
+          # fuzz/rust-toolchain.toml.
+          (cd fuzz && rustup toolchain install)
+
+      - name: Time cap for this run
+        run: |
+          s="$FUZZ_SECONDS_INPUT"
+          if ! [[ "$s" =~ ^[0-9]+$ ]] || [ "$s" -lt 10 ]; then
+            echo "::warning::seconds input '$s' is not a number of 10 or more; using 600"; s=600
+          fi
+          if [ "$s" -gt "$FUZZ_MAX_SECONDS" ]; then
+            echo "::warning::seconds input $s is over the cap of $FUZZ_MAX_SECONDS (the job times out at 60 minutes); using the cap"; s="$FUZZ_MAX_SECONDS"
+          fi
+          echo "FUZZ_SECONDS=$s" >> "$GITHUB_ENV"
+
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-fuzz@0.13
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            fuzz
+
+      # Newest saved corpus for this target (the key ends in the run id, so a
+      # prefix match finds the latest).
+      - name: Restore the corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      # Hash chains and file frames are out of reach for blind mutation, so a
+      # fresh corpus is seeded with the junk generator (valid and damaged files).
+      - name: Seed the corpus
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p "fuzz/corpus/$TARGET"
+          case "$TARGET" in
+            decode_replay) kind=ledger ;;
+            store_torn_tail) kind=store ;;
+            *) kind= ;;
+          esac
+          if [ -n "$kind" ]; then
+            cargo run --locked -q -p flynnos-junk -- "$kind" all --count 8 --seed "$GITHUB_RUN_NUMBER" --out "fuzz/corpus/$TARGET" > /dev/null
+          fi
+          echo "corpus files: $(find "fuzz/corpus/$TARGET" -type f | wc -l)"
+
+      - name: Fuzz (time capped)
+        id: run
+        env:
+          TARGET: ${{ matrix.target }}
+        working-directory: fuzz
+        run: |
+          set +e
+          cargo fuzz run "$TARGET" -- -max_total_time="$FUZZ_SECONDS" -timeout=20 -rss_limit_mb=2048 2>&1 | tee "$RUNNER_TEMP/fuzz.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "### fuzz $TARGET ($FUZZ_SECONDS s)"
+            grep -E '^(Done [0-9]+ runs|#[0-9]+.*DONE)' "$RUNNER_TEMP/fuzz.log" | tail -1 || true
+            echo "- exit code: $rc"
+            echo "- corpus files: $(find "corpus/$TARGET" -type f | wc -l)"
+            if [ -d "artifacts/$TARGET" ] && [ -n "$(ls -A "artifacts/$TARGET")" ]; then
+              echo "- crash inputs:"; ls "artifacts/$TARGET" | sed 's/^/  - /'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      # Keep the corpus from growing without bound: once a week, or when it has
+      # passed 3000 files, shrink it to the inputs that still add coverage.
+      - name: Minimise the corpus (weekly, or when large)
+        if: steps.run.outcome == 'success'
+        continue-on-error: true
+        env:
+          TARGET: ${{ matrix.target }}
+        working-directory: fuzz
+        run: |
+          files=$(find "corpus/$TARGET" -type f | wc -l)
+          if [ "$(date -u +%u)" = 7 ] || [ "$files" -gt 3000 ]; then
+            timeout 900 cargo fuzz cmin "$TARGET"
+            echo "- corpus minimised: $files -> $(find "corpus/$TARGET" -type f | wc -l) files" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Saved even when the run found a crash, so the next run starts where this one ended.
+      - name: Save the corpus
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: |
+            fuzz/artifacts/${{ matrix.target }}
+            ${{ runner.temp }}/fuzz.log
+          retention-days: 30
+          if-no-files-found: ignore
+
+  report:
+    needs: [fuzz]
+    if: always() && needs.fuzz.result == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fuzz-crash-*
+          path: ${{ runner.temp }}/crashes
+        continue-on-error: true
+
+      - name: File the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          repo="$GITHUB_REPOSITORY"
+          run_url="$GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID"
+          gh label create nightly --repo "$repo" --color D93F0B --description "Findings from non-blocking nightly jobs" 2>/dev/null || true
+
+          # A crash input is a file named crash-*, oom-*, timeout-* or leak-* in an artifact.
+          crashes=$(find "$RUNNER_TEMP/crashes" -type f \( -name 'crash-*' -o -name 'oom-*' -o -name 'timeout-*' -o -name 'leak-*' \) 2>/dev/null | sed "s#^$RUNNER_TEMP/crashes/##" | sort || true)
+          if [ -n "$crashes" ]; then
+            title="nightly: fuzz crash"
+            body=$(printf 'A fuzz target crashed.\n\n- run: %s\n- ref: %s\n- commit: %s\n\nCrash inputs (download the artifact `fuzz-crash-<target>` from the run page):\n\n%s\n\nReproduce: `cd fuzz && cargo fuzz run <target> <path-to-input>` (needs the pinned nightly). Then fix the bug and add the input as a regression test. This workflow never blocks a pull request; this issue is how a crash gets noticed.\n' \
+              "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA" "$(printf '%s\n' "$crashes" | sed 's/^/- /')")
+          else
+            title="nightly: fuzz job failing"
+            body=$(printf 'A fuzz job failed without leaving a crash input (setup, build or runner trouble).\n\n- run: %s\n- ref: %s\n- commit: %s\n\nThe job log has the details. This workflow never blocks a pull request.\n' "$run_url" "$GITHUB_REF_NAME" "$GITHUB_SHA")
+          fi
+          num=$(TITLE="$title" gh issue list --repo "$repo" --label nightly --state open --limit 100 --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --repo "$repo" --body "$body"
+          else
+            gh issue create --repo "$repo" --title "$title" --label nightly --body "$body"
+          fi
