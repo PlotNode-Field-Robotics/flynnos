@@ -24,6 +24,7 @@ This repository is the OS itself. It is a normal Rust workspace with normal CI.
 | [`trail`](crates/trail) | The event log read through upcasters (old payload versions are upgraded on read), plus a projection fold and a "rebuild from empty equals incremental" check. |
 | [`flynnos-platform`](crates/flynnos-platform) | Everything that differs between macOS and Linux, in one small crate: data/config/log directories per OS (with overrides), launchd and systemd service install/uninstall/status, the single-instance lock on the data dir, clean shutdown on signals. One dependency (`signal-hook`). |
 | [`flynnosd`](crates/flynnosd) | The service binary: TOML config, opens the DISC file store in the data dir, health endpoint, structured logs, and `install`, `uninstall`, `run`, `status`, `export`, `import`. Dependencies: `toml` (config parser) and `flynnos-platform`. |
+| [`flynnos-recur`](crates/flynnos-recur) | The recurrence engine for tickets: a series with calendar, since-done and meter triggers (whichever first), missed styles (stay overdue, catch up, skip), warning window, end conditions, and "this instance" versus "from now on" edits. Pure logic, injected clock, no I/O. One dependency (`jiff`, bundled tz database); `serde` is an optional feature. |
 
 The DISC crates (`disc*`, `trail`) use only the Rust standard library. Other code in this
 repository (the test scripts in `arcade/`) is shell because it only drives
