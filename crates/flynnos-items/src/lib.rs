@@ -13,6 +13,7 @@ pub mod canon;
 pub mod engine;
 pub mod model;
 pub mod plan;
+pub mod rec;
 pub mod schema;
 pub mod store;
 
