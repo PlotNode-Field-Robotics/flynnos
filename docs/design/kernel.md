@@ -1,0 +1,333 @@
+# FlynnOS kernel: build spec (v1)
+
+Status: **buildable spec** for issue #61 (K-0, epic #60), under decision F-014 (PR #59). It defines TRON (the single writer), the rules layer, USER RIGHTS, provenance stamps and the proofs, and splits the work into K-1 to K-4 (#62 to #65). Points that need the owner are in §8.
+
+Inputs: F-001 to F-014; `tickets-spec.md` (WP-1 to WP-12); the code on `main` (`disc`, `trail`, `flynnos-items`, `flynnos-mws`, `flynnos-mcp`, `flynnosd`) and PR #45 (`wp1-registry-numbering`); the shared `mws-engine` (S.A.W. #545 on main, #564 pending: `Problem.message`, `prepare(.., earlier, ..)`, `JournalError::{Unknown, Invalid, IdTaken}`); and the pre-reset design (TRON, DISC K0, SARK K1, LASER v2, USER RIGHTS, the provenance order), which is history: its OS ideas are kept, its ceremony (GIBBS, blind twins, rule cards, a SQL second engine) is not.
+
+Words: **kernel** = DISC + TRON. **TRON** = the crate `flynnos-tron`: the one commit path, the rules layer runner, USER RIGHTS and provenance stamping. **Plugin** = a crate that registers kinds, ops, link rules and a rule pack (tickets, assets, links, projects, blobs, later lists, calendar, notes).
+
+---
+
+## 1. Why, and the shape
+
+Today every write goes through `ItemStore` (one mutex, one DISC batch per write), but there are eleven public write methods on it (`commit`, `commit_checked`, `comment`, `comment_many`, `claim`, `renew`, `release`, `release_many`, `journal_only`, `hold_acquire`, `hold_release`), two engines call them (the interim one in `flynnos-mcp/src/interim.rs` and the mws bridge in `flynnos-mws`), every record is stamped `ai_guess` by hard-coded constant, the seal's rule fingerprint is zeros, and plugin checks live in `Schema::validate`, which sees one record at a time. The kernel closes those gaps:
+
+```
+callers:   MCP (flynnos-mcp)   CLI (flynnos)   web view (later)   connectors (later, own processes)
+               │                    │                │                    │
+               └────────────── Principal + request ──┴────────────────────┘
+                                         │
+flynnos-tron   ┌─────────────────────────▼─────────────────────────────┐
+(the kernel)   │ caps check → plan (mws-engine Domain::validate,        │
+               │ validate_batch) → apply (engine commit → Journal::     │
+               │ commit_atomic: versions, fences, rules re-check,       │
+               │ provenance stamp, rule fingerprint) → one DISC batch   │
+               │ USER RIGHTS: cancel, export (own paths, no rule hook)  │
+               └───────┬──────────────────────────────┬────────────────┘
+                       │ owns the only ItemWriter      │ hands out ItemReader
+flynnos-items   planner + projection + ItemWriter     reads (find, get, brief)
+disc, trail     ledger, chain, replay, upcasters
+```
+
+Rules (hard):
+1. **Exactly one writer.** Only `flynnos-tron` holds an `ItemWriter`. Nothing else in the workspace can append to the ledger of a running box.
+2. **One commit path.** Plan then apply, through `mws-engine`, into one atomic DISC batch (items, links, claims, the engine's journal record, the seal). Fused writers (`capture`, `comment`, `record`, F-012 #1) and claims use the same path in one call.
+3. **TRON hosts the engine, it does not copy it.** Plan ids, idempotency, journal intent and outcome, version tokens, holds and the `write-result/0.1` receipt come from `mws-engine`. TRON supplies the `Domain`, `Journal` and `HoldStore` (today's `flynnos-mws` code) and the rules.
+4. **Time and randomness are injected** (as in DISC and `ItemStore` today). TRON never reads a clock or an RNG itself.
+
+## 2. TRON: boundary and API
+
+### 2.1 Crates after the refactor
+
+| Crate | Before | After |
+|---|---|---|
+| `flynnos-items` | store with 11 public write methods | `ItemStore::open` returns `(ItemReader, ItemWriter)` once. `ItemReader` (cheap clone): `read`, `head`, `plan` (pure validation, effects, reads). `ItemWriter` (not `Clone`, not `Sync`-shared, `#[must_use]`): the write methods, each taking a `Stamp` (§5) instead of the hard-coded label. |
+| `flynnos-rules` (new, K-2) | — | Rule types, `Look` (read view of before and after), the evaluator, fingerprints. `std` + `flynnos-items` types only, no `mws-engine`, so plugins depend on it cheaply. |
+| `flynnos-tron` (new, K-1) | — | Owns the `ItemWriter`; contains the code of `flynnos-mws` (moved: `domain.rs`, `journal.rs`, `holds.rs`, `principal.rs`) and of `flynnos-mcp/src/interim.rs` (moved, deleted at WP-12); caps, rules runner, rights, stamping. Deps: `flynnos-items`, `flynnos-rules`, `mws-engine`, `serde`, `serde_json`. |
+| `flynnos-mws` | the bridge | removed (its tests move to `flynnos-tron/tests/conformance.rs`) |
+| `flynnos-mcp` | calls `store.plan`, `comment_many`, `claim`, `renew`, `release*` and the interim engine | holds `Arc<Tron>` and an `ItemReader`; no write calls, no engine code. Tool shapes do not change. |
+| `flynnosd` | opens the DISC file store | takes the data-dir lock, opens the store, builds the `Registry` and rule packs, builds `Tron`, serves MCP, CLI socket and later the web view; `export` calls `Tron::export` (works with the service running). |
+
+`import` stays outside TRON: it restores a whole ledger into an empty data dir (refuses a non-empty one), verifies the archive checksums and replays the chain. It never appends to a live ledger, so it is not a second writer.
+
+**Enforcement of "one writer":**
+- type level: `ItemWriter` has no public constructor except the one `open` returns, and `Tron::open` consumes it;
+- process level: the single-instance lock on the data dir (`flynnos-platform`), taken by `flynnosd` before it opens the store;
+- CI: a test in `flynnos-tron/tests/one_writer.rs` greps the workspace sources and fails if `ItemWriter` or `disc::append` is named outside `flynnos-items`, `flynnos-tron`, `disc*`, `flynnosd/src/archive.rs` (import) and tests.
+
+### 2.2 Principals and channels
+
+```rust
+pub struct Principal {
+    pub agent: String,       // "claude", "smoke-bot-3", "owner", "conn:victron"
+    pub session: String,
+    pub role: Role,          // Owner | Agent | Connector
+    pub channel: Channel,    // Mcp | Cli | Web | Connector | Kernel
+}
+```
+
+TRON, not the caller, maps the channel to a role and a label ceiling (§5.2). MCP is always `Agent` (identity self-asserted under F-007); a connector process is `Connector`; the local CLI running as the data dir's owning OS user (checked by socket peer credentials) is `Owner`; the web view is `Owner` only after real sign-in (stage 2, F-011 #3). `Kernel` is TRON's own writes (spawned recurrence copies, rights records).
+
+### 2.3 API (sketch)
+
+```rust
+impl Tron {
+    pub fn open(w: ItemWriter, r: ItemReader, reg: Registry, packs: Vec<RulePack>,
+                cfg: TronConfig, clock: Arc<dyn Clock>, rng: Arc<dyn Rng>) -> Result<Tron, OpenErr>;
+    pub fn reader(&self) -> ItemReader;
+
+    // the commit path (engine-backed)
+    pub fn plan(&self, who: &Principal, ops: &Value, claim: Option<Presented>) -> Result<PlanOut, Refusal>;
+    pub fn apply(&self, who: &Principal, plan_id: &str, key: &str) -> Result<Receipt, Refusal>;
+    pub fn write(&self, who: &Principal, w: Fused, key: &str) -> Result<Receipt, Refusal>; // capture | comment | record
+    pub fn claim(&self, who: &Principal, req: ClaimReq, key: &str) -> Result<Vec<ClaimGrant>, Refusal>;
+    pub fn release(&self, who: &Principal, req: ReleaseReq, key: &str) -> Result<Receipt, Refusal>;
+
+    // USER RIGHTS (§4): no plan, no rule hook
+    pub fn cancel(&self, owner: &OwnerSession, targets: &[ItemRef], key: &str) -> Receipt;
+    pub fn export(&self, out: &mut dyn std::io::Write) -> Result<ExportSummary, ExportErr>;
+
+    pub fn rules(&self) -> &RuleSet;   // for the MCP tool that lists rules per kind
+}
+```
+
+`Refusal` carries the engine's `Problem { step, at, code, message, fix }` list (S.A.W. #564) plus FlynnOS's `conflicts` and `legal_next`; the MCP layer renders it as today.
+
+### 2.4 Plugin registration and write capabilities
+
+A plugin registers once at startup, in `flynnosd`, through the WP-1 `Registry` extended by K-1:
+
+```rust
+pub struct Plugin {
+    pub schema: Arc<dyn Schema>,          // kinds with id prefix, fields, link types (WP-1)
+    pub ops: Vec<OpSpec>,                 // ops it handles and who may call them
+    pub rules: RulePack,                  // §3; may be empty
+}
+pub struct OpSpec {
+    pub op: &'static str,                 // "close", "confirm", "add_category", "answer"
+    pub kinds: &'static [&'static str],   // kinds of this plugin the op applies to
+    pub roles: &'static [Role],           // who may call it; default all three
+    pub handler: fn(&Look<'_>, &SrcOp) -> Result<Vec<WriteRec>, Vec<Problem>>,
+}
+```
+
+- A plugin never gets a writer. Its op handlers are pure: they read a `Look` and return `WriteRec`s; TRON stages them, runs rules and commits.
+- TRON refuses an op on a kind no plugin owns (`not_supported`) and a role not listed (`not_permitted`), at the step, before any rule runs. Owner-only ops from the tickets spec map here: `answer`, top-level `add_category`.
+- Registration refuses (and `flynnosd` will not start): duplicate kind, prefix or link type (WP-1 checks); a duplicate rule id; a kind with no **cancel target** (§4.1). Registration happens only at start; nothing is added or removed while running.
+- How the planned plugins plug in: **links** (WP-2) registers the `LK` namespace, the link types table, and the cycle and cardinality checks as rules (`Acyclic`, `≤1 in_project`); **tickets** (WP-4) registers `FT` kinds, ops (`close`, `ask`, `answer`, `merge_tags`, `add_category`) and its pack; **assets** (WP-5) registers `AS`, `PL`, `RD`, the reading-is-immutable rule and the 0.9 confirm rule; **projects** (WP-6) registers `PJ`; **blobs** (WP-3/8a) registers `attach`/`detach` and the blob namespace. Their field-shape checks stay in `Schema::validate` (single-record shape); anything that looks at status, links, other records or the principal moves to the rule pack.
+
+### 2.5 The commit path step by step
+
+| # | Where | What | On failure |
+|---|---|---|---|
+| 1 | TRON | resolve principal → role, ceiling (§5.2); parse ops; expand `for_each` and `where` (WP-1) | `invalid_argument` with path |
+| 2 | `Domain::validate` per step | caps (§2.4); field shape (`Schema`); provenance guard (§5.3); plugin op handler; staged after-state recorded | `Check::Refused(problems)`, every problem with `step` and `at` |
+| 3 | `Domain::validate_batch` | rules on the net effect (§3.3); link cycles; warnings | `BatchCheck.problems` |
+| 4 | engine | plan id, digest, expiry, preview, versions read | engine codes |
+| 5 | engine, on apply | idempotency key (replay returns the first receipt), plan binding, holds and fences | engine codes |
+| 6 | `Journal::commit_atomic` (TRON's DISC journal), under the writer lock | versions (with the F-012 #2 merge-safe allowance); fences; **rules re-check if the head moved since the plan**; acyclicity; stamp labels; rule fingerprint into the seal; one `append_in_place` | `Conflict`, `Fenced`, rule refusal (§3.4); DISC refusal rolls back exactly |
+| 7 | engine | receipt with minted versions | `Unknown` only when the store could not say whether it is durable |
+
+Until the engine ships `plan` and `invoke_safe` (WP-12, #56), steps 4 and 5 run on the moved interim engine inside TRON, calling the same `validate`, `validate_batch` and `commit_atomic` code. WP-12 then becomes a change inside TRON only; MCP does not change.
+
+## 3. The rules layer (SARK / LASER, plain Rust)
+
+### 3.1 One shape
+
+Following the LASER v2 reviews (all four external reviewers agreed): a rule is an **end-state invariant**, "no record may be in this bad state", judged on the batch's net effect, never on the moment of an op. "An epic can't close with open children" is written as "no done epic has an open child", which also stops the other routes to the same bad state (reopening a child under a done epic, moving an open ticket under one).
+
+```rust
+pub struct Rule {
+    pub id: RuleId,             // "TK-001": plugin prefix + number, unique in the RuleSet
+    pub rev: u16,               // bumped whenever `check` changes meaning; feeds the fingerprint
+    pub says: &'static str,     // the sentence shown in refusals and in the rules list
+    pub fix: &'static str,      // smallest change that passes
+    pub code: RuleCode,         // IllegalState | NotPermitted | Cycle (closed set, §3.5)
+    pub mode: Mode,             // Enforce | Shadow (shadow: a warning, never a refusal)
+    pub watch: Watch,           // footprint: what can break it
+    pub check: fn(&Look<'_>, ItemId) -> Option<Witness>,  // Some = this item is in violation
+}
+pub struct Watch {
+    pub kinds: &'static [&'static str],   // seeds: touched items of these kinds ("*" = any)
+    pub fields: &'static [&'static str],  // only when one of these fields changed ([] = any change)
+    pub links: &'static [&'static str],   // or a link of these types was added or removed
+    pub hop: Hop,                         // also re-check: None | Parent | LinkFrom(&'static str) | LinkTo(&'static str)
+}
+pub struct Witness { pub at: &'static str, pub others: Vec<ItemId> }   // field pointer + the records involved
+pub struct RulePack { pub plugin: &'static str, pub rules: Vec<Rule> }
+```
+
+`Look` is a read-only view with `item(id)`, `before(id)`, `children(id)`, `links_from(id, ty)`, `links_to(id, ty)`, `group(item)`, `label_of(id, field)` and `principal()`. Transition rules use `before`; permission rules use `principal()`. Rules are plain functions: no macros, no I/O, no clock (the batch time is in `Look`), no allocation beyond the witness. Caps from LASER v2 kept in spirit: a rule reads its seed and **one hop** from it; anything wider (cycles, uniqueness across all items) is a named kernel primitive (`Acyclic(link_type)`, `AtMostOne(link_type, dir)`, `Unique(kind, field)`) with an index, not a free-form function.
+
+### 3.2 Only tighten
+
+- A rule can only say no. There is no allow verdict, no priority and no override, so the active `RuleSet` is the union of every pack's denials. Adding a pack can only shrink what is accepted; registration order does not matter (proptest, §6).
+- Packs are added at start only; no API removes or edits a rule at runtime. A pack may watch other plugins' kinds (a tightening), never relax them.
+- Kernel rules (provenance guard, rights are not rules at all) live in TRON and run first.
+- **Fingerprint:** SHA-256 over the sorted list of `(id, rev, mode)` of the active set, stamped into every seal's `rules` field (DISC already reserves it). Replay never re-judges old batches (all four reviewers); a nightly audit can re-run each batch under its own fingerprint later.
+- **New violations only:** a batch is refused only if it **creates** a violation: some seed violates after the batch and did not before. A record that already broke a rule (data older than the rule, or a state a USER RIGHT produced) does not block unrelated edits to it, and a new rule never turns old data into a lockout. The pre-reset lifecycle is cut down to the `Shadow` mode: a rule added over real data can run as warnings first.
+
+### 3.3 Where rules run
+
+| When | What runs | Seeds |
+|---|---|---|
+| **per step** (`validate`) | caps, field shape, provenance guard, op handler problems. No invariants: an intermediate state may be temporarily bad ("set waiting" then "set waiting_on" as two ops is fine) | — |
+| **whole batch** (`validate_batch`) | every `Enforce` and `Shadow` rule whose `Watch` matches, on before = live state at plan, after = staged state | items the batch creates or changes (filtered by `kinds`, `fields`, `links`), plus one hop per `Watch.hop` |
+| **under the lock** (`commit_atomic`) | the same rules again, only if the ledger head moved since the plan; before = live state now, after = live state + effects | same seeds |
+
+The under-lock re-check is what makes the F-012 #2 merge-safe allowance safe. A merge-safe change (tag, link, comment, reading, attachment) no longer conflicts on version, but it can still break an invariant together with this batch (agent B removes the only `about` link while agent A changes the ticket to `maintenance`). The version check lets A through; the re-check refuses it with the rule's code, not `conflict`, and `legal_next: ["plan"]`. A merge-safe op is never exempt from rules itself: B's unlink of the only `about` link of an existing maintenance ticket is refused at B's plan.
+
+Why seeding is enough under concurrency: a violation at item x depends only on x and its one-hop neighbours; if this batch touched none of them, x evaluates exactly as it did when the other batch committed. The obligation this puts on rule authors (every reverse dependency is declared in `Watch.hop`) is tested by "seeded check = full check" (§6).
+
+**UNKNOWN = refuse:** a rule that panics is caught (`catch_unwind` at the evaluator), logged, and counts as a violation with code `internal_error`; a missing field is a value, never a pass.
+
+### 3.4 Refusals
+
+Plan-time refusals are `mws_engine::domain::Problem { step, at, code, message, fix }` (S.A.W. #564 adds `message`):
+- `code`: the rule's `RuleCode` from the closed MCP set (`illegal_state`, `not_permitted`, `cycle`), so no new codes;
+- `message`: `"TK-001: An epic can't be done while a child is still open (FT-14, FT-15)."` (rule id, `says`, witnesses);
+- `at`: JSON Pointer to the step and the witness field (`/ops/2/set/status`), placed on the **last step that touched the seed**;
+- `fix`: the rule's `fix`.
+
+All violations of a batch are returned together. Under the lock, `JournalError` (S.A.W. #564) has no refusal-with-code variant yet: TRON returns `Conflict { target: "TK-001: …", current: None }` (the item 16 workaround already used for cycles), and K-1 sends S.A.W. the ask for `JournalError::Refused { code, message }`. FlynnOS's MCP layer maps both to the same `Problem` shape.
+
+### 3.5 Examples (tickets and assets packs)
+
+```rust
+// TK-001: no done epic has an open child.
+fn epic_closes_last(l: &Look, id: ItemId) -> Option<Witness> {
+    let e = l.item(id)?;
+    if e.kind != "epic" || l.group(e) != Group::Done { return None; }
+    let open: Vec<ItemId> = l.children(id).filter(|c| !l.group(c).finished()).map(|c| c.id).collect();
+    (!open.is_empty()).then(|| Witness { at: "status", others: open })
+}
+pub const TK_001: Rule = Rule { id: RuleId("TK-001"), rev: 1, code: RuleCode::IllegalState, mode: Mode::Enforce,
+    says: "An epic can't be done while a child is still open.",
+    fix: "close or cancel the open children in the same plan, or move them out",
+    watch: Watch { kinds: &["*"], fields: &["status", "kind"], links: &["parent"], hop: Hop::Parent },
+    check: epic_closes_last };
+
+// TK-002: a ticket in a waiting status says what it waits on.
+fn waiting_has_reason(l: &Look, id: ItemId) -> Option<Witness> {
+    let t = l.item(id)?;
+    (l.group(t) == Group::Waiting && t.text("waiting_on").is_none_or(str::is_empty))
+        .then(|| Witness { at: "waiting_on", others: vec![] })
+}
+// watch: kinds ["*"] of the tickets plugin, fields ["status", "waiting_on", "kind"], hop None.
+
+// AS-001: a maintenance ticket is about at least one asset.
+fn maintenance_has_asset(l: &Look, id: ItemId) -> Option<Witness> {
+    let t = l.item(id)?;
+    (t.kind == "maintenance" && !l.links_from(id, "about").any(|to| to.prefix() == "AS"))
+        .then(|| Witness { at: "links", others: vec![] })
+}
+// watch: kinds ["maintenance"], fields ["kind"], links ["about"], hop None
+// (the seed is the ticket itself: adding or removing its link touches its link set).
+```
+
+Other rules already named in `tickets-spec.md` land as packs the same way: idea can't have children, `done` group ⇒ `resolution=done`, `≤1 in_project`, `blocks` acyclic (primitive), a reading never changes, non-owner confirm needs confidence ≥ 0.9, top-level category is owner-only.
+
+## 4. USER RIGHTS
+
+F-014: cancel and export always work, and no rule may block them. The rights are **kernel code** in `flynnos-tron/src/rights.rs`, not rules and not data; no plugin can add, remove or hook them.
+
+### 4.1 Cancel
+
+- **Who:** the owner (`OwnerSession`, §5.2). An agent's cancel is an ordinary `close` through plan, apply and rules.
+- **What:** for each target, its kind's **cancel target**, declared at registration: a status in the `canceled` group with `resolution=wont_do` (every ticket kind has one), or `void` for kinds without a canceled group (assets, places), or the kind's own (`dropped` for projects). A kind without one cannot register (§2.4), so every item is always cancelable. Canceling a canceled or voided item is a no-op that still returns a receipt. Cancel also covers the owner's other "stop" needs: a pending plan id (dropped) and any claim or hold (released).
+- **What it skips:** plugin rule packs, other principals' claims and holds (they are broken: the claim generation moves on, so the holder gets `locked`/`claim_expired` on its next write), the version check (no `expected_version`), the provenance guard (the owner is the top label anyway).
+- **What it keeps:** the target exists; the idempotency key; one atomic DISC batch with a seal; the owner stamp.
+- **Report, not block:** the rules still run in report mode. Any rule the cancel leaves in violation is listed in the receipt as a warning (`rights_override: ["TK-…"]`) and the batch carries a `rights` journal record. Because rules refuse only new violations (§3.2), the canceled item never locks later edits.
+- **Storage:** TRON keeps a ballast file in the data dir (`cfg.ballast_mib`, default 8). On `ENOSPC` it removes the ballast, retries a rights write once, and reports disk full. A cancel fails only if the store itself cannot append (reported as `unavailable`, never as a rule refusal).
+- Not cascading by default: canceling an epic leaves its open children open and lists them (§8 Q3).
+
+### 4.2 Export
+
+- `Tron::export` writes the `flynnosx` archive (today's `archive.rs` format) from the **last sealed batch** of the ledger: raw DISC records plus blobs, not projections, so a broken projection, plugin or rule pack cannot break it.
+- It reads through `ItemReader`/the file, never takes the writer lock, and does not check the store's `poisoned` flag; it works with the service running (today `flynnosd export` needs it stopped), while a long batch is in progress, and when rules failed to load.
+- There is no export hook in any plugin or rule API, so nothing can veto it. Its only failures are the destination's I/O errors.
+
+### 4.3 Tests (K-3)
+
+- A `DenyAll` rule pack (every seed violates, every op refused) registered beside the real packs: owner cancel of every kind and export still succeed; an agent `close` is refused.
+- Proptest: random worlds and random rule packs; for every existing item, owner cancel commits, the item ends in its cancel target, and the ledger verifies.
+- Cancel while another agent holds a claim: succeeds; the holder's next apply is refused `locked`.
+- Disk full (a `Store` with a quota): cancel succeeds through the ballast; export to a full destination fails with the destination's error and leaves the ledger untouched.
+- Export with the store poisoned and with a projection that panics on replay: the archive is complete and `flynnosd import` verifies it.
+- A kind registered without a cancel target: `flynnosd` refuses to start.
+
+## 5. Provenance stamps
+
+### 5.1 Levels
+
+`outside (0) < ai_guess (1) < research (2) < document (3) < owner (4)`; these are DISC's `LABEL_*` constants, already in every record header. Outside means web, sensors and device readings; owner means confirmed by the owner. **Lowest wins:** a fact built from several inputs gets the lowest of their labels; DISC already stamps `min(draft label, ceiling)` and refuses `document`/`owner` without a basis.
+
+### 5.2 Who sets them
+
+The caller may only ask for a label (`prov` on a step, default `ai_guess` for agents); TRON decides the **ceiling** from the principal, and DISC stamps `min(asked, ceiling)`:
+
+| Principal | Ceiling | Basis TRON supplies |
+|---|---|---|
+| Connector, imports | `outside` | — |
+| Agent (MCP) | `research` (`document` when the step cites an attached blob) | blob digest for `document` |
+| Owner (CLI; web after sign-in) | `owner` | the `owner_session` record (below) |
+| Kernel (spawned copies, rights records) | the label of the input it derives from | — |
+
+An agent can never stamp `owner`. For owner writes, DISC needs the basis to be a record in an earlier sealed batch: TRON writes an `owner_session` record when an `OwnerSession` opens (CLI login), and its payload hash is the basis of that session's owner writes. This replaces the DISC stand-in until the signed approval envelope exists (pre-reset: owner label "only with a signed card"; the key and signature come with stage 2 sign-in).
+
+### 5.3 Stored on every record, used per field
+
+- Every ledger record already carries its label in the header; nothing new is stored in payloads.
+- The projection keeps, per item, the label of the write that last set each field (`Item.prov: BTreeMap<field, u8>`) and the label of each link; `get view=full` shows them; `find` can filter on them.
+- **Guard (kernel rule, step time):** a write at label L may not change or unset a **guarded** field whose current label is above L. Refused `not_permitted`, `fix: "ask the owner (op ask)"`, `legal_next: ["ask"]`. So an AI guess cannot overwrite something the owner set or a document said; research can overwrite an AI guess; the owner can overwrite anything.
+- **Guarded** is per field in `FieldSpec` (`guard: Fact | Workflow`): facts (subject, body, dates, asset details, location, answers) are guarded; workflow fields (status, resolution, tags, priority, waiting_on, category second level) are not, because agents do most ticket work (F-002). Readings are never overwritten anyway (append-only).
+- Kind change and `extra` keep each moved field's label. Imports with a confidence (F-008) keep `outside` until confirmed; a confirm by the owner restamps `owner`, by an agent (≥ 0.9) `research`.
+
+## 6. Proofs plan (F-014 #2: kernel only, never blocking)
+
+| Target | Tool | Properties | When |
+|---|---|---|---|
+| DISC (existing `disc/kani`) | Kani | header and seal round trip and canonical decode; chain tamper detected; append leaves input alone; replay = append. **Add:** a refused `append_in_place` restores the state byte for byte; `sver` is the stream's version + 1 or refused; stamped label = `min(label, ceiling)`; `owner` needs a sealed basis | nightly (exists) |
+| TRON commit core | Kani | K-1 factors the decision under the lock into a pure, std-only `tron::core::decide(state, batch, expect, verdicts) -> Decision` over small types (no serde, no maps over 4 entries) so Kani can run it. **All or nothing:** a refusal leaves the state unchanged; success adds every effect and exactly one seal. **Versions:** success ⇒ every read version equals the live one or only merge-safe changes intervened. **Idempotency:** same key and digest ⇒ the first receipt, no append; same key, other digest ⇒ refused. **Rules:** refused ⇔ some seed violates after and not before (verdicts symbolic). **Rights:** with any symbolic verdicts, owner cancel of an existing item is accepted. **Stamp:** every stamped label ≤ the ceiling; no guarded field drops label. **Fingerprint:** the seal carries the fingerprint of the set that judged it | nightly |
+| Rules layer | proptest (dev-dependency only) | registration order of packs does not change verdicts or fingerprint; adding a pack never turns a refusal into an accept; **seeded check = full check** (every rule run on every item of the after-state, the literal evaluator) on random worlds of ≤ 30 items and batches of ≤ 8 ops; net effect: reordering independent ops does not change the verdict; old violations never block; rights hold under random packs | `ci` at 64 cases; nightly at 10,000 |
+| DISC append | Verus | append's chain, `seq` and rollback | later (after K-4; a pilot first) |
+
+Kani and the long proptest run join `nightly.yml`; failures open or update a `nightly` issue and never block a merge (F-001). Everything outside the kernel gets normal tests. Mutation testing (`cargo-mutants`, already nightly) adds `flynnos-tron` and `flynnos-rules`.
+
+## 7. Work packages
+
+Each is one PR with its own tests. WP-1 (#45/#46) must merge first, since TRON builds on its registry and numbering.
+
+**K-1 `flynnos-tron`, the single writer (#62).** After WP-1; runs **∥ WP-2** (#47). Absorbs #42 (repin to S.A.W. #564; drop the per-writer `Batches` state now that `prepare` gets `earlier`). Split `ItemStore` into `ItemReader`/`ItemWriter` with `Stamp`; move `flynnos-mws` and `interim.rs` into TRON; `Principal` with roles and channels; plugin `OpSpec` caps; commit path of §2.5 with the rules hooks wired to an empty `RuleSet`; `flynnos-mcp` and `flynnosd` switched over; online `export` path stubbed to the existing archive writer; `tron::core::decide` factored out. *Accept:* the whole `flynnos-mcp` and moved conformance test suites pass unchanged; the `one_writer` test fails if a write call is added in `flynnos-mcp`; a plan by an agent of an owner-only op is `not_permitted`; an op on an unregistered kind is `not_supported`; idempotency survives a restart; `flynnos-mws` is gone.
+
+**K-2 rules layer (#63).** After K-1's types land (the `flynnos-rules` crate can start ∥ K-1 and wire in once K-1 merges). `Rule`, `Watch`, `Look`, evaluator with seeding and new-violations-only, primitives `Acyclic`/`AtMostOne`/`Unique`, fingerprint into the seal, `Shadow` mode, refusal rendering (§3.4), rules listed in `@rules` for the MCP. *Accept:* with a test pack holding TK-001, TK-002 and AS-001 over `TestSchema` kinds: closing an epic with an open child is refused `illegal_state` at the close step, and closing both in one plan passes; setting `waiting` and `waiting_on` in two ops of one plan passes, `waiting` alone is refused at `/ops/0/set/waiting_on`; the concurrent unlink case of §3.3 is refused under the lock, not as `conflict`; a pre-existing violation does not block a subject edit; the seal's `rules` equals the set's fingerprint; the proptest properties of §6 pass at 64 cases.
+
+**K-3 USER RIGHTS and provenance stamps (#64).** After K-1; ∥ K-2 (rights tests use the `DenyAll` pack, so they need K-2's types: start on K-1, finish after K-2). Cancel and export per §4 with ballast; cancel targets at registration; `OwnerSession` and the `owner_session` record; ceilings per principal; per-field labels in the projection; the guard with `FieldSpec.guard`. *Accept:* the tests of §4.3; an agent update of an owner-set `due` is refused `not_permitted` with `legal_next ["ask"]`, an agent status change on the same ticket passes; an MCP request asking for `owner` is stamped `research` or lower; replay of the ledger gives the same per-field labels.
+
+**K-4 kernel proofs (#65).** After K-1 and K-2 (the K-3 rights harness after K-3). The Kani harnesses of §6 for DISC additions and `tron::core::decide`; the nightly proptest run; mutants on the new crates. *Accept:* the harnesses run in `nightly.yml` with pinned Kani and report into a `nightly` issue; each harness has a planted-bug branch run once (a skipped seal, a dropped version check, a rule allowed to pass a rights cancel) that Kani catches.
+
+**Order against the ticket waves.**
+
+```
+WP-1 (#45) ─┬─ WP-2 links ──────────┐
+            └─ K-1 TRON ─┬─ K-2 ────┼─ Wave C: WP-4 tickets, WP-5 assets, WP-6 projects, WP-8a
+                         └─ K-3 ────┘        (plugins register through TRON with their packs)
+                         K-4 ∥ Wave C (nightly only)
+WP-12 (#56): when S.A.W. ships plan/invoke_safe, a change inside TRON only.
+```
+
+Wave C starts when WP-2 **and** K-1, K-2 are merged, so tickets and assets register their checks as rule packs from the first commit instead of in `Schema::validate`. K-3 may finish ∥ Wave C (its guard needs each plugin's `FieldSpec.guard`, defaulting to `Fact`). WP-2's own checks (cycles, cardinality) are written as kernel primitives in K-2 and called from WP-2's pack, so WP-2 lands its checks in `Schema`/plan first and K-2 moves them; that move is K-2's job.
+
+## 8. Questions for the owner (yes/no)
+
+No external AI has been asked about these yet (each needs that round before the owner decides); where the pre-reset LASER review covered the same point, its position is given.
+
+1. **Only you hold the rights.** Cancel-that-always-works is yours (CLI now, the web view after sign-in); an agent's cancel is an ordinary close that rules can refuse. **Claude: yes.** It is what "USER RIGHTS" means, and it stops an agent from using cancel to get around a rule.
+2. **Your cancel beats an agent's claim and needs no version.** It ends the agent's claim; the agent finds out on its next write. **Claude: yes.** Otherwise a stuck agent could block your cancel.
+3. **Canceling an epic leaves its open children alone** and lists them, rather than canceling them too. **Claude: yes.** A cancel that quietly changes twelve other tickets is a surprise; a "cancel children too" option can come later.
+4. **Add "add a comment" as a third right.** Comments only append and can't make data inconsistent. **Claude: yes.** The pre-reset rights list had "can always add a note" too.
+5. **Agents can't change facts you set** (subject, body, dates, asset details, location, answers) and must ask instead; workflow fields (status, tags, priority, waiting on) stay open to them. **Claude: yes.** It is the "AI guess can't overwrite the owner" rule without making agents useless on your tickets.
+6. **Owner-level stamps only come from the local CLI and, later, the signed-in web view, never from an AI agent's MCP connection,** even one claiming to be you. **Claude: yes.** Agent identity is self-asserted until stage 2 (F-007), so it can't prove it's you.
+7. **A new rule only stops new breakage:** records that already break it are not frozen, and old history is never re-judged. **Claude: yes.** All four external LASER reviewers agreed rules gate new writes only and replay never re-judges.
+
+Not asked, because they are already decided: rules only tighten, cancel and export can't be blocked (F-014 #1); the proof scope (F-014 #2); one engine shared with S.A.W. (F-003); the merge-safe allowance (F-012 #2).
