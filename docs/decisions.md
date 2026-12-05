@@ -67,3 +67,11 @@ Asset location can also come from radio: ESP32 devices, LoRa, Meshtastic and BLE
    - a local-only web address reachable from any computer on the home network.
    Light and dark themes, dark by default; clean, fast, easy to read, with adjustable text size. The look and feel is settled in the FlynnOS-wide UI discussion, which comes next.
    - Opening it to the LAN needs real per-user and per-agent sign-in first (F-007).
+
+## F-012 (2026-12-05): ticket spec, owner points (tickets-spec.md §9)
+All five accepted as recommended:
+1. `capture`, `comment` and `record` write in one call. They only create or append, use the same idempotency and journal, and skip plan then apply.
+2. A stale version is not a conflict when only merge-safe changes happened in between and they don't overlap. Merge-safe changes are tags, links, comments, readings and attachments.
+3. Category has two levels. The top level is the owner's; agents may add second-level codes; the default is `unsorted`.
+4. A non-owner may confirm an imported asset only at confidence ≥ 0.9.
+5. `in_project` is a link type, and a minimal project item exists now, owned by the Projects crate.
