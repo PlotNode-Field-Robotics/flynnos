@@ -16,6 +16,7 @@ arbitrary = { version = "1", features = ["derive"] }
 disc = { path = "../crates/disc" }
 disc-sha256 = { path = "../crates/disc-sha256" }
 disc-store-file = { path = "../crates/disc-store-file" }
+flynnos-blobs = { path = "../crates/flynnos-blobs" }
 
 [workspace]
 
@@ -46,6 +47,13 @@ bench = false
 [[bin]]
 name = "store_torn_tail"
 path = "fuzz_targets/store_torn_tail.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "archive_list"
+path = "fuzz_targets/archive_list.rs"
 test = false
 doc = false
 bench = false
