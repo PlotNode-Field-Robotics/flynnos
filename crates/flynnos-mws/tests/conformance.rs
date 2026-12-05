@@ -480,9 +480,12 @@ fn validate_batch_catches_a_cycle_no_single_step_shows() {
             Check::WouldApply { .. }
         ));
     }
+    // the loop is judged on the net effect of the batch, so each link that
+    // closes it is reported at its own step (WP-2)
     let ps = r.domain.validate_batch(&ctx, &steps, &empty);
-    assert_eq!(ps.len(), 1, "{ps:?}");
-    assert_eq!((ps[0].step, ps[0].code.as_str()), (Some(1), "cycle"));
+    assert_eq!(ps.len(), 2, "{ps:?}");
+    assert_eq!((ps[0].step, ps[0].code.as_str()), (Some(0), "cycle"));
+    assert_eq!((ps[1].step, ps[1].code.as_str()), (Some(1), "cycle"));
     // and plan() with the staged view sees it at step 1 already
     assert!(r.plan(&p, 1, &steps).is_err());
 }
@@ -1265,9 +1268,10 @@ fn a_concurrent_link_that_closes_a_loop_is_refused_though_every_read_is_unchange
         r.domain.current_version("FT-2"),
         Some(Version("v:1".into()))
     );
+    // a link changes neither end's version
     assert_eq!(
         r.domain.current_version("FT-3"),
-        Some(Version("v:2".into()))
+        Some(Version("v:1".into()))
     );
     let mid = snapshot(&r.store);
     let err = r.commit(&a, 22, "ka", &a_steps, reads).unwrap_err();
