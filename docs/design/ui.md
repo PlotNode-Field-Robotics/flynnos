@@ -131,7 +131,7 @@ Sketch of the default (Field Kit), main screen:
 
 ## 6. GEM: man pages for 2027
 
-GEM stands for Guide, Examples, Manual. Joshua can rename it; `man` stays as an alias.
+GEM stands for Guide, Examples, Manual. There is no `man` alias.
 - **Every command, MCP tool, query, kind, rule, connector and lens ships its own pages.**
   - People write only the name, an ELI5 line, the examples and the "why".
   - Everything else is generated from the code and schemas: keys, fields, rules, errors with fixes, links and backlinks, an in-page changelog, and a "verified at commit" footer.

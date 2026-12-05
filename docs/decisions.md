@@ -115,3 +115,10 @@ Commit timestamps don't matter to Joshua (relaxes the old "commits in UTC" rule)
    MCP can never stamp owner level without that proof. Claude's SSH access to the home network is a FlynnOS feature (policy-gated, audited), not a way around owner proof.
 7. A new rule only stops new breakage; it never freezes old records or re-judges history.
 8. **Logging and audit underneath everything.** The DISC ledger is the audit trail for every change: who, when, provenance, reason. Operational logging (structured, levelled, rotated, home-zone timestamps) covers the service, plugins and connectors for debugging. An audit query tool answers "who changed what, when and why".
+
+## F-016 (2026-12-05): UI round 1
+1. **Shape:** a UI core that only describes screens, lenses as add-on UI modules, shells that draw them.
+2. **Mac first:** a GPU window that looks like a terminal. Reduced shells (Ghostty over SSH, LAN browser) come later and do less. More detail is coming from Joshua.
+3. **Themes:** Field Kit (from plotnode.io) is the default. Amber BBS and Neon Tiling ship as the first example theme modules.
+4. **GEM is the docs system,** with no `man` alias. Pages are generated and tested in CI, and Claude reads the same pages over MCP.
+5. **First prototype:** the ticket list and detail on the Mac, with `f` hints, Cmd-K, which-key, an inline image and PDF, and text-size keys. Joshua will add more items to it.
