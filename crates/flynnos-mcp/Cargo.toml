@@ -30,3 +30,7 @@ tokio-util = "0.7"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 http = "1"
 
+
+[dev-dependencies]
+# The restart hooks of the kernel's interim engine, for the restart tests.
+flynnos-tron = { path = "../flynnos-tron", features = ["conformance"] }

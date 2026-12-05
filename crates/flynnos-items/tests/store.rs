@@ -16,7 +16,7 @@ fn actor(n: &str) -> Actor {
 
 fn mem() -> (ItemWriter<MemStore>, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(1_000_000));
-    let s = ItemStore::open(
+    let s = ItemStore::open_for_tests(
         MemStore::new(),
         Arc::new(TestSchema::default()),
         clock.clone(),
@@ -329,7 +329,7 @@ fn file_store_survives_reopen_and_rebuild_equals_incremental() {
     let _ = std::fs::remove_file(&path);
     let open = || {
         let fs = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
-        ItemStore::open(
+        ItemStore::open_for_tests(
             fs,
             Arc::new(TestSchema::default()),
             Arc::new(ManualClock::new(5)),

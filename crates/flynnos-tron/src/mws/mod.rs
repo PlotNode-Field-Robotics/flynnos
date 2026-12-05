@@ -1,6 +1,9 @@
 //! FlynnOS side of the shared MCP write-safety engine (`mws-engine`, S.A.W.
 //! PR #564), over the kernel's item store. Moved from the removed
-//! `flynnos-mws` crate; only TRON builds these (they hold its writer).
+//! `flynnos-mws` crate. Only TRON builds these (the journal and the holds
+//! hold its writer), and until the engine drives writes (WP-12) it hands
+//! them out only in `conformance` builds: the journal appends whatever
+//! batch it is handed.
 //!
 //! - [`ItemsMws`] is the [`mws_engine::domain::Domain`]: per-step validation
 //!   against the engine's staged view, whole-list validation (cycles), item
@@ -63,6 +66,13 @@ pub(crate) fn actor_of(p: &Principal) -> Actor {
 /// `v:N`, as the interim server and the ledger count versions.
 pub(crate) fn version_of(n: u32) -> mws_engine::version::Version {
     mws_engine::version::Version(format!("v:{n}"))
+}
+
+/// The kernel principal of an engine caller. The engine's callers are MCP
+/// agents with self-asserted names (F-007), so that is what they are stamped
+/// as, per commit.
+pub(crate) fn caller_of(p: &Principal) -> crate::Principal {
+    crate::Principal::mcp(p.agent.clone(), p.session.clone())
 }
 
 /// Host milliseconds (u64) as the ledger's signed milliseconds.

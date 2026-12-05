@@ -730,7 +730,10 @@ fn unknown_tool_is_known_to_nobody_and_plans_ignore_the_clock() {
         .unwrap()
         .to_owned();
     let n = |p: &str| p[3..].parse::<u64>().unwrap();
-    assert_eq!(n(&p2), n(&p1) + 1);
+    // plan ids are drawn from the injected random source, not the clock, and
+    // are not sequential (so one cannot be guessed from another)
+    assert_ne!(n(&p2), n(&p1));
+    assert_ne!(n(&p2), n(&p1) + 1);
 }
 
 #[test]

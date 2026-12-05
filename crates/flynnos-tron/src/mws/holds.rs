@@ -18,10 +18,10 @@
 //! read back (`on`) reports `self_asserted`; `acquire` echoes the caller's own
 //! assurance.
 
-use super::{actor_of, ms};
+use super::{actor_of, caller_of, ms};
 use flynnos_items::Actor;
 use flynnos_items::plan::{fmt_id, parse_id};
-use flynnos_items::store::{HoldErr, HoldInfo, ItemWriter, Stamp, is_engine_hold};
+use flynnos_items::store::{HoldErr, HoldInfo, ItemWriter, is_engine_hold};
 use mws_engine::config::EngineConfig;
 use mws_engine::hold::{Fence, Hold, HoldRefusal, HoldStore};
 use mws_engine::principal::{Assurance, Principal};
@@ -33,7 +33,8 @@ where
     S::Error: std::fmt::Debug,
 {
     store: Arc<ItemWriter<S>>,
-    stamp: Stamp,
+    /// The rule set's fingerprint, for each write's stamp.
+    rules: [u8; 32],
     max_ttl_ms: u64,
     max_per_principal: usize,
 }
@@ -44,15 +45,16 @@ where
 {
     /// Holds over the kernel's writer with the host's limits (built by
     /// [`crate::Tron::mws_holds`]).
+    #[allow(dead_code)]
     pub(crate) fn new(
         store: Arc<ItemWriter<S>>,
-        stamp: Stamp,
+        rules: [u8; 32],
         max_ttl_ms: u64,
         max_per_principal: usize,
     ) -> Self {
         Self {
             store,
-            stamp,
+            rules,
             max_ttl_ms,
             max_per_principal,
         }
@@ -121,7 +123,7 @@ where
             .store
             .hold_acquire(
                 &actor_of(who),
-                &self.stamp,
+                &crate::stamp_for(&caller_of(who), self.rules),
                 item,
                 ms(ttl_ms),
                 ms(now_ms),
@@ -138,7 +140,12 @@ where
             .and_then(|n| n.parse::<u64>().ok())
             .ok_or(HoldRefusal::NoSuchHold)?;
         self.store
-            .hold_release(&actor_of(who), &self.stamp, claim, ms(now_ms))
+            .hold_release(
+                &actor_of(who),
+                &crate::stamp_for(&caller_of(who), self.rules),
+                claim,
+                ms(now_ms),
+            )
             .map_err(refusal)
     }
 

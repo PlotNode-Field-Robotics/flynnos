@@ -16,5 +16,14 @@ serde_json = "1"
 # (not merged into sawbones-labs main yet; repin to its merge commit once it is).
 mws-engine = { git = "https://github.com/rafe-walker/sawbones-labs", rev = "31cc64e7691d6d421b54f2bce8ec09598020818e" }
 
+[features]
+# Test and conformance builds only (enabled by dev-dependencies, never by a
+# normal dependency; `one_writer` checks every manifest): the mws-engine
+# journal and hold store over the kernel's writer, and the interim engine's
+# restart hooks.
+conformance = []
+
 [dev-dependencies]
 disc-store-file = { path = "../disc-store-file" }
+flynnos-tron = { path = ".", features = ["conformance"] }
+flynnos-items = { path = "../flynnos-items", features = ["test-writer"] }

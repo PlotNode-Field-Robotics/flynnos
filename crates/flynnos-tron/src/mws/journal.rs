@@ -32,13 +32,13 @@
 //! records written by the interim server or by holds carry no tag and are
 //! skipped by [`Journal::records`].
 
-use super::{actor_of, ms, version_of};
+use super::{actor_of, caller_of, ms, version_of};
 use crate::core::{self, Decision, FenceCheck, KeyState, ReadCheck, Refusal};
 use flynnos_items::Actor;
 use flynnos_items::model::View;
 use flynnos_items::plan::{fmt_id_kind, parse_id};
 use flynnos_items::rec::{WriteRec, check_acyclic};
-use flynnos_items::store::{CommitErr, ItemWriter, Stamp, is_engine_hold};
+use flynnos_items::store::{CommitErr, ItemWriter, is_engine_hold};
 use mws_engine::hold::Fence;
 use mws_engine::journal::{
     AtomicBatch, AtomicResult, Expect, Intent, Journal, JournalError, Mode, Outcome, Record, Seq,
@@ -57,7 +57,8 @@ where
     S::Error: std::fmt::Debug,
 {
     store: Arc<ItemWriter<S>>,
-    stamp: Stamp,
+    /// The rule set's fingerprint, for each commit's stamp.
+    rules: [u8; 32],
 }
 
 impl<S: disc::Store> DiscJournal<S>
@@ -65,8 +66,9 @@ where
     S::Error: std::fmt::Debug,
 {
     /// A journal over the kernel's writer (built by [`crate::Tron::mws_journal`]).
-    pub(crate) fn new(store: Arc<ItemWriter<S>>, stamp: Stamp) -> Self {
-        Self { store, stamp }
+    #[allow(dead_code)]
+    pub(crate) fn new(store: Arc<ItemWriter<S>>, rules: [u8; 32]) -> Self {
+        Self { store, rules }
     }
 
     fn id(&self, target: &str) -> Option<u64> {
@@ -256,7 +258,7 @@ where
             .store
             .commit_checked(
                 &actor,
-                &self.stamp,
+                &crate::stamp_for(&caller_of(&batch.expect.principal), self.rules),
                 ms(batch.expect.now_ms),
                 &recs,
                 |view| self.compare(view, &batch.expect, &recs, &name_of),

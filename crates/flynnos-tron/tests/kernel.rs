@@ -343,14 +343,14 @@ fn idempotency_survives_a_restart() {
 #[test]
 fn the_kernel_takes_only_its_own_store_and_schema() {
     let p = plugins();
-    let (r1, _w1) = ItemStore::open(
+    let (r1, _w1) = ItemStore::open_for_tests(
         MemStore::new(),
         p.schema().clone(),
         Arc::new(ManualClock::new(1)),
         Arc::new(CounterRng::default()),
     )
     .unwrap();
-    let (_r2, w2) = ItemStore::open(
+    let (_r2, w2) = ItemStore::open_for_tests(
         MemStore::new(),
         p.schema().clone(),
         Arc::new(ManualClock::new(1)),
@@ -365,7 +365,7 @@ fn the_kernel_takes_only_its_own_store_and_schema() {
         Arc::new(CounterRng::default()),
     );
     assert!(matches!(e, Err(flynnos_tron::OpenErr::NotOneStore)));
-    let (r, w) = ItemStore::open(
+    let (r, w) = ItemStore::open_for_tests(
         MemStore::new(),
         Arc::new(TestSchema::default()),
         Arc::new(ManualClock::new(1)),
@@ -439,4 +439,70 @@ fn registration_refuses_clashing_ops_and_rules() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn a_plan_is_bound_to_its_whole_principal_and_ids_are_not_sequential() {
+    let t = boot(MemStore::new());
+    seed(&t);
+    let ops =
+        json!([{"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"title": "b"}}]);
+    let a1 = Principal::cli("x", "s1");
+    let p = t.plan(&a1, &ops, None).unwrap();
+    // same agent, other session
+    assert!(matches!(
+        t.apply(&Principal::cli("x", "s2"), p.n, "k1"),
+        Err(flynnos_tron::ApplyErr::NotFound)
+    ));
+    let p = t.plan(&a1, &ops, None).unwrap();
+    // same agent and session, other channel
+    assert!(matches!(
+        t.apply(&Principal::web("x", "s1"), p.n, "k2"),
+        Err(flynnos_tron::ApplyErr::NotFound)
+    ));
+    let p = t.plan(&a1, &ops, None).unwrap();
+    // same agent, session and channel, other role (the owner)
+    let proof = OwnerProof {
+        key_id: "owner-key".into(),
+        signed: b"s1".to_vec(),
+        signature: b"ok".to_vec(),
+    };
+    let o = t.owner(&a1, &proof).unwrap();
+    assert!(matches!(
+        t.apply(&o, p.n, "k3"),
+        Err(flynnos_tron::ApplyErr::NotFound)
+    ));
+    let p = t.plan(&a1, &ops, None).unwrap();
+    let q = t.plan(&a1, &ops, None).unwrap();
+    assert!(q.n != p.n + 1 && p.n != q.n + 1, "{} {}", p.n, q.n);
+    applied(t.apply(&a1, p.n, "k4").unwrap());
+}
+
+#[test]
+fn the_plugin_op_a_change_was_written_as_is_recorded() {
+    let t = boot(MemStore::new());
+    seed(&t);
+    run(
+        &t,
+        &Principal::mcp("a", "s"),
+        json!([{"op": "flag", "id": "QA-1", "expected_version": "v:1"}]),
+        "flag-rec",
+    );
+    t.reader().read(|v, _| {
+        let j = v.journal.values().last().unwrap();
+        assert_eq!(j.blob["plugin_ops"]["0"], "flag");
+    });
+}
+
+#[test]
+fn only_the_kernel_key_opens_a_store_for_writing() {
+    struct KernelKey;
+    let e = ItemStore::open(
+        KernelKey,
+        MemStore::new(),
+        Arc::new(TestSchema::default()),
+        Arc::new(ManualClock::new(1)),
+        Arc::new(CounterRng::default()),
+    );
+    assert!(e.is_err());
 }

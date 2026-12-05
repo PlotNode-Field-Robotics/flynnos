@@ -17,8 +17,9 @@
 //! [`ItemStore::open`] returns the store split in two, once: an
 //! [`ItemReader`] (cheap to clone: reads, the head, pure planning) and the one
 //! [`ItemWriter`] (not `Clone`; every write method, each taking a [`Stamp`]).
-//! There is no other way to make a writer. The kernel (`flynnos-tron`) takes
-//! the writer and keeps it; everything else gets readers.
+//! There is no other way to make a writer, and `open` takes the kernel's key,
+//! which only `flynnos-tron` can construct. The kernel keeps the writer;
+//! everything else gets readers.
 
 use crate::canon::{hex, sha256_hex};
 use crate::model::{
@@ -263,12 +264,55 @@ impl Stamp {
 /// pair [`ItemReader`] and [`ItemWriter`] that [`ItemStore::open`] returns.
 pub struct ItemStore;
 
+/// The type a caller of [`ItemStore::open`] must hand over: the kernel's key,
+/// `flynnos_tron::KernelKey`, which only `flynnos-tron` can construct (its
+/// field is private). No other type is accepted, so no crate but the kernel
+/// can make a writer (outside tests, see `test-writer`).
+pub const KERNEL_KEY: &str = "flynnos_tron::KernelKey";
+
 impl ItemStore {
     /// Open over `store`, replaying whatever it holds, and split it into its
     /// readers and its one writer. This is the only constructor of an
-    /// [`ItemWriter`].
+    /// [`ItemWriter`], and only the kernel can call it: `key` must be the
+    /// kernel's key ([`KERNEL_KEY`]).
     #[allow(clippy::new_ret_no_self)]
-    pub fn open<S: Store>(
+    pub fn open<S: Store, K: 'static>(
+        key: K,
+        store: S,
+        schema: Arc<dyn Schema>,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn Rng>,
+    ) -> Result<(ItemReader<S>, ItemWriter<S>), String>
+    where
+        S::Error: std::fmt::Debug,
+    {
+        if std::any::type_name::<K>() != KERNEL_KEY {
+            return Err(format!(
+                "only the kernel (flynnos-tron) opens an item store for writing; {} is not its key",
+                std::any::type_name::<K>()
+            ));
+        }
+        drop(key);
+        Self::split(store, schema, clock, rng)
+    }
+
+    /// [`ItemStore::open`] without the kernel's key, for test code only: the
+    /// `test-writer` feature is enabled by dev-dependencies, never by a
+    /// crate's normal dependencies (`one_writer` checks).
+    #[cfg(feature = "test-writer")]
+    pub fn open_for_tests<S: Store>(
+        store: S,
+        schema: Arc<dyn Schema>,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn Rng>,
+    ) -> Result<(ItemReader<S>, ItemWriter<S>), String>
+    where
+        S::Error: std::fmt::Debug,
+    {
+        Self::split(store, schema, clock, rng)
+    }
+
+    fn split<S: Store>(
         store: S,
         schema: Arc<dyn Schema>,
         clock: Arc<dyn Clock>,

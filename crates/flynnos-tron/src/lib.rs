@@ -11,8 +11,12 @@
 //!   `invoke_safe` (WP-12); the MCP server calls these and renders them.
 //! - [`mws`] is the FlynnOS side of the shared engine (`Domain`, atomic
 //!   `Journal`, `HoldStore`, `PrincipalSource`), moved here from the removed
-//!   `flynnos-mws` crate. [`Tron::mws_domain`], [`Tron::mws_journal`] and
-//!   [`Tron::mws_holds`] hand them out over the kernel's writer.
+//!   `flynnos-mws` crate. Until the engine drives writes (WP-12) the journal
+//!   and holds over the kernel's writer are handed out only in builds with
+//!   the `conformance` feature (dev-dependencies), since the journal appends
+//!   whatever batch it is handed.
+//! - The writer itself: `ItemStore::open` takes only [`KernelKey`], which
+//!   only this crate can construct.
 //! - [`core::decide`] is the decision under the writer lock as a pure
 //!   function, for the K-4 proofs.
 //! - [`plugin`] is registration: kinds, ops and the roles that may call them.
@@ -36,6 +40,11 @@ pub use principal::{Channel, OwnerProof, OwnerVerifier, Principal, Role};
 
 use flynnos_items::store::{Clock, ItemReader, ItemStore, ItemWriter, Rng, Stamp};
 use std::sync::{Arc, Mutex};
+
+/// The kernel's key: the only type [`ItemStore::open`] accepts. Its field is
+/// private, so only this crate can make one, and so only TRON can make an
+/// item store's writer.
+pub struct KernelKey(());
 
 /// Writes the export archive (kernel spec §4.2). K-1 stubs the online path
 /// to the existing archive writer, which `flynnosd` supplies.
@@ -85,6 +94,8 @@ pub struct Tron<S: disc::Store> {
     plugins: Plugins,
     cfg: TronConfig,
     interim: Mutex<interim::Interim>,
+    /// Plan ids are drawn from it.
+    rng: Arc<dyn Rng>,
 }
 
 impl<S: disc::Store> Tron<S>
@@ -108,13 +119,14 @@ where
         if a != b {
             return Err(OpenErr::SchemaMismatch);
         }
-        let interim = interim::Interim::rebuild(&reader, &*rng);
+        let interim = interim::Interim::rebuild(&reader);
         Ok(Tron {
             writer: Arc::new(writer),
             reader,
             plugins,
             cfg,
             interim: Mutex::new(interim),
+            rng,
         })
     }
 
@@ -128,8 +140,13 @@ where
         clock: Arc<dyn Clock>,
         rng: Arc<dyn Rng>,
     ) -> Result<Tron<S>, String> {
-        let (reader, writer) =
-            ItemStore::open(store, plugins.schema().clone(), clock, rng.clone())?;
+        let (reader, writer) = ItemStore::open(
+            KernelKey(()),
+            store,
+            plugins.schema().clone(),
+            clock,
+            rng.clone(),
+        )?;
         Tron::open(reader, writer, plugins, cfg, rng).map_err(|e| e.to_string())
     }
 
@@ -157,14 +174,9 @@ where
         v.verify(who.session(), proof).then(|| who.as_owner())
     }
 
-    /// How a batch by `who` is stamped. K-1: every principal is stamped
-    /// `ai_guess` as before; ceilings per principal arrive with K-3. The
-    /// seal carries the rule set's fingerprint.
-    pub(crate) fn stamp(&self, _who: &Principal) -> Stamp {
-        Stamp {
-            rules: self.plugins.rules().fingerprint(),
-            ..Stamp::AI_GUESS
-        }
+    /// How a batch by `who` is stamped.
+    pub(crate) fn stamp(&self, who: &Principal) -> Stamp {
+        stamp_for(who, self.plugins.rules().fingerprint())
     }
 
     /// Export the archive while running (stub: the configured archive writer).
@@ -180,23 +192,41 @@ where
         self.writer.sync()
     }
 
-    /// The `mws-engine` domain over this kernel's store.
+    /// The `mws-engine` domain over this kernel's store. Test and
+    /// conformance builds only: until WP-12 nothing in the box drives the
+    /// engine, and its journal trusts the batch it is handed.
+    #[cfg(feature = "conformance")]
     pub fn mws_domain(&self) -> mws::ItemsMws<S> {
         mws::ItemsMws::new(self.reader.clone())
     }
 
-    /// The `mws-engine` atomic journal over this kernel's store.
+    /// The `mws-engine` atomic journal over this kernel's store (test and
+    /// conformance builds only, see [`Tron::mws_domain`]).
+    #[cfg(feature = "conformance")]
     pub fn mws_journal(&self) -> mws::DiscJournal<S> {
-        mws::DiscJournal::new(self.writer.clone(), self.stamp(&Principal::kernel("mws")))
+        mws::DiscJournal::new(self.writer.clone(), self.plugins.rules().fingerprint())
     }
 
-    /// The `mws-engine` hold store over this kernel's store.
+    /// The `mws-engine` hold store over this kernel's store (test and
+    /// conformance builds only, see [`Tron::mws_domain`]).
+    #[cfg(feature = "conformance")]
     pub fn mws_holds(&self, max_ttl_ms: u64, max_per_principal: usize) -> mws::DiscHolds<S> {
         mws::DiscHolds::new(
             self.writer.clone(),
-            self.stamp(&Principal::kernel("mws")),
+            self.plugins.rules().fingerprint(),
             max_ttl_ms,
             max_per_principal,
         )
+    }
+}
+
+/// The stamp of a batch written by `who` under the rule set with fingerprint
+/// `rules`. K-1: every principal is stamped `ai_guess` as before; ceilings
+/// per principal arrive with K-3. The seal carries the fingerprint.
+pub(crate) fn stamp_for(who: &Principal, rules: [u8; 32]) -> Stamp {
+    let _ = who.role();
+    Stamp {
+        rules,
+        ..Stamp::AI_GUESS
     }
 }

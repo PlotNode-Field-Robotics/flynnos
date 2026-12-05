@@ -93,13 +93,18 @@ impl RuleSet {
         if self.rules.is_empty() {
             return [0; 32];
         }
+        // Each entry is length-prefixed, so no id (whatever characters it
+        // holds) can run into the next field or the next entry.
         let mut keys: Vec<String> = self
             .rules
             .iter()
-            .map(|r| format!("{}\u{1f}{}\u{1f}{:?}", r.id, r.rev, r.mode))
+            .map(|r| {
+                let k = format!("{}:{}:{}:{:?}", r.id.len(), r.id, r.rev, r.mode);
+                format!("{}:{k}", k.len())
+            })
             .collect();
         keys.sort();
-        let hex = flynnos_items::canon::sha256_hex(keys.join("\u{1e}").as_bytes());
+        let hex = flynnos_items::canon::sha256_hex(keys.concat().as_bytes());
         let mut out = [0u8; 32];
         for (i, b) in out.iter_mut().enumerate() {
             *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);

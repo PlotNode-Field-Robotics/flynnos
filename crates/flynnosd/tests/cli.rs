@@ -82,7 +82,7 @@ fn fill(data: &Path, n: u32) {
     fs::create_dir_all(data).unwrap();
     let store =
         FileStore::open(&data.join("disc.seg"), SyncPolicy::Always, Recovery::Refuse).unwrap();
-    let (_reader, writer) = ItemStore::open(
+    let (_reader, writer) = ItemStore::open_for_tests(
         store,
         Arc::new(TestSchema::default()),
         Arc::new(ManualClock::new(1)),

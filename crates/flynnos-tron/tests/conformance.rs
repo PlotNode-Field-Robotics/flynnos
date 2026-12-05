@@ -1524,7 +1524,7 @@ fn engine_holds_never_touch_interim_claims() {
         &flynnos_tron::Principal::mcp("a", "a-s1"),
         &[1],
         10_000,
-        Some("mws.hold".into()),
+        Some(&json!("mws.hold")),
         "sneaky",
     );
     assert_eq!(sneaky.unwrap_err().code, "invalid_argument");
@@ -1686,4 +1686,56 @@ fn an_interim_claim_is_not_opened_by_principal_and_fence() {
         }
     );
     assert_eq!(before, snapshot(&r.store));
+}
+
+/// A store whose appends fail on demand, after the batch was handed over.
+struct Flaky {
+    inner: Mem,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl disc::Store for Flaky {
+    type Error = disc_store_file::StoreError;
+    fn len(&self) -> Result<u64, Self::Error> {
+        self.inner.len()
+    }
+    fn read(&self, seq: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.inner.read(seq)
+    }
+    fn append_batch(&mut self, batch: &[Vec<u8>]) -> Result<(), Self::Error> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(disc_store_file::StoreError::Poisoned);
+        }
+        self.inner.append_batch(batch)
+    }
+    fn sync(&mut self) -> Result<(), Self::Error> {
+        self.inner.sync()
+    }
+}
+
+#[test]
+fn a_store_failure_after_hand_over_is_unknown_not_unavailable() {
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut r = Rig::new(open(Flaky {
+        inner: Mem::new(),
+        fail: fail.clone(),
+    }));
+    let a = who("a");
+    r.run(
+        &a,
+        1,
+        "ok",
+        &[create(None, "epic", json!({"title": "E"}), None)],
+    )
+    .unwrap();
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = r
+        .run(
+            &a,
+            2,
+            "lost",
+            &[create(None, "epic", json!({"title": "F"}), None)],
+        )
+        .unwrap_err();
+    assert!(matches!(err, JournalError::Unknown(_)), "{err:?}");
 }

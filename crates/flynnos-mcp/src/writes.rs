@@ -387,7 +387,7 @@ where
             None => None,
         };
         let who = Self::principal(&actor);
-        let note = args.get("note").and_then(Value::as_str).map(str::to_owned);
+        let note = args.get("note");
         if let Some(n) = renew_no {
             return match self.tron.renew(
                 &who,

@@ -23,9 +23,12 @@ use flynnos_items::canon::hash_value;
 use flynnos_items::model::JournalRec;
 use flynnos_items::plan::{Planned, Presented, Refused};
 use flynnos_items::schema::Problem;
-use flynnos_items::store::{ClaimGrant, Committed, Failure, ItemReader, Rng};
+use flynnos_items::store::{ClaimGrant, Committed, Failure, ItemReader};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+
+/// Text per op index (reasons, plugin op names).
+type ByOp = BTreeMap<usize, String>;
 
 /// How long a plan id lives.
 pub const PLAN_TTL_MS: i64 = 600_000;
@@ -33,13 +36,16 @@ pub const PLAN_TTL_MS: i64 = 600_000;
 pub const MAX_REASON_CHARS: usize = 500;
 
 pub(crate) struct PlanRec {
-    agent: String,
+    /// The whole principal the plan was made for; apply needs the same one.
+    who: Principal,
     planned: Planned,
     /// the request as sent, for the re-plan after a conflict
     ops: Value,
     presented: Option<Presented>,
     /// op index -> the reason the op gave
     reasons: BTreeMap<usize, String>,
+    /// op index -> the plugin op it was written as
+    plugin_ops: BTreeMap<usize, String>,
     expires_ms: i64,
 }
 
@@ -97,9 +103,6 @@ pub enum ApplyErr {
 
 #[derive(Default)]
 pub(crate) struct Interim {
-    /// Plan ids count up from a random start, so they never depend on the
-    /// clock and are not reused after a restart.
-    next_plan: u64,
     plans: BTreeMap<u64, PlanRec>,
     /// plan number -> digest of every plan applied (from the ledger), so a
     /// replay can be checked against the plan it was made for
@@ -110,17 +113,11 @@ pub(crate) struct Interim {
 }
 
 impl Interim {
-    pub(crate) fn rebuild<S: disc::Store>(store: &ItemReader<S>, rng: &dyn Rng) -> Self
+    pub(crate) fn rebuild<S: disc::Store>(store: &ItemReader<S>) -> Self
     where
         S::Error: std::fmt::Debug,
     {
-        let mut raw = [0u8; 6];
-        rng.fill(&mut raw);
-        let start = raw.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b)) | 1;
-        let mut im = Interim {
-            next_plan: start,
-            ..Default::default()
-        };
+        let mut im = Interim::default();
         store.read(|v, _| {
             for j in v.journal.values() {
                 im.absorb(j);
@@ -182,7 +179,7 @@ impl Interim {
         // at most 32 live plans per agent: drop the oldest
         let mut per: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for (n, p) in &self.plans {
-            per.entry(p.agent.clone()).or_default().push(*n);
+            per.entry(p.who.agent().to_owned()).or_default().push(*n);
         }
         for (_, ns) in per {
             if ns.len() > 32 {
@@ -229,21 +226,34 @@ where
     }
 
     /// Whether `agent`'s `key` would be known after a restart: the
-    /// idempotency index rebuilt from the ledger alone.
+    /// idempotency index rebuilt from the ledger alone (test builds only).
+    #[cfg(feature = "conformance")]
     pub fn key_known_after_restart(&self, agent: &str, key: &str) -> bool {
-        let rebuilt = Interim::rebuild(&self.reader, &flynnos_items::store::CounterRng::default());
+        let rebuilt = Interim::rebuild(&self.reader);
         rebuilt
             .keys
             .contains_key(&(agent.to_owned(), key.to_owned()))
     }
 
     /// Drop everything the interim engine keeps only in memory (plans and
-    /// claim tokens) and rebuild the rest from the ledger, as a restart does.
+    /// claim tokens) and rebuild the rest from the ledger, as a restart does
+    /// (test builds only).
+    #[cfg(feature = "conformance")]
     pub fn forget_memory(&self) {
-        let mut im = self.im();
-        let next = im.next_plan;
-        *im = Interim::rebuild(&self.reader, &flynnos_items::store::CounterRng::default());
-        im.next_plan = next;
+        *self.im() = Interim::rebuild(&self.reader);
+    }
+
+    /// A fresh plan number: random (48 bits, never 0), so a plan id cannot be
+    /// guessed from another, and never one in use or already applied.
+    fn plan_number(&self, im: &Interim) -> u64 {
+        loop {
+            let mut raw = [0u8; 6];
+            self.rng.fill(&mut raw);
+            let n = raw.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b));
+            if n != 0 && !im.plans.contains_key(&n) && !im.applied.contains_key(&n) {
+                return n;
+            }
+        }
     }
 
     /// One comment, one batch. Comments are append-only: never locked, never
@@ -297,14 +307,16 @@ where
         who: &Principal,
         ids: &[u64],
         ttl_ms: i64,
-        note: Option<String>,
+        note: Option<&Value>,
         key: &str,
     ) -> Result<Done<ClaimGrant>, Failure> {
         let actor = who.actor();
-        // the token is a secret: it is not part of the request hash
+        // the token is a secret: it is not part of the request hash; the note
+        // is hashed as sent and stored only when it is a string
         let hash = hash_value(
             &json!({"op": "claim", "ids": ids, "renew": Value::Null, "ttl_ms": ttl_ms, "note": note}),
         );
+        let note = note.and_then(Value::as_str).map(str::to_owned);
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -336,7 +348,7 @@ where
         claim: u64,
         token: &str,
         ttl_ms: i64,
-        note: Option<String>,
+        note: Option<&Value>,
         key: &str,
     ) -> Result<Done<(i64, Committed)>, Failure> {
         let actor = who.actor();
@@ -412,23 +424,23 @@ where
         ops: &Value,
         presented: Option<Presented>,
     ) -> Result<PlanOut, Refused> {
-        let (expanded, reasons) = self.expand(who, ops)?;
+        let (expanded, reasons, plugin_ops) = self.expand(who, ops)?;
         let planned = self
             .reader
             .plan(&who.actor(), presented.as_ref(), &expanded)?;
         let now = self.reader.now_ms();
         let mut im = self.im();
         im.prune(now);
-        let n = im.next_plan;
-        im.next_plan += 1;
+        let n = self.plan_number(&im);
         im.plans.insert(
             n,
             PlanRec {
-                agent: who.agent().to_owned(),
+                who: who.clone(),
                 planned: planned.clone(),
                 ops: ops.clone(),
                 presented,
                 reasons,
+                plugin_ops,
                 expires_ms: now + PLAN_TTL_MS,
             },
         );
@@ -452,13 +464,22 @@ where
         }
         // single use: gone after this call, whatever happens
         let rec = match im.plans.remove(&n) {
-            Some(p) if p.agent == actor.agent => p,
+            // the same agent, session, role and channel that planned it
+            Some(p) if p.who == *who => p,
             _ => return Err(ApplyErr::NotFound),
         };
         if rec.expires_ms <= now {
             return Err(ApplyErr::Expired);
         }
         let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest});
+        if !rec.plugin_ops.is_empty() {
+            blob["plugin_ops"] = Value::Object(
+                rec.plugin_ops
+                    .iter()
+                    .map(|(i, o)| (i.to_string(), json!(o)))
+                    .collect::<Map<_, _>>(),
+            );
+        }
         if !rec.reasons.is_empty() {
             blob["reasons"] = Value::Object(
                 rec.reasons
@@ -494,15 +515,12 @@ where
     /// Caps and plugin ops, op by op, before the planner sees the batch.
     /// Returns the batch with plugin ops replaced by their core ops and
     /// `reason`s taken off.
-    fn expand(
-        &self,
-        who: &Principal,
-        ops: &Value,
-    ) -> Result<(Value, BTreeMap<usize, String>), Refused> {
+    fn expand(&self, who: &Principal, ops: &Value) -> Result<(Value, ByOp, ByOp), Refused> {
         let mut reasons = BTreeMap::new();
+        let mut plugin_ops = BTreeMap::new();
         let Some(list) = ops.as_array() else {
             // the planner says what is wrong with it
-            return Ok((ops.clone(), reasons));
+            return Ok((ops.clone(), reasons, plugin_ops));
         };
         let schema = &**self.plugins.schema();
         let mut problems = Vec::new();
@@ -513,9 +531,9 @@ where
             if let Some(o) = op.as_object_mut()
                 && let Some(r) = o.remove("reason")
             {
-                match r.as_str() {
+                match r.as_str().map(clean_reason) {
                     Some(t) if !t.trim().is_empty() && t.chars().count() <= MAX_REASON_CHARS => {
-                        reasons.insert(i, t.to_owned());
+                        reasons.insert(i, t);
                     }
                     _ => problems.push(Problem::new(
                         format!("{path}/reason"),
@@ -534,7 +552,10 @@ where
                 continue;
             }
             match self.plugin_op(who, &name, &op, list, &path, schema) {
-                Ok(core) => out.push(core),
+                Ok(core) => {
+                    plugin_ops.insert(i, name);
+                    out.push(core);
+                }
                 Err(ps) => {
                     problems.extend(ps);
                     out.push(op);
@@ -542,7 +563,7 @@ where
             }
         }
         if problems.is_empty() {
-            Ok((Value::Array(out), reasons))
+            Ok((Value::Array(out), reasons, plugin_ops))
         } else {
             Err(Refused {
                 problems,
@@ -659,5 +680,49 @@ where
                 format!("the handler of op {name} did not return a core op"),
             )]),
         }
+    }
+}
+
+/// A reason without control or format characters (C0/C1 controls including
+/// ESC, so no terminal escapes; bidi overrides and isolates; zero-width and
+/// other invisible format characters).
+pub(crate) fn clean_reason(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !is_format(*c))
+        .collect()
+}
+
+/// Unicode general category Cf.
+fn is_format(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD
+        | 0x0600..=0x0605
+        | 0x061C
+        | 0x06DD
+        | 0x070F
+        | 0x0890..=0x0891
+        | 0x08E2
+        | 0x180E
+        | 0x200B..=0x200F
+        | 0x202A..=0x202E
+        | 0x2060..=0x2064
+        | 0x2066..=0x206F
+        | 0xFEFF
+        | 0xFFF9..=0xFFFB
+        | 0x110BD
+        | 0x110CD
+        | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A
+        | 0xE0001
+        | 0xE0020..=0xE007F)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reasons_lose_controls_bidi_and_invisible_characters() {
+        let r = super::clean_reason("ok\u{1b}[31m red\u{202E}evil\u{200B}\u{0007}\nend");
+        assert_eq!(r, "ok[31m redevilend");
     }
 }

@@ -74,6 +74,26 @@ fn lock_ledger(path: &std::path::Path) -> std::fs::File {
     }
 }
 
+/// When the ledger is a flynnosd store (named `disc.seg`, or in a directory
+/// that holds `flynnosd.lock`), take flynnosd's own data-dir lock as well, so
+/// this server and a running flynnosd can never both start a kernel on one
+/// ledger. Refused while flynnosd (or another server) holds it.
+fn lock_data_dir(path: &std::path::Path) -> Option<flynnos_platform::DataLock> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty())?;
+    let is_flynnosd = path.file_name().is_some_and(|n| n == "disc.seg")
+        || dir.join(flynnos_platform::lock::LOCK_FILE).exists();
+    if !is_flynnosd {
+        return None;
+    }
+    match flynnos_platform::DataLock::acquire(dir) {
+        Ok(l) => Some(l),
+        Err(e) => die(&format!(
+            "{} is a flynnosd data dir and is in use ({e}); stop flynnosd first",
+            dir.display()
+        )),
+    }
+}
+
 /// The bearer token from the environment, checked against the bind address.
 /// Called before anything is opened or locked.
 fn http_token(o: &Opts) -> Option<String> {
@@ -189,6 +209,7 @@ async fn main() {
         Some(p) => {
             let path = std::path::PathBuf::from(p);
             let _lock = lock_ledger(&path);
+            let _data_lock = lock_data_dir(&path);
             let fs = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse)
                 .unwrap_or_else(|e| die(&format!("ledger does not open: {e}")));
             serve(fs, &o).await

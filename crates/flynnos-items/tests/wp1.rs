@@ -184,7 +184,7 @@ fn registry() -> Arc<Registry> {
 }
 
 fn mem() -> ItemWriter<MemStore> {
-    ItemStore::open(
+    ItemStore::open_for_tests(
         MemStore::new(),
         registry(),
         Arc::new(ManualClock::new(1_000_000)),
@@ -256,7 +256,7 @@ fn numbers_are_never_reused_even_after_void_and_a_replay() {
     let _ = std::fs::remove_file(&path);
     let open = || {
         let fs = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
-        ItemStore::open(
+        ItemStore::open_for_tests(
             fs,
             registry(),
             Arc::new(ManualClock::new(5)),
@@ -921,7 +921,7 @@ fn registry_refuses_what_would_corrupt_numbering() {
             &[]
         }
     }
-    let e = ItemStore::open(
+    let e = ItemStore::open_for_tests(
         MemStore::new(),
         Arc::new(Bad(vec![k("z", "lower")])),
         Arc::new(ManualClock::new(1)),
@@ -1001,7 +1001,7 @@ fn old_e_and_t_ledgers_replay_as_ft_items_and_old_ids_still_parse() {
     disc::append_in_place(&mut state, &drafts, &ctx, &Sha256Digest).unwrap();
     disc::persist_new(&mut store, &state).unwrap();
 
-    let s = ItemStore::open(
+    let s = ItemStore::open_for_tests(
         store,
         Arc::new(TestSchema::default()),
         Arc::new(ManualClock::new(9)),
