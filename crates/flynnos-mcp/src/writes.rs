@@ -203,6 +203,19 @@ where
             Ok(a) => a,
             Err(r) => return r,
         };
+        if args.get("comments").is_some() {
+            return self.comment_batch(args, &actor);
+        }
+        if args.get("id").is_none() || args.get("body").is_none() {
+            return arg_refused(
+                self.def(op),
+                &[crate::validate::ArgError {
+                    argument: "".into(),
+                    code: "invalid_argument",
+                    message: "pass id and body (one comment) or comments (a list of {id, body}, up to 50)".into(),
+                }],
+            );
+        }
         let id = match self.id_arg(&args["id"], "/id") {
             Ok(i) => i,
             Err(e) => return arg_refused(self.def(op), &[e]),
@@ -224,6 +237,83 @@ where
                 im.bind(&actor.agent, &key, &hash, c.no);
                 drop(im);
                 self.comment_done(&c, id, &key, false)
+            }
+            Err(f) => self.failure(op, f, None, None),
+        }
+    }
+
+    /// Many comments, one DISC batch, one key: all or nothing.
+    fn comment_batch(&self, args: &Value, actor: &Actor) -> CallToolResult {
+        let op = "comment";
+        if args.get("id").is_some() || args.get("body").is_some() {
+            return arg_refused(
+                self.def(op),
+                &[crate::validate::ArgError {
+                    argument: "".into(),
+                    code: "invalid_argument",
+                    message: "pass either comments or id and body, not both".into(),
+                }],
+            );
+        }
+        let mut list: Vec<(u64, String)> = Vec::new();
+        let mut errs = Vec::new();
+        for (i, c) in args["comments"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            match self.id_arg(&c["id"], &format!("/comments/{i}/id")) {
+                Ok(n) => list.push((n, c["body"].as_str().unwrap_or("").to_owned())),
+                Err(e) => errs.push(e),
+            }
+        }
+        if !errs.is_empty() {
+            return arg_refused(self.def(op), &errs);
+        }
+        let key = Self::key_of(args);
+        let hash = hash_value(&json!({"op": op, "comments": list}));
+        let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
+        match im.check(&actor.agent, &key, &hash) {
+            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
+            KeyState::Reused(rc) => return self.reused(op, &key, rc),
+            KeyState::Fresh => {}
+        }
+        let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "items": list.iter().map(|(i, _)| *i).collect::<Vec<_>>()});
+        match self.store.comment_many(actor, &list, blob) {
+            Ok(c) => {
+                im.bind(&actor.agent, &key, &hash, c.no);
+                drop(im);
+                let (labels, nos): (Vec<String>, Vec<u64>) = self.store.read(|v, _| {
+                    let labels = list.iter().map(|(i, _)| id_str(self, v, *i)).collect();
+                    let nos = v
+                        .journal
+                        .get(&c.no)
+                        .and_then(|j| j.blob.get("comments"))
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                        .unwrap_or_default();
+                    (labels, nos)
+                });
+                let ids: Vec<String> = nos.iter().map(|n| format!("cm-{n}")).collect();
+                let mut uniq = labels.clone();
+                uniq.sort();
+                uniq.dedup();
+                let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "comment",
+                    "applied_count": list.len(), "changed": ["/comments"],
+                    "items": uniq.iter().map(|l| json!({"id": l, "outcome": "applied"})).collect::<Vec<_>>(),
+                    "read_with": {"tool": "get", "arguments": {"ids": uniq, "view": "work"}}});
+                write_done(
+                    mws,
+                    json!({"ledger": Self::ledger(&c), "comments": ids}),
+                    &format!(
+                        "Applied: {} comment(s) on {} item(s), all in one batch.\nSend the call again only with the same idempotency_key {key:?}.",
+                        list.len(),
+                        uniq.len()
+                    ),
+                    false,
+                )
             }
             Err(f) => self.failure(op, f, None, None),
         }
@@ -397,6 +487,21 @@ where
             Ok(a) => a,
             Err(r) => return r,
         };
+        if args.get("claims").is_some() {
+            return self.release_batch(args, &actor);
+        }
+        if args.get("claim").is_none() {
+            return arg_refused(
+                self.def(op),
+                &[crate::validate::ArgError {
+                    argument: "".into(),
+                    code: "invalid_argument",
+                    message:
+                        "pass claim (one claim) or claims (a list of {claim, token}, up to 50)"
+                            .into(),
+                }],
+            );
+        }
         let Some(n) = parse_prefixed(args["claim"].as_str().unwrap_or(""), "cl-") else {
             return arg_refused(
                 self.def(op),
@@ -433,6 +538,74 @@ where
         }
     }
 
+    /// Many claims, one DISC batch, one key: all or nothing.
+    fn release_batch(&self, args: &Value, actor: &Actor) -> CallToolResult {
+        let op = "release";
+        if args.get("claim").is_some() || args.get("token").is_some() {
+            return arg_refused(
+                self.def(op),
+                &[crate::validate::ArgError {
+                    argument: "".into(),
+                    code: "invalid_argument",
+                    message: "pass either claims or claim (with token), not both".into(),
+                }],
+            );
+        }
+        let mut list: Vec<(u64, Option<String>)> = Vec::new();
+        let mut errs = Vec::new();
+        for (i, c) in args["claims"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            match parse_prefixed(c["claim"].as_str().unwrap_or(""), "cl-") {
+                Some(n) => list.push((n, c["token"].as_str().map(str::to_owned))),
+                None => errs.push(crate::validate::ArgError {
+                    argument: format!("/claims/{i}/claim"),
+                    code: "invalid_argument",
+                    message: "a claim id looks like cl-3".into(),
+                }),
+            }
+        }
+        if !errs.is_empty() {
+            return arg_refused(self.def(op), &errs);
+        }
+        let key = Self::key_of(args);
+        // tokens are secrets: only the claim ids are part of the request hash
+        let hash = hash_value(
+            &json!({"op": op, "claims": list.iter().map(|(c, _)| *c).collect::<Vec<_>>()}),
+        );
+        let mut im = self.interim.lock().unwrap_or_else(|e| e.into_inner());
+        match im.check(&actor.agent, &key, &hash) {
+            KeyState::Replay(rc) => return self.replay(op, rc, im.tokens.get(&rc).cloned()),
+            KeyState::Reused(rc) => return self.reused(op, &key, rc),
+            KeyState::Fresh => {}
+        }
+        let ids: Vec<u64> = list.iter().map(|(c, _)| *c).collect();
+        let blob = json!({"interim": 1, "op": op, "key": key, "hash": hash, "claims": ids});
+        match self.store.release_many(actor, &list, blob) {
+            Ok(c) => {
+                im.bind(&actor.agent, &key, &hash, c.no);
+                let labels: Vec<String> = ids.iter().map(|n| format!("cl-{n}")).collect();
+                let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "release",
+                    "applied_count": ids.len(), "changed": ["/released"],
+                    "items": labels.iter().map(|l| json!({"id": l, "outcome": "applied"})).collect::<Vec<_>>()});
+                write_done(
+                    mws,
+                    json!({"released": labels, "ledger": Self::ledger(&c)}),
+                    &format!(
+                        "Applied: released {}, all in one batch.\nSend the call again only with the same idempotency_key {key:?}.",
+                        labels.join(", ")
+                    ),
+                    false,
+                )
+            }
+            Err(f) => self.failure(op, f, None, None),
+        }
+    }
+
     // ---------------------------------------------------------------- replay
 
     /// The first answer again, rebuilt from the ledger. A claim token is
@@ -452,6 +625,19 @@ where
                     }
                 }
             }
+            // batch forms: what the first call named is in its journal blob
+            let blob = j.map(|j| &j.blob);
+            let released: Vec<String> = blob.and_then(|b| b.get("claims")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|n| format!("cl-{n}")).collect()).unwrap_or_default();
+            let comments: Vec<String> = blob.and_then(|b| b.get("comments")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|n| format!("cm-{n}")).collect()).unwrap_or_default();
+            for l in &released {
+                items.push(json!({"id": l, "outcome": "applied"}));
+            }
+            if !comments.is_empty() {
+                let mut labels: Vec<String> = blob.and_then(|b| b.get("items")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|i| id_str(self, v, i)).collect()).unwrap_or_default();
+                labels.sort();
+                labels.dedup();
+                items.extend(labels.iter().map(|l| json!({"id": l, "outcome": "applied"})));
+            }
             let live_claim = v.claims.values().any(|c| c.rc == rc && c.live(now));
             let claim = v.claims.values().find(|c| c.rc == rc).map(|c| format!("cl-{}", c.no)).or_else(|| j.and_then(|j| j.blob.get("claim")).and_then(Value::as_u64).map(|n| format!("cl-{n}")));
             let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
@@ -460,6 +646,12 @@ where
             let data = json!({"created": created, "created_ids": created_ids, "claim": claim, "ledger": ledger, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
             let data = {
                 let mut d = data;
+                if !released.is_empty() {
+                    d["released"] = json!(released);
+                }
+                if !comments.is_empty() {
+                    d["comments"] = json!(comments);
+                }
                 if let (true, Some(t)) = (live_claim, token.as_ref()) {
                     d["token"] = json!(t);
                     d["token_note"] = json!("the same token as the first call; the lease is still live");

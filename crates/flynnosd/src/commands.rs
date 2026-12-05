@@ -96,6 +96,7 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             println!("config_dir={}", ctx.dirs.config.display());
             println!("data_dir={}", ctx.dirs.data.display());
             println!("log_dir={}", ctx.dirs.log.display());
+            println!("time_zone={}", ctx.config.time_zone);
             Ok(0)
         }
         Command::Install { user, start } => install(&context(cli)?, user.as_deref(), *start),
@@ -111,7 +112,11 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
 }
 
 fn install(ctx: &Ctx, user: Option<&str>, start: bool) -> Result<u8, String> {
-    logging::init(logging::Level::Info, logging::Format::Text);
+    logging::init(
+        logging::Level::Info,
+        logging::Format::Text,
+        ctx.config.time_zone.clone(),
+    );
     // Check the config now, so a typo fails here and not at every restart.
     Config::load(&ctx.config_file).map_err(|e| e.to_string())?;
     if !ctx.config_file.exists() {
@@ -151,6 +156,11 @@ fn install(ctx: &Ctx, user: Option<&str>, start: bool) -> Result<u8, String> {
 fn status(ctx: &Ctx) -> Result<u8, String> {
     println!("data dir: {}", ctx.dirs.data.display());
     println!("config:   {}", ctx.config_file.display());
+    println!(
+        "time zone: {} (now {})",
+        ctx.config.time_zone,
+        ctx.config.time_zone.format(logging::now_ms())
+    );
     match service::status() {
         Ok(s) => println!(
             "service:  {} ({}, {}{})",
@@ -224,7 +234,11 @@ fn abs_parent_dir(p: &Path) -> &Path {
 }
 
 fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
-    logging::init(logging::Level::Info, logging::Format::Text);
+    logging::init(
+        logging::Level::Info,
+        logging::Format::Text,
+        ctx.config.time_zone.clone(),
+    );
     let data = &ctx.dirs.data;
     if !data.is_dir() {
         return Err(format!("no data dir at {}", data.display()));
@@ -288,7 +302,11 @@ fn export(ctx: &Ctx, file: &Path) -> Result<u8, String> {
 }
 
 fn import(ctx: &Ctx, file: &Path, expect: Option<&str>) -> Result<u8, String> {
-    logging::init(logging::Level::Info, logging::Format::Text);
+    logging::init(
+        logging::Level::Info,
+        logging::Format::Text,
+        ctx.config.time_zone.clone(),
+    );
     let data = &ctx.dirs.data;
     if cfg!(target_os = "linux") && !paths::running_as_root() && !ctx.data_explicit {
         return Err(format!(

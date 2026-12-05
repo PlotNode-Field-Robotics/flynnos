@@ -8,6 +8,8 @@
 //! - [`service`]: install, uninstall and status of the background service:
 //!   a launchd user agent on macOS, a hardened systemd system unit on Linux.
 //!   The unit/plist text is produced by pure functions and pinned by golden files.
+//! - [`home_zone`]: the configurable home time zone ([`HomeZone`]), default
+//!   `America/Phoenix`, used to show times to people while stored instants stay UTC.
 //! - [`lock`]: the single-instance lock on a data directory.
 //! - [`signals`]: SIGTERM/SIGINT turned into a polled shutdown flag, plus the
 //!   systemd readiness notification.
@@ -18,11 +20,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod home_zone;
 pub mod lock;
 pub mod paths;
 pub mod service;
 pub mod signals;
 
+pub use home_zone::{HomeZone, ZoneError};
 pub use lock::{DataLock, LockError};
 pub use paths::{Dirs, Env, Os, Overrides, PathError};
 pub use service::{ServiceError, ServiceSpec, ServiceState};

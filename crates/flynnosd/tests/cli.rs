@@ -157,6 +157,34 @@ fn paths_follow_the_environment() {
 }
 
 #[test]
+fn paths_and_status_show_the_home_zone() {
+    let b = Box_::new("zone");
+    // Default: Phoenix.
+    assert!(text(&b.run(&["paths"])).contains("time_zone=America/Phoenix"));
+    let st = text(&b.run(&["status"]));
+    assert!(st.contains("time zone: America/Phoenix (now "), "{st}");
+    assert!(st.contains("-07:00)"), "{st}");
+    // Configured.
+    fs::create_dir_all(b.root.join("config")).unwrap();
+    fs::write(
+        b.root.join("config/flynnosd.toml"),
+        "time_zone = \"Asia/Kolkata\"\n",
+    )
+    .unwrap();
+    assert!(text(&b.run(&["paths"])).contains("time_zone=Asia/Kolkata"));
+    assert!(text(&b.run(&["status"])).contains("+05:30)"));
+    // A bad zone is refused with the key named.
+    fs::write(
+        b.root.join("config/flynnosd.toml"),
+        "time_zone = \"Mars/Olympus\"\n",
+    )
+    .unwrap();
+    let o = b.run(&["paths"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o).contains("time_zone"), "{}", text(&o));
+}
+
+#[test]
 fn a_bad_config_stops_run_with_a_clear_message() {
     let b = Box_::new("badcfg");
     fs::create_dir_all(b.root.join("config")).unwrap();

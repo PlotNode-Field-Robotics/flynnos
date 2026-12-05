@@ -42,6 +42,22 @@ fn max_bytes() -> Value {
     json!({"type":"integer","minimum":500,"maximum":200000,"description":"Response budget in bytes (default 24000). A cut result says truncated and names the argument that narrows it."})
 }
 
+/// The properties of one find query (the same whether it stands alone or is
+/// one of `queries`).
+fn find_query_props() -> Value {
+    json!({
+        "kinds":{"type":"array","items":{"type":"string"},"maxItems":10},
+        "state":{"type":"string","enum":["open","closed","any"],"description":"Default open."},
+        "filter":{"type":"object","description":"field -> value, or field -> {op: value}."},
+        "text":{"type":"string","maxLength":200,"description":"Every word must appear (case-insensitive) in the id or a text field."},
+        "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Fields to return per row. Default: the summary fields."},
+        "order":{"type":"string","enum":["id","-id","updated","-updated"]},
+        "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Rows per page (default 25)."},
+        "cursor":{"type":"string","description":"next_cursor from the previous page of the same query."},
+        "count_only":{"type":"boolean","description":"Return only the counts."}
+    })
+}
+
 pub fn catalog() -> Vec<ToolDef> {
     let obj = |props: Value, required: Vec<&str>| json!({"type":"object","additionalProperties":false,"properties":props,"required":required});
     vec![
@@ -58,20 +74,20 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search items. Returns compact rows with counts and a cursor. Every row carries v, the version token to send back as expected_version. Examples: {\"text\":\"login\"}; {\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"},\"fields\":[\"title\",\"priority\"]}; {\"filter\":{\"priority\":{\"lte\":1},\"blocked\":false},\"limit\":10}; {\"count_only\":true}. Filter keys are item fields or kind, parent, closed, claimed, blocked, has_children; operators are eq, ne, in, lt, lte, gt, gte, exists, contains. state defaults to open. Read-only.".into(),
-            schema: obj(json!({
-                "kinds":{"type":"array","items":{"type":"string"},"maxItems":10},
-                "state":{"type":"string","enum":["open","closed","any"],"description":"Default open."},
-                "filter":{"type":"object","description":"field -> value, or field -> {op: value}."},
-                "text":{"type":"string","maxLength":200,"description":"Every word must appear (case-insensitive) in the id or a text field."},
-                "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Fields to return per row. Default: the summary fields."},
-                "order":{"type":"string","enum":["id","-id","updated","-updated"]},
-                "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Rows per page (default 25)."},
-                "cursor":{"type":"string","description":"next_cursor from the previous page of the same query."},
-                "count_only":{"type":"boolean","description":"Return only the counts."},
-                "max_bytes": max_bytes(),
-                "cost_hint":{"type":"boolean","description":"Add what this result cost and cheaper ways to ask."}
-            }), vec![]),
+            description: "Search items, one query or up to 10 in one call. Returns compact rows with counts and a cursor. Every row carries v, the version token to send back as expected_version. Examples: {\"text\":\"login\"}; {\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"},\"fields\":[\"title\",\"priority\"]}; {\"filter\":{\"priority\":{\"lte\":1},\"blocked\":false},\"limit\":10}; {\"count_only\":true}. Filter keys are item fields or kind, parent, closed, claimed, blocked, has_children; operators are eq, ne, in, lt, lte, gt, gte, exists, contains. state defaults to open. Batch (up to 10 queries, each with its own kinds, state, filter, text, fields, order, limit, cursor, count_only and an optional label, answered per query in one response that shares one max_bytes budget): {\"queries\":[{\"label\":\"mine\",\"filter\":{\"claimed\":true},\"limit\":5},{\"kinds\":[\"epic\"],\"fields\":[\"title\"]},{\"text\":\"login\",\"count_only\":true}],\"max_bytes\":12000}; a query that is refused fails alone, the others still answer; a query cut by the budget reports truncated and its next_cursor; queries the budget cannot afford are listed in skipped_queries (send them again alone); the whole response stays within max_bytes, and a max_bytes too small for the list is refused with the minimum; cost_hint gives one total cost in batch. Read-only.".into(),
+            schema: {
+                let mut q = find_query_props();
+                let single = q.clone();
+                q.as_object_mut().map(|m| m.insert("label".into(), json!({"type":"string","maxLength":80,"description":"Echoed on this query's result."})));
+                let mut props = single;
+                if let Some(m) = props.as_object_mut() {
+                    m.insert("queries".into(), json!({"type":"array","minItems":1,"maxItems":10,"description":"Up to 10 queries answered in one call; put kinds, filter, text and the rest inside each query, not beside this list.",
+                        "items":{"type":"object","additionalProperties":false,"properties":q}}));
+                    m.insert("max_bytes".into(), max_bytes());
+                    m.insert("cost_hint".into(), json!({"type":"boolean","description":"Add what this result cost and cheaper ways to ask."}));
+                }
+                obj(props, vec![])
+            },
             read_only: true, destructive: false, idempotent: true, write: false,
         },
         ToolDef {
@@ -90,11 +106,12 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "history",
             title: "Change history of one item, or the change feed",
-            description: "Who changed what and when. With id: that item's changes, newest first. With since: every change after a marker, oldest first (a feed you can follow). Examples: {\"id\":\"T-12\"}; {\"since\":\"m:120\",\"limit\":50}. Read-only.".into(),
+            description: "Who changed what and when. With id: that item's changes, newest first. With ids (up to 50): each item's changes, newest first, in one response with one shared byte budget (limit applies per item; a cut item says truncated; items the budget cannot afford are listed in omitted_ids). With since: every change after a marker, oldest first (a feed you can follow). Examples: {\"id\":\"T-12\"}; {\"ids\":[\"T-12\",\"T-13\",\"E-1\"],\"limit\":5}; {\"since\":\"m:120\",\"limit\":50}. Read-only.".into(),
             schema: obj(json!({
                 "id":{"type":"string"},
+                "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Many items at once; instead of id and since."},
                 "since":{"type":"string","description":"A marker like \"m:120\"."},
-                "limit":{"type":"integer","minimum":1,"maximum":100},
+                "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Entries per item (with ids) or in total."},
                 "max_bytes": max_bytes()
             }), vec![]),
             read_only: true, destructive: false, idempotent: true, write: false,
@@ -102,7 +119,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "plan",
             title: "Plan a batch of changes (preview, nothing is written)",
-            description: "INTERIM until the shared write engine lands. Answers 'what happens if I do this' for an ordered batch, with no change made. ops: create, update, move, link, unlink, close, reopen, for_each. Items made in the batch get handles ($e1) usable later in the same batch; for_each repeats a template per value ({i}, {value}, {prev}). Every problem comes back at once with its location. A good plan returns plan_id (single use, yours only, expires) and the exact apply call; a refused batch gets no plan_id. Example: {\"ops\":[{\"op\":\"create\",\"kind\":\"epic\",\"as\":\"$e\",\"fields\":{\"title\":\"Ship\"}},{\"op\":\"for_each\",\"values\":[\"a\",\"b\"],\"template\":{\"op\":\"create\",\"kind\":\"task\",\"parent\":\"$e\",\"fields\":{\"title\":\"Do {value}\"}}},{\"op\":\"update\",\"id\":\"T-5\",\"expected_version\":\"v:2\",\"set\":{\"status\":\"doing\"}}]}. Updates, moves, closes and unlinks need expected_version from a read. Read-only (writes nothing).".into(),
+            description: "INTERIM until the shared write engine lands. Answers 'what happens if I do this' for an ordered batch of up to 200 ops, with no change made; edits, closes and tags of many items are one plan and one apply, all or nothing. ops: create, update, move, link, unlink, close, reopen, for_each. Items made in the batch get handles ($e1) usable later in the same batch; for_each repeats a template per value ({i}, {value}, {prev}). Every problem comes back at once with its location. A good plan returns plan_id (single use, yours only, expires) and the exact apply call; a refused batch gets no plan_id. Example: {\"ops\":[{\"op\":\"create\",\"kind\":\"epic\",\"as\":\"$e\",\"fields\":{\"title\":\"Ship\"}},{\"op\":\"for_each\",\"values\":[\"a\",\"b\"],\"template\":{\"op\":\"create\",\"kind\":\"task\",\"parent\":\"$e\",\"fields\":{\"title\":\"Do {value}\"}}},{\"op\":\"update\",\"id\":\"T-5\",\"expected_version\":\"v:2\",\"set\":{\"status\":\"doing\"}}]}. Edits, tags and closes of many items are just many ops in one plan: {\"ops\":[{\"op\":\"update\",\"id\":\"T-5\",\"expected_version\":\"v:2\",\"set\":{\"tags\":[\"ui\"]}},{\"op\":\"update\",\"id\":\"T-6\",\"expected_version\":\"v:1\",\"set\":{\"tags\":[\"ui\"]}},{\"op\":\"close\",\"id\":\"T-7\",\"expected_version\":\"v:3\",\"resolution\":\"done\"}]}. Updates, moves, closes and unlinks need expected_version from a read. Read-only (writes nothing).".into(),
             schema: obj(json!({
                 "ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},
                 "claim":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}},"description":"A claim you hold, when the items are claimed."}
@@ -112,7 +129,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "apply",
             title: "Apply a plan (all or nothing)",
-            description: "INTERIM until the shared write engine lands. Commits a plan_id from plan, all or nothing, in one ledger batch. If anything the plan read changed since, nothing is written and you get a conflict with the current state as JSON, who changed it, and a ready re-plan when it is safe. Retries are safe with the same idempotency_key. Example: {\"plan_id\":\"pl-4101\",\"idempotency_key\":\"k-3f9c2a77\"}.".into(),
+            description: "INTERIM until the shared write engine lands. Commits a plan_id from plan, every op in it (up to 200, many items) all or nothing, in one ledger batch under one idempotency_key. If anything the plan read changed since, nothing is written and you get a conflict with the current state as JSON, who changed it, and a ready re-plan when it is safe. Retries are safe with the same idempotency_key. Example: {\"plan_id\":\"pl-4101\",\"idempotency_key\":\"k-3f9c2a77\"}.".into(),
             schema: obj(json!({"plan_id":{"type":"string"},"idempotency_key": key_prop()}), vec!["plan_id","idempotency_key"]),
             read_only: false, destructive: true, idempotent: true, write: true,
         },
@@ -131,16 +148,22 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "release",
-            title: "Release a claim",
-            description: "Give a lease back. Needs the claim id and its token; if the token is lost (for example after a server restart) the agent that took the claim may release it without the token. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"idempotency_key\":\"k-9d8c7b6a\"}; tokenless: {\"claim\":\"cl-3\",\"idempotency_key\":\"k-9d8c7b6b\"}. Identity is self-asserted until per-agent auth, so that fallback is only as strong as the agent name.".into(),
-            schema: obj(json!({"claim":{"type":"string"},"token":{"type":"string"},"idempotency_key": key_prop()}), vec!["claim","idempotency_key"]),
+            title: "Release claims (one or many, all or nothing)",
+            description: "Give a lease back, one claim or up to 50 at once. Needs the claim id and its token; if the token is lost (for example after a server restart) the agent that took the claim may release it without the token. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"idempotency_key\":\"k-9d8c7b6a\"}; tokenless: {\"claim\":\"cl-3\",\"idempotency_key\":\"k-9d8c7b6b\"}. Batch, all or nothing in one ledger batch under one key (a claim that cannot be released, or a duplicate, refuses all and names each problem): {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"},{\"claim\":\"cl-4\"}],\"idempotency_key\":\"k-9d8c7b6c\"}. Identity is self-asserted until per-agent auth, so that fallback is only as strong as the agent name.".into(),
+            schema: obj(json!({
+                "claim":{"type":"string"},"token":{"type":"string"},
+                "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},
+                "idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true,
         },
         ToolDef {
             name: "comment",
-            title: "Add a comment (append-only)",
-            description: "Append a note to an item. Never locked, never edits anything, merges with any other writer. Example: {\"id\":\"T-12\",\"body\":\"Blocked on the schema; see E-1.\",\"idempotency_key\":\"k-aa11bb22\"}.".into(),
-            schema: obj(json!({"id":{"type":"string"},"body":{"type":"string","minLength":1,"maxLength":4000},"idempotency_key": key_prop()}), vec!["id","body","idempotency_key"]),
+            title: "Add comments (append-only, one or many)",
+            description: "Append a note to an item, or up to 50 notes to many items in one call. Never locked, never edits anything, merges with any other writer. Example: {\"id\":\"T-12\",\"body\":\"Blocked on the schema; see E-1.\",\"idempotency_key\":\"k-aa11bb22\"}. Batch, all or nothing in one ledger batch under one key (one bad id or body refuses all and names each problem; the same item may appear more than once): {\"comments\":[{\"id\":\"T-12\",\"body\":\"Blocked on the schema.\"},{\"id\":\"T-13\",\"body\":\"Done in PR 7.\"}],\"idempotency_key\":\"k-aa11bb23\"}.".into(),
+            schema: obj(json!({
+                "id":{"type":"string"},"body":{"type":"string","minLength":1,"maxLength":4000},
+                "comments":{"type":"array","minItems":1,"maxItems":50,"description":"Many comments at once; instead of id and body.","items":{"type":"object","additionalProperties":false,"required":["id","body"],"properties":{"id":{"type":"string"},"body":{"type":"string","minLength":1,"maxLength":4000}}}},
+                "idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true,
         },
     ]

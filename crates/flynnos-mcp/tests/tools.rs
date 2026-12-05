@@ -3,6 +3,7 @@ use flynnos_items::TestSchema;
 use flynnos_items::model::Actor;
 use flynnos_items::store::{CounterRng, ItemStore, ManualClock};
 use flynnos_mcp::{Config, Core, Ident};
+use flynnos_platform::HomeZone;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -12,6 +13,10 @@ struct T {
 }
 
 fn t_with(read_only: bool) -> T {
+    t_in(read_only, HomeZone::default())
+}
+
+fn t_in(read_only: bool, time_zone: HomeZone) -> T {
     let clock = Arc::new(ManualClock::new(10_000_000));
     let store = ItemStore::open(
         MemStore::new(),
@@ -26,6 +31,7 @@ fn t_with(read_only: bool) -> T {
             Config {
                 read_only,
                 default_actor: None,
+                time_zone,
             },
         ),
         clock,
@@ -767,4 +773,627 @@ fn an_over_budget_first_row_is_marked_truncated() {
     );
     assert_eq!(r["items"].as_array().unwrap().len(), 1);
     assert_eq!(r["truncated"], true);
+}
+
+// ------------------------------------------------------------ batch forms (F-011 #2)
+
+fn seeded() -> (T, Ident) {
+    let t = t();
+    let a = who("a");
+    t.apply_ops(epic(), "key-batch-seed", &a); // E-1, T-2..T-4
+    (t, a)
+}
+
+#[test]
+fn comment_batch_writes_every_comment_in_one_ledger_batch() {
+    let (t, a) = seeded();
+    let before = t.ok("brief", json!({}), &a)["marker"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = t.ok(
+        "comment",
+        json!({"comments": [
+            {"id": "T-2", "body": "one"}, {"id": "T-3", "body": "two"}, {"id": "T-2", "body": "three"}],
+            "idempotency_key": "key-cbatch-001"}),
+        &a,
+    );
+    assert_eq!(r["mws"]["outcome"], "applied");
+    assert_eq!(r["mws"]["applied_count"], 3);
+    assert_eq!(r["data"]["comments"].as_array().unwrap().len(), 3);
+    // one receipt: a single ledger batch
+    assert_eq!(r["data"]["ledger"]["records"], 5); // 3 comments + journal + seal
+    assert_ne!(t.ok("brief", json!({}), &a)["marker"], before);
+    let g = t.ok("get", json!({"ids": ["T-2"], "view": "work"}), &a);
+    assert!(g.to_string().contains("three"));
+}
+
+#[test]
+fn comment_batch_failing_in_the_middle_writes_nothing() {
+    let (t, a) = seeded();
+    let marker = |t: &T| t.ok("brief", json!({}), &a)["marker"].clone();
+    let m0 = marker(&t);
+    let (sc, err, _) = t.call(
+        "comment",
+        json!({"comments": [
+            {"id": "T-2", "body": "fine"},
+            {"id": "T-99", "body": "no such item"},
+            {"id": "T-3", "body": "   "},
+            {"id": "T-4", "body": "fine too"}],
+            "idempotency_key": "key-cbatch-002"}),
+        &a,
+    );
+    assert!(err);
+    assert_eq!(sc["mws"]["outcome"], "not_applied");
+    let paths: Vec<&str> = sc["error"]["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["/comments/1/id", "/comments/2/body"]);
+    assert_eq!(marker(&t), m0, "the ledger did not move");
+    for id in ["T-2", "T-3", "T-4"] {
+        let g = t.ok("get", json!({"ids": [id], "view": "work"}), &a);
+        assert!(!g.to_string().contains("fine"), "{id} must have no comment");
+    }
+    // a bad id is refused as an argument, also before anything is written
+    let (sc, err, _) = t.call(
+        "comment",
+        json!({"comments": [{"id": "T-2", "body": "x"}, {"id": "nope", "body": "y"}], "idempotency_key": "key-cbatch-003"}),
+        &a,
+    );
+    assert!(err);
+    assert_eq!(
+        sc["mws"]["argument_errors"][0]["argument"],
+        "/comments/1/id"
+    );
+    assert_eq!(marker(&t), m0);
+}
+
+#[test]
+fn comment_batch_replay_and_key_reuse() {
+    let (t, a) = seeded();
+    let args = json!({"comments": [{"id": "T-2", "body": "once"}, {"id": "T-3", "body": "twice"}], "idempotency_key": "key-cbatch-004"});
+    let first = t.ok("comment", args.clone(), &a);
+    let m1 = t.ok("brief", json!({}), &a)["marker"].clone();
+    let again = t.ok("comment", args, &a);
+    assert_eq!(again["mws"]["replayed"], true);
+    assert_eq!(
+        again["data"]["ledger"]["receipt"],
+        first["data"]["ledger"]["receipt"]
+    );
+    assert_eq!(
+        t.ok("brief", json!({}), &a)["marker"],
+        m1,
+        "a replay writes nothing"
+    );
+    // same key, different batch
+    let (sc, err, _) = t.call(
+        "comment",
+        json!({"comments": [{"id": "T-2", "body": "other"}], "idempotency_key": "key-cbatch-004"}),
+        &a,
+    );
+    assert!(err);
+    assert_eq!(sc["error"]["code"], "idempotency_key_reused");
+}
+
+#[test]
+fn comment_forms_are_exclusive_and_strict() {
+    let (t, a) = seeded();
+    for args in [
+        json!({"idempotency_key": "key-cform-001"}),
+        json!({"id": "T-2", "idempotency_key": "key-cform-002"}),
+        json!({"id": "T-2", "body": "x", "comments": [{"id": "T-3", "body": "y"}], "idempotency_key": "key-cform-003"}),
+        json!({"comments": [], "idempotency_key": "key-cform-004"}),
+        json!({"comments": [{"id": "T-2", "body": "x", "extra": 1}], "idempotency_key": "key-cform-005"}),
+    ] {
+        let (sc, err, _) = t.call("comment", args.clone(), &a);
+        assert!(err, "{args} must be refused");
+        assert_eq!(sc["error"]["code"], "invalid_argument");
+    }
+    let many: Vec<Value> = (0..51)
+        .map(|i| json!({"id": "T-2", "body": format!("c{i}")}))
+        .collect();
+    let (_, err, _) = t.call(
+        "comment",
+        json!({"comments": many, "idempotency_key": "key-cform-006"}),
+        &a,
+    );
+    assert!(err, "51 comments is over the limit");
+    let fifty: Vec<Value> = (0..50)
+        .map(|i| json!({"id": "T-2", "body": format!("c{i}")}))
+        .collect();
+    let r = t.ok(
+        "comment",
+        json!({"comments": fifty, "idempotency_key": "key-cform-007"}),
+        &a,
+    );
+    assert_eq!(r["mws"]["applied_count"], 50);
+}
+
+fn claim_three(t: &T, a: &Ident) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for (i, id) in ["T-2", "T-3", "T-4"].iter().enumerate() {
+        let c = t.ok(
+            "claim",
+            json!({"ids": [id], "ttl_s": 600, "idempotency_key": format!("key-claim-b{i}-xx")}),
+            a,
+        );
+        out.push((
+            c["data"]["claim"].as_str().unwrap().to_owned(),
+            c["data"]["token"].as_str().unwrap().to_owned(),
+        ));
+    }
+    out
+}
+
+#[test]
+fn release_batch_is_all_or_nothing() {
+    let (t, a) = seeded();
+    let cl = claim_three(&t, &a);
+    // the middle one is already released: nothing else may be released
+    t.ok(
+        "release",
+        json!({"claim": cl[1].0, "token": cl[1].1, "idempotency_key": "key-rbatch-001"}),
+        &a,
+    );
+    let m0 = t.ok("brief", json!({}), &a)["marker"].clone();
+    let (sc, err, _) = t.call(
+        "release",
+        json!({"claims": [
+            {"claim": cl[0].0, "token": cl[0].1},
+            {"claim": cl[1].0, "token": cl[1].1},
+            {"claim": cl[2].0, "token": "wrong"},
+            {"claim": cl[0].0}],
+            "idempotency_key": "key-rbatch-002"}),
+        &a,
+    );
+    assert!(err);
+    assert_eq!(sc["mws"]["outcome"], "not_applied");
+    let paths: Vec<&str> = sc["error"]["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["/claims/1", "/claims/2", "/claims/3"]);
+    assert_eq!(t.ok("brief", json!({}), &a)["marker"], m0);
+    let g = t.ok("get", json!({"ids": ["T-2", "T-4"], "view": "work"}), &a);
+    assert!(
+        g["items"][0]["claim"].is_object() && g["items"][1]["claim"].is_object(),
+        "still held"
+    );
+}
+
+#[test]
+fn release_batch_releases_all_and_replays() {
+    let (t, a) = seeded();
+    let cl = claim_three(&t, &a);
+    let args = json!({"claims": [
+        {"claim": cl[0].0, "token": cl[0].1}, {"claim": cl[1].0}, {"claim": cl[2].0, "token": cl[2].1}],
+        "idempotency_key": "key-rbatch-003"});
+    let r = t.ok("release", args.clone(), &a);
+    assert_eq!(r["data"]["released"].as_array().unwrap().len(), 3);
+    assert_eq!(r["data"]["ledger"]["records"], 5);
+    for id in ["T-2", "T-3", "T-4"] {
+        assert_eq!(
+            t.ok("get", json!({"ids": [id], "view": "work"}), &a)["items"][0]["claim"],
+            Value::Null
+        );
+    }
+    let m = t.ok("brief", json!({}), &a)["marker"].clone();
+    let again = t.ok("release", args, &a);
+    assert_eq!(again["mws"]["replayed"], true);
+    assert_eq!(t.ok("brief", json!({}), &a)["marker"], m);
+    // another agent without tokens may not release
+    let b = who("b");
+    let (sc, err, _) = t.call(
+        "release",
+        json!({"claims": [{"claim": "cl-1"}], "idempotency_key": "key-rbatch-004"}),
+        &b,
+    );
+    assert!(err);
+    assert!(sc["error"]["problems"][0]["code"].is_string());
+    // one form at a time
+    let (_, err, _) = t.call("release", json!({"claim": "cl-1", "claims": [{"claim": "cl-2"}], "idempotency_key": "key-rbatch-005"}), &a);
+    assert!(err);
+    let (_, err, _) = t.call("release", json!({"idempotency_key": "key-rbatch-006"}), &a);
+    assert!(err);
+}
+
+#[test]
+fn history_ids_share_one_budget() {
+    let (t, a) = seeded();
+    for i in 0..6 {
+        t.ok("comment", json!({"id": "T-2", "body": format!("note number {i} with some padding text to take space"), "idempotency_key": format!("key-hist-b{i}-xx")}), &a);
+    }
+    let r = t.ok(
+        "history",
+        json!({"ids": ["T-2", "T-3", "E-1"], "limit": 3}),
+        &a,
+    );
+    let items = r["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["id"], "T-2");
+    assert!(items[0]["entries"].as_array().unwrap().len() <= 3);
+    // the single form is unchanged
+    let one = t.ok("history", json!({"id": "T-2"}), &a);
+    assert!(one.get("items").is_none() && one["entries"].is_array());
+    // a small budget: cut items say so, the ones it cannot afford are named in
+    // omitted_ids, and the response stays near max_bytes
+    let r = t.ok(
+        "history",
+        json!({"ids": ["T-2", "T-3", "E-1"], "max_bytes": 900}),
+        &a,
+    );
+    let omitted = r
+        .get("omitted_ids")
+        .map_or(0, |o| o.as_array().unwrap().len());
+    assert_eq!(r["items"].as_array().unwrap().len() + omitted, 3);
+    assert_eq!(r["truncated"], true);
+    assert!(
+        r.to_string().len() <= 900 + 300,
+        "{} bytes",
+        r.to_string().len()
+    );
+    // the same item twice is answered once
+    let r = t.ok("history", json!({"ids": ["T-2", "T-2"]}), &a);
+    assert_eq!(r["items"].as_array().unwrap().len(), 1);
+    // unknown items are named, not fatal
+    let r = t.ok("history", json!({"ids": ["T-2", "T-77"]}), &a);
+    assert_eq!(r["not_found"].as_array().unwrap().len(), 1);
+    assert_eq!(r["items"].as_array().unwrap().len(), 1);
+    let (sc, err, _) = t.call("history", json!({"ids": ["T-77"]}), &a);
+    assert!(err);
+    assert_eq!(sc["error"]["code"], "not_found");
+    let (_, err, _) = t.call("history", json!({"ids": ["T-2"], "since": "m:0"}), &a);
+    assert!(err);
+    let fifty_one: Vec<String> = (0..51).map(|_| "T-2".to_owned()).collect();
+    let (_, err, _) = t.call("history", json!({"ids": fifty_one}), &a);
+    assert!(err);
+}
+
+#[test]
+fn find_queries_answer_per_query_in_one_budgeted_response() {
+    let (t, a) = seeded();
+    let r = t.ok(
+        "find",
+        json!({"queries": [
+            {"label": "tasks", "kinds": ["task"], "fields": ["title"]},
+            {"kinds": ["epic"], "count_only": true},
+            {"text": "gamma"},
+            {"filter": {"nope": 1}}]}),
+        &a,
+    );
+    let res = r["results"].as_array().unwrap();
+    assert_eq!(res.len(), 4);
+    assert_eq!(res[0]["label"], "tasks");
+    assert_eq!(res[0]["counts"]["total"], 3);
+    assert_eq!(res[1]["counts"]["total"], 1);
+    assert!(res[1].get("rows").is_none());
+    assert_eq!(res[2]["rows"].as_array().unwrap().len(), 1);
+    // one query fails alone
+    assert_eq!(r["failed"], 1);
+    assert_eq!(res[3]["error"]["code"], "invalid_argument");
+    assert_eq!(
+        res[3]["error"]["argument_errors"][0]["argument"],
+        "/queries/3/filter/nope"
+    );
+    assert_eq!(res[3]["query"], 3);
+    // the single form still works
+    let one = t.ok("find", json!({"kinds": ["task"]}), &a);
+    assert_eq!(one["counts"]["total"], 3);
+    assert!(one.get("results").is_none());
+}
+
+#[test]
+fn find_queries_truncate_per_query_under_a_shared_budget() {
+    let (t, a) = seeded();
+    let many: Vec<Value> = (0..40)
+        .map(|i| json!({"op":"create","kind":"task","fields":{"title":format!("Padding task number {i} with a longish title to take space"),"description":"d"}}))
+        .collect();
+    t.apply_ops(json!(many), "key-fq-seed-01", &a);
+    let q = json!({"kinds": ["task"], "limit": 40});
+    let r = t.ok(
+        "find",
+        json!({"queries": [q.clone(), q.clone(), {"kinds": ["epic"]}], "max_bytes": 3000}),
+        &a,
+    );
+    assert_eq!(r["truncated"], true);
+    let res = r["results"].as_array().unwrap();
+    for x in &res[..2] {
+        assert_eq!(x["truncated"], true, "a big query is cut on its own");
+        assert!(x["shown"].as_u64().unwrap() < 40);
+        assert!(x["next_cursor"].is_string());
+    }
+    // a small query behind two big ones still answers in full
+    assert!(res[2].get("truncated").is_none());
+    assert_eq!(res[2]["rows"].as_array().unwrap().len(), 1);
+    assert!(
+        r.to_string().len() < 3000 + 1500,
+        "the response stays near the budget"
+    );
+    // a batch cursor continues the same query on its own
+    let c = res[0]["next_cursor"].as_str().unwrap();
+    let next = t.ok(
+        "find",
+        json!({"kinds": ["task"], "limit": 40, "cursor": c}),
+        &a,
+    );
+    assert!(next["rows"].as_array().unwrap().len() > 1);
+}
+
+#[test]
+fn find_queries_form_is_strict() {
+    let (t, a) = seeded();
+    for args in [
+        json!({"queries": []}),
+        json!({"queries": [{"kinds": ["task"], "bogus": 1}]}),
+        json!({"queries": [{"text": "a"}], "text": "b"}),
+        json!({"queries": (0..11).map(|_| json!({})).collect::<Vec<_>>()}),
+    ] {
+        let (sc, err, _) = t.call("find", args.clone(), &a);
+        assert!(err, "{args} must be refused");
+        assert_eq!(sc["error"]["code"], "invalid_argument");
+    }
+    let ten: Vec<Value> = (0..10).map(|_| json!({"count_only": true})).collect();
+    let r = t.ok("find", json!({"queries": ten}), &a);
+    assert_eq!(r["results"].as_array().unwrap().len(), 10);
+}
+
+#[test]
+fn batch_tools_document_batch_examples() {
+    let t = t();
+    for (name, needle) in [
+        ("find", "{\"queries\":["),
+        ("history", "{\"ids\":["),
+        ("comment", "{\"comments\":["),
+        ("release", "{\"claims\":["),
+        ("plan", "\"op\":\"close\""),
+    ] {
+        let d = t.core.catalog.iter().find(|d| d.name == name).unwrap();
+        let schema = d.schema.to_string();
+        let has = d.description.contains(needle) || schema.contains(needle);
+        assert!(has, "{name} must document its batch form");
+    }
+}
+
+#[test]
+fn batch_reads_stay_within_the_budget() {
+    let (t, a) = seeded();
+    let many: Vec<Value> = (0..30)
+        .map(|i| json!({"op":"create","kind":"task","fields":{"title":format!("Padding task number {i} with a longish title"),"description":"d"}}))
+        .collect();
+    t.apply_ops(json!(many), "key-fq-seed-02", &a);
+    // find: 10 queries at the smallest budget
+    let qs: Vec<Value> = (0..10)
+        .map(|_| json!({"kinds": ["task"], "limit": 40}))
+        .collect();
+    let r = t.ok("find", json!({"queries": qs, "max_bytes": 500}), &a);
+    let n = r.to_string().len();
+    assert!(n <= 500 + 400, "find answered {n} bytes for max_bytes 500");
+    assert_eq!(r["truncated"], true);
+    let res = r["results"].as_array().unwrap();
+    assert_eq!(
+        res.len() + r["skipped_queries"].as_array().unwrap().len(),
+        10
+    );
+    assert!(
+        res.iter().all(|x| x["truncated"] == true),
+        "every answered query says it was cut"
+    );
+    // a bigger budget: rows are cut without sending a row that does not fit
+    let qs: Vec<Value> = (0..3)
+        .map(|_| json!({"kinds": ["task"], "limit": 40}))
+        .collect();
+    let r = t.ok("find", json!({"queries": qs, "max_bytes": 2500}), &a);
+    assert!(r.to_string().len() <= 2500 + 400, "{}", r.to_string().len());
+    // history: 50 ids at the smallest budget
+    let mut ids: Vec<String> = (2..=31).map(|i| format!("T-{i}")).collect();
+    ids.extend((0..2).map(|_| "E-1".to_owned()));
+    let r = t.ok("history", json!({"ids": ids, "max_bytes": 500}), &a);
+    let n = r.to_string().len();
+    assert!(
+        n <= 500 + 400 + 31 * 20,
+        "history answered {n} bytes for max_bytes 500"
+    );
+    assert_eq!(r["truncated"], true);
+    assert!(r["omitted_ids"].as_array().is_some_and(|o| !o.is_empty()));
+}
+
+#[test]
+fn replayed_batch_release_and_comment_name_what_the_first_call_did() {
+    let (t, a) = seeded();
+    let cl = claim_three(&t, &a);
+    let args = json!({"claims": [{"claim": cl[0].0, "token": cl[0].1}, {"claim": cl[2].0, "token": cl[2].1}], "idempotency_key": "key-rbatch-rp1"});
+    let first = t.ok("release", args.clone(), &a);
+    let again = t.ok("release", args, &a);
+    assert_eq!(again["mws"]["replayed"], true);
+    assert_eq!(again["data"]["released"], first["data"]["released"]);
+    assert_eq!(again["mws"]["items"], first["mws"]["items"]);
+    assert_eq!(again["mws"]["items"].as_array().unwrap().len(), 2);
+    let args = json!({"comments": [{"id": "T-2", "body": "a"}, {"id": "T-3", "body": "b"}, {"id": "T-2", "body": "c"}], "idempotency_key": "key-cbatch-rp2"});
+    let first = t.ok("comment", args.clone(), &a);
+    let again = t.ok("comment", args, &a);
+    assert_eq!(again["mws"]["replayed"], true);
+    assert_eq!(again["data"]["comments"], first["data"]["comments"]);
+    assert_eq!(again["data"]["comments"].as_array().unwrap().len(), 3);
+    assert_eq!(again["mws"]["items"], first["mws"]["items"]);
+}
+
+fn assert_within(r: &Value, max: usize, what: &str) {
+    let n = r.to_string().len();
+    assert!(n <= max + 64, "{what}: {n} bytes for max_bytes {max}");
+}
+
+#[test]
+fn batch_responses_never_exceed_max_bytes_plus_64() {
+    let (t, a) = seeded();
+    let many: Vec<Value> = (0..30)
+        .map(|i| json!({"op":"create","kind":"task","fields":{"title":format!("Padding task number {i} with a longish title"),"description":"d"}}))
+        .collect();
+    t.apply_ops(json!(many), "key-fq-seed-03", &a);
+    for i in 0..8 {
+        t.ok("comment", json!({"id": "T-2", "body": format!("history padding {i}"), "idempotency_key": format!("key-hp-b{i}-xxx")}), &a);
+    }
+    let long = "L".repeat(70);
+    for max in [500usize, 800, 2500, 12000] {
+        // find: 10 queries, long labels, cost_hint, one of them refused
+        let mut qs: Vec<Value> = (0..9)
+            .map(|i| json!({"label": format!("{long}{i}"), "kinds": ["task"], "limit": 40}))
+            .collect();
+        qs.push(json!({"label": long, "filter": {"nope": 1}}));
+        let (sc, err, text) = t.call(
+            "find",
+            json!({"queries": qs, "max_bytes": max, "cost_hint": true}),
+            &a,
+        );
+        if err {
+            // too small for this many queries: a clear error naming the minimum
+            assert_eq!(sc["error"]["code"], "invalid_argument", "{text}");
+            assert!(sc["error"]["minimum_max_bytes"].as_u64().unwrap() > max as u64);
+        } else {
+            assert_within(&sc, max, "find");
+            if max >= 12000 {
+                assert!(
+                    sc["results"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|x| x["rows"].is_array())
+                );
+            }
+        }
+        // history: 50 ids, some unknown, some repeated
+        let mut ids: Vec<String> = (2..=31).map(|i| format!("T-{i}")).collect();
+        ids.extend(["T-900", "T-901", "E-1", "T-2"].map(str::to_owned));
+        ids.extend((0..16).map(|i| format!("T-{}", 100 + i)));
+        let (sc, err, text) = t.call("history", json!({"ids": ids, "max_bytes": max}), &a);
+        if err {
+            assert_eq!(sc["error"]["code"], "invalid_argument", "{text}");
+            assert!(sc["error"]["minimum_max_bytes"].as_u64().unwrap() > max as u64);
+        } else {
+            assert_within(&sc, max, "history");
+            if max >= 12000 {
+                assert!(
+                    sc["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|x| x["shown"].as_u64() > Some(0))
+                );
+            }
+        }
+    }
+    // a one-query batch at 500 answers like the single form: rows that fit
+    let r = t.ok(
+        "find",
+        json!({"queries": [{"kinds": ["task"]}], "max_bytes": 500}),
+        &a,
+    );
+    assert!(
+        r["results"][0]["rows"]
+            .as_array()
+            .is_some_and(|x| !x.is_empty())
+    );
+    assert_within(&r, 500, "one-query find");
+    // and a too-small budget is refused with the minimum, not answered over budget
+    let qs: Vec<Value> = (0..10).map(|_| json!({"count_only": true})).collect();
+    let (sc, err, _) = t.call(
+        "find",
+        json!({"queries": qs, "max_bytes": 500, "cost_hint": true}),
+        &a,
+    );
+    let min = sc["error"]["minimum_max_bytes"].as_u64();
+    if err {
+        let min = min.unwrap() as usize;
+        let qs: Vec<Value> = (0..10).map(|_| json!({"count_only": true})).collect();
+        let r = t.ok(
+            "find",
+            json!({"queries": qs, "max_bytes": min, "cost_hint": true}),
+            &a,
+        );
+        assert_within(&r, min, "find at its minimum");
+    }
+}
+
+// 2026-01-15T12:00:00Z and 2026-07-15T12:00:00Z (ms since 1970 UTC).
+const WINTER: i64 = 1_768_478_400_000;
+const SUMMER: i64 = 1_784_116_800_000;
+
+/// Create two items at `at` (UTC ms) and return the brief taken right after.
+fn brief_at(t: &T, at: i64) -> Value {
+    let a = who("a");
+    t.clock.advance(at - 10_000_000);
+    t.apply_ops(
+        json!([
+            {"op":"create","kind":"task","as":"$x","fields":{"title":"x"}},
+            {"op":"create","kind":"task","as":"$y","fields":{"title":"y"}}
+        ]),
+        "key-zone-0001",
+        &a,
+    );
+    t.ok("brief", json!({}), &a)
+}
+
+#[test]
+fn brief_shows_phoenix_time_all_year_and_stores_utc() {
+    for (at, local, today) in [
+        (WINTER, "2026-01-15T05:00:00.000-07:00", "2026-01-15"),
+        (SUMMER, "2026-07-15T05:00:00.000-07:00", "2026-07-15"),
+    ] {
+        let t = t();
+        let r = brief_at(&t, at);
+        assert_eq!(r["home_zone"], "America/Phoenix");
+        assert_eq!(r["now_local"], local);
+        assert_eq!(r["today"], today);
+        let c = &r["changes"]["recent"][0];
+        // The stored instant is untouched UTC milliseconds; the local text sits beside it.
+        assert_eq!(c["t"], at);
+        assert_eq!(c["t_local"], local);
+    }
+}
+
+#[test]
+fn the_date_is_the_local_date_not_the_utc_date() {
+    let t = t();
+    // 2026-07-15T03:00:00Z is still the 14th in Phoenix.
+    let r = brief_at(&t, SUMMER - 9 * 3_600_000);
+    assert_eq!(r["today"], "2026-07-14");
+    assert_eq!(r["now_local"], "2026-07-14T20:00:00.000-07:00");
+}
+
+#[test]
+fn another_zone_with_dst_proves_the_zone_is_not_hard_coded() {
+    let ny = || HomeZone::parse("America/New_York").unwrap();
+    let r = brief_at(&t_in(false, ny()), WINTER);
+    assert_eq!(r["home_zone"], "America/New_York");
+    assert_eq!(r["now_local"], "2026-01-15T07:00:00.000-05:00");
+    let r = brief_at(&t_in(false, ny()), SUMMER);
+    assert_eq!(r["now_local"], "2026-07-15T08:00:00.000-04:00");
+    assert_eq!(r["changes"]["recent"][0]["t"], SUMMER);
+}
+
+#[test]
+fn history_get_and_comments_carry_local_times() {
+    let t = t();
+    let a = who("a");
+    brief_at(&t, SUMMER);
+    t.ok(
+        "comment",
+        json!({"id": "T-1", "body": "note", "idempotency_key": "key-zone-0002"}),
+        &a,
+    );
+    let g = t.ok("get", json!({"ids": ["T-1"], "view": "full"}), &a);
+    let it = &g["items"][0];
+    assert_eq!(it["created"]["t"], SUMMER);
+    assert_eq!(it["created"]["t_local"], "2026-07-15T05:00:00.000-07:00");
+    assert_eq!(
+        it["comments"]["last"]["t_local"],
+        "2026-07-15T05:00:00.000-07:00"
+    );
+    let h = t.ok("history", json!({"id": "T-1"}), &a);
+    assert_eq!(h["entries"][0]["t"], SUMMER);
+    assert_eq!(h["entries"][0]["t_local"], "2026-07-15T05:00:00.000-07:00");
 }

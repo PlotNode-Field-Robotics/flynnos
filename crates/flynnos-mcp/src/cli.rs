@@ -3,6 +3,7 @@
 //! environment; the binary turns an `Err` into `die` and passes the
 //! environment in, so every refusal can be tested.
 
+use flynnos_platform::HomeZone;
 use std::net::SocketAddr;
 
 /// Options after parsing.
@@ -16,6 +17,9 @@ pub struct Opts {
     pub token_env: Option<String>,
     pub allowed_hosts: Vec<String>,
     pub allowed_origins: Vec<String>,
+    /// The home time zone (F-013): how dates shown to people are rendered.
+    /// Stored instants stay UTC.
+    pub time_zone: HomeZone,
 }
 
 /// What the command line asked for.
@@ -26,15 +30,21 @@ pub enum Parsed {
 }
 
 /// One-line usage, printed for `--help`.
-pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]...";
+pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME]";
 
 /// The environment values that seed the options (`FLYNNOS_AGENT`,
-/// `FLYNNOS_SESSION`, `FLYNNOS_READ_ONLY`).
+/// `FLYNNOS_SESSION`, `FLYNNOS_READ_ONLY`, `FLYNNOS_TIME_ZONE`).
 #[derive(Debug, Default, Clone)]
 pub struct EnvSeed {
     pub agent: Option<String>,
     pub session: Option<String>,
     pub read_only: Option<String>,
+    pub time_zone: Option<String>,
+}
+
+/// A home zone from `--time-zone` or `FLYNNOS_TIME_ZONE`; `name` says which.
+pub fn parse_zone(name: &str, v: &str) -> Result<HomeZone, String> {
+    HomeZone::parse(v).map_err(|e| format!("{name}: {e} (try America/Phoenix)"))
 }
 
 pub fn parse_bool(name: &str, v: &str) -> Result<bool, String> {
@@ -60,9 +70,13 @@ where
         token_env: None,
         allowed_hosts: Vec::new(),
         allowed_origins: Vec::new(),
+        time_zone: HomeZone::default(),
     };
     if let Some(v) = env.read_only {
         o.read_only = parse_bool("FLYNNOS_READ_ONLY", &v)?;
+    }
+    if let Some(v) = env.time_zone.filter(|v| !v.is_empty()) {
+        o.time_zone = parse_zone("FLYNNOS_TIME_ZONE", &v)?;
     }
     let mut a = args.into_iter();
     while let Some(f) = a.next() {
@@ -82,6 +96,7 @@ where
             "--http-token-env" => o.token_env = Some(val("--http-token-env")?),
             "--allowed-host" => o.allowed_hosts.push(val("--allowed-host")?),
             "--allowed-origin" => o.allowed_origins.push(val("--allowed-origin")?),
+            "--time-zone" => o.time_zone = parse_zone("--time-zone", &val("--time-zone")?)?,
             "-h" | "--help" => return Ok(Parsed::Help),
             other => return Err(format!("unknown argument {other}; try --help")),
         }
@@ -319,6 +334,7 @@ mod tests {
             agent: Some("envbot".into()),
             session: Some("envsess".into()),
             read_only: Some("1".into()),
+            ..EnvSeed::default()
         };
         let o = run_env(&[], env.clone()).unwrap();
         assert_eq!(o.agent.as_deref(), Some("envbot"));
@@ -342,6 +358,35 @@ mod tests {
         };
         let e = run_env(&[], env).unwrap_err();
         assert!(e.contains("FLYNNOS_READ_ONLY must be true or false"), "{e}");
+    }
+
+    #[test]
+    fn time_zone_default_flag_env_and_refusal() {
+        assert_eq!(run(&[]).unwrap().time_zone.name(), "America/Phoenix");
+        let o = run(&["--time-zone", "Europe/Berlin"]).unwrap();
+        assert_eq!(o.time_zone.name(), "Europe/Berlin");
+        let env = EnvSeed {
+            time_zone: Some("America/New_York".into()),
+            ..EnvSeed::default()
+        };
+        assert_eq!(
+            run_env(&[], env.clone()).unwrap().time_zone.name(),
+            "America/New_York"
+        );
+        // The flag beats the environment.
+        let o = run_env(&["--time-zone", "Asia/Tokyo"], env).unwrap();
+        assert_eq!(o.time_zone.name(), "Asia/Tokyo");
+        let e = run(&["--time-zone", "Mars/Olympus"]).unwrap_err();
+        assert!(
+            e.contains("--time-zone") && e.contains("Mars/Olympus"),
+            "{e}"
+        );
+        let bad = EnvSeed {
+            time_zone: Some("nope".into()),
+            ..EnvSeed::default()
+        };
+        assert!(run_env(&[], bad).unwrap_err().contains("FLYNNOS_TIME_ZONE"));
+        assert!(run(&["--time-zone"]).unwrap_err().contains("needs a value"));
     }
 
     #[test]
