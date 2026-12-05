@@ -235,6 +235,10 @@ pub struct Planned {
     /// handle -> index of the created item
     pub handles: BTreeMap<String, usize>,
     pub created_kinds: Vec<String>,
+    /// For each effect, the index into `ops` of the op that produced it, so
+    /// a later check (the rules layer) can point at the step that touched an
+    /// item (`ops[effect_op[i]].src`).
+    pub effect_op: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1337,6 +1341,8 @@ struct Sim<'a> {
     handles: BTreeMap<String, usize>,
     reads: BTreeMap<u64, u32>,
     effects: Vec<Effect>,
+    /// for each effect, the index of the op that produced it
+    effect_op: Vec<usize>,
     preview: Vec<Value>,
     warnings: Vec<Warning>,
     counts: BTreeMap<&'static str, usize>,
@@ -1818,8 +1824,11 @@ impl<'a> Sim<'a> {
                     remove,
                 } => self.tag(i, path, *id, *expected, tags, *remove),
             }
+            self.effect_op.resize(self.effects.len(), i);
         }
         self.finish_links();
+        let last = ops.len().saturating_sub(1);
+        self.effect_op.resize(self.effects.len(), last);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3296,6 +3305,7 @@ fn plan_inner(
         handles,
         reads: BTreeMap::new(),
         effects: Vec::new(),
+        effect_op: Vec::new(),
         preview: Vec::new(),
         warnings: Vec::new(),
         counts: BTreeMap::new(),
@@ -3332,6 +3342,7 @@ fn plan_inner(
         digest,
         handles: s.handles,
         created_kinds,
+        effect_op: s.effect_op,
     };
     Ok(Stepped {
         planned,

@@ -52,66 +52,7 @@ pub struct OpSpec {
     pub handler: OpHandler,
 }
 
-/// Whether a rule refuses or only warns (K-2 brings the evaluator).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Mode {
-    Enforce,
-    Shadow,
-}
-
-/// A rule's identity. K-1 carries identities only (for duplicate checks and
-/// the fingerprint); the `check` functions arrive with K-2's `flynnos-rules`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Rule {
-    pub id: &'static str,
-    pub rev: u16,
-    pub mode: Mode,
-}
-
-/// A plugin's rules.
-#[derive(Clone, Debug, Default)]
-pub struct RulePack {
-    pub plugin: &'static str,
-    pub rules: Vec<Rule>,
-}
-
-/// The active rules: the union of every pack. Empty in K-1.
-#[derive(Clone, Debug, Default)]
-pub struct RuleSet {
-    rules: Vec<Rule>,
-}
-
-impl RuleSet {
-    pub fn rules(&self) -> &[Rule] {
-        &self.rules
-    }
-
-    /// The fingerprint stamped into every seal: SHA-256 over the sorted
-    /// `(id, rev, mode)` of the set. The empty set (K-1) stamps zeros, so
-    /// ledgers written before rules existed and after look the same.
-    pub fn fingerprint(&self) -> [u8; 32] {
-        if self.rules.is_empty() {
-            return [0; 32];
-        }
-        // Each entry is length-prefixed, so no id (whatever characters it
-        // holds) can run into the next field or the next entry.
-        let mut keys: Vec<String> = self
-            .rules
-            .iter()
-            .map(|r| {
-                let k = format!("{}:{}:{}:{:?}", r.id.len(), r.id, r.rev, r.mode);
-                format!("{}:{k}", k.len())
-            })
-            .collect();
-        keys.sort();
-        let hex = flynnos_items::canon::sha256_hex(keys.concat().as_bytes());
-        let mut out = [0u8; 32];
-        for (i, b) in out.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
-        }
-        out
-    }
-}
+pub use clu::{Mode, Rule, RulePack, RuleSet};
 
 /// One plugin as it registers.
 pub struct Plugin {
@@ -124,37 +65,41 @@ pub struct Plugin {
 pub struct Plugins {
     schema: Arc<dyn Schema>,
     ops: Vec<OpSpec>,
-    rules: RuleSet,
+    rules: Arc<RuleSet>,
 }
 
-/// Builds [`Plugins`]; every check runs at [`PluginsBuilder::add`].
-#[derive(Default)]
+/// Builds [`Plugins`]; every check runs at [`PluginsBuilder::add`]. The
+/// rule set starts with the kernel's own rules ([`clu::kernel_pack`]).
 pub struct PluginsBuilder {
     registry: Registry,
     ops: Vec<OpSpec>,
     rules: RuleSet,
 }
 
+impl Default for PluginsBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PluginsBuilder {
     pub fn new() -> Self {
         PluginsBuilder {
             registry: Registry::new(),
-            ..Default::default()
+            ops: Vec::new(),
+            rules: RuleSet::kernel(),
         }
     }
 
     /// Register a plugin. Refuses, changing nothing, on: a duplicate kind,
     /// prefix or link type (the WP-1 checks); an op named like a core op; an
     /// op already registered for one of the same kinds; an op naming a kind
-    /// this plugin does not own; an op with no roles; a duplicate rule id.
+    /// this plugin does not own; an op with no roles; a rule CLU refuses (a
+    /// duplicate or malformed id, no says, fix or GEM page).
     pub fn add(&mut self, p: Plugin) -> Result<&mut Self, String> {
         let own: BTreeSet<&str> = p.schema.kinds().iter().map(|k| k.name.as_str()).collect();
-        let mut ids: BTreeSet<&str> = self.rules.rules.iter().map(|r| r.id).collect();
-        for r in &p.rules.rules {
-            if !ids.insert(r.id) {
-                return Err(format!("rule {} is already registered", r.id));
-            }
-        }
+        let mut rules = self.rules.clone();
+        rules.add(p.rules)?;
         for (i, o) in p.ops.iter().enumerate() {
             if CORE_OPS.contains(&o.op) {
                 return Err(format!("op {} is a core op", o.op));
@@ -184,7 +129,7 @@ impl PluginsBuilder {
         }
         self.registry.add(p.schema)?;
         self.ops.extend(p.ops);
-        self.rules.rules.extend(p.rules.rules);
+        self.rules = rules;
         Ok(self)
     }
 
@@ -192,19 +137,19 @@ impl PluginsBuilder {
         Plugins {
             schema: Arc::new(self.registry),
             ops: self.ops,
-            rules: self.rules,
+            rules: Arc::new(self.rules),
         }
     }
 }
 
 impl Plugins {
-    /// A ready-made schema with no plugin ops and no rules (tests, and stores
-    /// opened before the plugins are split out).
+    /// A ready-made schema with no plugin ops and only the kernel's rules
+    /// (tests, and stores opened before the plugins are split out).
     pub fn schema_only(schema: Arc<dyn Schema>) -> Self {
         Plugins {
             schema,
             ops: Vec::new(),
-            rules: RuleSet::default(),
+            rules: Arc::new(RuleSet::kernel()),
         }
     }
 
@@ -223,6 +168,11 @@ impl Plugins {
 
     pub fn rules(&self) -> &RuleSet {
         &self.rules
+    }
+
+    /// The rule set, shared (the engine journal judges with it too).
+    pub fn rules_shared(&self) -> Arc<RuleSet> {
+        self.rules.clone()
     }
 
     /// Whether `op` is a plugin op of any kind.

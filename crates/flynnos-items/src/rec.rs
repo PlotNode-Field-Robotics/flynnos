@@ -102,6 +102,174 @@ impl WriteRec {
     }
 }
 
+/// A planned batch with every id real: its write records, the items it
+/// creates (in creation order, with their kinds) and its handles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resolved {
+    /// One record per effect, in the same order (so `planned.effect_op[i]`
+    /// is the op of `recs[i]`).
+    pub recs: Vec<WriteRec>,
+    pub created: Vec<(u64, String)>,
+    pub handles: BTreeMap<String, u64>,
+}
+
+/// Resolve `planned` over `view`: hand out the ids of created items (per
+/// prefix, one more than the highest ever held) and turn every effect into a
+/// [`WriteRec`]. The commit does this under the writer lock; the kernel also
+/// does it at plan time to judge the batch's rules before anything is
+/// written.
+pub fn resolve(
+    schema: &dyn crate::schema::Schema,
+    view: &View,
+    planned: &crate::plan::Planned,
+) -> Result<Resolved, String> {
+    use crate::plan::{Effect, Tgt};
+    let mut new_ids: Vec<u64> = Vec::new();
+    let mut next: BTreeMap<String, u64> = BTreeMap::new();
+    for e in &planned.effects {
+        if let Effect::Create { kind, .. } = e {
+            let prefix = schema
+                .kind(kind)
+                .map(|k| k.prefix.clone())
+                .ok_or_else(|| format!("kind {kind} vanished"))?;
+            let n = next
+                .entry(prefix.clone())
+                .or_insert_with(|| view.next_number(&prefix));
+            let id = crate::ids::make_id(&prefix, *n).ok_or_else(|| {
+                format!("prefix {prefix} has run out of numbers; nothing was written")
+            })?;
+            *n += 1;
+            new_ids.push(id);
+        }
+    }
+    let new_id = |n: usize| {
+        new_ids
+            .get(n)
+            .copied()
+            .ok_or_else(|| format!("the plan names created item {n}, which it does not create"))
+    };
+    let id_of = |t: Tgt| match t {
+        Tgt::Item(i) => Ok(i),
+        Tgt::New(n) => new_id(n),
+    };
+    let mut created = Vec::new();
+    let mut recs: Vec<WriteRec> = Vec::with_capacity(planned.effects.len());
+    for e in &planned.effects {
+        recs.push(match e {
+            Effect::Create {
+                idx,
+                kind,
+                fields: f,
+                parent,
+                links,
+            } => {
+                let id = new_id(*idx)?;
+                created.push((id, kind.clone()));
+                WriteRec::Create {
+                    id,
+                    kind: kind.clone(),
+                    fields: f.clone(),
+                    parent: parent.map(id_of).transpose()?,
+                    links: links
+                        .iter()
+                        .map(|(t, to)| id_of(*to).map(|to| (t.clone(), to)))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+            Effect::Patch { id, set, unset } => WriteRec::Patch {
+                id: *id,
+                set: set.clone(),
+                unset: unset.clone(),
+            },
+            Effect::Move { id, to } => WriteRec::Move {
+                id: *id,
+                to: to.map(id_of).transpose()?,
+            },
+            Effect::Link {
+                from,
+                ty,
+                to,
+                extra,
+            } => WriteRec::Link {
+                lk: None,
+                from: id_of(*from)?,
+                ty: ty.clone(),
+                to: id_of(*to)?,
+                extra: extra.clone(),
+            },
+            Effect::Unlink { id, ty, to, lk } => WriteRec::Unlink {
+                id: *id,
+                ty: ty.clone(),
+                to: *to,
+                lk: *lk,
+            },
+            Effect::Close { id, resolution } => WriteRec::Close {
+                id: *id,
+                resolution: resolution.clone(),
+            },
+            Effect::Reopen { id } => WriteRec::Reopen { id: *id },
+            Effect::KindChange { id, to, set, unset } => WriteRec::KindChange {
+                id: *id,
+                to: to.clone(),
+                set: set.clone(),
+                unset: unset.clone(),
+            },
+            Effect::Tag { id, add, remove } => WriteRec::Tag {
+                id: *id,
+                add: add.clone(),
+                remove: remove.clone(),
+            },
+            Effect::Void { id } => WriteRec::Void { id: *id },
+        });
+    }
+    let handles = planned
+        .handles
+        .iter()
+        .map(|(h, i)| new_id(*i).map(|id| (h.clone(), id)))
+        .collect::<Result<_, _>>()?;
+    Ok(Resolved {
+        recs,
+        created,
+        handles,
+    })
+}
+
+/// The read model as it would stand after `recs`: a copy of `view` with the
+/// batch's events folded in by the same projection the store uses, so the
+/// rules layer judges exactly the state the commit would leave. `meta` is
+/// stamped on the folded events (the write number, time and actor the batch
+/// would get). Writes nothing.
+pub fn after_view(
+    view: &View,
+    table: &LinkTable,
+    recs: &[WriteRec],
+    meta: &crate::model::Meta,
+) -> Result<View, String> {
+    use trail::Projection;
+    let evs = events_for(view, table, recs)?;
+    let mut after = view.clone();
+    for (seq, (stream, ev)) in (view.last_seq + 1..).zip(evs) {
+        let kind = ev.kind_no();
+        let payload = crate::model::Payload {
+            m: meta.clone(),
+            ev,
+        }
+        .encode();
+        let entry = trail::Entry {
+            seq,
+            kind,
+            sv: crate::model::kinds::current_sv(kind),
+            stream,
+            payload,
+        };
+        crate::model::ItemsProjection::apply(&mut after, &entry);
+    }
+    if after.bad.len() != view.bad.len() {
+        return Err("the batch does not fold into the read model".into());
+    }
+    Ok(after)
+}
+
 /// The ledger events for `recs`, in order, with `before` values taken from
 /// `view` and from the records before them. Errors when a record names an
 /// item that neither exists nor is created earlier in `recs`.

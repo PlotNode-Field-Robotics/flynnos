@@ -57,8 +57,9 @@ where
     S::Error: std::fmt::Debug,
 {
     store: Arc<ItemWriter<S>>,
-    /// The rule set's fingerprint, for each commit's stamp.
-    rules: [u8; 32],
+    /// The CLU rules, judged under the lock; their fingerprint goes into
+    /// each commit's stamp.
+    rules: Arc<clu::RuleSet>,
 }
 
 impl<S: disc::Store> DiscJournal<S>
@@ -67,7 +68,7 @@ where
 {
     /// A journal over the kernel's writer (built by [`crate::Tron::mws_journal`]).
     #[allow(dead_code)]
-    pub(crate) fn new(store: Arc<ItemWriter<S>>, rules: [u8; 32]) -> Self {
+    pub(crate) fn new(store: Arc<ItemWriter<S>>, rules: Arc<clu::RuleSet>) -> Self {
         Self { store, rules }
     }
 
@@ -83,6 +84,7 @@ where
         view: &View,
         expect: &Expect,
         recs: &[WriteRec],
+        steps: &[clu::Step],
         name_of: &dyn Fn(u64) -> String,
     ) -> Result<(), JournalError> {
         let now = ms(expect.now_ms);
@@ -193,7 +195,7 @@ where
         // that holds before the batch and fails after it. Note the inverted
         // wording: `Verdict` fields say whether the rule is *violated*, so
         // "holds before, fails after" is `before: false, after: true`.
-        let verdicts: Vec<Verdict> = live
+        let mut verdicts: Vec<Verdict> = live
             .limits
             .iter()
             .map(|_| Verdict {
@@ -201,6 +203,15 @@ where
                 after: true,
             })
             .collect();
+        // CLU's rules on the same live state, after the link limits. The
+        // engine's caller is an agent until owner proof reaches it (K-6).
+        let who = caller_of(&expect.principal);
+        let judged = crate::rules::judge(&self.rules, schema, view, recs, steps, &who, now)
+            .map_err(JournalError::Invalid)?;
+        verdicts.extend(judged.verdicts().into_iter().map(|v| Verdict {
+            before: v.before,
+            after: v.after,
+        }));
         // A link record whose chosen LK-n another writer has taken since
         // prepare (perhaps by making this very link): nothing is written and
         // the engine prepares again, as for a taken create id.
@@ -256,6 +267,15 @@ where
                     ),
                     target: Some(name),
                     code: "cycle".into(),
+                })
+            }
+            Decision::Refuse(Refusal::Rule(i)) if i >= live.limits.len() => {
+                let gate = clu::Gate::for_batch(who.role(), false);
+                let f = crate::rules::refusal(&judged, gate);
+                Err(JournalError::Refused {
+                    message: f.message,
+                    target: judged.refusals(gate).first().map(|x| name_of(x.item)),
+                    code: f.code.into(),
                 })
             }
             Decision::Refuse(Refusal::Rule(i)) => {
@@ -317,12 +337,17 @@ where
 
     fn commit_atomic(&mut self, batch: &AtomicBatch) -> Result<AtomicResult, JournalError> {
         let mut recs: Vec<WriteRec> = Vec::new();
+        let mut steps: Vec<clu::Step> = Vec::new();
         for (i, step) in batch.effects.iter().enumerate() {
             for e in step {
                 let r = serde_json::from_value::<WriteRec>(e.clone()).map_err(|e| {
                     JournalError::Invalid(format!("step {i}: not an item effect record: {e}"))
                 })?;
                 recs.push(r);
+                steps.push(clu::Step {
+                    at: format!("/steps/{i}"),
+                    ..Default::default()
+                });
             }
         }
         let names = self.names(&recs);
@@ -345,10 +370,13 @@ where
             .store
             .commit_checked(
                 &actor,
-                &crate::stamp_for(&caller_of(&batch.expect.principal), self.rules),
+                &crate::stamp_for(
+                    &caller_of(&batch.expect.principal),
+                    self.rules.fingerprint(),
+                ),
                 ms(batch.expect.now_ms),
                 &recs,
-                |view| self.compare(view, &batch.expect, &recs, &name_of),
+                |view| self.compare(view, &batch.expect, &recs, &steps, &name_of),
                 blob,
             )
             .map_err(|e| match e {

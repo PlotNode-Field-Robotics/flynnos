@@ -22,7 +22,10 @@
 //!   taken by the two places that boot a kernel.
 //! - [`core::decide`] is the decision under the writer lock as a pure
 //!   function, for the K-4 proofs.
-//! - [`plugin`] is registration: kinds, ops and the roles that may call them.
+//! - [`plugin`] is registration: kinds, ops and the roles that may call
+//!   them, and the plugins' CLU rule packs.
+//! - `rules` runs CLU (the rules layer, crate `clu`) at plan time and
+//!   under the writer lock.
 //!
 //! Time and randomness are injected: the store's clock, and the [`Rng`]
 //! passed to [`Tron::open`]. TRON reads neither itself.
@@ -34,7 +37,10 @@ pub mod interim;
 pub mod mws;
 pub mod plugin;
 pub mod principal;
+mod rules;
 
+/// CLU, the rules layer, for plugins and tests that build rule packs.
+pub use clu;
 pub use interim::{ApplyErr, ApplyOk, Done, PLAN_TTL_MS, PlanOut};
 pub use plugin::{
     Mode, OpCtx, OpHandler, OpSpec, Plugin, Plugins, PluginsBuilder, Rule, RulePack, RuleSet,
@@ -163,7 +169,7 @@ where
         &self.plugins
     }
 
-    /// The active rules (empty until K-2).
+    /// The active CLU rules (the kernel's and every plugin's).
     pub fn rules(&self) -> &RuleSet {
         self.plugins.rules()
     }
@@ -208,7 +214,7 @@ where
     /// conformance builds only, see [`Tron::mws_domain`]).
     #[cfg(feature = "conformance")]
     pub fn mws_journal(&self) -> mws::DiscJournal<S> {
-        mws::DiscJournal::new(self.writer.clone(), self.plugins.rules().fingerprint())
+        mws::DiscJournal::new(self.writer.clone(), self.plugins.rules_shared())
     }
 
     /// The `mws-engine` hold store over this kernel's store (test and
@@ -221,6 +227,79 @@ where
             max_ttl_ms,
             max_per_principal,
         )
+    }
+}
+
+/// A cancel as ordinary ops (see [`Tron::cancel_ops`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CancelOps {
+    /// `close` ops with resolution [`clu::CANCEL_RESOLUTION`], ready for
+    /// [`Tron::plan`].
+    pub ops: serde_json::Value,
+    /// Open descendants the cancel leaves open (empty when they are closed
+    /// too).
+    pub left_open: Vec<u64>,
+}
+
+impl<S: disc::Store> Tron<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// The ops that cancel `ids`: each open target is closed as canceled
+    /// (`wont_do`); one already closed is left as it is. By default the open
+    /// children of a canceled epic stay open and are listed in `left_open`
+    /// (F-015 #3); with `close_children` every open descendant is closed in
+    /// the same batch. CLU judges the batch like any other: an agent's
+    /// cancel is an ordinary close (F-015 #1). The owner's always-works
+    /// cancel (a SENTRY right, judged in report mode) is K-3.
+    pub fn cancel_ops(&self, ids: &[u64], close_children: bool) -> Result<CancelOps, String> {
+        use flynnos_items::ids::display;
+        self.reader.read(|v, _| {
+            let mut ops = Vec::new();
+            let mut left_open = Vec::new();
+            let mut done = std::collections::BTreeSet::new();
+            let open = |id: u64| {
+                v.items
+                    .get(&id)
+                    .is_some_and(|i| i.closed.is_none() && !i.voided)
+            };
+            let close = |id: u64| {
+                serde_json::json!({
+                    "op": "close",
+                    "id": display(id),
+                    "expected_version": format!("v:{}", v.items[&id].version),
+                    "resolution": clu::CANCEL_RESOLUTION,
+                })
+            };
+            for id in ids {
+                if !v.items.get(id).is_some_and(|i| !i.voided) {
+                    return Err(format!("{} does not exist", display(*id)));
+                }
+                if open(*id) && done.insert(*id) {
+                    ops.push(close(*id));
+                }
+                let mut stack: Vec<u64> =
+                    v.children.get(id).into_iter().flatten().copied().collect();
+                while let Some(c) = stack.pop() {
+                    stack.extend(v.children.get(&c).into_iter().flatten().copied());
+                    if !open(c) || ids.contains(&c) {
+                        continue;
+                    }
+                    if close_children {
+                        if done.insert(c) {
+                            ops.push(close(c));
+                        }
+                    } else if !left_open.contains(&c) {
+                        left_open.push(c);
+                    }
+                }
+            }
+            left_open.sort();
+            Ok(CancelOps {
+                ops: serde_json::Value::Array(ops),
+                left_open,
+            })
+        })
     }
 }
 

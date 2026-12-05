@@ -26,7 +26,7 @@ pub struct Seal {
     pub first: u64,
     /// Number of records before the seal.
     pub count: u16,
-    /// Fingerprint of the rule set (zeros before LASER exists).
+    /// Fingerprint of the rule set (zeros before CLU, the rules layer, exists).
     pub rules: [u8; 32],
     /// The caller's step count.
     pub steps: u8,
