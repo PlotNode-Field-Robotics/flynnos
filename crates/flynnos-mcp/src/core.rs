@@ -8,6 +8,7 @@ use flynnos_items::canon::hash_value;
 use flynnos_items::model::{Actor, HistEntry, ItemState, View};
 use flynnos_items::plan::{fmt_id, parse_id};
 use flynnos_items::store::ItemStore;
+use flynnos_platform::HomeZone;
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -21,6 +22,10 @@ pub struct Config {
     pub read_only: bool,
     /// Used when the transport gives no identity (stdio: from flags or env).
     pub default_actor: Option<Actor>,
+    /// How times shown to people are rendered (F-013). Stored instants stay
+    /// UTC; every `t` stays UTC milliseconds and a `t_local` beside it carries
+    /// the home-zone text.
+    pub time_zone: HomeZone,
 }
 
 /// Who is calling. Self-asserted: from config (stdio) or request headers
@@ -177,8 +182,13 @@ where
         }
     }
 
-    fn who_json(m: &flynnos_items::model::Meta) -> Value {
-        json!({"agent": m.agent, "session": m.session, "t": m.t})
+    /// An instant (ms since 1970 UTC) as home-zone text with its offset.
+    pub(crate) fn local(&self, t: i64) -> String {
+        self.cfg.time_zone.format(t)
+    }
+
+    fn who_json(&self, m: &flynnos_items::model::Meta) -> Value {
+        json!({"agent": m.agent, "session": m.session, "t": m.t, "t_local": self.local(m.t)})
     }
 
     /// One item in a view. `sel` limits fields.
@@ -249,7 +259,7 @@ where
         if let Some(c) = &it.closed {
             o.insert(
                 "closed".into(),
-                json!({"resolution": c.resolution, "by": c.agent, "t": c.t}),
+                json!({"resolution": c.resolution, "by": c.agent, "t": c.t, "t_local": self.local(c.t)}),
             );
         }
         o.insert(
@@ -288,16 +298,16 @@ where
         o.insert("blocked_by".into(), json!(blockers));
         let cs = v.comments.get(&it.id);
         o.insert("comments".into(), json!({"count": cs.map(Vec::len).unwrap_or(0),
-            "last": cs.and_then(|c| c.last()).map(|c| json!({"no": c.no, "by": c.meta.agent, "t": c.meta.t, "body": c.body}))}));
+            "last": cs.and_then(|c| c.last()).map(|c| json!({"no": c.no, "by": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}))}));
         if view == "full" {
-            o.insert("created".into(), Self::who_json(&it.created));
-            o.insert("updated".into(), Self::who_json(&it.updated));
+            o.insert("created".into(), self.who_json(&it.created));
+            o.insert("updated".into(), self.who_json(&it.updated));
         }
         Value::Object(o)
     }
 
     pub(crate) fn hist_json_pub(&self, v: &View, id: u64, h: &HistEntry) -> Value {
-        let mut o = json!({"seq": h.seq, "v": vtok(h.version), "t": h.meta.t, "agent": h.meta.agent, "session": h.meta.session,
+        let mut o = json!({"seq": h.seq, "v": vtok(h.version), "t": h.meta.t, "t_local": self.local(h.meta.t), "agent": h.meta.agent, "session": h.meta.session,
             "op": h.ev.name(), "changed": h.ev.changed(), "receipt": format!("rc-{}", h.meta.rc), "id": id_str(self, v, id)});
         use flynnos_items::model::Event::*;
         match &h.ev {
@@ -382,7 +392,7 @@ where
             }
             for list in v.comments.values() {
                 for c in list.iter().filter(|c| c.seq > floor) {
-                    ch.push((c.seq, json!({"seq": c.seq, "op": "comment", "agent": c.meta.agent, "t": c.meta.t, "id": id_str(self, v, c.item), "body": c.body.chars().take(120).collect::<String>()})));
+                    ch.push((c.seq, json!({"seq": c.seq, "op": "comment", "agent": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "id": id_str(self, v, c.item), "body": c.body.chars().take(120).collect::<String>()})));
                 }
             }
             ch.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
@@ -391,6 +401,9 @@ where
             // open questions for the owner come from the schema when it has any; none in the generic layer
             json!({
                 "marker": format!("m:{marker}"),
+                "home_zone": self.cfg.time_zone.name(),
+                "now_local": self.local(now),
+                "today": self.cfg.time_zone.date(now),
                 "model": self.store.schema().describe(),
                 "counts": counts,
                 "in_progress": claims,

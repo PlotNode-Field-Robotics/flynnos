@@ -22,7 +22,7 @@ This repository is the OS itself. It is a normal Rust workspace with normal CI.
 | [`privacy-hash`](tools/privacy-hash) | Not an OS crate: the private-data check. `privacy-hash` (on the owner's Mac) turns his list into salted hashes; `privacy-scan` (nightly) finds matches in the repository and its GitHub text without printing them. See [Private-data check](#private-data-check). |
 | [`flynnos-junk`](crates/flynnos-junk) | A generator of malformed and adversarial ledger exports and segment files, for fuzz seeds and the Smoke Runner bots. std only. |
 | [`trail`](crates/trail) | The event log read through upcasters (old payload versions are upgraded on read), plus a projection fold and a "rebuild from empty equals incremental" check. |
-| [`flynnos-platform`](crates/flynnos-platform) | Everything that differs between macOS and Linux, in one small crate: data/config/log directories per OS (with overrides), launchd and systemd service install/uninstall/status, the single-instance lock on the data dir, clean shutdown on signals. One dependency (`signal-hook`). |
+| [`flynnos-platform`](crates/flynnos-platform) | Everything that differs between macOS and Linux, in one small crate: data/config/log directories per OS (with overrides), launchd and systemd service install/uninstall/status, the single-instance lock on the data dir, clean shutdown on signals. Dependencies: `signal-hook` and `jiff` (the home time zone, `HomeZone`, with the tz database bundled). |
 | [`flynnosd`](crates/flynnosd) | The service binary: TOML config, opens the DISC file store in the data dir, health endpoint, structured logs, and `install`, `uninstall`, `run`, `status`, `export`, `import`. Dependencies: `toml` (config parser) and `flynnos-platform`. |
 | [`flynnos-mws`](crates/flynnos-mws) | FlynnOS side of the shared MCP write-safety engine (`mws-engine` from S.A.W., pinned git dependency): the `Domain`, atomic `Journal`, `HoldStore` and `PrincipalSource` over the item store. Not wired into `flynnos-mcp` yet; the interim plan/apply stays live until the engine ships `plan` and `invoke_safe`. |
 
@@ -49,6 +49,24 @@ the flags and the directories used on each OS. Tagged releases (`v*`) attach
 binaries for macOS arm64/x86_64 and Linux arm64/x86_64 with `SHA256SUMS` and a
 build provenance attestation (`gh attestation verify <file> --repo
 PlotNode-Field-Robotics/flynnos`).
+
+### Time zone
+
+Times shown to people use one home zone (decision F-013), set with `time_zone` in
+the flynnosd config (an IANA name, default `America/Phoenix`: UTC-7 all year, no
+daylight saving). Stored instants stay UTC, so changing it never rewrites
+history. `flynnosd status` and `flynnosd paths` show it; human-readable (`text`)
+log lines use it, and JSON log lines keep the UTC `ts` and add an `offset`
+field. `flynnos-mcp` takes `--time-zone` or `FLYNNOS_TIME_ZONE` (same default),
+and its `brief` shows `home_zone`, `now_local` and `today`, with a `t_local`
+beside each `t`. Someone else running FlynnOS changes this one setting.
+
+ARCADE setup: also set the machine's own clock zone to match, so the shell and
+other tools agree with FlynnOS:
+
+```sh
+sudo timedatectl set-timezone America/Phoenix
+```
 
 ## Build and test
 

@@ -32,6 +32,7 @@ fn opts() -> Opts {
         agent: std::env::var("FLYNNOS_AGENT").ok(),
         session: std::env::var("FLYNNOS_SESSION").ok(),
         read_only: std::env::var("FLYNNOS_READ_ONLY").ok(),
+        time_zone: std::env::var("FLYNNOS_TIME_ZONE").ok(),
     };
     match parse_args(std::env::args().skip(1), env) {
         Ok(Parsed::Run(o)) => *o,
@@ -98,6 +99,7 @@ where
         Config {
             read_only: o.read_only,
             default_actor,
+            time_zone: o.time_zone.clone(),
         },
     ));
     let server = FlynnServer { core };
