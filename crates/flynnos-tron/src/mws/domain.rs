@@ -20,13 +20,15 @@
 
 use super::{actor_of, ms, version_of};
 use flynnos_items::Schema;
+use flynnos_items::model::ref_of_id;
 use flynnos_items::model::{Closed, ItemState, Link, View};
 use flynnos_items::plan::{
     NewItem, Overlay, SrcOp, Stepped, Tgt, fmt_id, fmt_id_kind, parse_id, parse_ops, plan_overlay,
 };
-use flynnos_items::rec::WriteRec;
+use flynnos_items::rec::{WriteRec, next_link_id};
 use flynnos_items::schema::{Problem as ItemProblem, Warning};
 use flynnos_items::store::ItemReader;
+use flynnos_links::{LINK_PREFIX, LinkExtra, LinkTable, Ref};
 use mws_engine::domain::{
     BatchCheck, Check, Ctx, Domain, Prepared, Problem, Resolved, Staged, StagedState, Vocabulary,
 };
@@ -153,8 +155,10 @@ struct Snap {
 }
 
 /// The state of `id` after `recs` are applied over the live `view`; `None`
-/// if it neither exists nor is created by `recs`.
-fn snap_after(view: &View, recs: &[WriteRec], id: u64) -> Option<Snap> {
+/// if it neither exists nor is created by `recs`. `table` says which link
+/// types are symmetric: such a link is stored once, on either end, so an
+/// unlink drops it from both ends' snapshots.
+fn snap_after(table: &LinkTable, view: &View, recs: &[WriteRec], id: u64) -> Option<Snap> {
     let mut sn = view.items.get(&id).filter(|i| !i.voided).map(|i| Snap {
         kind: i.kind.clone(),
         fields: i.fields.clone(),
@@ -197,6 +201,7 @@ fn snap_after(view: &View, recs: &[WriteRec], id: u64) -> Option<Snap> {
                     ty,
                     to,
                     extra,
+                    ..
                 },
                 Some(s),
             ) if *from == id => {
@@ -206,6 +211,11 @@ fn snap_after(view: &View, recs: &[WriteRec], id: u64) -> Option<Snap> {
             }
             (WriteRec::Unlink { id: x, ty, to, .. }, Some(s)) if *x == id => {
                 s.links.retain(|(t, o)| !(t == ty && o == to));
+            }
+            (WriteRec::Unlink { id: x, ty, to, .. }, Some(s))
+                if *to == id && table.get(ty).is_some_and(|r| r.symmetric) =>
+            {
+                s.links.retain(|(t, o)| !(t == ty && o == x));
             }
             (WriteRec::Close { id: x, resolution }, Some(s)) if *x == id => {
                 s.closed = Some(resolution.clone());
@@ -221,22 +231,103 @@ fn snap_after(view: &View, recs: &[WriteRec], id: u64) -> Option<Snap> {
 /// so its receipt is a no-change receipt and [`Domain::inverse`] gives none.
 const NO_CHANGE: &str = "no_change";
 
-/// Is the `ty` link `from` -> `to` live after `earlier` over `view`? A
-/// symmetric type is stored once, on either end, so both orders count.
-fn link_live(
-    schema: &dyn Schema,
+/// The key a link step's `before` carries with the `LK-n` the step chose for
+/// the link it makes: its inverse removes that record and no other.
+const LINK_MADE: &str = "link_made";
+
+/// The key an unlink step's `before` carries with the link it removes (its
+/// `LK-n`, ends, type, note, anchor and meta), so its inverse puts it back
+/// whole.
+const LINK_REMOVED: &str = "link_removed";
+
+/// A link that is live after the earlier steps of a batch.
+#[derive(Clone, Debug)]
+struct Found {
+    /// The internal id of its `LK-n`.
+    lk: u64,
+    from: Ref,
+    to: Ref,
+    extra: LinkExtra,
+}
+
+/// Is the `ty` link `from` -> `to` live after `earlier` over `view`? The
+/// store keeps each link once, the lower end first for a symmetric type, so
+/// both orders are looked up; a link an earlier step removed is not live,
+/// and one it added is.
+fn find_link(
+    table: &LinkTable,
     view: &View,
     earlier: &[WriteRec],
-    from: u64,
+    from: &Ref,
     ty: &str,
-    to: u64,
-) -> bool {
-    let has = |a: u64, b: u64| {
-        snap_after(view, earlier, a)
-            .is_some_and(|s| s.links.iter().any(|(t, x)| t == ty && *x == b))
-    };
-    let symmetric = schema.link_table().get(ty).is_some_and(|r| r.symmetric);
-    has(from, to) || (symmetric && has(to, from))
+    to: &Ref,
+) -> Option<Found> {
+    let symmetric = table.get(ty).is_some_and(|r| r.symmetric);
+    let same = |f: &Ref, t: &Ref| (f == from && t == to) || (symmetric && f == to && t == from);
+    let mut cur = view
+        .links
+        .live()
+        .find(|r| r.ty == ty && same(&r.from, &r.to))
+        .map(|r| Found {
+            lk: flynnos_items::ids::make_id(LINK_PREFIX, r.no).unwrap_or_default(),
+            from: r.from.clone(),
+            to: r.to.clone(),
+            extra: LinkExtra {
+                to_ext: r.to.is_external().then(|| r.to.to_string()),
+                note: r.note.clone(),
+                anchor: r.anchor.clone(),
+                meta: r.meta.clone(),
+            },
+        });
+    for r in earlier {
+        match r {
+            WriteRec::Link {
+                from: f,
+                ty: t,
+                to: x,
+                extra,
+                lk,
+            } if t == ty && cur.is_none() => {
+                let (Some(fr), Some(tr)) = (ref_of_id(*f), end_ref(*x, extra)) else {
+                    continue;
+                };
+                if same(&fr, &tr) {
+                    cur = lk.map(|lk| Found {
+                        lk,
+                        from: fr,
+                        to: tr,
+                        extra: extra.clone(),
+                    });
+                }
+            }
+            WriteRec::Unlink {
+                id: f,
+                ty: t,
+                to: x,
+                lk,
+            } if t == ty => {
+                let hit = cur.as_ref().is_some_and(|c| match lk {
+                    Some(l) => *l == c.lk,
+                    None => ref_of_id(*f)
+                        .zip(ref_of_id(*x))
+                        .is_some_and(|(fr, tr)| same(&fr, &tr)),
+                });
+                if hit {
+                    cur = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    cur
+}
+
+/// The far end of a link record as a ref.
+fn end_ref(to: u64, extra: &LinkExtra) -> Option<Ref> {
+    match &extra.to_ext {
+        Some(t) => Ref::parse(t).ok(),
+        None => ref_of_id(to),
+    }
 }
 
 /// `FT-12` for an id that exists or that `recs` create.
@@ -321,7 +412,10 @@ fn step_to_op(index: usize, step: &Step) -> Result<Value, Problem> {
         o.insert(k.clone(), x.clone());
     }
     o.insert("op".into(), json!(v));
-    if let Some(t) = &step.target {
+    // An unlink by its record (`link: LK-n`) names only the link: links are
+    // immutable, so there is no item or version to send.
+    let by_link = v == "unlink" && step.args.contains_key("link");
+    if let Some(t) = step.target.as_ref().filter(|_| !by_link) {
         let key = if v == "link" { "from" } else { "id" };
         if v == "create" {
             return Err(problem(
@@ -333,7 +427,7 @@ fn step_to_op(index: usize, step: &Step) -> Result<Value, Problem> {
         }
         o.insert(key.into(), json!(t));
     }
-    if let Some(ver) = &step.if_version {
+    if let Some(ver) = step.if_version.as_ref().filter(|_| !by_link) {
         o.insert("expected_version".into(), json!(ver.0));
     }
     if let Some(b) = &step.bind {
@@ -663,6 +757,7 @@ where
             }
         }
         let earlier = done;
+        let table = schema.link_table();
         let out = self.store.read(|view, _| {
             let name_of = |id: u64| name_after(schema, view, &earlier, id);
             let id_arg = |at: &str, v: Option<&Value>| -> Result<Option<u64>, Problem> {
@@ -681,7 +776,7 @@ where
                 })?;
                 let id = parse_id(schema, t)
                     .map_err(|m| problem(i, "/target", "invalid_argument", m))?;
-                match snap_after(view, &earlier, id) {
+                match snap_after(&table, view, &earlier, id) {
                     Some(sn) => Ok((id, sn)),
                     None => Err(problem(
                         i,
@@ -698,14 +793,32 @@ where
                     .cloned()
                     .unwrap_or_default()
             };
-            let ty_to = || -> Result<(String, u64), Problem> {
+            // The type and far end of a link step: an item, or a ref outside
+            // the store (`url:`, `gh:`, `blob:`), then `to` is 0.
+            let ty_to = || -> Result<(String, u64, Ref), Problem> {
                 let ty = s.args.get("type").and_then(Value::as_str).ok_or_else(|| {
                     problem(i, "/args/type", "invalid_argument", "type is required")
                 })?;
-                let to = id_arg("/args/to", s.args.get("to"))?
-                    .ok_or_else(|| problem(i, "/args/to", "invalid_argument", "to is required"))?;
-                Ok((ty.to_owned(), to))
+                let t = s.args.get("to").and_then(Value::as_str).ok_or_else(|| {
+                    problem(i, "/args/to", "invalid_argument", "to is required")
+                })?;
+                if let Ok(id) = parse_id(schema, t) {
+                    let r = ref_of_id(id).ok_or_else(|| {
+                        problem(i, "/args/to", "invalid_argument", "not an item id")
+                    })?;
+                    return Ok((ty.to_owned(), id, r));
+                }
+                match Ref::parse(t) {
+                    Ok(r) if r.is_external() => Ok((ty.to_owned(), 0, r)),
+                    _ => Err(problem(
+                        i,
+                        "/args/to",
+                        "invalid_argument",
+                        format!("{t:?} is neither an item id nor a url:, gh: or blob: ref"),
+                    )),
+                }
             };
+            let end_name = |to: u64, r: &Ref| if to == 0 { r.to_string() } else { name_of(to) };
             let mut recs: Vec<WriteRec> = Vec::new();
             let (target_name, before, summary);
             match s.kind.as_str() {
@@ -796,55 +909,170 @@ where
                 }
                 "item.link" => {
                     let (id, cur) = target()?;
-                    let (ty, to) = ty_to()?;
+                    let (ty, to, to_ref) = ty_to()?;
+                    let from_ref = ref_of_id(id).ok_or_else(|| {
+                        problem(i, "/target", "invalid_argument", "not an item id")
+                    })?;
                     target_name = name_of(id);
+                    let to_name = end_name(to, &to_ref);
                     let mut b = snap_json(&name_of, &cur);
-                    if link_live(schema, view, &earlier, id, &ty, to) {
+                    if find_link(&table, view, &earlier, &from_ref, &ty, &to_ref).is_some() {
                         // Already linked: the step changes nothing. Its
                         // receipt says so and carries no inverse (undoing a
                         // no-op would remove a link this step never made).
                         b[NO_CHANGE] = json!(true);
-                        summary = format!(
-                            "no change: {target_name} already has a {ty} link to {}",
-                            name_of(to)
-                        );
+                        summary =
+                            format!("no change: {target_name} already has a {ty} link to {to_name}");
                     } else {
+                        // Choose the record's LK-n now, like a create's id:
+                        // under the lock it must still be the next one, so
+                        // a link another writer made since (this one too)
+                        // sends the step back to prepare, where it shows as
+                        // no change. The inverse removes this record only.
+                        let lk = next_link_id(view, &table, &earlier);
+                        let extra = LinkExtra {
+                            to_ext: (to == 0).then(|| to_ref.to_string()),
+                            note: s.args.get("note").and_then(Value::as_str).map(str::to_owned),
+                            anchor: s.args.get("anchor").cloned(),
+                            meta: s.args.get("meta").cloned(),
+                        };
                         recs.push(WriteRec::Link {
                             from: id,
                             ty: ty.clone(),
                             to,
-                            extra: Default::default(),
+                            extra,
+                            lk,
                         });
-                        summary = format!("linked {target_name} {ty} {}", name_of(to));
+                        let lk_name = lk.map(flynnos_items::ids::display);
+                        if let Some(n) = &lk_name {
+                            b[LINK_MADE] = json!(n);
+                        }
+                        summary = format!(
+                            "linked {target_name} {ty} {to_name}{}",
+                            lk_name.map(|n| format!(" ({n})")).unwrap_or_default()
+                        );
                     }
                     before = Some(b);
                 }
                 "item.unlink" => {
                     let (id, cur) = target()?;
-                    let (ty, to) = ty_to()?;
-                    if !link_live(schema, view, &earlier, id, &ty, to) {
-                        // Someone removed it since the plan: the caller's
-                        // picture is stale, which is a conflict.
-                        return Err(problem(
-                            i,
-                            "/args/to",
-                            "conflict",
-                            format!(
-                                "{} has no {ty} link to {} any more (already removed); nothing was written",
-                                name_of(id),
-                                name_of(to)
-                            ),
-                        ));
-                    }
+                    let found = match s.args.get("link") {
+                        // by record: `LK-n`
+                        Some(v) => {
+                            let lk = v
+                                .as_str()
+                                .and_then(|t| t.strip_prefix("LK-"))
+                                .and_then(|n| n.parse::<u64>().ok())
+                                .and_then(|n| flynnos_items::ids::make_id(LINK_PREFIX, n))
+                                .ok_or_else(|| {
+                                    problem(i, "/args/link", "invalid_argument", "link must be LK-n")
+                                })?;
+                            let named = flynnos_items::ids::display(lk);
+                            let f = view
+                                .links
+                                .get(flynnos_items::ids::num_of(lk))
+                                .map(|r| (r.from.clone(), r.ty.clone(), r.to.clone()))
+                                .or_else(|| {
+                                    earlier.iter().find_map(|r| match r {
+                                        WriteRec::Link {
+                                            from,
+                                            ty,
+                                            to,
+                                            extra,
+                                            lk: Some(l),
+                                        } if *l == lk => Some((
+                                            ref_of_id(*from)?,
+                                            ty.clone(),
+                                            end_ref(*to, extra)?,
+                                        )),
+                                        _ => None,
+                                    })
+                                })
+                                .and_then(|(f, ty, t)| {
+                                    find_link(&table, view, &earlier, &f, &ty, &t)
+                                        .filter(|x| x.lk == lk)
+                                        .map(|x| (ty, x))
+                                });
+                            match f {
+                                Some((ty, x)) => {
+                                    let me = ref_of_id(id);
+                                    if me.as_ref() != Some(&x.from) && me.as_ref() != Some(&x.to) {
+                                        return Err(problem(
+                                            i,
+                                            "/target",
+                                            "invalid_argument",
+                                            format!("{named} is not a link of {}", name_of(id)),
+                                        ));
+                                    }
+                                    (ty, x)
+                                }
+                                None => {
+                                    return Err(problem(
+                                        i,
+                                        "/args/link",
+                                        "conflict",
+                                        format!("{named} is already removed or never existed; nothing was written"),
+                                    ));
+                                }
+                            }
+                        }
+                        None => {
+                            let (ty, to, to_ref) = ty_to()?;
+                            let from_ref = ref_of_id(id).ok_or_else(|| {
+                                problem(i, "/target", "invalid_argument", "not an item id")
+                            })?;
+                            match find_link(&table, view, &earlier, &from_ref, &ty, &to_ref) {
+                                Some(x) => (ty, x),
+                                None => {
+                                    // Someone removed it since the plan: the
+                                    // caller's picture is stale, a conflict.
+                                    return Err(problem(
+                                        i,
+                                        "/args/to",
+                                        "conflict",
+                                        format!(
+                                            "{} has no {ty} link to {} any more (already removed); nothing was written",
+                                            name_of(id),
+                                            end_name(to, &to_ref)
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    };
+                    let (ty, x) = found;
+                    let from_id = flynnos_items::model::id_of_ref(&x.from).unwrap_or(id);
+                    let to_id = flynnos_items::model::id_of_ref(&x.to).unwrap_or(0);
                     recs.push(WriteRec::Unlink {
-                        id,
+                        id: from_id,
                         ty: ty.clone(),
-                        to,
-                        lk: None,
+                        to: to_id,
+                        lk: Some(x.lk),
                     });
                     target_name = name_of(id);
-                    summary = format!("unlinked {target_name} {ty} {}", name_of(to));
-                    before = Some(snap_json(&name_of, &cur));
+                    let lk_name = flynnos_items::ids::display(x.lk);
+                    summary = format!(
+                        "unlinked {target_name} {ty} {} ({lk_name})",
+                        end_name(to_id, &x.to)
+                    );
+                    let mut gone = json!({
+                        "link": lk_name,
+                        "from": end_name(from_id, &x.from),
+                        "type": ty,
+                        "to": end_name(to_id, &x.to),
+                    });
+                    if let Some(n) = &x.extra.note {
+                        gone["note"] = json!(n);
+                    }
+                    if let Some(a) = &x.extra.anchor {
+                        gone["anchor"] = a.clone();
+                    }
+                    if let Some(m) = &x.extra.meta {
+                        gone["meta"] = m.clone();
+                    }
+                    let mut b = snap_json(&name_of, &cur);
+                    b[LINK_REMOVED] = gone;
+                    before = Some(b);
                 }
                 "item.close" => {
                     let (id, cur) = target()?;
@@ -880,7 +1108,7 @@ where
             let tid = flynnos_items::plan::parse_id(schema, &target_name).ok();
             let after = tid.and_then(|id| {
                 let name_all = |x: u64| name_after(schema, view, &all, x);
-                snap_after(view, &all, id).map(|sn| snap_json(&name_all, &sn))
+                snap_after(&table, view, &all, id).map(|sn| snap_json(&name_all, &sn))
             });
             Ok((target_name, before, after, summary, recs))
         });
@@ -962,19 +1190,43 @@ where
                 args.insert("parent".into(), parent);
                 Some(mk("item.move", args))
             }
-            // a link that was already there changed nothing: no inverse
-            "item.link" if before.is_some_and(|b| b.get(NO_CHANGE) == Some(&json!(true))) => None,
-            "item.link" | "item.unlink" => {
-                let to = real(a("to"))?;
+            // Only the record this step made is removed; a link that was
+            // already there (no change) has no inverse.
+            "item.link" => {
+                let b = before?;
+                if b.get(NO_CHANGE) == Some(&json!(true)) {
+                    return None;
+                }
+                let lk = b.get(LINK_MADE)?.as_str()?;
                 let mut args = Map::new();
-                args.insert("type".into(), a("type")?.clone());
-                args.insert("to".into(), json!(to));
-                let kind = if step.kind == "item.link" {
-                    "item.unlink"
-                } else {
-                    "item.link"
-                };
-                Some(mk(kind, args))
+                args.insert("link".into(), json!(lk));
+                Some(Step {
+                    // a link record has no version
+                    if_version: None,
+                    ..mk("item.unlink", args)
+                })
+            }
+            // The link comes back whole: type, ends, note, anchor and meta,
+            // from its source end.
+            "item.unlink" => {
+                let gone = before?.get(LINK_REMOVED)?;
+                let mut args = Map::new();
+                args.insert("type".into(), gone.get("type")?.clone());
+                args.insert("to".into(), json!(real(gone.get("to"))?));
+                for k in ["note", "anchor", "meta"] {
+                    if let Some(v) = gone.get(k).filter(|v| !v.is_null()) {
+                        args.insert(k.into(), v.clone());
+                    }
+                }
+                let from = real(gone.get("from"))?;
+                let mut st = mk("item.link", args);
+                if from != target {
+                    // the step named the far end of a symmetric link, or the
+                    // link by its record from the other end
+                    st.target = Some(from);
+                    st.if_version = None;
+                }
+                Some(st)
             }
             "item.close" => Some(mk("item.reopen", Map::new())),
             "item.reopen" => {

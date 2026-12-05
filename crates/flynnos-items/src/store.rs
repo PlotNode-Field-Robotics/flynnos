@@ -847,6 +847,7 @@ where
                     to,
                     extra,
                 } => WriteRec::Link {
+                    lk: None,
                     from: id_of(*from),
                     ty: ty.clone(),
                     to: id_of(*to),

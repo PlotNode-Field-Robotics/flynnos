@@ -777,3 +777,261 @@ fn the_old_unlink_form_needs_no_version_and_stored_ends_are_hardened() {
     );
     assert!(!r.problems.is_empty());
 }
+
+/// Tickets and projects with two extra link types for the under-lock check:
+/// `pair` (symmetric, at most one going out of its lower end) and `one_url`
+/// (at most one going out, to an item or a URL).
+struct Limits {
+    kinds: Vec<KindSpec>,
+}
+
+impl Limits {
+    fn schema() -> Arc<dyn Schema> {
+        let k = |name: &str, prefix: &str| KindSpec {
+            name: name.into(),
+            prefix: prefix.into(),
+            parent_kinds: vec![],
+            fields: vec![FieldSpec::new(
+                "title",
+                FieldType::Text { max: 100 },
+                true,
+                "",
+            )],
+        };
+        Arc::new(Limits {
+            kinds: vec![k("ticket", "FT"), k("project", "PJ")],
+        })
+    }
+}
+
+impl Schema for Limits {
+    fn name(&self) -> &str {
+        "limits"
+    }
+    fn kinds(&self) -> &[KindSpec] {
+        &self.kinds
+    }
+    fn link_types(&self) -> &[LinkType] {
+        &[]
+    }
+    fn summary_fields(&self) -> &[&str] {
+        &["title"]
+    }
+    fn link_table(&self) -> flynnos_links::LinkTable {
+        let mut t = flynnos_links::LinkTable::standard();
+        let mut pair = t.get("relates").unwrap().clone();
+        pair.name = "pair".into();
+        pair.max_out = Some(1);
+        let mut one_url = t.get("references").unwrap().clone();
+        one_url.name = "one_url".into();
+        one_url.max_out = Some(1);
+        t.add(pair).unwrap();
+        t.add(one_url).unwrap();
+        t
+    }
+}
+
+#[test]
+fn the_check_under_the_lock_keeps_symmetric_ends_in_order_and_counts_urls() {
+    use flynnos_items::rec::{WriteRec, check_live};
+    use flynnos_links::LinkExtra;
+    let schema = Limits::schema();
+    let s = ItemStore::open_for_tests(
+        MemStore::new(),
+        schema.clone(),
+        Arc::new(ManualClock::new(1_000_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap()
+    .1;
+    run(
+        &s,
+        json!([
+            {"op":"create","kind":"ticket","fields":{"title":"one"}},
+            {"op":"create","kind":"ticket","fields":{"title":"two"}},
+            {"op":"create","kind":"ticket","fields":{"title":"three"}},
+        ]),
+    );
+    run(
+        &s,
+        json!([
+            {"op":"link","from":"FT-2","type":"pair","to":"FT-1"},
+            {"op":"link","from":"FT-1","type":"one_url","to":"url:https://example.com/a"},
+        ]),
+    );
+    let (ft1, ft2, ft3) = (id("FT-1"), id("FT-2"), id("FT-3"));
+    s.read(|v, _| {
+        // the pair is stored once, lower end first
+        let p: Vec<String> = v
+            .links
+            .live()
+            .filter(|l| l.ty == "pair")
+            .map(|l| format!("{} {}", l.from, l.to))
+            .collect();
+        assert_eq!(p, ["FT-1 FT-2"]);
+        // removing it from the other end and pairing FT-1 with FT-3: the
+        // removal names the stored link, so FT-1 stays at one
+        let swap = [
+            WriteRec::Unlink {
+                id: ft2,
+                ty: "pair".into(),
+                to: ft1,
+                lk: None,
+            },
+            WriteRec::Link {
+                from: ft1,
+                ty: "pair".into(),
+                to: ft3,
+                extra: LinkExtra::default(),
+                lk: None,
+            },
+        ];
+        let c = check_live(&*schema, v, &swap);
+        assert!(c.limits.is_empty(), "{c:?}");
+        // without the removal FT-1 would have two
+        let c = check_live(&*schema, v, &swap[1..]);
+        assert_eq!(c.limits.len(), 1, "{c:?}");
+        // a second URL counts toward the limit like an item end
+        let url = WriteRec::Link {
+            from: ft1,
+            ty: "one_url".into(),
+            to: 0,
+            extra: LinkExtra {
+                to_ext: Some("url:https://example.com/b".into()),
+                ..Default::default()
+            },
+            lk: None,
+        };
+        let c = check_live(&*schema, v, std::slice::from_ref(&url));
+        assert_eq!(c.limits.len(), 1, "{c:?}");
+        assert_eq!(c.limits[0].item, ft1);
+        assert_eq!(c.limits[0].code, "illegal_state");
+    });
+}
+
+#[test]
+fn a_ticket_already_in_two_projects_can_be_edited_and_linked_through_plan_and_lock() {
+    use flynnos_items::ids::make_id;
+    use flynnos_items::rec::{WriteRec, check_live};
+    // A ledger from before the one-project rule: FT-1 in PJ-1 and PJ-2.
+    let mut store = MemStore::new();
+    let mut state = disc::load(&store, &Sha256Digest).unwrap();
+    let meta = json!({"rc":1,"t":7,"agent":"old","session":"s"});
+    let mk = |kind: u16, sv: u16, stream: u64, sver: u32, mut body: Value| {
+        body["m"] = meta.clone();
+        Draft {
+            kind,
+            sv,
+            stream,
+            sver,
+            label: LABEL_AI_GUESS,
+            credential: false,
+            basis: None,
+            payload: serde_json::to_vec(&body).unwrap(),
+        }
+    };
+    let ft = |n| make_id("FT", n).unwrap();
+    let pj = |n| make_id("PJ", n).unwrap();
+    let created = |kind: &str, prefix: &str| json!({"e":"created","kind":kind,"prefix":prefix,"fields":{"title":"t"},"parent":null,"links":[]});
+    let in_pj = |n| json!({"e":"link_added","link":{"ty":"in_project","to":pj(n)}});
+    let mut drafts = vec![mk(16, 2, ft(1), 1, created("ticket", "FT"))];
+    for n in 1..=4 {
+        drafts.push(mk(16, 2, pj(n), 1, created("project", "PJ")));
+    }
+    drafts.push(mk(19, 1, ft(1), 2, in_pj(1)));
+    drafts.push(mk(19, 1, ft(1), 3, in_pj(2)));
+    let ctx = Ctx {
+        t_src: 0,
+        tsrc: 1,
+        ceiling: LABEL_AI_GUESS,
+        rules: [0; 32],
+        steps: drafts.len() as u8,
+        signer: 0,
+    };
+    disc::append_in_place(&mut state, &drafts, &ctx, &Sha256Digest).unwrap();
+    disc::persist_new(&mut store, &state).unwrap();
+    let s = ItemStore::open_for_tests(
+        store,
+        registry(),
+        Arc::new(ManualClock::new(9)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap()
+    .1;
+    let projects = |s: &flynnos_items::ItemWriter<MemStore>| {
+        s.read(|v, _| {
+            v.links
+                .live()
+                .filter(|l| l.ty == "in_project")
+                .map(|l| l.to.to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(projects(&s), ["PJ-1", "PJ-2"]);
+    // the planner: an unrelated edit, then a third project, are not new
+    // violations (FT-1 was over the limit before)
+    let v = version(&s, "FT-1");
+    run(
+        &s,
+        json!([{"op":"update","id":"FT-1","expected_version":format!("v:{v}"),"set":{"title":"edited"}}]),
+    );
+    run(
+        &s,
+        json!([{"op":"link","from":"FT-1","type":"in_project","to":"PJ-3"}]),
+    );
+    assert_eq!(projects(&s), ["PJ-1", "PJ-2", "PJ-3"]);
+    // under the lock: the commit's own check agrees, and the write lands
+    let recs = [WriteRec::Link {
+        from: ft(1),
+        ty: "in_project".into(),
+        to: pj(4),
+        extra: Default::default(),
+        lk: None,
+    }];
+    let schema = registry();
+    s.commit_checked(
+        &actor("a"),
+        &flynnos_items::Stamp::AI_GUESS,
+        10,
+        &recs,
+        |v| {
+            let c = check_live(&*schema, v, &recs);
+            if c.limits.is_empty() && c.cycle.is_none() {
+                Ok(())
+            } else {
+                Err(c)
+            }
+        },
+        |_, _| json!({}),
+    )
+    .unwrap();
+    assert_eq!(projects(&s), ["PJ-1", "PJ-2", "PJ-3", "PJ-4"]);
+    // a ticket within the limit is still refused when it goes over, by the
+    // planner and by the check under the lock
+    run(
+        &s,
+        json!([
+            {"op":"create","kind":"ticket","fields":{"title":"new"}},
+        ]),
+    );
+    run(
+        &s,
+        json!([{"op":"link","from":"FT-2","type":"in_project","to":"PJ-1"}]),
+    );
+    let r = refused(
+        &s,
+        json!([{"op":"link","from":"FT-2","type":"in_project","to":"PJ-2"}]),
+    );
+    assert_eq!(at_and_code(&r), [("/ops/0".to_owned(), "illegal_state")]);
+    let over = [WriteRec::Link {
+        from: ft(2),
+        ty: "in_project".into(),
+        to: pj(2),
+        extra: Default::default(),
+        lk: None,
+    }];
+    s.read(|v, _| {
+        let c = check_live(&*schema, v, &over);
+        assert_eq!(c.limits.len(), 1, "{c:?}");
+    });
+}

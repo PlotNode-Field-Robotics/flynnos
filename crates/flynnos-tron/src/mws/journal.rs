@@ -37,7 +37,7 @@ use crate::core::{self, Decision, FenceCheck, KeyState, ReadCheck, Refusal, Verd
 use flynnos_items::Actor;
 use flynnos_items::model::View;
 use flynnos_items::plan::{fmt_id_kind, parse_id};
-use flynnos_items::rec::{WriteRec, check_live, first_missing_unlink};
+use flynnos_items::rec::{WriteRec, check_live, first_missing_unlink, link_ids_moved};
 use flynnos_items::store::{CommitErr, ItemWriter, is_engine_hold};
 use mws_engine::hold::Fence;
 use mws_engine::journal::{
@@ -166,6 +166,16 @@ where
             })
             .or_else(|| {
                 first_missing_unlink(view, &schema.link_table(), recs).map(|i| match &recs[i] {
+                    WriteRec::Unlink {
+                        id,
+                        ty,
+                        lk: Some(l),
+                        ..
+                    } => format!(
+                        "{} ({ty} link {} already removed)",
+                        name_of(*id),
+                        flynnos_items::ids::display(*l)
+                    ),
                     WriteRec::Unlink { id, ty, to, .. } => format!(
                         "{} ({ty} link to {} already removed)",
                         name_of(*id),
@@ -180,7 +190,9 @@ where
         // limit or close a loop without changing any version this plan read.
         let live = check_live(schema, view, recs);
         // `check_live` reports only new violations, so each limit is a rule
-        // that holds before the batch and fails after it.
+        // that holds before the batch and fails after it. Note the inverted
+        // wording: `Verdict` fields say whether the rule is *violated*, so
+        // "holds before, fails after" is `before: false, after: true`.
         let verdicts: Vec<Verdict> = live
             .limits
             .iter()
@@ -189,6 +201,10 @@ where
                 after: true,
             })
             .collect();
+        // A link record whose chosen LK-n another writer has taken since
+        // prepare (perhaps by making this very link): nothing is written and
+        // the engine prepares again, as for a taken create id.
+        let moved = link_ids_moved(view, &schema.link_table(), recs);
         let b = core::Batch {
             key: KeyState::Fresh,
             fences: &fences,
@@ -208,6 +224,16 @@ where
                     target: gone.expect("checked"),
                     current: None,
                     changed_by: None,
+                })
+            }
+            Decision::Commit
+            | Decision::Replay
+            | Decision::Refuse(Refusal::Cycle)
+            | Decision::Refuse(Refusal::Rule(_))
+                if moved.is_some() =>
+            {
+                Err(JournalError::IdTaken {
+                    target: flynnos_items::ids::display(moved.expect("checked")),
                 })
             }
             Decision::Commit | Decision::Replay => Ok(()),

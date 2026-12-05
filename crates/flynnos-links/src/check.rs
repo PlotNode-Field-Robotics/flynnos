@@ -335,8 +335,9 @@ pub fn check_cardinality<N: Clone + Ord>(
             continue;
         }
         let net = Net::of(batch, &ty);
-        if let Some(max) = rule.max_out {
-            let mut by_from: BTreeMap<N, Vec<(String, N)>> = BTreeMap::new();
+        // (blamed end, far end) of each add the batch nets to, in batch order
+        let adds = |key: &dyn Fn(&N, &N) -> (N, N)| -> BTreeMap<N, Vec<(String, N)>> {
+            let mut by: BTreeMap<N, Vec<(String, N)>> = BTreeMap::new();
             for c in batch {
                 if let Change::Add {
                     at,
@@ -347,78 +348,63 @@ pub fn check_cardinality<N: Clone + Ord>(
                     && *t == ty
                     && net.added.contains(&(from.clone(), to.clone()))
                 {
-                    by_from
-                        .entry(from.clone())
-                        .or_default()
-                        .push((at.clone(), to.clone()));
+                    let (k, far) = key(from, to);
+                    let v = by.entry(k).or_default();
+                    // the same edge added twice is one edge
+                    if !v.iter().any(|(_, f)| *f == far) {
+                        v.push((at.clone(), far));
+                    }
                 }
             }
-            for (from, adds) in by_from {
-                let before = base_out(&ty, &from).len();
-                let total = net.out(base_out, &ty, &from).len();
-                if before > max as usize || total <= max as usize {
-                    continue;
+            by
+        };
+        // `base` is the node's live far ends; `after` the far ends once the
+        // batch is applied (live minus removed, union added). Only adds of a
+        // far end that is not live already are new; the first new ones fill
+        // the room left, and the rest are blamed.
+        let mut judge =
+            |node: &N, base: Vec<N>, after: usize, mine: &[(String, N)], max: u32, dir: &str| {
+                let max = max as usize;
+                if base.len() > max || after <= max {
+                    return;
                 }
-                let existing = total.saturating_sub(adds.len());
-                let room = (max as usize).saturating_sub(existing);
-                for (at, _) in adds.iter().skip(room) {
+                let new: Vec<&(String, N)> =
+                    mine.iter().filter(|(_, f)| !base.contains(f)).collect();
+                let room = max.saturating_sub(after - new.len());
+                for (at, _) in new.into_iter().skip(room) {
                     out.push(
-                        LinkProblem::new(
-                            at.clone(),
-                            "illegal_state",
-                            format!(
-                                "{} may have at most {max} {ty} link(s) going out; this would make {total}",
-                                name(&from)
-                            ),
-                        )
-                        .fix("unlink the existing one in the same plan, or keep it"),
-                    );
+                    LinkProblem::new(
+                        at.clone(),
+                        "illegal_state",
+                        format!(
+                            "{} may have at most {max} {ty} link(s) {dir}; this would make {after}",
+                            name(node)
+                        ),
+                    )
+                    .fix("unlink the existing one in the same plan, or keep it"),
+                );
                 }
+            };
+        if let Some(max) = rule.max_out {
+            for (from, mine) in adds(&|f, t| (f.clone(), t.clone())) {
+                let after = net.out(base_out, &ty, &from).len();
+                judge(&from, base_out(&ty, &from), after, &mine, max, "going out");
             }
         }
         if let Some(max) = rule.max_in {
-            let mut by_to: BTreeMap<N, Vec<(String, N)>> = BTreeMap::new();
-            for c in batch {
-                if let Change::Add {
-                    at,
-                    from,
-                    ty: t,
-                    to,
-                } = c
-                    && *t == ty
-                    && net.added.contains(&(from.clone(), to.clone()))
-                {
-                    by_to
-                        .entry(to.clone())
-                        .or_default()
-                        .push((at.clone(), from.clone()));
+            for (to, mine) in adds(&|f, t| (t.clone(), f.clone())) {
+                let base = base_in(&ty, &to);
+                let mut after: Vec<N> = base
+                    .iter()
+                    .filter(|f| !net.removed.contains(&((*f).clone(), to.clone())))
+                    .cloned()
+                    .collect();
+                for (_, f) in &mine {
+                    if !after.contains(f) {
+                        after.push(f.clone());
+                    }
                 }
-            }
-            for (to, adds) in by_to {
-                let base: Vec<N> = base_in(&ty, &to);
-                let before = base.len();
-                let existing = base
-                    .into_iter()
-                    .filter(|f| !net.removed.contains(&(f.clone(), to.clone())))
-                    .count();
-                if before > max as usize || existing + adds.len() <= max as usize {
-                    continue;
-                }
-                let room = (max as usize).saturating_sub(existing);
-                for (at, _) in adds.iter().skip(room) {
-                    out.push(
-                        LinkProblem::new(
-                            at.clone(),
-                            "illegal_state",
-                            format!(
-                                "{} may have at most {max} {ty} link(s) coming in; this would make {}",
-                                name(&to),
-                                existing + adds.len()
-                            ),
-                        )
-                        .fix("unlink the existing one in the same plan, or keep it"),
-                    );
-                }
+                judge(&to, base, after.len(), &mine, max, "coming in");
             }
         }
     }
@@ -616,6 +602,52 @@ mod tests {
             &o2,
             &i2,
             &[add("/ops/0", 3, "one_in", 8), add("/ops/1", 4, "one_in", 8)],
+            &nm,
+        );
+        assert_eq!(
+            p.iter().map(|p| p.at.as_str()).collect::<Vec<_>>(),
+            ["/ops/1"]
+        );
+    }
+
+    #[test]
+    fn cardinality_counts_an_edge_once_and_blames_the_new_one() {
+        let t = LinkTable::standard();
+        static LIVE: [(u32, &str, u32); 1] = [(1, "in_project", 10)];
+        let (out, inn) = (live(&LIVE), live_in(&LIVE));
+        // re-adding the live edge is not a second link
+        let p = check_cardinality(&t, &out, &inn, &[add("/ops/0", 1, "in_project", 10)], &nm);
+        assert!(p.is_empty(), "{p:?}");
+        // a repeat of the live edge first, then a new one: the new one is blamed
+        let p = check_cardinality(
+            &t,
+            &out,
+            &inn,
+            &[
+                add("/ops/0", 1, "in_project", 10),
+                add("/ops/1", 1, "in_project", 11),
+            ],
+            &nm,
+        );
+        assert_eq!(
+            p.iter().map(|p| p.at.as_str()).collect::<Vec<_>>(),
+            ["/ops/1"]
+        );
+        // max_in counts the union of live and added edges
+        let mut t2 = LinkTable::standard();
+        let mut r = t2.get("duplicates").unwrap().clone();
+        r.name = "one_in".into();
+        r.max_in = Some(1);
+        t2.add(r).unwrap();
+        static BL: [(u32, &str, u32); 1] = [(1, "one_in", 9)];
+        let (o2, i2) = (live(&BL), live_in(&BL));
+        let p = check_cardinality(&t2, &o2, &i2, &[add("/ops/0", 1, "one_in", 9)], &nm);
+        assert!(p.is_empty(), "{p:?}");
+        let p = check_cardinality(
+            &t2,
+            &o2,
+            &i2,
+            &[add("/ops/0", 1, "one_in", 9), add("/ops/1", 2, "one_in", 9)],
             &nm,
         );
         assert_eq!(

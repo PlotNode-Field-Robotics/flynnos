@@ -560,12 +560,29 @@ fn inverses_use_before_values() {
         Some("FT-2"),
         json!({"type": "blocks", "to": "FT-3"}),
     );
-    let il = r.domain.inverse(&l, None, None).unwrap();
+    // a link's inverse removes the record it made, and needs to know which
+    assert!(r.domain.inverse(&l, None, None).is_none());
+    let made = json!({"link_made": "LK-4"});
+    let il = r.domain.inverse(&l, Some(&made), None).unwrap();
     assert_eq!(
-        (il.kind.as_str(), il.args["to"].clone()),
-        ("item.unlink", json!("FT-3"))
+        (il.kind.as_str(), il.args.clone()),
+        (
+            "item.unlink",
+            json!({"link": "LK-4"}).as_object().unwrap().clone()
+        )
     );
-    assert_eq!(r.domain.inverse(&il, None, None).unwrap().kind, "item.link");
+    // an unlink's inverse puts the link back whole
+    let gone = json!({"link_removed": {"link": "LK-4", "from": "FT-2", "type": "blocks",
+        "to": "FT-3", "note": "n"}});
+    let ul = step(
+        "item.unlink",
+        Some("FT-2"),
+        json!({"type": "blocks", "to": "FT-3"}),
+    );
+    let back = r.domain.inverse(&ul, Some(&gone), None).unwrap();
+    assert_eq!(back.kind, "item.link");
+    assert_eq!(back.args["note"], json!("n"));
+    assert!(r.domain.inverse(&ul, None, None).is_none());
     let c = step("item.close", Some("FT-2"), json!({"resolution": "x"}));
     assert_eq!(
         r.domain.inverse(&c, None, None).unwrap().kind,
@@ -2026,4 +2043,250 @@ fn cardinality_is_checked_under_the_lock_though_every_read_is_unchanged() {
         let l: Vec<String> = v.links.live().map(|l| l.to.to_string()).collect();
         assert_eq!(l, ["PJ-1"]);
     });
+}
+
+#[test]
+fn unlink_then_relink_of_a_symmetric_link_in_one_batch_leaves_one_link() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    // FT-2 relates FT-3: stored once, on FT-2 (the lower end)
+    let rel = step(
+        "item.link",
+        Some("FT-2"),
+        json!({"type": "relates", "to": "FT-3"}),
+    );
+    r.run(&p, 11, "l1", std::slice::from_ref(&rel)).unwrap();
+    // remove it from the other end, then add it back, in one batch
+    let steps = [
+        step(
+            "item.unlink",
+            Some("FT-3"),
+            json!({"type": "relates", "to": "FT-2"}),
+        ),
+        rel.clone(),
+    ];
+    // prepare sees the unlink on both ends' snapshots: the link is made again
+    let first = prepare_one(&r, &p, 12, &steps[0]).unwrap();
+    let second = r
+        .domain
+        .prepare(
+            &Ctx {
+                principal: &p,
+                now_ms: 12,
+            },
+            &Resolved {
+                index: 1,
+                step: steps[1].clone(),
+            },
+            std::slice::from_ref(&first),
+            &StagedMap::default(),
+        )
+        .unwrap();
+    assert_eq!(second.records.len(), 1, "{}", second.summary);
+    assert!(
+        !second.summary.starts_with("no change"),
+        "{}",
+        second.summary
+    );
+    assert!(
+        !second.after.as_ref().unwrap()["links"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // An unlink record that names the far end (FT-3, where the link is not
+    // stored) drops the link from FT-2's snapshot too: FT-2 has no relates
+    // link before the relink and exactly one after it.
+    let far_end = Prepared {
+        records: vec![json!({"w": "unlink", "id": 3, "ty": "relates", "to": 2})],
+        ..first.clone()
+    };
+    let relink = r
+        .domain
+        .prepare(
+            &Ctx {
+                principal: &p,
+                now_ms: 12,
+            },
+            &Resolved {
+                index: 1,
+                step: steps[1].clone(),
+            },
+            std::slice::from_ref(&far_end),
+            &StagedMap::default(),
+        )
+        .unwrap();
+    assert_eq!(relink.records.len(), 1, "{}", relink.summary);
+    assert_eq!(relink.before.as_ref().unwrap()["links"], json!([]));
+    assert_eq!(
+        relink.after.as_ref().unwrap()["links"],
+        json!([["relates", "FT-3"]])
+    );
+    r.run(&p, 13, "swap", &steps).unwrap();
+    r.store.read(|v, _| {
+        let live: Vec<String> = v
+            .links
+            .live()
+            .filter(|l| l.ty == "relates")
+            .map(|l| format!("{} {}", l.from, l.to))
+            .collect();
+        assert_eq!(live, ["FT-2 FT-3"]);
+    });
+}
+
+#[test]
+fn a_link_made_by_another_writer_before_the_lock_is_retaken_and_shows_as_no_change() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let (a, b) = (who("a"), who("b"));
+    let blocks = step(
+        "item.link",
+        Some("FT-2"),
+        json!({"type": "blocks", "to": "FT-3"}),
+    );
+    // A prepares the link: it chooses LK-1
+    let prep = prepare_one(&r, &a, 11, &blocks).unwrap();
+    assert_eq!(prep.before.as_ref().unwrap()["link_made"], json!("LK-1"));
+    // B makes the same link first
+    r.run(&b, 12, "b", std::slice::from_ref(&blocks)).unwrap();
+    let mid = snapshot(&r.store);
+    // A's commit: LK-1 is taken, nothing is written (as for a taken create
+    // id) and the engine prepares again; no conflict
+    assert_eq!(
+        r.journal.commit_atomic(&atomic(&a, 13, vec![prep.records])),
+        Err(JournalError::IdTaken {
+            target: "LK-1".into()
+        })
+    );
+    assert_eq!(mid, snapshot(&r.store));
+    // prepared again, the step changes nothing and has no inverse, so an
+    // undo of A's batch can never remove B's link
+    let again = prepare_one(&r, &a, 14, &blocks).unwrap();
+    assert!(again.records.is_empty());
+    assert!(again.summary.starts_with("no change"), "{}", again.summary);
+    assert!(
+        r.domain
+            .inverse(&blocks, again.before.as_ref(), None)
+            .is_none()
+    );
+    r.journal
+        .commit_atomic(&atomic(&a, 15, vec![again.records]))
+        .unwrap();
+    r.store.read(|v, _| assert_eq!(v.links.live().count(), 1));
+
+    // Another link taken in between: A prepares again, gets LK-3, and its
+    // inverse removes LK-3 only.
+    let mine = step(
+        "item.link",
+        Some("FT-1"),
+        json!({"type": "relates", "to": "FT-3"}),
+    );
+    let prep = prepare_one(&r, &a, 16, &mine).unwrap();
+    assert_eq!(prep.before.as_ref().unwrap()["link_made"], json!("LK-2"));
+    r.run(
+        &b,
+        17,
+        "b2",
+        &[step(
+            "item.link",
+            Some("FT-1"),
+            json!({"type": "blocks", "to": "FT-3"}),
+        )],
+    )
+    .unwrap();
+    assert!(matches!(
+        r.journal.commit_atomic(&atomic(&a, 18, vec![prep.records])),
+        Err(JournalError::IdTaken { .. })
+    ));
+    let prep = prepare_one(&r, &a, 19, &mine).unwrap();
+    assert_eq!(prep.before.as_ref().unwrap()["link_made"], json!("LK-3"));
+    r.journal
+        .commit_atomic(&atomic(&a, 20, vec![prep.records.clone()]))
+        .unwrap();
+    let undo = r.domain.inverse(&mine, prep.before.as_ref(), None).unwrap();
+    assert_eq!(undo.kind, "item.unlink");
+    assert_eq!(undo.args["link"], json!("LK-3"));
+    r.run(&a, 21, "undo", &[undo]).unwrap();
+    r.store.read(|v, _| {
+        let live: Vec<u64> = v.links.live().map(|l| l.no).collect();
+        assert_eq!(live, [1, 2]);
+    });
+}
+
+#[test]
+fn an_unlink_inverse_puts_back_note_anchor_and_far_end() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    let link = step(
+        "item.link",
+        Some("FT-2"),
+        json!({"type": "references", "to": "url:https://example.com/spec", "note": "the spec",
+            "anchor": {"page": 3}}),
+    );
+    r.run(&p, 11, "l1", &[link]).unwrap();
+    // a link to an end outside the store is removed by its record
+    let unlink = step("item.unlink", Some("FT-2"), json!({"link": "LK-1"}));
+    let prep = prepare_one(&r, &p, 12, &unlink).unwrap();
+    let gone = &prep.before.as_ref().unwrap()["link_removed"];
+    assert_eq!(gone["link"], json!("LK-1"));
+    assert_eq!(gone["note"], json!("the spec"));
+    r.run(&p, 13, "u1", std::slice::from_ref(&unlink)).unwrap();
+    r.store.read(|v, _| assert_eq!(v.links.live().count(), 0));
+    let back = r
+        .domain
+        .inverse(&unlink, prep.before.as_ref(), None)
+        .unwrap();
+    assert_eq!(back.kind, "item.link");
+    r.run(&p, 14, "back", &[back]).unwrap();
+    r.store.read(|v, _| {
+        let l: Vec<_> = v.links.live().collect();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].from.to_string(), "FT-2");
+        assert_eq!(l[0].to.to_string(), "url:https://example.com/spec");
+        assert_eq!(l[0].note.as_deref(), Some("the spec"));
+        assert_eq!(l[0].anchor, Some(json!({"page": 3})));
+    });
+}
+
+#[test]
+fn a_second_unlink_of_the_same_link_in_one_batch_is_a_conflict() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let p = who("a");
+    let link = step(
+        "item.link",
+        Some("FT-2"),
+        json!({"type": "blocks", "to": "FT-3"}),
+    );
+    r.run(&p, 11, "l1", &[link]).unwrap();
+    let unlink = step(
+        "item.unlink",
+        Some("FT-2"),
+        json!({"type": "blocks", "to": "FT-3"}),
+    );
+    // prepare: the second sees the first's removal
+    let first = prepare_one(&r, &p, 12, &unlink).unwrap();
+    let second = r.domain.prepare(
+        &Ctx {
+            principal: &p,
+            now_ms: 12,
+        },
+        &Resolved {
+            index: 1,
+            step: unlink.clone(),
+        },
+        std::slice::from_ref(&first),
+        &StagedMap::default(),
+    );
+    assert_eq!(second.unwrap_err().code, "conflict");
+    // under the lock: the same record twice is caught too
+    let mid = snapshot(&r.store);
+    let twice = vec![first.records.clone(), first.records];
+    assert!(matches!(
+        r.journal.commit_atomic(&atomic(&p, 13, twice)),
+        Err(JournalError::Conflict { ref target, .. }) if target.contains("already removed")
+    ));
+    assert_eq!(mid, snapshot(&r.store));
 }

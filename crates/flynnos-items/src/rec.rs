@@ -7,7 +7,7 @@
 //! lock ([`events_for`]), where the `before` values are computed from the
 //! live state.
 
-use crate::model::{Event, FieldMap, View, id_of_ref, ref_of_id};
+use crate::model::{Event, FieldMap, View, ref_of_id};
 use flynnos_links::{LinkBody, LinkExtra, LinkTable, Ref};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -43,6 +43,13 @@ pub enum WriteRec {
         to: u64,
         #[serde(default, skip_serializing_if = "LinkExtra::is_empty")]
         extra: LinkExtra,
+        /// The `LK-n` (internal id) the writer chose for the record, like a
+        /// create's id: under the lock it must be the next link number and
+        /// the link must not be live yet, or nothing is written
+        /// ([`link_ids_moved`]). `None`: the store numbers it and a link
+        /// that is already live is skipped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lk: Option<u64>,
     },
     /// Remove a link: the record `lk` (the internal id of `LK-n`) when it is
     /// named, else the live link `id --ty--> to`.
@@ -245,11 +252,19 @@ pub fn events_for(
                 ty,
                 to,
                 extra,
+                lk: pin,
             } => {
-                let to_ref = match &extra.to_ext {
-                    Some(t) => Ref::parse(t).map_err(|e| e.to_string())?,
-                    None => ref_of_id(*to).ok_or_else(|| format!("{to} is not an item id"))?,
-                };
+                let to_ref = link_to_ref(*to, extra)?;
+                if let Some(p) = pin {
+                    let symmetric = table.get(ty).is_some_and(|r| r.symmetric);
+                    let f = ref_of_id(*from).ok_or("a link starts at an item")?;
+                    if lk.exists(&f, ty, &to_ref, symmetric) || crate::ids::num_of(*p) != lk.next {
+                        return Err(format!(
+                            "{} was chosen for this link but is not the next link; nothing was written",
+                            crate::ids::display(*p)
+                        ));
+                    }
+                }
                 lk.add(&mut evs, table, ref_of_id(*from), ty, to_ref, extra)?;
             }
             WriteRec::Unlink { id, ty, to, lk: n } => {
@@ -371,15 +386,15 @@ impl<'a> LkBatch<'a> {
         let Some((no, body)) = self.find_live(view, from, ty, to, named)? else {
             return Err(format!("there is no {ty} link to remove"));
         };
-        if self.removed.insert(no, ()).is_some() {
-            return Ok(());
-        }
+        self.removed.insert(no, ());
         evs.push((Self::stream(no)?, Event::LinkRemoved { link: body }));
         Ok(())
     }
 
     /// The live link an unlink names: by its record, or by its ends (either
-    /// order for a symmetric type), before the batch or added by it.
+    /// order for a symmetric type), before the batch or added by it, and not
+    /// already removed by an earlier record of the batch (so a second unlink
+    /// of the same link finds nothing).
     fn find_live(
         &self,
         view: &View,
@@ -388,21 +403,32 @@ impl<'a> LkBatch<'a> {
         to: u64,
         named: Option<u64>,
     ) -> Result<Option<(u64, LinkBody)>, String> {
+        let gone = |no: &u64| self.removed.contains_key(no);
+        let added = |no: u64| {
+            self.added
+                .iter()
+                .find(|(n, _)| *n == no && !gone(n))
+                .map(|(n, b)| (*n, b.clone()))
+        };
         let found: Option<(u64, LinkBody)> = if let Some(lk) = named {
             let no = crate::ids::num_of(lk);
-            view.links.get(no).filter(|r| r.live()).map(|r| {
-                (
-                    no,
-                    LinkBody {
-                        ty: r.ty.clone(),
-                        to: r.to.to_string(),
-                        from: Some(r.from.to_string()),
-                        note: r.note.clone(),
-                        anchor: r.anchor.clone(),
-                        meta: r.meta.clone(),
-                    },
-                )
-            })
+            view.links
+                .get(no)
+                .filter(|r| r.live() && !gone(&r.no))
+                .map(|r| {
+                    (
+                        no,
+                        LinkBody {
+                            ty: r.ty.clone(),
+                            to: r.to.to_string(),
+                            from: Some(r.from.to_string()),
+                            note: r.note.clone(),
+                            anchor: r.anchor.clone(),
+                            meta: r.meta.clone(),
+                        },
+                    )
+                })
+                .or_else(|| added(no))
         } else {
             let from = from.ok_or("a link starts at an item")?;
             let to_ref = ref_of_id(to).ok_or_else(|| format!("{to} is not an item id"))?;
@@ -410,7 +436,12 @@ impl<'a> LkBatch<'a> {
             let flipped = (to_ref.clone(), from.clone());
             view.links
                 .find(&from, ty, &to_ref)
-                .or_else(|| view.links.find(&flipped.0, ty, &flipped.1))
+                .filter(|r| !gone(&r.no))
+                .or_else(|| {
+                    view.links
+                        .find(&flipped.0, ty, &flipped.1)
+                        .filter(|r| !gone(&r.no))
+                })
                 .map(|r| {
                     (
                         r.no,
@@ -442,13 +473,28 @@ impl<'a> LkBatch<'a> {
     }
 }
 
-/// The index of the first record of `recs` that removes a link that is not
-/// live: gone from `view` and not added earlier in the batch. Run under the
-/// writer lock, so an unlink planned against a link another writer has
-/// removed since is refused as a conflict, not written as nothing.
-pub fn first_missing_unlink(view: &View, table: &LinkTable, recs: &[WriteRec]) -> Option<usize> {
+/// The far end of a link record: an item, or `extra.to_ext` outside the
+/// store.
+fn link_to_ref(to: u64, extra: &LinkExtra) -> Result<Ref, String> {
+    match &extra.to_ext {
+        Some(t) => Ref::parse(t).map_err(|e| e.to_string()),
+        None => ref_of_id(to).ok_or_else(|| format!("{to} is not an item id")),
+    }
+}
+
+/// What replaying a batch's link records over the live view finds, without
+/// writing: the first unlink of a link that is not live, and the first link
+/// whose chosen `LK-n` is not the one it would get.
+#[derive(Default)]
+struct LinkReplay {
+    missing_unlink: Option<usize>,
+    moved: Option<u64>,
+}
+
+fn replay_links(view: &View, table: &LinkTable, recs: &[WriteRec]) -> LinkReplay {
     let mut lk = LkBatch::new(view);
     let mut scratch: Vec<(u64, Event)> = Vec::new();
+    let mut out = LinkReplay::default();
     for (i, r) in recs.iter().enumerate() {
         match r {
             WriteRec::Create { id, links, .. } => {
@@ -470,29 +516,65 @@ pub fn first_missing_unlink(view: &View, table: &LinkTable, recs: &[WriteRec]) -
                 ty,
                 to,
                 extra,
+                lk: pin,
             } => {
-                let to_ref = match &extra.to_ext {
-                    Some(t) => Ref::parse(t).ok(),
-                    None => ref_of_id(*to),
+                let Ok(to_ref) = link_to_ref(*to, extra) else {
+                    continue;
                 };
-                if let Some(to_ref) = to_ref {
-                    let _ = lk.add(&mut scratch, table, ref_of_id(*from), ty, to_ref, extra);
+                if let (Some(p), Some(f), None) = (pin, ref_of_id(*from), out.moved) {
+                    let symmetric = table.get(ty).is_some_and(|r| r.symmetric);
+                    if lk.exists(&f, ty, &to_ref, symmetric) || crate::ids::num_of(*p) != lk.next {
+                        out.moved = Some(*p);
+                    }
                 }
+                let _ = lk.add(&mut scratch, table, ref_of_id(*from), ty, to_ref, extra);
             }
             WriteRec::Unlink { id, ty, to, lk: n } => {
                 match lk.find_live(view, ref_of_id(*id), ty, *to, *n) {
                     Ok(Some(_)) => {
                         let _ = lk.remove(&mut scratch, view, ref_of_id(*id), ty, *to, *n);
                     }
-                    Ok(None) => return Some(i),
+                    Ok(None) if out.missing_unlink.is_none() => out.missing_unlink = Some(i),
                     // a malformed record: `events_for` reports it
-                    Err(_) => {}
+                    _ => {}
                 }
             }
             _ => {}
         }
     }
-    None
+    out
+}
+
+/// The index of the first record of `recs` that removes a link that is not
+/// live: gone from `view`, never added by the batch, or already removed by
+/// an earlier record of it. Run under the writer lock, so an unlink planned
+/// against a link another writer has removed since is refused as a
+/// conflict, not written as nothing.
+pub fn first_missing_unlink(view: &View, table: &LinkTable, recs: &[WriteRec]) -> Option<usize> {
+    replay_links(view, table, recs).missing_unlink
+}
+
+/// The first `LK-n` (internal id) a link record chose that it would not get
+/// now: another writer has added a link since (perhaps this very one, which
+/// would make this record a duplicate). Run under the writer lock; like a
+/// taken create id, nothing is written and the caller prepares again, when
+/// the link that is already there shows as no change.
+pub fn link_ids_moved(view: &View, table: &LinkTable, recs: &[WriteRec]) -> Option<u64> {
+    replay_links(view, table, recs).moved
+}
+
+/// The `LK-n` (internal id) the next link added after `earlier` would get
+/// over `view`. `None` if `earlier` does not apply.
+pub fn next_link_id(view: &View, table: &LinkTable, earlier: &[WriteRec]) -> Option<u64> {
+    let made = events_for(view, table, earlier)
+        .ok()?
+        .iter()
+        .filter(|(_, e)| matches!(e, Event::LinkAdded { .. }))
+        .count() as u64;
+    crate::ids::make_id(
+        flynnos_links::LINK_PREFIX,
+        view.next_number(flynnos_links::LINK_PREFIX) + made,
+    )
 }
 
 /// A link that would put an item over its type's limit (`max_out` or
@@ -573,8 +655,28 @@ pub fn check_live(schema: &dyn crate::schema::Schema, view: &View, recs: &[Write
         false
     };
     let table = schema.link_table();
+    // Nodes are refs, so a link whose far end is outside the store (`url:`,
+    // `gh:`, `blob:`) counts toward its source's limit, and each edge is in
+    // the order the store keeps it (the lower end first for a symmetric
+    // type), so a batch's change and the live link it names match.
+    let canon = |ty: &str, f: Ref, t: Ref| match table.get(ty) {
+        Some(r) => r.canonical_ends(f, t),
+        None => (f, t),
+    };
     // the link changes of the batch, in order, each tagged with its record
-    let mut batch: Vec<Change<u64>> = Vec::new();
+    let mut batch: Vec<Change<Ref>> = Vec::new();
+    // ends of the links this batch adds under a chosen `LK-n`, for an unlink
+    // of one of them by its record
+    let mut pinned: BTreeMap<u64, (Ref, Ref)> = BTreeMap::new();
+    let push = |batch: &mut Vec<Change<Ref>>, at: &str, add: bool, ty: &str, f: Ref, t: Ref| {
+        let (from, to) = canon(ty, f, t);
+        let (at, ty) = (at.to_owned(), ty.to_owned());
+        batch.push(if add {
+            Change::Add { at, from, ty, to }
+        } else {
+            Change::Remove { at, from, ty, to }
+        });
+    };
     for (i, r) in recs.iter().enumerate() {
         let at = i.to_string();
         match r {
@@ -594,12 +696,9 @@ pub fn check_live(schema: &dyn crate::schema::Schema, view: &View, recs: &[Write
                 }
                 parents.insert(*id, *parent);
                 for (ty, to) in links {
-                    batch.push(Change::Add {
-                        at: at.clone(),
-                        from: *id,
-                        ty: ty.clone(),
-                        to: *to,
-                    });
+                    if let (Some(f), Some(t)) = (ref_of_id(*id), ref_of_id(*to)) {
+                        push(&mut batch, &at, true, ty, f, t);
+                    }
                 }
             }
             WriteRec::Move { id, to } => {
@@ -621,31 +720,27 @@ pub fn check_live(schema: &dyn crate::schema::Schema, view: &View, recs: &[Write
                 ty,
                 to,
                 extra,
+                lk,
             } => {
-                // a link to something that is not an item has no edge to loop
-                if extra.to_ext.is_none() {
-                    batch.push(Change::Add {
-                        at,
-                        from: *from,
-                        ty: ty.clone(),
-                        to: *to,
-                    });
+                if let (Some(f), Ok(t)) = (ref_of_id(*from), link_to_ref(*to, extra)) {
+                    if let Some(l) = lk {
+                        pinned.insert(*l, (f.clone(), t.clone()));
+                    }
+                    push(&mut batch, &at, true, ty, f, t);
                 }
             }
             WriteRec::Unlink { id, ty, to, lk } => {
-                let (from, to) = match lk.and_then(|l| view.links.get(crate::ids::num_of(l))) {
-                    Some(r) => match (id_of_ref(&r.from), id_of_ref(&r.to)) {
-                        (Some(f), Some(t)) => (f, t),
-                        _ => continue,
-                    },
-                    None => (*id, *to),
+                let ends = match lk {
+                    Some(l) => view
+                        .links
+                        .get(crate::ids::num_of(*l))
+                        .map(|r| (r.from.clone(), r.to.clone()))
+                        .or_else(|| pinned.get(l).cloned()),
+                    None => ref_of_id(*id).zip(ref_of_id(*to)),
                 };
-                batch.push(Change::Remove {
-                    at,
-                    from,
-                    ty: ty.clone(),
-                    to,
-                });
+                if let Some((f, t)) = ends {
+                    push(&mut batch, &at, false, ty, f, t);
+                }
             }
             WriteRec::Patch { .. }
             | WriteRec::Close { .. }
@@ -655,25 +750,23 @@ pub fn check_live(schema: &dyn crate::schema::Schema, view: &View, recs: &[Write
             | WriteRec::Void { .. } => {}
         }
     }
-    let live_out = |ty: &str, n: &u64| -> Vec<u64> {
-        view.items
-            .get(n)
-            .map(|i| {
-                i.links
-                    .iter()
-                    .filter(|l| l.ty == ty)
-                    .map(|l| l.to)
-                    .collect()
-            })
-            .unwrap_or_default()
+    let live_out = |ty: &str, n: &Ref| -> Vec<Ref> {
+        view.links
+            .out_of(n)
+            .into_iter()
+            .filter(|r| r.live() && r.ty == ty)
+            .map(|r| r.to.clone())
+            .collect()
     };
-    let live_in = |ty: &str, n: &u64| -> Vec<u64> {
-        view.inbound
-            .get(n)
-            .map(|s| s.iter().filter(|(t, _)| t == ty).map(|(_, f)| *f).collect())
-            .unwrap_or_default()
+    let live_in = |ty: &str, n: &Ref| -> Vec<Ref> {
+        view.links
+            .backlinks(n)
+            .into_iter()
+            .filter(|r| r.live() && r.ty == ty)
+            .map(|r| r.from.clone())
+            .collect()
     };
-    let name = |n: &u64| crate::ids::display(*n);
+    let name = |n: &Ref| n.to_string();
     let item_at = |at: &str| {
         at.parse::<usize>()
             .ok()
