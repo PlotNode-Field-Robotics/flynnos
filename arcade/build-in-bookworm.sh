@@ -1,0 +1,35 @@
+#!/bin/bash
+# Runs INSIDE the pinned bookworm arm64 container: builds the workspace test
+# executables and the soak example against glibc 2.36 (Debian 12), the oldest
+# base the twins use, so one build runs on bookworm and trixie alike.
+# Usage: build-in-bookworm.sh SRC_DIR OUT_DIR
+#   SRC_DIR is a source checkout (mounted read-only is fine), OUT_DIR is writable.
+# Result: OUT_DIR/tests/<name> (one per test executable) and OUT_DIR/soak.
+set -eux
+src=$1 out=$2
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends ca-certificates curl build-essential jq >/dev/null
+# rustup, pinned by version and sha256.
+curl -fsSL -o /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-unknown-linux-gnu/rustup-init
+echo "9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282  /tmp/rustup-init" | sha256sum -c -
+chmod +x /tmp/rustup-init
+channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$src/rust-toolchain.toml")
+/tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$channel" >/dev/null
+export PATH=/root/.cargo/bin:$PATH
+cd "$src"
+export CARGO_TARGET_DIR=/tmp/target
+mkdir -p "$out/tests"
+cargo test --workspace --locked --release --no-run --message-format=json > /tmp/build.json
+jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.name) \(.executable)"' /tmp/build.json | sort -u > /tmp/tests.txt
+[ -s /tmp/tests.txt ]
+while read -r name exe; do
+  # Unit tests and integration tests can share a target name: keep both.
+  dest="$out/tests/$name"
+  [ ! -e "$dest" ] || dest="$dest-$(basename "$exe")"
+  cp "$exe" "$dest"
+done < /tmp/tests.txt
+cargo build --workspace --locked --release --example soak
+cp /tmp/target/release/examples/soak "$out/soak"
+ls -l "$out/tests" "$out/soak"
+ldd --version | head -n 1
