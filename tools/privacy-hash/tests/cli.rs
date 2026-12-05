@@ -61,7 +61,10 @@ fn hash_list(list: &str) -> String {
     let rest = blob.strip_prefix("PH1:").expect("PH1 prefix");
     let (n, hex) = rest.split_once(':').expect("max words field");
     assert!(n.chars().all(|c| c.is_ascii_digit()));
-    assert!(hex.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == ','));
+    assert!(
+        hex.chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == ',')
+    );
     out.trim().to_string()
 }
 
