@@ -23,8 +23,9 @@ This repository is the OS itself. It is a normal Rust workspace with normal CI.
 | [`flynnos-blobs`](crates/flynnos-blobs) | The attachment store: content-addressed write-once blobs (sharded, atomic, deduplicated), separate attachment records, refcount plus grace-period GC, size limits, and bounded previews: image thumbnails (EXIF stripped, GPS reported apart), archive listing for zip, tar and tar.gz (list only, never extract). PDF text is deferred to a sandboxed helper. Dependencies: `image` (jpeg, png, webp, gif only) and `flate2` (pure-Rust backend). |
 | [`flynnos-junk`](crates/flynnos-junk) | A generator of malformed and adversarial ledger exports and segment files, for fuzz seeds and the Smoke Runner bots. std only. |
 | [`trail`](crates/trail) | The event log read through upcasters (old payload versions are upgraded on read), plus a projection fold and a "rebuild from empty equals incremental" check. |
-| [`flynnos-platform`](crates/flynnos-platform) | Everything that differs between macOS and Linux, in one small crate: data/config/log directories per OS (with overrides), launchd and systemd service install/uninstall/status, the single-instance lock on the data dir, clean shutdown on signals. One dependency (`signal-hook`). |
+| [`flynnos-platform`](crates/flynnos-platform) | Everything that differs between macOS and Linux, in one small crate: data/config/log directories per OS (with overrides), launchd and systemd service install/uninstall/status, the single-instance lock on the data dir, clean shutdown on signals. Dependencies: `signal-hook` and `jiff` (the home time zone, `HomeZone`, with the tz database bundled). |
 | [`flynnosd`](crates/flynnosd) | The service binary: TOML config, opens the DISC file store in the data dir, health endpoint, structured logs, and `install`, `uninstall`, `run`, `status`, `export`, `import`. Dependencies: `toml` (config parser) and `flynnos-platform`. |
+| [`flynnos-recur`](crates/flynnos-recur) | The recurrence engine for tickets: a series with calendar, since-done and meter triggers (whichever first), missed styles (stay overdue, catch up, skip), warning window, end conditions, and "this instance" versus "from now on" edits. Pure logic, injected clock, no I/O. One dependency (`jiff`, bundled tz database); `serde` is an optional feature. |
 | [`flynnos-mws`](crates/flynnos-mws) | FlynnOS side of the shared MCP write-safety engine (`mws-engine` from S.A.W., pinned git dependency): the `Domain`, atomic `Journal`, `HoldStore` and `PrincipalSource` over the item store. Not wired into `flynnos-mcp` yet; the interim plan/apply stays live until the engine ships `plan` and `invoke_safe`. |
 
 The DISC crates (`disc*`, `trail`) use only the Rust standard library. Other code in this
@@ -50,6 +51,24 @@ the flags and the directories used on each OS. Tagged releases (`v*`) attach
 binaries for macOS arm64/x86_64 and Linux arm64/x86_64 with `SHA256SUMS` and a
 build provenance attestation (`gh attestation verify <file> --repo
 PlotNode-Field-Robotics/flynnos`).
+
+### Time zone
+
+Times shown to people use one home zone (decision F-013), set with `time_zone` in
+the flynnosd config (an IANA name, default `America/Phoenix`: UTC-7 all year, no
+daylight saving). Stored instants stay UTC, so changing it never rewrites
+history. `flynnosd status` and `flynnosd paths` show it; human-readable (`text`)
+log lines use it, and JSON log lines keep the UTC `ts` and add an `offset`
+field. `flynnos-mcp` takes `--time-zone` or `FLYNNOS_TIME_ZONE` (same default),
+and its `brief` shows `home_zone`, `now_local` and `today`, with a `t_local`
+beside each `t`. Someone else running FlynnOS changes this one setting.
+
+ARCADE setup: also set the machine's own clock zone to match, so the shell and
+other tools agree with FlynnOS:
+
+```sh
+sudo timedatectl set-timezone America/Phoenix
+```
 
 ## Build and test
 

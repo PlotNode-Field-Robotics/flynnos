@@ -11,3 +11,6 @@ license.workspace = true
 # Signal handling needs the OS; signal-hook is the small, widely used wrapper.
 # Pure Rust (libc bindings only, no C compiled).
 signal-hook = "0.4"
+# Time zones for the home zone. The tz database is bundled so no file is read;
+# same features as crates/flynnos-recur.
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }

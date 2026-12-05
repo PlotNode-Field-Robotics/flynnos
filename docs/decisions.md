@@ -75,3 +75,17 @@ All five accepted as recommended:
 3. Category has two levels. The top level is the owner's; agents may add second-level codes; the default is `unsorted`.
 4. A non-owner may confirm an imported asset only at confidence ≥ 0.9.
 5. `in_project` is a link type, and a minimal project item exists now, owned by the Projects crate.
+## F-013 (2026-12-05): FlynnOS runs on local Phoenix time
+FlynnOS and ARCADE use a configurable home time zone. For Joshua's install the default is `America/Phoenix`: Arizona time, no daylight saving.
+
+Every date a person sees or sets uses the home zone:
+- due and start dates;
+- recurrence rules ("every day at 09:00");
+- warning windows;
+- the web view, briefs, notifications and logs shown to people.
+
+Someone else running FlynnOS changes one setting.
+
+Internally the ledger keeps exact instants (UTC timestamps), so changing the setting never rewrites history. Dates are shown and calculated in the home zone.
+
+Commit timestamps don't matter to Joshua (relaxes the old "commits in UTC" rule). Commits stay under his name.

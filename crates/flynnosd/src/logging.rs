@@ -1,8 +1,14 @@
 //! Structured logs: one line per event on stderr, as JSON (default) or plain
 //! text. stderr is where launchd (to the log file) and systemd (to the
-//! journal) collect them. No dependencies: the timestamp and the JSON escaping
-//! are written out here.
+//! journal) collect them. The timestamp and the JSON escaping are written out
+//! here.
+//!
+//! Time zones (F-013): JSON lines keep the UTC instant in `ts` and add an
+//! `offset` field (the home zone's offset at that instant, like `-07:00`), so
+//! machines get an exact instant and a person can read the local time. Text
+//! lines are for people and show the local time with its offset.
 
+use flynnos_platform::HomeZone;
 use std::fmt;
 use std::io::Write;
 use std::sync::OnceLock;
@@ -59,24 +65,38 @@ impl Format {
     }
 }
 
-static LOGGER: OnceLock<(Level, Format)> = OnceLock::new();
+static LOGGER: OnceLock<(Level, Format, HomeZone)> = OnceLock::new();
 
-/// Set the level and format for the process. The first call wins.
-pub fn init(level: Level, format: Format) {
-    let _ = LOGGER.set((level, format));
+/// Set the level, format and home zone for the process. The first call wins.
+pub fn init(level: Level, format: Format, zone: HomeZone) {
+    let _ = LOGGER.set((level, format, zone));
 }
 
-fn settings() -> (Level, Format) {
-    LOGGER.get().copied().unwrap_or((Level::Info, Format::Text))
+fn settings() -> (Level, Format, HomeZone) {
+    LOGGER
+        .get()
+        .cloned()
+        .unwrap_or((Level::Info, Format::Text, HomeZone::default()))
 }
 
 /// Write one event. `fields` are extra key/value pairs.
 pub fn log(level: Level, msg: &str, fields: &[(&str, &str)]) {
-    let (max, format) = settings();
+    let (max, format, zone) = settings();
     if level > max {
         return;
     }
-    let line = format_line(format, &rfc3339_now(), level, msg, fields);
+    let ms = now_ms();
+    let line = format_line(
+        format,
+        &Stamp {
+            utc: rfc3339(ms),
+            local: zone.format(ms),
+            offset: zone.offset_string(ms),
+        },
+        level,
+        msg,
+        fields,
+    );
     let mut err = std::io::stderr().lock();
     let _ = writeln!(err, "{line}");
 }
@@ -94,10 +114,20 @@ pub fn debug(msg: &str, fields: &[(&str, &str)]) {
     log(Level::Debug, msg, fields)
 }
 
+/// One instant, written three ways.
+pub struct Stamp {
+    /// `2026-07-01T12:00:00.000Z`
+    pub utc: String,
+    /// `2026-07-01T05:00:00.000-07:00`
+    pub local: String,
+    /// `-07:00`
+    pub offset: String,
+}
+
 /// Render one event as a line (no newline). Pure.
 pub fn format_line(
     format: Format,
-    ts: &str,
+    at: &Stamp,
     level: Level,
     msg: &str,
     fields: &[(&str, &str)],
@@ -105,7 +135,9 @@ pub fn format_line(
     match format {
         Format::Json => {
             let mut s = format!(
-                "{{\"ts\":\"{ts}\",\"level\":\"{level}\",\"msg\":{}",
+                "{{\"ts\":\"{}\",\"offset\":\"{}\",\"level\":\"{level}\",\"msg\":{}",
+                at.utc,
+                at.offset,
                 json_string(msg)
             );
             for (k, v) in fields {
@@ -118,7 +150,7 @@ pub fn format_line(
             s
         }
         Format::Text => {
-            let mut s = format!("{ts} {:<5} {msg}", level.as_str().to_uppercase());
+            let mut s = format!("{} {:<5} {msg}", at.local, level.as_str().to_uppercase());
             for (k, v) in fields {
                 s.push(' ');
                 s.push_str(k);
@@ -184,13 +216,36 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn rfc3339_now() -> String {
-    rfc3339(now_ms())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stamp() -> Stamp {
+        Stamp {
+            utc: "U".into(),
+            local: "L".into(),
+            offset: "-07:00".into(),
+        }
+    }
+
+    #[test]
+    fn json_keeps_utc_and_adds_the_offset_text_shows_local() {
+        let zone = HomeZone::default();
+        let ms = 1_784_116_800_000; // 2026-07-15T12:00:00Z
+        let at = Stamp {
+            utc: rfc3339(ms),
+            local: zone.format(ms),
+            offset: zone.offset_string(ms),
+        };
+        assert_eq!(
+            format_line(Format::Json, &at, Level::Info, "up", &[]),
+            r#"{"ts":"2026-07-15T12:00:00.000Z","offset":"-07:00","level":"info","msg":"up"}"#
+        );
+        assert_eq!(
+            format_line(Format::Text, &at, Level::Info, "up", &[]),
+            "2026-07-15T05:00:00.000-07:00 INFO  up"
+        );
+    }
 
     #[test]
     fn timestamps() {
@@ -205,14 +260,14 @@ mod tests {
     fn json_line() {
         let l = format_line(
             Format::Json,
-            "T",
+            &stamp(),
             Level::Warn,
             "a \"q\"\n",
             &[("k", "v\\"), ("n", "1")],
         );
         assert_eq!(
             l,
-            r#"{"ts":"T","level":"warn","msg":"a \"q\"\n","k":"v\\","n":"1"}"#
+            r#"{"ts":"U","offset":"-07:00","level":"warn","msg":"a \"q\"\n","k":"v\\","n":"1"}"#
         );
     }
 
@@ -220,12 +275,12 @@ mod tests {
     fn text_line() {
         let l = format_line(
             Format::Text,
-            "T",
+            &stamp(),
             Level::Info,
             "up",
             &[("a", "b c"), ("n", "1")],
         );
-        assert_eq!(l, "T INFO  up a=\"b c\" n=1");
+        assert_eq!(l, "L INFO  up a=\"b c\" n=1");
     }
 
     #[test]

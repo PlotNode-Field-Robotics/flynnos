@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fe67fb66a74f070fb702598ec6cf6ea477418716662f590a7fabf6526997b6c4 # shrinks to (mut s, mut st, now) = (Series { v: 1, triggers: [Calendar(CalendarRule { freq: Year, interval: 1, by_day: [], by_month_day: [Day(31)], by_month: [9], time: TimeOfDay { hour: 3, minute: 59 }, dtstart: None })], anchor: Due, basis: Scheduled, missed: Keep, warning: Warning { days: 21, units: 211.61775435537143 }, end: Never, start: 2046-09-13T23:09:54Z, tz: "America/New_York" }, State { v: 1, last_scheduled: Some(2046-09-13T23:09:54Z), last_completed: Some(2046-09-13T23:09:54Z), closed_count: 1, baselines: [Baseline { asset: None, meter: "m", value: 0.0 }], readings: [] }, 2420492994), completion = false

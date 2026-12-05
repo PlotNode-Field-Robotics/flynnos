@@ -3,6 +3,7 @@ use flynnos_items::TestSchema;
 use flynnos_items::model::Actor;
 use flynnos_items::store::{CounterRng, ItemStore, ManualClock};
 use flynnos_mcp::{Config, Core, Ident};
+use flynnos_platform::HomeZone;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -12,6 +13,10 @@ struct T {
 }
 
 fn t_with(read_only: bool) -> T {
+    t_in(read_only, HomeZone::default())
+}
+
+fn t_in(read_only: bool, time_zone: HomeZone) -> T {
     let clock = Arc::new(ManualClock::new(10_000_000));
     let store = ItemStore::open(
         MemStore::new(),
@@ -26,6 +31,7 @@ fn t_with(read_only: bool) -> T {
             Config {
                 read_only,
                 default_actor: None,
+                time_zone,
             },
         ),
         clock,
@@ -1310,4 +1316,84 @@ fn batch_responses_never_exceed_max_bytes_plus_64() {
         );
         assert_within(&r, min, "find at its minimum");
     }
+}
+
+// 2026-01-15T12:00:00Z and 2026-07-15T12:00:00Z (ms since 1970 UTC).
+const WINTER: i64 = 1_768_478_400_000;
+const SUMMER: i64 = 1_784_116_800_000;
+
+/// Create two items at `at` (UTC ms) and return the brief taken right after.
+fn brief_at(t: &T, at: i64) -> Value {
+    let a = who("a");
+    t.clock.advance(at - 10_000_000);
+    t.apply_ops(
+        json!([
+            {"op":"create","kind":"task","as":"$x","fields":{"title":"x"}},
+            {"op":"create","kind":"task","as":"$y","fields":{"title":"y"}}
+        ]),
+        "key-zone-0001",
+        &a,
+    );
+    t.ok("brief", json!({}), &a)
+}
+
+#[test]
+fn brief_shows_phoenix_time_all_year_and_stores_utc() {
+    for (at, local, today) in [
+        (WINTER, "2026-01-15T05:00:00.000-07:00", "2026-01-15"),
+        (SUMMER, "2026-07-15T05:00:00.000-07:00", "2026-07-15"),
+    ] {
+        let t = t();
+        let r = brief_at(&t, at);
+        assert_eq!(r["home_zone"], "America/Phoenix");
+        assert_eq!(r["now_local"], local);
+        assert_eq!(r["today"], today);
+        let c = &r["changes"]["recent"][0];
+        // The stored instant is untouched UTC milliseconds; the local text sits beside it.
+        assert_eq!(c["t"], at);
+        assert_eq!(c["t_local"], local);
+    }
+}
+
+#[test]
+fn the_date_is_the_local_date_not_the_utc_date() {
+    let t = t();
+    // 2026-07-15T03:00:00Z is still the 14th in Phoenix.
+    let r = brief_at(&t, SUMMER - 9 * 3_600_000);
+    assert_eq!(r["today"], "2026-07-14");
+    assert_eq!(r["now_local"], "2026-07-14T20:00:00.000-07:00");
+}
+
+#[test]
+fn another_zone_with_dst_proves_the_zone_is_not_hard_coded() {
+    let ny = || HomeZone::parse("America/New_York").unwrap();
+    let r = brief_at(&t_in(false, ny()), WINTER);
+    assert_eq!(r["home_zone"], "America/New_York");
+    assert_eq!(r["now_local"], "2026-01-15T07:00:00.000-05:00");
+    let r = brief_at(&t_in(false, ny()), SUMMER);
+    assert_eq!(r["now_local"], "2026-07-15T08:00:00.000-04:00");
+    assert_eq!(r["changes"]["recent"][0]["t"], SUMMER);
+}
+
+#[test]
+fn history_get_and_comments_carry_local_times() {
+    let t = t();
+    let a = who("a");
+    brief_at(&t, SUMMER);
+    t.ok(
+        "comment",
+        json!({"id": "T-1", "body": "note", "idempotency_key": "key-zone-0002"}),
+        &a,
+    );
+    let g = t.ok("get", json!({"ids": ["T-1"], "view": "full"}), &a);
+    let it = &g["items"][0];
+    assert_eq!(it["created"]["t"], SUMMER);
+    assert_eq!(it["created"]["t_local"], "2026-07-15T05:00:00.000-07:00");
+    assert_eq!(
+        it["comments"]["last"]["t_local"],
+        "2026-07-15T05:00:00.000-07:00"
+    );
+    let h = t.ok("history", json!({"id": "T-1"}), &a);
+    assert_eq!(h["entries"][0]["t"], SUMMER);
+    assert_eq!(h["entries"][0]["t_local"], "2026-07-15T05:00:00.000-07:00");
 }

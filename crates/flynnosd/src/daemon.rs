@@ -49,7 +49,11 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
 }
 
 pub fn run(ctx: &Ctx) -> Result<(), String> {
-    logging::init(ctx.config.log_level, ctx.config.log_format);
+    logging::init(
+        ctx.config.log_level,
+        ctx.config.log_format,
+        ctx.config.time_zone.clone(),
+    );
     let shutdown =
         Shutdown::on_signals().map_err(|e| format!("cannot install signal handlers: {e}"))?;
     let data = &ctx.dirs.data;
