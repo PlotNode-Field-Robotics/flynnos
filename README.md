@@ -20,10 +20,30 @@ This repository is the OS itself. It is a normal Rust workspace with normal CI.
 | [`disc-store-file`](crates/disc-store-file) | Storage behind the `Store` trait: an in-memory store and an append-only segment file with torn-tail recovery and a configurable fsync policy (every batch, batched, manual). `std` only. Also holds the `soak` example used by background testing. |
 | [`disc-bench`](crates/disc-bench) | Criterion benchmarks for DISC, dev only (keeps criterion out of `disc`). Run by `.github/workflows/bench.yml` on a schedule, never blocking. |
 | [`trail`](crates/trail) | The event log read through upcasters (old payload versions are upgraded on read), plus a projection fold and a "rebuild from empty equals incremental" check. |
+| [`flynnos-platform`](crates/flynnos-platform) | Everything that differs between macOS and Linux, in one small crate: data/config/log directories per OS (with overrides), launchd and systemd service install/uninstall/status, the single-instance lock on the data dir, clean shutdown on signals. One dependency (`signal-hook`). |
+| [`flynnosd`](crates/flynnosd) | The service binary: TOML config, opens the DISC file store in the data dir, health endpoint, structured logs, and `install`, `uninstall`, `run`, `status`, `export`, `import`. Dependencies: `toml` (config parser) and `flynnos-platform`. |
 
-The OS crates use only the Rust standard library. Other code in this
+The DISC crates (`disc*`, `trail`) use only the Rust standard library. Other code in this
 repository (the test scripts in `arcade/`) is shell because it only drives
 Docker and QEMU.
+
+## Running flynnosd
+
+```sh
+cargo build --release -p flynnosd
+flynnosd install        # macOS: launchd user agent. Linux: hardened systemd unit (sudo)
+flynnosd status         # service manager state plus the health endpoint
+```
+
+The data dir is the only thing that matters: moving from the Mac to ARCADE is
+`flynnosd export f.flynnosx` (service stopped), copy the file, `flynnosd import
+f.flynnosx` into an empty data dir, `sudo flynnosd install`. The archive carries
+a checksum per file and one for the whole stream, and import verifies it, then
+replays the DISC hash chain, before it reports success. `flynnosd help` lists
+the flags and the directories used on each OS. Tagged releases (`v*`) attach
+binaries for macOS arm64/x86_64 and Linux arm64/x86_64 with `SHA256SUMS` and a
+build provenance attestation (`gh attestation verify <file> --repo
+PlotNode-Field-Robotics/flynnos`).
 
 ## Build and test
 

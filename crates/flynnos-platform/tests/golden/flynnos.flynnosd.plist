@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>flynnos.flynnosd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/flynnosd</string>
+        <string>run</string>
+        <string>--config</string>
+        <string>/Users/test/Library/Application Support/FlynnOS/flynnosd.toml</string>
+        <string>--data-dir</string>
+        <string>/Users/test/Library/Application Support/FlynnOS/data</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/test/Library/Application Support/FlynnOS/data</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>ExitTimeOut</key>
+    <integer>30</integer>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardOutPath</key>
+    <string>/Users/test/Library/Logs/FlynnOS/flynnosd.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/test/Library/Logs/FlynnOS/flynnosd.log</string>
+</dict>
+</plist>
