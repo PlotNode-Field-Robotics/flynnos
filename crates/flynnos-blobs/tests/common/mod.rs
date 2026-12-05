@@ -34,10 +34,13 @@ impl Drop for TempDir {
                     if path.is_dir() {
                         walk(&path);
                     } else if let Ok(m) = std::fs::metadata(&path) {
-                        let mut perm = m.permissions();
-                        #[allow(clippy::permissions_set_readonly_false)]
-                        perm.set_readonly(false);
-                        let _ = std::fs::set_permissions(&path, perm);
+                        #[cfg(windows)]
+                        {
+                            let mut perm = m.permissions();
+                            perm.set_readonly(false);
+                            let _ = std::fs::set_permissions(&path, perm);
+                        }
+                        let _ = m;
                     }
                 }
             }

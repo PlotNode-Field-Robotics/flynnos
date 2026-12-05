@@ -65,15 +65,30 @@ pub fn list_tar_gz<R: Read>(
     Ok(l)
 }
 
+/// Most metadata headers (pax, GNU long name, global) in a row. Real archives
+/// use one or two before an entry.
+const MAX_META_RUN: u32 = 16;
+
 struct Stream<R> {
     r: R,
     /// Bytes consumed from the (decompressed) stream.
     pos: u64,
+    /// Hard stop on `pos`, whatever the headers say.
+    max_pos: u64,
 }
 
 impl<R: Read> Stream<R> {
     /// Fill `buf` exactly. `Ok(false)` on a clean end before any byte.
-    fn block(&mut self, buf: &mut [u8; BLOCK]) -> Result<bool, ArchiveError> {
+    fn tick(&self, check: Check<'_>) -> Result<(), ArchiveError> {
+        if self.pos > self.max_pos {
+            return Err(ArchiveError::TooLarge {
+                limit: self.max_pos,
+            });
+        }
+        check(self.pos)
+    }
+
+    fn block(&mut self, buf: &mut [u8; BLOCK], check: Check<'_>) -> Result<bool, ArchiveError> {
         let mut got = 0;
         while got < BLOCK {
             match self.r.read(&mut buf[got..]) {
@@ -90,6 +105,8 @@ impl<R: Read> Stream<R> {
             }
         }
         self.pos += BLOCK as u64;
+        // Every block counts, so header-only streams cannot dodge the caps.
+        self.tick(check)?;
         Ok(true)
     }
 
@@ -103,7 +120,7 @@ impl<R: Read> Stream<R> {
                 Ok(k) => {
                     n -= k as u64;
                     self.pos += k as u64;
-                    check(self.pos)?;
+                    self.tick(check)?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e.into()),
@@ -119,6 +136,7 @@ impl<R: Read> Stream<R> {
         let mut v = vec![0u8; size as usize];
         self.r.read_exact(&mut v)?;
         self.pos += size;
+        self.tick(check)?;
         self.skip(pad(size), check)?;
         Ok(v)
     }
@@ -220,7 +238,12 @@ fn list_impl<R: Read>(
     kind: ArchiveKind,
     check: Check<'_>,
 ) -> Result<ArchiveListing, ArchiveError> {
-    let mut s = Stream { r: src, pos: 0 };
+    let mut s = Stream {
+        r: src,
+        pos: 0,
+        max_pos: limits.max_total_uncompressed,
+    };
+    let mut meta_run = 0u32;
     let mut entries: Vec<ArchiveEntry> = Vec::new();
     let mut total: u64 = 0;
     let mut long_name: Option<String> = None;
@@ -229,7 +252,7 @@ fn list_impl<R: Read>(
     let mut h = [0u8; BLOCK];
     let mut first = true;
     loop {
-        let got = match s.block(&mut h) {
+        let got = match s.block(&mut h, check) {
             Ok(g) => g,
             // Not even a whole first block: not a tar (or not gzip).
             Err(ArchiveError::Io(_) | ArchiveError::Malformed(_) | ArchiveError::Truncated)
@@ -262,6 +285,16 @@ fn list_impl<R: Read>(
         let mut size = parse_num(&h[124..136])
             .ok_or_else(|| ArchiveError::Malformed("bad size field".into()))?;
         let typ = h[156];
+        if matches!(typ, b'x' | b'g' | b'K' | b'L') {
+            meta_run += 1;
+            if meta_run > MAX_META_RUN {
+                return Err(ArchiveError::Malformed(
+                    "too many metadata headers in a row".into(),
+                ));
+            }
+        } else {
+            meta_run = 0;
+        }
         match typ {
             b'x' => {
                 let data = s.read_data(size, check)?;
@@ -317,7 +350,10 @@ fn list_impl<R: Read>(
             b'3' | b'4' | b'6' => return Err(ArchiveError::SpecialFile(name)),
             _ => name.ends_with('/'),
         };
-        let data_len = if is_dir && typ == b'5' { 0 } else { size };
+        if typ == b'5' && size != 0 {
+            return Err(ArchiveError::Malformed("directory with data".into()));
+        }
+        let data_len = size;
         total = total.saturating_add(data_len);
         if total > limits.max_total_uncompressed {
             return Err(ArchiveError::TooLarge {
@@ -325,7 +361,6 @@ fn list_impl<R: Read>(
             });
         }
         s.skip(data_len.saturating_add(pad(data_len)), check)?;
-        check(s.pos)?;
         entries.push(ArchiveEntry {
             looks_like_archive: looks_like_archive(&name),
             path: name,
@@ -335,6 +370,7 @@ fn list_impl<R: Read>(
             encrypted: false,
         });
     }
+    s.tick(check)?;
     Ok(ArchiveListing {
         kind,
         entries,

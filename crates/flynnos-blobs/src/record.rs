@@ -22,10 +22,25 @@ const MAX_FIELD: usize = 64 * 1024;
 /// Longest accepted whole record.
 const MAX_RECORD: usize = 512 * 1024;
 
+/// Longest accepted display name, caption and author, in bytes. Longer input
+/// is rejected at attach time, never silently cut.
+pub const MAX_FILENAME: usize = 255;
+pub const MAX_CAPTION: usize = 8 * 1024;
+pub const MAX_ADDED_BY: usize = 256;
+
 /// One attachment: a named, captioned reference to a blob. Plain data with
 /// public fields; [`Attachment::encode`] / [`Attachment::decode`] are its
-/// stable storage form (little-endian, length-prefixed, version byte), meant
-/// to go into a DISC record later. Times are Unix seconds.
+/// stable storage form (little-endian, length-prefixed), meant to go into a
+/// ledger record later (the store keeps them as files until then). Times are
+/// Unix seconds.
+///
+/// # Versioning plan
+///
+/// The byte after the magic is the format version, now 1. A new version only
+/// ever appends fields after the existing ones, and a reader of version N
+/// decodes every version up to N (older records get defaults for new fields).
+/// A record with a higher version than the reader knows is an error, not a
+/// guess, and the store quarantines it instead of dropping it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
     pub id: AttachmentId,
@@ -41,6 +56,8 @@ pub struct Attachment {
     /// Photo location in micro-degrees (lat, lon). Present only when the
     /// caller asked to keep it (F-009: place-tied tickets only).
     pub gps_microdeg: Option<(i32, i32)>,
+    /// `forget` removed the bytes. The record stays as a tombstone.
+    pub forgotten: bool,
 }
 
 impl Attachment {
@@ -75,6 +92,7 @@ impl Attachment {
             }
             None => o.push(0),
         }
+        o.push(u8::from(self.forgotten));
         o
     }
 
@@ -113,6 +131,11 @@ impl Attachment {
             }
             _ => return Err(bad("bad gps flag")),
         };
+        let forgotten = match r.take(1).ok_or_else(|| bad("short"))?[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(bad("bad flags")),
+        };
         if r.at != bytes.len() {
             return Err(bad("trailing bytes"));
         }
@@ -130,6 +153,7 @@ impl Attachment {
             added_by,
             added_at,
             gps_microdeg: gps,
+            forgotten,
         })
     }
 }
@@ -155,7 +179,7 @@ impl<'a> Cursor<'a> {
 }
 
 /// Reduce a caller-supplied name to a safe display name: last path component,
-/// no control characters, at most 255 bytes.
+/// no control characters, at most 255 bytes (longer is an error).
 pub(crate) fn clean_filename(name: &str) -> Result<String> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let base = base.trim();
@@ -165,9 +189,26 @@ pub(crate) fn clean_filename(name: &str) -> Result<String> {
     if base.chars().any(|c| c.is_control()) {
         return Err(Error::Invalid("filename has control characters".into()));
     }
-    let mut end = base.len().min(255);
-    while !base.is_char_boundary(end) {
-        end -= 1;
+    if base.len() > MAX_FILENAME {
+        return Err(Error::Invalid(format!(
+            "filename is over {MAX_FILENAME} bytes"
+        )));
     }
-    Ok(base[..end].to_string())
+    Ok(base.to_string())
+}
+
+/// Reject over-long caption or author text (and control characters in the
+/// author, which is an identifier).
+pub(crate) fn check_text(caption: &str, added_by: &str) -> Result<()> {
+    if caption.len() > MAX_CAPTION {
+        return Err(Error::Invalid(format!(
+            "caption is over {MAX_CAPTION} bytes"
+        )));
+    }
+    if added_by.len() > MAX_ADDED_BY || added_by.chars().any(|c| c.is_control()) {
+        return Err(Error::Invalid(format!(
+            "added_by is over {MAX_ADDED_BY} bytes or has control characters"
+        )));
+    }
+    Ok(())
 }

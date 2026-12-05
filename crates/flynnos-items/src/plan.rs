@@ -815,16 +815,37 @@ struct Sim<'a> {
     preview: Vec<Value>,
     warnings: Vec<Warning>,
     counts: BTreeMap<&'static str, usize>,
+    /// Skip the legacy claim gate: the shared engine checks holds itself.
+    ungated: bool,
     r: Refused,
 }
 
-#[derive(Clone)]
-struct NewItem {
-    kind: String,
-    fields: FieldMap,
-    parent: Option<Tgt>,
-    links: Vec<(String, Tgt)>,
-    handle: Option<String>,
+/// An item created earlier in the batch (not in the view yet).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewItem {
+    pub kind: String,
+    pub fields: FieldMap,
+    pub parent: Option<Tgt>,
+    pub links: Vec<(String, Tgt)>,
+    pub handle: Option<String>,
+}
+
+/// What earlier steps of a batch already did, for checking one step on its
+/// own (the shared engine's staged view). Items created earlier come first
+/// (`Tgt::New(i)` indexes `new`); `items` holds existing items as earlier
+/// steps left them.
+#[derive(Clone, Debug, Default)]
+pub struct Overlay {
+    pub new: Vec<NewItem>,
+    pub items: BTreeMap<u64, ItemState>,
+}
+
+/// What a single-step check leaves behind, for the next step's overlay.
+#[derive(Clone, Debug)]
+pub struct Stepped {
+    pub planned: Planned,
+    pub new: Vec<NewItem>,
+    pub cur: BTreeMap<u64, ItemState>,
 }
 
 impl<'a> Sim<'a> {
@@ -993,6 +1014,9 @@ impl<'a> Sim<'a> {
     }
 
     fn claim_ok(&mut self) -> bool {
+        if self.ungated {
+            return true;
+        }
         match (self.presented, self.presented_ok) {
             (_, Some(b)) => b,
             (None, None) => true,
@@ -1027,6 +1051,9 @@ impl<'a> Sim<'a> {
 
     /// Lease and generation fence for a write to existing item `id`.
     fn gate(&mut self, id: u64, path: &str) -> bool {
+        if self.ungated {
+            return true;
+        }
         if !self.claim_ok() {
             return false;
         }
@@ -1867,20 +1894,54 @@ pub fn plan_parsed(
     presented: Option<&Presented>,
     ops: Vec<SrcOp>,
 ) -> Result<Planned, Refused> {
+    plan_inner(schema, view, now, actor, presented, ops, None).map(|s| s.planned)
+}
+
+/// Check `ops` as the shared engine does: no legacy claim gate (holds are the
+/// engine's), starting from what earlier steps of the batch left behind.
+pub fn plan_overlay(
+    schema: &dyn Schema,
+    view: &View,
+    now: i64,
+    actor: &Actor,
+    ops: Vec<SrcOp>,
+    overlay: Overlay,
+) -> Result<Stepped, Refused> {
+    plan_inner(schema, view, now, actor, None, ops, Some(overlay))
+}
+
+fn plan_inner(
+    schema: &dyn Schema,
+    view: &View,
+    now: i64,
+    actor: &Actor,
+    presented: Option<&Presented>,
+    ops: Vec<SrcOp>,
+    overlay: Option<Overlay>,
+) -> Result<Stepped, Refused> {
+    let ungated = overlay.is_some();
+    let overlay = overlay.unwrap_or_default();
+    let handles = overlay
+        .new
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| n.handle.clone().map(|h| (h, i)))
+        .collect();
     let mut s = Sim {
         schema,
         view,
         now,
         presented,
         presented_ok: None,
-        cur: BTreeMap::new(),
-        new: Vec::new(),
-        handles: BTreeMap::new(),
+        cur: overlay.items,
+        new: overlay.new,
+        handles,
         reads: BTreeMap::new(),
         effects: Vec::new(),
         preview: Vec::new(),
         warnings: Vec::new(),
         counts: BTreeMap::new(),
+        ungated,
         r: Refused::default(),
     };
     s.run(&ops);
@@ -1894,7 +1955,7 @@ pub fn plan_parsed(
         "reads": s.reads.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
     }));
     let created_kinds = s.new.iter().map(|n| n.kind.clone()).collect();
-    Ok(Planned {
+    let planned = Planned {
         ops,
         reads: s.reads,
         effects: s.effects,
@@ -1904,6 +1965,11 @@ pub fn plan_parsed(
         digest,
         handles: s.handles,
         created_kinds,
+    };
+    Ok(Stepped {
+        planned,
+        new: s.new,
+        cur: s.cur,
     })
 }
 

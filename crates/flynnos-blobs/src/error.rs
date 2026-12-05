@@ -18,6 +18,10 @@ pub enum Error {
         limit: u64,
     },
     NotFound(String),
+    /// Another process (or another open) holds the store's lock file.
+    Locked,
+    /// The attachment's bytes were removed by `forget`.
+    Forgotten(String),
     /// A blob id or attachment id that does not parse.
     BadId(String),
     /// Stored bytes no longer match their hash, or a record is damaged.
@@ -36,6 +40,8 @@ impl fmt::Display for Error {
             Error::FileTooLarge { limit } => write!(f, "file is over the {limit} byte limit"),
             Error::StoreFull { limit } => write!(f, "store would pass its {limit} byte limit"),
             Error::NotFound(s) => write!(f, "not found: {s}"),
+            Error::Locked => write!(f, "the store is open in another process"),
+            Error::Forgotten(s) => write!(f, "forgotten: {s}"),
             Error::BadId(s) => write!(f, "bad id: {s}"),
             Error::Corrupt(s) => write!(f, "corrupt: {s}"),
             Error::Invalid(s) => write!(f, "invalid: {s}"),

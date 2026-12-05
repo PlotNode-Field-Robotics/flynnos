@@ -83,7 +83,12 @@ impl Tiff<'_> {
         let mut v = Vec::new();
         for i in 0..n.min(256) {
             let e = ifd.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
-            v.push((self.u16(e)?, self.u16(e + 2)?, self.u32(e + 4)?, e + 8));
+            v.push((
+                self.u16(e)?,
+                self.u16(e.checked_add(2)?)?,
+                self.u32(e.checked_add(4)?)?,
+                e.checked_add(8)?,
+            ));
         }
         Some(v)
     }
@@ -93,7 +98,7 @@ impl Tiff<'_> {
         let mut parts = [0f64; 3];
         for (i, p) in parts.iter_mut().enumerate() {
             let n = self.u32(off.checked_add(i * 8)?)? as f64;
-            let d = self.u32(off.checked_add(i * 8 + 4)?)? as f64;
+            let d = self.u32(off.checked_add(i * 8)?.checked_add(4)?)? as f64;
             if d == 0.0 {
                 return None;
             }

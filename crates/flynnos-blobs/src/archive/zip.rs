@@ -166,6 +166,11 @@ pub fn list_zip<R: Read + Seek>(
             }
             x += 4 + sz;
         }
+        if flags & (1 << 13) != 0 {
+            return Err(ArchiveError::Malformed(
+                "central directory is encrypted (masked headers)".into(),
+            ));
+        }
         let name = String::from_utf8_lossy(name_raw).into_owned();
         check_path(&name, limits)?;
         if entries.len() >= limits.max_entries {
@@ -213,7 +218,7 @@ pub fn list_zip<R: Read + Seek>(
             size: usize_,
             compressed_size: Some(csize),
             is_dir,
-            encrypted: flags & 1 != 0,
+            encrypted: flags & ((1 << 0) | (1 << 6)) != 0,
         });
         let _ = method;
         at = next;

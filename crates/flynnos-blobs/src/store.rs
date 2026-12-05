@@ -1,22 +1,25 @@
 //! Attachment records + blobs + refcounts + grace-period GC.
+//!
+//! Records are plain files under `records/` for now. The ticket spec
+//! (docs/design/tickets-spec.md section 6) makes blob and attachment records
+//! ledger events (WP-8a); the encoded bytes of [`Attachment`] are meant to move
+//! there unchanged, and this directory is then only a cache or a migration source.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{Read, Seek};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
-use crate::archive::{ArchiveError, list_archive};
-use crate::blob::{BlobStore, sync_dir, write_atomic};
+use crate::blob::{BlobStore, PutOutcome, sync_dir, write_atomic};
 use crate::clock::{Clock, SystemClock};
 use crate::config::StoreConfig;
 use crate::error::{Error, Result};
 use crate::exif::gps_from_jpeg;
 use crate::id::BlobId;
-use crate::preview::Preview;
-use crate::record::{Attachment, AttachmentId, clean_filename};
+use crate::preview::{Gate, Preview, make_preview};
+use crate::record::{Attachment, AttachmentId, check_text, clean_filename};
 use crate::sniff::sniff_media_type;
-use crate::thumb::{is_image, make_thumbnail};
 
 /// Per-attach choices.
 #[derive(Debug, Clone, Default)]
@@ -33,32 +36,42 @@ pub struct GcReport {
     pub bytes_freed: u64,
     /// Unreferenced blobs still inside their grace period.
     pub waiting: usize,
+    /// The clock was below `min_sane_time`, so nothing was deleted.
+    pub clock_untrusted: bool,
+}
+
+/// A record file that could not be decoded at open. It was moved aside to
+/// `records/quarantine/`, not deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quarantined {
+    pub file: PathBuf,
+    pub reason: String,
 }
 
 #[derive(Default)]
 struct State {
     records: BTreeMap<AttachmentId, Attachment>,
+    /// Live (not forgotten) records per blob.
     refs: HashMap<BlobId, u32>,
     next_id: u64,
 }
 
-/// Blobs plus attachment records. Records are files under `records/` (the
-/// encoded form of [`Attachment`]); when tickets move into DISC the same
-/// bytes go there instead. Reference counts are rebuilt from the records at
-/// open, so they cannot drift.
+/// Blobs plus attachment records. Reference counts are rebuilt from the
+/// records at open, so they cannot drift.
 ///
 /// Unreferenced blobs are tracked by a marker file under `gc/` holding the
 /// time they became unreferenced. [`AttachmentStore::gc`] deletes a blob only
-/// when its marker is at least `gc_grace_secs` old.
+/// when its marker is at least `gc_grace_secs` old and the clock is believable.
+///
+/// Lock order, everywhere: blob commit lock, then state lock.
 pub struct AttachmentStore {
     root: PathBuf,
     blobs: BlobStore,
     cfg: StoreConfig,
     clock: Arc<dyn Clock>,
     state: Mutex<State>,
-    /// Uploads hold this shared while they store and link; GC holds it
-    /// exclusively, so GC never deletes a blob an upload is about to link.
-    gc_lock: RwLock<()>,
+    previews: Gate,
+    quarantined: Vec<Quarantined>,
 }
 
 impl AttachmentStore {
@@ -72,25 +85,39 @@ impl AttachmentStore {
         clock: Arc<dyn Clock>,
     ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
+        // Takes the LOCK file and clears leftover temp files.
         let blobs = BlobStore::open(&root, cfg.max_file_bytes, cfg.max_total_bytes)?;
         fs::create_dir_all(root.join("records"))?;
         fs::create_dir_all(root.join("gc"))?;
+        fs::create_dir_all(root.join("forget"))?;
+        crate::blob::clean_tmp_files(&root)?;
         let mut st = State::default();
+        let mut quarantined = Vec::new();
         for e in fs::read_dir(root.join("records"))? {
             let e = e?;
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if name.ends_with(".tmp") {
-                let _ = fs::remove_file(e.path());
-                continue;
-            }
+            let name = e.file_name().to_string_lossy().into_owned();
             if !name.ends_with(".rec") {
                 continue;
             }
-            let a = Attachment::decode(&fs::read(e.path())?)?;
-            *st.refs.entry(a.blob).or_insert(0) += 1;
-            st.next_id = st.next_id.max(a.id.0 + 1);
-            st.records.insert(a.id, a);
+            match Attachment::decode(&fs::read(e.path())?) {
+                Ok(a) => {
+                    if !a.forgotten {
+                        *st.refs.entry(a.blob).or_insert(0) += 1;
+                    }
+                    st.next_id = st.next_id.max(a.id.0.saturating_add(1));
+                    st.records.insert(a.id, a);
+                }
+                Err(err) => {
+                    let qdir = root.join("records").join("quarantine");
+                    fs::create_dir_all(&qdir)?;
+                    let dest = qdir.join(&name);
+                    fs::rename(e.path(), &dest)?;
+                    quarantined.push(Quarantined {
+                        file: dest,
+                        reason: format!("{name}: {err}"),
+                    });
+                }
+            }
         }
         // Ids are never reused, even after the newest record is deleted.
         if let Ok(b) = fs::read(root.join("next_id"))
@@ -99,22 +126,44 @@ impl AttachmentStore {
             st.next_id = st.next_id.max(u64::from_le_bytes(arr));
         }
         st.next_id = st.next_id.max(1);
-        Ok(AttachmentStore {
+        let store = AttachmentStore {
             root,
             blobs,
+            previews: Gate::new(cfg.max_concurrent_previews),
             cfg,
             clock,
             state: Mutex::new(st),
-            gc_lock: RwLock::new(()),
-        })
-    }
-
-    pub fn blobs(&self) -> &BlobStore {
-        &self.blobs
+            quarantined,
+        };
+        store.replay_forgets()?;
+        Ok(store)
     }
 
     pub fn config(&self) -> &StoreConfig {
         &self.cfg
+    }
+
+    /// Record files that were unreadable at open and were moved aside.
+    pub fn quarantined(&self) -> &[Quarantined] {
+        &self.quarantined
+    }
+
+    // ---- blob access (reads only; writes go through put_blob / attach) ----
+
+    pub fn contains_blob(&self, id: &BlobId) -> bool {
+        self.blobs.contains(id)
+    }
+    pub fn open_blob(&self, id: &BlobId) -> Result<fs::File> {
+        self.blobs.open_blob(id)
+    }
+    pub fn verify_blob(&self, id: &BlobId) -> Result<bool> {
+        self.blobs.verify(id)
+    }
+    pub fn list_blobs(&self) -> Result<Vec<BlobId>> {
+        self.blobs.list()
+    }
+    pub fn total_blob_bytes(&self) -> u64 {
+        self.blobs.total_bytes()
     }
 
     fn record_path(&self, id: AttachmentId) -> PathBuf {
@@ -125,8 +174,42 @@ impl AttachmentStore {
         self.root.join("gc").join(b.hex())
     }
 
+    fn intent_path(&self, b: &BlobId) -> PathBuf {
+        self.root.join("forget").join(b.hex())
+    }
+
+    /// Marker contents: when the blob became unreferenced, or 0 when the clock
+    /// was not believable at the time (the first sweep with a good clock then
+    /// starts the grace period).
+    fn stamp(&self) -> u64 {
+        let now = self.clock.now_secs();
+        if now >= self.cfg.min_sane_time {
+            now
+        } else {
+            0
+        }
+    }
+
+    /// Store bytes without attaching them (upload first, attach by hash later).
+    /// A fresh GC marker is written when nothing references the blob, also when
+    /// the bytes were already stored, so a sweep cannot remove it before the
+    /// attach arrives.
+    pub fn put_blob(&self, src: impl Read) -> Result<PutOutcome> {
+        self.blobs.put_then(src, |out| {
+            let st = self.state.lock().unwrap();
+            if st.refs.get(&out.id).copied().unwrap_or(0) == 0 {
+                write_atomic(&self.marker_path(&out.id), &self.stamp().to_le_bytes())?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn put_bytes(&self, data: &[u8]) -> Result<PutOutcome> {
+        self.put_blob(data)
+    }
+
     /// Store `src` and attach it. The name is for display; the media type is
-    /// sniffed from the bytes.
+    /// sniffed from the bytes. The upload streams outside every lock.
     pub fn attach(
         &self,
         src: impl Read,
@@ -136,8 +219,8 @@ impl AttachmentStore {
         opts: &AttachOptions,
     ) -> Result<Attachment> {
         let filename = clean_filename(filename)?;
-        let _g = self.gc_lock.read().unwrap();
-        let put = self.blobs.put(src)?;
+        check_text(caption, added_by)?;
+        let put = self.put_blob(src)?;
         let media = sniff_media_type(&put.head);
         self.link(put.id, put.size, media, filename, caption, added_by, opts)
     }
@@ -152,7 +235,7 @@ impl AttachmentStore {
         opts: &AttachOptions,
     ) -> Result<Attachment> {
         let filename = clean_filename(filename)?;
-        let _g = self.gc_lock.read().unwrap();
+        check_text(caption, added_by)?;
         let mut f = self.blobs.open_blob(blob)?;
         let size = f.metadata()?.len();
         let mut head = Vec::new();
@@ -172,6 +255,12 @@ impl AttachmentStore {
         added_by: &str,
         opts: &AttachOptions,
     ) -> Result<Attachment> {
+        // GC deletions hold the commit lock, so the blob cannot vanish between
+        // this check and the record being written.
+        let _c = self.blobs.commit.lock().unwrap();
+        if !self.blobs.contains(&blob) {
+            return Err(Error::NotFound(format!("{blob} (removed; upload again)")));
+        }
         let gps = if opts.keep_gps && media == "image/jpeg" {
             gps_from_jpeg(self.blobs.open_blob(&blob)?).map(|g| (g.lat_microdeg, g.lon_microdeg))
         } else {
@@ -189,11 +278,13 @@ impl AttachmentStore {
             added_by: added_by.to_string(),
             added_at: self.clock.now_secs(),
             gps_microdeg: gps,
+            forgotten: false,
         };
         // Order matters for crashes: bump next_id first (a lost id is
         // harmless, a reused one is not), then the record.
-        write_atomic(&self.root.join("next_id"), &(id.0 + 1).to_le_bytes())?;
-        st.next_id = id.0 + 1;
+        let next = id.0.saturating_add(1);
+        write_atomic(&self.root.join("next_id"), &next.to_le_bytes())?;
+        st.next_id = next;
         write_atomic(&self.record_path(id), &rec.encode())?;
         *st.refs.entry(blob).or_insert(0) += 1;
         let _ = fs::remove_file(self.marker_path(&blob));
@@ -204,7 +295,6 @@ impl AttachmentStore {
     /// Remove an attachment record ("delete = unlink"). The blob stays until
     /// GC finds it unreferenced past the grace period.
     pub fn unlink(&self, id: AttachmentId) -> Result<()> {
-        let _g = self.gc_lock.read().unwrap();
         let mut st = self.state.lock().unwrap();
         let rec = st
             .records
@@ -214,6 +304,9 @@ impl AttachmentStore {
         fs::remove_file(self.record_path(id))?;
         sync_dir(&self.root.join("records"))?;
         st.records.remove(&id);
+        if rec.forgotten {
+            return Ok(());
+        }
         let left = {
             let c = st.refs.entry(rec.blob).or_insert(1);
             *c = c.saturating_sub(1);
@@ -221,10 +314,7 @@ impl AttachmentStore {
         };
         if left == 0 {
             st.refs.remove(&rec.blob);
-            write_atomic(
-                &self.marker_path(&rec.blob),
-                &self.clock.now_secs().to_le_bytes(),
-            )?;
+            write_atomic(&self.marker_path(&rec.blob), &self.stamp().to_le_bytes())?;
         }
         Ok(())
     }
@@ -243,7 +333,7 @@ impl AttachmentStore {
             .collect()
     }
 
-    /// How many records point at this blob.
+    /// How many live (not forgotten) records point at this blob.
     pub fn refcount(&self, blob: &BlobId) -> u32 {
         self.state
             .lock()
@@ -254,15 +344,22 @@ impl AttachmentStore {
             .unwrap_or(0)
     }
 
-    /// Sweep unreferenced blobs. A blob that has no records and whose marker
-    /// is at least `gc_grace_secs` old is deleted. A blob with no records and
-    /// no marker (for example, stored but never attached before a crash) gets
-    /// a marker now, so its grace period starts at the first sweep that sees it.
+    /// Sweep unreferenced blobs. A blob with no live records is deleted when
+    /// its marker is at least `gc_grace_secs` old and the clock is believable
+    /// (at or past `min_sane_time`). A blob with no marker, or a marker stamped
+    /// while the clock was not believable, gets a marker with the current time
+    /// as soon as a sweep runs with a believable clock; until then nothing is
+    /// deleted.
     pub fn gc(&self) -> Result<GcReport> {
-        let _g = self.gc_lock.write().unwrap();
+        let _c = self.blobs.commit.lock().unwrap();
         let st = self.state.lock().unwrap();
         let now = self.clock.now_secs();
-        let mut rep = GcReport::default();
+        let floor = self.cfg.min_sane_time;
+        let sane = now >= floor;
+        let mut rep = GcReport {
+            clock_untrusted: !sane,
+            ..GcReport::default()
+        };
         for b in self.blobs.list()? {
             let mp = self.marker_path(&b);
             if st.refs.get(&b).copied().unwrap_or(0) > 0 {
@@ -274,15 +371,23 @@ impl AttachmentStore {
                 .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
                 .map(u64::from_le_bytes);
             match since {
-                Some(t) if now.saturating_sub(t) >= self.cfg.gc_grace_secs => {
-                    rep.bytes_freed += self.blobs.size_of(&b)?;
-                    self.blobs.delete(&b)?;
-                    let _ = fs::remove_file(&mp);
-                    rep.deleted.push(b);
+                Some(t) if t >= floor => {
+                    if sane && now.saturating_sub(t) >= self.cfg.gc_grace_secs {
+                        rep.bytes_freed += self.blobs.size_of(&b)?;
+                        self.blobs.delete(&b)?;
+                        let _ = fs::remove_file(&mp);
+                        rep.deleted.push(b);
+                    } else {
+                        rep.waiting += 1;
+                    }
                 }
-                Some(_) => rep.waiting += 1,
-                None => {
-                    write_atomic(&mp, &now.to_le_bytes())?;
+                // Unknown start: begin the grace period now if we can tell
+                // the time, otherwise record "unknown".
+                _ => {
+                    let stamp = if sane { now } else { 0 };
+                    if since != Some(stamp) {
+                        write_atomic(&mp, &stamp.to_le_bytes())?;
+                    }
                     rep.waiting += 1;
                 }
             }
@@ -296,29 +401,77 @@ impl AttachmentStore {
                 let _ = fs::remove_file(e.path());
             }
         }
+        self.blobs.recount()?;
         Ok(rep)
     }
 
-    /// Deliberate "forget": remove every record for the blob and the blob
-    /// itself now, with no grace period. Returns how many records went.
-    pub fn purge(&self, blob: &BlobId) -> Result<usize> {
-        let _g = self.gc_lock.write().unwrap();
+    /// Deliberate "forget" (owner only, decided by the caller): remove the
+    /// bytes now, no grace period. The attachment records stay, marked
+    /// `forgotten`, so tickets still show what was there. Returns how many
+    /// records were marked.
+    ///
+    /// Crash safe: an intent file is written first, and `open` finishes any
+    /// forget that was interrupted. Calling it again also finishes it.
+    pub fn forget(&self, blob: &BlobId) -> Result<usize> {
+        let _c = self.blobs.commit.lock().unwrap();
+        write_atomic(&self.intent_path(blob), b"1")?;
+        self.finish_forget(blob)
+    }
+
+    fn replay_forgets(&self) -> Result<()> {
+        let _c = self.blobs.commit.lock().unwrap();
+        for e in fs::read_dir(self.root.join("forget"))? {
+            if let Some(b) = e?.file_name().to_str().and_then(BlobId::from_hex) {
+                self.finish_forget(&b)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Caller holds the commit lock. Idempotent.
+    fn finish_forget(&self, blob: &BlobId) -> Result<usize> {
         let mut st = self.state.lock().unwrap();
         let ids: Vec<AttachmentId> = st
             .records
             .values()
-            .filter(|r| r.blob == *blob)
+            .filter(|r| r.blob == *blob && !r.forgotten)
             .map(|r| r.id)
             .collect();
-        for id in &ids {
-            fs::remove_file(self.record_path(*id))?;
-            st.records.remove(id);
+        let mut done = 0;
+        let mut failure = None;
+        for id in ids {
+            let mut rec = st.records[&id].clone();
+            rec.forgotten = true;
+            match write_atomic(&self.record_path(id), &rec.encode()) {
+                Ok(()) => {
+                    st.records.insert(id, rec);
+                    done += 1;
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
         }
-        sync_dir(&self.root.join("records"))?;
-        st.refs.remove(blob);
+        // Whatever happened, the counts follow the records.
+        let live = st
+            .records
+            .values()
+            .filter(|r| r.blob == *blob && !r.forgotten)
+            .count() as u32;
+        if live == 0 {
+            st.refs.remove(blob);
+        } else {
+            st.refs.insert(*blob, live);
+        }
+        if let Some(e) = failure {
+            return Err(e.into());
+        }
         self.blobs.delete(blob)?;
         let _ = fs::remove_file(self.marker_path(blob));
-        Ok(ids.len())
+        let _ = fs::remove_file(self.intent_path(blob));
+        sync_dir(&self.root.join("forget"))?;
+        Ok(done)
     }
 
     /// Preview of an attachment's blob.
@@ -326,48 +479,17 @@ impl AttachmentStore {
         let rec = self
             .get(id)
             .ok_or_else(|| Error::NotFound(id.to_string()))?;
+        if rec.forgotten {
+            return Err(Error::Forgotten(id.to_string()));
+        }
         self.preview_blob(&rec.blob, &rec.media_type)
     }
 
-    /// Preview of a stored blob of the given (sniffed) media type.
+    /// Preview of a stored blob of the given (sniffed) media type. At most
+    /// `max_concurrent_previews` run at once; others wait.
     pub fn preview_blob(&self, blob: &BlobId, media_type: &str) -> Result<Preview> {
-        if is_image(media_type) {
-            let f = self.blobs.open_blob(blob)?;
-            return match make_thumbnail(
-                f,
-                media_type,
-                self.cfg.thumb_max_dim,
-                self.cfg.max_image_pixels,
-                self.cfg.max_image_alloc,
-            ) {
-                Ok(thumbnail) => {
-                    let gps = if media_type == "image/jpeg" {
-                        gps_from_jpeg(self.blobs.open_blob(blob)?)
-                    } else {
-                        None
-                    };
-                    Ok(Preview::Image { thumbnail, gps })
-                }
-                Err(Error::Image(m)) => Ok(Preview::ImageRefused(m)),
-                Err(e) => Err(e),
-            };
-        }
-        match media_type {
-            "application/zip" | "application/x-tar" | "application/gzip" => {
-                let mut f = self.blobs.open_blob(blob)?;
-                f.rewind()?;
-                match list_archive(f, media_type, &self.cfg.archive) {
-                    Ok(l) => Ok(Preview::Archive(l)),
-                    Err(ArchiveError::NotAnArchive) if media_type == "application/gzip" => {
-                        Ok(Preview::None)
-                    }
-                    Err(e) => Ok(Preview::ArchiveRefused(e)),
-                }
-            }
-            "application/pdf" => Ok(Preview::Deferred(
-                "PDF page count and text run in a sandboxed helper, not built yet",
-            )),
-            _ => Ok(Preview::None),
-        }
+        let f = self.blobs.open_blob(blob)?;
+        let _permit = self.previews.acquire();
+        make_preview(f, media_type, &self.cfg)
     }
 }

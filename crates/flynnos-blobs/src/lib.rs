@@ -1,4 +1,4 @@
-//! The FlynnOS attachment store (design: tickets.md section 4.4).
+//! The FlynnOS attachment store (design: docs/design/tickets.md section 4.4; spec: docs/design/tickets-spec.md section 6).
 //!
 //! Three layers, all synchronous and std-first:
 //!
@@ -12,8 +12,10 @@
 //!   versioned binary encoding ([`Attachment::encode`]) that the ticket crate
 //!   can later store in DISC. This crate does not depend on `flynnos-items`.
 //! * [`AttachmentStore`]: blob store plus records, reference counting and
-//!   grace-period garbage collection (default 7 days, injected [`Clock`]),
-//!   size limits, and previews.
+//!   grace-period garbage collection (default 30 days, injected [`Clock`], no
+//!   deletions while the clock is below a sane floor, as on a CM4 with no RTC),
+//!   size limits, and previews. Records are files for now; the spec makes them
+//!   ledger events (WP-8a), and the encoded bytes are meant to move unchanged.
 //!
 //! # Previews
 //!
@@ -33,6 +35,11 @@
 //!   PDF page count and text extraction are to run in a sandboxed helper
 //!   process with time and memory limits. Until then [`Preview::Deferred`] is
 //!   returned for PDFs.
+//!
+//! Previews are memory-hungry, so the store runs at most
+//! `max_concurrent_previews` (default 1) at a time. [`make_preview`] is a pure
+//! function of an open file and the config, so it can move into a worker
+//! process later (WP-8b) without changing callers.
 //!
 //! macOS note: directory and file syncs use `sync_all` (fsync), which on macOS
 //! does not force the drive cache; the platform layer decides whether to use
@@ -60,8 +67,8 @@ pub use config::StoreConfig;
 pub use error::{Error, Result};
 pub use exif::{Gps, gps_from_jpeg};
 pub use id::BlobId;
-pub use preview::Preview;
-pub use record::{Attachment, AttachmentId};
+pub use preview::{Preview, make_preview};
+pub use record::{Attachment, AttachmentId, MAX_ADDED_BY, MAX_CAPTION, MAX_FILENAME};
 pub use sniff::sniff_media_type;
-pub use store::{AttachOptions, AttachmentStore, GcReport};
+pub use store::{AttachOptions, AttachmentStore, GcReport, Quarantined};
 pub use thumb::Thumbnail;

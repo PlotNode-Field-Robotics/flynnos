@@ -42,8 +42,8 @@ impl Default for ArchiveLimits {
     fn default() -> Self {
         ArchiveLimits {
             max_entries: 10_000,
-            max_total_uncompressed: 2 * 1024 * 1024 * 1024,
-            max_ratio: 200,
+            max_total_uncompressed: 4 * 1024 * 1024 * 1024,
+            max_ratio: 100,
             max_path_len: 4096,
             max_central_dir_bytes: 8 * 1024 * 1024,
         }

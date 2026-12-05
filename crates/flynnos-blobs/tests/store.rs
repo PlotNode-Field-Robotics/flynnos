@@ -8,6 +8,22 @@ use std::io::Read;
 use std::sync::Arc;
 
 const DAY: u64 = 86_400;
+/// A believable "now" (the store ignores clocks before mid 2026).
+const T0: u64 = 1_800_000_000;
+
+fn make_writable(p: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perm = std::fs::metadata(p).unwrap().permissions();
+        perm.set_readonly(false);
+        std::fs::set_permissions(p, perm).unwrap();
+    }
+}
 
 fn store_with(dir: &TempDir, clock: &Arc<ManualClock>, cfg: StoreConfig) -> AttachmentStore {
     AttachmentStore::open_with_clock(dir.path(), cfg, clock.clone()).unwrap()
@@ -33,7 +49,7 @@ fn put_roundtrip_hash_and_layout() {
     assert_eq!(out.size, 3);
     let p = d
         .path()
-        .join("blobs/ba/78/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        .join("blobs/sha256/ba/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     assert!(p.is_file(), "sharded path");
     assert!(std::fs::metadata(&p).unwrap().permissions().readonly());
     let mut s = String::new();
@@ -159,14 +175,10 @@ fn verify_detects_bit_rot() {
     let o = b.put_bytes(b"precious").unwrap();
     let p = d
         .path()
-        .join("blobs")
+        .join("blobs/sha256")
         .join(&o.id.hex()[0..2])
-        .join(&o.id.hex()[2..4])
         .join(o.id.hex());
-    let mut perm = std::fs::metadata(&p).unwrap().permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
-    perm.set_readonly(false);
-    std::fs::set_permissions(&p, perm).unwrap();
+    make_writable(&p);
     std::fs::write(&p, b"preciouz").unwrap();
     assert!(!b.verify(&o.id).unwrap());
 }
@@ -221,7 +233,7 @@ fn sniffs_by_magic_not_extension() {
 #[test]
 fn attach_ignores_extension() {
     let d = TempDir::new();
-    let s = store_with(&d, &Arc::new(ManualClock::new(1)), StoreConfig::default());
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
     let a = attach(&s, &data("pic.png"), "totally-text.txt");
     assert_eq!(a.media_type, "image/png");
     let a = attach(&s, b"plain words", "looks-like.png");
@@ -241,6 +253,7 @@ fn sample() -> Attachment {
         added_by: "claude".into(),
         added_at: 1_700_000_000,
         gps_microdeg: Some((-12_500_000, 45_250_000)),
+        forgotten: false,
     }
 }
 
@@ -250,6 +263,7 @@ fn record_roundtrip() {
     assert_eq!(Attachment::decode(&a.encode()).unwrap(), a);
     let mut b = sample();
     b.gps_microdeg = None;
+    b.forgotten = true;
     b.caption.clear();
     assert_eq!(Attachment::decode(&b.encode()).unwrap(), b);
 }
@@ -283,7 +297,7 @@ fn record_decode_rejects_damage_without_panicking() {
 #[test]
 fn filenames_are_reduced_to_a_base_name() {
     let d = TempDir::new();
-    let s = store_with(&d, &Arc::new(ManualClock::new(1)), StoreConfig::default());
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
     assert_eq!(attach(&s, b"x1", "../../etc/passwd").filename, "passwd");
     assert_eq!(attach(&s, b"x2", "C:\\Users\\me\\a.txt").filename, "a.txt");
     for bad in ["", "..", "a\0b", "dir/", "x\ny"] {
@@ -297,13 +311,13 @@ fn filenames_are_reduced_to_a_base_name() {
 #[test]
 fn same_bytes_two_attachments_one_blob() {
     let d = TempDir::new();
-    let s = store_with(&d, &Arc::new(ManualClock::new(1)), StoreConfig::default());
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
     let a = attach(&s, b"shared bytes", "one.txt");
     let b = attach(&s, b"shared bytes", "two.txt");
     assert_ne!(a.id, b.id);
     assert_eq!(a.blob, b.blob);
     assert_eq!(s.refcount(&a.blob), 2);
-    assert_eq!(s.blobs().list().unwrap().len(), 1);
+    assert_eq!(s.list_blobs().unwrap().len(), 1);
     s.unlink(a.id).unwrap();
     assert_eq!(s.refcount(&a.blob), 1);
     assert!(s.get(a.id).is_none());
@@ -313,7 +327,7 @@ fn same_bytes_two_attachments_one_blob() {
 #[test]
 fn gc_waits_out_the_grace_period_exactly() {
     let d = TempDir::new();
-    let clock = Arc::new(ManualClock::new(1_000_000));
+    let clock = Arc::new(ManualClock::new(T0));
     let s = store_with(&d, &clock, StoreConfig::default());
     let a = attach(&s, b"going away", "x.txt");
     // Referenced blobs are never collected.
@@ -321,11 +335,8 @@ fn gc_waits_out_the_grace_period_exactly() {
     assert!(s.gc().unwrap().deleted.is_empty());
 
     s.unlink(a.id).unwrap();
-    assert!(
-        s.blobs().contains(&a.blob),
-        "unlink does not delete the blob"
-    );
-    clock.advance(7 * DAY - 1);
+    assert!(s.contains_blob(&a.blob), "unlink does not delete the blob");
+    clock.advance(30 * DAY - 1);
     let r = s.gc().unwrap();
     assert!(r.deleted.is_empty());
     assert_eq!(r.waiting, 1);
@@ -333,23 +344,23 @@ fn gc_waits_out_the_grace_period_exactly() {
     let r = s.gc().unwrap();
     assert_eq!(r.deleted, vec![a.blob]);
     assert_eq!(r.bytes_freed, 10);
-    assert!(!s.blobs().contains(&a.blob));
-    assert_eq!(s.blobs().total_bytes(), 0);
+    assert!(!s.contains_blob(&a.blob));
+    assert_eq!(s.total_blob_bytes(), 0);
 }
 
 #[test]
 fn relinking_during_grace_cancels_collection() {
     let d = TempDir::new();
-    let clock = Arc::new(ManualClock::new(5_000));
+    let clock = Arc::new(ManualClock::new(T0));
     let s = store_with(&d, &clock, StoreConfig::default());
     let a = attach(&s, b"second chance", "x.txt");
     s.unlink(a.id).unwrap();
-    clock.advance(6 * DAY);
+    clock.advance(29 * DAY);
     let b = attach(&s, b"second chance", "again.txt");
     assert!(!s.gc().unwrap().deleted.contains(&b.blob));
     // Unlink again: the grace period restarts from this moment.
     s.unlink(b.id).unwrap();
-    clock.advance(6 * DAY);
+    clock.advance(29 * DAY);
     assert!(s.gc().unwrap().deleted.is_empty());
     clock.advance(DAY);
     assert_eq!(s.gc().unwrap().deleted, vec![b.blob]);
@@ -358,7 +369,7 @@ fn relinking_during_grace_cancels_collection() {
 #[test]
 fn grace_period_is_configurable() {
     let d = TempDir::new();
-    let clock = Arc::new(ManualClock::new(0));
+    let clock = Arc::new(ManualClock::new(T0));
     let cfg = StoreConfig {
         gc_grace_secs: 60,
         ..StoreConfig::default()
@@ -375,22 +386,22 @@ fn grace_period_is_configurable() {
 #[test]
 fn orphan_blob_gets_a_grace_period_from_first_sight() {
     let d = TempDir::new();
-    let clock = Arc::new(ManualClock::new(100));
+    let clock = Arc::new(ManualClock::new(T0));
     let s = store_with(&d, &clock, StoreConfig::default());
     // Stored but never attached (for example, crash between put and link).
-    let o = s.blobs().put_bytes(b"orphan").unwrap();
+    let o = s.put_bytes(b"orphan").unwrap();
     assert_eq!(s.gc().unwrap().waiting, 1);
-    clock.advance(7 * DAY - 1);
+    clock.advance(30 * DAY - 1);
     assert!(s.gc().unwrap().deleted.is_empty());
     clock.advance(1);
     assert_eq!(s.gc().unwrap().deleted, vec![o.id]);
 }
 
 #[test]
-fn attach_existing_by_hash_and_purge() {
+fn attach_existing_by_hash_and_forget() {
     let d = TempDir::new();
-    let s = store_with(&d, &Arc::new(ManualClock::new(9)), StoreConfig::default());
-    let o = s.blobs().put_bytes(&data("pic.png")).unwrap();
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
+    let o = s.put_bytes(&data("pic.png")).unwrap();
     let a = s
         .attach_existing(
             &o.id,
@@ -414,17 +425,48 @@ fn attach_existing_by_hash_and_purge() {
         )
         .is_err()
     );
-    // Forget: gone now, records and all.
-    assert_eq!(s.purge(&o.id).unwrap(), 2);
-    assert!(s.get(a.id).is_none() && s.get(b.id).is_none());
-    assert!(!s.blobs().contains(&o.id));
+    // Forget: the bytes go now, the records stay, marked forgotten.
+    assert_eq!(s.forget(&o.id).unwrap(), 2);
+    assert!(s.get(a.id).unwrap().forgotten && s.get(b.id).unwrap().forgotten);
+    assert_eq!(s.get(a.id).unwrap().filename, "pic.png");
+    assert!(!s.contains_blob(&o.id));
     assert_eq!(s.refcount(&o.id), 0);
+    assert!(matches!(s.preview(a.id), Err(Error::Forgotten(_))));
+    assert!(
+        s.attach_existing(&o.id, "x", "", "me", &AttachOptions::default())
+            .is_err()
+    );
+    // Forgetting twice is harmless; unlinking a tombstone works.
+    assert_eq!(s.forget(&o.id).unwrap(), 0);
+    s.unlink(a.id).unwrap();
+}
+
+#[test]
+fn interrupted_forget_finishes_at_open() {
+    let d = TempDir::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let blob;
+    {
+        let s = store_with(&d, &clock, StoreConfig::default());
+        let a = attach(&s, b"secret thing", "s.txt");
+        blob = a.blob;
+    }
+    // Simulate a crash right after the intent was written.
+    std::fs::write(d.path().join("forget").join(blob.hex()), b"1").unwrap();
+    let s = store_with(&d, &clock, StoreConfig::default());
+    assert!(!s.contains_blob(&blob));
+    assert!(s.list().iter().all(|r| r.forgotten));
+    assert_eq!(s.refcount(&blob), 0);
+    assert_eq!(
+        std::fs::read_dir(d.path().join("forget")).unwrap().count(),
+        0
+    );
 }
 
 #[test]
 fn survives_reopen_and_never_reuses_ids() {
     let d = TempDir::new();
-    let clock = Arc::new(ManualClock::new(77));
+    let clock = Arc::new(ManualClock::new(T0));
     let (a_id, b_id, blob);
     {
         let s = store_with(&d, &clock, StoreConfig::default());
@@ -438,12 +480,12 @@ fn survives_reopen_and_never_reuses_ids() {
     let s = store_with(&d, &clock, StoreConfig::default());
     assert_eq!(s.list().len(), 1);
     assert_eq!(s.get(a_id).unwrap().filename, "a.txt");
-    assert_eq!(s.get(a_id).unwrap().added_at, 77);
+    assert_eq!(s.get(a_id).unwrap().added_at, T0);
     assert_eq!(s.refcount(&blob), 0);
     let c = attach(&s, b"third", "c.txt");
     assert!(c.id > b_id, "ids are never reused after a delete");
     // The unlink marker survived the restart too.
-    clock.advance(7 * DAY);
+    clock.advance(30 * DAY);
     assert_eq!(s.gc().unwrap().deleted, vec![blob]);
 }
 
@@ -455,7 +497,7 @@ fn store_limits_come_from_config() {
         max_total_bytes: 15,
         ..StoreConfig::default()
     };
-    let s = store_with(&d, &Arc::new(ManualClock::new(1)), cfg);
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), cfg);
     assert!(matches!(
         s.attach(&[0u8; 11][..], "big", "", "t", &AttachOptions::default()),
         Err(Error::FileTooLarge { .. })
@@ -473,7 +515,7 @@ fn store_limits_come_from_config() {
 #[test]
 fn png_thumbnail() {
     let d = TempDir::new();
-    let s = store_with(&d, &Arc::new(ManualClock::new(1)), StoreConfig::default());
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
     let a = attach(&s, &data("pic.png"), "pic.png");
     match s.preview(a.id).unwrap() {
         Preview::Image { thumbnail: t, gps } => {
@@ -489,7 +531,7 @@ fn png_thumbnail() {
 #[test]
 fn webp_and_gif_thumbnails() {
     let d = TempDir::new();
-    let s = store_with(&d, &Arc::new(ManualClock::new(1)), StoreConfig::default());
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
     for (file, w, h) in [("photo.webp", 640, 480), ("small.gif", 64, 48)] {
         let a = attach(&s, &data(file), file);
         match s.preview(a.id).unwrap() {
@@ -505,7 +547,7 @@ fn webp_and_gif_thumbnails() {
 #[test]
 fn jpeg_gps_is_reported_but_not_stored_by_default() {
     let d = TempDir::new();
-    let s = store_with(&d, &Arc::new(ManualClock::new(1)), StoreConfig::default());
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
     let bytes = data("photo-gps.jpg");
     assert!(bytes.windows(4).any(|w| w == b"Exif"), "fixture has EXIF");
     let a = attach(&s, &bytes, "photo.jpg");
@@ -550,12 +592,12 @@ fn oversized_and_damaged_images_are_refused_not_decoded() {
         max_image_pixels: 1000,
         ..StoreConfig::default()
     };
-    let s = store_with(&d, &Arc::new(ManualClock::new(1)), cfg);
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), cfg);
     let a = attach(&s, &data("pic.png"), "pic.png");
     assert!(matches!(s.preview(a.id).unwrap(), Preview::ImageRefused(_)));
 
     let d2 = TempDir::new();
-    let s = store_with(&d2, &Arc::new(ManualClock::new(1)), StoreConfig::default());
+    let s = store_with(&d2, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
     let jpg = data("photo-gps.jpg");
     let cut = attach(&s, &jpg[..jpg.len() / 2], "cut.jpg");
     // The JPEG decoder is lenient with a cut-off scan: either a partial
@@ -579,7 +621,7 @@ fn oversized_and_damaged_images_are_refused_not_decoded() {
 #[test]
 fn pdf_is_deferred_and_text_has_no_preview() {
     let d = TempDir::new();
-    let s = store_with(&d, &Arc::new(ManualClock::new(1)), StoreConfig::default());
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
     let p = attach(&s, b"%PDF-1.4\n%fake", "a.pdf");
     assert!(matches!(s.preview(p.id).unwrap(), Preview::Deferred(_)));
     let t = attach(&s, b"hello", "a.txt");
@@ -589,7 +631,7 @@ fn pdf_is_deferred_and_text_has_no_preview() {
 #[test]
 fn archive_previews_list_or_refuse() {
     let d = TempDir::new();
-    let s = store_with(&d, &Arc::new(ManualClock::new(1)), StoreConfig::default());
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
     let ok = attach(&s, &zip(&[Z::file("a.txt", b"hi")]), "x.zip");
     assert_eq!(ok.media_type, "application/zip");
     match s.preview(ok.id).unwrap() {

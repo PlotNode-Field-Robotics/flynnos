@@ -27,14 +27,24 @@ pub struct PutOutcome {
     pub head: Vec<u8>,
 }
 
-/// Blobs under `<root>/blobs/ab/cd/<hex>`, temp files under `<root>/tmp`.
+/// Blobs under `<root>/blobs/sha256/ab/<hex>`, temp files under `<root>/tmp`.
 /// Blob files are never modified after the rename; they are made read-only.
+///
+/// `open` takes an exclusive lock on `<root>/LOCK` for the life of the value,
+/// so two processes (or two opens) cannot use one store at once.
+///
+/// For the attachment store, use `AttachmentStore::put_blob` rather than
+/// `put` here: it also refreshes the GC marker so a duplicate upload cannot
+/// race a sweep.
 #[derive(Debug)]
 pub struct BlobStore {
     root: PathBuf,
     max_file: u64,
     max_total: u64,
     total: Mutex<u64>,
+    /// Serialises "is it there / rename it in" against GC deletions.
+    pub(crate) commit: Mutex<()>,
+    _lock: File,
 }
 
 impl BlobStore {
@@ -42,8 +52,19 @@ impl BlobStore {
     /// total up the stored bytes.
     pub fn open(root: impl AsRef<Path>, max_file: u64, max_total: u64) -> Result<BlobStore> {
         let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(root.join("blobs"))?;
+        fs::create_dir_all(root.join("blobs").join("sha256"))?;
         fs::create_dir_all(root.join("tmp"))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("LOCK"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(Error::Locked),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        clean_tmp_files(&root)?;
         for e in fs::read_dir(root.join("tmp"))? {
             // Anything in tmp/ is an unfinished write: nothing references it.
             let _ = fs::remove_file(e?.path());
@@ -53,13 +74,21 @@ impl BlobStore {
             max_file,
             max_total,
             total: Mutex::new(0),
+            commit: Mutex::new(()),
+            _lock: lock,
         };
-        let mut sum = 0;
-        for id in store.list()? {
-            sum += fs::metadata(store.path_of(&id))?.len();
-        }
-        *store.total.lock().unwrap() = sum;
+        store.recount()?;
         Ok(store)
+    }
+
+    /// Recompute the stored-bytes total from disk (cures any drift).
+    pub(crate) fn recount(&self) -> Result<()> {
+        let mut sum = 0;
+        for id in self.list()? {
+            sum += fs::metadata(self.path_of(&id))?.len();
+        }
+        *self.total.lock().unwrap() = sum;
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -75,8 +104,8 @@ impl BlobStore {
         let h = id.hex();
         self.root
             .join("blobs")
+            .join("sha256")
             .join(&h[0..2])
-            .join(&h[2..4])
             .join(&h)
     }
 
@@ -104,7 +133,19 @@ impl BlobStore {
     /// does not depend on the file size. Refuses past the per-file limit (checked
     /// while streaming, so a huge input stops early) and, for new content, past
     /// the total limit.
-    pub fn put(&self, mut src: impl Read) -> Result<PutOutcome> {
+    pub fn put(&self, src: impl Read) -> Result<PutOutcome> {
+        self.put_then(src, |_| Ok(()))
+    }
+
+    /// Like `put`, and runs `after` while the commit lock is held, after the
+    /// blob is in place (or found to be there already). GC deletions take the
+    /// same lock, so whatever `after` does (such as refreshing a GC marker)
+    /// cannot interleave with a sweep.
+    pub(crate) fn put_then(
+        &self,
+        mut src: impl Read,
+        after: impl FnOnce(&PutOutcome) -> Result<()>,
+    ) -> Result<PutOutcome> {
         let tmp_path = self.root.join("tmp").join(format!(
             "{}-{}-{}",
             std::process::id(),
@@ -114,14 +155,18 @@ impl BlobStore {
                 .map(|d| d.subsec_nanos())
                 .unwrap_or(0)
         ));
-        let result = self.put_inner(&mut src, &tmp_path);
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
+        let result = self.put_inner(&mut src, &tmp_path, after);
+        // On success the file was renamed away (or must go: dedup).
+        let _ = fs::remove_file(&tmp_path);
         result
     }
 
-    fn put_inner(&self, src: &mut dyn Read, tmp_path: &Path) -> Result<PutOutcome> {
+    fn put_inner(
+        &self,
+        src: &mut dyn Read,
+        tmp_path: &Path,
+        after: impl FnOnce(&PutOutcome) -> Result<()>,
+    ) -> Result<PutOutcome> {
         let mut tmp = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -130,7 +175,6 @@ impl BlobStore {
         let mut head = Vec::with_capacity(HEAD_LEN);
         let mut buf = vec![0u8; 64 * 1024];
         let mut size: u64 = 0;
-        let room_total = self.max_total.saturating_sub(self.total_bytes());
         loop {
             let n = match src.read(&mut buf) {
                 Ok(0) => break,
@@ -152,54 +196,53 @@ impl BlobStore {
             tmp.write_all(&buf[..n])?;
         }
         let id = BlobId(hasher.finalize());
+        tmp.sync_all()?;
+        drop(tmp);
         let dest = self.path_of(&id);
+
+        // Everything from here is one step as far as GC is concerned.
+        let _g = self.commit.lock().unwrap();
         if dest.is_file() {
             // Dedup: the bytes are already here (costs no space, so the total
-            // limit does not apply). Drop our copy.
-            drop(tmp);
-            fs::remove_file(tmp_path)?;
-            return Ok(PutOutcome {
+            // limit does not apply). Our copy is removed by the caller.
+            let out = PutOutcome {
                 id,
                 size,
                 newly_stored: false,
                 head,
-            });
+            };
+            after(&out)?;
+            return Ok(out);
         }
-        if size > room_total {
+        // The quota is checked here, under the lock, against the live total.
+        let mut total = self.total.lock().unwrap();
+        if total.saturating_add(size) > self.max_total {
             return Err(Error::StoreFull {
                 limit: self.max_total,
             });
         }
-        tmp.sync_all()?;
-        let mut perm = tmp.metadata()?.permissions();
-        perm.set_readonly(true);
-        tmp.set_permissions(perm)?;
-        drop(tmp);
-
+        make_read_only(tmp_path)?;
         let dir = dest.parent().expect("blob path has a parent");
-        let shard = dir.parent().expect("blob path has a shard parent");
-        let blobs = shard.parent().expect("blob path has a blobs parent");
-        let mut to_sync: Vec<&Path> = Vec::new();
-        if !shard.is_dir() {
-            fs::create_dir_all(shard)?;
-            to_sync.push(blobs);
-        }
-        if !dir.is_dir() {
+        let algo = dir.parent().expect("blob path has an algorithm dir");
+        let created = !dir.is_dir();
+        if created {
             fs::create_dir_all(dir)?;
-            to_sync.push(shard);
         }
         fs::rename(tmp_path, &dest)?;
         sync_dir(dir)?;
-        for d in to_sync {
-            sync_dir(d)?;
+        if created {
+            sync_dir(algo)?;
         }
-        *self.total.lock().unwrap() += size;
-        Ok(PutOutcome {
+        *total += size;
+        drop(total);
+        let out = PutOutcome {
             id,
             size,
             newly_stored: true,
             head,
-        })
+        };
+        after(&out)?;
+        Ok(out)
     }
 
     /// Convenience for small in-memory data.
@@ -225,13 +268,11 @@ impl BlobStore {
     /// Every stored blob id (skips files that are not valid hex names).
     pub fn list(&self) -> Result<Vec<BlobId>> {
         let mut out = Vec::new();
-        for a in read_dirs(&self.root.join("blobs"))? {
-            for b in read_dirs(&a)? {
-                for e in fs::read_dir(&b)? {
-                    let e = e?;
-                    if let Some(id) = e.file_name().to_str().and_then(BlobId::from_hex) {
-                        out.push(id);
-                    }
+        for a in read_dirs(&self.root.join("blobs").join("sha256"))? {
+            for e in fs::read_dir(&a)? {
+                let e = e?;
+                if let Some(id) = e.file_name().to_str().and_then(BlobId::from_hex) {
+                    out.push(id);
                 }
             }
         }
@@ -247,12 +288,13 @@ impl BlobStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        // Read-only files can still be unlinked on unix; on other systems
-        // make it writable first.
-        let mut perm = fs::metadata(&p)?.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perm.set_readonly(false);
-        let _ = fs::set_permissions(&p, perm);
+        // Read-only files can be unlinked on unix; Windows needs them writable.
+        #[cfg(windows)]
+        {
+            let mut perm = fs::metadata(&p)?.permissions();
+            perm.set_readonly(false);
+            let _ = fs::set_permissions(&p, perm);
+        }
         fs::remove_file(&p)?;
         if let Some(dir) = p.parent() {
             sync_dir(dir)?;
@@ -261,6 +303,29 @@ impl BlobStore {
         *t = t.saturating_sub(size);
         Ok(())
     }
+}
+
+fn make_read_only(p: &Path) -> io::Result<()> {
+    let mut perm = fs::metadata(p)?.permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(p, perm)
+}
+
+/// Remove leftovers of interrupted writes: everything in `tmp/`, and the
+/// `.tmp` files `write_atomic` leaves next to its target (root, `gc/`,
+/// `records/`).
+pub(crate) fn clean_tmp_files(root: &Path) -> io::Result<()> {
+    for dir in [root.to_path_buf(), root.join("gc"), root.join("records")] {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            if n.starts_with('.') && n.ends_with(".tmp") && e.path().is_file() {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_dirs(p: &Path) -> Result<Vec<PathBuf>> {
