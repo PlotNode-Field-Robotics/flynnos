@@ -150,6 +150,7 @@ An asset is a first-class FlynnOS item for a physical or digital thing Joshua ow
 **Where it sits**
 - `part_of`: assets nest. House > Garage > Solar system > Charge controller #2. Kia > Engine.
 - `location`: chosen from a list of places (rooms and areas: Kitchen, Garage, Shed, Vehicle). Places are a simple shared list, not full assets; each can have a parent place (House > Kitchen). Moving an asset records the move with a time, so its location history is kept.
+- Location can also come from radio (F-010): ESP32/LoRa/Meshtastic position reports, BLE presence near a receiver, and sub-GHz sensor decoders. These arrive as location readings with their source, signal strength and time; a confirmed manual move still wins until a newer reading disagrees by a set margin.
 - Network facts (IP address, MAC, hostname) are readings, not fixed fields, since they change; connectors keep them current.
 
 **Details**

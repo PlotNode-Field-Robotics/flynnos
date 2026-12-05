@@ -46,3 +46,13 @@ Per-agent authentication is required before any listener opens to the LAN (stage
 - Claude suggests assets but never creates one quietly. Imports (Home Assistant, Eero, Victron/Solar Assistant) all arrive unconfirmed. Claude does a first pass and confirms what it can, each with a confidence score. Joshua approves the rest.
 - FlynnOS's own hardware is tracked as assets from day one.
 - Later: readings pushed by the devices themselves (issue filed), for example ESP32 LoRa units in the vehicles.
+
+## F-009 (2026-12-05): Projects plugin, round 1
+1. Boards are stored as JSON Canvas (the open format Obsidian uses), with FlynnOS extensions.
+2. No tldraw, because of its license. FlynnOS builds its own canvas; Excalidraw may come later for freehand sketches.
+3. Boards change through DISC plan/apply, with no CRDT for now (Loro is the option later).
+4. Heavy design tools (KiCad, OCCT-based CAD) run only as optional helpers, on the Mac or on demand, never always-on on the CM4.
+5. Tools are loaded per project, on demand. The MCP server and Claude suggest the tools that fit the project at hand (for example WireViz/Wokwi for an ESP32 wiring job, build123d/OpenSCAD for a 3D print, KiCad/atopile for a board). Cloud helpers (Wokwi simulation, Zoo text-to-CAD) are opt-in.
+
+## F-010 (2026-12-05): asset location from radio
+Asset location can also come from radio: ESP32 devices, LoRa, Meshtastic and BLE signals. Location readings record where the reading came from (receiver, signal strength, GPS where available), like any other reading. A design for which receivers and decoders to use comes with stage 6 and 8 research.
