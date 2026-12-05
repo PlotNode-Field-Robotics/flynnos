@@ -1,13 +1,14 @@
 //! The file store: opening damaged segment files and torn-tail recovery.
 //!
-//! The input is either the raw bytes of a segment file or a file built with
+//! The input is either the raw bytes of a segment file (when it starts with
+//! the magic's first byte) or a plan for a file built with
 //! the real store (batches of records) and then cut and bit-flipped. Opening
 //! must never panic, `Refuse` must leave the file alone, and `TruncateTornTail`
 //! must leave a file that opens cleanly with the same records. When the only
 //! damage is a cut, recovery must keep exactly the whole batches before it.
 #![no_main]
 
-use arbitrary::Arbitrary;
+use arbitrary::{Arbitrary, Unstructured};
 use disc::Store;
 use disc_store_file::{FileStore, Recovery, StoreError, SyncPolicy};
 use libfuzzer_sys::fuzz_target;
@@ -22,12 +23,6 @@ struct Built {
     batches: Vec<Vec<Vec<u8>>>,
     cut: Option<u16>,
     flips: Vec<(u16, u8)>,
-}
-
-#[derive(Arbitrary, Debug)]
-enum Input {
-    Raw(Vec<u8>),
-    Built(Built),
 }
 
 /// One scratch file per fuzzing process (a fast, private place when there is one).
@@ -134,11 +129,18 @@ fn check(bytes: &[u8]) -> Option<u64> {
     }
 }
 
-fuzz_target!(|input: Input| match input {
-    Input::Raw(b) => {
-        check(&b);
+// The first byte picks the mode. A file starting with the magic's first byte
+// ('D') is taken whole as the raw segment file, so seeds from `flynnos-junk`
+// reach `check` intact. Anything else is read as a plan for a real store file.
+fuzz_target!(|data: &[u8]| {
+    if data.first() == Some(&MAGIC[0]) {
+        check(data);
+        return;
     }
-    Input::Built(b) => {
+    let Ok(b) = Built::arbitrary(&mut Unstructured::new(data)) else {
+        return;
+    };
+    {
         let (mut bytes, marks) = build(&b);
         let flipped = !b.flips.is_empty();
         for &(at, bit) in b.flips.iter().take(4) {

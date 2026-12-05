@@ -8,7 +8,9 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use disc::{Ctx, Draft, Record, State, append, decode_all, encode_all, replay, verify_chain};
+use disc::{
+    Ctx, Draft, Record, SEAL_KIND, State, append, decode_all, encode_all, replay, verify_chain,
+};
 use disc_sha256::Sha256Digest;
 use libfuzzer_sys::fuzz_target;
 
@@ -141,8 +143,19 @@ fuzz_target!(|plan: Plan| {
             continue;
         }
         if matches!(t, Tamper::CutTail { .. }) {
-            // A cut at a batch boundary is a valid, shorter history; any other
-            // cut must not verify. Either way nothing may panic.
+            // A cut that still decodes is a prefix of the history. It verifies
+            // exactly when it ends at a batch end (a seal, or nothing at all).
+            let n = changed.len();
+            assert!(n <= records.len() && changed[..] == records[..n]);
+            let at_batch_end = n == 0 || changed[n - 1].header.kind == SEAL_KIND;
+            match verdict {
+                Ok(head) => {
+                    assert!(at_batch_end, "a cut in the middle of a batch verified");
+                    let replayed = replay(&changed, &d).expect("verify_chain said Ok");
+                    assert_eq!(replayed.head(), head);
+                }
+                Err(_) => assert!(!at_batch_end, "a prefix ending at a seal must verify"),
+            }
             continue;
         }
         assert!(verdict.is_err(), "tamper {t:?} went unnoticed");

@@ -7,8 +7,8 @@
 #           runs; a crash uploads its input as an artifact and fails the job.
 #   report  the only job with issues: write. Files the issue.
 #
-# The fuzz crate is its own workspace (fuzz/) on a pinned nightly compiler.
-# Bump the nightly in fuzz/rust-toolchain.toml and FUZZ_TOOLCHAIN together.
+# The fuzz crate is its own workspace (fuzz/) on a pinned nightly compiler. The
+# one place the nightly is named is fuzz/rust-toolchain.toml.
 name: fuzz
 
 on:
@@ -34,8 +34,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
-  FUZZ_TOOLCHAIN: nightly-2026-08-21
-  FUZZ_SECONDS: ${{ inputs.seconds || '600' }}
+  FUZZ_SECONDS_INPUT: ${{ inputs.seconds || '600' }}
+  # The job allows 60 minutes: build and corpus handling take well under 15.
+  FUZZ_MAX_SECONDS: "2400"
 
 jobs:
   fuzz:
@@ -56,12 +57,24 @@ jobs:
       - name: Install the pinned toolchains
         run: |
           rustup show active-toolchain || rustup toolchain install
-          # rust-src: cargo-fuzz builds std with the sanitizer (-Zbuild-std).
-          rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal --component rust-src
+          # The nightly (and rust-src, for the sanitizer std build) come from
+          # fuzz/rust-toolchain.toml.
+          (cd fuzz && rustup toolchain install)
+
+      - name: Time cap for this run
+        run: |
+          s="$FUZZ_SECONDS_INPUT"
+          if ! [[ "$s" =~ ^[0-9]+$ ]] || [ "$s" -lt 10 ]; then
+            echo "::warning::seconds input '$s' is not a number of 10 or more; using 600"; s=600
+          fi
+          if [ "$s" -gt "$FUZZ_MAX_SECONDS" ]; then
+            echo "::warning::seconds input $s is over the cap of $FUZZ_MAX_SECONDS (the job times out at 60 minutes); using the cap"; s="$FUZZ_MAX_SECONDS"
+          fi
+          echo "FUZZ_SECONDS=$s" >> "$GITHUB_ENV"
 
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
-          tool: cargo-fuzz
+          tool: cargo-fuzz@0.13
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -115,6 +128,21 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
+
+      # Keep the corpus from growing without bound: once a week, or when it has
+      # passed 3000 files, shrink it to the inputs that still add coverage.
+      - name: Minimise the corpus (weekly, or when large)
+        if: steps.run.outcome == 'success'
+        continue-on-error: true
+        env:
+          TARGET: ${{ matrix.target }}
+        working-directory: fuzz
+        run: |
+          files=$(find "corpus/$TARGET" -type f | wc -l)
+          if [ "$(date -u +%u)" = 7 ] || [ "$files" -gt 3000 ]; then
+            timeout 900 cargo fuzz cmin "$TARGET"
+            echo "- corpus minimised: $files -> $(find "corpus/$TARGET" -type f | wc -l) files" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       # Saved even when the run found a crash, so the next run starts where this one ended.
       - name: Save the corpus

@@ -1,6 +1,6 @@
 # Fuzzing needs a nightly compiler (sanitizers). It applies to this directory
 # only; the rest of the repository stays on the stable toolchain pinned at the
-# root. Bump the date here and in .github/workflows/fuzz.yml together.
+# root. Bump the date here; the fuzz workflow reads it from this file.
 [toolchain]
 channel = "nightly-2026-08-21"
 profile = "minimal"
