@@ -498,7 +498,9 @@ fn start_hub(opts: &ClientOptions) -> io::Result<Option<Started>> {
     // a boundary, so an error is read from this start and not an old one
     {
         use std::io::Write;
-        writeln!(log, "{LOG_MARK} by client pid {}", std::process::id())?;
+        // one write: starts race, and the log is shared (O_APPEND)
+        let line = format!("{LOG_MARK} by client pid {}\n", std::process::id());
+        log.write_all(line.as_bytes())?;
     }
     let mut cmd = std::process::Command::new(prog);
     cmd.args(args)
