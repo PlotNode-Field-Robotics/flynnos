@@ -12,6 +12,7 @@
 //! may share a prefix and then share a counter, as ticket kinds share `FT`).
 
 use crate::ids::valid_prefix;
+use crate::model::{ItemState, View};
 use crate::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -193,5 +194,78 @@ impl Schema for Registry {
             Some(p) => p.map_status(from, to, status),
             None => None,
         }
+    }
+    fn close_status(
+        &self,
+        kind: &KindSpec,
+        fields: &FieldMap,
+        resolution: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Option<(String, String)>, Problem> {
+        match self.plugin_of(kind) {
+            Some(p) => p.close_status(kind, fields, resolution, status),
+            None => Ok(None),
+        }
+    }
+    fn create_defaults(&self, kind: &KindSpec) -> FieldMap {
+        self.plugin_of(kind)
+            .map(|p| p.create_defaults(kind))
+            .unwrap_or_default()
+    }
+    fn reopen_status(&self, kind: &KindSpec, fields: &FieldMap) -> Option<String> {
+        self.plugin_of(kind)?.reopen_status(kind, fields)
+    }
+    fn tag_warnings(&self, view: &View, added: &[String], path: &str) -> Vec<Warning> {
+        self.plugins
+            .iter()
+            .flat_map(|p| p.tag_warnings(view, added, path))
+            .collect()
+    }
+    fn computed_fields(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for f in self.plugins.iter().flat_map(|p| p.computed_fields()) {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+        out
+    }
+    fn computed(&self, view: &View, it: &ItemState, now: i64) -> FieldMap {
+        match self.owner.get(&it.kind) {
+            Some(i) => self.plugins[*i].computed(view, it, now),
+            None => FieldMap::new(),
+        }
+    }
+    fn listed(&self, kind: &str) -> bool {
+        match self.owner.get(kind) {
+            Some(i) => self.plugins[*i].listed(kind),
+            None => true,
+        }
+    }
+    fn registry(&self, view: &View, now: i64, name: &str) -> Option<serde_json::Value> {
+        self.plugins
+            .iter()
+            .find_map(|p| p.registry(view, now, name))
+    }
+    fn registries(&self) -> Vec<String> {
+        self.plugins.iter().flat_map(|p| p.registries()).collect()
+    }
+    fn capture_kind(&self) -> Option<&str> {
+        self.plugins.iter().find_map(|p| p.capture_kind())
+    }
+    fn brief(&self, view: &View, now: i64, limit: usize, since: Option<u64>) -> FieldMap {
+        let mut out = FieldMap::new();
+        for p in &self.plugins {
+            out.extend(p.brief(view, now, limit, since));
+        }
+        out
+    }
+    /// Each plugin's own short description, one after the other.
+    fn describe(&self) -> String {
+        self.plugins
+            .iter()
+            .map(|p| p.describe())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }

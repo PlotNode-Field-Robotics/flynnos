@@ -12,14 +12,13 @@
 
 use disc::Store;
 use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
-use flynnos_items::TestSchema;
 use flynnos_items::model::Actor;
 use flynnos_items::store::{OsRng, SystemClock};
 use flynnos_mcp::cli::{
     self, EnvSeed, Opts, Parsed, USAGE, bearer_ok, http_config, ok_name, parse_args,
 };
 use flynnos_mcp::{Config, Core, FlynnServer};
-use flynnos_tron::{Plugins, Tron, TronConfig};
+use flynnos_tron::{Tron, TronConfig};
 use rmcp::ServiceExt;
 use std::sync::Arc;
 
@@ -115,9 +114,12 @@ where
 {
     // The kernel opens the store and keeps its one writer; the server only
     // reads and calls the kernel to write.
+    // The tickets plugin by default, with today's date in the home zone.
+    let zone = o.time_zone.clone();
+    let plugins = flynnos_tickets::default_plugins(Arc::new(move |ms| zone.date(ms)))?;
     let tron = Arc::new(Tron::boot(
         store,
-        Plugins::schema_only(Arc::new(TestSchema::default())),
+        plugins,
         TronConfig::default(),
         Arc::new(SystemClock),
         Arc::new(OsRng),

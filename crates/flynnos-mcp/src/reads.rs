@@ -157,6 +157,7 @@ where
 
     fn known_filter_keys(&self) -> Vec<String> {
         let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
+        k.extend(self.store.schema().computed_fields());
         for kind in self.store.schema().kinds() {
             for f in &kind.fields {
                 if !k.contains(&f.name) {
@@ -393,10 +394,23 @@ where
                 errs,
             ));
         }
+        let schema = self.store.schema().clone();
+        let computed_names = schema.computed_fields();
+        // the computed fields this query reads (filter, fields, order)
+        let needs_computed = filter.keys().any(|k| computed_names.contains(k))
+            || sel
+                .as_ref()
+                .is_some_and(|l| l.iter().any(|f| computed_names.contains(f)))
+            || order.ends_with("urgency");
         let out = self.store.read(|v, now| {
             let mut hits: Vec<&ItemState> = Vec::new();
             let mut ferrs = Vec::new();
+            let mut comp: BTreeMap<u64, Map<String, Value>> = BTreeMap::new();
             for it in v.items.values().filter(|i| !i.voided) {
+                // registry kinds (categories) are read through get @categories
+                if kinds.is_none() && !schema.listed(&it.kind) {
+                    continue;
+                }
                 match state {
                     "open" if it.closed.is_some() => continue,
                     "closed" if it.closed.is_none() => continue,
@@ -406,9 +420,16 @@ where
                     continue;
                 }
                 let mut ok = true;
+                let c = if needs_computed {
+                    schema.computed(v, it, now)
+                } else {
+                    Map::new()
+                };
                 for (k, w) in &filter {
                     let have = if PSEUDO.contains(&k.as_str()) {
                         Some(self.pseudo(v, it, k, now))
+                    } else if computed_names.contains(k) {
+                        c.get(k).cloned()
                     } else {
                         it.fields.get(k).cloned()
                     };
@@ -435,6 +456,9 @@ where
                     ok = text.iter().all(|t| hay.contains(t));
                 }
                 if ok {
+                    if needs_computed {
+                        comp.insert(it.id, c);
+                    }
                     hits.push(it);
                 }
             }
@@ -445,6 +469,19 @@ where
                 "-id" => hits.reverse(),
                 "updated" => hits.sort_by_key(|i| (i.updated.t, i.id)),
                 "-updated" => hits.sort_by_key(|i| std::cmp::Reverse((i.updated.t, i.id))),
+                "urgency" | "-urgency" => {
+                    let u = |i: &ItemState| {
+                        comp.get(&i.id)
+                            .and_then(|c| c.get("urgency"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0)
+                    };
+                    if order == "-urgency" {
+                        hits.sort_by(|a, b| u(b).total_cmp(&u(a)).then(a.id.cmp(&b.id)));
+                    } else {
+                        hits.sort_by(|a, b| u(a).total_cmp(&u(b)).then(a.id.cmp(&b.id)));
+                    }
+                }
                 _ => {}
             }
             let total = hits.len();
@@ -474,6 +511,11 @@ where
                 for f in names {
                     let val = if PSEUDO.contains(&f.as_str()) {
                         self.pseudo(v, it, &f, now)
+                    } else if computed_names.contains(&f) {
+                        comp.get(&it.id)
+                            .and_then(|c| c.get(&f))
+                            .cloned()
+                            .unwrap_or(Value::Null)
                     } else {
                         self.shown(&f, it.fields.get(&f).cloned().unwrap_or(Value::Null))
                     };

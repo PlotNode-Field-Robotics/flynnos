@@ -18,6 +18,8 @@ flynnos-tron = { path = "../flynnos-tron" }
 # I/O TOWER: the shared log feed (M-2). Its journald and usb adapters start
 # here when the machine has them.
 iotower = { path = "../iotower" }
+# The tickets plugin, registered by default.
+flynnos-tickets = { path = "../flynnos-tickets" }
 # RECOGNIZER, the system monitor: read-only telemetry served at /system.
 recognizer = { path = "../recognizer" }
 # Config file parser. Parsed into a generic table (no serde derive, no proc macros).

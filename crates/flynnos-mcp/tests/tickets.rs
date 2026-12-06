@@ -1,0 +1,187 @@
+//! The tickets plugin through the MCP surface (WP-4 bootstrap): one-call
+//! capture with `apply` and inline ops (F-012 #1, F-023: no new tool), the
+//! `@kinds`/`@categories`/`@tags` registries in `get`, computed fields in
+//! `find` and `get`, and the brief's ticket sections. Synthetic data only.
+
+use disc_store_file::MemStore;
+use flynnos_items::model::Actor;
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::{Config, Core, Ident};
+use flynnos_platform::HomeZone;
+use flynnos_tron::{Tron, TronConfig};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+fn core() -> Core<MemStore> {
+    let zone = HomeZone::default();
+    let z = zone.clone();
+    let plugins = flynnos_tickets::default_plugins(Arc::new(move |ms| z.date(ms))).unwrap();
+    let tron = Tron::boot(
+        MemStore::new(),
+        plugins,
+        TronConfig::default(),
+        Arc::new(ManualClock::new(1_796_472_000_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    )
+}
+
+fn who() -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: "claude".into(),
+            session: "s1".into(),
+        }),
+    }
+}
+
+fn call(c: &Core<MemStore>, name: &str, args: Value) -> (Value, bool) {
+    let r = c.call(name, args.as_object().cloned(), &who());
+    (
+        r.structured_content.clone().unwrap_or(Value::Null),
+        r.is_error.unwrap_or(false),
+    )
+}
+
+fn ok(c: &Core<MemStore>, name: &str, args: Value) -> Value {
+    let (sc, err) = call(c, name, args.clone());
+    assert!(!err, "{name} {args} failed: {sc}");
+    sc
+}
+
+/// One find query (find takes only `queries`): that query's result.
+fn find(c: &Core<MemStore>, q: Value) -> Value {
+    let r = ok(c, "find", json!({"queries": [q]}));
+    let one = r["results"][0].clone();
+    assert!(one.get("error").is_none(), "{q}: {one}");
+    one
+}
+
+fn plan_apply(c: &Core<MemStore>, ops: Value, key: &str) -> Value {
+    let p = ok(c, "plan", json!({"ops": ops}));
+    ok(
+        c,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": key}),
+    )
+}
+
+#[test]
+fn capture_in_one_apply_call_returns_the_new_ids() {
+    let c = core();
+    let ops: Vec<Value> = (0..200)
+        .map(|i| json!({"op":"capture","subject":format!("pasted idea {i}")}))
+        .collect();
+    let r = ok(
+        &c,
+        "apply",
+        json!({"ops": ops, "idempotency_key": "k-paste-0001"}),
+    );
+    let ids = r["data"]["created_ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 200);
+    assert_eq!(ids[0], json!("FT-1"));
+    assert_eq!(ids[199], json!("FT-200"));
+    // a retry with the same key writes nothing new
+    let (again, err) = call(
+        &c,
+        "apply",
+        json!({"ops": ops, "idempotency_key": "k-paste-0001"}),
+    );
+    assert!(!err, "{again}");
+    let n = find(&c, json!({"kinds":["idea"],"count_only":true}));
+    assert_eq!(n["counts"]["total"], json!(200));
+    // not merge-safe: refused, naming the op
+    let (r, err) = call(
+        &c,
+        "apply",
+        json!({"ops":[{"op":"close","id":"FT-1","expected_version":"v:1"}],"idempotency_key":"k-paste-0002"}),
+    );
+    assert!(err);
+    assert_eq!(r["error"]["code"], json!("not_supported"));
+    assert_eq!(r["error"]["problems"][0]["path"], json!("/ops/0/op"));
+    // plan_id and ops together, or neither, are refused
+    let (_, err) = call(
+        &c,
+        "apply",
+        json!({"plan_id":"pl-1","ops":[{"op":"capture","subject":"x"}],"idempotency_key":"k-paste-0003"}),
+    );
+    assert!(err);
+    let (_, err) = call(&c, "apply", json!({"idempotency_key":"k-paste-0004"}));
+    assert!(err);
+}
+
+#[test]
+fn registries_computed_fields_and_brief() {
+    let c = core();
+    plan_apply(
+        &c,
+        json!([
+            {"op":"create","kind":"task","as":"$a","fields":{"subject":"wire the shed","status":"todo","tags":["solar"]}},
+            {"op":"ask","fields":{"subject":"which breaker?","choices":["20A","30A"]}},
+            {"op":"create","kind":"bug","as":"$b","fields":{"subject":"gauge reads zero","status":"confirmed","priority":"urgent"}},
+            {"op":"link","from":"$b","type":"blocks","to":"$a"}
+        ]),
+        "k-setup-0001",
+    );
+    // registries through get, beside @system
+    let g = ok(&c, "get", json!({"ids":["@kinds","@categories","@tags"]}));
+    let items = g["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{g}");
+    assert_eq!(items[0]["fields"]["kinds"].as_array().unwrap().len(), 11);
+    assert_eq!(items[1]["fields"]["default"], json!("unsorted"));
+    assert_eq!(items[2]["fields"]["tags"][0], json!(["solar", 1]));
+    // computed fields filter, show and order
+    let f = find(
+        &c,
+        json!({"filter":{"lane":"needs_flynn"},"fields":["subject","lane"]}),
+    );
+    assert_eq!(f["counts"]["total"], json!(1));
+    assert_eq!(f["rows"][0]["lane"], json!("needs_flynn"));
+    let f = find(
+        &c,
+        json!({"order":"-urgency","fields":["subject","urgency","ready"]}),
+    );
+    assert_eq!(f["rows"][0]["id"], json!("FT-3"), "{f}");
+    assert_eq!(f["rows"][0]["ready"], json!(true));
+    let f = find(&c, json!({"order":"urgency","fields":["urgency"]}));
+    assert_eq!(f["rows"][2]["id"], json!("FT-3"), "{f}");
+    let f = find(&c, json!({"filter":{"ready":true},"count_only":true}));
+    assert_eq!(f["counts"]["total"], json!(1));
+    // get work shows the computed fields
+    let g = ok(&c, "get", json!({"ids":["FT-1"],"view":"work"}));
+    assert_eq!(g["items"][0]["computed"]["lane"], json!("blocked_waiting"));
+    // the brief carries the ticket sections, and ranks next by urgency
+    let b = ok(&c, "brief", json!({}));
+    assert_eq!(b["needs_flynn_total"], json!(1));
+    assert_eq!(b["unsorted"], json!(3));
+    assert_eq!(b["next"][0]["id"], json!("FT-3"));
+    assert!(b["model"].as_str().unwrap().contains("tickets/1"));
+}
+
+#[test]
+fn categories_stay_out_of_plain_finds() {
+    let c = core();
+    // an agent may not add an area: CLU TK-010
+    let p = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"add_category","code":"home","label":"Home"}]}),
+    );
+    assert!(p.1);
+    assert_eq!(p.0["error"]["code"], json!("not_permitted"), "{}", p.0);
+    plan_apply(
+        &c,
+        json!([{"op":"capture","subject":"an idea"}]),
+        "k-cat-0001",
+    );
+    let f = find(&c, json!({"count_only":true}));
+    assert_eq!(f["counts"]["total"], json!(1));
+}
