@@ -58,6 +58,7 @@ fn core() -> Core<MemStore> {
         Arc::new(tron),
         Config {
             read_only: false,
+            human: false,
             default_actor: None,
             time_zone: flynnos_platform::HomeZone::default(),
         },
@@ -338,6 +339,7 @@ fn the_core_takes_activity_settings() {
         tron,
         Config {
             read_only: false,
+            human: false,
             default_actor: None,
             time_zone: flynnos_platform::HomeZone::default(),
         },

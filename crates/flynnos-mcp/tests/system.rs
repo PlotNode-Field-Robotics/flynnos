@@ -33,6 +33,7 @@ fn core(read_only: bool, now: Arc<AtomicU64>) -> Core<MemStore> {
         Arc::new(tron),
         Config {
             read_only,
+            human: false,
             default_actor: None,
             time_zone: HomeZone::default(),
         },

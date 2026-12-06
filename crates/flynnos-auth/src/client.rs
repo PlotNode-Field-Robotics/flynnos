@@ -54,6 +54,16 @@ pub fn remote_agent(agent: &str, label: &str) -> String {
     }
 }
 
+/// The name the owner's own writes carry when they come through a trusted app
+/// (`flynnos-mcp --human flynn`). Reserved: no agent, local or remote, may
+/// use it, in any case.
+pub const HUMAN_NAME: &str = "flynn";
+
+/// Is this the reserved name of the owner as a person?
+pub fn is_human_name(s: &str) -> bool {
+    s.eq_ignore_ascii_case(HUMAN_NAME)
+}
+
 /// Is this a reserved remote agent name (refused for local clients)?
 pub fn is_remote_name(s: &str) -> bool {
     // any case, and the look-alike separators `_` and `.`
@@ -131,6 +141,7 @@ impl ClientConfig {
             || self.agent.len() > MAX_CLIENT_AGENT
             || self.agent.contains('.')
             || is_remote_name(&self.agent)
+            || is_human_name(&self.agent)
         {
             return Err(format!(
                 "client {id}: agent {:?} must be 1 to {MAX_CLIENT_AGENT} letters, digits, '_' or '-' (no '.'), not starting with remote",

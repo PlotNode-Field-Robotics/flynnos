@@ -65,6 +65,7 @@ fn t(read_only: bool) -> T {
         Arc::new(tron),
         Config {
             read_only,
+            human: false,
             default_actor: None,
             time_zone: flynnos_platform::HomeZone::default(),
         },

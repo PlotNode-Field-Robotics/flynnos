@@ -23,6 +23,11 @@ pub struct Config {
     pub read_only: bool,
     /// Used when the transport gives no identity (stdio: from flags or env).
     pub default_actor: Option<Actor>,
+    /// The default actor is the owner as a person ([`flynnos_auth::client::HUMAN_NAME`]):
+    /// its writes carry role `human`. Set only by the server's own
+    /// configuration (the forced command's `--human`, or the hub hello of
+    /// that client), never from a request, so no caller can claim it.
+    pub human: bool,
     /// How times shown to people are rendered (F-013). Stored instants stay
     /// UTC; every `t` stays UTC milliseconds and a `t_local` beside it carries
     /// the home-zone text.

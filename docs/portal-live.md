@@ -130,21 +130,34 @@ lanes, edit, move, comment, bulk, capture) on live data. It has an ssh link of
 its own, separate from the polling worker, and writes through `plan`/`apply`,
 `comment`, the inline `capture` and `mark_seen` applies, and `release`.
 
-- **Who a write is by.** MCP has no way to attribute a write to the human
-  owner: every write is stamped with the key's agent name (`portal`) and the
-  role `agent`. The owner role needs an owner proof (Touch ID, F-025), which is
-  never carried over MCP (F-015). So the view runs with `is_owner() = false`:
-  answering a question and releasing a claim without its token are disabled;
-  everything else writes, as `portal`.
+- **Who a write is by.** PORTAL is Flynn at the Mac (F-032). The key's forced
+  command says `--human flynn`, so every write is stamped `flynn` with the role
+  `human` and shown as "Flynn (via Mac app)". The ledger tells it from every
+  agent, and it is never the owner: TRON gives the owner role only after an
+  owner proof (Touch ID, F-025), which is never carried over MCP (F-015); the
+  `human` role is gated exactly like an agent. So create, edit, close,
+  comment, capture, lanes and bulk write with no Touch ID, and the view runs
+  with `is_owner() = false`: answering a question, closing an unanswered one
+  and releasing someone else's claim stay disabled. (Unlocking them takes one
+  owner proof per PORTAL session; that is a later step.) An older key that
+  still says `--agent portal` keeps writing as that agent.
+- **Only the forced command sets it.** An agent's key has its own forced
+  command with `--agent NAME` and cannot add flags. The name `flynn` is
+  reserved: `--agent flynn`, an HTTP `x-flynnos-agent: flynn` header, a hub
+  hello naming `flynn` without `human`, and a remote client called `flynn` are
+  all refused, and `--human` cannot be combined with `--agent`, `--http` or
+  `--hub`. One limit: the shared ledger service trusts its socket (same user,
+  mode 0600) for who a client is, as it does for agent names; code already
+  running as that user could claim `human`, but never owner.
 - **Read-only key.** If the key's forced command says `--read-only true`, the
   server refuses every write as `read_only`. The view then shows a
   `READ-ONLY` banner in its status line instead of failing silently, and stops
   sending `mark_seen`.
 - **To let PORTAL write**, change only the forced command of PORTAL's key on
-  ARCADE (the key, the agent name and `restrict` stay):
+  ARCADE (the key and `restrict` stay; `--agent portal` becomes `--human flynn`):
 
   ```
-  restrict,command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent portal --read-only false" ssh-ed25519 AAAA... portal
+  restrict,command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --human flynn --session mac-app --read-only false" ssh-ed25519 AAAA... portal
   ```
 
   The same key is used for the polling worker, which only reads.
