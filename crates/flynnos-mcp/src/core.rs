@@ -185,8 +185,8 @@ where
         }
         match name {
             "brief" => self.brief(&args),
-            "find" => self.find(&args),
-            "get" => self.get(&args),
+            "find" => self.with_seen(self.find(&args), &args, who, false),
+            "get" => self.with_seen(self.get(&args), &args, who, true),
             "history" => self.history(&args),
             "plan" => self.plan(&args, who),
             "apply" => self.apply(&args, who),

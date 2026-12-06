@@ -18,6 +18,7 @@ pub mod core;
 pub mod logs;
 pub mod reads;
 pub mod result;
+pub mod seen;
 pub mod server;
 pub mod tools;
 pub mod validate;

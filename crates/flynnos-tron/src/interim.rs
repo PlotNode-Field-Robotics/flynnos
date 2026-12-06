@@ -50,7 +50,21 @@ pub(crate) struct PlanRec {
     reasons: BTreeMap<usize, String>,
     /// op index -> the plugin op it was written as
     plugin_ops: BTreeMap<usize, String>,
+    /// the receipts this plan undoes (`undo` ops), for its engine record
+    undoes: Vec<u64>,
     expires_ms: i64,
+}
+
+/// A request after caps, plugin ops and undo expansion.
+struct Expanded {
+    /// the core ops the planner sees
+    ops: Value,
+    reasons: ByOp,
+    plugin_ops: ByOp,
+    /// when an `undo` expanded into several ops: where each planner op sat
+    /// in the request
+    paths: Option<Vec<String>>,
+    undos: Vec<crate::undo::Expansion>,
 }
 
 pub(crate) enum KeyState {
@@ -491,13 +505,28 @@ where
         ops: &Value,
         presented: Option<Presented>,
     ) -> Result<PlanOut, Refused> {
-        let (expanded, reasons, plugin_ops) = self.expand(who, ops)?;
-        let mut planned = self.reader.plan_as(
-            &who.actor(),
-            who.role() == Role::Owner,
-            presented.as_ref(),
-            &expanded,
-        )?;
+        let Expanded {
+            ops: expanded,
+            reasons,
+            plugin_ops,
+            paths,
+            undos,
+        } = self.expand(who, ops)?;
+        let mut planned = self
+            .reader
+            .plan_as(
+                &who.actor(),
+                who.role() == Role::Owner,
+                presented.as_ref(),
+                &expanded,
+            )
+            .map_err(|r| match &paths {
+                Some(m) => crate::undo::remap_refused(r, m),
+                None => r,
+            })?;
+        if let Some(m) = &paths {
+            crate::undo::remap_planned(&mut planned, m, &undos);
+        }
         self.judge_plan(who, &mut planned, &reasons)?;
         let now = self.reader.now_ms();
         let mut im = self.im();
@@ -512,6 +541,7 @@ where
                 presented,
                 reasons,
                 plugin_ops,
+                undoes: undos.iter().map(|u| u.rc).collect(),
                 expires_ms: now + PLAN_TTL_MS,
             },
         );
@@ -551,6 +581,14 @@ where
                     .iter()
                     .map(|(i, o)| (i.to_string(), json!(o)))
                     .collect::<Map<_, _>>(),
+            );
+        }
+        if !rec.undoes.is_empty() {
+            blob["undoes"] = json!(
+                rec.undoes
+                    .iter()
+                    .map(|n| format!("rc-{n}"))
+                    .collect::<Vec<_>>()
             );
         }
         if !rec.reasons.is_empty() {
@@ -625,16 +663,26 @@ where
     /// Caps and plugin ops, op by op, before the planner sees the batch.
     /// Returns the batch with plugin ops replaced by their core ops and
     /// `reason`s taken off.
-    fn expand(&self, who: &Principal, ops: &Value) -> Result<(Value, ByOp, ByOp), Refused> {
+    fn expand(&self, who: &Principal, ops: &Value) -> Result<Expanded, Refused> {
         let mut reasons = BTreeMap::new();
         let mut plugin_ops = BTreeMap::new();
         let Some(list) = ops.as_array() else {
             // the planner says what is wrong with it
-            return Ok((ops.clone(), reasons, plugin_ops));
+            return Ok(Expanded {
+                ops: ops.clone(),
+                reasons,
+                plugin_ops,
+                paths: None,
+                undos: Vec::new(),
+            });
         };
         let schema = &**self.plugins.schema();
         let mut problems = Vec::new();
+        let mut conflicts = Vec::new();
         let mut out = Vec::with_capacity(list.len());
+        // where each op of `out` sat in the request
+        let mut paths: Vec<String> = Vec::with_capacity(list.len());
+        let mut undos = Vec::new();
         for (i, op) in list.iter().enumerate() {
             let path = format!("/ops/{i}");
             let mut op = op.clone();
@@ -657,6 +705,27 @@ where
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            if name == "undo" {
+                // the receipt's inverse ops, read under the store's lock
+                let x = self
+                    .reader
+                    .read(|v, now| crate::undo::expand(v, now, who, &op, &path));
+                match x {
+                    Ok(x) => {
+                        for (k, o) in x.ops.iter().enumerate() {
+                            out.push(o.clone());
+                            paths.push(format!("{path}/undo/{k}"));
+                        }
+                        undos.push(x);
+                    }
+                    Err(r) => {
+                        problems.extend(r.problems);
+                        conflicts.extend(r.conflicts);
+                    }
+                }
+                continue;
+            }
+            paths.push(path.clone());
             if !self.plugins.is_op(&name) {
                 // the core `answer` is the owner's (tickets spec §8.2: the
                 // owner's words, verbatim); the role is TRON's, never the
@@ -690,11 +759,20 @@ where
             }
         }
         if problems.is_empty() {
-            Ok((Value::Array(out), reasons, plugin_ops))
+            Ok(Expanded {
+                ops: Value::Array(out),
+                reasons,
+                plugin_ops,
+                paths: (!undos.is_empty()).then_some(paths),
+                undos,
+            })
         } else {
+            let lead = (!conflicts.is_empty() && problems.iter().all(|p| p.code == "conflict"))
+                .then_some("conflict");
             Err(Refused {
                 problems,
-                ..Default::default()
+                conflicts,
+                lead,
             })
         }
     }

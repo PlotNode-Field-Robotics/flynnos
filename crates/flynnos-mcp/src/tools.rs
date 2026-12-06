@@ -65,7 +65,8 @@ fn find_query_props() -> Value {
         "order":{"type":"string","enum":["id","-id","updated","-updated"]},
         "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Rows per page."},
         "cursor":{"type":"string","description":"next_cursor from the last page."},
-        "count_only":{"type":"boolean"}
+        "count_only":{"type":"boolean"},
+        "seen":{"type":"boolean"}
     })
 }
 
@@ -113,6 +114,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "view":{"type":"string","enum":["summary","work","full","history"]},
                 "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Limit the fields object to these names."},
+                "seen":{"type":"boolean","description":"Add your seen marker: seen, unseen, changed_since_seen."},
                 "max_bytes": max_bytes(),
                 "cost_hint":{"type":"boolean"}
             }), vec!["ids"]),
@@ -134,7 +136,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "plan",
             title: "Plan a batch of changes (preview, nothing is written)",
-            description: "INTERIM until the shared write engine lands. Answers 'what happens if I do this' for an ordered batch of up to 200 ops, with nothing written; many edits, closes and tags are one plan and one apply, all or nothing. ops: create, update (set kind to change kind), move, link, unlink, close, reopen, void, tag, untag, for_each. Instead of id, an op may take targets {\"FT-12\":\"v:3\"} or where {...} (\"all\":true selects everything; over 200 is too_many). Items made in the batch get handles ($e1) usable later in it; for_each repeats a template per value ({i}, {value}, {prev}). Every problem comes back at once with its location. A good plan returns plan_id (single use, yours only, expires) and the exact apply call. Example: {\"ops\":[{\"op\":\"create\",\"kind\":\"epic\",\"as\":\"$e\",\"fields\":{\"title\":\"Ship\"}},{\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{\"status\":\"doing\"}},{\"op\":\"close\",\"id\":\"FT-7\",\"expected_version\":\"v:3\",\"resolution\":\"done\"}]}. Updates, moves, closes and unlinks need expected_version from a read; tag, untag and link do not. Read-only (writes nothing).".into(),
+            description: "INTERIM until the shared write engine lands. Answers 'what happens if I do this' for an ordered batch of up to 200 ops, with nothing written; many edits, closes and tags are one plan and one apply, all or nothing. ops: create, update (set kind to change kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo ({\"op\":\"undo\",\"receipt\":\"rc-12\"}, within 15 min). Instead of id, an op may take targets {\"FT-12\":\"v:3\"} or where {...} (\"all\":true selects everything; over 200 is too_many). Items made in the batch get handles ($e1) usable later in it; for_each repeats a template per value ({i}, {value}, {prev}). Every problem comes back at once with its location. A good plan returns plan_id (single use, yours only, expires) and the exact apply call. Example: {\"ops\":[{\"op\":\"create\",\"kind\":\"epic\",\"as\":\"$e\",\"fields\":{\"title\":\"Ship\"}},{\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{\"status\":\"doing\"}},{\"op\":\"close\",\"id\":\"FT-7\",\"expected_version\":\"v:3\",\"resolution\":\"done\"}]}. Updates, moves, closes and unlinks need expected_version from a read; tag, untag and link do not. Read-only (writes nothing).".into(),
             schema: obj(json!({
                 "ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},
                 "claim":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}},"description":"A claim you hold, when the items are claimed."}

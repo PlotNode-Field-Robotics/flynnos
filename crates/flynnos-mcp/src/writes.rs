@@ -873,7 +873,7 @@ where
                 }
                 write_done(
                     mws,
-                    json!({"created": created, "created_ids": ids_created, "touched": items, "ledger": Self::ledger(&c), "undo": null, "warnings": done.warnings,
+                    json!({"created": created, "created_ids": ids_created, "touched": items, "ledger": Self::ledger(&c), "undo": {"op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}, "warnings": done.warnings,
                         "replanned": c.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>()}),
                     &format!(
                         "Applied: {} operation(s), {} item(s) written{}.\nSend the call again only with the same idempotency_key {key:?}.",

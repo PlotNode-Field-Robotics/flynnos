@@ -1,0 +1,360 @@
+//! TRON's settings namespace, and its first setting: the per-user seen
+//! marker (tickets spec §11.4, F-021 #1, #114).
+//!
+//! **Where it is stored.** A setting is a TRON-written, journal-only DISC
+//! batch: no item record, only the engine record
+//! `{"settings":1,"ns":"seen","user":"<agent>","marks":[["FT-3",5],...]}`
+//! and the seal. So:
+//! - it is still single-writer: only TRON appends it, under the store's one
+//!   lock, like every other write;
+//! - it is not in any ticket: writing it never bumps an item's version,
+//!   never appears in an item's `history`, and never conflicts with anything;
+//! - it survives a restart: TRON folds the namespace from the ledger when it
+//!   opens ([`Settings::rebuild`]).
+//!
+//! The marks of one user merge by maximum: a mark only ever moves a
+//! marker forward, so two clients (or a stale one) marking in any order end
+//! at the same marker. That is what makes `mark_seen` merge-safe; it takes no
+//! version and no idempotency key, and a mark that moves nothing writes
+//! nothing.
+//!
+//! Saved views (`VW-n`, spec §8.5) are meant to live in the same namespace
+//! (`ns:"views"`) when they are built.
+
+use crate::Tron;
+use crate::principal::Principal;
+use flynnos_items::ids::display;
+use flynnos_items::model::{JournalRec, View};
+use flynnos_items::store::{Failure, ItemReader};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// The namespace of the seen markers.
+pub const SEEN_NS: &str = "seen";
+
+/// The most items one `mark_seen` call may name.
+pub const MAX_SEEN_MARKS: usize = 1000;
+
+/// The settings TRON keeps, folded from the ledger.
+#[derive(Default)]
+pub(crate) struct Settings {
+    /// user (agent name) -> item -> the last version that user saw
+    seen: BTreeMap<String, BTreeMap<u64, u32>>,
+}
+
+impl Settings {
+    pub(crate) fn rebuild<S: disc::Store>(store: &ItemReader<S>) -> Self
+    where
+        S::Error: std::fmt::Debug,
+    {
+        let mut s = Settings::default();
+        let schema = store.schema().clone();
+        store.read(|v, _| {
+            for j in v.journal.values() {
+                s.absorb(&*schema, j);
+            }
+        });
+        s
+    }
+
+    fn absorb(&mut self, schema: &dyn flynnos_items::Schema, j: &JournalRec) {
+        let b = &j.blob;
+        if b.get("settings").and_then(Value::as_u64) != Some(1)
+            || b.get("ns").and_then(Value::as_str) != Some(SEEN_NS)
+        {
+            return;
+        }
+        let Some(user) = b.get("user").and_then(Value::as_str) else {
+            return;
+        };
+        let mut marks = Vec::new();
+        for m in b
+            .get("marks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(id), Some(ver)) = (
+                m.get(0)
+                    .and_then(Value::as_str)
+                    .and_then(|s| flynnos_items::plan::parse_id(schema, s).ok()),
+                m.get(1)
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok()),
+            ) else {
+                continue;
+            };
+            marks.push((id, ver));
+        }
+        self.merge(user, &marks);
+    }
+
+    fn merge(&mut self, user: &str, marks: &[(u64, u32)]) {
+        let m = self.seen.entry(user.to_owned()).or_default();
+        for (id, ver) in marks {
+            let e = m.entry(*id).or_insert(0);
+            *e = (*e).max(*ver);
+        }
+    }
+}
+
+/// What one `mark_seen` did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeenOut {
+    /// item -> the user's marker after the call (moved or not)
+    pub marks: BTreeMap<u64, u32>,
+    /// how many markers moved forward
+    pub moved: usize,
+    /// the write's journal number, `None` when nothing moved (nothing written)
+    pub receipt: Option<u64>,
+}
+
+/// One change after a user's marker (one history entry of the item).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeenChange {
+    /// the item version this change made
+    pub version: u32,
+    /// its write (`rc-N`)
+    pub rc: u64,
+    pub agent: String,
+    pub session: String,
+    /// the role TRON stamped on the write, when it did
+    pub role: Option<String>,
+    pub t: i64,
+    /// the op (`update`, `close`, ...)
+    pub op: &'static str,
+    /// what it changed (history pointers such as `/fields/status`)
+    pub fields: Vec<String>,
+    /// the reasons the write's ops gave (F-015 #5)
+    pub reasons: Vec<String>,
+    /// written by the same user the marker is for
+    pub mine: bool,
+}
+
+/// One item as one user last saw it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeenRow {
+    pub id: u64,
+    /// its version now
+    pub version: u32,
+    /// the user's marker, `None` if the user never marked it
+    pub seen: Option<u32>,
+    /// someone else changed it after the marker, or it was never marked
+    pub unseen: bool,
+    /// the changes after the marker, oldest first (empty with no marker)
+    pub changes: Vec<SeenChange>,
+}
+
+impl SeenRow {
+    /// The fields changed since the marker (union, sorted).
+    pub fn fields(&self) -> Vec<String> {
+        let mut f: Vec<String> = self
+            .changes
+            .iter()
+            .flat_map(|c| c.fields.iter().cloned())
+            .collect();
+        f.sort();
+        f.dedup();
+        f
+    }
+}
+
+fn seen_row(view: &View, user: &str, id: u64, seen: Option<u32>) -> Option<SeenRow> {
+    let it = view.items.get(&id)?;
+    let mut changes = Vec::new();
+    if let Some(m) = seen {
+        for h in it.history.iter().filter(|h| h.version > m) {
+            let j = view.journal.get(&h.meta.rc);
+            let mut reasons: Vec<String> = j
+                .and_then(|j| j.blob.get("reasons"))
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.values()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            reasons.dedup();
+            changes.push(SeenChange {
+                version: h.version,
+                rc: h.meta.rc,
+                agent: h.meta.agent.clone(),
+                session: h.meta.session.clone(),
+                role: j
+                    .and_then(|j| j.blob.get("role"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                t: h.meta.t,
+                op: h.ev.name(),
+                fields: h.ev.changed(),
+                reasons,
+                mine: h.meta.agent == user,
+            });
+        }
+    }
+    let unseen = match seen {
+        None => true,
+        Some(_) => changes.iter().any(|c| !c.mine),
+    };
+    Some(SeenRow {
+        id,
+        version: it.version,
+        seen,
+        unseen,
+        changes,
+    })
+}
+
+impl<S: disc::Store> Tron<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    fn settings(&self) -> std::sync::MutexGuard<'_, Settings> {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mark items seen by `who` (per user: the principal's agent name). Each
+    /// mark is `(item, version)`; `None` marks the item's current version. A
+    /// marker only moves forward (merge by maximum); marks that move nothing
+    /// write nothing. One journal-only batch, never an item record.
+    pub fn mark_seen(
+        &self,
+        who: &Principal,
+        marks: &[(u64, Option<u32>)],
+    ) -> Result<SeenOut, Failure> {
+        if marks.is_empty() || marks.len() > MAX_SEEN_MARKS {
+            return Err(Failure {
+                code: if marks.is_empty() {
+                    "invalid_argument"
+                } else {
+                    "too_many"
+                },
+                message: format!("mark 1 to {MAX_SEEN_MARKS} items at a time"),
+                ..Default::default()
+            });
+        }
+        let user = who.agent().to_owned();
+        // one mark_seen at a time, so the index and the ledger agree
+        let mut st = self.settings();
+        let mut problems = Vec::new();
+        let wanted: Vec<(u64, u32)> = self.reader.read(|v, _| {
+            let mut out = Vec::new();
+            for (i, (id, ver)) in marks.iter().enumerate() {
+                let at = format!("/marks/{i}");
+                match v.items.get(id).filter(|it| !it.voided) {
+                    None => problems.push(flynnos_items::schema::Problem::new(
+                        at,
+                        "not_found",
+                        format!("{} does not exist", display(*id)),
+                    )),
+                    Some(it) => match ver {
+                        Some(n) if *n == 0 || *n > it.version => {
+                            problems.push(flynnos_items::schema::Problem::new(
+                                at,
+                                "invalid_argument",
+                                format!(
+                                    "{} is at v:{}; v:{n} cannot have been seen",
+                                    display(*id),
+                                    it.version
+                                ),
+                            ))
+                        }
+                        Some(n) => out.push((*id, *n)),
+                        None => out.push((*id, it.version)),
+                    },
+                }
+            }
+            out
+        });
+        if !problems.is_empty() {
+            return Err(Failure {
+                code: problems[0].code,
+                message: format!("{} problem(s); nothing was marked", problems.len()),
+                problems,
+                ..Default::default()
+            });
+        }
+        let have = st.seen.get(&user);
+        let mut moving: BTreeMap<u64, u32> = BTreeMap::new();
+        for (id, ver) in &wanted {
+            let cur = have.and_then(|m| m.get(id)).copied().unwrap_or(0);
+            if *ver > cur {
+                let e = moving.entry(*id).or_insert(0);
+                *e = (*e).max(*ver);
+            }
+        }
+        let mut receipt = None;
+        if !moving.is_empty() {
+            let blob = json!({
+                "settings": 1,
+                "ns": SEEN_NS,
+                "user": user,
+                "marks": moving.iter().map(|(id, v)| json!([display(*id), v])).collect::<Vec<_>>(),
+            });
+            let c = self
+                .writer
+                .journal_only(&who.actor(), &self.stamp(who), blob)?;
+            receipt = Some(c.no);
+            let list: Vec<(u64, u32)> = moving.iter().map(|(a, b)| (*a, *b)).collect();
+            st.merge(&user, &list);
+        }
+        let now = st.seen.get(&user);
+        Ok(SeenOut {
+            marks: wanted
+                .iter()
+                .map(|(id, _)| (*id, now.and_then(|m| m.get(id)).copied().unwrap_or(0)))
+                .collect(),
+            moved: moving.len(),
+            receipt,
+        })
+    }
+
+    /// "Mark all seen": every item that is not voided, at its current
+    /// version, in one batch.
+    pub fn mark_all_seen(&self, who: &Principal) -> Result<SeenOut, Failure> {
+        let ids: Vec<(u64, Option<u32>)> = self.reader.read(|v, _| {
+            v.items
+                .values()
+                .filter(|i| !i.voided)
+                .map(|i| (i.id, None))
+                .collect()
+        });
+        if ids.is_empty() {
+            return Ok(SeenOut {
+                marks: BTreeMap::new(),
+                moved: 0,
+                receipt: None,
+            });
+        }
+        let mut out = SeenOut {
+            marks: BTreeMap::new(),
+            moved: 0,
+            receipt: None,
+        };
+        for chunk in ids.chunks(MAX_SEEN_MARKS) {
+            let o = self.mark_seen(who, chunk)?;
+            out.marks.extend(o.marks);
+            out.moved += o.moved;
+            out.receipt = o.receipt.or(out.receipt);
+        }
+        Ok(out)
+    }
+
+    /// `user`'s seen markers (item -> version).
+    pub fn seen(&self, user: &str) -> BTreeMap<u64, u32> {
+        self.settings().seen.get(user).cloned().unwrap_or_default()
+    }
+
+    /// The "since you last looked" rows for `user` over `ids` (ids that do
+    /// not exist are skipped): each item's marker, whether it is unseen, and
+    /// the changes after the marker with who made them and why.
+    pub fn since_seen(&self, user: &str, ids: &[u64]) -> Vec<SeenRow> {
+        let marks = self.seen(user);
+        self.reader.read(|v, _| {
+            ids.iter()
+                .filter_map(|id| seen_row(v, user, *id, marks.get(id).copied()))
+                .collect()
+        })
+    }
+}
