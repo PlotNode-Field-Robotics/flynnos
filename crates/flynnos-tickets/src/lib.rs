@@ -1,0 +1,626 @@
+//! FlynnOS tickets (WP-4, tickets-spec §4, §11; F-004 to F-012, F-021 to
+//! F-023).
+//!
+//! The plugin registers with TRON like any other ([`plugin`]):
+//! - **kinds**: eleven ticket kinds numbered `FT-n` (one counter), each with
+//!   its own statuses mapped onto the shared groups ([`kinds`]); plus the
+//!   `category` record (`CAT-n`) behind the `@categories` registry;
+//! - **rules**: CLU rules `TK-n` ([`rules`]): status group matches open or
+//!   closed, waiting needs `waiting_on`, category exists, top-level
+//!   categories are the owner's, a question's answer is the owner's;
+//! - **ops**: `add_category`, `archive_category`, `merge_tags` ([`ops`]),
+//!   each turned into a core op;
+//! - **reads**: computed fields ([`computed`]: `group`, `lane`, `ready`,
+//!   `overdue`, `due_soon`, `urgency`), registries `@kinds`, `@categories`,
+//!   `@tags`, and brief sections.
+//!
+//! The plugin never writes: every change is a plan TRON checks and commits.
+#![forbid(unsafe_code)]
+
+pub mod computed;
+pub mod kinds;
+pub mod ops;
+pub mod rules;
+
+use computed::{DayFn, Weights};
+use flynnos_items::ids::display;
+use flynnos_items::model::{ItemState, View};
+use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
+use kinds::{CATEGORY_KIND, CATEGORY_PREFIX, Group, IDEA, UNSORTED};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// The tickets model as the item store sees it.
+pub struct TicketSchema {
+    kinds: Vec<KindSpec>,
+    day: DayFn,
+    weights: Weights,
+}
+
+impl Default for TicketSchema {
+    fn default() -> Self {
+        TicketSchema::new(computed::utc_day())
+    }
+}
+
+impl TicketSchema {
+    /// The model, with today's home date worked out by `day` (F-013).
+    pub fn new(day: DayFn) -> Self {
+        TicketSchema {
+            kinds: kinds::kind_specs(),
+            day,
+            weights: Weights::default(),
+        }
+    }
+
+    /// The same model with other urgency weights.
+    pub fn with_weights(mut self, w: Weights) -> Self {
+        self.weights = w;
+        self
+    }
+
+    fn tickets(view: &View) -> impl Iterator<Item = &ItemState> {
+        view.items
+            .values()
+            .filter(|i| !i.voided && kinds::is_ticket(&i.kind))
+    }
+
+    fn categories(view: &View) -> Vec<&ItemState> {
+        let (Some(lo), Some(hi)) = (
+            flynnos_items::ids::make_id(CATEGORY_PREFIX, 1),
+            flynnos_items::ids::make_id(CATEGORY_PREFIX, flynnos_items::ids::MAX_NUM),
+        ) else {
+            return Vec::new();
+        };
+        view.items
+            .range(lo..=hi)
+            .map(|(_, c)| c)
+            .filter(|c| !c.voided)
+            .collect()
+    }
+}
+
+/// The tickets plugin, ready for `PluginsBuilder::add`.
+pub fn plugin(day: DayFn) -> flynnos_tron::Plugin {
+    flynnos_tron::Plugin {
+        schema: Arc::new(TicketSchema::new(day)),
+        ops: ops::specs(),
+        rules: rules::pack(),
+    }
+}
+
+/// The plugin set a service boots with by default: tickets.
+pub fn default_plugins(day: DayFn) -> Result<flynnos_tron::Plugins, String> {
+    let mut b = flynnos_tron::Plugins::builder();
+    b.add(plugin(day))?;
+    Ok(b.build())
+}
+
+fn s(it: &ItemState, f: &str) -> Option<String> {
+    it.fields.get(f).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn row(it: &ItemState) -> Value {
+    json!({"id": display(it.id), "kind": it.kind, "title": s(it, "subject")})
+}
+
+/// Edit distance (Levenshtein) of two short strings.
+fn edits(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let sub = prev[j] + usize::from(ca != cb);
+            cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// A tag without hyphens and a trailing `s`.
+fn stem(t: &str) -> String {
+    let x: String = t.chars().filter(|c| *c != '-').collect();
+    x.strip_suffix('s').map(str::to_owned).unwrap_or(x)
+}
+
+/// How alike two different tags are (§4.4): 0.95 when they match after
+/// dropping hyphens and a trailing `s`; else `1 - d/len` when within edit
+/// distance 2 and the distance is under half the longer tag; else none.
+pub fn tag_similarity(a: &str, b: &str) -> Option<f64> {
+    if a == b {
+        return None;
+    }
+    if stem(a) == stem(b) {
+        return Some(0.95);
+    }
+    let d = edits(a, b);
+    let n = a.chars().count().max(b.chars().count());
+    (d <= 2 && d * 2 < n).then(|| 1.0 - d as f64 / n as f64)
+}
+
+impl Schema for TicketSchema {
+    fn name(&self) -> &str {
+        "tickets/1"
+    }
+    fn kinds(&self) -> &[KindSpec] {
+        &self.kinds
+    }
+    /// The link types are the spec's standard table (`LinkTable::standard`).
+    fn link_types(&self) -> &[LinkType] {
+        &[]
+    }
+    fn summary_fields(&self) -> &[&str] {
+        &["subject", "status", "due"]
+    }
+    fn validate(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
+        let mut out = Vec::new();
+        if kind.name == CATEGORY_KIND {
+            if let Some(c) = fields.get("code").and_then(Value::as_str)
+                && !kinds::valid_code(c)
+            {
+                out.push(
+                    Problem::new(
+                        format!("{path}/code"),
+                        "invalid_argument",
+                        "a code is area or area.sub: lower-case letters, digits and hyphens",
+                    )
+                    .fix("\"home\" or \"home.solar\""),
+                );
+            }
+            return out;
+        }
+        if let Some(c) = fields.get("category").and_then(Value::as_str)
+            && c != UNSORTED
+            && !kinds::valid_code(c)
+        {
+            out.push(
+                Problem::new(
+                    format!("{path}/category"),
+                    "invalid_argument",
+                    format!("{c:?} is not a category code (area or area.sub)"),
+                )
+                .fix("see get @categories; unsorted is always allowed"),
+            );
+        }
+        if let Some(sub) = fields.get("subject").and_then(Value::as_str)
+            && sub.trim().is_empty()
+        {
+            out.push(Problem::new(
+                format!("{path}/subject"),
+                "invalid_argument",
+                "subject must not be blank",
+            ));
+        }
+        out
+    }
+    fn text_key(&self, kind: &KindSpec, fields: &FieldMap) -> Option<String> {
+        if kind.name == CATEGORY_KIND {
+            return None;
+        }
+        fields
+            .get("subject")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+    fn create_warnings(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Warning> {
+        let wants = matches!(kind.name.as_str(), "build" | "epic");
+        let has = fields
+            .get("acceptance")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if wants && !has {
+            return vec![Warning {
+                path: format!("{path}/acceptance"),
+                code: "missing_acceptance",
+                message: format!("this {} has no acceptance checklist yet", kind.name),
+                score: None,
+            }];
+        }
+        Vec::new()
+    }
+    fn create_defaults(&self, kind: &KindSpec) -> FieldMap {
+        let mut m = FieldMap::new();
+        if let Some(d) = kinds::def(&kind.name) {
+            m.insert("status".into(), json!(d.first()));
+            m.insert("category".into(), json!(UNSORTED));
+        }
+        m
+    }
+    /// A kind change keeps the status group: the new kind's first status in
+    /// the same group, else its first status (§2 "Kind change").
+    fn map_status(&self, from: &KindSpec, to: &KindSpec, status: &str) -> Option<String> {
+        let (f, t) = (kinds::def(&from.name)?, kinds::def(&to.name)?);
+        if t.group_of(status).is_some() && t.group_of(status) == f.group_of(status) {
+            return Some(status.to_owned());
+        }
+        let g = f.group_of(status);
+        Some(
+            g.and_then(|g| t.first_in(g))
+                .unwrap_or(t.first())
+                .to_owned(),
+        )
+    }
+    fn close_status(
+        &self,
+        kind: &KindSpec,
+        _fields: &FieldMap,
+        resolution: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Option<(String, String)>, Problem> {
+        let Some(d) = kinds::def(&kind.name) else {
+            return Ok(None);
+        };
+        let finished: Vec<&str> = d
+            .statuses
+            .iter()
+            .filter(|(_, g)| g.finished())
+            .map(|(s, _)| *s)
+            .collect();
+        let res_for = |g: Group, r: Option<&str>| -> Result<String, Problem> {
+            match (g, r) {
+                (Group::Done, None | Some("done")) => Ok("done".into()),
+                (Group::Canceled, None) => Ok(flynnos_tron::clu::CANCEL_RESOLUTION.into()),
+                (Group::Canceled, Some(r)) if r != "done" && kinds::RESOLUTIONS.contains(&r) => {
+                    Ok(r.into())
+                }
+                (g, Some(r)) => Err(Problem::new(
+                    "resolution",
+                    "invalid_argument",
+                    format!("resolution {r} does not fit a {} status", g.as_str()),
+                )
+                .fix(if g == Group::Done {
+                    "a done status takes resolution done".to_owned()
+                } else {
+                    "a canceled status takes wont_do, duplicate or obsolete".to_owned()
+                })),
+                _ => unreachable!("done and canceled only"),
+            }
+        };
+        // the status named, or one a resolution stands for
+        let named = status.or(resolution.filter(|r| finished.contains(r)));
+        if let Some(st) = named {
+            return match d.group_of(st) {
+                Some(g) if g.finished() => {
+                    let r = if status.is_some() { resolution } else { None };
+                    Ok(Some((st.to_owned(), res_for(g, r)?)))
+                }
+                _ => Err(Problem::new(
+                    if status.is_some() {
+                        "status"
+                    } else {
+                        "resolution"
+                    },
+                    "invalid_argument",
+                    format!("{st} is not a done or canceled status of a {}", d.name),
+                )
+                .fix(format!("close into one of: {}", finished.join(", ")))),
+            };
+        }
+        match resolution {
+            None | Some("done") => Ok(Some((
+                d.first_in(Group::Done).unwrap_or(d.first()).to_owned(),
+                "done".into(),
+            ))),
+            Some(r)
+                if kinds::RESOLUTIONS.contains(&r)
+                    || flynnos_tron::clu::CANCELED_RESOLUTIONS.contains(&r) =>
+            {
+                let r = if kinds::RESOLUTIONS.contains(&r) {
+                    r
+                } else {
+                    flynnos_tron::clu::CANCEL_RESOLUTION
+                };
+                Ok(Some((
+                    d.first_in(Group::Canceled).unwrap_or(d.first()).to_owned(),
+                    r.to_owned(),
+                )))
+            }
+            Some(r) => Err(Problem::new(
+                "resolution",
+                "invalid_argument",
+                format!(
+                    "{r:?} is not a resolution or a done/canceled status of a {}",
+                    d.name
+                ),
+            )
+            .fix(format!(
+                "resolution done, wont_do, duplicate or obsolete; or status one of {}",
+                finished.join(", ")
+            ))),
+        }
+    }
+    fn reopen_status(&self, kind: &KindSpec, _fields: &FieldMap) -> Option<String> {
+        kinds::def(&kind.name).map(|d| d.open_status().to_owned())
+    }
+    fn tag_warnings(&self, view: &View, added: &[String], path: &str) -> Vec<Warning> {
+        let mut have: BTreeMap<String, usize> = BTreeMap::new();
+        for it in Self::tickets(view) {
+            for t in it
+                .fields
+                .get("tags")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                *have.entry(t.to_owned()).or_default() += 1;
+            }
+        }
+        let mut out = Vec::new();
+        for t in added {
+            if have.contains_key(t) {
+                continue;
+            }
+            let best = have
+                .keys()
+                .filter_map(|e| tag_similarity(t, e).map(|s| (s, e)))
+                .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(a.1)));
+            if let Some((score, e)) = best {
+                out.push(Warning {
+                    path: path.to_owned(),
+                    code: "similar_tag",
+                    message: format!(
+                        "new tag {t} looks like the existing tag {e} ({} tickets); use {e}, or merge_tags later",
+                        have[e]
+                    ),
+                    score: Some(score),
+                });
+            }
+        }
+        out
+    }
+    fn computed_fields(&self) -> Vec<String> {
+        computed::NAMES.iter().map(|s| (*s).to_owned()).collect()
+    }
+    fn computed(&self, view: &View, it: &ItemState, now: i64) -> FieldMap {
+        if !kinds::is_ticket(&it.kind) {
+            return FieldMap::new();
+        }
+        computed::computed(view, it, now, &self.day, &self.weights)
+    }
+    fn listed(&self, kind: &str) -> bool {
+        kind != CATEGORY_KIND
+    }
+    fn registries(&self) -> Vec<String> {
+        vec!["@kinds".into(), "@categories".into(), "@tags".into()]
+    }
+    fn registry(&self, view: &View, _now: i64, name: &str) -> Option<Value> {
+        match name {
+            "@kinds" => {
+                let ks: Vec<Value> = kinds::KINDS
+                    .iter()
+                    .map(|d| {
+                        let spec = self.kind(d.name);
+                        let base = [
+                            "subject", "status", "category", "tags", "priority", "body",
+                            "origin_note", "start", "planned", "due", "waiting_on",
+                        ];
+                        let extra: Vec<&str> = spec
+                            .map(|k| {
+                                k.fields
+                                    .iter()
+                                    .map(|f| f.name.as_str())
+                                    .filter(|n| !base.contains(n))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut j = json!({"kind": d.name,
+                            "statuses": d.statuses.iter().map(|(s, g)| json!([s, g.as_str()])).collect::<Vec<_>>()});
+                        if !extra.is_empty() {
+                            j["fields"] = json!(extra);
+                        }
+                        if d.name == IDEA {
+                            j["note"] = json!("no children; capture with {\"op\":\"capture\",\"subject\":\"...\"}");
+                        }
+                        j
+                    })
+                    .collect();
+                Some(json!({
+                    "prefix": "FT",
+                    "groups": Group::ALL.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
+                    "base_fields": ["subject*", "status", "category", "tags", "priority", "body", "origin_note", "start", "planned", "due", "waiting_on"],
+                    "resolutions": kinds::RESOLUTIONS,
+                    "priorities": kinds::PRIORITIES,
+                    "computed": computed::NAMES,
+                    "lanes": computed::LANES,
+                    "kinds": ks
+                }))
+            }
+            "@categories" => {
+                let mut open: BTreeMap<String, usize> = BTreeMap::new();
+                for it in Self::tickets(view).filter(|i| i.closed.is_none()) {
+                    let c = s(it, "category").unwrap_or_else(|| UNSORTED.into());
+                    *open.entry(c).or_default() += 1;
+                }
+                let cats: Vec<Value> = Self::categories(view)
+                    .into_iter()
+                    .map(|c| {
+                        let code = s(c, "code").unwrap_or_default();
+                        let mut j = json!({"code": code, "label": s(c, "label"), "id": display(c.id), "open": open.get(&code).copied().unwrap_or(0)});
+                        if let Some(p) = kinds::parent_code(&code) {
+                            j["parent"] = json!(p);
+                        }
+                        let archived = |x: &ItemState| {
+                            x.fields.get("archived").and_then(Value::as_bool) == Some(true)
+                        };
+                        if archived(c) {
+                            j["archived"] = json!(true);
+                        } else if let Some(p) = kinds::parent_code(&code)
+                            && !Self::categories(view)
+                                .into_iter()
+                                .any(|a| s(a, "code").as_deref() == Some(p) && !archived(a))
+                        {
+                            // live under an archived (or missing) area: flagged
+                            j["area_archived"] = json!(true);
+                        }
+                        if !flynnos_tron::clu::set_by_owner(view, c.id, "code") {
+                            j["added_by"] = json!(c.created.agent);
+                        }
+                        j
+                    })
+                    .collect();
+                Some(json!({
+                    "default": UNSORTED,
+                    "unsorted_open": open.get(UNSORTED).copied().unwrap_or(0),
+                    "rules": "top level (area) is the owner's; agents may add area.sub with add_category",
+                    "categories": cats
+                }))
+            }
+            "@tags" => {
+                let mut have: BTreeMap<String, usize> = BTreeMap::new();
+                for it in Self::tickets(view) {
+                    for t in it
+                        .fields
+                        .get("tags")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
+                        *have.entry(t.to_owned()).or_default() += 1;
+                    }
+                }
+                let mut tags: Vec<(String, usize)> = have.into_iter().collect();
+                tags.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                Some(json!({
+                    "count": tags.len(),
+                    "tags": tags.into_iter().map(|(t, n)| json!([t, n])).collect::<Vec<_>>(),
+                    "merge": "{\"op\":\"merge_tags\",\"from\":[\"old\"],\"into\":\"new\"}"
+                }))
+            }
+            _ => None,
+        }
+    }
+    fn capture_kind(&self) -> Option<&str> {
+        Some(IDEA)
+    }
+    /// Questions (§8.2 `ask`/`answer`): the `question` kind, `asked` and
+    /// `answered`. F-025 (the answer is the owner's) is enforced by the
+    /// planner for this kind.
+    fn questions(&self) -> Option<flynnos_items::schema::Questions> {
+        Some(flynnos_items::schema::Questions {
+            kind: "question".into(),
+            asked: "asked".into(),
+            answered: "answered".into(),
+        })
+    }
+    /// The kind's first status in the waiting group (`waiting_parts` for
+    /// maintenance, `ordered` for a purchase).
+    fn waiting_status(&self, kind: &KindSpec) -> Option<String> {
+        kinds::def(&kind.name)?
+            .first_in(Group::Waiting)
+            .map(str::to_owned)
+    }
+    /// The kind's first status in the todo group, else its open status.
+    fn todo_status(&self, kind: &KindSpec) -> Option<String> {
+        let d = kinds::def(&kind.name)?;
+        Some(
+            d.first_in(Group::Todo)
+                .unwrap_or(d.open_status())
+                .to_owned(),
+        )
+    }
+    fn brief(&self, view: &View, now: i64, limit: usize, since: Option<u64>) -> FieldMap {
+        let mut needs = Vec::new();
+        let mut overdue = Vec::new();
+        let mut soon = Vec::new();
+        let mut ideas: Vec<&ItemState> = Vec::new();
+        let mut unsorted = 0usize;
+        for it in Self::tickets(view).filter(|i| i.closed.is_none()) {
+            let c = self.computed(view, it, now);
+            if c.get("lane").and_then(Value::as_str) == Some("needs_flynn") {
+                let mut r = row(it);
+                if it.kind == "question" {
+                    if let Some(ch) = it.fields.get("choices") {
+                        r["choices"] = ch.clone();
+                    }
+                    if let Some(rec) = it.fields.get("recommendation") {
+                        r["recommendation"] = rec.clone();
+                    }
+                }
+                needs.push(r);
+            }
+            if c.get("overdue") == Some(&json!(true)) {
+                let mut r = row(it);
+                r["due"] = json!(s(it, "due"));
+                overdue.push(r);
+            } else if c.get("due_soon") == Some(&json!(true)) {
+                let mut r = row(it);
+                r["due"] = json!(s(it, "due"));
+                soon.push(r);
+            }
+            if it.kind == IDEA && computed::status_of(it) == Some("new") {
+                ideas.push(it);
+            }
+            if s(it, "category").is_none_or(|c| c == UNSORTED) {
+                unsorted += 1;
+            }
+        }
+        ideas.sort_by_key(|i| std::cmp::Reverse(i.id));
+        let added: Vec<Value> = Self::categories(view)
+            .into_iter()
+            .filter(|c| !flynnos_tron::clu::set_by_owner(view, c.id, "code"))
+            // added after the brief's marker, when it has one
+            .filter(|c| since.is_none_or(|m| c.history.first().is_some_and(|h| h.seq > m)))
+            .take(limit)
+            .map(|c| json!({"code": s(c, "code"), "label": s(c, "label"), "by": c.created.agent}))
+            .collect();
+        let mut m = FieldMap::new();
+        m.insert("needs_flynn_total".into(), json!(needs.len()));
+        m.insert(
+            "needs_flynn".into(),
+            json!(needs.into_iter().take(limit).collect::<Vec<_>>()),
+        );
+        m.insert("overdue_total".into(), json!(overdue.len()));
+        m.insert(
+            "overdue".into(),
+            json!(overdue.into_iter().take(limit).collect::<Vec<_>>()),
+        );
+        m.insert("due_soon_total".into(), json!(soon.len()));
+        m.insert(
+            "due_soon".into(),
+            json!(soon.into_iter().take(limit).collect::<Vec<_>>()),
+        );
+        m.insert(
+            "new_ideas".into(),
+            json!({"count": ideas.len(), "newest": ideas.iter().take(3.min(limit)).map(|i| row(i)).collect::<Vec<_>>()}),
+        );
+        m.insert("unsorted".into(), json!(unsorted));
+        if !added.is_empty() {
+            m.insert("categories_added".into(), json!(added));
+        }
+        m
+    }
+    fn describe(&self) -> String {
+        let ks: Vec<&str> = kinds::KINDS.iter().map(|k| k.name).collect();
+        format!(
+            "Model {}. Tickets FT-N, kinds: {}. Fields: subject* (one line), status (per kind; get @kinds), category (get @categories; default unsorted), tags, priority none|low|normal|high|urgent, body, origin_note, start, planned, due (dates \"2026-12-08\"), waiting_on (needed while waiting; owner = needs Flynn); per-kind extras in @kinds. Computed: group, lane, ready, overdue, due_soon, urgency. close picks the kind's done status (or name one: status/resolution); reopen goes back to an open status. Capture ideas in one call: apply {{\"ops\":[{{\"op\":\"capture\",\"subject\":\"...\"}}]}}. Links: parent (create/move), blocks, relates, duplicates, sparked, about, references.",
+            self.name(),
+            ks.join(", ")
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn similar_tags() {
+        assert!(tag_similarity("tagx", "tags").is_some());
+        assert!(tag_similarity("solar-panel", "solar-panels").is_some());
+        assert!(tag_similarity("solarpanel", "solar-panel").is_some());
+        assert!(tag_similarity("ui", "ux").is_none());
+        assert!(tag_similarity("home", "vehicles").is_none());
+        assert!(tag_similarity("home", "home").is_none());
+    }
+
+    #[test]
+    fn describe_stays_small() {
+        let d = TicketSchema::default().describe();
+        assert!(d.len() < 1536, "describe is {} bytes", d.len());
+    }
+}

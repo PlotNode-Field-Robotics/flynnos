@@ -1,0 +1,378 @@
+//! The tickets plugin's CLU rules (`TK-n`). TRON runs them at plan time and
+//! again under the writer lock; a rule only ever says no, and only to a
+//! batch that makes a new violation (F-015 #7), so older records never
+//! block unrelated edits.
+
+use crate::computed::status_of;
+use crate::kinds::{self, CATEGORY_KIND, CATEGORY_PREFIX, Group, UNSORTED};
+use flynnos_items::model::ItemState;
+use flynnos_tron::clu::{
+    Change, Check, Hop, ItemId, Look, Mode, Role, Rule, RuleCode, RulePack, Watch, Witness,
+    prefix_of,
+};
+use serde_json::Value;
+
+/// Every ticket kind (not the category record).
+pub const TICKETS: &[&str] = &[
+    "idea",
+    "task",
+    "chore",
+    "errand",
+    "maintenance",
+    "purchase",
+    "build",
+    "bug",
+    "question",
+    "decision",
+    "epic",
+];
+
+const fn watch(kinds: &'static [&'static str], fields: &'static [&'static str]) -> Watch {
+    Watch {
+        kinds,
+        fields,
+        links: &[],
+        hop: Hop::None,
+    }
+}
+
+fn group(it: &ItemState) -> Option<Group> {
+    let d = kinds::def(&it.kind)?;
+    status_of(it).and_then(|s| d.group_of(s))
+}
+
+fn text<'a>(it: &'a ItemState, f: &str) -> Option<&'a str> {
+    it.fields.get(f).and_then(Value::as_str)
+}
+
+/// TK-001: a ticket is closed exactly when its status is in the done or
+/// canceled group. `close` and `reopen` move both together.
+pub const TK_001: Rule = Rule {
+    id: "TK-001",
+    rev: 1,
+    says: "A ticket's status is done or canceled exactly when the ticket is closed",
+    fix: "finish it with close (status picks the done or canceled status) and bring it back with reopen; update only moves between open statuses",
+    gem: "rules/TK-001",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(TICKETS, &["status", "closed", "kind"]),
+    check: Check::State(status_matches_closed),
+};
+
+fn status_matches_closed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    if it.voided {
+        return None;
+    }
+    let finished = group(it)?.finished();
+    (finished != it.closed.is_some()).then(|| Witness::at("status"))
+}
+
+/// TK-002: a waiting ticket says what it waits on (§4.1).
+pub const TK_002: Rule = Rule {
+    id: "TK-002",
+    rev: 1,
+    says: "A ticket in a waiting status needs waiting_on",
+    fix: "set waiting_on: owner, part, weather, agent:<name> or a short note",
+    gem: "rules/TK-002",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(TICKETS, &["status", "waiting_on", "kind"]),
+    check: Check::State(waiting_needs_waiting_on),
+};
+
+fn waiting_needs_waiting_on(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    if it.voided || it.closed.is_some() || group(it)? != Group::Waiting {
+        return None;
+    }
+    // an asked question waits on the owner by what it is (§11.1)
+    if it.kind == "question" && status_of(it) == Some("asked") {
+        return None;
+    }
+    text(it, "waiting_on")
+        .is_none_or(|w| w.trim().is_empty())
+        .then(|| Witness::at("waiting_on"))
+}
+
+/// TK-003: maintenance is about an asset (§4.2). Shadow (a warning) until
+/// the assets plugin registers `AS-n`: before that no `about` link to an
+/// asset can be made, so enforcing it would refuse every maintenance ticket.
+pub const TK_003: Rule = Rule {
+    id: "TK-003",
+    rev: 1,
+    says: "A maintenance ticket needs an about link to an asset",
+    fix: "link it: {\"op\":\"link\",\"from\":\"FT-n\",\"type\":\"about\",\"to\":\"AS-n\"}",
+    gem: "rules/TK-003",
+    code: RuleCode::IllegalState,
+    mode: Mode::Shadow,
+    watch: watch(&["maintenance"], &[]),
+    check: Check::State(maintenance_about_asset),
+};
+
+fn maintenance_about_asset(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    if it.voided || it.closed.is_some() || it.kind != "maintenance" {
+        return None;
+    }
+    let ok = l
+        .links_from(id, "about")
+        .into_iter()
+        .any(|x| prefix_of(x).as_deref() == Some("AS"));
+    (!ok).then(|| Witness::at(""))
+}
+
+// TK-004 is retired: F-025 (only the owner writes a question's answer, by
+// every path) is enforced once, in the planner (`answer_is_the_owners`,
+// #128), for every model that declares questions.
+
+/// TK-005: a ticket's category is `unsorted` or a live category (§4.4).
+pub const TK_005: Rule = Rule {
+    id: "TK-005",
+    rev: 1,
+    says: "A ticket's category is unsorted or a category in @categories that is not archived",
+    fix: "pick a code from get @categories, or add one first with add_category",
+    gem: "rules/TK-005",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(TICKETS, &["category", "kind"]),
+    check: Check::State(category_is_live),
+};
+
+fn live_category<'a>(l: &Look<'a>, code: &str) -> Option<&'a ItemState> {
+    l.items_with_prefix(CATEGORY_PREFIX).into_iter().find(|c| {
+        !c.voided
+            && text(c, "code") == Some(code)
+            && c.fields.get("archived").and_then(Value::as_bool) != Some(true)
+    })
+}
+
+fn category_is_live(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    if it.voided || !kinds::is_ticket(&it.kind) {
+        return None;
+    }
+    match text(it, "category") {
+        None => None,
+        Some(c) if c == UNSORTED => None,
+        Some(c) => live_category(l, c)
+            .is_none()
+            .then(|| Witness::at("category")),
+    }
+}
+
+/// TK-006: closing as a duplicate names what it duplicates (§3).
+pub const TK_006: Rule = Rule {
+    id: "TK-006",
+    rev: 1,
+    says: "A ticket closed as a duplicate needs a duplicates link to the one it repeats",
+    fix: "add {\"op\":\"link\",\"from\":\"FT-n\",\"type\":\"duplicates\",\"to\":\"FT-m\"} in the same plan",
+    gem: "rules/TK-006",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: Watch {
+        kinds: TICKETS,
+        fields: &["closed"],
+        links: &["duplicates"],
+        hop: Hop::None,
+    },
+    check: Check::State(duplicate_names_original),
+};
+
+fn duplicate_names_original(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    let dup = it
+        .closed
+        .as_ref()
+        .is_some_and(|c| c.resolution.as_deref() == Some("duplicate"));
+    (dup && !it.voided && l.links_from(id, "duplicates").is_empty())
+        .then(|| Witness::at("resolution"))
+}
+
+const CATS: &[&str] = &[CATEGORY_KIND];
+
+/// TK-010: top-level categories are the owner's (§4.4, F-012 #3).
+pub const TK_010: Rule = Rule {
+    id: "TK-010",
+    rev: 1,
+    says: "Only the owner adds a top-level category; agents may add second-level ones (area.sub)",
+    fix: "add it under an existing area (code area.sub), or ask the owner for a new area",
+    gem: "rules/TK-010",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(CATS, &[]),
+    check: Check::State(top_level_by_owner),
+};
+
+fn top_level_by_owner(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    if l.before(id).is_some() || l.role() == Role::Owner || it.voided {
+        return None;
+    }
+    let code = text(it, "code")?;
+    kinds::parent_code(code)
+        .is_none()
+        .then(|| Witness::at("code"))
+}
+
+/// TK-011: a second-level category sits under a live top-level one.
+pub const TK_011: Rule = Rule {
+    id: "TK-011",
+    rev: 1,
+    says: "A second-level category (area.sub) needs its area as a live category",
+    fix: "use an area from get @categories, or ask the owner to add the area",
+    gem: "rules/TK-011",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(CATS, &["code", "voided", "archived"]),
+    check: Check::State(sub_has_area),
+};
+
+fn sub_has_area(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    // an archived sub needs no live area (archiving an area takes its subs)
+    if it.voided || it.fields.get("archived").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let area = kinds::parent_code(text(it, "code")?)?;
+    live_category(l, area)
+        .is_none()
+        .then(|| Witness::at("code"))
+}
+
+/// TK-014: archiving or unarchiving a top-level category (an area) is the
+/// owner's, like adding one (F-012 #3); agents may archive `area.sub`.
+pub const TK_014: Rule = Rule {
+    id: "TK-014",
+    rev: 1,
+    says: "Only the owner archives or unarchives a top-level category",
+    fix: "ask the owner; agents may archive second-level categories (area.sub)",
+    gem: "rules/TK-014",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(CATS, &["archived"]),
+    check: Check::State(area_archive_by_owner),
+};
+
+fn area_archive_by_owner(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let it = l.item(id)?;
+    let before = l.before(id)?;
+    kinds::parent_code(text(it, "code")?)
+        .is_none()
+        .then_some(())?;
+    let arch = |x: &ItemState| x.fields.get("archived").and_then(Value::as_bool) == Some(true);
+    (arch(it) != arch(before)).then(|| Witness::at("archived"))
+}
+
+/// TK-012: category codes are unique.
+pub const TK_012: Rule = Rule {
+    id: "TK-012",
+    rev: 1,
+    says: "A category code is used once",
+    fix: "use the existing category, or pick another code",
+    gem: "rules/TK-012",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(CATS, &["code", "voided"]),
+    check: Check::State(code_unique),
+};
+
+fn code_unique(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    if it.voided {
+        return None;
+    }
+    let code = text(it, "code")?;
+    let others: Vec<ItemId> = l
+        .items_with_prefix(CATEGORY_PREFIX)
+        .into_iter()
+        .filter(|c| c.id != id && !c.voided && text(c, "code") == Some(code))
+        .map(|c| c.id)
+        .collect();
+    (!others.is_empty()).then(|| Witness::with("code", others))
+}
+
+/// TK-013: a category code never changes (labels can).
+pub const TK_013: Rule = Rule {
+    id: "TK-013",
+    rev: 1,
+    says: "A category's code never changes; only its label can",
+    fix: "change label instead, or add a new category and archive this one",
+    gem: "rules/TK-013",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(CATS, &["code"]),
+    check: Check::State(code_fixed),
+};
+
+fn code_fixed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let now = text(l.item(id)?, "code");
+    let was = l.before(id).and_then(|b| text(b, "code"));
+    (was.is_some() && now != was).then(|| Witness::at("code"))
+}
+
+/// TK-015 (F-026): an unanswered question is finished as answered (or
+/// closed done) only by the owner. Agents may still cancel it (TK-016).
+pub const TK_015: Rule = Rule {
+    id: "TK-015",
+    rev: 1,
+    says: "Only the owner marks a question with no answer as answered or done",
+    fix: "leave it for the owner to answer; to drop it, close it as canceled with a reason",
+    gem: "rules/TK-015",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(&["question"], &["status", "closed", "answer", "kind"]),
+    check: Check::State(unanswered_done_by_owner),
+};
+
+fn unanswered_done_by_owner(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let it = l.item(id)?;
+    if it.voided || it.kind != "question" || it.fields.contains_key("answer") {
+        return None;
+    }
+    let done = crate::computed::group_of(it) == Some(Group::Done);
+    done.then(|| Witness::at("status"))
+}
+
+/// TK-016 (F-026): a non-owner closes an unanswered question only with a
+/// reason, as KR-001 asks for an owner-set field (TK-015 leaves it only the
+/// canceled close).
+pub const TK_016: Rule = Rule {
+    id: "TK-016",
+    rev: 1,
+    says: "Closing a question with no answer needs a short reason unless the owner does it",
+    fix: "add \"reason\": \"why\" to the close; it is recorded with the change",
+    gem: "rules/TK-016",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(&["question"], &["closed"]),
+    check: Check::Change(unanswered_close_needs_reason),
+};
+
+fn unanswered_close_needs_reason(c: &Change<'_>) -> Option<Witness> {
+    if c.role == Role::Owner || c.field != "closed" {
+        return None;
+    }
+    let it = c.before.items.get(&c.item)?;
+    let closing = it.closed.is_none() && it.kind == "question";
+    let unanswered = !it.fields.contains_key("answer");
+    let blank = c.reason.is_none_or(|r| r.trim().is_empty());
+    (closing && unanswered && blank).then(|| Witness::at("reason"))
+}
+
+/// The tickets plugin's rule pack.
+pub fn pack() -> RulePack {
+    RulePack {
+        plugin: "tickets",
+        rules: vec![
+            TK_001, TK_002, TK_003, TK_005, TK_006, TK_010, TK_011, TK_012, TK_013, TK_014, TK_015,
+            TK_016,
+        ],
+    }
+}

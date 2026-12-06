@@ -998,6 +998,30 @@ impl<'a> Look<'a> {
     pub fn set_by_owner(&self, id: ItemId, field: &str) -> bool {
         set_by_owner(self.prev, id, field)
     }
+
+    /// Every item numbered under `prefix` (voided ones included), as it
+    /// stands, in id order. For registry rules over a small namespace (a
+    /// code must be unique among the categories); ids carry their prefix,
+    /// so this reads only that range.
+    pub fn items_with_prefix(&self, prefix: &str) -> Vec<&'a ItemState> {
+        let (Some(lo), Some(hi)) = (
+            flynnos_items::ids::make_id(prefix, 1),
+            flynnos_items::ids::make_id(prefix, flynnos_items::ids::MAX_NUM),
+        ) else {
+            return Vec::new();
+        };
+        match self.cur {
+            Src::View(v) => v.items.range(lo..=hi).map(|(_, i)| i).collect(),
+            Src::Delta(v, d) => {
+                let mut out: BTreeMap<ItemId, &'a ItemState> =
+                    v.items.range(lo..=hi).map(|(k, i)| (*k, i)).collect();
+                for (k, i) in d.items.range(lo..=hi) {
+                    out.insert(*k, i);
+                }
+                out.into_values().collect()
+            }
+        }
+    }
 }
 
 fn links_from(v: Src<'_>, id: ItemId, ty: &str) -> Vec<ItemId> {

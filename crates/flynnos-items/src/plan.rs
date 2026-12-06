@@ -88,6 +88,9 @@ pub enum Op {
         id: u64,
         expected: u32,
         resolution: Option<String>,
+        /// The done or canceled status to close into, when the kind has
+        /// statuses (the schema picks one when this is `None`).
+        status: Option<String>,
     },
     Reopen {
         id: u64,
@@ -104,6 +107,9 @@ pub enum Op {
         expected: Option<u32>,
         tags: Vec<String>,
         remove: bool,
+        /// `tag` only: tags to take off in the same step (how `merge_tags`
+        /// retags an item in one op).
+        untag: Vec<String>,
     },
     /// Ask the owner (tickets spec §8.2): create a question that `blocks`
     /// each `on` ticket, and set each of them that can wait to waiting on
@@ -419,6 +425,47 @@ fn valid_handle(h: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
+/// The strings of a tags value (anything else is skipped).
+fn tag_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Is `op` a quick capture: a create of the schema's capture kind that sets
+/// only that kind's required fields, with no parent, links or handle? Such a
+/// create cannot conflict with anything (merge-safe).
+pub fn is_capture(schema: &dyn Schema, op: &Op) -> bool {
+    let Op::Create {
+        kind,
+        fields,
+        parent,
+        links,
+        handle,
+    } = op
+    else {
+        return false;
+    };
+    let Some(ck) = schema.capture_kind() else {
+        return false;
+    };
+    let Some(ks) = schema.kind(ck) else {
+        return false;
+    };
+    kind == ck
+        && parent.is_none()
+        && links.is_empty()
+        && handle.is_none()
+        && fields
+            .keys()
+            .all(|k| ks.field(k).is_some_and(|f| f.required))
+}
+
 // ---------------------------------------------------------------- parsing
 
 struct Parser<'a> {
@@ -428,8 +475,7 @@ struct Parser<'a> {
     problems: Vec<Problem>,
 }
 
-const OP_NAMES: &str =
-    "create, update, move, link, unlink, close, reopen, void, tag, untag, ask, answer, for_each";
+const OP_NAMES: &str = "create, capture, update, move, link, unlink, close, reopen, void, tag, untag, ask, answer, for_each";
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [
     "update", "move", "unlink", "close", "reopen", "void", "tag", "untag",
@@ -786,7 +832,7 @@ impl<'a> Parser<'a> {
                 );
                 return None;
             }
-            let hits = w.select(view, now);
+            let hits = w.select_in(self.schema, view, now);
             if hits.is_empty() {
                 self.problems.push(
                     Problem::new(
@@ -860,6 +906,51 @@ impl<'a> Parser<'a> {
         };
         let n0 = self.problems.len();
         let op = match name {
+            "capture" => {
+                // `{"op":"capture","subject":"..."}`: a create of the schema's
+                // capture kind with only its required text field set.
+                let Some(kind) = self.schema.capture_kind().map(str::to_owned) else {
+                    self.problems.push(
+                        Problem::new(
+                            format!("{path}/op"),
+                            "not_supported",
+                            "this model has no capture kind",
+                        )
+                        .fix("use create with a kind"),
+                    );
+                    return None;
+                };
+                let req: Vec<String> = self
+                    .schema
+                    .kind(&kind)
+                    .map(|k| {
+                        k.fields
+                            .iter()
+                            .filter(|f| f.required)
+                            .map(|f| f.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut allowed: Vec<&str> = vec!["op"];
+                allowed.extend(req.iter().map(String::as_str));
+                self.only_keys(o, &allowed, path);
+                let mut fields = FieldMap::new();
+                for f in &req {
+                    match o.get(f) {
+                        Some(v) => {
+                            fields.insert(f.clone(), v.clone());
+                        }
+                        None => self.bad(&format!("{path}/{f}"), format!("{f} is required")),
+                    }
+                }
+                Op::Create {
+                    kind,
+                    fields,
+                    parent: None,
+                    links: Vec::new(),
+                    handle: None,
+                }
+            }
             "create" => {
                 self.only_keys(o, &["op", "kind", "fields", "parent", "links", "as"], path);
                 let kind = match o.get("kind").and_then(Value::as_str) {
@@ -1131,7 +1222,26 @@ impl<'a> Parser<'a> {
                 }
             }
             "close" | "reopen" => {
-                self.only_keys(o, &["op", "id", "expected_version", "resolution"], path);
+                if name == "close" {
+                    self.only_keys(
+                        o,
+                        &["op", "id", "expected_version", "resolution", "status"],
+                        path,
+                    );
+                } else {
+                    self.only_keys(o, &["op", "id", "expected_version", "resolution"], path);
+                }
+                let status = match o.get("status") {
+                    None => None,
+                    Some(Value::String(s)) if s.chars().count() <= 40 => Some(s.clone()),
+                    Some(_) => {
+                        self.bad(
+                            &format!("{path}/status"),
+                            "status must be a status name of the item's kind",
+                        );
+                        None
+                    }
+                };
                 let id = self.id_of(o, "id", path);
                 let expected = self.expected_of(o, path, true);
                 let resolution = match o.get("resolution") {
@@ -1153,6 +1263,7 @@ impl<'a> Parser<'a> {
                         id,
                         expected,
                         resolution,
+                        status,
                     },
                     (Some(id), Some(expected)) => Op::Reopen { id, expected },
                     _ => return None,
@@ -1168,9 +1279,29 @@ impl<'a> Parser<'a> {
                 }
             }
             "tag" | "untag" => {
-                self.only_keys(o, &["op", "id", "expected_version", "tags"], path);
+                if name == "tag" {
+                    self.only_keys(o, &["op", "id", "expected_version", "tags", "untag"], path);
+                } else {
+                    self.only_keys(o, &["op", "id", "expected_version", "tags"], path);
+                }
                 let id = self.id_of(o, "id", path);
                 let expected = self.expected_of(o, path, false);
+                let mut untag = Vec::new();
+                match o.get("untag") {
+                    None => {}
+                    Some(Value::Array(a)) if a.len() <= 20 => {
+                        for (i, x) in a.iter().enumerate() {
+                            match x.as_str() {
+                                Some(t) => untag.push(t.to_owned()),
+                                None => self.bad(&format!("{path}/untag/{i}"), "a tag is a string"),
+                            }
+                        }
+                    }
+                    Some(_) => self.bad(
+                        &format!("{path}/untag"),
+                        "untag must be a list of at most 20 tags",
+                    ),
+                }
                 let mut tags = Vec::new();
                 match o.get("tags") {
                     Some(Value::Array(a)) if !a.is_empty() && a.len() <= 20 => {
@@ -1197,6 +1328,7 @@ impl<'a> Parser<'a> {
                     expected,
                     tags,
                     remove: name == "untag",
+                    untag,
                 }
             }
             "ask" | "answer" if self.schema.questions().is_none() => {
@@ -1488,9 +1620,14 @@ fn parse_ops_scoped(
             break;
         }
     }
+    // quick captures (the capture kind with only its required fields, no
+    // parent, no links) are cheap and cannot conflict: they count only
+    // against the op limit
     let creates = out
         .iter()
-        .filter(|o| matches!(o.op, Op::Create { .. } | Op::Ask { .. }))
+        .filter(|o| {
+            matches!(o.op, Op::Create { .. } | Op::Ask { .. }) && !is_capture(schema, &o.op)
+        })
         .count();
     let links: usize = out
         .iter()
@@ -2107,7 +2244,8 @@ impl<'a> Sim<'a> {
                     id,
                     expected,
                     resolution,
-                } => self.close(i, path, *id, *expected, resolution),
+                    status,
+                } => self.close(i, path, *id, *expected, resolution, status),
                 Op::Reopen { id, expected } => self.reopen(i, path, *id, *expected),
                 Op::Void { id, expected } => self.void(i, path, *id, *expected),
                 Op::Tag {
@@ -2115,7 +2253,8 @@ impl<'a> Sim<'a> {
                     expected,
                     tags,
                     remove,
-                } => self.tag(i, path, *id, *expected, tags, *remove),
+                    untag,
+                } => self.tag(i, path, *id, *expected, tags, *remove, untag),
                 Op::Ask { fields, on, handle } => self.ask(i, path, fields, on, handle),
                 Op::Answer {
                     id,
@@ -2201,6 +2340,16 @@ impl<'a> Sim<'a> {
         let Some(ks) = self.schema.kind(kind).cloned() else {
             return;
         };
+        // the kind's defaults for what the op leaves out
+        let mut with_defaults = self.schema.create_defaults(&ks);
+        if with_defaults.is_empty() {
+            with_defaults = fields.clone();
+        } else {
+            for (k, v) in fields {
+                with_defaults.insert(k.clone(), v.clone());
+            }
+        }
+        let fields = &with_defaults;
         let n0 = self.r.problems.len();
         let probs = validate_fields(self.schema, &ks, fields, &format!("{path}/fields"), true);
         self.r.problems.extend(probs);
@@ -2319,6 +2468,13 @@ impl<'a> Sim<'a> {
             self.schema
                 .create_warnings(&ks, fields, &format!("{path}/fields")),
         );
+        let new_tags = tag_list(fields.get("tags"));
+        if !new_tags.is_empty() {
+            let tw = self
+                .schema
+                .tag_warnings(self.view, &new_tags, &format!("{path}/fields/tags"));
+            self.warnings.extend(tw);
+        }
         let idx = self.new.len();
         self.new.push(NewItem {
             kind: kind.to_owned(),
@@ -2495,6 +2651,19 @@ impl<'a> Sim<'a> {
                 json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "no_change": true}),
             );
             return;
+        }
+        if let Some(t) = set.get("tags") {
+            let had = tag_list(it.fields.get("tags"));
+            let added: Vec<String> = tag_list(Some(t))
+                .into_iter()
+                .filter(|x| !had.contains(x))
+                .collect();
+            if !added.is_empty() {
+                let tw = self
+                    .schema
+                    .tag_warnings(self.view, &added, &format!("{path}/set/tags"));
+                self.warnings.extend(tw);
+            }
         }
         let c = self.cur.get_mut(&id).unwrap();
         c.fields = merged;
@@ -2757,6 +2926,7 @@ impl<'a> Sim<'a> {
         self.preview.push(json!({"i": i, "op": "void", "at": path, "id": self.id_s(id), "open_children": open_children, "dangling": dangling, "note": "hidden, not erased; its links stay stored and are listed as dangling until unlinked"}));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tag(
         &mut self,
         i: usize,
@@ -2765,6 +2935,7 @@ impl<'a> Sim<'a> {
         expected: Option<u32>,
         tags: &[String],
         remove: bool,
+        untag: &[String],
     ) {
         let op = if remove { "untag" } else { "tag" };
         self.add_count(op);
@@ -2805,15 +2976,16 @@ impl<'a> Sim<'a> {
             .unwrap_or_default();
         let (mut add, mut rem) = (Vec::new(), Vec::new());
         let mut merged = have.clone();
-        if remove {
-            for t in tags {
-                if merged.iter().any(|x| x.as_str() == Some(t.as_str())) && !rem.contains(t) {
-                    rem.push(t.clone());
-                }
+        let (to_remove, to_add): (&[String], &[String]) =
+            if remove { (tags, &[]) } else { (untag, tags) };
+        for t in to_remove {
+            if merged.iter().any(|x| x.as_str() == Some(t.as_str())) && !rem.contains(t) {
+                rem.push(t.clone());
             }
-            merged.retain(|x| !x.as_str().is_some_and(|s| rem.iter().any(|r| r == s)));
-        } else {
-            for t in tags {
+        }
+        merged.retain(|x| !x.as_str().is_some_and(|s| rem.iter().any(|r| r == s)));
+        {
+            for t in to_add {
                 if !merged.iter().any(|x| x.as_str() == Some(t.as_str())) {
                     merged.push(Value::String(t.clone()));
                     add.push(t.clone());
@@ -2845,6 +3017,8 @@ impl<'a> Sim<'a> {
         } else {
             c.fields.insert("tags".into(), Value::Array(merged));
         }
+        let tw = self.schema.tag_warnings(self.view, &add, path);
+        self.warnings.extend(tw);
         self.effects.push(Effect::Tag {
             id,
             add: add.clone(),
@@ -3322,11 +3496,57 @@ impl<'a> Sim<'a> {
         self.link_problems(probs);
     }
 
-    fn close(&mut self, i: usize, path: &str, id: u64, expected: u32, resolution: &Option<String>) {
+    fn close(
+        &mut self,
+        i: usize,
+        path: &str,
+        id: u64,
+        expected: u32,
+        resolution_in: &Option<String>,
+        status: &Option<String>,
+    ) {
         self.add_count("close");
         if !self.target(id, expected, path, close_wants(), false) {
             return;
         }
+        // the kind decides the status the close lands in and the resolution
+        let mut resolution = resolution_in.clone();
+        let mut status_set: Option<(Option<Value>, String)> = None;
+        if let Some(it) = self.state(id).cloned()
+            && let Some(ks) = self.schema.kind(&it.kind).cloned()
+        {
+            match self.schema.close_status(
+                &ks,
+                &it.fields,
+                resolution_in.as_deref(),
+                status.as_deref(),
+            ) {
+                Err(mut p) => {
+                    p.path = if p.path.is_empty() {
+                        path.to_owned()
+                    } else {
+                        format!("{path}/{}", p.path)
+                    };
+                    self.errp(p);
+                    return;
+                }
+                Ok(Some((st, res))) => {
+                    resolution = Some(res);
+                    if it.fields.get("status").and_then(Value::as_str) != Some(st.as_str()) {
+                        status_set = Some((it.fields.get("status").cloned(), st));
+                    }
+                }
+                Ok(None) => {}
+            }
+        } else if status.is_some() {
+            self.err(
+                format!("{path}/status"),
+                "invalid_argument",
+                "this kind has no statuses to close into",
+            );
+            return;
+        }
+        let resolution = &resolution;
         let open_children: Vec<String> = self
             .view
             .children
@@ -3377,6 +3597,17 @@ impl<'a> Sim<'a> {
                 }
             }
         }
+        if let Some((_, st)) = &status_set {
+            let c = self.cur.get_mut(&id).unwrap();
+            c.fields.insert("status".into(), Value::String(st.clone()));
+            let mut set = FieldMap::new();
+            set.insert("status".into(), Value::String(st.clone()));
+            self.effects.push(Effect::Patch {
+                id,
+                set,
+                unset: Vec::new(),
+            });
+        }
         self.cur.get_mut(&id).unwrap().closed = Some(crate::model::Closed {
             resolution: resolution.clone(),
             t: self.now,
@@ -3386,7 +3617,11 @@ impl<'a> Sim<'a> {
             id,
             resolution: resolution.clone(),
         });
-        self.preview.push(json!({"i": i, "op": "close", "at": path, "id": self.id_s(id), "resolution": resolution, "open_children": open_children, "unblocks": unblocks}));
+        let mut row = json!({"i": i, "op": "close", "at": path, "id": self.id_s(id), "resolution": resolution, "open_children": open_children, "unblocks": unblocks});
+        if let Some((from, to)) = status_set {
+            row["status"] = json!({"from": from, "to": to});
+        }
+        self.preview.push(row);
     }
 
     fn reopen(&mut self, i: usize, path: &str, id: u64, expected: u32) {
@@ -3407,11 +3642,32 @@ impl<'a> Sim<'a> {
         if !self.gate(id, &format!("{path}/id")) {
             return;
         }
-        let _ = self.state(id);
+        let it = self.state(id).cloned();
         self.cur.get_mut(&id).unwrap().closed = None;
         self.effects.push(Effect::Reopen { id });
-        self.preview
-            .push(json!({"i": i, "op": "reopen", "at": path, "id": self.id_s(id)}));
+        let mut row = json!({"i": i, "op": "reopen", "at": path, "id": self.id_s(id)});
+        // the kind may put the item back into an open status
+        if let Some(it) = it
+            && let Some(ks) = self.schema.kind(&it.kind).cloned()
+            && let Some(st) = self.schema.reopen_status(&ks, &it.fields)
+            && it.fields.get("status").and_then(Value::as_str) != Some(st.as_str())
+        {
+            let from = it.fields.get("status").cloned();
+            self.cur
+                .get_mut(&id)
+                .unwrap()
+                .fields
+                .insert("status".into(), Value::String(st.clone()));
+            let mut set = FieldMap::new();
+            set.insert("status".into(), Value::String(st.clone()));
+            self.effects.push(Effect::Patch {
+                id,
+                set,
+                unset: Vec::new(),
+            });
+            row["status"] = json!({"from": from, "to": st});
+        }
+        self.preview.push(row);
     }
 
     /// `ask` (tickets spec §8.2): a question that `blocks` each `on` ticket;
@@ -3828,7 +4084,14 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             id,
             expected,
             resolution,
-        } => json!({"op":"close","id":id,"v":expected,"resolution":resolution}),
+            status,
+        } => {
+            let mut j = json!({"op":"close","id":id,"v":expected,"resolution":resolution});
+            if let Some(st) = status {
+                j["status"] = json!(st);
+            }
+            j
+        }
         Op::Reopen { id, expected } => json!({"op":"reopen","id":id,"v":expected}),
         Op::Void { id, expected } => json!({"op":"void","id":id,"v":expected}),
         Op::Tag {
@@ -3836,7 +4099,15 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             expected,
             tags,
             remove,
-        } => json!({"op": if *remove {"untag"} else {"tag"},"id":id,"v":expected,"tags":tags}),
+            untag,
+        } => {
+            let mut j =
+                json!({"op": if *remove {"untag"} else {"tag"},"id":id,"v":expected,"tags":tags});
+            if !untag.is_empty() {
+                j["untag"] = json!(untag);
+            }
+            j
+        }
         Op::Ask { fields, on, handle } => {
             json!({"op":"ask","fields":fields,"on":on,"as":handle})
         }
@@ -3909,7 +4180,12 @@ pub fn needs_view(ops: &Value) -> bool {
 /// (one no longer matches, another newly does, whether through its own
 /// fields or through other items' links, children and claims), the plan is
 /// stale and nothing may be written.
-pub fn recheck_bound(view: &View, now: i64, ops: &[SrcOp]) -> Result<(), Refused> {
+pub fn recheck_bound(
+    schema: &dyn Schema,
+    view: &View,
+    now: i64,
+    ops: &[SrcOp],
+) -> Result<(), Refused> {
     let mut seen: Vec<&std::sync::Arc<Bound>> = Vec::new();
     let mut r = Refused::default();
     for so in ops {
@@ -3918,7 +4194,7 @@ pub fn recheck_bound(view: &View, now: i64, ops: &[SrcOp]) -> Result<(), Refused
             continue;
         }
         seen.push(b);
-        let live = b.w.select(view, now);
+        let live = b.w.select_in(schema, view, now);
         let picked: BTreeMap<u64, u32> = b.picked.iter().copied().collect();
         let mut stale: Vec<(u64, u32, u32, &str)> = Vec::new();
         for (id, v0) in &picked {

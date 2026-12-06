@@ -779,7 +779,7 @@ where
         let now = self.clock.now_ms();
         // a `where` picks its items when planned; if the live state would
         // pick others now, the plan is stale
-        plan::recheck_bound(&g.view, now, &planned.ops)?;
+        plan::recheck_bound(&*self.schema, &g.view, now, &planned.ops)?;
         let live = plan::plan_parsed_as(
             &*self.schema,
             &g.view,

@@ -1,0 +1,1038 @@
+//! WP-4 acceptance (tickets-spec §4, §10 WP-4, §11): every kind's status
+//! flow, lanes, computed fields, quick capture, categories, tags and the
+//! CLU interplay, all through TRON over an in-memory store. Every value is
+//! synthetic.
+
+use disc_store_file::MemStore;
+use flynnos_items::ManualClock;
+use flynnos_items::model::ItemState;
+use flynnos_items::plan::Refused;
+use flynnos_items::store::{Committed, CounterRng};
+use flynnos_tickets::computed::{self, DAY_MS, days_from_civil};
+use flynnos_tickets::kinds::{self, Group};
+use flynnos_tron::{ApplyErr, Done, OwnerProof, OwnerVerifier, Principal, Tron, TronConfig};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+struct TestVerifier;
+impl OwnerVerifier for TestVerifier {
+    fn verify(&self, session: &str, p: &OwnerProof) -> bool {
+        p.key_id == "owner-key" && p.signature == b"ok" && p.signed == session.as_bytes()
+    }
+}
+
+/// 2026-12-05T12:00Z.
+fn noon() -> i64 {
+    days_from_civil(2026, 12, 5) * DAY_MS + 12 * 3_600_000
+}
+
+struct T {
+    tron: Tron<MemStore>,
+    clock: Arc<ManualClock>,
+    keys: std::cell::Cell<u32>,
+}
+
+fn boot() -> T {
+    let clock = Arc::new(ManualClock::new(noon()));
+    let plugins = flynnos_tickets::default_plugins(computed::utc_day()).unwrap();
+    let tron = Tron::boot(
+        MemStore::new(),
+        plugins,
+        TronConfig {
+            owner_verifier: Some(Arc::new(TestVerifier)),
+            exporter: None,
+        },
+        clock.clone(),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    T {
+        tron,
+        clock,
+        keys: std::cell::Cell::new(0),
+    }
+}
+
+fn agent() -> Principal {
+    Principal::mcp("claude", "s1")
+}
+
+impl T {
+    fn owner(&self) -> Principal {
+        let cli = Principal::cli("flynn", "cli-1");
+        let proof = OwnerProof {
+            key_id: "owner-key".into(),
+            signed: b"cli-1".to_vec(),
+            signature: b"ok".to_vec(),
+        };
+        self.tron.owner(&cli, &proof).expect("a valid proof")
+    }
+
+    fn key(&self) -> String {
+        self.keys.set(self.keys.get() + 1);
+        format!("k-test-{:06}", self.keys.get())
+    }
+
+    fn try_run(&self, who: &Principal, ops: Value) -> Result<Committed, Refused> {
+        let p = self.tron.plan(who, &ops, None)?;
+        match self.tron.apply(who, p.n, &self.key()) {
+            Ok(Done::Applied(a)) => Ok(a.committed),
+            Ok(other) => panic!("{other:?}"),
+            Err(ApplyErr::Failed { failure, .. }) => Err(Refused {
+                problems: failure.problems,
+                lead: Some(failure.code),
+                ..Default::default()
+            }),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    fn run(&self, who: &Principal, ops: Value) -> Committed {
+        self.try_run(who, ops.clone())
+            .unwrap_or_else(|r| panic!("{ops} refused: {:?}", r.problems))
+    }
+
+    fn refused(&self, who: &Principal, ops: Value) -> Refused {
+        match self.try_run(who, ops.clone()) {
+            Ok(_) => panic!("{ops} was not refused"),
+            Err(r) => r,
+        }
+    }
+
+    fn create(&self, who: &Principal, kind: &str, fields: Value) -> String {
+        let c = self.run(who, json!([{"op":"create","kind":kind,"fields":fields}]));
+        flynnos_items::ids::display(c.created[0].0)
+    }
+
+    fn item(&self, id: &str) -> ItemState {
+        let schema = self.tron.reader().schema().clone();
+        let n = flynnos_items::plan::parse_id(&*schema, id).unwrap();
+        self.tron
+            .reader()
+            .read(|v, _| v.items.get(&n).cloned())
+            .unwrap()
+    }
+
+    fn v(&self, id: &str) -> String {
+        format!("v:{}", self.item(id).version)
+    }
+
+    fn status(&self, id: &str) -> String {
+        self.item(id).fields["status"].as_str().unwrap().to_owned()
+    }
+
+    fn computed(&self, id: &str) -> serde_json::Map<String, Value> {
+        let schema = self.tron.reader().schema().clone();
+        let it = self.item(id);
+        self.tron
+            .reader()
+            .read(|v, now| schema.computed(v, &it, now))
+    }
+
+    fn registry(&self, name: &str) -> Value {
+        let schema = self.tron.reader().schema().clone();
+        self.tron
+            .reader()
+            .read(|v, now| schema.registry(v, now, name))
+            .unwrap()
+    }
+}
+
+fn codes(r: &Refused) -> Vec<&'static str> {
+    r.problems.iter().map(|p| p.code).collect()
+}
+
+fn has_rule(r: &Refused, rule: &str) -> bool {
+    r.problems
+        .iter()
+        .any(|p| p.message.contains(rule) || p.fix.as_deref().is_some_and(|f| f.contains(rule)))
+        || format!("{:?}", r.problems).contains(rule)
+}
+
+// ------------------------------------------------------------ status flows
+
+#[test]
+fn every_kind_walks_its_status_flow() {
+    let t = boot();
+    let agent_p = agent();
+    let owner_p = t.owner();
+    for d in kinds::KINDS {
+        // an unanswered question is finished only by the owner (F-026)
+        let a = if d.name == "question" {
+            &owner_p
+        } else {
+            &agent_p
+        };
+        let id = t.create(
+            a,
+            d.name,
+            json!({"subject": format!("a {} to walk", d.name)}),
+        );
+        let it = t.item(&id);
+        assert_eq!(it.fields["status"], json!(d.first()), "{}", d.name);
+        assert_eq!(it.fields["category"], json!("unsorted"));
+        // every open status by update; waiting ones need waiting_on
+        for (st, g) in d.statuses.iter().filter(|(_, g)| !g.finished()) {
+            if t.status(&id) == *st {
+                continue;
+            }
+            let mut set = json!({"status": st});
+            if *g == Group::Waiting {
+                set["waiting_on"] = json!("part");
+            }
+            t.run(
+                a,
+                json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":set}]),
+            );
+            assert_eq!(t.status(&id), *st, "{}", d.name);
+            assert_eq!(
+                t.computed(&id)["group"],
+                json!(g.as_str()),
+                "{} {st}",
+                d.name
+            );
+        }
+        // a finished status is never set by update (TK-001)
+        let done = d.first_in(Group::Done).unwrap();
+        let r = t.refused(
+            a,
+            json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":done}}]),
+        );
+        assert!(has_rule(&r, "TK-001"), "{}: {:?}", d.name, r.problems);
+        // close picks the first done status and resolution done
+        t.run(
+            a,
+            json!([{"op":"close","id":id,"expected_version":t.v(&id)}]),
+        );
+        let it = t.item(&id);
+        assert_eq!(it.fields["status"], json!(done), "{}", d.name);
+        assert_eq!(
+            it.closed.as_ref().unwrap().resolution.as_deref(),
+            Some("done")
+        );
+        // reopen goes back to an open status
+        t.run(
+            a,
+            json!([{"op":"reopen","id":id,"expected_version":t.v(&id)}]),
+        );
+        assert_eq!(t.status(&id), d.open_status(), "{}", d.name);
+        assert!(t.item(&id).closed.is_none());
+        // every finished status by name, with its resolution
+        for (st, g) in d.statuses.iter().filter(|(_, g)| g.finished()) {
+            t.run(
+                a,
+                json!([{"op":"close","id":id,"expected_version":t.v(&id),"status":st}]),
+            );
+            let it = t.item(&id);
+            assert_eq!(it.fields["status"], json!(st));
+            let res = it.closed.as_ref().unwrap().resolution.clone().unwrap();
+            if *g == Group::Done {
+                assert_eq!(res, "done");
+            } else {
+                assert_eq!(res, "wont_do");
+            }
+            t.run(
+                a,
+                json!([{"op":"reopen","id":id,"expected_version":t.v(&id)}]),
+            );
+        }
+        // a canceled resolution lands in the first canceled status
+        t.run(
+            a,
+            json!([{"op":"close","id":id,"expected_version":t.v(&id),"resolution":"obsolete"}]),
+        );
+        assert_eq!(t.status(&id), d.first_in(Group::Canceled).unwrap());
+    }
+}
+
+#[test]
+fn closing_a_bug_picks_fixed_and_done() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(&a, "bug", json!({"subject":"crash on save"}));
+    t.run(
+        &a,
+        json!([{"op":"close","id":id,"expected_version":t.v(&id)}]),
+    );
+    let it = t.item(&id);
+    assert_eq!(it.fields["status"], json!("fixed"));
+    assert_eq!(it.closed.unwrap().resolution.as_deref(), Some("done"));
+    // a resolution that does not fit the named status is refused
+    let id2 = t.create(&a, "bug", json!({"subject":"another crash"}));
+    let r = t.refused(
+        &a,
+        json!([{"op":"close","id":id2,"expected_version":t.v(&id2),"status":"wont_fix","resolution":"done"}]),
+    );
+    assert_eq!(codes(&r), ["invalid_argument"]);
+    assert_eq!(r.problems[0].path, "/ops/0/resolution");
+    let r = t.refused(
+        &a,
+        json!([{"op":"close","id":id2,"expected_version":t.v(&id2),"status":"fixing"}]),
+    );
+    assert_eq!(r.problems[0].path, "/ops/0/status");
+}
+
+#[test]
+fn waiting_needs_waiting_on() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(&a, "task", json!({"subject":"order brackets"}));
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"waiting"}}]),
+    );
+    assert_eq!(codes(&r), ["illegal_state"]);
+    assert!(has_rule(&r, "TK-002"));
+    t.run(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"waiting","waiting_on":"part"}}]),
+    );
+    // unsetting it while still waiting is refused too
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"unset":["waiting_on"]}]),
+    );
+    assert!(has_rule(&r, "TK-002"));
+}
+
+#[test]
+fn maintenance_without_an_asset_warns_until_assets_land() {
+    let t = boot();
+    let p = t
+        .tron
+        .plan(
+            &agent(),
+            &json!([{"op":"create","kind":"maintenance","fields":{"subject":"oil change"}}]),
+            None,
+        )
+        .unwrap();
+    let w: Vec<String> = p
+        .planned
+        .warnings
+        .iter()
+        .map(|w| format!("{} {}", w.code, w.message))
+        .collect();
+    assert!(
+        w.iter()
+            .any(|x| x.contains("TK-003") || x.contains("asset")),
+        "{w:?}"
+    );
+}
+
+#[test]
+fn an_idea_cannot_be_a_parent_and_promotes_in_place() {
+    let t = boot();
+    let a = agent();
+    let idea = t.create(&a, "idea", json!({"subject":"solar shed light"}));
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"task","parent":idea,"fields":{"subject":"child"}}]),
+    );
+    assert_eq!(codes(&r), ["invalid_argument"]);
+    // promote: a kind change keeps the FT number and the group
+    t.run(
+        &a,
+        json!([{"op":"update","id":idea,"expected_version":t.v(&idea),"set":{"kind":"build"}}]),
+    );
+    let it = t.item(&idea);
+    assert_eq!(it.kind, "build");
+    assert_eq!(it.fields["status"], json!("backlog"));
+    // and an exploring idea becomes a doing build
+    let i2 = t.create(&a, "idea", json!({"subject":"wind gauge"}));
+    t.run(
+        &a,
+        json!([{"op":"update","id":i2,"expected_version":t.v(&i2),"set":{"status":"exploring"}}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"update","id":i2,"expected_version":t.v(&i2),"set":{"kind":"task"}}]),
+    );
+    assert_eq!(t.status(&i2), "doing");
+}
+
+// ------------------------------------------------------------------ lanes
+
+#[test]
+fn lanes_follow_section_11() {
+    let t = boot();
+    let a = agent();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let idea = t.create(&a, "idea", json!({"subject":"an idea"}));
+    let backlog = t.create(&a, "task", json!({"subject":"later"}));
+    let todo = t.create(&a, "task", json!({"subject":"next","status":"todo"}));
+    let doing = t.create(&a, "bug", json!({"subject":"fixing it","status":"fixing"}));
+    let part = t.create(
+        &a,
+        "maintenance",
+        json!({"subject":"pump","status":"waiting_parts","waiting_on":"part"}),
+    );
+    let mine = t.create(
+        &a,
+        "task",
+        json!({"subject":"needs a call","status":"waiting","waiting_on":"owner"}),
+    );
+    let asked = t.create(
+        &a,
+        "question",
+        json!({"subject":"which panel?","status":"asked","waiting_on":"owner","choices":["a","b"]}),
+    );
+    let blocked = t.create(&a, "chore", json!({"subject":"after the pump"}));
+    t.run(
+        &a,
+        json!([{"op":"link","from":todo,"type":"blocks","to":blocked}]),
+    );
+    // waiting on the owner beats a blocker
+    t.run(
+        &a,
+        json!([{"op":"link","from":todo,"type":"blocks","to":mine}]),
+    );
+    let closed = t.create(&a, "errand", json!({"subject":"post office"}));
+    t.run(
+        &a,
+        json!([{"op":"close","id":closed,"expected_version":t.v(&closed)}]),
+    );
+    assert_eq!(lane(&idea), json!("ideas"));
+    assert_eq!(lane(&backlog), json!("ideas"));
+    assert_eq!(lane(&todo), json!("todo"));
+    assert_eq!(lane(&doing), json!("in_progress"));
+    assert_eq!(lane(&part), json!("blocked_waiting"));
+    assert_eq!(lane(&mine), json!("needs_flynn"));
+    assert_eq!(lane(&asked), json!("needs_flynn"));
+    assert_eq!(lane(&blocked), json!("blocked_waiting"));
+    assert_eq!(lane(&closed), json!("done"));
+    // closing the blocker frees the chore into To do
+    t.run(
+        &a,
+        json!([{"op":"close","id":todo,"expected_version":t.v(&todo)}]),
+    );
+    assert_eq!(lane(&blocked), json!("todo"));
+    // a voided ticket is in no lane
+    t.run(
+        &a,
+        json!([{"op":"void","id":idea,"expected_version":t.v(&idea)}]),
+    );
+    assert_eq!(lane(&idea), Value::Null);
+    // the brief lists what needs Flynn, with a question's choices
+    let schema = t.tron.reader().schema().clone();
+    let b = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["needs_flynn_total"], json!(2));
+    let q = b["needs_flynn"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == json!(asked))
+        .unwrap();
+    assert_eq!(q["choices"], json!(["a", "b"]));
+}
+
+#[test]
+fn ready_overdue_due_soon_and_urgency() {
+    let t = boot();
+    let a = agent();
+    let ready = t.create(&a, "task", json!({"subject":"ready","status":"todo"}));
+    let later = t.create(
+        &a,
+        "task",
+        json!({"subject":"starts later","status":"todo","start":"2026-12-07"}),
+    );
+    let blocker = t.create(&a, "task", json!({"subject":"blocker","status":"todo"}));
+    let blocked = t.create(&a, "task", json!({"subject":"blocked","status":"todo"}));
+    t.run(
+        &a,
+        json!([{"op":"link","from":blocker,"type":"blocks","to":blocked}]),
+    );
+    assert_eq!(t.computed(&ready)["ready"], json!(true));
+    assert_eq!(t.computed(&later)["ready"], json!(false));
+    assert_eq!(t.computed(&blocked)["ready"], json!(false));
+    // a backlog task is not ready
+    let bl = t.create(&a, "task", json!({"subject":"backlog"}));
+    assert_eq!(t.computed(&bl)["ready"], json!(false));
+    // the start passes
+    t.clock.advance(2 * DAY_MS);
+    assert_eq!(t.computed(&later)["ready"], json!(true));
+
+    // due today is not overdue; due yesterday is
+    let today = t.create(&a, "task", json!({"subject":"today","due":"2026-12-07"}));
+    let past = t.create(&a, "task", json!({"subject":"past","due":"2026-12-06"}));
+    let soon = t.create(&a, "task", json!({"subject":"soon","due":"2026-12-09"}));
+    let far = t.create(&a, "task", json!({"subject":"far","due":"2027-03-01"}));
+    let at = t.create(
+        &a,
+        "task",
+        json!({"subject":"an hour ago","due":"2026-12-07T11:00Z"}),
+    );
+    assert_eq!(t.computed(&today)["overdue"], json!(false));
+    assert_eq!(t.computed(&today)["due_soon"], json!(true));
+    assert_eq!(t.computed(&past)["overdue"], json!(true));
+    assert_eq!(t.computed(&past)["due_soon"], json!(false));
+    assert_eq!(t.computed(&soon)["due_soon"], json!(true));
+    assert_eq!(t.computed(&far)["due_soon"], json!(false));
+    assert_eq!(t.computed(&at)["overdue"], json!(true));
+    // urgency: overdue beats due soon beats far; blocking adds, blocked takes
+    let u = |id: &str| t.computed(id)["urgency"].as_f64().unwrap();
+    assert!(u(&past) > u(&soon), "{} {}", u(&past), u(&soon));
+    assert!(u(&soon) > u(&far));
+    assert!(u(&blocker) > u(&ready));
+    assert!(u(&blocked) < u(&ready));
+    let idea = t.create(&a, "idea", json!({"subject":"idea"}));
+    assert!(u(&idea) < u(&bl));
+    let urgent = t.create(&a, "task", json!({"subject":"urgent","priority":"urgent"}));
+    assert!(u(&urgent) > u(&bl));
+    // a closed ticket is neither overdue nor urgent
+    t.run(
+        &a,
+        json!([{"op":"close","id":past,"expected_version":t.v(&past)}]),
+    );
+    assert_eq!(t.computed(&past)["overdue"], json!(false));
+    assert_eq!(u(&past), 0.0);
+}
+
+// ---------------------------------------------------------------- capture
+
+#[test]
+fn capture_200_ideas_in_one_call() {
+    let t = boot();
+    let a = agent();
+    let ops: Vec<Value> = (0..200)
+        .map(|i| json!({"op":"capture","subject":format!("idea number {i}")}))
+        .collect();
+    let key = "k-capture-200";
+    let done = t.tron.apply_inline(&a, &json!(ops), key).unwrap();
+    let Done::Applied(ok) = done else {
+        panic!("{done:?}")
+    };
+    assert_eq!(ok.committed.created.len(), 200);
+    assert!(ok.committed.created.iter().all(|(_, k)| k == "idea"));
+    let first = flynnos_items::ids::display(ok.committed.created[0].0);
+    assert_eq!(first, "FT-1");
+    assert_eq!(t.status(&first), "new");
+    // the same key and request replays, writing nothing more
+    match t.tron.apply_inline(&a, &json!(ops), key).unwrap() {
+        Done::Replay { rc, .. } => assert_eq!(rc, ok.committed.no),
+        other => panic!("{other:?}"),
+    }
+    let count = t
+        .tron
+        .reader()
+        .read(|v, _| v.items.values().filter(|i| i.kind == "idea").count());
+    assert_eq!(count, 200);
+    // creates of the capture kind as create ops count the same
+    let ops: Vec<Value> = (0..60)
+        .map(|i| json!({"op":"create","kind":"idea","fields":{"subject":format!("more {i}")}}))
+        .collect();
+    let done = t
+        .tron
+        .apply_inline(&a, &json!(ops), "k-capture-60")
+        .unwrap();
+    assert!(matches!(done, Done::Applied(_)));
+    // 201 is over the limit
+    let ops: Vec<Value> = (0..201)
+        .map(|i| json!({"op":"capture","subject":format!("x {i}")}))
+        .collect();
+    assert!(matches!(
+        t.tron.apply_inline(&a, &json!(ops), "k-capture-201"),
+        Err(ApplyErr::Refused(_))
+    ));
+}
+
+#[test]
+fn apply_without_a_plan_takes_only_merge_safe_ops() {
+    let t = boot();
+    let a = agent();
+    let task = t.create(&a, "task", json!({"subject":"a task"}));
+    let refused = |ops: Value| match t.tron.apply_inline(&a, &ops, &t.key()) {
+        Err(ApplyErr::Refused(r)) => r,
+        other => panic!("{ops}: {other:?}"),
+    };
+    // an update, a non-idea create, a create with more than the subject, a
+    // versioned tag: all need plan then apply
+    for ops in [
+        json!([{"op":"update","id":task,"expected_version":t.v(&task),"set":{"priority":"high"}}]),
+        json!([{"op":"create","kind":"task","fields":{"subject":"x"}}]),
+        json!([{"op":"create","kind":"idea","fields":{"subject":"x","body":"more"}}]),
+        json!([{"op":"create","kind":"idea","as":"$i","fields":{"subject":"x"}}]),
+        json!([{"op":"tag","id":task,"expected_version":t.v(&task),"tags":["x"]}]),
+        json!([{"op":"close","id":task,"expected_version":t.v(&task)}]),
+    ] {
+        let r = refused(ops.clone());
+        assert_eq!(codes(&r)[0], "not_supported", "{ops}");
+    }
+    // a capture, a tag by id and an untag in one call
+    let done = t
+        .tron
+        .apply_inline(
+            &a,
+            &json!([{"op":"capture","subject":"quick"},{"op":"tag","id":task,"tags":["garage"]}]),
+            &t.key(),
+        )
+        .unwrap();
+    assert!(matches!(done, Done::Applied(_)));
+    assert_eq!(t.item(&task).fields["tags"], json!(["garage"]));
+    // reason: refused on a capture, recorded on a tag
+    let r = refused(json!([{"op":"capture","subject":"x","reason":"because"}]));
+    assert_eq!(codes(&r), ["invalid_argument"]);
+    assert_eq!(r.problems[0].path, "/ops/0/reason");
+    let done = t
+        .tron
+        .apply_inline(
+            &a,
+            &json!([{"op":"tag","id":task,"tags":["shed"],"reason":"sorting"}]),
+            &t.key(),
+        )
+        .unwrap();
+    assert!(matches!(done, Done::Applied(_)));
+    // comments are their own batch
+    let r = refused(json!([{"op":"capture","subject":"x"},{"op":"comment","id":task,"body":"hi"}]));
+    assert_eq!(codes(&r), ["not_supported"]);
+    let done = t
+        .tron
+        .apply_inline(
+            &a,
+            &json!([{"op":"comment","id":task,"body":"first"},{"op":"comment","id":task,"body":"second"}]),
+            &t.key(),
+        )
+        .unwrap();
+    assert!(matches!(done, Done::Applied(_)));
+    let n = t.tron.reader().read(|v, _| {
+        let id = flynnos_items::plan::parse_id(&*t.tron.reader().schema().clone(), &task).unwrap();
+        v.comments.get(&id).map_or(0, Vec::len)
+    });
+    assert_eq!(n, 2);
+}
+
+// ------------------------------------------------------------- categories
+
+#[test]
+fn categories_two_levels_top_level_owner_only() {
+    let t = boot();
+    let a = agent();
+    let o = t.owner();
+    // an agent cannot add an area
+    let r = t.refused(
+        &a,
+        json!([{"op":"add_category","code":"home","label":"Home"}]),
+    );
+    assert_eq!(codes(&r), ["not_permitted"]);
+    assert!(has_rule(&r, "TK-010"));
+    // the owner can; then the agent adds a second level under it
+    t.run(
+        &o,
+        json!([{"op":"add_category","code":"home","label":"Home"}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"add_category","code":"solar","parent":"home","label":"Solar"}]),
+    );
+    // a sub under a missing area is refused
+    let r = t.refused(
+        &a,
+        json!([{"op":"add_category","code":"vehicles.truck","label":"Truck"}]),
+    );
+    assert!(has_rule(&r, "TK-011"), "{:?}", r.problems);
+    // the same code twice is refused (by the op, and by TK-012 for a raw create)
+    let r = t.refused(
+        &a,
+        json!([{"op":"add_category","code":"home.solar","label":"Again"}]),
+    );
+    assert_eq!(codes(&r), ["illegal_state"]);
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"category","fields":{"code":"home.solar","label":"Again"}}]),
+    );
+    assert!(has_rule(&r, "TK-012"), "{:?}", r.problems);
+    // tickets take a live category, or unsorted
+    let id = t.create(
+        &a,
+        "task",
+        json!({"subject":"panel wash","category":"home.solar"}),
+    );
+    assert_eq!(t.item(&id).fields["category"], json!("home.solar"));
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"task","fields":{"subject":"x","category":"garden"}}]),
+    );
+    assert!(has_rule(&r, "TK-005"));
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"task","fields":{"subject":"x","category":"Not A Code"}}]),
+    );
+    assert_eq!(codes(&r), ["invalid_argument"]);
+    // the registry lists both, and who added the second level
+    let reg = t.registry("@categories");
+    let cats = reg["categories"].as_array().unwrap();
+    assert_eq!(cats.len(), 2);
+    let solar = cats
+        .iter()
+        .find(|c| c["code"] == json!("home.solar"))
+        .unwrap();
+    assert_eq!(solar["parent"], json!("home"));
+    assert_eq!(solar["added_by"], json!("claude"));
+    assert_eq!(solar["open"], json!(1));
+    assert!(cats.iter().find(|c| c["code"] == json!("home")).unwrap()["added_by"].is_null());
+    // the brief lists the agent's addition
+    let schema = t.tron.reader().schema().clone();
+    let b = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["categories_added"][0]["code"], json!("home.solar"));
+    // since a marker after the addition, it is no longer new
+    let marker = t.tron.reader().read(|v, _| v.last_seq);
+    let b = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, Some(marker)));
+    assert!(b.get("categories_added").is_none());
+    // a code never changes; a label may
+    let cat = solar["id"].as_str().unwrap().to_owned();
+    let r = t.refused(
+        &o,
+        json!([{"op":"update","id":cat,"expected_version":t.v(&cat),"set":{"code":"home.sun"}}]),
+    );
+    assert!(has_rule(&r, "TK-013"));
+    t.run(
+        &a,
+        json!([{"op":"update","id":cat,"expected_version":t.v(&cat),"set":{"label":"Solar power"}}]),
+    );
+    // archived: no new tickets, the old one keeps it and can still be edited
+    t.run(&a, json!([{"op":"archive_category","code":"home.solar"}]));
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"task","fields":{"subject":"x","category":"home.solar"}}]),
+    );
+    assert!(has_rule(&r, "TK-005"));
+    t.run(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"priority":"high"}}]),
+    );
+    // categories are not tickets: find without kinds and brief skip them
+    assert!(!t.tron.reader().schema().listed("category"));
+}
+
+#[test]
+fn archiving_an_area_is_the_owners_and_takes_its_subs() {
+    let t = boot();
+    let a = agent();
+    let o = t.owner();
+    t.run(
+        &o,
+        json!([{"op":"add_category","code":"vehicles","label":"Vehicles"},
+               {"op":"add_category","code":"garden","label":"Garden"}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"add_category","code":"vehicles.truck","label":"Truck"},
+               {"op":"add_category","code":"vehicles.trailer","label":"Trailer"}]),
+    );
+    // an agent may archive a sub, never an area (TK-014), by op or by update
+    t.run(
+        &a,
+        json!([{"op":"archive_category","code":"vehicles.trailer"}]),
+    );
+    let r = t.refused(&a, json!([{"op":"archive_category","code":"garden"}]));
+    assert_eq!(codes(&r), ["not_permitted"]);
+    assert!(has_rule(&r, "TK-014"));
+    let reg = t.registry("@categories");
+    let garden = reg["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == json!("garden"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":garden,"expected_version":t.v(&garden),"set":{"archived":true},"reason":"unused"}]),
+    );
+    assert!(has_rule(&r, "TK-014"));
+    // the owner archives the area: its live subs go with it, in one step
+    let c = t.run(&o, json!([{"op":"archive_category","code":"vehicles"}]));
+    assert_eq!(c.touched.len(), 2);
+    let reg = t.registry("@categories");
+    for c in reg["categories"].as_array().unwrap() {
+        let code = c["code"].as_str().unwrap();
+        assert_eq!(
+            c["archived"] == json!(true),
+            code.starts_with("vehicles"),
+            "{code}"
+        );
+    }
+    // an agent cannot unarchive the area either
+    let veh = reg["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == json!("vehicles"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":veh,"expected_version":t.v(&veh),"set":{"archived":false},"reason":"needed"}]),
+    );
+    assert!(has_rule(&r, "TK-014"));
+    // a raw update that archives only the area flags its live subs
+    t.run(
+        &o,
+        json!([{"op":"add_category","code":"tools","label":"Tools"}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"add_category","code":"tools.saws","label":"Saws"}]),
+    );
+    let reg = t.registry("@categories");
+    let tools = reg["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == json!("tools"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.run(
+        &o,
+        json!([{"op":"update","id":tools,"expected_version":t.v(&tools),"set":{"archived":true}}]),
+    );
+    let reg = t.registry("@categories");
+    let saws = reg["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == json!("tools.saws"))
+        .unwrap()
+        .clone();
+    assert_eq!(saws["area_archived"], json!(true));
+}
+
+// ------------------------------------------------------------------- tags
+
+#[test]
+fn similar_tags_warn_and_merge_tags_retags() {
+    let t = boot();
+    let a = agent();
+    let x = t.create(&a, "task", json!({"subject":"one","tags":["tags"]}));
+    let y = t.create(&a, "task", json!({"subject":"two","tags":["solar-panel"]}));
+    let p = t
+        .tron
+        .plan(
+            &a,
+            &json!([{"op":"create","kind":"task","fields":{"subject":"three","tags":["tagx"]}},
+                    {"op":"tag","id":y,"tags":["solarpanels"]}]),
+            None,
+        )
+        .unwrap();
+    let similar: Vec<_> = p
+        .planned
+        .warnings
+        .iter()
+        .filter(|w| w.code == "similar_tag")
+        .collect();
+    assert_eq!(similar.len(), 2, "{:?}", p.planned.warnings);
+    assert_eq!(similar[0].path, "/ops/0/fields/tags");
+    assert!(similar[0].message.contains("tags"));
+    assert!(similar[0].score.is_some());
+    t.run(
+        &a,
+        json!([{"op":"create","kind":"task","fields":{"subject":"three","tags":["tagx","home"]}}]),
+    );
+    // merge tagx into tags: one plan retags every ticket, no versions
+    let c = t.run(
+        &a,
+        json!([{"op":"merge_tags","from":["tagx"],"into":"tags"}]),
+    );
+    assert_eq!(c.touched.len(), 1);
+    let reg = t.registry("@tags");
+    assert_eq!(reg["tags"][0], json!(["tags", 2]));
+    assert!(
+        !reg["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r[0] == json!("tagx"))
+    );
+    assert_eq!(t.item(&x).fields["tags"], json!(["tags"]));
+    // nothing to merge is not_found
+    let r = t.refused(
+        &a,
+        json!([{"op":"merge_tags","from":["nope"],"into":"tags"}]),
+    );
+    assert_eq!(codes(&r), ["not_found"]);
+}
+
+// ---------------------------------------------------------- CLU interplay
+
+#[test]
+fn owner_set_fields_need_a_reason_and_answers_are_the_owners() {
+    let t = boot();
+    let a = agent();
+    let o = t.owner();
+    let id = t.create(&a, "task", json!({"subject":"fence"}));
+    t.run(
+        &o,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"priority":"high"}}]),
+    );
+    // KR-001 (kernel) still runs beside the tickets rules
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"priority":"low"}}]),
+    );
+    assert_eq!(codes(&r), ["not_permitted"]);
+    assert!(has_rule(&r, "KR-001"));
+    t.run(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"priority":"low"},"reason":"weather moved it"}]),
+    );
+    // F-025 (enforced by the planner, #128): only the owner writes an answer
+    let q = t.create(
+        &a,
+        "question",
+        json!({"subject":"which inverter?","choices":["a","b"],"recommendation":"a: cheaper"}),
+    );
+    let f025 = |r: &Refused| {
+        r.problems
+            .iter()
+            .any(|p| p.code == "not_permitted" && p.message.contains("F-025"))
+    };
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":{"answer":"a"}}]),
+    );
+    assert!(f025(&r), "{:?}", r.problems);
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"question","fields":{"subject":"q","answer":"self-answered"}}]),
+    );
+    assert!(f025(&r), "{:?}", r.problems);
+    t.run(
+        &o,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":{"answer":"b, the quiet one"}}]),
+    );
+    // an agent never changes or unsets it, with a reason or without, nor
+    // moves it into extra by a kind change
+    for op in [
+        json!({"op":"update","id":q,"expected_version":t.v(&q),"unset":["answer"]}),
+        json!({"op":"update","id":q,"expected_version":t.v(&q),"unset":["answer"],"reason":"stale"}),
+        json!({"op":"update","id":q,"expected_version":t.v(&q),"set":{"answer":"a"},"reason":"typo"}),
+        json!({"op":"update","id":q,"expected_version":t.v(&q),"set":{"kind":"decision"},"reason":"a decision"}),
+    ] {
+        let r = t.refused(&a, json!([op.clone()]));
+        assert!(f025(&r), "{op}: {:?}", r.problems);
+    }
+    // the owner may unset it
+    t.run(
+        &o,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"unset":["answer"]}]),
+    );
+    // a duplicate close names the original (TK-006)
+    let d = t.create(&a, "task", json!({"subject":"fence again"}));
+    let r = t.refused(
+        &a,
+        json!([{"op":"close","id":d,"expected_version":t.v(&d),"resolution":"duplicate"}]),
+    );
+    assert!(has_rule(&r, "TK-006"));
+    t.run(
+        &a,
+        json!([{"op":"link","from":d,"type":"duplicates","to":id},
+               {"op":"close","id":d,"expected_version":t.v(&d),"resolution":"duplicate"}]),
+    );
+    assert_eq!(t.status(&d), "canceled");
+    // the cancel TRON builds (wont_do) closes into the canceled status
+    let c = t.create(&a, "chore", json!({"subject":"sweep"}));
+    let n = flynnos_items::plan::parse_id(&*t.tron.reader().schema().clone(), &c).unwrap();
+    let ops = t.tron.cancel_ops(&[n], false).unwrap().ops;
+    t.run(&a, ops);
+    assert_eq!(t.status(&c), "skipped");
+}
+
+#[test]
+fn registries_and_model_text() {
+    let t = boot();
+    let k = t.registry("@kinds");
+    let kinds = k["kinds"].as_array().unwrap();
+    assert_eq!(kinds.len(), 11);
+    let bug = kinds.iter().find(|x| x["kind"] == json!("bug")).unwrap();
+    assert_eq!(bug["statuses"][5], json!(["fixed", "done"]));
+    assert!(
+        bug["fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("severity"))
+    );
+    assert_eq!(k["lanes"].as_array().unwrap().len(), 6);
+    let schema = t.tron.reader().schema().clone();
+    assert!(schema.registries().contains(&"@tags".to_owned()));
+    assert!(schema.describe().len() < 1536);
+    assert_eq!(schema.capture_kind(), Some("idea"));
+}
+
+#[test]
+fn an_unanswered_question_is_finished_by_the_owner() {
+    let t = boot();
+    let a = agent();
+    let o = t.owner();
+    let q = |t: &T| {
+        t.create(
+            &a,
+            "question",
+            json!({"subject":"paint colour?","choices":["green","grey"]}),
+        )
+    };
+    let not_permitted = |r: &Refused, rule: &str| {
+        assert!(codes(r).contains(&"not_permitted"), "{:?}", r.problems);
+        assert!(has_rule(r, rule), "{rule}: {:?}", r.problems);
+    };
+    // an agent cannot set it answered
+    let x = q(&t);
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":x,"expected_version":t.v(&x),"set":{"status":"answered"},"reason":"done"}]),
+    );
+    not_permitted(&r, "TK-015");
+    // nor close it done, reason or not
+    let r = t.refused(
+        &a,
+        json!([{"op":"close","id":x,"expected_version":t.v(&x)}]),
+    );
+    not_permitted(&r, "TK-015");
+    let r = t.refused(
+        &a,
+        json!([{"op":"close","id":x,"expected_version":t.v(&x),"reason":"answered in chat"}]),
+    );
+    not_permitted(&r, "TK-015");
+    // cancel without a reason: refused; with one: fine
+    let r = t.refused(
+        &a,
+        json!([{"op":"close","id":x,"expected_version":t.v(&x),"resolution":"obsolete"}]),
+    );
+    not_permitted(&r, "TK-016");
+    t.run(
+        &a,
+        json!([{"op":"close","id":x,"expected_version":t.v(&x),"resolution":"obsolete","reason":"the shed is gone"}]),
+    );
+    assert_eq!(t.status(&x), "dropped");
+    // the owner closes an unanswered one done
+    let y = q(&t);
+    t.run(
+        &o,
+        json!([{"op":"close","id":y,"expected_version":t.v(&y)}]),
+    );
+    assert_eq!(t.status(&y), "answered");
+    // an answered question may be closed by an agent
+    let z = q(&t);
+    t.run(
+        &o,
+        json!([{"op":"update","id":z,"expected_version":t.v(&z),"set":{"answer":"grey"}}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"close","id":z,"expected_version":t.v(&z)}]),
+    );
+    assert_eq!(t.status(&z), "answered");
+}

@@ -35,6 +35,8 @@ pub struct Where {
     pub text: Vec<String>,
     /// names of fields that are Sensitive in some kind: never searched
     pub sensitive: Vec<String>,
+    /// the schema's computed fields named in the filter (worked out per item)
+    pub computed: Vec<String>,
 }
 
 fn bad(path: &str, msg: impl Into<String>) -> Problem {
@@ -118,6 +120,8 @@ impl Where {
             }
         };
         let mut known: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
+        let computed_all = schema.computed_fields();
+        known.extend(computed_all.iter().cloned());
         for kind in schema.kinds() {
             for f in &kind.fields {
                 if !known.contains(&f.name) {
@@ -177,6 +181,11 @@ impl Where {
                 Vec::new()
             }
         };
+        let computed = filter
+            .keys()
+            .filter(|k| computed_all.contains(k) && !PSEUDO.contains(&k.as_str()))
+            .cloned()
+            .collect();
         if errs.is_empty() {
             Ok(Where {
                 kinds,
@@ -184,6 +193,7 @@ impl Where {
                 filter,
                 text,
                 sensitive,
+                computed,
             })
         } else {
             Err(errs)
@@ -212,9 +222,28 @@ impl Where {
     }
 
     pub fn matches(&self, v: &View, it: &ItemState, now: i64) -> bool {
+        self.matches_in(None, v, it, now)
+    }
+
+    /// [`Where::matches`], with the schema that works out computed fields
+    /// and says which kinds a selector without `kinds` leaves out.
+    pub fn matches_in(
+        &self,
+        schema: Option<&dyn Schema>,
+        v: &View,
+        it: &ItemState,
+        now: i64,
+    ) -> bool {
         if it.voided {
             return false;
         }
+        if self.kinds.is_none() && schema.is_some_and(|s| !s.listed(&it.kind)) {
+            return false;
+        }
+        let computed = match schema {
+            Some(s) if !self.computed.is_empty() => s.computed(v, it, now),
+            _ => Map::new(),
+        };
         match self.state {
             State::Open if it.closed.is_some() => return false,
             State::Closed if it.closed.is_none() => return false,
@@ -226,6 +255,8 @@ impl Where {
         for (k, w) in &self.filter {
             let have = if PSEUDO.contains(&k.as_str()) {
                 Some(self.pseudo(v, it, k, now))
+            } else if self.computed.contains(k) {
+                computed.get(k).cloned()
             } else {
                 it.fields.get(k).cloned()
             };
@@ -263,6 +294,15 @@ impl Where {
         v.items
             .values()
             .filter(|i| self.matches(v, i, now))
+            .map(|i| (i.id, i.version))
+            .collect()
+    }
+
+    /// [`Where::select`] with the schema's computed fields and listing.
+    pub fn select_in(&self, schema: &dyn Schema, v: &View, now: i64) -> Vec<(u64, u32)> {
+        v.items
+            .values()
+            .filter(|i| self.matches_in(Some(schema), v, i, now))
             .map(|i| (i.id, i.version))
             .collect()
     }

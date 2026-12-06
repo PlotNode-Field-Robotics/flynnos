@@ -103,7 +103,16 @@ pub enum ApplyErr {
         ops: Value,
         presented: Option<Presented>,
     },
+    /// An inline batch ([`Tron::apply_inline`]) that could not be planned,
+    /// or that is not merge-safe: nothing was written.
+    Refused(Refused),
 }
+
+/// The most ops one inline batch may carry ([`Tron::apply_inline`]): the
+/// plan limit, so a paste of up to 200 ideas is one call.
+pub const MAX_INLINE_OPS: usize = flynnos_items::plan::MAX_OPS;
+/// The longest comment body in an inline batch.
+pub const MAX_INLINE_COMMENT_CHARS: usize = 4000;
 
 #[derive(Default)]
 pub(crate) struct Interim {
@@ -591,6 +600,260 @@ where
         }
     }
 
+    /// Apply a batch in one call, with no plan first (F-012 #1, F-023: no
+    /// new tool). Only merge-safe ops are taken, the ones that cannot
+    /// conflict with any other writer:
+    /// - a quick capture: `{"op":"capture",...}` or a `create` of the
+    ///   schema's capture kind setting only its required fields, with no
+    ///   parent, links or handle;
+    /// - `tag` / `untag` of one item by `id`, with no version;
+    /// - `comment` (`{"op":"comment","id":"FT-3","body":"..."}`); comments
+    ///   are their own append-only batch, so a list of comments may not mix
+    ///   with other ops.
+    ///
+    /// `reason` is taken on `tag`/`untag` (recorded, as KR-001 asks when the
+    /// owner set the tags) and refused on a capture, which changes nothing
+    /// that exists. Anything else is refused `not_supported` at its op, with the fix
+    /// "plan, then apply". Inside it is the same engine call as plan then
+    /// apply: caps and plugin ops, the planner, CLU at plan and again under
+    /// the writer lock, one DISC batch, the same idempotency and journal.
+    pub fn apply_inline(
+        &self,
+        who: &Principal,
+        ops: &Value,
+        key: &str,
+    ) -> Result<Done<ApplyOk>, ApplyErr> {
+        let refuse = |path: String, code: &'static str, msg: String, fix: &str| {
+            ApplyErr::Refused(Refused::one(Problem::new(path, code, msg).fix(fix)))
+        };
+        let list = match ops.as_array() {
+            Some(l) if !l.is_empty() && l.len() <= MAX_INLINE_OPS => l,
+            _ => {
+                return Err(refuse(
+                    "/ops".into(),
+                    "invalid_argument",
+                    format!("ops must be a list of 1 to {MAX_INLINE_OPS} merge-safe ops"),
+                    "{\"ops\":[{\"op\":\"capture\",\"subject\":\"an idea\"}]}",
+                ));
+            }
+        };
+        let is_comment = |o: &Value| o.get("op").and_then(Value::as_str) == Some("comment");
+        if list.iter().any(is_comment) {
+            return self.inline_comments(who, list, key);
+        }
+        let schema = &**self.plugins.schema();
+        let actor = who.actor();
+        let hash = hash_value(&json!({"op": "apply", "ops": ops}));
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        // only merge-safe ops: checked on the request, then on what it parses to
+        let mut problems = Vec::new();
+        for (i, o) in list.iter().enumerate() {
+            let name = o.get("op").and_then(Value::as_str).unwrap_or("");
+            let has = |k: &str| o.get(k).is_some();
+            let ok = match name {
+                "capture" | "create" => true,
+                "tag" | "untag" => !has("expected_version") && !has("targets") && !has("where"),
+                _ => false,
+            };
+            // a reason belongs to a change of something that exists (a tag
+            // on an owner-set list needs one, KR-001); a capture makes a new
+            // item, so a reason on it is refused rather than dropped
+            if ok && matches!(name, "capture" | "create") && has("reason") {
+                problems.push(
+                    Problem::new(
+                        format!("/ops/{i}/reason"),
+                        "invalid_argument",
+                        "a capture makes a new item and takes no reason; reason goes on tag or untag",
+                    )
+                    .fix("drop reason from this op"),
+                );
+            }
+            if !ok {
+                problems.push(
+                    Problem::new(
+                        format!("/ops/{i}/op"),
+                        "not_supported",
+                        format!(
+                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, tag and untag by id with no version, comment); {name:?} needs plan, then apply"
+                        ),
+                    )
+                    .fix("send this batch to plan, then apply the plan_id"),
+                );
+            }
+        }
+        if !problems.is_empty() {
+            let lead = problems.first().map(|p| p.code);
+            return Err(ApplyErr::Refused(Refused {
+                problems,
+                lead,
+                ..Default::default()
+            }));
+        }
+        let (expanded, reasons, plugin_ops) = self.expand(who, ops).map_err(ApplyErr::Refused)?;
+        let parsed = flynnos_items::plan::parse_ops(schema, &expanded).map_err(|problems| {
+            ApplyErr::Refused(Refused {
+                problems,
+                ..Default::default()
+            })
+        })?;
+        for so in &parsed {
+            let safe = match &so.op {
+                flynnos_items::plan::Op::Create { .. } => {
+                    flynnos_items::plan::is_capture(schema, &so.op)
+                }
+                flynnos_items::plan::Op::Tag { expected, .. } => expected.is_none(),
+                _ => false,
+            };
+            if !safe {
+                problems.push(
+                    Problem::new(
+                        so.src.clone(),
+                        "not_supported",
+                        "apply without a plan takes a create only as a quick capture: the capture kind, its required fields only, no parent, links or handle",
+                    )
+                    .fix("send this batch to plan, then apply the plan_id"),
+                );
+            }
+        }
+        if !problems.is_empty() {
+            return Err(ApplyErr::Refused(Refused {
+                problems,
+                lead: Some("not_supported"),
+                ..Default::default()
+            }));
+        }
+        let mut planned = self
+            .reader
+            .plan(&actor, None, &expanded)
+            .map_err(ApplyErr::Refused)?;
+        self.judge_plan(who, &mut planned, &reasons)
+            .map_err(ApplyErr::Refused)?;
+        let now = self.reader.now_ms();
+        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "inline": true, "digest": planned.digest, "role": who.role().as_str()});
+        if !plugin_ops.is_empty() {
+            blob["plugin_ops"] = Value::Object(
+                plugin_ops
+                    .iter()
+                    .map(|(i, o)| (i.to_string(), json!(o)))
+                    .collect::<Map<_, _>>(),
+            );
+        }
+        if !reasons.is_empty() {
+            blob["reasons"] = Value::Object(
+                reasons
+                    .iter()
+                    .map(|(i, r)| (i.to_string(), json!(r)))
+                    .collect::<Map<_, _>>(),
+            );
+        }
+        let rules = self.plugins.rules();
+        match self.writer.commit_with(
+            &actor,
+            &self.stamp(who),
+            None,
+            &planned,
+            blob,
+            |view, live, recs| {
+                crate::rules::under_lock(rules, schema, view, live, recs, &reasons, who, now)
+            },
+        ) {
+            Err(failure) => Err(ApplyErr::Failed {
+                failure,
+                ops: ops.clone(),
+                presented: None,
+            }),
+            Ok(c) => {
+                im.bind(&actor.agent, key, &hash, c.no);
+                Ok(Done::Applied(ApplyOk {
+                    committed: c,
+                    ops: planned.ops.len(),
+                    warnings: planned.warnings.iter().map(|w| w.to_json()).collect(),
+                }))
+            }
+        }
+    }
+
+    /// The comment form of [`Tron::apply_inline`]: every op a comment, one
+    /// append-only batch under the key.
+    fn inline_comments(
+        &self,
+        who: &Principal,
+        list: &[Value],
+        key: &str,
+    ) -> Result<Done<ApplyOk>, ApplyErr> {
+        let schema = &**self.plugins.schema();
+        let mut problems = Vec::new();
+        let mut out: Vec<(u64, String)> = Vec::new();
+        for (i, o) in list.iter().enumerate() {
+            let path = format!("/ops/{i}");
+            if o.get("op").and_then(Value::as_str) != Some("comment") {
+                problems.push(
+                    Problem::new(
+                        format!("{path}/op"),
+                        "not_supported",
+                        "comments are their own append-only batch; send them without other ops",
+                    )
+                    .fix("send the comments in one apply and the other ops in another"),
+                );
+                continue;
+            }
+            if let Some(k) = o.as_object().and_then(|m| {
+                m.keys()
+                    .find(|k| !["op", "id", "body"].contains(&k.as_str()))
+            }) {
+                problems.push(Problem::new(
+                    format!("{path}/{k}"),
+                    "invalid_argument",
+                    format!("unknown property {k}; a comment is {{op, id, body}}"),
+                ));
+                continue;
+            }
+            let id = o.get("id").and_then(Value::as_str).unwrap_or("");
+            let id = match flynnos_items::plan::parse_id(schema, id) {
+                Ok(n) => n,
+                Err(m) => {
+                    problems.push(Problem::new(format!("{path}/id"), "invalid_argument", m));
+                    continue;
+                }
+            };
+            match o.get("body").and_then(Value::as_str) {
+                Some(b)
+                    if !b.trim().is_empty() && b.chars().count() <= MAX_INLINE_COMMENT_CHARS =>
+                {
+                    out.push((id, b.to_owned()))
+                }
+                _ => problems.push(Problem::new(
+                    format!("{path}/body"),
+                    "invalid_argument",
+                    format!("body must be 1 to {MAX_INLINE_COMMENT_CHARS} characters"),
+                )),
+            }
+        }
+        if !problems.is_empty() {
+            return Err(ApplyErr::Refused(Refused {
+                problems,
+                ..Default::default()
+            }));
+        }
+        match self.comment_many(who, &out, key) {
+            Ok(Done::Applied(c)) => Ok(Done::Applied(ApplyOk {
+                committed: c,
+                ops: out.len(),
+                warnings: Vec::new(),
+            })),
+            Ok(Done::Replay { rc, token }) => Ok(Done::Replay { rc, token }),
+            Ok(Done::Reused { rc }) => Ok(Done::Reused { rc }),
+            Err(failure) => Err(ApplyErr::Failed {
+                failure,
+                ops: Value::Array(list.to_vec()),
+                presented: None,
+            }),
+        }
+    }
+
     /// Judge a fresh plan with CLU over the live state: new violations of
     /// `Enforce` rules refuse it (all of them, each at its step); `Shadow`
     /// rules add warnings.
@@ -744,7 +1007,15 @@ where
                     .map(Some)?
             }
             (None, Some(k)) => k.as_str().map(str::to_owned),
-            (None, None) => None,
+            // an op about no one item (a registry op such as add_category):
+            // the first kind its plugin registered it for stands in
+            (None, None) => self
+                .plugins
+                .ops()
+                .iter()
+                .find(|o| o.op == name)
+                .and_then(|o| o.kinds.first())
+                .map(|k| (*k).to_owned()),
         };
         let Some(kind) = kind else {
             return Err(vec![Problem::new(
