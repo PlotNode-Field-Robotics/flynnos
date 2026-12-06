@@ -259,3 +259,9 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (18:49).
 1. **The `answer` on a question is the one protected field.** Only a verified owner may set, change, unset or move it, by any path: update, create, kind change, `for_each`, bulk `where`, or undo. An answer is always really Flynn's.
 2. **Every other field stays open to agents** (F-015 #5): an agent may change it, with a reason when Flynn set it.
 3. **Top-level categories stay Flynn's** (F-012). That covers creating and archiving them. Agents may manage second-level categories.
+
+## F-026 (2026-12-05): only Flynn closes an unanswered question
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (19:42).
+1. **A question with no answer can only be marked answered or closed by a verified owner.**
+2. **Agents may still cancel an unanswered question, with a reason** (as KR-001).
+3. This closes the gap left by F-025, which protected only the `answer` field.
