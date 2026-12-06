@@ -1,0 +1,55 @@
+# PORTAL for the Mac: a release build for Apple silicon, kept as a workflow
+# artifact (nothing is published). Not a required check; the macos-15 test job
+# in `ci` is what keeps PORTAL building on macOS.
+#
+# Download: Actions > portal-mac > the run > Artifacts > portal-macos-arm64.
+# The binary is not code-signed: on first run, right-click > Open, or run
+# `xattr -d com.apple.quarantine ./portal` once.
+name: portal-mac
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/portal/**"
+      - "crates/portal-live/**"
+      - "crates/flynnos-ui-core/**"
+      - "crates/flynnos-ui-tui/**"
+      - ".github/workflows/portal-mac.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portal-mac-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked -p portal
+      - name: Package
+        run: |
+          mkdir out
+          cp target/release/portal out/portal
+          file out/portal
+          (cd out && shasum -a 256 portal > portal.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portal-macos-arm64
+          path: out/
+          if-no-files-found: error
+          retention-days: 30

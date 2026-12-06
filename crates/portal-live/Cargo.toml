@@ -1,0 +1,25 @@
+[package]
+name = "portal-live"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "PORTAL's live side: the connection to FlynnOS on ARCADE (MCP over an ssh transport, read-mostly, agent `portal`), the polling worker, and the lenses that turn live data into main-view panels. No window code; tested without a GPU."
+license.workspace = true
+
+[dependencies]
+flynnos-ui-core = { path = "../flynnos-ui-core" }
+# The event schema and the pure turn/group views behind the Claude panel.
+lightcycle = { path = "../lightcycle" }
+# MCP is JSON-RPC lines on stdio; the same serde_json the core crates use.
+serde_json = "1"
+# Reads the connector entry of flynnos.toml (F-017). Parse only, no derive.
+# The pop-up terminal: a VT100/xterm screen model fed by the ssh session's output.
+# no `std`: vte then keeps its OSC buffer fixed-size, so an unterminated
+# ESC ] cannot grow without bound
+vt100 = { version = "0.18", default-features = false }
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+
+[[bin]]
+name = "fake-arcade"
+path = "src/bin/fake-arcade.rs"
