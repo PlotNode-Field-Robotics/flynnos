@@ -226,6 +226,7 @@ where
                     .map(|s| serde_json::to_value(s).unwrap())
                     .collect(),
                 at_ms: now,
+                meta: None,
             },
             effects,
             outcome: Outcome {
@@ -539,6 +540,15 @@ fn only_tightens_is_false_for_every_kind() {
 }
 
 #[test]
+fn create_has_no_inverse_even_with_the_minted_target() {
+    // The engine now passes the applied step with `target` set to the id the
+    // create minted; the vocabulary still has no step that removes an item.
+    let r = Rig::new(open(Mem::new()));
+    let c = step("item.create", Some("FT-5"), json!({"kind": "task"}));
+    assert!(r.domain.inverse(&c, None, None).is_none());
+}
+
+#[test]
 fn inverses_use_before_values() {
     let r = Rig::new(open(Mem::new()));
     let before = json!({"kind": "task", "fields": {"title": "old", "priority": 1}, "parent": "FT-1",
@@ -803,6 +813,7 @@ fn ids_chosen_before_another_create_are_refused_not_renumbered() {
             plan_id: None,
             steps: vec![],
             at_ms: 3,
+            meta: None,
         },
         effects: vec![prep.records],
         outcome: Outcome {
@@ -835,6 +846,7 @@ fn ordered_calls_and_garbage_effects_are_refused() {
         plan_id: None,
         steps: vec![],
         at_ms: 1,
+        meta: None,
     };
     assert_eq!(
         r.journal.append_intent(&intent),
@@ -1890,6 +1902,7 @@ fn atomic(p: &Principal, now: u64, effects: Vec<Vec<Value>>) -> AtomicBatch {
             plan_id: None,
             steps: vec![],
             at_ms: now,
+            meta: None,
         },
         effects,
         outcome: Outcome {
