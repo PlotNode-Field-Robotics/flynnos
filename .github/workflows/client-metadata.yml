@@ -39,12 +39,16 @@ jobs:
           set -u
           report="$RUNNER_TEMP/report.md"
           : > "$report"
+          # what a fetched value may put in an issue: no backticks or @
+          # (no code spans, no mentions), no control characters, 300 chars
+          clean() { tr -d '`@\000-\037' | cut -c1-300; }
           n=$(jq '.clients | length' ci/remote-clients.json)
           for i in $(seq 0 $((n - 1))); do
             pin=$(jq -c ".clients[$i]" ci/remote-clients.json)
             id=$(jq -r .client_id <<<"$pin")
             name=$(jq -r .name <<<"$pin")
-            if ! doc=$(curl -fsSL --max-time 20 -H 'Accept: application/json' "$id"); then
+            if ! doc=$(curl -fsS --proto '=https' --proto-redir '=https' -L --max-redirs 3 \
+                --max-filesize 65536 --max-time 20 -H 'Accept: application/json' "$id"); then
               echo "- $name: fetching $id failed" >> "$report"
               continue
             fi
@@ -56,7 +60,7 @@ jobs:
               want=$(jq -cS ".$k" <<<"$pin")
               got=$(jq -cS ".$k" <<<"$doc")
               if [ "$want" != "$got" ]; then
-                echo "- $name: \`$k\` is \`$got\`, pinned \`$want\`" >> "$report"
+                printf -- '- %s: %s is %s, pinned %s\n' "$name" "$k" "$(printf '%s' "$got" | clean)" "$want" >> "$report"
               fi
             done
           done
@@ -72,9 +76,16 @@ jobs:
           title="background: remote client metadata changed"
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           { echo "A pinned remote MCP client's published metadata differs from ci/remote-clients.json (run: $run_url)."; echo; cat "$RUNNER_TEMP/report.md"; echo; echo "Check the change, then update the pin and the [[remote.client]] entry on ARCADE (redirect_uris), or open a decision if the client changed in a way the design does not allow. This job never blocks a pull request."; } > "$RUNNER_TEMP/body.md"
-          num=$(gh issue list --repo "$repo" --label nightly --state open --search "in:title \"$title\"" --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          # the label may not exist in a fresh repo: make it, or go without
+          label=nightly
+          if ! gh label list --repo "$repo" --limit 200 --json name --jq '.[].name' | grep -qx nightly; then
+            gh label create nightly --repo "$repo" --color BFD4F2 --description "found by a background job" >/dev/null 2>&1 || label=
+          fi
+          num=$(gh issue list --repo "$repo" --state open --search "in:title \"$title\"" --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
           if [ -n "$num" ]; then
             gh issue comment "$num" --repo "$repo" --body-file "$RUNNER_TEMP/body.md"
+          elif [ -n "$label" ]; then
+            gh issue create --repo "$repo" --title "$title" --label "$label" --body-file "$RUNNER_TEMP/body.md"
           else
-            gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/body.md"
+            gh issue create --repo "$repo" --title "$title" --body-file "$RUNNER_TEMP/body.md"
           fi
