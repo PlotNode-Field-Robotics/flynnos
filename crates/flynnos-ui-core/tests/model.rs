@@ -546,8 +546,19 @@ impl Lens for TicketKeys {
         )?;
         r.action(
             Action::new("tickets.ask", "Answer the question")
-                .scope(panel)
+                .scope(panel.clone())
                 .key("a"),
+        )?;
+        // Flynn's call: `space` stays the leader; `x` selects, `D` closes (done).
+        r.action(
+            Action::new("tickets.select", "Select")
+                .scope(panel.clone())
+                .key("x"),
+        )?;
+        r.action(
+            Action::new("tickets.done", "Close as done")
+                .scope(panel)
+                .key("D"),
         )?;
         // Viewer overlay: J/K page (K is GEM elsewhere), esc closes.
         r.action(
@@ -769,56 +780,44 @@ fn scoped_clashes_need_an_override() {
         .unwrap();
 }
 
-/// `space` is a leader today; whether it becomes "select" is Flynn's call
-/// (pending). Both work as data, without code changes.
+/// Flynn's decision: `space` stays the leader everywhere, including in
+/// Tickets; tickets select with `x` and close as done with `D`.
 #[test]
-fn space_can_be_leader_or_select() {
-    struct Select(Scope, bool);
-    impl Lens for Select {
-        fn id(&self) -> &'static str {
-            "sel"
-        }
-        fn register(&self, r: &mut Registrar<'_>) -> Result<(), RegistryError> {
-            let a = Action::new("sel.select", "Select").scope(self.0.clone());
-            r.action(if self.1 {
-                a.override_key("space")
-            } else {
-                a.key("space")
-            })
-        }
-    }
-    // Leader (default): space opens which-key.
+fn space_is_the_leader_and_tickets_select_with_x_and_close_with_d() {
     let mut m = tickets_model();
-    keys(&mut m, "space");
-    assert!(matches!(m.view().overlay, Some(OverlayVm::WhichKey { .. })));
-    keys(&mut m, "esc");
-
-    // Select in one panel only: an override there; the leader stays elsewhere.
-    m.install(Box::new(Select(Scope::panel("tickets"), true)))
-        .unwrap();
     keys(&mut m, "t");
     keys(&mut m, "space");
-    assert!(m.view().overlay.is_none());
-    keys(&mut m, "l");
-    keys(&mut m, "space");
-    assert!(matches!(m.view().overlay, Some(OverlayVm::WhichKey { .. })));
+    let Some(OverlayVm::WhichKey { prefix, .. }) = m.view().overlay else {
+        panic!("space opens which-key in Tickets too")
+    };
+    assert_eq!(prefix, "space");
     keys(&mut m, "esc");
-    m.uninstall("sel");
-
-    // Select everywhere: move the leader actions off space in one batch,
-    // then space is free for a global select.
-    let mut m = tickets_model();
-    assert!(m.install(Box::new(Select(Scope::Global, false))).is_err());
-    m.rebind_many(&[
-        ("ui.palette.open".into(), vec!["cmd-k", ":"]),
-        ("ui.focus.claude".into(), vec!["g c"]),
-        ("ui.zoom".into(), vec!["z"]),
-    ])
-    .unwrap();
-    m.install(Box::new(Select(Scope::Global, false))).unwrap();
-    keys(&mut m, "space");
-    assert_eq!(m.view().overlay, None);
-    assert!(m.messages().is_empty());
+    keys(&mut m, "x");
+    assert_eq!(toast(&m), "ran tickets.select");
+    keys(&mut m, "D");
+    assert_eq!(toast(&m), "ran tickets.done");
+    keys(&mut m, "X");
+    assert!(m.view().toast.is_none(), "X is not bound any more");
+    // Outside Tickets neither key does anything.
+    keys(&mut m, "l");
+    keys(&mut m, "x");
+    keys(&mut m, "D");
+    assert!(m.view().toast.is_none());
+    // A lens cannot take `space` in a panel without an explicit override.
+    struct Grab;
+    impl Lens for Grab {
+        fn id(&self) -> &'static str {
+            "grab"
+        }
+        fn register(&self, r: &mut Registrar<'_>) -> Result<(), RegistryError> {
+            r.action(
+                Action::new("grab.space", "space")
+                    .scope(Scope::panel("logs"))
+                    .key("space"),
+            )
+        }
+    }
+    assert!(m.install(Box::new(Grab)).is_err());
 }
 
 #[test]
