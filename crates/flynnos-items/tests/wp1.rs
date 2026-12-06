@@ -422,8 +422,9 @@ fn targets_carry_their_own_versions_and_a_stale_one_names_its_place() {
     run(
         &s,
         "b",
-        json!([{"op":"update","id":"FT-2","expected_version":"v:1","set":{"body":"x"}}]),
+        json!([{"op":"update","id":"FT-2","expected_version":"v:1","set":{"status":"doing"}}]),
     );
+    // a close wants the status: B's change overlaps (a body edit would not)
     let e = s
         .plan(
             &actor("a"),
