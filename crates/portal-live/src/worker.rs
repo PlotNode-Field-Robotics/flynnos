@@ -68,6 +68,9 @@ pub fn jobs() -> Vec<Job> {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct Live {
+    /// How to start the ARCADE link again, for the full tickets view's own.
+    spawn: Option<crate::config::CommandSpec>,
+    full_tickets_given: AtomicBool,
     shared: Arc<Shared>,
     events: Receiver<UiEvent>,
     stop: Arc<AtomicBool>,
@@ -108,6 +111,8 @@ impl Live {
             }
             let _ = tx.send(UiEvent::Gridd(GriddStatus::NotConnected));
             return Live {
+                spawn: None,
+                full_tickets_given: AtomicBool::new(false),
                 shared,
                 events,
                 stop,
@@ -128,16 +133,34 @@ impl Live {
                 CheckState::Pending,
             ));
         }
+        let spawn = Some(conn.spawn.clone());
         let (s2, stop2) = (Arc::clone(&shared), Arc::clone(&stop));
         std::thread::Builder::new()
             .name("portal-live".into())
             .spawn(move || run(&conn, &jobs, &s2, &tx, &stop2))
             .ok();
         Live {
+            spawn,
+            full_tickets_given: AtomicBool::new(false),
             shared,
             events,
             stop,
         }
+    }
+
+    /// The full tickets view (list, lanes, edits), once, when the link is up.
+    /// It has a link of its own and loads its list when made, so it waits
+    /// until the worker knows ARCADE answers. The caller swaps it for the
+    /// summary panel.
+    pub fn take_full_tickets(&self) -> Option<Box<dyn flynnos_ui_core::Lens>> {
+        let spec = self.spawn.clone()?;
+        if !self.shared.read(|s| matches!(s.link, Link::Up { .. })) {
+            return None;
+        }
+        if self.full_tickets_given.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Box::new(crate::tickets_backend::LiveTicketsLens::new(spec)))
     }
 
     pub fn shared(&self) -> Arc<Shared> {

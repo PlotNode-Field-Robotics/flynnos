@@ -122,3 +122,33 @@ host = "arcade"        # a Host from ~/.ssh/config (or user@host)
 Scope note: this terminal is a full login shell as the owner. Whether it
 should instead be limited to the toolkit is Flynn's call; it stays as built
 until he decides.
+
+## The tickets view and writing
+
+Once the link is up, the Tickets panel becomes the full tickets view (list,
+lanes, edit, move, comment, bulk, capture) on live data. It has an ssh link of
+its own, separate from the polling worker, and writes through `plan`/`apply`,
+`comment`, the inline `capture` and `mark_seen` applies, and `release`.
+
+- **Who a write is by.** MCP has no way to attribute a write to the human
+  owner: every write is stamped with the key's agent name (`portal`) and the
+  role `agent`. The owner role needs an owner proof (Touch ID, F-025), which is
+  never carried over MCP (F-015). So the view runs with `is_owner() = false`:
+  answering a question and releasing a claim without its token are disabled;
+  everything else writes, as `portal`.
+- **Read-only key.** If the key's forced command says `--read-only true`, the
+  server refuses every write as `read_only`. The view then shows a
+  `READ-ONLY` banner in its status line instead of failing silently, and stops
+  sending `mark_seen`.
+- **To let PORTAL write**, change only the forced command of PORTAL's key on
+  ARCADE (the key, the agent name and `restrict` stay):
+
+  ```
+  restrict,command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent portal --read-only false" ssh-ed25519 AAAA... portal
+  ```
+
+  The same key is used for the polling worker, which only reads.
+- Limits for now: each action blocks the window for one round trip; the
+  server's `find` filters by equality and orders by `id`, `updated` or
+  `urgency` only, `group_by` is not sent, and `get` carries the last comment
+  only, so the detail shows the newest comment.

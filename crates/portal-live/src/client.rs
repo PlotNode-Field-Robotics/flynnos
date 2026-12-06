@@ -222,6 +222,26 @@ impl McpClient {
 
     /// `tools/call`: the tool's structured result.
     pub fn call(&mut self, tool: &str, args: Value, timeout: Duration) -> Result<Value, LinkError> {
+        match self.call_full(tool, args, timeout)? {
+            (false, body) => Ok(body),
+            (true, body) => {
+                let e = &body["error"];
+                Err(LinkError::Tool(
+                    clean(e["code"].as_str().unwrap_or("error")),
+                    clean(e["message"].as_str().unwrap_or("")),
+                ))
+            }
+        }
+    }
+
+    /// `tools/call` keeping a refused call's whole body: `(is_error, body)`.
+    /// A refusal carries more than a code (the `fix`, a conflict's fields).
+    pub fn call_full(
+        &mut self,
+        tool: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> Result<(bool, Value), LinkError> {
         let r = self.request(
             "tools/call",
             json!({"name": tool, "arguments": args}),
@@ -235,13 +255,6 @@ impl McpClient {
                     .map_err(|_| LinkError::Protocol("the reply is not JSON".into()))?
             }
         };
-        if r["isError"].as_bool() == Some(true) {
-            let e = &body["error"];
-            return Err(LinkError::Tool(
-                clean(e["code"].as_str().unwrap_or("error")),
-                clean(e["message"].as_str().unwrap_or("")),
-            ));
-        }
-        Ok(body)
+        Ok((r["isError"].as_bool() == Some(true), body))
     }
 }

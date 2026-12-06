@@ -53,6 +53,17 @@ pub fn read_line_capped<R: BufRead>(r: &mut R, cap: usize) -> std::io::Result<Li
     Ok(Line::Text(String::from_utf8_lossy(&buf).into_owned()))
 }
 
+/// Today's date (`YYYY-MM-DD`) in the home zone from the Mac's own clock; the
+/// fallback when the ledger has not said what today is.
+pub fn local_date_today() -> String {
+    let name = std::env::var("FLYNNOS_TIME_ZONE").unwrap_or_else(|_| "America/Phoenix".into());
+    let tz = jiff::tz::TimeZone::get(&name).unwrap_or(jiff::tz::TimeZone::UTC);
+    jiff::Timestamp::now()
+        .to_zoned_datetime(tz)
+        .strftime("%Y-%m-%d")
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
