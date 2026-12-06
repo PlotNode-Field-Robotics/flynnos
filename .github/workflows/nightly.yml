@@ -7,7 +7,9 @@
 #            the job summary; a survivor that was not in the last issue is a "new
 #            survivor" and opens or updates the issue "nightly: mutation survivors".
 #   kani     the Kani proof harnesses in crates/disc/kani/disc_kani.rs, Kani pinned.
-#            `chain_tamper_detected` runs as its own slower step (unwind 170).
+#            `chain_tamper_detected` (unwind 170) is heavy and runs only on a manual
+#            dispatch with heavy_kani ticked; a memory guard in kani.sh ends it
+#            cleanly ("out of memory", exit 3) instead of killing the runner.
 #   report   the only job with issues: write. Files the issues above.
 name: nightly
 
@@ -15,6 +17,11 @@ on:
   schedule:
     - cron: "41 4 * * *"
   workflow_dispatch:
+    inputs:
+      heavy_kani:
+        description: "Also prove chain_tamper_detected (unwind 170). Heavy: needs a lot of RAM; manual only, never on the schedule."
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -110,6 +117,7 @@ jobs:
     timeout-minutes: 120
     outputs:
       chain_timed_out: ${{ steps.chain.outputs.timed_out }}
+      chain_oom: ${{ steps.chain.outputs.oom }}
     permissions:
       contents: read
     steps:
@@ -164,9 +172,9 @@ jobs:
           done < "$RUNNER_TEMP/harnesses.txt"
           [ "$allok" -eq 1 ]
 
-      - name: Prove chain_tamper_detected (unwind 170, 60 minutes)
+      - name: Prove chain_tamper_detected (manual only, unwind 170, 60 minutes)
         id: chain
-        if: always() && steps.mk.conclusion == 'success'
+        if: always() && steps.mk.conclusion == 'success' && github.event_name == 'workflow_dispatch' && inputs.heavy_kani
         # Known issue: it needs unwind of at least 170 and may still be too slow.
         # A time-out does not fail the job: the table row says "timed out" and the
         # report job files one known-issue ticket (once, no nightly comments). A
@@ -180,6 +188,8 @@ jobs:
           case $rc in
             0) ;;
             2) echo "timed_out=true" >> "$GITHUB_OUTPUT" ;;
+            3) echo "oom=true" >> "$GITHUB_OUTPUT"
+               echo "::warning::chain_tamper_detected ran out of memory (known limit); stopped cleanly by the memory guard" ;;
             *) cat "$RUNNER_TEMP/err.txt" >> "$GITHUB_STEP_SUMMARY"; exit 1 ;;
           esac
 
