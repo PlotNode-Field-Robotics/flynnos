@@ -278,3 +278,8 @@ Flynn's words: same source (10:03, 10:18). Issue #142.
 3. A short written proof (`docs/proofs/chain-tamper.md`): two verifying ledgers that differ have different heads unless SHA-256 collides, for any length.
 4. A nightly fuzz target tampers with real ledgers using real SHA-256.
 5. Assumption: no SHA-256 collisions (as DISC already assumes). The induction step is checked by reading, not by a tool.
+
+## F-029 (2026-12-06): FlynnOS on ARCADE, reached over SSH for now
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 11:00, 11:09).
+1. FlynnOS's ledger service runs on ARCADE. The Claude app on the Mac starts `flynnos-mcp` on ARCADE through SSH (keys only, home network). Claude still uses FlynnOS through MCP; SSH is only the transport. Claude also keeps SSH to the Mac and ARCADE for maintenance.
+2. No final decision on a remote connector. Research is running on a free, open-source OAuth design (remote MCP over the internet) for the phone and Claude on the web; revisit as needs arise.
