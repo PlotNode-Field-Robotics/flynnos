@@ -99,7 +99,7 @@ fn the_lens_shows_the_services_own_lines_oldest_first_with_the_newest_last() {
     let d = Daemon::start();
     // wait for the daemon to say "ready" (and for the hub socket to exist)
     let end = Instant::now() + Duration::from_secs(30);
-    let (mut c, mut v) = loop {
+    let (mut c, v) = loop {
         assert!(Instant::now() < end, "the service never became ready");
         if let Ok(mut c) = McpClient::connect(&d.mcp(), Duration::from_secs(10)) {
             let v = read(&mut c);
@@ -129,23 +129,26 @@ fn the_lens_shows_the_services_own_lines_oldest_first_with_the_newest_last() {
     // the panel: tabs on top, the newest line last
     let (head, body) = logs::parts(&v, 0, Level::Info);
     assert!(head.len() == 2 && !body.is_empty());
-    let last: String = body
-        .last()
-        .unwrap()
+    // later services may still log after "ready" (usb scan): the panel's
+    // end is the newest shown entry, a rate-limit marker or not
+    let text =
+        |l: &Vec<flynnos_ui_core::Span>| l.iter().map(|s| s.text.as_str()).collect::<String>();
+    let newest = v
+        .entries
         .iter()
-        .map(|s| s.text.as_str())
-        .collect();
-    // later services may still log after "ready" (usb scan): whatever is
-    // newest is what the panel ends with
-    let newest = &v.entries.last().unwrap().message;
-    assert!(last.contains(newest.as_str()), "{last} / {newest}");
+        .rev()
+        .find(|e| e.level >= Level::Info && e.dropped.is_none())
+        .expect("an info line");
+    let tail: Vec<String> = body.iter().rev().take(5).map(text).collect();
+    assert!(
+        tail.iter().any(|l| l.contains(newest.message.as_str())),
+        "{tail:?} / {}",
+        newest.message
+    );
     // reading again later gives a view that is at least as new
     std::thread::sleep(Duration::from_millis(300));
     let again = read(&mut c);
     assert!(again.entries.len() >= v.entries.len());
-    assert_eq!(
-        again.entries.last().map(|e| e.seq),
-        v.entries.last().map(|e| e.seq)
-    );
-    v.entries.clear();
+    let seq = |v: &logs::LogsView| v.entries.last().map(|e| e.seq);
+    assert!(seq(&again) >= seq(&v));
 }

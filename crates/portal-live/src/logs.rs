@@ -234,6 +234,8 @@ fn clip(s: &str, n: usize) -> String {
 pub fn parts(v: &LogsView, tab: usize, floor: Level) -> (Vec<Line>, Vec<Line>) {
     let mut all = lines(v, tab, floor);
     let body = all.split_off(2.min(all.len()));
+    // the tab line and the blank line under it are `lines()`' first two
+    debug_assert!(all.len() == 2, "lines() starts with the tabs and a blank");
     (all, body)
 }
 
