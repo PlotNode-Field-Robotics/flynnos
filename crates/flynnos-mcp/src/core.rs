@@ -130,7 +130,21 @@ where
         self.call_with(name, args, who, &crate::activity::CallMeta::default())
     }
 
+    /// One call, and one `mcp` line on the log feed when it is refused
+    /// (unknown tool, arguments refused by the schema, or refused by the
+    /// handler).
     pub(crate) fn dispatch(
+        &self,
+        name: &str,
+        args: Option<Map<String, Value>>,
+        who: &Ident,
+    ) -> CallToolResult {
+        let r = self.dispatch_inner(name, args, who);
+        self.log_refused(name, who, &r);
+        r
+    }
+
+    fn dispatch_inner(
         &self,
         name: &str,
         args: Option<Map<String, Value>>,
@@ -151,7 +165,7 @@ where
         if !errs.is_empty() {
             return arg_refused(def, &errs);
         }
-        let r = match name {
+        match name {
             "brief" => self.brief(&args),
             "find" => self.find(&args),
             "get" => self.get(&args),
@@ -162,9 +176,7 @@ where
             "release" => self.release(&args, who),
             "comment" => self.comment(&args, who),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
-        };
-        self.log_refused(name, who, &r);
-        r
+        }
     }
 
     /// A refused call goes to the log feed as one `mcp` line: tool, agent and
@@ -179,6 +191,19 @@ where
             .and_then(|v| v.pointer("/error/code"))
             .and_then(Value::as_str)
             .unwrap_or("unknown");
+        self.note_refused(name, who, code);
+    }
+
+    /// Record a refused call on the log feed: tool, agent and code only.
+    /// The transport calls this for a tool name it does not know.
+    pub fn note_refused(&self, name: &str, who: &Ident, code: &str) {
+        // a made-up tool name is shown short and cleaned, never in full
+        let shown: String = name
+            .chars()
+            .take(64)
+            .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+            .collect();
+        let name = shown.as_str();
         let agent = who.actor.as_ref().map_or("-", |a| a.agent.as_str());
         self.logs.log(
             "mcp",

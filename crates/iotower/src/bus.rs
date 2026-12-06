@@ -130,6 +130,11 @@ impl LogBus {
         self.lock().tail(f, since, limit)
     }
 
+    /// How many retained entries match, with no limit.
+    pub fn count(&self, f: &Filter, since: Option<u64>) -> usize {
+        self.lock().count(f, since)
+    }
+
     pub fn summary(&self) -> Summary {
         self.lock().summary()
     }

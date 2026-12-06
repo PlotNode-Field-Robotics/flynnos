@@ -32,6 +32,21 @@ fn aerr(p: &str, m: impl Into<String>) -> ArgError {
     }
 }
 
+/// Cut a row's message by at least `over` bytes (at a char boundary).
+fn shorten(row: &mut Value, over: usize) {
+    let Some(m) = row["message"].as_str() else {
+        return;
+    };
+    let keep = m.len().saturating_sub(over + 4);
+    let mut i = keep;
+    while i > 0 && !m.is_char_boundary(i) {
+        i -= 1;
+    }
+    let cut = format!("{}\u{2026}", &m[..i]);
+    row["message"] = json!(cut);
+    row["message_cut"] = json!(true);
+}
+
 fn levels_obj(l: &[u64; 5]) -> Value {
     let mut m = Map::new();
     for (lv, n) in Level::ALL.iter().zip(l) {
@@ -215,7 +230,7 @@ where
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
         let t = self.logs.tail(&filter, since, limit);
         if args.get("count_only").and_then(Value::as_bool) == Some(true) {
-            let n = self.logs.tail(&filter, since, 1000).entries.len();
+            let n = self.logs.count(&filter, since);
             return Ok(json!({"view": VIEW, "count": n, "cursor": t.cursor}));
         }
         let mut rows: Vec<Value> = t.entries.iter().map(|e| self.log_entry(e)).collect();
@@ -234,7 +249,32 @@ where
             };
             used -= gone.map_or(0, |r| size_of(&r) + 1);
         }
-        if truncated && since.is_some() {
+        // one row still too big: shorten its message, then drop its fields
+        if used > room
+            && let Some(row) = rows.first_mut()
+        {
+            truncated = true;
+            shorten(row, used - room);
+            used = size_of(row) + 1;
+            if used > room {
+                if let Some(o) = row.as_object_mut() {
+                    o.remove("fields");
+                    o.insert("fields_cut".into(), json!(true));
+                }
+                used = size_of(row) + 1;
+            }
+            if used > room {
+                return Err((
+                    "payload_too_large",
+                    format!(
+                        "max_bytes {max_bytes} cannot hold one log entry; send at least {}",
+                        used + 300
+                    ),
+                    vec![aerr("/max_bytes", format!("at least {}", used + 300))],
+                ));
+            }
+        }
+        if truncated && since.is_some() && !rows.is_empty() {
             cursor = t.entries[rows.len() - 1].touched;
         }
         let mut out = json!({

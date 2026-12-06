@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 /// The program and arguments: follow, JSON, no backlog.
-pub const PROGRAM: &str = "journalctl";
+/// An absolute path, so a `journalctl` earlier on `PATH` is never run.
+pub const PROGRAM: &str = "/usr/bin/journalctl";
 pub const ARGS: &[&str] = &["-f", "-o", "json", "--lines=0", "--no-pager"];
 
 /// A started command: its stdout as lines, and a way to stop it from
@@ -83,9 +84,35 @@ fn text(v: &Value) -> Option<String> {
     }
 }
 
-/// One `journalctl -o json` line as a record; `None` for lines that are not
-/// a journal entry or carry no message.
-pub fn parse_line(line: &str) -> Option<Record> {
+/// A unit name as the feed groups it: the instance after `@` is dropped (so
+/// no uid or tty reaches a source name: `user@1000.service` is `user`),
+/// short-lived units are grouped (`session-*.scope` is `session`, other
+/// scopes `scope`, `run-*` transient units `run`), and the type suffix goes.
+pub fn unit_group(u: &str) -> String {
+    let scope = u.ends_with(".scope");
+    let base = u.split('@').next().unwrap_or(u);
+    let base = [
+        ".service", ".scope", ".socket", ".timer", ".mount", ".slice", ".target", ".path",
+        ".device", ".swap",
+    ]
+    .iter()
+    .find_map(|sfx| base.strip_suffix(sfx))
+    .unwrap_or(base);
+    if base.starts_with("session-") {
+        "session".into()
+    } else if scope {
+        "scope".into()
+    } else if base.starts_with("run-") {
+        "run".into()
+    } else if base.is_empty() {
+        "unit".into()
+    } else {
+        base.into()
+    }
+}
+
+/// A parsed line and the raw unit names it came from (for skipping).
+fn parse(line: &str) -> Option<(Record, Vec<String>)> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     let o = v.as_object()?;
     let msg = text(o.get("MESSAGE")?)?;
@@ -94,20 +121,22 @@ pub fn parse_line(line: &str) -> Option<Record> {
         .and_then(text)
         .map_or(Level::Info, |p| level_of(&p));
     let kernel = o.get("_TRANSPORT").and_then(Value::as_str) == Some("kernel");
-    let unit = o
-        .get("_SYSTEMD_UNIT")
-        .and_then(text)
-        .or_else(|| o.get("SYSLOG_IDENTIFIER").and_then(text));
-    let source = if kernel {
-        Source::sanitize("kernel")
+    let sys_unit = o.get("_SYSTEMD_UNIT").and_then(text);
+    let user_unit = o.get("_SYSTEMD_USER_UNIT").and_then(text);
+    let raw: Vec<String> = sys_unit.iter().chain(user_unit.iter()).cloned().collect();
+    let (source, unit) = if kernel {
+        (Source::sanitize("kernel"), None)
+    } else if let Some(u) = &user_unit {
+        let g = unit_group(u);
+        (Source::sanitize("systemd.user").child(&g), Some(g))
+    } else if let Some(u) = sys_unit
+        .clone()
+        .or_else(|| o.get("SYSLOG_IDENTIFIER").and_then(text))
+    {
+        let g = unit_group(&u);
+        (Source::sanitize("systemd").child(&g), Some(g))
     } else {
-        match &unit {
-            Some(u) => {
-                let short = u.strip_suffix(".service").unwrap_or(u);
-                Source::sanitize("systemd").child(short)
-            }
-            None => Source::sanitize("systemd"),
-        }
+        (Source::sanitize("systemd"), None)
     };
     let mut r = Record::new(source, level, msg);
     if let Some(us) = o
@@ -117,19 +146,25 @@ pub fn parse_line(line: &str) -> Option<Record> {
     {
         r = r.at(us / 1000);
     }
-    if let Some(u) = unit
-        && !kernel
-    {
+    if let Some(u) = unit {
         r = r.field("unit", u);
     }
-    Some(r)
+    Some((r, raw))
 }
 
-/// Is this record from one of the skipped units (by unit name prefix)?
-fn skipped(r: &Record, skip_units: &[String]) -> bool {
-    r.fields
-        .get("unit")
-        .is_some_and(|u| skip_units.iter().any(|s| u.starts_with(s.as_str())))
+/// One `journalctl -o json` line as a record; `None` for lines that are not
+/// a journal entry or carry no message. Kernel lines go to `kernel`, system
+/// units to `systemd.<unit>`, user units to `systemd.user.<unit>` (grouped by
+/// [`unit_group`]). Only the message, priority, time and unit are read.
+pub fn parse_line(line: &str) -> Option<Record> {
+    parse(line).map(|(r, _)| r)
+}
+
+/// Is this line from one of the skipped units (by unit name prefix, system
+/// or user unit)?
+fn skipped(raw: &[String], skip_units: &[String]) -> bool {
+    raw.iter()
+        .any(|u| skip_units.iter().any(|s| u.starts_with(s.as_str())))
 }
 
 /// Feed every line to the bus until the stream ends, leaving out the
@@ -139,8 +174,8 @@ pub fn pump(lines: impl BufRead, bus: &LogBus, skip_units: &[String]) -> u64 {
     let mut n = 0;
     for line in lines.lines() {
         let Ok(line) = line else { break };
-        if let Some(r) = parse_line(&line)
-            && !skipped(&r, skip_units)
+        if let Some((r, raw)) = parse(&line)
+            && !skipped(&raw, skip_units)
         {
             bus.ingest(r);
             n += 1;
@@ -156,6 +191,11 @@ pub struct Journal {
 }
 
 impl Journal {
+    /// Has the reader stopped (the command exited or could not be read)?
+    pub fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
     /// Stop the command and wait for the thread. Returns the records taken.
     pub fn stop(self) -> u64 {
         (self.stop)();
@@ -281,5 +321,52 @@ not json
         assert!(!msgs.contains(&"chatty"));
         assert_eq!(bus.summary().unacked, 1);
         assert!(spawn(bus, &Missing, &[]).is_err());
+    }
+    #[test]
+    fn units_are_grouped_and_carry_no_uid() {
+        for (u, g) in [
+            ("ssh.service", "ssh"),
+            ("user@1000.service", "user"),
+            ("getty@tty1.service", "getty"),
+            ("session-42.scope", "session"),
+            ("app-gnome-firefox-1234.scope", "scope"),
+            ("run-u77.service", "run"),
+            ("run-r0a1b2c3d4.scope", "scope"),
+            ("systemd-journald.socket", "systemd-journald"),
+            ("@.service", "unit"),
+        ] {
+            assert_eq!(unit_group(u), g, "{u}");
+        }
+        let l = r#"{"MESSAGE":"hi","_SYSTEMD_UNIT":"user@1000.service","_SYSTEMD_USER_UNIT":"pipewire.service"}"#;
+        let r = parse_line(l).unwrap();
+        assert_eq!(r.source.as_str(), "systemd.user.pipewire");
+        let l = r#"{"MESSAGE":"hi","_SYSTEMD_UNIT":"user@1000.service"}"#;
+        let r = parse_line(l).unwrap();
+        assert_eq!(r.source.as_str(), "systemd.user");
+        assert!(!format!("{r:?}").contains("1000"));
+        let l = r#"{"MESSAGE":"hi","_SYSTEMD_UNIT":"session-7.scope"}"#;
+        assert_eq!(parse_line(l).unwrap().source.as_str(), "systemd.session");
+    }
+
+    #[test]
+    fn own_lines_are_skipped_by_system_or_user_unit() {
+        let bus = LogBus::new(Config::default(), Arc::new(ManualClock::new(1)));
+        let text = concat!(
+            r#"{"MESSAGE":"mine","_SYSTEMD_UNIT":"flynnosd.service"}"#,
+            "\n",
+            r#"{"MESSAGE":"mine too","_SYSTEMD_UNIT":"user@1000.service","_SYSTEMD_USER_UNIT":"flynnosd.service"}"#,
+            "\n",
+            r#"{"MESSAGE":"theirs","_SYSTEMD_UNIT":"ssh.service"}"#,
+            "\n"
+        );
+        let n = pump(
+            Cursor::new(text.as_bytes()),
+            &bus,
+            &["flynnosd".to_string()],
+        );
+        assert_eq!(n, 1);
+        let t = bus.tail(&Filter::default(), None, 10);
+        assert_eq!(t.entries.len(), 1);
+        assert_eq!(t.entries[0].message, "theirs");
     }
 }

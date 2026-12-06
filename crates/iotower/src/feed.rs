@@ -25,6 +25,12 @@ pub struct Config {
     pub max_message_bytes: usize,
     pub max_fields: usize,
     pub max_field_bytes: usize,
+    /// Bytes of message, fields and source kept in the ring, in total.
+    pub max_bytes: usize,
+    /// A source quiet this long (with a full bucket and no open notice) may
+    /// be retired when `max_sources` is reached; its counts go to
+    /// `iotower.retired`.
+    pub idle_ms: i64,
 }
 
 impl Default for Config {
@@ -40,6 +46,8 @@ impl Default for Config {
             max_message_bytes: 2048,
             max_fields: 32,
             max_field_bytes: 512,
+            max_bytes: 8 << 20,
+            idle_ms: 3_600_000,
         }
     }
 }
@@ -161,6 +169,22 @@ pub struct Feed {
     floors: BTreeMap<String, Level>,
     evicted: u64,
     pins_lost: u64,
+    /// approximate bytes held by the ring
+    ring_bytes: usize,
+    /// counts of sources retired while idle
+    retired: SourceSummary,
+}
+
+const RETIRED: &str = "iotower.retired";
+
+/// Approximate bytes an entry holds.
+fn esize(e: &Entry) -> usize {
+    96 + e.message.len()
+        + e.source.as_str().len()
+        + e.fields
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 16)
+            .sum::<usize>()
 }
 
 const OVERFLOW: &str = "iotower.overflow";
@@ -211,6 +235,11 @@ impl Feed {
             floors: BTreeMap::new(),
             evicted: 0,
             pins_lost: 0,
+            ring_bytes: 0,
+            retired: SourceSummary {
+                source: RETIRED.into(),
+                ..Default::default()
+            },
         }
     }
 
@@ -262,11 +291,47 @@ impl Feed {
         self.cursor
     }
 
-    fn state_key(&self, s: &Source) -> Source {
+    fn state_key(&mut self, s: &Source, now: i64) -> Source {
+        if !self.states.contains_key(s) && self.states.len() >= self.cfg.max_sources {
+            self.retire_idle(now);
+        }
         if self.states.contains_key(s) || self.states.len() < self.cfg.max_sources {
             s.clone()
         } else {
             Source::sanitize(OVERFLOW)
+        }
+    }
+
+    /// Retire sources quiet for `idle_ms` with nothing pending: their counts
+    /// move to `iotower.retired` and their slot is free again.
+    fn retire_idle(&mut self, now: i64) {
+        let full = u64::from(self.cfg.burst) * 1000;
+        let rate = u64::from(self.cfg.rate_per_sec);
+        let idle = self.cfg.idle_ms;
+        let gone: Vec<Source> = self
+            .states
+            .iter()
+            .filter(|(k, st)| {
+                let refill = u64::try_from(now.saturating_sub(st.refilled_ms))
+                    .unwrap_or(0)
+                    .saturating_mul(rate);
+                k.as_str() != OVERFLOW
+                    && now.saturating_sub(st.stats.last_ms.max(st.refilled_ms)) >= idle
+                    && st.notice.is_none()
+                    && st.tokens.saturating_add(refill) >= full
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in gone {
+            if let Some(st) = self.states.remove(&k) {
+                let r = &mut self.retired;
+                for (a, b) in r.lines.iter_mut().zip(st.stats.lines) {
+                    *a += b;
+                }
+                r.dropped += st.stats.dropped;
+                r.below_floor += st.stats.below_floor;
+                r.last_ms = r.last_ms.max(st.stats.last_ms);
+            }
         }
     }
 
@@ -314,9 +379,10 @@ impl Feed {
             if fields.len() >= self.cfg.max_fields {
                 break;
             }
+            let secret = is_secret_key(&k);
             let mut k = clean_text(&k);
             cut(&mut k, 64);
-            let v = if is_secret_key(&k) {
+            let v = if secret {
                 MASK.to_owned()
             } else {
                 let mut v = clean_text(&redact_message(&v));
@@ -333,11 +399,15 @@ impl Feed {
         e.seq = self.next_seq;
         self.next_seq += 1;
         e.touched = self.bump();
+        self.ring_bytes += esize(&e);
         self.ring.push_back(e);
-        while self.ring.len() > self.cfg.capacity.max(1) {
+        while self.ring.len() > self.cfg.capacity.max(1)
+            || (self.ring_bytes > self.cfg.max_bytes && self.ring.len() > 1)
+        {
             let Some(old) = self.ring.pop_front() else {
                 break;
             };
+            self.ring_bytes = self.ring_bytes.saturating_sub(esize(&old));
             self.evicted += 1;
             if old.unacked() {
                 self.kept.push_back(old);
@@ -352,7 +422,7 @@ impl Feed {
     /// Take one record.
     pub fn ingest(&mut self, rec: Record, now: i64) -> Outcome {
         let rec = self.sanitize(rec);
-        let key = self.state_key(&rec.source);
+        let key = self.state_key(&rec.source, now);
         if rec.level < self.floor_for(&rec.source) {
             self.state(&key, now).stats.below_floor += 1;
             return Outcome::BelowFloor;
@@ -401,6 +471,8 @@ impl Feed {
             let open = st.notice;
             if let Some(n) = open {
                 let t = self.bump();
+                let in_ring = self.ring.front().is_some_and(|f| f.seq <= n);
+                let before = self.get(n).map(esize);
                 if let Some(e) = self.get_mut(n) {
                     let lines = match e.kind {
                         Kind::Dropped { lines } => lines + 1,
@@ -415,9 +487,14 @@ impl Feed {
                     if rec.level > e.level {
                         e.level = rec.level;
                     }
-                    if rec.level == Level::Error && !e.pinned {
+                    // a new dropped error pins the notice again, even if acked
+                    if rec.level == Level::Error {
                         e.pinned = true;
                         e.acked = false;
+                    }
+                    let after = esize(e);
+                    if in_ring && let Some(b) = before {
+                        self.ring_bytes = (self.ring_bytes + after).saturating_sub(b);
                     }
                     return Outcome::Dropped {
                         notice: n,
@@ -542,6 +619,8 @@ impl Feed {
     /// Read the feed. `limit` is clamped to 1..=1000.
     pub fn tail(&self, f: &Filter, since: Option<u64>, limit: usize) -> Tail {
         let limit = limit.clamp(1, 1000);
+        // a cursor from before a restart is ahead of this feed: start over
+        let since = since.filter(|s| *s <= self.cursor);
         match since {
             None => {
                 let all: Vec<&Entry> = self.iter().filter(|e| f.matches(e)).collect();
@@ -577,46 +656,61 @@ impl Feed {
         }
     }
 
+    /// How many retained entries match (changed after `since`, if given).
+    pub fn count(&self, f: &Filter, since: Option<u64>) -> usize {
+        let since = since.filter(|s| *s <= self.cursor);
+        self.iter()
+            .filter(|e| since.is_none_or(|s| e.touched > s) && f.matches(e))
+            .count()
+    }
+
     /// Counts per source and level, and what is unacked.
     pub fn summary(&self) -> Summary {
-        let mut unacked: BTreeMap<String, u64> = BTreeMap::new();
+        // unacked by the entry's own source; entries whose source has no
+        // state (overflow or retired) go to the overflow or retired row
+        let mut by_src: BTreeMap<&str, u64> = BTreeMap::new();
         for e in self.iter().filter(|e| e.unacked()) {
-            let k = self.state_key_ro(&e.source);
-            *unacked.entry(k).or_default() += 1;
+            *by_src.entry(e.source.as_str()).or_default() += 1;
         }
-        let mut lines = [0u64; 5];
-        let mut dropped = 0;
-        let sources: Vec<SourceSummary> = self
+        let total: u64 = by_src.values().sum();
+        let mut rows: Vec<SourceSummary> = self
             .states
             .values()
-            .map(|s| {
-                let mut out = s.stats.clone();
-                out.unacked = unacked.get(&out.source).copied().unwrap_or(0);
-                for (t, n) in lines.iter_mut().zip(out.lines) {
-                    *t += n;
-                }
-                dropped += out.dropped;
+            .map(|st| {
+                let mut out = st.stats.clone();
+                out.unacked = by_src.get(out.source.as_str()).copied().unwrap_or(0);
                 out
             })
             .collect();
+        let assigned: u64 = rows.iter().map(|r| r.unacked).sum();
+        let mut retired = self.retired.clone();
+        let busy = |r: &SourceSummary| r.lines.iter().sum::<u64>() + r.dropped + r.below_floor > 0;
+        if let Some(o) = rows.iter_mut().find(|r| r.source == OVERFLOW) {
+            o.unacked += total - assigned;
+        } else {
+            retired.unacked = total - assigned;
+        }
+        if busy(&retired) || retired.unacked > 0 {
+            rows.push(retired);
+        }
+        let mut lines = [0u64; 5];
+        let mut dropped = 0;
+        for r in &rows {
+            for (t, n) in lines.iter_mut().zip(r.lines) {
+                *t += n;
+            }
+            dropped += r.dropped;
+        }
         Summary {
             cursor: self.cursor,
             floor: self.cfg.floor,
             retained: self.retained(),
-            unacked: unacked.values().sum(),
+            unacked: total,
             lines,
             dropped,
             evicted: self.evicted,
             pins_lost: self.pins_lost,
-            sources,
-        }
-    }
-
-    fn state_key_ro(&self, s: &Source) -> String {
-        if self.states.contains_key(s) {
-            s.as_str().to_owned()
-        } else {
-            OVERFLOW.to_owned()
+            sources: rows,
         }
     }
 }
@@ -1043,5 +1137,108 @@ mod tests {
         }
         assert!(Level::Error > Level::Warn && Level::Info > Level::Debug);
         assert_eq!(Level::parse("loud"), None);
+    }
+    #[test]
+    fn an_acked_drop_notice_pins_again_when_another_error_is_dropped() {
+        let mut f = Feed::new(Config {
+            burst: 1,
+            ..small()
+        });
+        f.ingest(rec("arcade.power", Level::Info, "ok"), 0);
+        let Outcome::Dropped { notice, .. } = f.ingest(rec("arcade.power", Level::Error, "e1"), 0)
+        else {
+            panic!()
+        };
+        assert_eq!(f.ack(notice), AckOutcome::Acked);
+        assert_eq!(f.summary().unacked, 0);
+        f.ingest(rec("arcade.power", Level::Error, "e2"), 0);
+        let n = f.get(notice).unwrap();
+        assert!(n.unacked());
+        assert_eq!(n.kind, Kind::Dropped { lines: 2 });
+        assert_eq!(f.summary().unacked, 1);
+    }
+
+    #[test]
+    fn idle_sources_retire_and_free_their_slot() {
+        let mut f = Feed::new(Config {
+            max_sources: 2,
+            idle_ms: 1000,
+            ..Config::default()
+        });
+        f.ingest(rec("a", Level::Info, "x"), 0);
+        f.ingest(rec("b", Level::Error, "y"), 0);
+        // not idle yet: c overflows
+        f.ingest(rec("c", Level::Info, "z"), 500);
+        let names = |f: &Feed| {
+            f.summary()
+                .sources
+                .iter()
+                .map(|s| s.source.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&f), ["a", "b", "iotower.overflow"]);
+        // a and b are quiet past idle_ms: d gets a slot of its own
+        f.ingest(rec("d", Level::Info, "w"), 5000);
+        let s = f.summary();
+        assert!(names(&f).contains(&"d".to_string()), "{:?}", names(&f));
+        let retired = s
+            .sources
+            .iter()
+            .find(|r| r.source == "iotower.retired")
+            .unwrap();
+        assert_eq!(retired.lines[Level::Info.index()], 1);
+        assert_eq!(retired.lines[Level::Error.index()], 1);
+        // b's unacked error is still counted
+        assert_eq!(s.unacked, 1);
+        assert_eq!(s.lines.iter().sum::<u64>(), 4);
+    }
+
+    #[test]
+    fn the_ring_has_a_byte_cap() {
+        let mut f = Feed::new(Config {
+            max_bytes: 4000,
+            rate_per_sec: 1000,
+            burst: 1000,
+            ..Config::default()
+        });
+        for i in 0..50 {
+            f.ingest(
+                rec("usb", Level::Info, &format!("{i} {}", "x".repeat(500))),
+                0,
+            );
+        }
+        assert!(f.retained() < 10, "{}", f.retained());
+        assert!(f.summary().evicted > 40);
+    }
+
+    #[test]
+    fn a_cursor_from_before_a_restart_starts_over_and_count_has_no_limit() {
+        let mut f = Feed::new(Config {
+            rate_per_sec: 10_000,
+            burst: 10_000,
+            ..Config::default()
+        });
+        for i in 0..1500 {
+            f.ingest(rec("usb", Level::Info, &i.to_string()), 0);
+        }
+        assert_eq!(f.count(&Filter::default(), None), 1500);
+        assert_eq!(f.count(&Filter::default(), Some(1400)), 100);
+        // a cursor past this feed's: treated as no cursor
+        let t = f.tail(&Filter::default(), Some(999_999), 5);
+        assert_eq!(t.entries.last().unwrap().message, "1499");
+        assert_eq!(f.count(&Filter::default(), Some(999_999)), 1500);
+    }
+
+    #[test]
+    fn a_secret_key_longer_than_the_key_cap_is_still_masked() {
+        let mut f = Feed::new(Config::default());
+        let key = format!("{}_password", "x".repeat(80));
+        let Outcome::Added { seq } =
+            f.ingest(rec("mcp", Level::Info, "m").field(key, "hunter2"), 0)
+        else {
+            panic!()
+        };
+        let e = f.get(seq).unwrap();
+        assert!(e.fields.values().all(|v| v == MASK), "{:?}", e.fields);
     }
 }

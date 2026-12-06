@@ -68,21 +68,47 @@ fn start_log_sources(rt: &Runtime) -> Vec<JoinHandle<()>> {
         &[env!("CARGO_PKG_NAME")],
     ) {
         Ok(journal) => {
-            let stop = rt.shutdown.clone();
-            let h = std::thread::Builder::new()
-                .name("iotower-journald-stop".into())
-                .spawn(move || {
-                    while !stop.sleep(Duration::from_secs(3600)) {}
-                    journal.stop();
-                });
-            match h {
-                Ok(h) => handles.push(h),
-                Err(e) => logging::warn(
-                    "journald source has no stop thread",
-                    &[("error", &e.to_string())],
-                ),
+            // a journal that cannot be read (no permission, no journal) exits
+            // at once: then the source is off, not up
+            let _ = rt.shutdown.sleep(Duration::from_millis(200));
+            if journal.is_finished() {
+                journal.stop();
+                logging::info(
+                    "log source off",
+                    &[("source", "journald"), ("reason", "exited at start")],
+                );
+            } else {
+                // the stop thread owns the journal; if it cannot start, the
+                // journal is taken back and stopped here
+                let slot = Arc::new(std::sync::Mutex::new(Some(journal)));
+                let mine = Arc::clone(&slot);
+                let stop = rt.shutdown.clone();
+                let h = std::thread::Builder::new()
+                    .name("iotower-journald-stop".into())
+                    .spawn(move || {
+                        while !stop.sleep(Duration::from_secs(3600)) {}
+                        let j = mine.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some(j) = j {
+                            j.stop();
+                        }
+                    });
+                match h {
+                    Ok(h) => {
+                        handles.push(h);
+                        logging::info("log source up", &[("source", "journald")]);
+                    }
+                    Err(e) => {
+                        let j = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some(j) = j {
+                            j.stop();
+                        }
+                        logging::warn(
+                            "journald source stopped: no stop thread",
+                            &[("error", &e.to_string())],
+                        );
+                    }
+                }
             }
-            logging::info("log source up", &[("source", "journald")]);
         }
         Err(e) => logging::debug(
             "log source off",

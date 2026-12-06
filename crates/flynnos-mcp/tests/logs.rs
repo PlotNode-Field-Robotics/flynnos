@@ -346,3 +346,89 @@ fn no_new_tools() {
     let get = t.core.catalog.iter().find(|d| d.name == "get").unwrap();
     assert!(get.description.contains("@logs"));
 }
+
+#[test]
+fn one_huge_entry_still_fits_max_bytes() {
+    let t = t(false);
+    let fields: Vec<(String, String)> = (0..20)
+        .map(|i| (format!("f{i}"), "v".repeat(400)))
+        .collect();
+    let fr: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    t.bus.log("usb", Level::Warn, &"m".repeat(2000), &fr);
+    for max in [500u64, 800, 2000] {
+        let (sc, err, text) = t.call("find", json!({"view": "logs", "max_bytes": max}));
+        assert!(!err, "{max}: {text}");
+        assert!(
+            sc.to_string().len() <= max as usize,
+            "{max}: {}",
+            sc.to_string().len()
+        );
+        assert_eq!(sc["truncated"], true);
+        assert_eq!(sc["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(sc["entries"][0]["message_cut"], true);
+    }
+}
+
+#[test]
+fn count_only_has_no_limit() {
+    let t = t(false);
+    for i in 0..1200 {
+        t.bus
+            .log(&format!("s{}", i % 3), Level::Info, &i.to_string(), &[]);
+        t.clock.advance(100);
+    }
+    let (sc, err, _) = t.call("find", json!({"view": "logs", "count_only": true}));
+    assert!(!err);
+    assert_eq!(sc["count"], 1200);
+}
+
+#[test]
+fn unknown_tools_and_schema_refusals_are_recorded_without_arguments() {
+    let t = t(false);
+    let (_, err, _) = t.call("nope_tool", json!({"password": "SYNTHETIC-PW"}));
+    assert!(err);
+    let (_, err, _) = t.call("get", json!({"ids": "AS-1", "secret": "SYNTHETIC-S"}));
+    assert!(err);
+    let (sc, _, text) = tail(&t, json!({"source": "mcp"}));
+    assert_eq!(messages(&sc), ["tool call refused", "tool call refused"]);
+    assert_eq!(sc["entries"][0]["fields"]["tool"], "nope_tool");
+    assert_eq!(sc["entries"][1]["fields"]["tool"], "get");
+    assert_eq!(sc["entries"][1]["fields"]["code"], "invalid_argument");
+    assert!(!text.contains("SYNTHETIC"));
+}
+
+#[test]
+fn review_leak_samples_do_not_leave_through_find() {
+    let t = t(false);
+    let samples = [
+        "GET /cb?code=1&token=SYNTHETIC-A&state=2",
+        "user=bob&password=SYNTHETIC-B&remember=1",
+        r#"{"password" : "SYNTHETIC C"}"#,
+        r#"body={\"token\":\"SYNTHETIC-D\"}"#,
+        "Authorization:Bearer SYNTHETIC-E",
+        "authorization=SYNTHETIC-F",
+        "Authorization: Token SYNTHETIC-G",
+        "mysql --password SYNTHETIC-H -pSYNTHETIC-I",
+        "conf at /home/someuser/.config/app",
+    ];
+    for (i, m) in samples.iter().enumerate() {
+        t.bus.log(&format!("s{i}"), Level::Info, m, &[]);
+    }
+    // a token format, built at run time (no token-shaped literal in source)
+    let tok = format!("pushed {}{}", "ghp", "_SYNTHETICJabcdefghijklmnopqrstu");
+    t.bus.log("s98", Level::Info, &tok, &[]);
+    let long_key = format!("{}_password", "k".repeat(80));
+    t.bus.log(
+        "s99",
+        Level::Info,
+        "kv",
+        &[(long_key.as_str(), "SYNTHETIC-K")],
+    );
+    let (_, err, text) = tail(&t, json!({}));
+    assert!(!err);
+    assert!(!text.contains("SYNTHETIC"), "{text}");
+    assert!(!text.contains("someuser"), "{text}");
+}
