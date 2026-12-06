@@ -21,7 +21,22 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// The key goes into a curl config line: refuse anything that could break
+/// out of it, before any process is started.
+fn check_key(key: &str) -> Result<(), String> {
+    let ok = !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if ok {
+        Ok(())
+    } else {
+        Err("ANTHROPIC_API_KEY has characters outside A-Z a-z 0-9 _ - (not printed)".into())
+    }
+}
+
 fn count(key: &str, model: &str, system: Option<&str>, tools: &[Value]) -> Result<u64, String> {
+    check_key(key)?;
     let mut body = json!({"model": model, "messages": [{"role": "user", "content": "x"}]});
     if let Some(s) = system {
         body["system"] = json!(s);
@@ -52,16 +67,6 @@ fn count(key: &str, model: &str, system: Option<&str>, tools: &[Value]) -> Resul
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run curl: {e}"))?;
-    // the key goes into a curl config line: refuse anything that could break out of it
-    if key.is_empty()
-        || !key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err(
-            "ANTHROPIC_API_KEY has characters outside A-Z a-z 0-9 _ - (not printed)".into(),
-        );
-    }
     let cfg = format!("header = \"x-api-key: {key}\"\n");
     child
         .stdin
@@ -87,6 +92,7 @@ fn count(key: &str, model: &str, system: Option<&str>, tools: &[Value]) -> Resul
 fn refresh() -> Result<Snapshot, String> {
     let key = std::env::var("ANTHROPIC_API_KEY")
         .map_err(|_| "ANTHROPIC_API_KEY is not set in the environment".to_owned())?;
+    check_key(&key)?;
     let model = std::env::var("FLYNNOS_COUNT_MODEL").unwrap_or_else(|_| "claude-sonnet-5-5".into());
     let catalog = tools::catalog();
     let instr = server_instructions();

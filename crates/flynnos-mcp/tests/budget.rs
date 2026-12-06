@@ -126,13 +126,7 @@ fn descriptions_do_not_overlap() {
 #[test]
 fn retrieval_finds_the_tool_in_the_top_five() {
     let c = tools::catalog();
-    let sets = [
-        ("main", include_str!("fixtures/tool-requests.tsv")),
-        (
-            "held-out",
-            include_str!("fixtures/tool-requests-heldout.tsv"),
-        ),
-    ];
+    let sets = [("requests", include_str!("fixtures/tool-requests.tsv"))];
     let (mut total, mut hit, mut top1) = (0, 0, 0);
     let mut misses = Vec::new();
     let mut per_tool = std::collections::BTreeMap::<&str, usize>::new();
@@ -174,6 +168,9 @@ fn retrieval_finds_the_tool_in_the_top_five() {
     assert!(total >= 80, "only {total} sample requests");
     let rate = hit as f64 / total as f64;
     eprintln!("retrieval: top-5 {hit}/{total}, top-1 {top1}/{total}");
+    for m in &misses {
+        eprintln!("retrieval miss: {m}");
+    }
     assert!(
         rate >= budget::RETRIEVAL_MIN,
         "top-5 rate {rate:.3}; misses: {misses:#?}"

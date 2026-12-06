@@ -1,16 +1,16 @@
 {
   "estimated": true,
-  "hash": "38f8980a35353631cb39105b4a75f49bdfad4063a641938712d5f4e4ca0a172e",
+  "hash": "444683ad08dfbed94ace5919ba6ce8fd305d74fa27640c60e4c28bb22dcfbb61",
   "instructions_tokens": 117,
   "method": "estimate: characters / 3.0, rounded up (conservative); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
   "tools": [
     {
       "name": "brief",
-      "tokens": 246
+      "tokens": 247
     },
     {
       "name": "find",
-      "tokens": 581
+      "tokens": 584
     },
     {
       "name": "get",
@@ -18,7 +18,7 @@
     },
     {
       "name": "history",
-      "tokens": 398
+      "tokens": 403
     },
     {
       "name": "plan",
@@ -30,11 +30,11 @@
     },
     {
       "name": "claim",
-      "tokens": 468
+      "tokens": 467
     },
     {
       "name": "release",
-      "tokens": 467
+      "tokens": 468
     },
     {
       "name": "comment",

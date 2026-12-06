@@ -241,12 +241,31 @@ pub fn check(catalog: &[ToolDef], instructions: &str, snap: &Snapshot) -> Report
     r
 }
 
-/// Lowercase words of letters and digits, at least 2 long.
+/// Light stemming: plural -s/-es, past -ed, -ing (words over 4 letters).
+pub fn stem(w: &str) -> String {
+    let n = w.chars().count();
+    if n > 4 {
+        for suf in ["ing", "ed", "es"] {
+            if let Some(r) = w.strip_suffix(suf) {
+                return r.to_owned();
+            }
+        }
+    }
+    if n > 3
+        && !w.ends_with("ss")
+        && let Some(r) = w.strip_suffix('s')
+    {
+        return r.to_owned();
+    }
+    w.to_owned()
+}
+
+/// Lowercase, stemmed words of letters and digits, at least 2 long.
 pub fn words(s: &str) -> Vec<String> {
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.len() >= 2)
-        .map(str::to_owned)
+        .map(stem)
         .collect()
 }
 

@@ -60,3 +60,23 @@ comment	add a comment saying it is blocked on the schema
 comment	append notes to many items in one call
 comment	write a status update on the ticket
 comment	post a message without editing the item
+brief	orient me before I start
+brief	status overview of the board
+brief	what is going on in the project today
+find	search the backlog for anything about invoices
+find	list the tasks that are still open
+find	how many tickets are closed
+find	look up tickets by tag
+get	show me ticket FT-40
+get	read these two items in detail
+get	load the details of an epic
+history	what happened to this ticket over time
+history	changelog of recent edits
+plan	dry run of a bulk change
+plan	check what a rename would do before doing it
+apply	execute the prepared plan
+apply	confirm and write the batch
+claim	I am starting on this, mark it as mine
+release	I am done working on this, hand it back
+comment	note a decision on the ticket
+comment	reply to a ticket with an update
