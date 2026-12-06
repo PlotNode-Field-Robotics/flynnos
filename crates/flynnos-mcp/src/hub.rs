@@ -640,6 +640,22 @@ async fn try_connect(sock: &Path, hello: &Hello) -> Result<Attempt, String> {
         {
             return Ok(Attempt::Nobody);
         }
+        // A hub that is dying, or a socket being replaced, can reset or
+        // abort a connect (seen on Linux when the owner was killed): that is
+        // a hub going away, not a final error. Try again until patience ends.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::TimedOut
+            ) =>
+        {
+            return Ok(Attempt::Lost);
+        }
         Err(e) => return Err(format!("cannot connect to {}: {e}", sock.display())),
     };
     match stream.peer_cred() {

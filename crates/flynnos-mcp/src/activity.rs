@@ -131,6 +131,169 @@ fn session_key(who: &Ident, meta: &CallMeta) -> String {
     }
 }
 
+/// The agent name inside a session key built by [`session_key`] (the key may
+/// have been cut for length; a name that does not fit is not returned).
+pub(crate) fn agent_of_session(key: &str) -> Option<&str> {
+    let base = key.split_once('#').map_or(key, |(_, b)| b);
+    let (len, rest) = base.split_once(':')?;
+    let n: usize = len.parse().ok()?;
+    rest.get(..n)
+        .filter(|a| rest[n..].starts_with('/') && !a.is_empty())
+}
+
+/// How many events `get @activity` returns at most.
+pub const ACTIVITY_WINDOW: usize = 150;
+/// How many raw events are read from the feed's tail to fill the window
+/// (the rest of the ring is never copied).
+const ACTIVITY_SCAN: usize = 1000;
+/// How many planned ops one `plan` event carries in `get @activity`.
+const ACTIVITY_OPS: usize = 20;
+/// Room left in the caller's `max_bytes` for the rest of the reply.
+const ACTIVITY_SLACK: usize = 1024;
+
+fn activity_event(e: &lightcycle::Event, agent: Option<&str>) -> Value {
+    use lightcycle::Kind;
+    let mut o = serde_json::json!({
+        "seq": e.seq, "t": e.ts_ms,
+        "turn": e.turn_id.to_string(), "call": e.call_id.to_string(),
+    });
+    let m = o.as_object_mut().expect("object");
+    let mut put = |k: &str, v: Value| {
+        m.insert(k.into(), v);
+    };
+    match &e.kind {
+        Kind::CallStarted { group, tool, .. } => {
+            put("k", "start".into());
+            put("group", group.as_str().into());
+            put("tool", tool.as_str().into());
+            if let Some(a) = agent {
+                put("agent", a.into());
+            }
+        }
+        Kind::CallFinished {
+            ok,
+            duration_ms,
+            summary,
+            result_bytes,
+        } => {
+            put("k", "done".into());
+            put("ok", (*ok).into());
+            put("ms", (*duration_ms).into());
+            put("summary", summary.as_str().into());
+            put("bytes", (*result_bytes).into());
+        }
+        Kind::CallFailed {
+            duration_ms,
+            code,
+            message,
+        } => {
+            put("k", "fail".into());
+            put("ms", (*duration_ms).into());
+            put("code", code.as_str().into());
+            put("message", message.as_str().into());
+        }
+        Kind::PlanReady {
+            plan_id,
+            ops,
+            more_ops,
+        } => {
+            let kept = ops.len().min(ACTIVITY_OPS);
+            let more = u64::from(*more_ops) + (ops.len() - kept) as u64;
+            put("k", "plan".into());
+            put("plan_id", plan_id.as_str().into());
+            put(
+                "ops",
+                ops.iter()
+                    .take(kept)
+                    .map(|o| serde_json::json!({"g": o.group, "o": o.op, "t": o.target}))
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+            put("more_ops", more.into());
+        }
+        Kind::ApplyResult {
+            plan_id,
+            applied_ops,
+            items_touched,
+            receipt,
+            replayed,
+        } => {
+            put("k", "apply".into());
+            put("plan_id", plan_id.clone().into());
+            put("applied", (*applied_ops).into());
+            put("items", (*items_touched).into());
+            put("receipt", receipt.clone().into());
+            put("replayed", (*replayed).into());
+        }
+    }
+    o
+}
+
+impl<S: disc::Store> Core<S> {
+    /// `get {ids:["@activity"]}`: the newest LIGHTCYCLE events (shape only,
+    /// as the feed holds them), oldest first, with the cursor of the last
+    /// one. A client that polls this renders the live view and the flight
+    /// recorder; it needs no subscription, so it works over ssh stdio too.
+    ///
+    /// Who sees what: a remote caller (`who.scopes` is Some) sees only its
+    /// own agent's events, never another agent's. A local caller (stdio,
+    /// the hub socket) sees every agent's except its own, so a client that
+    /// polls the feed does not fill it with its own polling. The reply is
+    /// cut to `max_bytes` (newest kept, `truncated` set), reads only the
+    /// feed's tail, and carries at most [`ACTIVITY_OPS`] ops per plan.
+    pub(crate) fn activity_registry(&self, who: &Ident, max_bytes: usize) -> Value {
+        let raw = self.activity.tail(ACTIVITY_SCAN);
+        let cursor = raw.last().map_or(0, |e| e.seq);
+        let own = who.actor.as_ref().map(|a| a.agent.as_str());
+        let remote = who.scopes.is_some();
+        // the agent of each call, from its start event (a call whose start
+        // has left the tail has no known agent)
+        let mut agents: std::collections::HashMap<String, Option<&str>> =
+            std::collections::HashMap::new();
+        for e in &raw {
+            if let lightcycle::Kind::CallStarted { session, .. } = &e.kind {
+                agents.insert(e.call_id.to_string(), agent_of_session(session));
+            }
+        }
+        let budget = max_bytes.saturating_sub(ACTIVITY_SLACK);
+        let mut used = 0usize;
+        let mut cut = false;
+        let mut newest_first: Vec<Value> = Vec::new();
+        for e in raw.iter().rev() {
+            let agent = agents.get(&e.call_id.to_string()).copied().flatten();
+            let show = if remote {
+                own.is_some() && agent == own
+            } else {
+                own.is_none() || agent != own
+            };
+            if !show {
+                continue;
+            }
+            if newest_first.len() >= ACTIVITY_WINDOW {
+                cut = true;
+                break;
+            }
+            let j = activity_event(e, agent);
+            let n = j.to_string().len() + 1;
+            if used + n > budget {
+                cut = true;
+                break;
+            }
+            used += n;
+            newest_first.push(j);
+        }
+        newest_first.reverse();
+        serde_json::json!({
+            "feed": "LIGHTCYCLE",
+            "epoch": self.activity.epoch(),
+            "cursor": cursor,
+            "window": ACTIVITY_WINDOW,
+            "truncated": cut,
+            "events": newest_first,
+        })
+    }
+}
+
 /// Arguments and op keys that hold arrays: only right after one of these is
 /// a digit-only pointer segment an index. Anywhere else (a key of
 /// `fields`, `filter`, `targets` or the top level) it is caller text.
@@ -546,6 +709,19 @@ mod tests {
         let (ops, more) = planned_ops(args.as_object().unwrap());
         assert_eq!(ops.len(), MAX_PLANNED_OPS);
         assert_eq!(u64::from(more), 100_000 + 300 + 1 - MAX_PLANNED_OPS as u64);
+    }
+
+    #[test]
+    fn agent_names_come_out_of_session_keys() {
+        assert_eq!(agent_of_session("6:claude/4:main"), Some("claude"));
+        assert_eq!(
+            agent_of_session("00000000000000ab#6:portal/1:s"),
+            Some("portal")
+        );
+        assert_eq!(agent_of_session("~anonymous"), None);
+        assert_eq!(agent_of_session("9:short/1:s"), None);
+        // "a/b" as an agent is not confused with agent "a"
+        assert_eq!(agent_of_session("3:a/b/1:s"), Some("a/b"));
     }
 
     #[test]

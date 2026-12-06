@@ -176,7 +176,7 @@ fn every_size_renders_without_panicking() {
         for rows in [0u16, 1, 2, 3, 5, 8, 12, 16, 24, 60] {
             let mut m = main_model(cols, rows);
             draw(&m);
-            for seq in ["cmd-k", "esc", "?", "esc", "cmd-`", "esc", "f"] {
+            for seq in ["cmd-k", "esc", "?", "esc", "cmd-t", "esc", "f"] {
                 keys(&mut m, seq);
                 draw(&m);
             }
@@ -219,4 +219,46 @@ fn focused_pane_has_viewfinder_corners() {
     }
     let top = buffer_text(&buf).remove(0);
     assert!(top.starts_with(" ⌜FLYNNOS⌟"), "{top:?}");
+}
+
+#[test]
+fn terminal_popup_draws_the_session_grid_and_cursor() {
+    use flynnos_ui_core::{Span, TerminalVm};
+    let mut m = main_model(120, 36);
+    keys(&mut m, "cmd-t");
+    let (cols, rows) = flynnos_ui_core::terminal_grid(120, 36);
+    let line = |t: &str, r: Role| vec![Span::new(t.to_string(), r)];
+    m.update(Event::Terminal(Some(TerminalVm {
+        title: "arcade".into(),
+        lines: vec![
+            line("arcade> arcade status", Role::Text),
+            line("backup  3h ago  ok", Role::Accent),
+            line("updates 4 pending", Role::Warn),
+            line("arcade> ", Role::Accent),
+        ],
+        cursor: Some((8, 3)),
+        live: true,
+        status: "ssh".into(),
+    })));
+    assert!(cols >= 80 && rows >= 20, "a usable grid: {cols}x{rows}");
+    let (buf, _) = draw(&m);
+    let text = buffer_text(&buf);
+    assert!(text.iter().any(|l| l.contains("TERMINAL · arcade")));
+    assert!(text.iter().any(|l| l.contains("ssh · ⌘T hide")));
+    let at = |needle: &str| {
+        text.iter()
+            .enumerate()
+            .find_map(|(y, l)| {
+                l.find(needle)
+                    .map(|b| (l[..b].chars().count() as u16, y as u16))
+            })
+            .unwrap()
+    };
+    let (x, y) = at("updates 4 pending");
+    assert_eq!(buf[(x, y)].fg, color(&Theme::field_kit(), Role::Warn));
+    // the cursor cell is the accent, drawn after the prompt
+    let (lx, ly) = at("backup");
+    let cursor = &buf[(lx + 8, ly + 2)];
+    assert_eq!(cursor.bg, color(&Theme::field_kit(), Role::Accent));
+    snapshot("terminal_120x36", &buf);
 }
