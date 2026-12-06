@@ -301,7 +301,7 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 3. The Claude app's MCP connection uses its own key on `flynn`'s account, locked to running `flynnos-mcp` only (no shell).
 
 ## F-032 (2026-12-06): PORTAL writes, owner proof, and the review gates
-Recorded from Flynn, 2026-12-06 (his decision as passed to Claude; verbatim source not yet in docs/source).
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 14:2x–16:10).
 1. **PORTAL (Mac app) writes are attributed to Flynn the human.** Ordinary writes need no Touch ID.
 2. **Owner powers need owner proof.** Answering a question, closing an unanswered question, and releasing another's claim each need owner proof: one Touch ID per PORTAL session.
 3. **PORTAL ⌘T opens a full login shell on ARCADE as `flynn`.**
@@ -310,6 +310,6 @@ Recorded from Flynn, 2026-12-06 (his decision as passed to Claude; verbatim sour
 6. **UI testing:** start with a free GitHub Actions UI tour that produces screenshots. A spare MacBook plus a PiKVM test rig comes later.
 
 ## F-033 (2026-12-06): the nightly mutation run stays report-only
-Recorded from Flynn, 2026-12-06 (his decision as passed to Claude; verbatim source not yet in docs/source).
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 14:2x–16:10).
 1. The nightly mutation run stays report-only.
 2. Revisit once the survivors are worked through and the run finishes within its time cap.
