@@ -36,6 +36,9 @@ env:
   CARGO_INCREMENTAL: "0"
   FUZZ_SECONDS_INPUT: ${{ inputs.seconds || '600' }}
   # The job allows 60 minutes: build and corpus handling take well under 15.
+  # cargo-fuzz installed from a musl binary (install-action falls back to binstall) defaults
+  # to a musl target, which cannot use the sanitizer. Always fuzz the glibc host.
+  FUZZ_HOST: x86_64-unknown-linux-gnu
   FUZZ_MAX_SECONDS: "2400"
 
 jobs:
@@ -118,7 +121,7 @@ jobs:
         working-directory: fuzz
         run: |
           set +e
-          cargo fuzz run "$TARGET" -- -max_total_time="$FUZZ_SECONDS" -timeout=20 -rss_limit_mb=2048 2>&1 | tee "$RUNNER_TEMP/fuzz.log"
+          cargo fuzz run --target "$FUZZ_HOST" "$TARGET" -- -max_total_time="$FUZZ_SECONDS" -timeout=20 -rss_limit_mb=2048 2>&1 | tee "$RUNNER_TEMP/fuzz.log"
           rc=${PIPESTATUS[0]}
           set -e
           {
@@ -143,7 +146,7 @@ jobs:
         run: |
           files=$(find "corpus/$TARGET" -type f | wc -l)
           if [ "$(date -u +%u)" = 7 ] || [ "$files" -gt 3000 ]; then
-            timeout 900 cargo fuzz cmin "$TARGET"
+            timeout 900 cargo fuzz cmin --target "$FUZZ_HOST" "$TARGET"
             echo "- corpus minimised: $files -> $(find "corpus/$TARGET" -type f | wc -l) files" >> "$GITHUB_STEP_SUMMARY"
           fi
 

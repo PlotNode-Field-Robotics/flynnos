@@ -10,6 +10,9 @@ set -u
 : "${TWINS:?}" "${BASE:?}" "${IMG_trixie:?}" "${IMG_bookworm:?}" "${BIN_DIR:?}" "${OUT:?}"
 : "${BUDGET_KB:=262144}" "${LEG:=leg}" "${SOAK_SECONDS:=120}"
 here=$(cd "$(dirname "$0")" && pwd)
+# Tests bake in absolute paths from the bookworm build (CARGO_MANIFEST_DIR under /src,
+# CARGO_BIN_EXE_* under /tmp/target/release): present both inside the twin, read-only.
+: "${SRC_DIR:=$(cd "$here/.." && pwd)}"
 n=$(wc -w <<<"$TWINS")
 CPUS_EACH=${CPUS_EACH:-$(awk -v n="$n" 'BEGIN{printf "%.2f", 4/n}')}
 mkdir -p "$OUT"
@@ -27,7 +30,8 @@ run_twin() { # twin letter
   docker run --rm -i --name "twin-$t" --memory 2g --memory-swap 2g --cpus "$CPUS_EACH" \
     --network none --pids-limit 256 --read-only --tmpfs /tmp:rw,size=256m \
     -e SOAK_SECONDS="$SOAK_SECONDS" \
-    -v "$BIN_DIR:/opt/bin:ro" -v "$here:/twin:ro" -v "$d:/out" \
+    -v "$BIN_DIR:/opt/bin:ro" -v "$here:/twin:ro" \
+    -v "$SRC_DIR:/src:ro" -v "$BIN_DIR/release:/tmp/target/release:ro" -v "$d:/out" \
     "$(img "$BASE")" "/twin/$(job_of "$t")" >"$d/job.log" 2>&1
   echo $? >"$d/job.rc"
   echo "base=$BASE cpus=$CPUS_EACH wall=$(awk -v s="$s" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}')s" >"$d/meta"
@@ -59,7 +63,7 @@ for t in $TWINS; do
     v=ok
     [ "$rc" = "$expect" ] || v="FAIL rc"
     case $name in *cap-control) ;; *) [ "$rss_kb" -le "$BUDGET_KB" ] || v="FAIL over budget"; [ "$rss_kb" -gt 0 ] || v="FAIL no measurement";; esac
-    if [ "$v" != ok ]; then fail=1; { echo "--- $t $name stderr:"; head -n 8 "$d/$name.err" 2>/dev/null; } >&2; fi
+    if [ "$v" != ok ]; then fail=1; { echo "--- $t $name stderr:"; head -n 8 "$d/$name.err" 2>/dev/null; echo "--- $t $name stdout (tail):"; tail -n 12 "$d/$name.out" 2>/dev/null; } >&2; fi
     echo "| $t | $(job_of "$t") | $base | $name | $rc ($expect) | $rss_kb | $elapsed | $v |" >>"$OUT/summary.md"
   done
   if [ "$t" = d ]; then
