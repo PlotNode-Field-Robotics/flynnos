@@ -1,0 +1,20 @@
+[package]
+name = "portal"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "PORTAL, the FlynnOS Mac shell: a native GPU window (winit + wgpu, own cell renderer, swash glyphs) that draws the ratatui grid from flynnos-ui-tui with IBM Plex Mono. Mac first; it also builds on Linux."
+license.workspace = true
+
+[dependencies]
+flynnos-ui-core = { path = "../flynnos-ui-core" }
+flynnos-ui-tui = { path = "../flynnos-ui-tui" }
+ratatui-core = "0.1"
+wgpu = "31"
+swash = { version = "0.2", default-features = false, features = ["scale", "render", "std"] }
+bytemuck = { version = "1", features = ["derive"] }
+# Default features minus wayland-csd-adwaita (it pulls ttf-parser, unmaintained).
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+pollster = "0.4"
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }

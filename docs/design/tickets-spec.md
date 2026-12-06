@@ -232,12 +232,12 @@ Evaluation is a pure function `next(series, now, readings) -> Next` with an inje
 
 ### 8.1 Tools
 
-Core (always loaded): `brief`, `find`, `get`, `history`, `plan`, `apply`, `capture`, `comment`, `claim`, `release`. Deferred (tool search): `record`, `upload`, `show`. Every tool: strict input (`additionalProperties:false`), `structuredContent` plus a text mirror, `max_bytes` (default 24000, 500..200000), `cost_hint`. Every write takes `idempotency_key` and returns MWS `write-result/0.1` at `structuredContent.mws`.
+Always loaded (`anthropic/alwaysLoad`, F-023): `brief`, `find`, `get`, `plan`, `apply`. Deferred (Claude's tool search): `history`, `capture`, `comment`, `claim`, `release`, `record`, `upload`, `show`. Every tool: strict input (`additionalProperties:false`), `structuredContent` plus a text mirror, `max_bytes` (default 24000, 500..200000), `cost_hint`. Every write takes `idempotency_key` and returns MWS `write-result/0.1` at `structuredContent.mws`.
 
 | Tool | Input (sketch) | Output (sketch) | Batch form |
 |---|---|---|---|
 | `brief` | `{since?:"m:120", limit?:1..50, sections?:[]}` | §8.4 | sections chosen in one call |
-| `find` | `{queries:[Query]≤10}` or one `Query`; `Query = {view?, kinds?, state?:open\|closed\|unconfirmed\|any, filter?, text?, fields?, order?, group_by?, limit?, cursor?, count_only?}` | `{results:[{q:0, cols:[…], rows:[[…]], count, next_cursor?, truncated?, narrow?}]}` | many queries, one budget split evenly; an unused share passes on |
+| `find` | `{queries:[Query]≤10, max_bytes?, cost_hint?}` (always a list; one query is a one-item list; the `Query` schema is inline, no `$ref`); `Query = {view?, kinds?, state?:open\|closed\|unconfirmed\|any, filter?, text?, fields?, order?, group_by?, limit?, cursor?, count_only?}` | `{results:[{query:0, cols:[…], rows:[[…]], count, next_cursor?, truncated?, narrow?}]}` | many queries, one budget split evenly; an unused share passes on |
 | `get` | `{ids:[…]≤100, view?:summary\|work\|full\|history, fields?, include?:["links","backlinks","comments","attachments","meters","readings","location","log","instances"]}` | `{items:[{id, v, …}], missing:[]}` | ids may mix namespaces and `@registries` |
 | `history` | `{targets?:[…]≤50, since?:"m:N", limit?}` | `{entries:[{id, v, seq, by, at, op, changed, reason?, receipt}]}`; with `since` a feed and `next` marker | many targets |
 | `plan` | `{ops:[Op]≤200, claim?}` | `{plan_id, expires_in_s, preview:[…], effects:{created, updated, linked, closed, spawned}, warnings:[], apply:{…}}` or `{problems:[…], conflicts:[…]}` | the batch |

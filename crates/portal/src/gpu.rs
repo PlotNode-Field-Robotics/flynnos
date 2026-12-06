@@ -1,0 +1,585 @@
+//! The wgpu cell renderer: turns a ratatui buffer into instanced quads
+//! (backgrounds, procedural lines, glyphs from the atlas, and glow halos).
+
+use flynnos_ui_core::{Role, Theme};
+use flynnos_ui_tui::RenderInfo;
+use ratatui_core::buffer::Buffer;
+use ratatui_core::style::{Color, Modifier};
+
+use crate::glyphs::{ATLAS_SIZE, Glyphs, is_box, is_horizontal_box, joined_corner, procedural};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Quad {
+    rect: [f32; 4],
+    uv: [f32; 4],
+    color: [f32; 4],
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct Globals {
+    screen: [f32; 2],
+    atlas: [f32; 2],
+}
+
+const KIND_SOLID: f32 = 0.0;
+const KIND_GLYPH: f32 = 1.0;
+const KIND_GLOW: f32 = 2.0;
+
+/// The quads for one frame, in draw order.
+#[derive(Default)]
+pub struct Frame {
+    pub quads: Vec<Quad>,
+    /// Ranges: solids [0, glow_start), glows [glow_start, glyph_start),
+    /// glyphs [glyph_start, len).
+    pub glow_start: u32,
+    pub glyph_start: u32,
+    pub clear: [f64; 3],
+}
+
+fn rgba(c: Color, fallback: [u8; 3], alpha: f32) -> [f32; 4] {
+    let [r, g, b] = match c {
+        Color::Rgb(r, g, b) => [r, g, b],
+        _ => fallback,
+    };
+    [
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        alpha,
+    ]
+}
+
+/// The background of the cell at (x + dx, y + dy); outside the buffer, or
+/// unset, it is the clear colour.
+fn bg_at(buf: &Buffer, x: u16, y: u16, dx: i32, dy: i32, clear: Color) -> Color {
+    let nx = i32::from(x) + dx;
+    let ny = i32::from(y) + dy;
+    let (Ok(nx), Ok(ny)) = (u16::try_from(nx), u16::try_from(ny)) else {
+        return clear;
+    };
+    match buf.cell((nx, ny)) {
+        Some(c) if c.bg != Color::Reset => c.bg,
+        _ => clear,
+    }
+}
+
+/// The first character of the cell at (x + dx, y).
+fn sym_at(buf: &Buffer, x: u16, y: u16, dx: i32) -> Option<char> {
+    let nx = u16::try_from(i32::from(x) + dx).ok()?;
+    buf.cell((nx, y))?.symbol().chars().next()
+}
+
+/// Is this (non-line) cell part of a border's top or bottom run, such as a
+/// title written over the border (` COMMAND `)? True when its colour region
+/// ends just above or below it and a horizontal border line continues on
+/// both sides of it in the same colour.
+fn on_border_run(buf: &Buffer, x: u16, y: u16, own: Color, clear: Color) -> bool {
+    let up = bg_at(buf, x, y, 0, -1, clear);
+    let down = bg_at(buf, x, y, 0, 1, clear);
+    if up == own && down == own {
+        return false;
+    }
+    let side = |step: i32| {
+        let mut i = i32::from(x) + step;
+        while let Ok(nx) = u16::try_from(i) {
+            let Some(c) = buf.cell((nx, y)) else {
+                return false;
+            };
+            let bg = if c.bg == Color::Reset { clear } else { c.bg };
+            if bg != own {
+                return false;
+            }
+            if c.symbol().chars().next().is_some_and(is_horizontal_box) {
+                return true;
+            }
+            i += step;
+        }
+        false
+    };
+    side(-1) && side(1)
+}
+
+/// Builds the quads for `buf`, placed at `origin` (pixels) with the
+/// glyphs' cell size. Colours are sRGB values blended in sRGB space, as a
+/// browser does, so the window matches the mockups.
+pub fn build_frame(
+    buf: &Buffer,
+    info: &RenderInfo,
+    theme: &Theme,
+    bg_role: Role,
+    glyphs: &mut Glyphs,
+    origin: [f32; 2],
+) -> Frame {
+    let cell = glyphs.cell;
+    let clear_rgb = theme.color(bg_role);
+    let clear = [clear_rgb.0, clear_rgb.1, clear_rgb.2];
+    let text = theme.color(Role::Text);
+    let text = [text.0, text.1, text.2];
+    let mut solids = Vec::new();
+    let mut lines = Vec::new();
+    let mut glows = Vec::new();
+    let mut glyph_quads = Vec::new();
+    let area = buf.area;
+    let glow_radius = (cell.h * 0.9).round();
+    let clear_color = Color::Rgb(clear[0], clear[1], clear[2]);
+    let norm = |c: Color| if c == Color::Reset { clear_color } else { c };
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let Some(c) = buf.cell((x, y)) else { continue };
+            let px = origin[0] + f32::from(x) * cell.w;
+            let py = origin[1] + f32::from(y) * cell.h;
+            let raw = c.symbol().chars().next();
+            // A viewfinder corner on a pane border joins the border.
+            let first = raw.map(|ch| {
+                let dx: i32 = if matches!(ch, '⌜' | '⌞') { 1 } else { -1 };
+                joined_corner(ch, sym_at(buf, x, y, dx)).unwrap_or(ch)
+            });
+            let own = norm(c.bg);
+            if first.is_some_and(is_box) || on_border_run(buf, x, y, own, clear_color) {
+                // A border cell: the line runs through its middle, so only
+                // the quarters on the inside of the line take the cell's
+                // fill; the outer quarters take the neighbour's colour. This
+                // keeps a pane's fill from showing as a half-cell band
+                // outside its border.
+                let (hx, hy) = ((cell.w / 2.0).floor(), (cell.h / 2.0).floor());
+                for (dx, dy) in [(-1i32, -1i32), (1, -1), (-1, 1), (1, 1)] {
+                    let h = bg_at(buf, x, y, dx, 0, clear_color);
+                    let v = bg_at(buf, x, y, 0, dy, clear_color);
+                    let colour = if v != own {
+                        v
+                    } else if h != own {
+                        h
+                    } else {
+                        own
+                    };
+                    if colour == clear_color {
+                        continue;
+                    }
+                    let (qx, qw) = if dx < 0 { (0.0, hx) } else { (hx, cell.w - hx) };
+                    let (qy, qh) = if dy < 0 { (0.0, hy) } else { (hy, cell.h - hy) };
+                    solids.push(Quad {
+                        rect: [px + qx, py + qy, qw, qh],
+                        uv: [0.0; 4],
+                        color: rgba(colour, clear, 1.0),
+                        params: [KIND_SOLID, 0.0, 0.0, 0.0],
+                    });
+                }
+            } else if own != clear_color {
+                solids.push(Quad {
+                    rect: [px, py, cell.w, cell.h],
+                    uv: [0.0; 4],
+                    color: rgba(own, clear, 1.0),
+                    params: [KIND_SOLID, 0.0, 0.0, 0.0],
+                });
+            }
+            let Some(ch) = first else {
+                continue;
+            };
+            if ch == ' ' {
+                continue;
+            }
+            let fg = rgba(c.fg, text, 1.0);
+            let glowing = info
+                .glow
+                .iter()
+                .any(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom());
+            if glowing {
+                let r = glow_radius;
+                glows.push(Quad {
+                    rect: [px - r, py - r, cell.w + 2.0 * r, cell.h + 2.0 * r],
+                    uv: [0.0; 4],
+                    color: [fg[0], fg[1], fg[2], 0.10],
+                    params: [KIND_GLOW, r, 0.0, 0.0],
+                });
+            }
+            if let Some(rects) = procedural(ch, &cell) {
+                for r in rects {
+                    lines.push(Quad {
+                        rect: [px + r[0], py + r[1], r[2], r[3]],
+                        uv: [0.0; 4],
+                        color: fg,
+                        params: [KIND_SOLID, 0.0, 0.0, 0.0],
+                    });
+                }
+                continue;
+            }
+            let bold = c.modifier.contains(Modifier::BOLD);
+            if let Some(s) = glyphs.slot(ch, bold) {
+                let gx = (px + s.left as f32).round();
+                let gy = (py + cell.baseline - s.top as f32).round();
+                glyph_quads.push(Quad {
+                    rect: [gx, gy, s.w as f32, s.h as f32],
+                    uv: [
+                        s.x as f32,
+                        s.y as f32,
+                        (s.x + s.w) as f32,
+                        (s.y + s.h) as f32,
+                    ],
+                    color: fg,
+                    params: [KIND_GLYPH, 0.0, 0.0, 0.0],
+                });
+            }
+        }
+    }
+    let mut quads = solids;
+    quads.extend(lines);
+    let glow_start = quads.len() as u32;
+    quads.extend(glows);
+    let glyph_start = quads.len() as u32;
+    quads.extend(glyph_quads);
+    Frame {
+        quads,
+        glow_start,
+        glyph_start,
+        clear: [
+            f64::from(clear[0]) / 255.0,
+            f64::from(clear[1]) / 255.0,
+            f64::from(clear[2]) / 255.0,
+        ],
+    }
+}
+
+pub struct Renderer {
+    alpha: wgpu::RenderPipeline,
+    additive: wgpu::RenderPipeline,
+    globals: wgpu::Buffer,
+    atlas: wgpu::Texture,
+    bind: wgpu::BindGroup,
+    instances: wgpu::Buffer,
+    capacity: u64,
+}
+
+impl Renderer {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("portal cells"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("cells.wgsl").into()),
+        });
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let atlas = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("glyph atlas"),
+            size: wgpu::Extent3d {
+                width: ATLAS_SIZE,
+                height: ATLAS_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("atlas"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cells"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cells"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cells"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
+        let make = |blend: wgpu::BlendState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("cells"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Quad>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &attrs,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let alpha = make(wgpu::BlendState::ALPHA_BLENDING);
+        let additive = make(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        });
+        let capacity = 4096;
+        let instances = Self::instance_buffer(device, capacity);
+        Renderer {
+            alpha,
+            additive,
+            globals,
+            atlas,
+            bind,
+            instances,
+            capacity,
+        }
+    }
+
+    fn instance_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("quads"),
+            size: capacity * std::mem::size_of::<Quad>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Uploads pending glyphs to the atlas.
+    pub fn upload_glyphs(&self, queue: &wgpu::Queue, glyphs: &mut Glyphs) {
+        for u in glyphs.uploads.drain(..) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atlas,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: u.x,
+                        y: u.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &u.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(u.w),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: u.w,
+                    height: u.h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
+    /// Records the frame into `target`.
+    pub fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        frame: &Frame,
+    ) {
+        queue.write_buffer(
+            &self.globals,
+            0,
+            bytemuck::bytes_of(&Globals {
+                screen: [size[0] as f32, size[1] as f32],
+                atlas: [ATLAS_SIZE as f32, ATLAS_SIZE as f32],
+            }),
+        );
+        let n = frame.quads.len() as u64;
+        if n > self.capacity {
+            self.capacity = n.next_power_of_two();
+            self.instances = Self::instance_buffer(device, self.capacity);
+        }
+        if n > 0 {
+            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&frame.quads));
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("portal"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: frame.clear[0],
+                        g: frame.clear[1],
+                        b: frame.clear[2],
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        if n == 0 {
+            return;
+        }
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        pass.set_pipeline(&self.alpha);
+        pass.draw(0..6, 0..frame.glow_start);
+        pass.set_pipeline(&self.additive);
+        pass.draw(0..6, frame.glow_start..frame.glyph_start);
+        pass.set_pipeline(&self.alpha);
+        pass.draw(0..6, frame.glyph_start..n as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui_core::layout::Rect;
+
+    #[test]
+    fn viewfinder_corners_join_the_border_and_stay_corners_in_text() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 9, 1));
+        for (x, ch) in "⌜━⌝ ⌜AB⌟".chars().enumerate() {
+            buf.cell_mut((x as u16, 0)).unwrap().set_char(ch);
+        }
+        let theme = Theme::field_kit();
+        let mut glyphs = Glyphs::new(20.0);
+        let frame = build_frame(
+            &buf,
+            &RenderInfo::default(),
+            &theme,
+            Role::Bg,
+            &mut glyphs,
+            [0.0, 0.0],
+        );
+        let cell = glyphs.cell;
+        let cy = (cell.h / 2.0).floor();
+        let solids = &frame.quads[..frame.glow_start as usize];
+        // On the border: a line through the cell middle reaching its edge.
+        let joined = solids.iter().any(|q| {
+            q.rect[0] + q.rect[2] == cell.w && q.rect[1] < cy && q.rect[1] + q.rect[3] > cy
+        });
+        assert!(joined, "⌜ before ━ is drawn as a joined corner");
+        // In text (⌜AB⌟): strokes on the cap line, not the middle.
+        let cap_top = (cell.baseline - cell.cap).round();
+        let x4 = 4.0 * cell.w;
+        assert!(
+            solids
+                .iter()
+                .any(|q| q.rect[0] >= x4 && q.rect[0] < x4 + cell.w && q.rect[1] == cap_top)
+        );
+    }
+
+    /// A bordered pane over the window background: no pane-coloured fill
+    /// may reach outside the centre of its border lines.
+    #[test]
+    fn pane_fill_stops_at_the_border_line() {
+        let theme = Theme::field_kit();
+        let pane = theme.color(Role::Pane);
+        let pane_c = Color::Rgb(pane.0, pane.1, pane.2);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 7, 5));
+        // A focused pane: viewfinder corners, heavy lines and a title cell
+        // written over the top border.
+        let rows = [" ⌜━T━⌝ ", " ┃   ┃ ", " ┃   ┃ ", " ⌞━━━⌟ ", "       "];
+        for (y, row) in rows.iter().enumerate() {
+            for (x, ch) in row.chars().enumerate() {
+                let c = buf.cell_mut((x as u16, y as u16)).unwrap();
+                c.set_char(ch);
+                if (1..=5).contains(&x) && y <= 3 {
+                    c.set_bg(pane_c);
+                }
+            }
+        }
+        let mut glyphs = Glyphs::new(20.0);
+        let frame = build_frame(
+            &buf,
+            &RenderInfo::default(),
+            &theme,
+            Role::Bg,
+            &mut glyphs,
+            [0.0, 0.0],
+        );
+        let cell = glyphs.cell;
+        let (hx, hy) = ((cell.w / 2.0).floor(), (cell.h / 2.0).floor());
+        let want = rgba(pane_c, [0, 0, 0], 1.0);
+        let fills: Vec<_> = frame.quads[..frame.glow_start as usize]
+            .iter()
+            .filter(|q| q.color == want)
+            .collect();
+        assert!(!fills.is_empty());
+        let (left, right) = (cell.w + hx, 5.0 * cell.w + hx);
+        let (top, bottom) = (hy, 3.0 * cell.h + hy);
+        for q in fills {
+            let [x, y, w, h] = q.rect;
+            assert!(
+                x >= left && x + w <= right,
+                "x {x}..{} outside {left}..{right}",
+                x + w
+            );
+            assert!(
+                y >= top && y + h <= bottom,
+                "y {y}..{} outside {top}..{bottom}",
+                y + h
+            );
+        }
+    }
+}

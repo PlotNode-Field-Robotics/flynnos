@@ -54,6 +54,46 @@ fn who(n: &str) -> Ident {
 impl T {
     /// (structuredContent, is_error, text)
     fn call(&self, name: &str, args: Value, w: &Ident) -> (Value, bool, String) {
+        if name == "find" && args.get("queries").is_none() {
+            return self.find_one(args, w);
+        }
+        self.call_raw(name, args, w)
+    }
+    /// `find` takes only `queries`; most tests here ask one question, so this
+    /// wraps it as a one-item list and hands back that query's result (a
+    /// refused query as an error, its argument paths without /queries/0).
+    fn find_one(&self, mut args: Value, w: &Ident) -> (Value, bool, String) {
+        let mut wrap = serde_json::Map::new();
+        for k in ["max_bytes", "cost_hint"] {
+            if let Some(v) = args.as_object_mut().and_then(|m| m.remove(k)) {
+                wrap.insert(k.into(), v);
+            }
+        }
+        wrap.insert("queries".into(), json!([args]));
+        let (sc, err, text) = self.call_raw("find", Value::Object(wrap), w);
+        let strip = |mut v: Value| {
+            if let Some(a) = v["error"]["argument_errors"].as_array_mut() {
+                for e in a {
+                    if let Some(p) = e["argument"].as_str() {
+                        e["argument"] = json!(p.strip_prefix("/queries/0").unwrap_or(p));
+                    }
+                }
+            }
+            v
+        };
+        if err {
+            return (strip(sc), true, text);
+        }
+        let mut r = sc["results"][0].clone();
+        if r.get("error").is_some() {
+            return (strip(r), true, text);
+        }
+        if let Some(c) = sc.get("cost") {
+            r["cost"] = c.clone();
+        }
+        (r, false, text)
+    }
+    fn call_raw(&self, name: &str, args: Value, w: &Ident) -> (Value, bool, String) {
         let r = self.core.call(name, args.as_object().cloned(), w);
         let text = serde_json::to_value(&r.content).unwrap()[0]["text"]
             .as_str()
@@ -136,13 +176,7 @@ fn catalog_is_strict_honest_and_deterministic() {
             );
         }
     }
-    let size: usize = t
-        .core
-        .catalog
-        .iter()
-        .map(|d| serde_json::to_string(&d.to_tool()).unwrap().len())
-        .sum();
-    assert!(size < 16_000, "tools/list is {size} bytes");
+    // The size of tools/list is a token budget now: tests/budget.rs (F-023).
 }
 
 #[test]
@@ -1113,10 +1147,19 @@ fn find_queries_answer_per_query_in_one_budgeted_response() {
         "/queries/3/filter/nope"
     );
     assert_eq!(res[3]["query"], 3);
-    // the single form still works
-    let one = t.ok("find", json!({"kinds": ["task"]}), &a);
-    assert_eq!(one["counts"]["total"], 3);
-    assert!(one.get("results").is_none());
+    // the old single form is refused: find takes only queries
+    let (sc, err, _) = t.call_raw("find", json!({"kinds": ["task"]}), &a);
+    assert!(err);
+    let args: Vec<&str> = sc["error"]["argument_errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["argument"].as_str().unwrap())
+        .collect();
+    assert!(
+        args.contains(&"/queries") && args.contains(&"/kinds"),
+        "{args:?}"
+    );
 }
 
 #[test]
@@ -1318,7 +1361,7 @@ fn batch_responses_never_exceed_max_bytes_plus_64() {
             }
         }
     }
-    // a one-query batch at 500 answers like the single form: rows that fit
+    // a one-query batch at 500 answers with the rows that fit
     let r = t.ok(
         "find",
         json!({"queries": [{"kinds": ["task"]}], "max_bytes": 500}),

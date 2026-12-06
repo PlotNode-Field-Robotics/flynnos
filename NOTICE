@@ -11,3 +11,8 @@ text was copied; the design is credited:
   plan, conflicts as data.
 - MCP Write-Safety Requirements 0.9 (isokron-ai/mcp-write-safety, spec CC BY
   4.0, code Apache-2.0): the write-safety checklist the engine seam serves.
+
+crates/portal/assets/fonts holds IBM Plex Mono (Regular and Bold), Copyright
+2017 IBM Corp., with Reserved Font Name "Plex", under the SIL Open Font License
+1.1 (crates/portal/assets/fonts/OFL.txt). It is embedded unmodified in the
+portal binary.

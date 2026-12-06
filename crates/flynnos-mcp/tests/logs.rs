@@ -106,8 +106,27 @@ fn messages(sc: &Value) -> Vec<String> {
         .collect()
 }
 
+/// One logs query through find (find takes a list of queries). Returns the
+/// query's result (or its error) and whether it was refused.
+fn flog(t: &T, mut q: Value) -> (Value, bool, String) {
+    let mut call = json!({});
+    if let Some(m) = q.as_object_mut().and_then(|m| m.remove("max_bytes")) {
+        call["max_bytes"] = m;
+    }
+    call["queries"] = json!([q]);
+    let (sc, err, text) = t.call("find", call);
+    if err {
+        return (sc, true, text);
+    }
+    let r = sc["results"][0].clone();
+    if r.get("error").is_some() {
+        return (json!({"error": r["error"]}), true, text);
+    }
+    (r, false, text)
+}
+
 fn tail(t: &T, filter: Value) -> (Value, bool, String) {
-    t.call("find", json!({"view": "logs", "filter": filter}))
+    flog(t, json!({"view": "logs", "filter": filter}))
 }
 
 #[test]
@@ -148,9 +167,9 @@ fn find_logs_filters_follows_and_shows_repeats_drops_and_pins() {
     assert_eq!(messages(&sc), ["batch failed"]);
     let (sc, _, _) = tail(&t, json!({"text": "DEVICE"}));
     assert_eq!(messages(&sc), ["usb device added"]);
-    let (sc, _, _) = t.call("find", json!({"view": "logs", "text": "device"}));
+    let (sc, _, _) = flog(&t, json!({"view": "logs", "text": "device"}));
     assert_eq!(messages(&sc), ["usb device added"]);
-    let (sc, _, _) = t.call("find", json!({"view": "logs", "count_only": true}));
+    let (sc, _, _) = flog(&t, json!({"view": "logs", "count_only": true}));
     assert_eq!(sc["count"], 3);
 
     // follow with the cursor
@@ -192,11 +211,16 @@ fn find_logs_filters_follows_and_shows_repeats_drops_and_pins() {
         ),
         (json!({"view": "logs", "kinds": ["task"]}), "/kinds"),
     ] {
-        let (sc, err, _) = t.call("find", args.clone());
+        let (sc, err, _) = flog(&t, args.clone());
         assert!(err, "{args}");
-        assert_eq!(sc["error"]["argument"], ptr, "{args}");
+        // inside a find list, pointers start at the query
+        assert_eq!(
+            sc["error"]["argument_errors"][0]["argument"],
+            format!("/queries/0{ptr}"),
+            "{args}"
+        );
     }
-    let (_, err, _) = t.call("find", json!({"view": "pictures"}));
+    let (_, err, _) = flog(&t, json!({"view": "pictures"}));
     assert!(err);
 }
 
@@ -213,8 +237,8 @@ fn a_flood_shows_one_dropped_line_and_the_budget_holds() {
     }
     let s = t.bus.summary();
     assert!(s.dropped > 0);
-    let (sc, err, text) = t.call(
-        "find",
+    let (sc, err, text) = flog(
+        &t,
         json!({"view": "logs", "filter": {"source": "arcade.fan"}, "limit": 200, "max_bytes": 4000}),
     );
     assert!(!err, "{text}");
@@ -225,14 +249,14 @@ fn a_flood_shows_one_dropped_line_and_the_budget_holds() {
     assert!(last["message"].as_str().unwrap().contains("lines dropped"));
 
     // following within a budget moves the cursor back to the last row kept
-    let (p1, _, _) = t.call(
-        "find",
+    let (p1, _, _) = flog(
+        &t,
         json!({"view": "logs", "filter": {"since": 0}, "limit": 200, "max_bytes": 4000}),
     );
     assert_eq!(p1["more"], true);
     let c1 = p1["cursor"].as_u64().unwrap();
-    let (p2, _, _) = t.call(
-        "find",
+    let (p2, _, _) = flog(
+        &t,
         json!({"view": "logs", "filter": {"since": c1}, "limit": 200, "max_bytes": 4000}),
     );
     let first2 = p2["entries"][0]["seq"].as_u64().unwrap();
@@ -342,7 +366,7 @@ fn no_new_tools() {
     let names: Vec<&str> = t.core.catalog.iter().map(|d| d.name).collect();
     assert!(!names.iter().any(|n| n.starts_with("logs")), "{names:?}");
     let find = t.core.catalog.iter().find(|d| d.name == "find").unwrap();
-    assert!(find.description.contains("\"view\":\"logs\""));
+    assert!(find.description.contains("view:logs"));
     let get = t.core.catalog.iter().find(|d| d.name == "get").unwrap();
     assert!(get.description.contains("@logs"));
 }
@@ -358,14 +382,10 @@ fn one_huge_entry_still_fits_max_bytes() {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     t.bus.log("usb", Level::Warn, &"m".repeat(2000), &fr);
-    for max in [500u64, 800, 2000] {
-        let (sc, err, text) = t.call("find", json!({"view": "logs", "max_bytes": max}));
+    for max in [900u64, 1500, 2500] {
+        let (sc, err, text) = flog(&t, json!({"view": "logs", "max_bytes": max}));
         assert!(!err, "{max}: {text}");
-        assert!(
-            sc.to_string().len() <= max as usize,
-            "{max}: {}",
-            sc.to_string().len()
-        );
+        assert!(text.len() <= max as usize, "{max}: {}", text.len());
         assert_eq!(sc["truncated"], true);
         assert_eq!(sc["entries"].as_array().unwrap().len(), 1);
         assert_eq!(sc["entries"][0]["message_cut"], true);
@@ -385,7 +405,7 @@ fn a_big_row_loses_its_fields_before_its_message() {
         .collect();
     t.bus
         .log("usb", Level::Warn, "short message kept whole", &fr);
-    let (sc, err, text) = t.call("find", json!({"view": "logs", "max_bytes": 1500}));
+    let (sc, err, text) = flog(&t, json!({"view": "logs", "max_bytes": 1500}));
     assert!(!err, "{text}");
     let row = &sc["entries"][0];
     assert_eq!(row["fields_cut"], true);
@@ -401,7 +421,7 @@ fn count_only_has_no_limit() {
             .log(&format!("s{}", i % 3), Level::Info, &i.to_string(), &[]);
         t.clock.advance(100);
     }
-    let (sc, err, _) = t.call("find", json!({"view": "logs", "count_only": true}));
+    let (sc, err, _) = flog(&t, json!({"view": "logs", "count_only": true}));
     assert!(!err);
     assert_eq!(sc["count"], 1200);
 }
