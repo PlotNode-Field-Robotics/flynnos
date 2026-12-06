@@ -9,6 +9,11 @@
 //! stdio by default; `--http 127.0.0.1:8787` serves Streamable HTTP at /mcp.
 //! Without `--data` the ledger is in memory. Configuration fails closed: an
 //! unknown flag or a bad value stops the server before it listens.
+//!
+//! stdio with `--data` never opens the ledger itself: any number of these run
+//! at once, each a client of the one shared ledger service for that file
+//! (see `flynnos_mcp::hub`), which it starts as `flynnos-mcp --hub` when none
+//! is running. `--http` with `--data` still owns the ledger directly.
 
 use disc::Store;
 use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
@@ -55,6 +60,16 @@ fn lock_path(path: &std::path::Path) -> std::path::PathBuf {
 /// Take an advisory OS lock (`flock`) beside the ledger. The kernel drops it
 /// when the process ends however it ends, so a crash leaves nothing stale.
 fn lock_ledger(path: &std::path::Path) -> std::fs::File {
+    try_lock_ledger(path).unwrap_or_else(|| {
+        die(&format!(
+            "{} is locked: another flynnos-mcp is using this ledger",
+            lock_path(path).display()
+        ))
+    })
+}
+
+/// [`lock_ledger`], or `None` when another process holds the lock.
+fn try_lock_ledger(path: &std::path::Path) -> Option<std::fs::File> {
     let lock = lock_path(path);
     let f = std::fs::OpenOptions::new()
         .read(true)
@@ -64,11 +79,8 @@ fn lock_ledger(path: &std::path::Path) -> std::fs::File {
         .open(&lock)
         .unwrap_or_else(|e| die(&format!("cannot open {}: {e}", lock.display())));
     match f.try_lock() {
-        Ok(()) => f,
-        Err(std::fs::TryLockError::WouldBlock) => die(&format!(
-            "{} is locked: another flynnos-mcp is using this ledger",
-            lock.display()
-        )),
+        Ok(()) => Some(f),
+        Err(std::fs::TryLockError::WouldBlock) => None,
         Err(e) => die(&format!("cannot lock {}: {e}", lock.display())),
     }
 }
@@ -107,7 +119,8 @@ fn http_token(o: &Opts) -> Option<String> {
     cli::http_token(o, |v| std::env::var(v).ok()).unwrap_or_else(|e| die(&e))
 }
 
-async fn serve<S>(store: S, o: &Opts) -> Result<(), Box<dyn std::error::Error>>
+/// Boot the kernel over `store` and build the tool core for `o`.
+fn build_core<S>(store: S, o: &Opts) -> Result<Arc<Core<S>>, Box<dyn std::error::Error>>
 where
     S: Store + Send + 'static,
     S::Error: std::fmt::Debug,
@@ -128,14 +141,22 @@ where
         agent: a.clone(),
         session: o.session.clone(),
     });
-    let core = Arc::new(Core::new(
+    Ok(Arc::new(Core::new(
         tron,
         Config {
             read_only: o.read_only,
             default_actor,
             time_zone: o.time_zone.clone(),
         },
-    ));
+    )))
+}
+
+async fn serve<S>(store: S, o: &Opts) -> Result<(), Box<dyn std::error::Error>>
+where
+    S: Store + Send + 'static,
+    S::Error: std::fmt::Debug,
+{
+    let core = build_core(store, o)?;
     let server = FlynnServer { core };
     match o.http {
         None => {
@@ -214,8 +235,16 @@ async fn main() {
     }
     // Everything that can be refused is refused before a lock is taken.
     let _ = http_token(&o);
+    if o.hub {
+        run_hub(&o).await;
+    }
     let r = match &o.data {
         None => serve(MemStore::new(), &o).await,
+        Some(p) if o.http.is_none() => {
+            let ledger =
+                std::path::absolute(p).unwrap_or_else(|e| die(&format!("--data {p}: {e}")));
+            run_client(&o, ledger).await;
+        }
         Some(p) => {
             let path = std::path::PathBuf::from(p);
             let _lock = lock_ledger(&path);
@@ -228,6 +257,134 @@ async fn main() {
     if let Err(e) = r {
         die(&format!("{e}"));
     }
+}
+
+/// How long a started hub stays up with no client, unless `--hub-idle`.
+const DEFAULT_HUB_IDLE_SECS: u64 = 60;
+
+/// stdio with `--data`: forward to the ledger's shared service, starting it
+/// when none is running. Never returns.
+async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
+    use flynnos_mcp::hub::{self, ClientOptions, Hello};
+    let exe = std::env::current_exe().unwrap_or_else(|e| {
+        die(&format!(
+            "cannot find this program to start the ledger service: {e}"
+        ))
+    });
+    let idle = o.hub_idle.unwrap_or(DEFAULT_HUB_IDLE_SECS);
+    let args = vec![
+        "--hub".to_string(),
+        "--data".to_string(),
+        ledger.display().to_string(),
+        "--time-zone".to_string(),
+        o.time_zone.name().to_string(),
+        "--hub-idle".to_string(),
+        idle.to_string(),
+    ];
+    let opts = ClientOptions {
+        ledger,
+        hello: Hello {
+            agent: o.agent.clone(),
+            session: o.session.clone(),
+            read_only: o.read_only,
+            time_zone: o.time_zone.clone(),
+        },
+        start: Some((exe, args)),
+        patience: std::time::Duration::from_secs(30),
+    };
+    eprintln!(
+        "flynnos-mcp: stdio, read_only={}, via the shared ledger service",
+        o.read_only
+    );
+    match hub::proxy(opts).await {
+        Ok(()) => std::process::exit(0),
+        Err(e) => die(&e),
+    }
+}
+
+/// `--hub`: own the ledger and serve its clients on the socket beside it.
+/// Exits [`flynnos_mcp::hub::EXIT_BUSY`] when another process holds the
+/// ledger, 2 when it cannot start, 0 when idle or stopped. Never returns.
+async fn run_hub(o: &Opts) -> ! {
+    use flynnos_mcp::hub::{self, HubOptions};
+    let p = o
+        .data
+        .as_deref()
+        .unwrap_or_else(|| die("--hub needs --data"));
+    let path = std::path::absolute(p).unwrap_or_else(|e| die(&format!("--data {p}: {e}")));
+    hub::ensure_run_dir(&hub::run_dir(&path)).unwrap_or_else(|e| die(&e.to_string()));
+    let Some(_lock) = try_lock_ledger(&path) else {
+        eprintln!("flynnos-mcp: hub: the ledger is already held by another process");
+        std::process::exit(hub::EXIT_BUSY);
+    };
+    let _data_lock = lock_data_dir(&path);
+    let listener = hub::bind(&path).unwrap_or_else(|e| {
+        die(&format!(
+            "cannot serve {}: {e}",
+            hub::socket_path(&path).display()
+        ))
+    });
+    eprintln!(
+        "flynnos-mcp: hub: pid {} serving {}",
+        std::process::id(),
+        hub::socket_path(&path).display()
+    );
+    let stop = tokio_util::sync::CancellationToken::new();
+    {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (Ok(mut term), Ok(mut int)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::interrupt()),
+            ) else {
+                return;
+            };
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+            stop.cancel();
+        });
+    }
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let opts = HubOptions {
+        idle: Some(std::time::Duration::from_secs(
+            o.hub_idle.unwrap_or(DEFAULT_HUB_IDLE_SECS),
+        )),
+        read_only: o.read_only,
+    };
+    let served = tokio::spawn(hub::serve(listener, rx, opts, stop.clone()));
+    // The hub has no identity of its own: each client brings its own.
+    let mut ho = o.clone();
+    ho.agent = None;
+    let booted = tokio::task::spawn_blocking(move || {
+        let fs = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse)
+            .map_err(|e| format!("ledger does not open: {e}"))?;
+        build_core(fs, &ho).map_err(|e| e.to_string())
+    })
+    .await;
+    let path = std::path::absolute(p).unwrap_or_default();
+    let core = match booted {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            hub::unbind(&path);
+            die(&e)
+        }
+        Err(e) => {
+            hub::unbind(&path);
+            die(&format!("the kernel did not start: {e}"))
+        }
+    };
+    let _ = tx.send(Some(Arc::clone(&core)));
+    let why = served.await.unwrap_or("failed");
+    stop.cancel();
+    hub::unbind(&path);
+    if let Err(e) = core.tron.sync() {
+        eprintln!("flynnos-mcp: hub: final sync failed: {e}");
+    }
+    eprintln!("flynnos-mcp: hub: {why}, exiting");
+    std::process::exit(0)
 }
 
 #[cfg(test)]

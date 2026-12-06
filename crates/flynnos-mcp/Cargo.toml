@@ -46,7 +46,10 @@ iotower = { path = "../iotower", default-features = false }
 serde_json = "1"
 # default-features = false turns off chrono (RUSTSEC-2026-0543).
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "io-std", "time", "sync"] }
+# geteuid(2) for the shared ledger service's owner checks (std has no binding;
+# libc is already in the tree through tokio).
+libc = "0.2"
 tokio-util = "0.7"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 http = "1"

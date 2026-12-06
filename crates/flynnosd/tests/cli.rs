@@ -388,3 +388,140 @@ fn a_successful_import_leaves_no_marker_or_staging_and_the_lock_free() {
     assert!(!to.data().join("IMPORT-INCOMPLETE").exists());
     assert!(!to.data().join(".import-staging").exists());
 }
+
+/// One MCP client on the daemon's ledger socket, speaking exactly what a
+/// `flynnos-mcp --data <data dir>/disc.seg` client sends.
+struct SockClient {
+    w: std::os::unix::net::UnixStream,
+    r: std::io::BufReader<std::os::unix::net::UnixStream>,
+    next: u64,
+}
+
+impl SockClient {
+    fn connect(sock: &Path, agent: &str) -> SockClient {
+        use std::io::{BufRead, Write};
+        let w = std::os::unix::net::UnixStream::connect(sock).unwrap();
+        let r = std::io::BufReader::new(w.try_clone().unwrap());
+        let mut c = SockClient { w, r, next: 1 };
+        writeln!(
+            c.w,
+            "{}",
+            serde_json::json!({"flynnos_hub":1,"agent":agent,"session":"s1","time_zone":"America/Phoenix"})
+        )
+        .unwrap();
+        let mut line = String::new();
+        c.r.read_line(&mut line).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["ok"], true, "{line}");
+        let init = c.request(
+            "initialize",
+            serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}),
+        );
+        assert_eq!(init["result"]["serverInfo"]["name"], "flynnos-mcp");
+        writeln!(
+            c.w,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+        )
+        .unwrap();
+        c
+    }
+
+    fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        use std::io::{BufRead, Write};
+        let id = self.next;
+        self.next += 1;
+        writeln!(
+            self.w,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .unwrap();
+        loop {
+            let mut line = String::new();
+            assert!(self.r.read_line(&mut line).unwrap() > 0, "socket closed");
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == serde_json::json!(id) {
+                return v;
+            }
+        }
+    }
+
+    fn tool(&mut self, name: &str, args: serde_json::Value) -> serde_json::Value {
+        let r = self.request(
+            "tools/call",
+            serde_json::json!({"name": name, "arguments": args}),
+        );
+        assert!(r.get("error").is_none(), "{r}");
+        r["result"]["structuredContent"].clone()
+    }
+}
+
+#[test]
+fn the_daemon_serves_mcp_clients_on_the_ledger_socket() {
+    use std::os::unix::fs::MetadataExt;
+    let b = Box_::new("mcp");
+    let port = free_port();
+    b.write_config(port);
+    let mut d = b.cmd(&["run"]).stderr(Stdio::null()).spawn().unwrap();
+    let sock = b.data().join("disc.seg.mcp/sock");
+    wait_for(|| sock.exists(), "the MCP socket");
+    assert_eq!(fs::metadata(&sock).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(b.data().join("disc.seg.mcp")).unwrap().mode() & 0o777,
+        0o700
+    );
+    // several clients at once, each with its own identity
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let sock = sock.clone();
+            std::thread::spawn(move || {
+                let mut c = SockClient::connect(&sock, &format!("agent-{i}"));
+                let p = c.tool(
+                    "plan",
+                    serde_json::json!({"ops":[{"op":"create","kind":"epic","fields":{"subject": format!("from {i}")}}]}),
+                );
+                let a = c.tool(
+                    "apply",
+                    serde_json::json!({"plan_id": p["plan_id"], "idempotency_key": format!("key-agent-{i}-0001")}),
+                );
+                assert!(a.get("error").is_none(), "{a}");
+                c
+            })
+        })
+        .collect();
+    let mut clients: Vec<SockClient> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let r = clients[0].tool(
+        "find",
+        serde_json::json!({"queries":[{"count_only": true}]}),
+    );
+    assert_eq!(r["results"][0]["counts"]["total"], 4, "{r}");
+    let h = clients[1]
+        .tool("history", serde_json::json!({}))
+        .to_string();
+    for i in 0..4 {
+        assert!(h.contains(&format!("agent-{i}")), "{h}");
+    }
+    // a bad hello is refused, and the connection is closed
+    {
+        use std::io::{BufRead, Write};
+        let mut s = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        writeln!(
+            s,
+            "{}",
+            serde_json::json!({"flynnos_hub":1,"agent":"bad name","session":"s"})
+        )
+        .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(s).read_line(&mut line).unwrap();
+        assert!(line.contains("\"ok\":false"), "{line}");
+    }
+    drop(clients);
+    let kill = Command::new("kill")
+        .args(["-TERM", &d.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    assert!(wait_exit(&mut d).success());
+    assert!(!sock.exists(), "a clean stop removes the socket");
+}

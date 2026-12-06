@@ -117,6 +117,23 @@ where
         }
     }
 
+    /// The same kernel, feeds and catalog for another client with its own
+    /// configuration (identity, read-only, zone): the shared ledger service
+    /// gives each connection one of these.
+    pub fn for_client(&self, cfg: Config) -> Self {
+        Core {
+            store: self.tron.reader(),
+            tron: Arc::clone(&self.tron),
+            cfg,
+            catalog: tools::catalog(),
+            system: Arc::clone(&self.system),
+            system_shared: self.system_shared,
+            activity: Arc::clone(&self.activity),
+            known_names: std::sync::OnceLock::new(),
+            logs: Arc::clone(&self.logs),
+        }
+    }
+
     /// Read (and report refused calls to) a shared log bus.
     pub fn with_logs(mut self, bus: Arc<iotower::LogBus>) -> Self {
         self.logs = bus;

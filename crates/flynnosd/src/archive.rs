@@ -123,6 +123,10 @@ fn list_files(root: &Path) -> Result<Vec<String>, ArchiveError> {
                 format!("{prefix}/{name}")
             };
             let ft = entry.file_type()?;
+            if rel == crate::store::MCP_RUN_DIR {
+                // the MCP socket and its log: runtime state, not data
+                continue;
+            }
             if ft.is_dir() {
                 walk(&entry.path(), &rel, out)?;
             } else if ft.is_file() {
@@ -288,7 +292,14 @@ fn read_all(
             return bad(format!("unsafe file name {path:?}"));
         }
         let top = path.split('/').next().unwrap_or("");
-        if [LOCK_FILE, IMPORT_MARKER, IMPORT_STAGING].contains(&top) {
+        if [
+            LOCK_FILE,
+            IMPORT_MARKER,
+            IMPORT_STAGING,
+            crate::store::MCP_RUN_DIR,
+        ]
+        .contains(&top)
+        {
             return bad(format!(
                 "{path} uses a name reserved for the data dir itself"
             ));
@@ -498,6 +509,26 @@ mod tests {
         let file2 = base.join("y.flynnosx");
         assert_eq!(export(&src, &file2).unwrap().digest, s.digest);
         assert_eq!(fs::read(&file).unwrap(), fs::read(&file2).unwrap());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_mcp_socket_dir_is_never_archived() {
+        let base = tmpdir("arch-mcp");
+        let (src, file) = (base.join("src"), base.join("x.flynnosx"));
+        sample(&src);
+        let run = src.join(crate::store::MCP_RUN_DIR);
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join("hub.log"), b"log").unwrap();
+        // a live socket is not a regular file: it would refuse the export
+        let _sock = std::os::unix::net::UnixListener::bind(run.join("sock")).unwrap();
+        let s = export(&src, &file).unwrap();
+        assert_eq!(s.files, 3);
+        // and the name is the one the MCP hub uses for the store
+        assert_eq!(
+            flynnos_mcp::hub::run_dir_name(crate::store::STORE_FILE),
+            crate::store::MCP_RUN_DIR
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 

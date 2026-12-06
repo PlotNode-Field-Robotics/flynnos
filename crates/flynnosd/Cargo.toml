@@ -22,6 +22,13 @@ iotower = { path = "../iotower" }
 flynnos-tickets = { path = "../flynnos-tickets" }
 # RECOGNIZER, the system monitor: read-only telemetry served at /system.
 recognizer = { path = "../recognizer" }
+# The MCP tools, served to local clients on the ledger's Unix socket
+# (flynnos_mcp::hub): every `flynnos-mcp --data <data dir>/disc.seg` started
+# by an app connects here instead of opening the ledger itself.
+flynnos-mcp = { path = "../flynnos-mcp" }
+# The runtime the MCP socket is served on (already in the tree via flynnos-mcp).
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
+tokio-util = "0.7"
 # Config file parser. Parsed into a generic table (no serde derive, no proc macros).
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 

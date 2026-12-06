@@ -41,7 +41,8 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     // does not go through TRON.
     let system = Arc::new(recognizer::SystemStatus::platform());
     rt.status.attach_system(Arc::clone(&system));
-    handles.push(poll_system(system, rt.shutdown.clone()));
+    handles.push(poll_system(Arc::clone(&system), rt.shutdown.clone()));
+    handles.push(serve_mcp_socket(rt, system)?);
     if rt.config.health_enabled {
         let addr = rt.config.health_listen;
         let listener = health::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
@@ -60,6 +61,74 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     }
     handles.extend(start_log_sources(rt));
     Ok(handles)
+}
+
+/// MCP for local clients: the ledger's Unix socket (`flynnos_mcp::hub`),
+/// mode 0600 in a 0700 directory beside the store, peers checked to be this
+/// user. Every `flynnos-mcp --data <data dir>/disc.seg` an app starts is a
+/// client of it, with its own identity; all are MCP agents (never the owner).
+fn serve_mcp_socket(
+    rt: &Runtime,
+    system: Arc<recognizer::SystemStatus>,
+) -> Result<JoinHandle<()>, String> {
+    use flynnos_mcp::hub::{self, HubOptions};
+    let ledger = rt.dirs.data.join(crate::store::STORE_FILE);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("mcp")
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the MCP runtime: {e}"))?;
+    let listener = {
+        let _in = runtime.enter();
+        hub::bind(&ledger).map_err(|e| {
+            format!(
+                "cannot serve MCP on {}: {e}",
+                hub::socket_path(&ledger).display()
+            )
+        })?
+    };
+    let core = Arc::new(
+        flynnos_mcp::Core::new(
+            Arc::clone(&rt.tron),
+            flynnos_mcp::Config {
+                read_only: false,
+                default_actor: None,
+                time_zone: rt.config.time_zone.clone(),
+            },
+        )
+        .with_logs(Arc::clone(&rt.logs))
+        .with_system(system, true),
+    );
+    logging::info(
+        "mcp socket up",
+        &[("socket", &hub::socket_path(&ledger).display().to_string())],
+    );
+    let shutdown = rt.shutdown.clone();
+    std::thread::Builder::new()
+        .name("mcp-socket".into())
+        .spawn(move || {
+            let stop = tokio_util::sync::CancellationToken::new();
+            let (_tx, rx) = tokio::sync::watch::channel(Some(core));
+            let watcher = {
+                let stop = stop.clone();
+                let shutdown = shutdown.clone();
+                runtime.spawn_blocking(move || {
+                    while !shutdown.sleep(Duration::from_secs(3600)) {}
+                    stop.cancel();
+                })
+            };
+            let opts = HubOptions {
+                idle: None,
+                read_only: false,
+            };
+            runtime.block_on(hub::serve(listener, rx, opts, stop.clone()));
+            stop.cancel();
+            hub::unbind(&ledger);
+            drop(watcher);
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        })
+        .map_err(|e| format!("cannot start the MCP socket thread: {e}"))
 }
 
 /// The machine's own log sources for I/O TOWER, each only where the machine
