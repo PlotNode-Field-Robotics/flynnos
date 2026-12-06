@@ -3,7 +3,7 @@
 //! IBM Plex Mono, driven by `flynnos-ui-core` (event -> update -> view).
 //!
 //! ```text
-//! portal                         open the window
+//! portal [--config flynnos.toml] open the window (live against ARCADE)
 //! portal --screenshot out.ppm    render one frame off-screen and exit
 //!        [--size 1440x900] [--scale 2] [--screen boot|main] [--keys "f"]
 //! ```
@@ -22,9 +22,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use flynnos_ui_core::theme::apca_lc;
-use flynnos_ui_core::{
-    BootCheck, CheckState, Effect, Event, GriddStatus, KeySeq, Model, Role, ScreenVm, Theme,
-};
+use flynnos_ui_core::{BootCheck, CheckState, Effect, Event, KeySeq, Model, Role, ScreenVm, Theme};
+use portal_live::{Live, LiveConfig, UiEvent};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 use winit::application::ApplicationHandler;
@@ -73,12 +72,6 @@ fn boot_checks(model: &mut Model, theme: &Theme, glyphs: &Glyphs, gpu: &str) {
             CheckState::Ok,
         ),
         ("gpu", "gpu".to_string(), gpu.to_lowercase(), CheckState::Ok),
-        (
-            "gridd",
-            "gridd".to_string(),
-            "not wired yet".to_string(),
-            CheckState::Skipped,
-        ),
     ];
     for (id, label, detail, state) in checks {
         model.update(Event::BootCheck(BootCheck {
@@ -88,8 +81,50 @@ fn boot_checks(model: &mut Model, theme: &Theme, glyphs: &Glyphs, gpu: &str) {
             state,
         }));
     }
-    model.update(Event::Gridd(GriddStatus::NotConnected));
     model.update(Event::Clock(clock_text()));
+}
+
+/// Hands the worker's load-screen and service events to the UI core.
+fn feed(model: &mut Model, live: &Live) {
+    for e in live.drain() {
+        model.update(match e {
+            UiEvent::Boot(b) => Event::BootCheck(b),
+            UiEvent::Gridd(g) => Event::Gridd(g),
+        });
+    }
+}
+
+/// The connector from `--config PATH` or the default `flynnos.toml`.
+fn load_live_config(args: &[String]) -> LiveConfig {
+    let explicit = args.iter().position(|a| a == "--config").map(|i| {
+        match args.get(i + 1).filter(|v| !v.starts_with("--")) {
+            Some(v) => std::path::PathBuf::from(v),
+            None => {
+                eprintln!("portal: --config needs a file");
+                std::process::exit(2);
+            }
+        }
+    });
+    let path = explicit.or_else(portal_live::config::default_path);
+    let Some(path) = path else {
+        return LiveConfig::default();
+    };
+    portal_live::load_config(&path).unwrap_or_else(|e| {
+        eprintln!("portal: {e}");
+        std::process::exit(2);
+    })
+}
+
+/// Starts the worker and puts its lenses in the model.
+fn go_live(model: &mut Model, cfg: LiveConfig) -> Live {
+    let live = Live::start(cfg.arcade);
+    for lens in live.lenses() {
+        if let Err(e) = model.install(lens) {
+            eprintln!("portal: cannot install a lens: {e}");
+        }
+    }
+    feed(model, &live);
+    live
 }
 
 /// Fits the grid to a pixel size: (cols, rows, origin offset).
@@ -142,6 +177,8 @@ struct Gpu {
 
 struct App {
     model: Model,
+    live: Live,
+    live_gen: u64,
     theme: Theme,
     glyphs: Glyphs,
     gpu: Option<Gpu>,
@@ -153,9 +190,13 @@ struct App {
 }
 
 impl App {
-    fn new() -> App {
+    fn new(cfg: LiveConfig) -> App {
+        let mut model = Model::new();
+        let live = go_live(&mut model, cfg);
         App {
-            model: Model::new(),
+            model,
+            live_gen: live.generation(),
+            live,
             theme: Theme::field_kit(),
             glyphs: Glyphs::new(28.0),
             gpu: None,
@@ -310,6 +351,13 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        feed(&mut self.model, &self.live);
+        if self.live.generation() != self.live_gen {
+            self.live_gen = self.live.generation();
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
         let elapsed = self.started.elapsed().as_millis() as u64;
         let was_main = self.model.on_main();
         self.model.update(Event::Tick {
@@ -370,9 +418,30 @@ fn screenshot(args: &[String]) -> Result<(), String> {
     let theme = Theme::field_kit();
     let mut glyphs = Glyphs::new(28.0);
     let mut model = Model::new();
+    let live = go_live(&mut model, load_live_config(args));
     let backend = adapter.get_info().backend.to_string();
     boot_checks(&mut model, &theme, &glyphs, &backend);
     model.update(Event::Clock("14:22 MST".into()));
+    // Live data: wait until every check has an answer (or 25 s), as the real
+    // load screen does, so a screenshot shows what the window would.
+    if get("--screen").as_deref() != Some("boot") || get("--wait").is_some() {
+        let end = Instant::now() + Duration::from_secs(25);
+        loop {
+            feed(&mut model, &live);
+            let ScreenVm::Boot(b) = model.view().screen else {
+                break;
+            };
+            if Instant::now() >= end
+                || (!b.checks.iter().any(|c| c.state == CheckState::Pending) && b.checks.len() > 4)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // let the first reads of every job land
+        std::thread::sleep(Duration::from_millis(300));
+        feed(&mut model, &live);
+    }
     if get("--screen").as_deref() != Some("boot") {
         model.update(Event::Tick { elapsed_ms: 10_000 });
     }
@@ -457,7 +526,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "portal: the FlynnOS Mac shell\n\n  portal                       open the window\n  portal --screenshot F.ppm    render one frame off-screen\n         [--size WxH] [--scale N] [--screen boot|main] [--keys \"KEYS\"]"
+            "portal: the FlynnOS Mac shell\n\n  portal                       open the window\n  portal --screenshot F.ppm    render one frame off-screen\n         [--size WxH] [--scale N] [--screen boot|main] [--keys \"KEYS\"]\n\n  --config PATH   flynnos.toml to read (default ~/.config/flynnos/flynnos.toml,\n                  or $FLYNNOS_CONFIG); its [connectors.arcade] says how to reach ARCADE"
         );
         return;
     }
@@ -475,7 +544,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let mut app = App::new();
+    let mut app = App::new(load_live_config(&args));
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("portal: {e}");
         std::process::exit(1);
