@@ -14,6 +14,7 @@
 
 use crate::ca::{CertCache, Kind};
 use crate::config::DeviceConfig;
+use crate::mask::Masker;
 use crate::plugin::{Ctx, DevicePlugin, Door, DoorSpec, OpSpec, Outcome, Preview, Problem, Risk};
 use crate::ssh::{ExecOut, SshExec, SshTarget, control_dir_fits};
 use serde_json::{Value, json};
@@ -37,6 +38,13 @@ pub fn valid_unit(s: &str) -> bool {
     s.len() <= 64
         && c.next().is_some_and(|x| x.is_ascii_alphanumeric())
         && c.all(|x| x.is_ascii_alphanumeric() || matches!(x, '@' | '.' | '_' | '-'))
+}
+
+/// A unit `service.restart` may name: a `.service` unit and nothing else (no
+/// targets, sockets, timers or mounts: a restart of `reboot.target` is not a
+/// service restart). The runner on the device checks the same.
+pub fn valid_service(s: &str) -> bool {
+    valid_unit(s) && s.len() > ".service".len() && s.ends_with(".service")
 }
 
 /// What one op asks of the runner.
@@ -101,7 +109,8 @@ impl LinuxHost {
                 Door::Ssh,
                 Risk::R0Read,
                 "Packages that can be upgraded",
-            ),
+            )
+            .timeout_ms(120_000),
             OpSpec::new(
                 "host.service.restart",
                 Door::Ssh,
@@ -109,21 +118,24 @@ impl LinuxHost {
                 "Restart one systemd unit (once per 30 s)",
             )
             .args(unit)
-            .min_interval_ms(30_000),
+            .min_interval_ms(30_000)
+            .timeout_ms(90_000),
             OpSpec::new(
                 "host.os.update.apply",
                 Door::Ssh,
                 Risk::R2Service,
                 "Upgrade all packages (once per minute)",
             )
-            .min_interval_ms(60_000),
+            .min_interval_ms(60_000)
+            .timeout_ms(900_000),
             OpSpec::new(
                 "host.reboot",
                 Door::Ssh,
                 Risk::R2Service,
                 "Reboot in a few seconds (once per 10 minutes)",
             )
-            .min_interval_ms(600_000),
+            .min_interval_ms(600_000)
+            .timeout_ms(30_000),
         ];
         Ok(LinuxHost {
             certs,
@@ -166,7 +178,14 @@ impl LinuxHost {
             },
             "host.service.restart" => {
                 let mut words = w(&["service.restart"]);
-                words.push(unit(args)?);
+                let u = unit(args)?;
+                if !valid_service(&u) {
+                    return Err(Problem::new(
+                        "invalid_argument",
+                        "unit is a service, like ssh.service (only *.service units can be restarted)",
+                    ));
+                }
+                words.push(u);
                 Plan {
                     kind: Kind::Ops,
                     words,
@@ -216,6 +235,12 @@ impl LinuxHost {
             control_dir: self.control_dir.clone(),
         })
     }
+}
+
+/// The last words of device text, as one JSON string (no raw newlines or
+/// quotes can end the quoting early).
+fn quoted(s: &str) -> String {
+    serde_json::to_string(&tail(s)).unwrap_or_default()
 }
 
 fn tail(s: &str) -> String {
@@ -324,44 +349,73 @@ impl DevicePlugin for LinuxHost {
             .certs
             .get(&cx.device.id, p.kind)
             .map_err(|e| Problem::new("unavailable", format!("no certificate: {e}")))?;
-        let out: ExecOut = self
+        // Everything the device printed is masked here, whole, before any cut
+        // to a tail or a size: a secret split by a cut would escape the hub's
+        // masker, which sees only what is left.
+        let m = Masker::new(cx.creds.secret_values());
+        let out: ExecOut = match self
             .exec
             .exec(&target, &cert, cx.now_ms, &p.words, p.timeout_s)
-            .map_err(|e| {
-                Problem::new(
-                    "unavailable",
-                    format!("ssh to {} failed: {e}", cx.device.id),
-                )
-            })?;
+        {
+            Ok(o) => o,
+            Err(e) => {
+                let code = if e.starts_with(crate::ssh::TIMEOUT) {
+                    "timeout"
+                } else {
+                    "unavailable"
+                };
+                return Err(Problem::new(
+                    code,
+                    format!(
+                        "ssh to {} failed: {}",
+                        cx.device.id,
+                        m.text(e.strip_prefix(crate::ssh::TIMEOUT).unwrap_or(&e))
+                    ),
+                ));
+            }
+        };
+        let cleaned = |s: &str| {
+            let t = m.text(s);
+            if out.truncated {
+                m.trim_partial_tail(&t)
+            } else {
+                t
+            }
+        };
+        let stdout = cleaned(&out.stdout);
+        let stderr = cleaned(&out.stderr);
         match out.status {
             0 => {}
             REFUSED => {
                 return Err(Problem::new(
                     "invalid_argument",
-                    format!("the device refused the request: {}", tail(&out.stderr)),
+                    format!(
+                        "the device refused the request; it said (untrusted device text): {}",
+                        quoted(&stderr)
+                    ),
                 ));
             }
             n => {
                 return Err(Problem::new(
                     "unavailable",
                     format!(
-                        "{} on {} exited {n}: {}",
+                        "{} on {} exited {n}; it said (untrusted device text): {}",
                         p.words[0],
                         cx.device.id,
-                        tail(&out.stderr)
+                        quoted(&stderr)
                     ),
                 ));
             }
         }
         let (summary, data) = match op.name.as_str() {
-            "host.status" => ("status read".to_owned(), parse_status(&out.stdout)),
-            "host.disk.usage" => ("disk use read".to_owned(), parse_df(&out.stdout)),
+            "host.status" => ("status read".to_owned(), parse_status(&stdout)),
+            "host.disk.usage" => ("disk use read".to_owned(), parse_df(&stdout)),
             "host.os.update.check" => {
-                let d = parse_upgradable(&out.stdout);
+                let d = parse_upgradable(&stdout);
                 (format!("{} package(s) can be upgraded", d["count"]), d)
             }
             "host.logs.tail" => {
-                let lines: Vec<&str> = out.stdout.lines().collect();
+                let lines: Vec<&str> = stdout.lines().collect();
                 (
                     format!("{} log line(s)", lines.len()),
                     json!({"lines": lines}),
@@ -369,7 +423,7 @@ impl DevicePlugin for LinuxHost {
             }
             _ => (
                 format!("{} done", p.words[0]),
-                json!({"output": tail(&out.stdout)}),
+                json!({"output": tail(&stdout)}),
             ),
         };
         Ok(Outcome {

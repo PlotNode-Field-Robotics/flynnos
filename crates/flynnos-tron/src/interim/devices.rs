@@ -48,6 +48,7 @@ pub(crate) struct Step {
     why: String,
     risk: Risk,
     version: u32,
+    timeout_ms: u64,
 }
 
 /// A device plan, in memory.
@@ -293,15 +294,25 @@ where
                     }
                     problems.push(pr);
                 }
+                Ok(c) if c.op.risk == Risk::R3Secret => {
+                    // credentials change through the secrets tools only
+                    // (devices.md §4.3): plan/apply never carries one
+                    problems.push(
+                        Problem::new(
+                            at("action"),
+                            "not_supported",
+                            format!(
+                                "{action} changes a secret; plan and apply do not carry secret ops"
+                            ),
+                        )
+                        .fix("change secrets with the secrets tools or `flynnosd secrets`"),
+                    );
+                }
                 Ok(c) => {
                     let (class, note) = match c.op.risk {
                         Risk::R2Service => (
                             "R2",
                             Some("R2 service: may interrupt the device or be hard to reverse"),
-                        ),
-                        Risk::R3Secret => (
-                            "R3",
-                            Some("R3 secret: changes a credential; its arguments are not recorded"),
                         ),
                         r => (r.as_str(), None),
                     };
@@ -327,6 +338,7 @@ where
                         why: why.to_owned(),
                         risk: c.op.risk,
                         version: c.op.version,
+                        timeout_ms: c.op.timeout_ms,
                     });
                 }
             }
@@ -457,10 +469,12 @@ where
         };
         // the lock is not held while ops run: they can take a while
         let total = plan.steps.len();
+        // reads leave no record, so the key is bound by the last op that
+        // wrote one
+        let bind_at = plan.steps.iter().rposition(|s| s.risk != Risk::R0Read);
         let mut results: Vec<StepResult> = Vec::new();
         let mut last_receipt = None;
         for (i, st) in plan.steps.iter().enumerate() {
-            let last = i + 1 == total;
             let r = self.run_step(
                 hub,
                 who,
@@ -469,7 +483,7 @@ where
                 &plan.digest,
                 i,
                 st,
-                if last {
+                if Some(i) == bind_at {
                     Some((key, hash.as_str()))
                 } else {
                     None
@@ -524,7 +538,31 @@ where
             fence: None,
         };
         let now = self.reader.now_ms();
-        let held = match hub.holds().acquire(&st.device, who.agent(), now) {
+        if st.risk == Risk::R0Read {
+            // a read changes nothing: no hold, no record per poll
+            let call = Call {
+                device: &st.device,
+                action: &st.action,
+                args: &st.args,
+            };
+            match hub.run(grant, &call, now) {
+                Ok(o) => {
+                    res.ok = true;
+                    res.summary = Some(cut(&o.summary));
+                    res.data = flynnos_devices::untrusted::mark_value(
+                        &format!("device.{}", st.device),
+                        &o.data,
+                    );
+                }
+                Err(p) => {
+                    res.code = Some(p.code);
+                    res.message = Some(p.message);
+                }
+            }
+            return res;
+        }
+        let ttl = flynnos_devices::holds::hold_ttl_ms(st.timeout_ms);
+        let held = match hub.holds().acquire(&st.device, who.agent(), now, ttl) {
             Ok(h) => h,
             Err(p) => {
                 res.code = Some(p.code);
@@ -532,13 +570,16 @@ where
                 return res;
             }
         };
-        res.hold = Some(held.id.clone());
-        res.fence = Some(held.fence);
         let actor = who.actor();
         let stamp = self.stamp(who);
         // what is written down passes the masker; the hash is of the raw
+        // arguments, except for a secret op, which leaves no trace at all
         let masker = hub.masker();
-        let args_hash = hash_value(&st.args);
+        let args_hash = if st.risk == Risk::R3Secret {
+            String::new()
+        } else {
+            hash_value(&st.args)
+        };
         let base = DeviceActionRec {
             phase: "intent".into(),
             device: st.device.clone(),
@@ -574,6 +615,9 @@ where
                 return res;
             }
         };
+        // the intent is in the ledger: only now is the fence given out
+        res.hold = Some(held.id.clone());
+        res.fence = Some(held.fence);
         let call = Call {
             device: &st.device,
             action: &st.action,
@@ -632,7 +676,13 @@ where
                 ));
             }
         }
-        drop(held);
+        if matches!(&run, Err(p) if p.code == "timeout") {
+            // the op may still be running: the device stays held until the
+            // hold's time is up, so nothing else writes under it
+            held.keep();
+        } else {
+            drop(held);
+        }
         res
     }
 }

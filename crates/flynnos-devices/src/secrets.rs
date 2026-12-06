@@ -100,6 +100,9 @@ pub fn valid_name(s: &str) -> bool {
 pub struct SecretStore {
     dir: PathBuf,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// The values the masker last had, for when the directory cannot be read:
+    /// a masker never goes empty because of a read error.
+    last_values: std::sync::Mutex<Vec<String>>,
 }
 
 fn system_now() -> i64 {
@@ -144,7 +147,11 @@ impl SecretStore {
     ) -> Result<SecretStore, SecretError> {
         let dir = dir.into();
         private_dir(&dir)?;
-        Ok(SecretStore { dir, now })
+        Ok(SecretStore {
+            dir,
+            now,
+            last_values: std::sync::Mutex::new(Vec::new()),
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -174,6 +181,13 @@ impl SecretStore {
                 m.mode() & 0o777
             )));
         }
+        self.read_raw(name)
+    }
+
+    /// Read a record without judging its mode: the masker wants every value
+    /// it can get, even from a file it would refuse to use.
+    fn read_raw(&self, name: &str) -> Result<Value, SecretError> {
+        let p = self.path(name)?;
         let text = fs::read_to_string(&p).map_err(io)?;
         serde_json::from_str(&text).map_err(|e| SecretError::Io(format!("{name}: {e}")))
     }
@@ -311,7 +325,10 @@ impl SecretStore {
             if let Some(name) = n.strip_suffix(SUFFIX)
                 && valid_name(name)
             {
-                out.push(self.meta(name)?);
+                match self.meta(name) {
+                    Ok(m) => out.push(m),
+                    Err(e) => eprintln!("flynnos: secret file {n} skipped in the list: {e}"),
+                }
             }
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -333,13 +350,37 @@ impl Credentials for SecretStore {
     }
 
     /// Every live value and every replaced value still inside its keep time.
+    ///
+    /// Never fails open. A file that cannot be read or parsed is skipped and
+    /// reported on stderr, the others still count; if the directory itself
+    /// cannot be read, the values of the last good read are used.
     fn secret_values(&self) -> Vec<String> {
         let now = (self.now)();
+        let rd = match fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                eprintln!(
+                    "flynnos: secrets dir unreadable ({e}); masking with the last known values"
+                );
+                return self
+                    .last_values
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+            }
+        };
         let mut out = Vec::new();
-        let Ok(list) = self.list() else { return out };
-        for m in list {
-            let Ok(rec) = self.read(&m.name) else {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let Some(name) = n.strip_suffix(SUFFIX).filter(|n| valid_name(n)) else {
                 continue;
+            };
+            let rec = match self.read_raw(name) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("flynnos: secret file {n} skipped by the masker: {err}");
+                    continue;
+                }
             };
             if let Some(v) = rec["value"].as_str() {
                 out.push(v.to_owned());
@@ -352,6 +393,7 @@ impl Credentials for SecretStore {
                 }
             }
         }
+        *self.last_values.lock().unwrap_or_else(|e| e.into_inner()) = out.clone();
         out
     }
 }
@@ -375,6 +417,32 @@ mod tests {
         let s =
             SecretStore::open_with_clock(&d, Arc::new(move || t2.load(Ordering::SeqCst))).unwrap();
         (s, t, d)
+    }
+
+    #[test]
+    fn one_bad_file_never_empties_the_masker() {
+        let (s, _, d) = store("failopen");
+        s.add("a.good", "token", "good-value-0123456").unwrap();
+        s.add("b.loose", "token", "loose-value-0123456").unwrap();
+        s.add("c.broken", "token", "broken-value-012345").unwrap();
+        // a file with a loose mode, and one that is not JSON
+        fs::set_permissions(
+            d.join("b.loose.secret.json"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::write(d.join("c.broken.secret.json"), b"{not json").unwrap();
+        let v = s.secret_values();
+        assert!(v.contains(&"good-value-0123456".to_owned()));
+        // the loose one is still masked (more masking is safe), though it can
+        // no longer be used as a credential
+        assert!(v.contains(&"loose-value-0123456".to_owned()));
+        assert!(s.get("b.loose").is_none());
+        assert_eq!(s.list().unwrap().len(), 1);
+        // the directory vanishing keeps the last known values
+        fs::remove_dir_all(&d).unwrap();
+        let v = s.secret_values();
+        assert!(v.contains(&"good-value-0123456".to_owned()), "{v:?}");
     }
 
     #[test]

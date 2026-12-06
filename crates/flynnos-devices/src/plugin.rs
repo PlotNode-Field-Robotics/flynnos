@@ -181,6 +181,9 @@ pub struct OpSpec {
     /// The least time between two runs on one device, in ms (0 = none).
     /// R2 ops use it as their rate limit (one reboot per 10 minutes).
     pub min_interval_ms: u64,
+    /// The longest the op can take, in ms: the hold on the device lives this
+    /// long plus a margin, so it cannot lapse under a running op.
+    pub timeout_ms: u64,
 }
 
 impl OpSpec {
@@ -195,6 +198,7 @@ impl OpSpec {
             preview_writes: false,
             undoable: false,
             min_interval_ms: 0,
+            timeout_ms: 30_000,
         }
     }
 
@@ -210,6 +214,11 @@ impl OpSpec {
 
     pub fn min_interval_ms(mut self, ms: u64) -> OpSpec {
         self.min_interval_ms = ms;
+        self
+    }
+
+    pub fn timeout_ms(mut self, ms: u64) -> OpSpec {
+        self.timeout_ms = ms;
         self
     }
 

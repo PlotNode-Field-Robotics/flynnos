@@ -68,6 +68,8 @@ pub struct Hub {
     holds: DeviceHolds,
     /// (device, op) -> when it last started, for the per-op rate limit.
     last: Mutex<BTreeMap<(String, String), i64>>,
+    /// Where those times are kept, so a restart does not reset the limits.
+    rate_file: Option<std::path::PathBuf>,
 }
 
 fn valid_op_name(s: &str) -> bool {
@@ -82,6 +84,40 @@ fn valid_op_name(s: &str) -> bool {
 }
 
 impl Hub {
+    /// Keep the per-op rate-limit times in `path` (loaded now, written at
+    /// every start of a limited op), so a restart does not reset them. A file
+    /// that cannot be read is ignored: limits then start empty.
+    ///
+    /// Limits are per (device, op). Two `[[device]]` entries that point at the
+    /// same host are two devices to the hub and limit separately: give one
+    /// host one entry.
+    pub fn persist_rates(mut self, path: std::path::PathBuf) -> Hub {
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&text)
+        {
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in m {
+                if let (Some((d, o)), Some(t)) = (k.split_once('\n'), v.as_i64()) {
+                    last.insert((d.to_owned(), o.to_owned()), t);
+                }
+            }
+        }
+        self.rate_file = Some(path);
+        self
+    }
+
+    fn save_rates(&self, last: &BTreeMap<(String, String), i64>) {
+        let Some(path) = &self.rate_file else { return };
+        let m: serde_json::Map<String, Value> = last
+            .iter()
+            .map(|((d, o), t)| (format!("{d}\n{o}"), json!(t)))
+            .collect();
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, Value::Object(m).to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
     /// Build the registry. Refuses, changing nothing, on any mistake.
     pub fn new(
         plugins: Vec<Arc<dyn DevicePlugin>>,
@@ -148,6 +184,7 @@ impl Hub {
             creds,
             holds: DeviceHolds::new(),
             last: Mutex::new(BTreeMap::new()),
+            rate_file: None,
         })
     }
 
@@ -385,13 +422,23 @@ impl Hub {
     /// configured, its class is open, the grant covers it, the arguments
     /// fit. Apply runs this for every op of a plan before it runs any.
     pub fn authorize(&self, grant: &Grant, call: &Call<'_>) -> Result<(), Problem> {
-        self.gate(grant, call).map(|_| ())
+        self.gate_masked(grant, call).map(|_| ())
+    }
+
+    /// [`gate`], with a secret an argument put into its message removed.
+    fn gate_masked<'h>(
+        &'h self,
+        grant: &Grant,
+        call: &Call<'_>,
+    ) -> Result<(&'h Device, &'h OpSpec), Problem> {
+        self.gate(grant, call)
+            .map_err(|p| Self::mask_problem(&self.masker(), p))
     }
 
     /// Check a call and preview it. Nothing is changed (unless the op's
     /// preview writes, which needs the write scope, as `gate` checks).
     pub fn check(&self, grant: &Grant, call: &Call<'_>, now_ms: i64) -> Result<Checked, Problem> {
-        let (d, o) = self.gate(grant, call)?;
+        let (d, o) = self.gate_masked(grant, call)?;
         let cx = Ctx {
             device: &d.cfg,
             creds: &*self.creds,
@@ -415,7 +462,7 @@ impl Hub {
     /// can have changed), the op's rate limit, a snapshot of what it will
     /// change, then the op.
     pub fn run(&self, grant: &Grant, call: &Call<'_>, now_ms: i64) -> Result<Outcome, Problem> {
-        let (d, o) = self.gate(grant, call)?;
+        let (d, o) = self.gate_masked(grant, call)?;
         if o.min_interval_ms > 0 {
             let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
             let key = (d.cfg.id.clone(), o.name.clone());
@@ -435,6 +482,7 @@ impl Hub {
                 .fix(format!("try again in about {wait} s")));
             }
             last.insert(key, now_ms);
+            self.save_rates(&last);
         }
         let cx = Ctx {
             device: &d.cfg,
@@ -461,11 +509,7 @@ impl Hub {
         // that holds a secret is dropped instead of masked.
         out.summary = m.text(&out.summary);
         out.data = m.json(&out.data);
-        if out
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| m.hits(&s.to_string()))
-        {
+        if out.snapshot.as_ref().is_some_and(|s| m.json(s) != *s) {
             out.snapshot = None;
             out.summary.push_str(" (no snapshot: it held a secret)");
         }
@@ -480,7 +524,7 @@ impl Hub {
         snapshot: &Value,
         now_ms: i64,
     ) -> Result<Outcome, Problem> {
-        let (d, o) = self.gate(grant, call)?;
+        let (d, o) = self.gate_masked(grant, call)?;
         if !o.undoable {
             return Err(Problem::new(
                 "not_supported",
@@ -492,6 +536,14 @@ impl Hub {
             creds: &*self.creds,
             now_ms,
         };
-        d.plugin.undo(&cx, o, snapshot)
+        let m = self.masker();
+        let mut out = d
+            .plugin
+            .undo(&cx, o, snapshot)
+            .map_err(|p| Self::mask_problem(&m, p))?;
+        out.summary = m.text(&out.summary);
+        out.data = m.json(&out.data);
+        out.snapshot = None;
+        Ok(out)
     }
 }

@@ -2,9 +2,12 @@
 //! short-lived certificate (devices.md §9.1).
 //!
 //! - **Connection reuse**: `ControlMaster=auto` and `ControlPersist`, with
-//!   a `ControlPath` per device **and principal** (a shell master must never
-//!   be shared with an ops master: their certs differ). `ControlPersist` is
-//!   never longer than the cert's remaining life.
+//!   a `ControlPath` per device, principal **and cert serial** (a shell
+//!   master must never be shared with an ops master, and a master opened
+//!   with an old cert is never reused after renewal). `ControlPersist` is
+//!   never longer than the cert's remaining life, and when a renewed cert
+//!   takes over, the old master is told to exit, because a busy master would
+//!   otherwise outlive its cert.
 //! - **Nothing from the user's own ssh setup**: `-F /dev/null`, no agent,
 //!   `IdentitiesOnly`, only the cert's key, `BatchMode` (never a prompt),
 //!   no forwarding, no tty, strict host keys from one known-hosts file.
@@ -43,6 +46,9 @@ pub struct ExecOut {
     pub status: i32,
     pub stdout: String,
     pub stderr: String,
+    /// Output went over [`MAX_OUTPUT`] and was cut: the end may be the
+    /// start of something that is not all here.
+    pub truncated: bool,
 }
 
 /// Runs one command on a device with a cert. Tests use a fake.
@@ -57,10 +63,14 @@ pub trait SshExec: Send + Sync {
     ) -> Result<ExecOut, String>;
 }
 
-/// The control socket of (device, principal): a short name from a hash, so
-/// the path stays under the socket limit whatever the names are.
-pub fn control_path(dir: &Path, device: &str, principal: &str) -> PathBuf {
-    let h = disc_sha256::sha256(format!("{device}:{principal}").as_bytes());
+/// The start of the message of a command that ran out of time. The command
+/// may still be running on the device.
+pub const TIMEOUT: &str = "timeout: ";
+
+/// The control socket of (device, principal, cert serial): a short name from
+/// a hash, so the path stays under the socket limit whatever the names are.
+pub fn control_path(dir: &Path, device: &str, principal: &str, serial: u64) -> PathBuf {
+    let h = disc_sha256::sha256(format!("{device}:{principal}:{serial}").as_bytes());
     let name: String = h.iter().take(8).map(|b| format!("{b:02x}")).collect();
     dir.join(format!("cm-{name}"))
 }
@@ -100,7 +110,7 @@ pub fn ssh_args(t: &SshTarget, cert: &Cert, now_ms: i64, command: &[String]) -> 
         ("ControlMaster", "auto".into()),
         (
             "ControlPath",
-            control_path(&t.control_dir, &cert.device, &cert.principal)
+            control_path(&t.control_dir, &cert.device, &cert.principal, cert.serial)
                 .to_string_lossy()
                 .into_owned(),
         ),
@@ -130,24 +140,51 @@ pub fn ssh_args(t: &SshTarget, cert: &Cert, now_ms: i64, command: &[String]) -> 
 }
 
 /// The real `ssh`.
-pub struct SystemSsh;
+#[derive(Default)]
+pub struct SystemSsh {
+    /// (device, principal) -> the serial its live master was opened with.
+    masters: std::sync::Mutex<std::collections::BTreeMap<(String, String), u64>>,
+}
 
-fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+impl SystemSsh {
+    /// Refuses to start without an OpenSSH client at a fixed path.
+    pub fn new() -> Result<SystemSsh, String> {
+        crate::ca::tool_path("ssh").map_err(|e| e.to_string())?;
+        Ok(SystemSsh::default())
+    }
+
+    /// Ask the master at (`cert`'s serial) to exit, best effort.
+    fn stop_master(t: &SshTarget, device: &str, principal: &str, serial: u64) {
+        let Ok(ssh) = crate::ca::tool_path("ssh") else {
+            return;
+        };
+        let cp = control_path(&t.control_dir, device, principal, serial);
+        let _ = Command::new(ssh)
+            .args(["-F", "/dev/null", "-q", "-O", "exit", "-o"])
+            .arg(format!("ControlPath={}", cp.display()))
+            .args(["-p", &t.port.to_string(), "-l", &t.user, "--", &t.host])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
     std::thread::spawn(move || {
         let mut out = Vec::new();
+        let mut cut = false;
         let mut buf = [0u8; 8192];
         loop {
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if out.len() < MAX_OUTPUT {
-                        let take = n.min(MAX_OUTPUT - out.len());
-                        out.extend_from_slice(&buf[..take]);
-                    }
+                    let take = n.min(MAX_OUTPUT - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                    cut |= take < n;
                 }
             }
         }
-        out
+        (out, cut)
     })
 }
 
@@ -160,7 +197,17 @@ impl SshExec for SystemSsh {
         command: &[String],
         timeout_s: u32,
     ) -> Result<ExecOut, String> {
-        let mut child = Command::new("ssh")
+        // a renewed cert starts a new master; end the one the old cert opened
+        let old = {
+            let mut m = self.masters.lock().unwrap_or_else(|e| e.into_inner());
+            m.insert((cert.device.clone(), cert.principal.clone()), cert.serial)
+                .filter(|s| *s != cert.serial)
+        };
+        if let Some(old) = old {
+            SystemSsh::stop_master(target, &cert.device, &cert.principal, old);
+        }
+        let ssh = crate::ca::tool_path("ssh").map_err(|e| e.to_string())?;
+        let mut child = Command::new(ssh)
             .args(ssh_args(target, cert, now_ms, command))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -176,20 +223,27 @@ impl SshExec for SystemSsh {
                 None if Instant::now() >= deadline => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // closing the master ends the remote session too, which
+                    // is the best this side can do to stop the job
+                    SystemSsh::stop_master(target, &cert.device, &cert.principal, cert.serial);
                     return Err(format!(
-                        "the command did not finish in {timeout_s} s; ssh was stopped"
+                        "{TIMEOUT}the command did not finish in {timeout_s} s; ssh was stopped, but the job may still be running on the device"
                     ));
                 }
                 None => std::thread::sleep(Duration::from_millis(20)),
             }
         };
-        let text = |h: std::thread::JoinHandle<Vec<u8>>| {
-            String::from_utf8_lossy(&h.join().unwrap_or_default()).into_owned()
+        let text = |h: std::thread::JoinHandle<(Vec<u8>, bool)>| {
+            let (b, cut) = h.join().unwrap_or_default();
+            (String::from_utf8_lossy(&b).into_owned(), cut)
         };
+        let (stdout, c1) = text(out);
+        let (stderr, c2) = text(err);
         Ok(ExecOut {
             status: status.code().unwrap_or(-1),
-            stdout: text(out),
-            stderr: text(err),
+            stdout,
+            stderr,
+            truncated: c1 || c2,
         })
     }
 }
@@ -234,10 +288,12 @@ mod tests {
     #[test]
     fn each_principal_has_its_own_short_control_path() {
         let d = Path::new("/data/run");
-        let a = control_path(d, "nuc", "nuc-ops");
-        assert_eq!(a, control_path(d, "nuc", "nuc-ops"));
-        assert_ne!(a, control_path(d, "nuc", "nuc-shell"));
-        assert_ne!(a, control_path(d, "two", "two-ops"));
+        let a = control_path(d, "nuc", "nuc-ops", 1);
+        assert_eq!(a, control_path(d, "nuc", "nuc-ops", 1));
+        assert_ne!(a, control_path(d, "nuc", "nuc-shell", 1));
+        assert_ne!(a, control_path(d, "two", "two-ops", 1));
+        // a renewed cert never lands on the old master's socket
+        assert_ne!(a, control_path(d, "nuc", "nuc-ops", 2));
         assert!(a.as_os_str().len() <= MAX_CONTROL_PATH);
         assert!(control_dir_fits(d));
         assert!(!control_dir_fits(Path::new(&format!(
@@ -274,7 +330,7 @@ mod tests {
         }
         assert!(s.contains(&format!(
             "ControlPath={}",
-            control_path(Path::new("/data/run"), "nuc", "nuc-ops").display()
+            control_path(Path::new("/data/run"), "nuc", "nuc-ops", 4).display()
         )));
         // a cert with 90 seconds left: the master lives no longer than that
         let a = ssh_args(&target(), &cert(90_000), 0, &["x".into()]);

@@ -14,10 +14,13 @@
 # shell: the request is split on spaces with globbing off, and each verb
 # builds its own command line.
 #
-# The verbs that change the machine run through `sudo -n`; allow exactly
-# these in /etc/sudoers.d/flynnos for the `flynnos` account:
-#   systemctl restart *, apt-get -y -o Dpkg::Options::=--force-confold upgrade,
-#   systemd-run --on-active=3 systemctl reboot
+# The verbs that change the machine run through `sudo -n` with absolute
+# paths. Allow exactly these in /etc/sudoers.d/flynnos for the `flynnos`
+# account (a sudoers `*` also matches spaces, so this file, not sudoers, is
+# what limits a restart to one `*.service` unit; keep it root-owned):
+#   flynnos ALL=(root) NOPASSWD: /usr/bin/systemctl restart -- *.service, \
+#       /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get -y -o Dpkg::Options::=--force-confold upgrade, \
+#       /usr/bin/systemd-run --on-active=3 /usr/bin/systemctl reboot
 #
 # Verbs (mode ops):  status | disk.usage | service.restart <unit>
 #                    os.update.check | os.update.apply | reboot
@@ -39,12 +42,18 @@ case $req in
 esac
 # shellcheck disable=SC2086 # splitting on spaces is the point; globbing is off
 set -- $req
+# a request of only blanks has no verb
+[ "$#" -ge 1 ] || refuse "no request"
 verb=$1
 shift
 
 # a systemd unit name
 unit_ok() {
     printf '%s' "$1" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9@._-]{0,63}$'
+}
+# a service unit: restart takes nothing else (no targets, sockets, timers)
+service_ok() {
+    unit_ok "$1" && printf '%s' "$1" | grep -Eq '^.+\.service$'
 }
 count_ok() {
     printf '%s' "$1" | grep -Eq '^[0-9]{1,3}$' && [ "$1" -ge 1 ] && [ "$1" -le 500 ]
@@ -75,8 +84,8 @@ case "$mode:$verb" in
         ;;
     ops:service.restart)
         [ "$#" -eq 1 ] || refuse "service.restart takes one unit"
-        unit_ok "$1" || refuse "not a unit name"
-        exec sudo -n systemctl restart -- "$1"
+        service_ok "$1" || refuse "service.restart takes a *.service unit"
+        exec sudo -n /usr/bin/systemctl restart -- "$1"
         ;;
     ops:os.update.check)
         no_args "$@"
@@ -84,14 +93,12 @@ case "$mode:$verb" in
         ;;
     ops:os.update.apply)
         no_args "$@"
-        DEBIAN_FRONTEND=noninteractive
-        export DEBIAN_FRONTEND
-        exec sudo -n apt-get -y -o Dpkg::Options::=--force-confold upgrade
+        exec sudo -n /usr/bin/env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get -y -o Dpkg::Options::=--force-confold upgrade
         ;;
     ops:reboot)
         no_args "$@"
         # detached, so ssh returns before the machine goes down
-        exec sudo -n systemd-run --on-active=3 systemctl reboot
+        exec sudo -n /usr/bin/systemd-run --on-active=3 /usr/bin/systemctl reboot
         ;;
     logs:logs.tail)
         [ "$#" -eq 2 ] || refuse "logs.tail takes a unit (or -) and a line count"

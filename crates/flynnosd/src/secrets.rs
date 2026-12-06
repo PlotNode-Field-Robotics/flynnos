@@ -64,7 +64,20 @@ fn line(ctx: &Ctx, m: &Meta, now: i64) -> String {
 
 /// Read a new value twice-free: one line, at least what the store allows.
 fn read_value(io: &mut Io<'_>, name: &str) -> Result<String, String> {
-    let v = read_secret(io, &format!("value for {name}: "))?;
+    let mut v = read_secret(io, &format!("value for {name}: "))?;
+    // a PEM block is several lines (from a pipe or a file; a terminal reads
+    // one line): take lines up to the END line
+    if v.starts_with("-----BEGIN ") && !io.tty {
+        while !v.lines().last().unwrap_or("").starts_with("-----END ") {
+            let mut l = String::new();
+            let n = io.input.read_line(&mut l).map_err(|e| e.to_string())?;
+            if n == 0 || v.len() > 16 * 1024 {
+                return Err("the key block has no END line".into());
+            }
+            v.push('\n');
+            v.push_str(l.trim_end_matches(['\r', '\n']));
+        }
+    }
     if v.is_empty() {
         return Err("no value was read".into());
     }
@@ -169,20 +182,26 @@ pub fn run_ca(ctx: &Ctx, c: &CaCmd) -> Result<u8, String> {
             Ok(0)
         }
         CaCmd::TrustBundle => {
-            let ca = open_ca(&ctx.config, data)?;
+            let ca = open_ca_for_cli(ctx, data)?;
             println!("{}", ca.public_key().map_err(|e| e.to_string())?);
             Ok(0)
         }
     }
 }
 
-/// The fingerprint, read without needing `[ssh]` to be complete yet.
-fn open_ca_for_show(ctx: &Ctx, data: &std::path::Path) -> Result<String, String> {
+/// The CA for a command that only reads its key: `[ssh]` need not be
+/// complete, and no socket directory is made.
+fn open_ca_for_cli(ctx: &Ctx, data: &std::path::Path) -> Result<flynnos_devices::ca::Ca, String> {
     let mut cfg = ctx.config.clone();
     if cfg.ssh.source_address.is_none() {
         cfg.ssh.source_address = Some("127.0.0.1".into());
     }
-    open_ca(&cfg, data)?
+    cfg.ssh.run_dir = Some(secret_paths(data).root.join("run"));
+    open_ca(&cfg, data).map_err(|e| e.to_string())
+}
+
+fn open_ca_for_show(ctx: &Ctx, data: &std::path::Path) -> Result<String, String> {
+    open_ca_for_cli(ctx, data)?
         .fingerprint()
         .map_err(|e| e.to_string())
 }
@@ -328,6 +347,38 @@ mod tests {
     }
 
     #[test]
+    fn a_pem_key_is_read_as_one_value() {
+        let c = ctx("cli-pem");
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nQQQQ\n-----END OPENSSH PRIVATE KEY-----\n";
+        let (r, out) = run(
+            &c,
+            Secrets::Add {
+                name: "k".into(),
+                kind: "key".into(),
+            },
+            pem,
+            0,
+        );
+        assert_eq!(r, Ok(0), "{out}");
+        let m = SecretStore::open(secret_paths(&c.dirs.data).values)
+            .unwrap()
+            .meta("k")
+            .unwrap();
+        assert_eq!(m.len, pem.trim_end().len());
+        let (r, _) = run(
+            &c,
+            Secrets::Add {
+                name: "k2".into(),
+                kind: "key".into(),
+            },
+            "-----BEGIN X-----\nabc\n",
+            0,
+        );
+        assert!(r.unwrap_err().contains("no END"));
+        std::fs::remove_dir_all(c.dirs.data.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn a_missing_data_dir_is_explained() {
         let mut c = ctx("cli-secrets-nodata");
         let base = c.dirs.data.parent().unwrap().to_owned();
@@ -339,7 +390,7 @@ mod tests {
 
     #[test]
     fn ca_init_once_then_a_trust_bundle() {
-        let mut c = ctx("cli-ca");
+        let c = ctx("cli-ca");
         assert_eq!(run_ca(&c, &CaCmd::Status), Ok(3));
         assert!(run_ca(&c, &CaCmd::TrustBundle).is_err());
         assert_eq!(run_ca(&c, &CaCmd::Init), Ok(0));
@@ -354,14 +405,6 @@ mod tests {
             std::fs::metadata(key).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        // the bundle needs [ssh].source_address, like every cert does
-        assert!(
-            run_ca(&c, &CaCmd::TrustBundle)
-                .unwrap_err()
-                .contains("source_address")
-        );
-        c.config.ssh.source_address = Some("192.0.2.10".into());
-        c.config.ssh.run_dir = Some(c.dirs.data.join("r"));
         assert_eq!(run_ca(&c, &CaCmd::TrustBundle), Ok(0));
         std::fs::remove_dir_all(c.dirs.data.parent().unwrap()).unwrap();
     }

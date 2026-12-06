@@ -8,7 +8,8 @@ use std::process::Command;
 
 #[test]
 fn the_real_ssh_reads_every_option_and_resolves_the_config_we_mean() {
-    if Command::new("ssh").arg("-V").output().is_err() {
+    if flynnos_devices::ca::tool_path("ssh").is_err() {
+        assert!(std::env::var_os("CI").is_none(), "ssh is missing in CI");
         eprintln!("ssh not installed: skipped");
         return;
     }
@@ -74,7 +75,7 @@ fn the_real_ssh_reads_every_option_and_resolves_the_config_we_mean() {
     assert!(has("userknownhostsfile /data/known_hosts"), "{out}");
     let cp = format!(
         "controlpath {}",
-        control_path(Path::new("/data/run"), "nuc", "nuc-ops").display()
+        control_path(Path::new("/data/run"), "nuc", "nuc-ops", 4).display()
     );
     assert!(has(&cp), "{out}");
     assert!(

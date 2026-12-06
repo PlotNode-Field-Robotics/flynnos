@@ -42,14 +42,9 @@ pub struct SshDoor {
     /// The account the cert logs in as (the device maps the principals to
     /// it with `AuthorizedPrincipalsFile`). Default [`DEFAULT_SSH_USER`].
     pub user: String,
-    /// The runner on the device: the forced command of `-ops` certs, with
-    /// `ops` appended, and of `-logs` certs, with `logs`. Default
-    /// [`DEFAULT_RUNNER`].
-    pub runner: String,
 }
 
 pub const DEFAULT_SSH_USER: &str = "flynnos";
-pub const DEFAULT_RUNNER: &str = "/usr/local/bin/flynnos-run";
 
 /// A login name: lower-case letters, digits, `_` and `-`, not starting with `-`.
 pub fn valid_user(s: &str) -> bool {
@@ -57,15 +52,6 @@ pub fn valid_user(s: &str) -> bool {
     s.len() <= 32
         && c.next().is_some_and(|x| x.is_ascii_lowercase() || x == '_')
         && c.all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || matches!(x, '_' | '-'))
-}
-
-/// An absolute path made of letters, digits and `/ . _ -`.
-pub fn valid_runner_path(s: &str) -> bool {
-    s.starts_with('/')
-        && s.len() <= 128
-        && !s.contains("..")
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
 }
 
 /// One configured device.
@@ -207,7 +193,6 @@ fn ssh(at: &str, v: &toml::Value) -> Result<SshDoor, ConfigError> {
     let mut host = None;
     let mut port = 22u16;
     let mut user = DEFAULT_SSH_USER.to_owned();
-    let mut runner = DEFAULT_RUNNER.to_owned();
     for (k, val) in t {
         match k.as_str() {
             "host" => {
@@ -237,20 +222,10 @@ fn ssh(at: &str, v: &toml::Value) -> Result<SshDoor, ConfigError> {
                 }
                 user = u;
             }
-            "runner" => {
-                let r = text(at, k, val)?;
-                if !valid_runner_path(&r) {
-                    return Err(err(
-                        format!("{at}.runner"),
-                        "must be an absolute path (letters, digits, / . _ -)",
-                    ));
-                }
-                runner = r;
-            }
             other => {
                 return Err(err(
                     format!("{at}.{other}"),
-                    "unknown key (known: host, port, user, runner)",
+                    "unknown key (known: host, port, user; the runner is [ssh].ops_command in flynnosd.toml)",
                 ));
             }
         }
@@ -259,7 +234,6 @@ fn ssh(at: &str, v: &toml::Value) -> Result<SshDoor, ConfigError> {
         host: host.ok_or_else(|| err(format!("{at}.host"), "is required"))?,
         port,
         user,
-        runner,
     })
 }
 
@@ -366,10 +340,6 @@ port = 2222
         assert_eq!(n.credential.as_deref(), Some("ha.admin-token"));
         assert_eq!(d[0].ssh.as_ref().unwrap().port, 22);
         assert_eq!(d[0].ssh.as_ref().unwrap().user, "flynnos");
-        assert_eq!(
-            d[0].ssh.as_ref().unwrap().runner,
-            "/usr/local/bin/flynnos-run"
-        );
         assert_eq!(d[0].settings["eg4"]["manufacturers"][0], "EG4");
         assert_eq!(d[1].ssh.as_ref().unwrap().port, 2222);
         assert!(parse_devices("[x]\na=1").unwrap().is_empty());
@@ -400,12 +370,9 @@ port = 2222
             bad("[device.ssh]\nhost = \"a\"\nuser = \"-x\"").at,
             "device[0].ssh.user"
         );
+        // the runner is one setting for the whole box, not per device
         assert_eq!(
-            bad("[device.ssh]\nhost = \"a\"\nrunner = \"run.sh\"").at,
-            "device[0].ssh.runner"
-        );
-        assert_eq!(
-            bad("[device.ssh]\nhost = \"a\"\nrunner = \"/a/../b\"").at,
+            bad("[device.ssh]\nhost = \"a\"\nrunner = \"/x\"").at,
             "device[0].ssh.runner"
         );
         assert_eq!(

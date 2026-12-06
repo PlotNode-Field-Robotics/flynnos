@@ -10,11 +10,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+/// No ssh-keygen: skip on a developer's machine, fail in CI (a skipped test
+/// there would be a check nobody runs).
 fn have_keygen() -> bool {
-    std::process::Command::new("ssh-keygen")
-        .arg("-?")
-        .output()
-        .is_ok()
+    let ok = flynnos_devices::ca::tool_path("ssh-keygen").is_ok();
+    assert!(
+        ok || std::env::var_os("CI").is_none(),
+        "ssh-keygen is missing in CI"
+    );
+    ok
 }
 
 struct Env {
@@ -166,6 +170,33 @@ fn serials_never_repeat_and_keys_are_private() {
 }
 
 #[test]
+fn a_damaged_serial_counter_is_refused_not_restarted_at_one() {
+    if !have_keygen() {
+        return;
+    }
+    let e = env("badserial");
+    assert_eq!(e.ca().issue("nuc", Kind::Ops).unwrap().serial, 1);
+    let f = e.dir.join("ca").join("serial");
+    std::fs::write(&f, "garbage").unwrap();
+    let err = e.ca().issue("nuc", Kind::Ops).unwrap_err();
+    assert!(err.to_string().contains("not a number"), "{err}");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "garbage");
+    // a lock left behind by a live process makes the signer wait, then fail;
+    // a lock left by a crashed one (old) is taken over
+    std::fs::write(&f, "5").unwrap();
+    std::fs::write(e.dir.join("ca").join("serial.lock"), "").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    std::fs::File::options()
+        .write(true)
+        .open(e.dir.join("ca").join("serial.lock"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(e.ca().issue("nuc", Kind::Ops).unwrap().serial, 6);
+    assert!(!e.dir.join("ca").join("serial.lock").exists());
+}
+
+#[test]
 fn the_cache_hands_out_one_cert_and_renews_before_it_runs_low() {
     if !have_keygen() {
         return;
@@ -186,7 +217,8 @@ fn the_cache_hands_out_one_cert_and_renews_before_it_runs_low() {
     assert!(a.remaining_s(now.load(Ordering::SeqCst)) < RENEW_BEFORE_S);
     let b = cache.get("nuc", Kind::Ops).unwrap();
     assert!(b.serial > a.serial);
-    assert!(!a.key_path.exists() && b.key_path.exists());
+    // the old pair stays (a connection may be reading it) until the age purge
+    assert!(a.key_path.exists() && b.key_path.exists());
     assert_eq!(b.remaining_s(now.load(Ordering::SeqCst)), 15 * 60);
 }
 

@@ -98,12 +98,40 @@ pub trait Runner: Send + Sync {
     fn run(&self, program: &str, args: &[String]) -> Result<RunOut, CaError>;
 }
 
-/// The real thing: `std::process::Command`, no shell.
+/// Where the OpenSSH tools may be. A fixed list, never `PATH`: the service
+/// must not run an `ssh` or `ssh-keygen` that something else put first.
+const TOOL_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+
+/// The absolute path of an OpenSSH tool, or why there is none.
+pub fn tool_path(name: &str) -> Result<PathBuf, CaError> {
+    if !matches!(name, "ssh" | "ssh-keygen") {
+        return Err(CaError::Bad(format!("{name} is not a tool this runs")));
+    }
+    TOOL_DIRS
+        .iter()
+        .map(|d| Path::new(d).join(name))
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            CaError::Tool(format!(
+                "{name} was not found in {} (install the OpenSSH client)",
+                TOOL_DIRS.join(", ")
+            ))
+        })
+}
+
+/// Check at start that both tools are there.
+pub fn check_tools() -> Result<(), CaError> {
+    tool_path("ssh")?;
+    tool_path("ssh-keygen")?;
+    Ok(())
+}
+
+/// The real thing: `std::process::Command`, no shell, absolute tool paths.
 pub struct SystemRunner;
 
 impl Runner for SystemRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<RunOut, CaError> {
-        let o = Command::new(program)
+        let o = Command::new(tool_path(program)?)
             .args(args)
             .stdin(std::process::Stdio::null())
             .output()
@@ -332,14 +360,51 @@ impl Ca {
             .ok_or_else(|| CaError::Tool("unexpected ssh-keygen output".into()))
     }
 
-    /// The next serial: a counter in the CA's directory, never reused.
+    /// The next serial: a counter in the CA's directory, never reused. A
+    /// counter file that is there but unreadable is an error, not a restart
+    /// at 1 (a serial must never repeat). Two processes take turns through a
+    /// lock file made with O_EXCL.
     fn next_serial(&self) -> Result<u64, CaError> {
         let _g = self.serial_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.dir.join("serial.lock");
+        let started = std::time::Instant::now();
+        let _file_lock = loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&lock)
+            {
+                Ok(_) => break SerialLock(lock.clone()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // a lock left by a crash is old: take it over
+                    let stale = fs::metadata(&lock)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|d| d.as_secs() > 30);
+                    if stale {
+                        let _ = fs::remove_file(&lock);
+                    } else if started.elapsed().as_secs() > 10 {
+                        return Err(CaError::Io("the serial counter is locked".into()));
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                Err(e) => return Err(io(e)),
+            }
+        };
         let p = self.dir.join("serial");
-        let last: u64 = fs::read_to_string(&p)
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0);
+        let last: u64 = match fs::read_to_string(&p) {
+            Ok(t) => t.trim().parse().map_err(|_| {
+                CaError::Bad(format!(
+                    "{} is not a number; refusing to guess the next serial",
+                    p.display()
+                ))
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(io(e)),
+        };
         let next = last + 1;
         let tmp = self.dir.join("serial.tmp");
         let _ = fs::remove_file(&tmp);
@@ -486,6 +551,15 @@ impl Ca {
     }
 }
 
+/// The serial counter's lock file, removed when it drops.
+struct SerialLock(PathBuf);
+
+impl Drop for SerialLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// Hands out certs, renewing before they run low.
 pub struct CertCache {
     ca: Ca,
@@ -517,11 +591,9 @@ impl CertCache {
             return Ok(c.clone());
         }
         let c = self.ca.issue(device, kind)?;
-        if let Some(old) = held.insert(key, c.clone()) {
-            // a running ssh master keeps its own copy in memory; the files
-            // of the old cert are not needed for a new connection
-            self.ca.remove_pair(&old.key_path);
-        }
+        // The old cert's files stay: a connection that began a moment ago may
+        // still be reading them. They are purged by age, with the others.
+        held.insert(key, c.clone());
         Ok(c)
     }
 }

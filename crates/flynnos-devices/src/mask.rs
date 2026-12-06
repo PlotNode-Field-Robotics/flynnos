@@ -70,6 +70,24 @@ impl Masker {
         words(&out)
     }
 
+    /// Text that was cut short somewhere (output over its size limit): drop
+    /// from its end any start of a known secret value, because the rest of
+    /// the value was cut off and cannot be matched. Call it after [`text`].
+    pub fn trim_partial_tail(&self, s: &str) -> String {
+        let mut keep = s.len();
+        for v in &self.exact {
+            let max = v.len().saturating_sub(1).min(s.len());
+            for k in (1..=max).rev() {
+                if v.is_char_boundary(k) && s.is_char_boundary(s.len() - k) && s.ends_with(&v[..k])
+                {
+                    keep = keep.min(s.len() - k);
+                    break;
+                }
+            }
+        }
+        s[..keep].to_owned()
+    }
+
     /// `v` with every string (and object key) masked.
     pub fn json(&self, v: &Value) -> Value {
         match v {
@@ -117,7 +135,8 @@ fn pem(s: &str) -> String {
 }
 
 fn word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+')
+    // + and / are base64's own characters (`=` is its padding: see `words`)
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/')
 }
 
 fn entropy(w: &str) -> f64 {
@@ -174,8 +193,16 @@ fn words(s: &str) -> String {
         while j < b.len() && (word_char(b[j].1) || b[j].1 == '.') {
             j += 1;
         }
+        // base64 padding belongs to the word; a `key=` before one does not
+        let mut pad = 0;
+        while pad < 2 && b.get(j).is_some_and(|x| x.1 == '=') {
+            j += 1;
+            pad += 1;
+        }
         let end = b.get(j).map_or(s.len(), |x| x.0);
         let run = &s[pos..end];
+        // a path is not one word: judge its parts, like dotted names
+        let pathlike = run.starts_with(['/', '.', '~']) || run.contains("//");
         // `Bearer <token>`: mask the token whatever it looks like
         let after_bearer = pos >= 7 && lower[..pos].ends_with("bearer ");
         let dotted_ok = run.starts_with("eyJ") && run.matches('.').count() >= 2;
@@ -183,15 +210,23 @@ fn words(s: &str) -> String {
             run.len() >= 16
         } else if dotted_ok {
             true
-        } else if run.contains('.') {
-            // dots split ordinary words and paths: judge each piece
+        } else if run.contains('.') || pathlike {
+            // dots and slashes split ordinary words and paths: judge each piece
             let mut pieces = String::new();
-            for (n, p) in run.split('.').enumerate() {
-                if n > 0 {
-                    pieces.push('.');
+            let mut piece = String::new();
+            let flush = |piece: &mut String, pieces: &mut String| {
+                pieces.push_str(if looks_secret(piece) { MASK } else { piece });
+                piece.clear();
+            };
+            for c in run.chars() {
+                if matches!(c, '.' | '/') || (pathlike && c == '=') {
+                    flush(&mut piece, &mut pieces);
+                    pieces.push(c);
+                } else {
+                    piece.push(c);
                 }
-                pieces.push_str(if looks_secret(p) { MASK } else { p });
             }
+            flush(&mut piece, &mut pieces);
             out.push_str(&pieces);
             i = j;
             continue;
@@ -208,6 +243,25 @@ fn words(s: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_secret_cut_off_at_the_end_is_trimmed() {
+        let m = Masker::new(["swordfish-0123456789".to_owned()]);
+        assert_eq!(m.trim_partial_tail("ok swordfish-0123"), "ok ");
+        assert_eq!(m.trim_partial_tail("ok swordfi"), "ok ");
+        assert_eq!(m.trim_partial_tail("nothing here"), "nothing here");
+        assert_eq!(m.trim_partial_tail("ends in s"), "ends in ");
+    }
+
+    #[test]
+    fn base64_with_slashes_and_padding_is_one_word() {
+        let m = Masker::default();
+        let b64 = "dGhpcyBpcyBhIHNlY3JldCt3aXRoL3NsYXNoZXM5Mg1/Z0hx+Yz9QwErT7==";
+        assert_eq!(m.text(&format!("key: {b64} end")), "key: [masked] end");
+        // ordinary paths and sentences are left alone
+        let p = "/var/lib/docker/overlay2/merged and /usr/local/bin/flynnos-run ops";
+        assert_eq!(m.text(p), p);
+    }
 
     #[test]
     fn exact_values_are_masked_longest_first() {

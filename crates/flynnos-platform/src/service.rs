@@ -208,6 +208,9 @@ RestartSec=2s
 TimeoutStartSec=infinity
 TimeoutStopSec=30s
 UMask=0077
+# A private /run/flynnos for ssh connection sockets (devices.md: device access).
+RuntimeDirectory=flynnos
+RuntimeDirectoryMode=0700
 
 # Hardening: the service can write its data dir and nothing else.
 NoNewPrivileges=yes
@@ -606,6 +609,7 @@ mod tests {
             "IPAddressDeny=any",
             "MemoryMax=768M",
             "User=flynnos",
+            "RuntimeDirectory=flynnos",
         ] {
             assert!(u.lines().any(|l| l == line), "missing {line}");
         }
