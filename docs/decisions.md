@@ -265,3 +265,16 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (19:42).
 1. **A question with no answer can only be marked answered or closed by a verified owner.**
 2. **Agents may still cancel an unanswered question, with a reason** (as KR-001).
 3. This closes the gap left by F-025, which protected only the `answer` field.
+
+## F-027 (2026-12-06): S.A.W. keeps its own MCP front end for now
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 10:03, 10:18).
+1. The shared part is the engine (mws-engine): both FlynnOS and S.A.W. decide write safety with the same code.
+2. S.A.W. keeps `sawbones-mcp`; FlynnOS keeps `flynnos-mcp` on rmcp (the official Rust MCP SDK). Revisit when the next MCP spec version lands.
+
+## F-028 (2026-12-06): the DISC tamper proof becomes lemmas plus a written induction proof
+Flynn's words: same source (10:03, 10:18). Issue #142.
+1. The bounded harness `chain_tamper_detected` (unwind 170) ran the runner out of memory in std's BTreeMap code; it is replaced.
+2. Small Kani lemmas: record decode is canonical, different headers give different bytes, one replay step's checks (pure, no `State`).
+3. A short written proof (`docs/proofs/chain-tamper.md`): two verifying ledgers that differ have different heads unless SHA-256 collides, for any length.
+4. A nightly fuzz target tampers with real ledgers using real SHA-256.
+5. Assumption: no SHA-256 collisions (as DISC already assumes). The induction step is checked by reading, not by a tool.
