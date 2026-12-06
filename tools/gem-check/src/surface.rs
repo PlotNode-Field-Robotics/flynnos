@@ -126,7 +126,7 @@ fn plan_ops(v: &mut Vec<Item>) {
         ));
     }
     for op in flynnos_tickets::ops::specs() {
-        let roles: Vec<String> = op.roles.iter().map(|r| format!("{r:?}")).collect();
+        let roles: Vec<String> = op.roles.iter().map(|r| r.as_str().to_string()).collect();
         let spec = format!(
             "plugin op {} kinds={} roles={}",
             op.op,
