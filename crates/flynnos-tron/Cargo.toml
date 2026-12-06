@@ -14,10 +14,10 @@ flynnos-links = { path = "../flynnos-links" }
 disc = { path = "../disc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# The shared MCP write-safety engine, pinned to tag mws-v0.1.0 of S.A.W.
-# (sawbones-labs PR #620). Pinned by commit, not by tag, so a moved tag
-# cannot change what we build; repin on the next release (WP-12).
-mws-engine = { git = "https://github.com/rafe-walker/sawbones-labs", rev = "68416d733ab5dc3ecc42a3d481a7883983f7e184" } # tag mws-v0.1.0
+# The shared MCP write-safety engine from S.A.W. (sawbones-labs), main after
+# PR 626. Pinned by full commit, not by tag or branch, so a moved ref cannot
+# change what we build; repin on the next release tag (WP-12).
+mws-engine = { git = "https://github.com/rafe-walker/sawbones-labs", rev = "08679c2cc08bf53587b42e98b41510d0c93fc77d" } # main after PR 626
 
 [features]
 # Test and conformance builds only (enabled by dev-dependencies, never by a

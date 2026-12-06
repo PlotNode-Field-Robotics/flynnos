@@ -1417,7 +1417,9 @@ where
                 }
                 Some(mk("item.close", args))
             }
-            // A created item cannot be removed by a step.
+            // A created item cannot be removed by a step: the vocabulary has
+            // no removal kind, even now that the engine hands `inverse` the
+            // id the create minted (as `target`).
             _ => None,
         }
     }

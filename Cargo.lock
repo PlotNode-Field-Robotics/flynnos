@@ -1678,7 +1678,7 @@ dependencies = [
 [[package]]
 name = "mws-engine"
 version = "0.1.0"
-source = "git+https://github.com/rafe-walker/sawbones-labs?rev=68416d733ab5dc3ecc42a3d481a7883983f7e184#68416d733ab5dc3ecc42a3d481a7883983f7e184"
+source = "git+https://github.com/rafe-walker/sawbones-labs?rev=08679c2cc08bf53587b42e98b41510d0c93fc77d#08679c2cc08bf53587b42e98b41510d0c93fc77d"
 dependencies = [
  "serde",
  "serde_json",
