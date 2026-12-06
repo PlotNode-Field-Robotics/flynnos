@@ -66,6 +66,8 @@ const ROW_FIELDS: &[&str] = &[
 /// The server's limits (`find` schema): fields per query and rows per page.
 const MAX_FIELDS: usize = 20;
 const MAX_LIMIT: usize = 200;
+/// Rows of the most recently updated tickets a windowed query returns.
+const RECENT_PAGE: usize = 20;
 const _: () = assert!(ROW_FIELDS.len() <= MAX_FIELDS);
 
 /// Tools that change the ledger: when one of these gets no answer, the
@@ -463,6 +465,11 @@ fn query_json(q: &Query) -> Res<Value> {
     );
     let mut filter = Map::new();
     for t in &q.terms {
+        // `updated` is an order key only: the server has no such filter key
+        // (it answers invalid_argument), so the term is left out (see `find`).
+        if t.field == "updated" {
+            continue;
+        }
         if t.field == "kind" && t.cmp == Cmp::Eq {
             m.insert("kinds".into(), json!([t.value]));
             continue;
@@ -936,6 +943,15 @@ impl TicketsBackend for McpTickets {
         q["fields"] = json!(ROW_FIELDS);
         q["seen"] = json!(true);
         q["limit"] = json!(query.limit.clamp(1, MAX_LIMIT));
+        // The server cannot filter on `updated`, and a row carries no update
+        // time to filter on here. So a query that asked for a recent window
+        // (the lanes' Done window) gets the most recently updated page,
+        // newest first, and no more.
+        let windowed = query.terms.iter().any(|t| t.field == "updated");
+        if windowed {
+            q["order"] = json!("-updated");
+            q["limit"] = json!(RECENT_PAGE);
+        }
         if let Some(c) = &query.cursor {
             q["cursor"] = json!(c);
         }
@@ -948,7 +964,7 @@ impl TicketsBackend for McpTickets {
             count: r["counts"]["total"]
                 .as_u64()
                 .map_or(rows.len(), |n| n as usize),
-            next_cursor: s(&r["next_cursor"]),
+            next_cursor: if windowed { None } else { s(&r["next_cursor"]) },
             truncated: r["truncated"].as_bool().unwrap_or(false),
             rows,
         })

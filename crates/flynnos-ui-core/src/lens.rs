@@ -73,6 +73,13 @@ pub trait Lens {
         None
     }
 
+    /// False when one of this lens's overlays is still on the core's stack
+    /// but the lens has nothing behind it any more; the core drops it
+    /// rather than draw an empty pop-up that swallows keys.
+    fn overlay_alive(&self, _overlay: &str) -> bool {
+        true
+    }
+
     /// The core closed one of this lens's overlays (esc, or focus moved).
     fn overlay_closed(&mut self, _overlay: &str) {}
 

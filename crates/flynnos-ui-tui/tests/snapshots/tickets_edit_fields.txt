@@ -1,7 +1,7 @@
  ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                            Flynn
 
  ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
- ┃ TICKETS                                                                                                                                      [t] ┃
+ ┃ TICKETS                                                                                                                                 [t] full ┃
  ┃                                                                                                                            LIST  LANES  v switch ┃
  ┃ / filter: open · sort: -urgency                       14 │ FT-88  maintenance · home.solar · v1  ◐ held by claude · 12m                          ┃
  ┃ [state: open ×] [sort ▾ -urgency] [group ▾ none]         │ Solar charger firmware 1.4                                                            ┃

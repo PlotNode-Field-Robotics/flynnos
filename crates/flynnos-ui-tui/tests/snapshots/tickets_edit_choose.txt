@@ -1,7 +1,7 @@
  ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                            Flynn
 
  ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
- ┃ TICKETS                                                                                                                                      [t] ┃
+ ┃ TICKETS                                                                                                                                 [t] full ┃
  ┃                                                                                                                            LIST  LANES  v switch ┃
  ┃ / filter: open · sort: -urgency                       14 │ FT-74  chore · home.security · v1                                                     ┃
  ┃ [state: open ×] [sort ▾ -urgency] [group ▾ none]         │ Replace Ring cam battery                                                              ┃

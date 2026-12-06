@@ -10,28 +10,34 @@
 06-command-bar-closed: esc esc
 07-leader-menu: space
 08-leader-closed: esc
-09-logs: l
-10-claude-live: m
-11-claude-live-closed: esc
-12-system: s
-13-tickets: t
-14-list-down: j j
-15-ticket-open: enter
-16-edit-fields: e
-17-edit-field: j enter
-18-edit-cancelled: esc esc
-19-lanes: v
-20-lane-next: l
-21-move-lane: >
-22-list: v
-23-comment-typed: c "Looks good, shipping it on Friday."
-24-comment-sent: enter wait=900
-25-capture-typed: i "buy a spare fuse kit"
-26-capture-sent: enter wait=900
-27-search-typed: / "shed"
-28-search-applied: enter
-29-search-cleared: C
-30-bulk-selected: x j x
-31-bulk-edit: e
-32-bulk-closed: esc esc ctrl-x
-33-end: esc
+# Logs: the seeder makes the server refuse a few calls, so the feed has `mcp`
+# warnings. `z` zooms the pane; esc comes back.
+09-logs: l wait=600
+10-logs-full: z
+11-logs-closed: esc
+12-claude-live: m
+13-claude-live-closed: esc
+14-system: s
+# `t` opens Tickets full screen; esc at the top level comes back to the main view.
+15-tickets: t
+16-list-down: j j
+17-ticket-open: enter
+18-edit-fields: e
+19-edit-field: j enter
+20-edit-cancelled: esc esc
+21-lanes: v
+22-lane-next: l
+23-move-popup: >
+24-moved: enter wait=900
+25-list: v
+26-comment-typed: c "Looks good, shipping it on Friday."
+27-comment-sent: enter wait=900
+28-capture-typed: i "buy a spare fuse kit"
+29-capture-sent: enter wait=900
+30-search-typed: / "shed"
+31-search-applied: enter
+32-search-cleared: C
+33-bulk-selected: x j x
+34-bulk-edit: e
+35-bulk-closed: esc ctrl-x
+36-main-again: esc

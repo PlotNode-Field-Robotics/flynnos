@@ -677,10 +677,20 @@ fn render_overlay(o: &OverlayVm, theme: &Theme, buf: &mut Buffer) {
             }
         }
         OverlayVm::Lens {
-            body: Some(body), ..
-        } => render_body(body, area, theme, buf),
-        OverlayVm::Lens { name, body: None } => {
-            let r = centered(area, 48, 5);
+            body: Some(body),
+            anchor,
+            ..
+        } => {
+            let a = to_rect(*anchor).intersection(area);
+            render_body(body, if a.is_empty() { area } else { a }, theme, buf)
+        }
+        OverlayVm::Lens {
+            name,
+            body: None,
+            anchor,
+        } => {
+            let a = to_rect(*anchor).intersection(area);
+            let r = centered(if a.is_empty() { area } else { a }, 48, 5);
             let inner = popup(r, &name.to_uppercase(), theme, buf);
             if inner.height > 0 {
                 put(

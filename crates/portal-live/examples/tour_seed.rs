@@ -75,6 +75,16 @@ impl Seeder {
         )
         .expect("the comment is accepted");
     }
+
+    /// Calls the server with arguments it refuses, so the log feed (I/O
+    /// TOWER) has `mcp` warnings for the Logs step of the tour. The refusals
+    /// are the point; the results are ignored.
+    fn refusals(&mut self, agent: &str) {
+        let mut c = McpClient::connect(&self.spec(agent), T).expect("flynnos-mcp starts");
+        let _ = c.call("get", json!({"ids": ["FT-404"]}), T);
+        let _ = c.call("history", json!({"id": "FT-405"}), T);
+        let _ = c.call("claim", json!({"id": "FT-406"}), T);
+    }
 }
 
 fn main() {
@@ -119,6 +129,7 @@ fn main() {
         "FT-3",
         "Workaround in place: read the gauge from the inverter instead.",
     );
+    s.refusals("codex");
     eprintln!(
         "tour_seed: seeded {}",
         std::env::args().nth(2).unwrap_or_default()
