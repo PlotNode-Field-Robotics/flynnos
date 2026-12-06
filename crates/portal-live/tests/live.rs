@@ -224,3 +224,24 @@ fn an_over_long_line_from_the_server_drops_the_link_instead_of_filling_memory() 
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn claude_feed_is_read_and_portals_own_calls_are_left_out() {
+    let live = Live::start(Some(conn(&[])));
+    let ev = wait(&live, |e| {
+        matches!(check_state(e, "lightcycle"), Some((CheckState::Ok, _)))
+    });
+    let (_, d) = check_state(&ev, "lightcycle").unwrap();
+    assert_eq!(d, "16 events in the window");
+    let lens = live.lenses().remove(3);
+    let t = text(lens.panel_body(PanelId::CLAUDE).unwrap());
+    assert!(t.contains("turn 41 · plan ✓ 3 ops"), "{t}");
+    assert!(
+        t.contains("FLIGHT RECORDER") && t.contains("items.apply"),
+        "{t}"
+    );
+    assert!(
+        !t.contains("@activity"),
+        "PORTAL's own polling shows up:\n{t}"
+    );
+}

@@ -36,6 +36,10 @@ fn call(name: &str, args: &Value, fail_system: bool) -> Value {
             "@logs",
             fixtures::logs_registry_fields(),
         )),
+        ("get", ["@activity"]) => tool_ok(fixtures::registry_reply(
+            "@activity",
+            fixtures::activity_fields(),
+        )),
         ("brief", _) => tool_ok(fixtures::brief_reply()),
         ("find", _) if args["queries"][0]["view"] == "logs" => tool_ok(fixtures::logs_find_reply()),
         ("find", _) => tool_ok(fixtures::find_reply()),

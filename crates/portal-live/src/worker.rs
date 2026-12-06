@@ -56,6 +56,12 @@ pub fn jobs() -> Vec<Job> {
             every: Duration::from_secs(2),
             run: crate::logs::poll,
         },
+        Job {
+            id: "lightcycle",
+            label: "lightcycle · claude feed",
+            every: Duration::from_secs(1),
+            run: crate::claude::poll,
+        },
     ]
 }
 
@@ -158,6 +164,9 @@ impl Live {
                 shared: self.shared(),
             }),
             Box::new(crate::logs::LogsLens::new(self.shared())),
+            Box::new(crate::claude::ClaudeLens {
+                shared: self.shared(),
+            }),
         ]
     }
 }

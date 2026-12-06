@@ -42,12 +42,12 @@ fn logs_lanes_and_level_follow_the_keys() {
     }
     let end = Instant::now() + Duration::from_secs(20);
     let mut ok = 0;
-    while Instant::now() < end && ok < 3 {
+    while Instant::now() < end && ok < 4 {
         ok = 0;
         for e in live.drain() {
             if let UiEvent::Boot(b) = e {
                 if b.state == CheckState::Ok
-                    && ["recognizer", "tickets", "iotower"].contains(&b.id.as_str())
+                    && ["recognizer", "tickets", "iotower", "lightcycle"].contains(&b.id.as_str())
                 {
                     ok += 1;
                 }
@@ -87,4 +87,5 @@ fn logs_lanes_and_level_follow_the_keys() {
     // and the other panels filled from the same link
     assert!(panel_text(&m, PanelId::SYSTEM).contains("CPU"));
     assert!(panel_text(&m, PanelId::TICKETS).contains("COMING UP"));
+    assert!(panel_text(&m, PanelId::CLAUDE).contains("turn 41"));
 }
