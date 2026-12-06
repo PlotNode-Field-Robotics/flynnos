@@ -1,0 +1,769 @@
+//! Interim `undo {receipt}` (tickets spec §8.2.3, F-021 #5, #109).
+//!
+//! An `undo` op in a plan names a receipt (`rc-N`, the journal number of an
+//! earlier write). TRON reads that write's records from the ledger and turns
+//! them into ordinary inverse ops, which then go through the same planner,
+//! CLU judgement and apply as any other op: previewed, all or nothing, with
+//! their own receipt (so undoing an undo redoes).
+//!
+//! | In the receipt | Inverse | Refused when |
+//! |---|---|---|
+//! | `update` set/unset | set each field back, or unset it | the field no longer holds what the receipt wrote (`conflict`, naming the field and who changed it) |
+//! | `update` that set `kind` | — | always `not_supported` in the interim |
+//! | `close` | `reopen` | the item's open/closed state moved since |
+//! | `reopen` | `close` with the resolution before | the item's open/closed state moved since |
+//! | `tag` / `untag` | `untag` / `tag` of the tags it really changed | that tag was changed again since |
+//! | `link` | `unlink` of the very `LK-n` it made | the link is gone already |
+//! | `unlink` | a new link with the same type, ends, note, anchor and meta (a new `LK-n`) | the same link is live again, or re-adding it breaks a link rule |
+//! | `comment` | none: kept, and listed in the preview under `kept` | — |
+//! | anything else | — | `not_supported`, naming the op |
+//!
+//! Limits: [`UNDO_WINDOW_MS`] from the write; only the write's own agent or
+//! the owner may undo it. CLU judges the inverse ops like any write, so an
+//! agent's undo of a field the owner set needs a `reason` (KR-001).
+//!
+//! Every inverse op pins the item's current version, so a write that lands
+//! between the plan and the apply refuses the undo as a `conflict`: never a
+//! partial undo. Spawned series copies are not voided yet: nothing spawns
+//! them until the recurrence plugin is wired in (WP-7b).
+//!
+//! WP-12 replaces the inverse builder with the engine's `Domain::inverse`
+//! (see `mws::domain`) behind the same tests.
+
+use crate::principal::Principal;
+use clu::Role;
+use flynnos_items::ids::display;
+use flynnos_items::model::{Event, FieldMap, JournalRec, View};
+use flynnos_items::plan::{Conflict, Planned, Refused};
+use flynnos_items::schema::Problem;
+use flynnos_links::LinkRecord;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// How long after a write it may be undone: 15 minutes.
+pub const UNDO_WINDOW_MS: i64 = 15 * 60 * 1000;
+
+/// The fused writers' engine records: their writes are not undoable.
+const NOT_UNDOABLE_WRITES: &[&str] = &["claim", "release", "renew", "hold"];
+
+/// One `undo` op expanded into core ops.
+#[derive(Clone, Debug)]
+pub(crate) struct Expansion {
+    /// The receipt's journal number.
+    pub rc: u64,
+    /// The inverse ops, ready for the planner.
+    pub ops: Vec<Value>,
+    /// The preview row for the undo itself (receipt, inverse ops, kept
+    /// comments).
+    pub preview: Value,
+    /// When the window closes (the receipt's time plus [`UNDO_WINDOW_MS`]);
+    /// apply checks it again.
+    pub deadline: i64,
+    /// What the undo puts back, as `(item, history pointer)`: the value
+    /// there is the one set before the receipt, so its setter is that
+    /// value's setter, not the undo's writer (KR-001 reads this from the
+    /// undo's engine record, `restored`).
+    pub restored: Vec<(u64, String)>,
+    /// The links the undo makes again, as `(from, type, to)`: each new
+    /// `LK-n` stands for the link the receipt removed, so it was made by
+    /// whoever made that one (KR-001 reads this from `restored` too).
+    pub relinked: Vec<(String, String, String)>,
+}
+
+/// A receipt id `rc-N`.
+fn parse_receipt(v: Option<&Value>) -> Option<u64> {
+    v?.as_str()?
+        .strip_prefix("rc-")?
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+}
+
+fn refused(p: Problem) -> Refused {
+    let code = p.code;
+    Refused {
+        problems: vec![p],
+        lead: Some(code),
+        ..Default::default()
+    }
+}
+
+/// Who changed what on item `id` after the receipt: the newest entry after
+/// `after_seq` whose changes touch `ptr` (a history pointer such as
+/// `/fields/status`), as `(agent, receipt)`.
+fn changed_by(view: &View, id: u64, after_seq: u64, ptr: &str) -> Option<(String, u64)> {
+    let it = view.items.get(&id)?;
+    it.history
+        .iter()
+        .rev()
+        .take_while(|h| h.seq > after_seq)
+        .find(|h| h.ev.changed().iter().any(|c| c == ptr))
+        .map(|h| (h.meta.agent.clone(), h.meta.rc))
+}
+
+/// An item's open/closed state: `None` open, `Some(resolution)` closed.
+type ClosedState = Option<Option<String>>;
+
+/// The net change one receipt made to one item.
+#[derive(Default)]
+struct Net {
+    /// field -> (value before the receipt, value it left)
+    fields: BTreeMap<String, (Option<Value>, Option<Value>)>,
+    /// open/closed: (before, after); `None` = open, `Some(res)` = closed
+    closed: Option<(ClosedState, ClosedState)>,
+    tags_added: BTreeSet<String>,
+    tags_removed: BTreeSet<String>,
+}
+
+/// The conflicts an undo found, collected so every one is reported at once.
+struct Moved<'a> {
+    schema: &'a dyn flynnos_items::Schema,
+    path: String,
+    problems: Vec<Problem>,
+    conflicts: Vec<Conflict>,
+}
+
+impl Moved<'_> {
+    fn sensitive(&self, kind: &str, field: &str) -> bool {
+        self.schema
+            .kind(kind)
+            .and_then(|k| k.field(field))
+            .is_some_and(|f| flynnos_items::schema::is_sensitive(&f.ty))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        view: &View,
+        id: u64,
+        j: &JournalRec,
+        ptr: &str,
+        last_seq: u64,
+        message: String,
+    ) {
+        let it = &view.items[&id];
+        let by = changed_by(view, id, last_seq, ptr);
+        let overlap = match ptr.strip_prefix("/fields/") {
+            Some(f) => vec![json!({
+                "field": f,
+                "value": if self.sensitive(&it.kind, f) {
+                    json!(flynnos_items::schema::MASK)
+                } else {
+                    it.fields.get(f).cloned().unwrap_or(Value::Null)
+                },
+                "by": by.as_ref().map(|b| b.0.clone()).unwrap_or_default(),
+            })],
+            None => vec![],
+        };
+        let message = match &by {
+            Some((agent, rc)) => format!("{message} ({agent} changed it after, in rc-{rc})"),
+            None => message,
+        };
+        self.problems.push(
+            Problem::new(
+                &self.path,
+                "conflict",
+                format!("{message}; undo would revert it, so nothing was undone"),
+            )
+            .fix(format!("read {} again and change it by hand", display(id))),
+        );
+        self.conflicts.push(Conflict {
+            id,
+            path: self.path.clone(),
+            expected: j.touched.get(&id).copied().unwrap_or(it.version),
+            current: it.version,
+            changed_by: match by {
+                Some((agent, rc)) => json!({"agent": agent, "receipt": format!("rc-{rc}")}),
+                None => Value::Null,
+            },
+            changed: vec![ptr.to_owned()],
+            wanted: vec![ptr.to_owned()],
+            overlap,
+        });
+    }
+}
+
+fn closed_text(c: &ClosedState) -> String {
+    match c {
+        None => "open".into(),
+        Some(None) => "closed".into(),
+        Some(Some(r)) => format!("closed ({r})"),
+    }
+}
+
+/// Build the inverse ops of `op` (`{"op":"undo","receipt":"rc-N"}`, its
+/// `reason` already taken off) at `path`, over `view` at `now`, for `who`.
+pub(crate) fn expand(
+    schema: &dyn flynnos_items::Schema,
+    view: &View,
+    now: i64,
+    who: &Principal,
+    op: &Value,
+    path: &str,
+) -> Result<Expansion, Refused> {
+    let Some(o) = op.as_object() else {
+        return Err(refused(Problem::new(
+            path,
+            "invalid_argument",
+            "an undo is {\"op\":\"undo\",\"receipt\":\"rc-N\"}",
+        )));
+    };
+    if let Some(k) = o.keys().find(|k| !["op", "receipt"].contains(&k.as_str())) {
+        return Err(refused(
+            Problem::new(
+                format!("{path}/{k}"),
+                "invalid_argument",
+                format!("undo takes only receipt (and reason), not {k}"),
+            )
+            .fix("{\"op\":\"undo\",\"receipt\":\"rc-12\"}"),
+        ));
+    }
+    let at = format!("{path}/receipt");
+    let Some(rc) = parse_receipt(o.get("receipt")) else {
+        return Err(refused(
+            Problem::new(
+                &at,
+                "invalid_argument",
+                "receipt must be a receipt id like rc-12",
+            )
+            .fix("the receipt id is in the write's result (ledger.receipt) and in history"),
+        ));
+    };
+    let Some(j) = view.journal.get(&rc) else {
+        return Err(refused(Problem::new(
+            &at,
+            "not_found",
+            format!("rc-{rc} is not a write in this store"),
+        )));
+    };
+    // Only the owner, or the write's own writer: the same agent name *and*
+    // the same role TRON stamped on the write. Agent names are
+    // self-asserted, so a name alone never reaches a write TRON stamped as
+    // the owner's.
+    let wrote_as = j.blob.get("role").and_then(Value::as_str);
+    // (the fused writers, comment and claim, stamp no role; nothing they
+    // write is undoable, and the checks below say so)
+    let own = who.agent() == j.meta.agent && wrote_as.is_none_or(|r| r == who.role().as_str());
+    if who.role() != Role::Owner && !own {
+        return Err(refused(
+            Problem::new(
+                &at,
+                "not_permitted",
+                format!(
+                    "rc-{rc} was written by {} ({}); only its writer or the owner may undo it",
+                    j.meta.agent,
+                    wrote_as.unwrap_or("unknown role")
+                ),
+            )
+            .fix("ask its writer or the owner to undo it, or plan the change by hand"),
+        ));
+    }
+    let age = now - j.meta.t;
+    if age > UNDO_WINDOW_MS {
+        return Err(refused(
+            Problem::new(
+                &at,
+                "illegal_state",
+                format!(
+                    "rc-{rc} is {} minutes old; undo works for {} minutes after a write",
+                    age / 60_000,
+                    UNDO_WINDOW_MS / 60_000
+                ),
+            )
+            .fix("plan the change back by hand"),
+        ));
+    }
+    let wrote = j.blob.get("op").and_then(Value::as_str).unwrap_or("");
+    if NOT_UNDOABLE_WRITES.contains(&wrote) || j.blob.get("settings").is_some() {
+        let what = if j.blob.get("settings").is_some() {
+            "a settings write"
+        } else {
+            wrote
+        };
+        return Err(refused(Problem::new(
+            &at,
+            "not_supported",
+            format!(
+                "rc-{rc} is {what}; undo covers update, close, reopen, tag, untag, link and unlink"
+            ),
+        )));
+    }
+
+    let first = j.first_seq;
+    let end = j.first_seq + u64::from(j.count);
+    let last_seq = end.saturating_sub(1);
+    let in_batch = |seq: u64| seq >= first && seq < end;
+
+    // The receipt's records, item by item, in ledger order.
+    let mut accounted = 0usize;
+    let mut unsupported: BTreeSet<&'static str> = BTreeSet::new();
+    let mut nets: BTreeMap<u64, Net> = BTreeMap::new();
+    for id in j.touched.keys() {
+        let Some(it) = view.items.get(id) else {
+            continue;
+        };
+        for h in it.history.iter().filter(|h| in_batch(h.seq)) {
+            let net = nets.entry(*id).or_default();
+            match &h.ev {
+                // counted from the link records below
+                Event::LinkAdded { .. } | Event::LinkRemoved { .. } => continue,
+                Event::Patched { set, unset, before } => {
+                    note_fields(net, set, unset, before);
+                }
+                Event::Closed { resolution } => {
+                    let c = net.closed.get_or_insert((None, None));
+                    c.1 = Some(resolution.clone());
+                }
+                Event::Reopened { was } => {
+                    let c = net.closed.get_or_insert((Some(was.clone()), None));
+                    c.1 = None;
+                }
+                Event::Tagged { add, remove } => {
+                    for t in add {
+                        if !net.tags_removed.remove(t) {
+                            net.tags_added.insert(t.clone());
+                        }
+                    }
+                    for t in remove {
+                        if !net.tags_added.remove(t) {
+                            net.tags_removed.insert(t.clone());
+                        }
+                    }
+                }
+                Event::KindChanged { .. } => {
+                    unsupported.insert("update that set kind");
+                }
+                Event::Created { .. } => {
+                    unsupported.insert("create");
+                }
+                Event::Moved { .. } => {
+                    unsupported.insert("move");
+                }
+                Event::Voided {} => {
+                    unsupported.insert("void");
+                }
+                _ => {
+                    unsupported.insert("a claim");
+                }
+            }
+            accounted += 1;
+        }
+    }
+    let added: Vec<&LinkRecord> = view.links.records().filter(|r| in_batch(r.seq)).collect();
+    let removed: Vec<&LinkRecord> = view
+        .links
+        .records()
+        .filter(|r| r.removed.as_ref().is_some_and(|x| in_batch(x.seq)))
+        .collect();
+    accounted += added.len() + removed.len();
+    let mut kept: Vec<Value> = Vec::new();
+    for (item, cs) in &view.comments {
+        for c in cs.iter().filter(|c| in_batch(c.seq)) {
+            kept.push(json!({"comment": format!("cm-{}", c.no), "on": display(*item)}));
+            accounted += 1;
+        }
+    }
+    // the journal record and the seal
+    if accounted + 2 != j.count as usize && unsupported.is_empty() {
+        unsupported.insert("records undo does not know");
+    }
+    if !unsupported.is_empty() {
+        let list: Vec<&str> = unsupported.into_iter().collect();
+        return Err(refused(
+            Problem::new(
+                &at,
+                "not_supported",
+                format!(
+                    "rc-{rc} has {}, which cannot be undone yet; undo covers update, close, reopen, tag, untag, link and unlink, and nothing was undone",
+                    list.join(", ")
+                ),
+            )
+            .fix("plan the change back by hand"),
+        ));
+    }
+
+    // Check every revert against the live state, and build the ops.
+    let mut moved = Moved {
+        schema,
+        path: at.clone(),
+        problems: Vec::new(),
+        conflicts: Vec::new(),
+    };
+    let (mut reopen, mut update, mut tags, mut links, mut close) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut restored: Vec<(u64, String)> = Vec::new();
+    let mut relinked: Vec<(String, String, String)> = Vec::new();
+    for (id, net) in &nets {
+        let Some(it) = view.items.get(id) else {
+            continue;
+        };
+        if it.voided {
+            moved.add(
+                view,
+                *id,
+                j,
+                "/voided",
+                last_seq,
+                format!("{} was voided", display(*id)),
+            );
+            continue;
+        }
+        let ver = format!("v:{}", it.version);
+        let name = display(*id);
+        // open / closed
+        if let Some((before, after)) = &net.closed
+            && before != after
+        {
+            let now_c = it.closed.as_ref().map(|c| c.resolution.clone());
+            if &now_c != after {
+                moved.add(
+                    view,
+                    *id,
+                    j,
+                    "/closed",
+                    last_seq,
+                    format!(
+                        "{name} is {} now, not {} as rc-{rc} left it",
+                        closed_text(&now_c),
+                        closed_text(after)
+                    ),
+                );
+            } else {
+                restored.push((*id, "/closed".to_owned()));
+                match before {
+                    None => {
+                        reopen.push(json!({"op": "reopen", "id": name, "expected_version": ver}))
+                    }
+                    Some(res) => {
+                        let mut c = json!({"op": "close", "id": name, "expected_version": ver});
+                        if let Some(r) = res {
+                            c["resolution"] = json!(r);
+                        }
+                        close.push(c);
+                    }
+                }
+            }
+        }
+        // fields
+        let mut set = Map::new();
+        let mut unset = Vec::new();
+        for (k, (before, after)) in &net.fields {
+            if before == after {
+                continue;
+            }
+            if it.fields.get(k) != after.as_ref() {
+                let now_v = if moved.sensitive(&it.kind, k) {
+                    json!(flynnos_items::schema::MASK)
+                } else {
+                    it.fields.get(k).cloned().unwrap_or(Value::Null)
+                };
+                moved.add(
+                    view,
+                    *id,
+                    j,
+                    &format!("/fields/{k}"),
+                    last_seq,
+                    format!("{name}: {k} is {now_v} now, not what rc-{rc} wrote"),
+                );
+                continue;
+            }
+            restored.push((*id, format!("/fields/{k}")));
+            match before {
+                Some(v) => {
+                    set.insert(k.clone(), v.clone());
+                }
+                None => unset.push(json!(k)),
+            }
+        }
+        if !set.is_empty() || !unset.is_empty() {
+            let mut u = json!({"op": "update", "id": name, "expected_version": ver});
+            if !set.is_empty() {
+                u["set"] = Value::Object(set);
+            }
+            if !unset.is_empty() {
+                u["unset"] = Value::Array(unset);
+            }
+            update.push(u);
+        }
+        // tags: only the ones this receipt changed, and only if nobody
+        // changed them again since
+        let later_tags: BTreeSet<String> = it
+            .history
+            .iter()
+            .filter(|h| h.seq > last_seq)
+            .filter_map(|h| match &h.ev {
+                Event::Tagged { add, remove } => Some(add.iter().chain(remove).cloned()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let has = |t: &str| {
+            it.fields
+                .get("tags")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(t)))
+        };
+        let mut untag = Vec::new();
+        let mut retag = Vec::new();
+        for t in &net.tags_added {
+            if later_tags.contains(t) || !has(t) {
+                moved.add(
+                    view,
+                    *id,
+                    j,
+                    "/fields/tags",
+                    last_seq,
+                    format!("{name}: tag {t} was changed again since rc-{rc}"),
+                );
+            } else {
+                untag.push(json!(t));
+            }
+        }
+        for t in &net.tags_removed {
+            if later_tags.contains(t) || has(t) {
+                moved.add(
+                    view,
+                    *id,
+                    j,
+                    "/fields/tags",
+                    last_seq,
+                    format!("{name}: tag {t} was changed again since rc-{rc}"),
+                );
+            } else {
+                retag.push(json!(t));
+            }
+        }
+        if !untag.is_empty() || !retag.is_empty() {
+            // the tags field as it was before the receipt is back: its
+            // setter is that value's setter (KR-001 judges tags whole)
+            restored.push((*id, "/fields/tags".to_owned()));
+        }
+        if !untag.is_empty() {
+            tags.push(json!({"op": "untag", "id": name, "expected_version": ver, "tags": untag}));
+        }
+        if !retag.is_empty() {
+            tags.push(json!({"op": "tag", "id": name, "expected_version": ver, "tags": retag}));
+        }
+    }
+    // links, newest first: a link this write made is removed by its own
+    // record; a link it removed comes back as a new record
+    let mut events: Vec<(u64, bool, &LinkRecord)> = added
+        .iter()
+        .map(|r| (r.seq, true, *r))
+        .chain(
+            removed
+                .iter()
+                .map(|r| (r.removed.as_ref().map_or(0, |x| x.seq), false, *r)),
+        )
+        .collect();
+    events.sort_by_key(|e| std::cmp::Reverse(e.0));
+    for (_, made, r) in events {
+        let lk = format!("LK-{}", r.no);
+        let fid = flynnos_items::model::id_of_ref(&r.from).unwrap_or(0);
+        if made {
+            if r.removed.as_ref().is_some_and(|x| in_batch(x.seq)) {
+                // made and removed by the same write: nothing to undo
+                continue;
+            }
+            match &r.removed {
+                None => links.push(json!({"op": "unlink", "link": lk})),
+                Some(x) => {
+                    moved.problems.push(
+                        Problem::new(
+                            &at,
+                            "conflict",
+                            format!(
+                                "{lk} ({} {} {}) is already removed (by {}); nothing was undone",
+                                r.from, r.ty, r.to, x.by
+                            ),
+                        )
+                        .fix("nothing to put back for this link; undo the rest by hand"),
+                    );
+                    moved.conflicts.push(Conflict {
+                        id: fid,
+                        path: at.clone(),
+                        expected: 0,
+                        current: 0,
+                        changed_by: json!({"agent": x.by}),
+                        changed: vec![format!("link:{}", r.ty)],
+                        wanted: vec![format!("link:{}", r.ty)],
+                        overlap: vec![],
+                    });
+                }
+            }
+        } else {
+            if let Some(again) = view.links.find(&r.from, &r.ty, &r.to) {
+                moved.problems.push(
+                    Problem::new(
+                        &at,
+                        "conflict",
+                        format!(
+                            "the {} link {} -> {} that rc-{rc} removed ({lk}) is live again as LK-{} (by {}); nothing was undone",
+                            r.ty, r.from, r.to, again.no, again.by
+                        ),
+                    )
+                    .fix("nothing to put back for this link; undo the rest by hand"),
+                );
+                moved.conflicts.push(Conflict {
+                    id: fid,
+                    path: at.clone(),
+                    expected: 0,
+                    current: 0,
+                    changed_by: json!({"agent": again.by}),
+                    changed: vec![format!("link:{}", r.ty)],
+                    wanted: vec![format!("link:{}", r.ty)],
+                    overlap: vec![],
+                });
+                continue;
+            }
+            relinked.push((r.from.to_string(), r.ty.clone(), r.to.to_string()));
+            let mut l = json!({"op": "link", "from": r.from.to_string(), "type": r.ty, "to": r.to.to_string()});
+            if let Some(n) = &r.note {
+                l["note"] = json!(n);
+            }
+            if let Some(a) = &r.anchor {
+                l["anchor"] = a.clone();
+            }
+            if let Some(m) = &r.meta {
+                l["meta"] = m.clone();
+            }
+            links.push(l);
+        }
+    }
+    if !moved.problems.is_empty() {
+        return Err(Refused {
+            problems: moved.problems,
+            conflicts: moved.conflicts,
+            lead: Some("conflict"),
+        });
+    }
+    // reopen first (fields of a closed item cannot change), close last
+    let mut ops = reopen;
+    ops.extend(update);
+    ops.extend(tags);
+    ops.extend(links);
+    ops.extend(close);
+    if ops.is_empty() {
+        let p = if kept.is_empty() {
+            Problem::new(
+                &at,
+                "illegal_state",
+                format!("rc-{rc} changed nothing that can be undone"),
+            )
+        } else {
+            Problem::new(
+                &at,
+                "not_supported",
+                format!("rc-{rc} only added comments, and comments cannot be undone"),
+            )
+            .fix("add a comment that corrects it")
+        };
+        return Err(refused(p));
+    }
+    let preview = json!({
+        "op": "undo",
+        "at": path,
+        "receipt": format!("rc-{rc}"),
+        "by": j.meta.agent,
+        "inverse": ops,
+        "kept": kept,
+        "expires_in_s": (UNDO_WINDOW_MS - age).max(0) / 1000,
+    });
+    Ok(Expansion {
+        rc,
+        ops,
+        preview,
+        deadline: j.meta.t + UNDO_WINDOW_MS,
+        restored,
+        relinked,
+    })
+}
+
+fn note_fields(net: &mut Net, set: &FieldMap, unset: &[String], before: &FieldMap) {
+    for (k, v) in set {
+        let e = net
+            .fields
+            .entry(k.clone())
+            .or_insert_with(|| (before.get(k).cloned(), None));
+        e.1 = Some(v.clone());
+    }
+    for k in unset {
+        let e = net
+            .fields
+            .entry(k.clone())
+            .or_insert_with(|| (before.get(k).cloned(), None));
+        e.1 = None;
+    }
+}
+
+/// Where each op of the flattened batch sat in the request: `/ops/3` for an
+/// op sent as is, `/ops/3/undo/1` for the second inverse op of the undo at
+/// `/ops/3`.
+pub(crate) fn remap(path: &str, map: &[String]) -> String {
+    let Some(rest) = path.strip_prefix("/ops/") else {
+        return path.to_owned();
+    };
+    let (num, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    match num.parse::<usize>().ok().and_then(|n| map.get(n)) {
+        Some(p) => format!("{p}{tail}"),
+        None => path.to_owned(),
+    }
+}
+
+/// Point every path of a refused flattened batch back into the request.
+pub(crate) fn remap_refused(mut r: Refused, map: &[String]) -> Refused {
+    for p in &mut r.problems {
+        p.path = remap(&p.path, map);
+    }
+    for c in &mut r.conflicts {
+        c.path = remap(&c.path, map);
+    }
+    r
+}
+
+/// Point every path of a planned flattened batch back into the request, and
+/// add each undo's own preview row.
+pub(crate) fn remap_planned(p: &mut Planned, map: &[String], undos: &[Expansion]) {
+    for o in &mut p.ops {
+        o.src = remap(&o.src, map);
+    }
+    for row in &mut p.preview {
+        if let Some(at) = row.get("at").and_then(Value::as_str) {
+            let a = remap(at, map);
+            row["at"] = json!(a);
+        }
+    }
+    for w in &mut p.warnings {
+        w.path = remap(&w.path, map);
+    }
+    p.preview.extend(undos.iter().map(|u| u.preview.clone()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_map_back_into_the_request() {
+        let map = vec![
+            "/ops/0".to_owned(),
+            "/ops/1/undo/0".into(),
+            "/ops/1/undo/1".into(),
+        ];
+        assert_eq!(
+            remap("/ops/2/expected_version", &map),
+            "/ops/1/undo/1/expected_version"
+        );
+        assert_eq!(remap("/ops/0", &map), "/ops/0");
+        assert_eq!(remap("/ops/9", &map), "/ops/9");
+        assert_eq!(remap("/claim", &map), "/claim");
+    }
+
+    #[test]
+    fn receipts_parse() {
+        assert_eq!(parse_receipt(Some(&json!("rc-12"))), Some(12));
+        assert_eq!(parse_receipt(Some(&json!("rc-0"))), None);
+        assert_eq!(parse_receipt(Some(&json!("12"))), None);
+        assert_eq!(parse_receipt(None), None);
+    }
+}

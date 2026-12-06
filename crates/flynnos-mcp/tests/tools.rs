@@ -1492,3 +1492,152 @@ fn history_get_and_comments_carry_local_times() {
     assert_eq!(h["entries"][0]["t"], SUMMER);
     assert_eq!(h["entries"][0]["t_local"], "2026-07-15T05:00:00.000-07:00");
 }
+
+#[test]
+fn undo_through_plan_and_apply_and_the_apply_result_names_it() {
+    let t = t();
+    let a = who("claude");
+    t.apply_ops(
+        json!([{"op":"create","kind":"task","fields":{"title":"One","status":"todo"}}]),
+        "k-seed-01",
+        &a,
+    );
+    let r = t.apply_ops(
+        json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"status":"doing"}}]),
+        "k-upd-001",
+        &a,
+    );
+    let undo = r["data"]["undo"].clone();
+    assert_eq!(undo["op"], json!("undo"));
+    let p = t.ok(
+        "plan",
+        json!({"ops": [{"op": "undo", "receipt": undo["receipt"]}]}),
+        &a,
+    );
+    assert!(
+        p["preview"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["op"] == "undo")
+    );
+    t.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-undo-01"}),
+        &a,
+    );
+    let g = t.ok("get", json!({"ids": ["FT-1"]}), &a);
+    assert_eq!(g["items"][0]["fields"]["status"], json!("todo"));
+    // someone else may not undo it
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops": [{"op": "undo", "receipt": undo["receipt"]}]}),
+        &who("other"),
+    );
+    assert!(err);
+    assert!(sc.to_string().contains("not_permitted"), "{sc}");
+}
+
+#[test]
+fn seen_markers_through_get_find_and_mark_seen() {
+    let t = t();
+    let a = who("claude");
+    let f = who("flynn");
+    t.apply_ops(
+        json!([{"op":"create","kind":"task","fields":{"title":"One","status":"todo"}}]),
+        "k-seed-02",
+        &a,
+    );
+    let ft1 = flynnos_items::plan::parse_id(&**t.core.store.schema(), "FT-1").unwrap();
+    let g = t.ok("get", json!({"ids": ["FT-1"], "seen": true}), &f);
+    assert_eq!(g["items"][0]["seen"], Value::Null);
+    assert_eq!(g["items"][0]["unseen"], json!(true));
+    // marking is a merge-safe op applied inline: no plan, no new tool
+    let m = t.ok(
+        "apply",
+        json!({"ops": [{"op": "mark_seen", "ids": ["FT-1"]}], "idempotency_key": "k-seen-001"}),
+        &f,
+    );
+    assert_eq!(m["data"]["seen"]["FT-1"], json!("v:1"));
+    assert_eq!(m["mws"]["outcome"], json!("applied"));
+    // the same key again is a replay; a mark that moves nothing writes nothing
+    let r = t.ok(
+        "apply",
+        json!({"ops": [{"op": "mark_seen", "ids": ["FT-1"]}], "idempotency_key": "k-seen-001"}),
+        &f,
+    );
+    assert_eq!(r["mws"]["outcome"], json!("replayed"));
+    assert_eq!(
+        r["data"]["seen"], m["data"]["seen"],
+        "a replay answers like the first call"
+    );
+    assert_eq!(r["data"]["moved"], m["data"]["moved"]);
+    assert_eq!(r["data"]["ledger"], m["data"]["ledger"]);
+    let r = t.ok("apply", json!({"ops": [{"op": "mark_seen", "items": {"FT-1": "v:1"}}], "idempotency_key": "k-seen-00x"}), &f);
+    assert_eq!(r["mws"]["outcome"], json!("no_change"));
+    // mark_seen does not mix with item ops inline; inside a plan it is refused
+    let (sc, err, _) = t.call("apply", json!({"ops": [{"op": "mark_seen", "ids": ["FT-1"]}, {"op": "tag", "id": "FT-1", "tags": ["x"]}], "idempotency_key": "k-seen-00y"}), &f);
+    assert!(err && sc.to_string().contains("not_supported"), "{sc}");
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops": [{"op": "mark_seen", "ids": ["FT-1"]}]}),
+        &f,
+    );
+    assert!(err && sc.to_string().contains("not_supported"), "{sc}");
+    let (_, err, _) = t.call("apply", json!({"idempotency_key": "k-seen-00z"}), &f);
+    assert!(err, "plan_id or ops is needed");
+    let _ = ft1;
+    let h = t.ok("history", json!({"id": "FT-1"}), &f);
+    let g = t.ok("get", json!({"ids": ["FT-1"]}), &f);
+    assert_eq!(
+        g["items"][0]["v"],
+        json!("v:1"),
+        "marking seen bumps nothing"
+    );
+    assert!(g["items"][0].get("seen").is_none(), "only when asked");
+    t.apply_ops(
+        json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"status":"doing"},"reason":"picked it up"}]),
+        "k-upd-002",
+        &a,
+    );
+    let g = t.ok("get", json!({"ids": ["FT-1"], "seen": true}), &f);
+    let it = &g["items"][0];
+    assert_eq!(it["seen"], json!("v:1"));
+    assert_eq!(it["unseen"], json!(true));
+    let c = &it["changed_since_seen"];
+    assert_eq!(c["fields"], json!(["/fields/status"]));
+    assert_eq!(c["by"], json!(["claude"]));
+    assert_eq!(c["changes"][0]["reason"], json!("picked it up"));
+    let rows = t.ok("find", json!({"seen": true}), &f);
+    assert_eq!(rows["rows"][0]["unseen"], json!(true));
+    assert_eq!(
+        rows["rows"][0]["changed_since_seen"]["reasons"],
+        json!(["picked it up"])
+    );
+    let many = t.ok("find", json!({"queries": [{"seen": true}, {}]}), &f);
+    assert_eq!(many["results"][0]["rows"][0]["unseen"], json!(true));
+    assert!(many["results"][1]["rows"][0].get("unseen").is_none());
+    // the seen marker never shows in an item's history
+    assert_eq!(
+        h["total"],
+        t.ok("history", json!({"id": "FT-1"}), &f)["total"]
+            .as_u64()
+            .map(|n| json!(n - 1))
+            .unwrap()
+    );
+    // mark all seen
+    t.ok(
+        "apply",
+        json!({"ops": [{"op": "mark_seen", "all": true}], "idempotency_key": "k-seen-002"}),
+        &f,
+    );
+    let g = t.ok("get", json!({"ids": ["FT-1"], "seen": true}), &f);
+    assert_eq!(g["items"][0]["unseen"], json!(false));
+    // without an identity there is no marker
+    let (sc, _, _) = t.call(
+        "get",
+        json!({"ids": ["FT-1"], "seen": true}),
+        &Ident { actor: None },
+    );
+    assert!(sc.get("seen_note").is_some(), "{sc}");
+}

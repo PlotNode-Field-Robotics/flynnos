@@ -324,7 +324,7 @@ pub const TK_015: Rule = Rule {
     id: "TK-015",
     rev: 1,
     says: "Only the owner marks a question with no answer as answered or done, or changes its kind",
-    fix: "leave it for the owner to answer; to drop it, close it as canceled with a reason",
+    fix: "only the owner answers it or closes it again; to drop it, close it as canceled with a reason",
     gem: "rules/TK-015",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
