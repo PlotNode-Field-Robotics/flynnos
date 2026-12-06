@@ -41,25 +41,25 @@ pub fn jobs() -> Vec<Job> {
         Job {
             id: "recognizer",
             label: "recognizer · system",
-            every: Duration::from_secs(2),
+            every: Duration::from_secs(5),
             run: crate::system::poll,
         },
         Job {
             id: "tickets",
             label: "tickets",
-            every: Duration::from_secs(10),
+            every: Duration::from_secs(15),
             run: crate::tickets::poll,
         },
         Job {
             id: "iotower",
             label: "i/o tower · logs",
-            every: Duration::from_secs(2),
+            every: Duration::from_secs(3),
             run: crate::logs::poll,
         },
         Job {
             id: "lightcycle",
             label: "lightcycle · claude feed",
-            every: Duration::from_secs(1),
+            every: Duration::from_secs(2),
             run: crate::claude::poll,
         },
     ]

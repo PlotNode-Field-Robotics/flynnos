@@ -86,3 +86,12 @@ args = ["--agent", "portal", "--read-only", "true"]
 ```
 
 This runs a local in-memory `flynnos-mcp` (the Mac's own system numbers).
+
+## Polling and the activity feed
+
+PORTAL polls gently: system every 5 s, tickets every 15 s, logs every 3 s
+(the lane list every 10 s), the Claude feed every 2 s. `get @activity` is
+filtered on the server: a local caller (the ssh forced command is stdio) sees
+every other agent's events but not its own, so PORTAL's polling does not fill
+the 150-event window; a remote caller sees only its own agent's events. The
+hub in the Claude panel is named after the agent that made the latest turn.

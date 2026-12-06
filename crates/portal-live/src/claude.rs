@@ -48,8 +48,11 @@ fn op_shapes(v: &Value) -> Vec<PlannedOp> {
 fn event_of(j: &Value) -> Option<(Event, Option<String>)> {
     let (te, tn) = hex_id(j["turn"].as_str()?, "t-")?;
     let (ce, cn) = hex_id(j["call"].as_str()?, "c-")?;
-    let s = |k: &str| j[k].as_str().unwrap_or("").to_string();
-    let agent = j["agent"].as_str().map(str::to_owned);
+    let s = |k: &str| crate::text::clean(j[k].as_str().unwrap_or(""));
+    let agent = j["agent"]
+        .as_str()
+        .map(crate::text::clean)
+        .filter(|a| !a.is_empty());
     let kind = match j["k"].as_str()? {
         "start" => Kind::CallStarted {
             server: "flynnos".into(),
@@ -74,10 +77,10 @@ fn event_of(j: &Value) -> Option<(Event, Option<String>)> {
             more_ops: j["more_ops"].as_u64().unwrap_or(0) as u32,
         },
         "apply" => Kind::ApplyResult {
-            plan_id: j["plan_id"].as_str().map(str::to_owned),
+            plan_id: j["plan_id"].as_str().map(crate::text::clean),
             applied_ops: j["applied"].as_u64().unwrap_or(0) as u32,
             items_touched: j["items"].as_u64().unwrap_or(0) as u32,
-            receipt: j["receipt"].as_str().map(str::to_owned),
+            receipt: j["receipt"].as_str().map(crate::text::clean),
             replayed: j["replayed"].as_bool().unwrap_or(false),
         },
         _ => return None,
@@ -101,6 +104,8 @@ pub struct ClaudeView {
     /// The feed's own latest time (no Mac clock involved).
     pub now_ms: u64,
     pub turn: TurnId,
+    /// The agent that made the latest turn's calls (names the hub).
+    pub agent: Option<String>,
     pub calls: Vec<CallSpan>,
     pub plan_ops: Option<usize>,
     pub applied: Option<Option<String>>,
@@ -130,6 +135,12 @@ impl ClaudeView {
                 hidden.insert(e.call_id, agent.as_deref() == Some(hide_agent));
             }
         }
+        // The agent of each call, from its start.
+        let agents: BTreeMap<CallId, String> = parsed
+            .iter()
+            .filter(|(e, _)| matches!(e.kind, Kind::CallStarted { .. }))
+            .filter_map(|(e, a)| a.clone().map(|a| (e.call_id, a)))
+            .collect();
         let events: Vec<Event> = parsed
             .into_iter()
             .map(|(e, _)| e)
@@ -137,6 +148,11 @@ impl ClaudeView {
             .collect();
         let latest = events.iter().max_by_key(|e| (e.ts_ms, e.seq))?;
         let turn = latest.turn_id;
+        let agent = events
+            .iter()
+            .rev()
+            .filter(|e| e.turn_id == turn)
+            .find_map(|e| agents.get(&e.call_id).cloned());
         let line = reconstruct(&events, turn);
         let this: Vec<Event> = events
             .iter()
@@ -155,6 +171,7 @@ impl ClaudeView {
         Some(ClaudeView {
             now_ms,
             turn,
+            agent,
             plan_ops: line.plans.last().map(|p| p.ops.len() + p.more_ops as usize),
             applied: line.applies.last().map(|a| a.receipt.clone()),
             apply_running,
@@ -223,6 +240,22 @@ fn ago(ms: u64) -> String {
     }
 }
 
+const HUB_WIDTH: usize = 6;
+
+/// The hub's label: the agent's name, upper case, padded or cut to the hub
+/// width (`CLAUDE` when the feed names no agent).
+fn hub_label(agent: Option<&str>) -> String {
+    let name = agent.unwrap_or("claude").to_uppercase();
+    let n = name.chars().count();
+    if n > HUB_WIDTH {
+        let mut t: String = name.chars().take(HUB_WIDTH - 1).collect();
+        t.push('…');
+        t
+    } else {
+        format!("{name:<HUB_WIDTH$}")
+    }
+}
+
 /// The panel's lines.
 pub fn lines(v: &ClaudeView) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
@@ -260,8 +293,13 @@ pub fn lines(v: &ClaudeView) -> Vec<Line> {
     // The circuit: CLAUDE with one node per group.
     let total = v.groups.len() + v.idle.len();
     let mut i = 0;
+    let hub_name = hub_label(v.agent.as_deref());
     let mut node = |g: &GroupStats, used: bool, out: &mut Vec<Line>| {
-        let hub = if i == 0 { "CLAUDE" } else { "      " };
+        let hub = if i == 0 {
+            hub_name.clone()
+        } else {
+            " ".repeat(HUB_WIDTH)
+        };
         let arm = if total == 1 {
             "──"
         } else if i == 0 {
@@ -273,7 +311,7 @@ pub fn lines(v: &ClaudeView) -> Vec<Line> {
         };
         i += 1;
         let mut l = vec![
-            Span::bold(hub.to_string(), Role::Accent),
+            Span::bold(hub, Role::Accent),
             Span::new(
                 format!(" {arm} "),
                 if used { Role::Accent } else { Role::LineStrong },
@@ -446,6 +484,36 @@ mod tests {
             .collect();
         f["events"] = Value::Array(only);
         assert!(ClaudeView::parse(&f, "portal").is_none());
+    }
+
+    #[test]
+    fn the_hub_is_named_after_the_agent() {
+        assert_eq!(view().agent.as_deref(), Some("claude"));
+        assert_eq!(hub_label(Some("codex")), "CODEX ");
+        assert_eq!(hub_label(Some("gemini-cli")), "GEMIN…");
+        assert_eq!(hub_label(None), "CLAUDE");
+        let mut f = fixtures::activity_fields();
+        for e in f["events"].as_array_mut().unwrap() {
+            if e["agent"] == "claude" {
+                e["agent"] = "codex".into();
+            }
+        }
+        let t = text(&ClaudeView::parse(&f, "portal").unwrap()).join("\n");
+        assert!(t.contains("CODEX  ┬─ items"), "{t}");
+    }
+
+    #[test]
+    fn server_text_is_cleaned() {
+        let mut f = fixtures::activity_fields();
+        for e in f["events"].as_array_mut().unwrap() {
+            if e["agent"] == "claude" {
+                e["agent"] = "cl\u{1b}[2Jau\u{202e}de".into();
+            }
+        }
+        let v = ClaudeView::parse(&f, "portal").unwrap();
+        assert_eq!(v.agent.as_deref(), Some("cl[2Jaude"));
+        let t = text(&v).join("\n");
+        assert!(!t.contains('\u{1b}') && !t.contains('\u{202e}'), "{t:?}");
     }
 
     #[test]
