@@ -176,16 +176,25 @@ pub struct Change<'a> {
     /// The state before the batch.
     pub before: &'a View,
     pub item: ItemId,
+    /// A field name, a pseudo-field ([`PSEUDO_FIELDS`]), or `links` for the
+    /// removal of a link (then `link` names its record).
     pub field: &'a str,
+    /// The link record (`LK-n` number) a removal takes away.
+    pub link: Option<u64>,
     pub role: Role,
     /// The reason the op that made the change gave, if any.
     pub reason: Option<&'a str>,
 }
 
 impl Change<'_> {
-    /// Whether the owner set this field's value as it stood before the batch.
+    /// Whether the owner set this field's value as it stood before the
+    /// batch (for a link removal: whether the owner made the link).
     pub fn set_by_owner(&self) -> bool {
-        set_by_owner(self.before, self.item, self.field)
+        match (self.field, self.link) {
+            ("links", Some(no)) => link_made_by_owner(self.before, no),
+            ("links", None) => false,
+            _ => set_by_owner(self.before, self.item, self.field),
+        }
     }
 }
 
@@ -226,11 +235,13 @@ pub struct RulePack {
 
 /// The kernel's own rules, part of every [`RuleSet`].
 ///
-/// - `KR-001` (F-015 #5): agents may change any field, as a person would,
-///   but a change by anyone but the owner to a field whose value the owner
-///   set must carry a short reason (`"reason"` on the op), which is recorded
-///   with the change. There are no protected fields: with a reason the
-///   change goes through.
+/// - `KR-001` (F-015 #5, F-021 #3): agents may change anything, as a
+///   person would, but a change by anyone but the owner to something the
+///   owner set must carry a short reason (`"reason"` on the op), which is
+///   recorded with the change: a field, the item's own state (kind, parent,
+///   open or closed, voided), or a link the owner made (removing it, which
+///   is also how a link is changed; adding a new link needs none). There
+///   are no protected fields: with a reason the change goes through.
 pub fn kernel_pack() -> RulePack {
     RulePack {
         plugin: "kernel",
@@ -241,8 +252,8 @@ pub fn kernel_pack() -> RulePack {
 /// See [`kernel_pack`].
 pub const KR_001: Rule = Rule {
     id: "KR-001",
-    rev: 1,
-    says: "Changing a field the owner set needs a short reason.",
+    rev: 2,
+    says: "Changing something the owner set needs a short reason.",
     fix: "add \"reason\": \"why\" to the op; it is recorded with the change",
     gem: "rules/KR-001",
     code: RuleCode::NotPermitted,
@@ -271,8 +282,8 @@ pub const PSEUDO_FIELDS: &[&str] = &["kind", "parent", "closed", "voided"];
 ///
 /// Fields are found by their history pointer (`/fields/<name>`); the
 /// pseudo-fields by theirs (`/kind`, `/parent`, `/closed`, `/voided`).
-/// Creating an item sets its `kind`, its `parent` and that it is not
-/// `voided`; its `closed` state is set only by a close or a reopen.
+/// Creating an item sets its `kind`, its `parent`, that it is open (not
+/// `closed`) and that it is not `voided`.
 ///
 /// A stand-in until K-3's per-field provenance labels (`label_of(id, field)
 /// == owner`); only TRON writes the engine record, so the role in it is the
@@ -288,7 +299,7 @@ pub fn set_by_owner(view: &View, item: ItemId, field: &str) -> bool {
     } else {
         format!("/fields/{field}")
     };
-    let created_sets = matches!(field, "kind" | "parent" | "voided");
+    let created_sets = matches!(field, "kind" | "parent" | "closed" | "voided");
     it.history
         .iter()
         .rev()
@@ -299,6 +310,22 @@ pub fn set_by_owner(view: &View, item: ItemId, field: &str) -> bool {
         .and_then(|h| view.journal.get(&h.meta.rc))
         .and_then(|j| j.blob.get("role"))
         .and_then(|r| r.as_str())
+        == Some(Role::Owner.as_str())
+}
+
+/// Whether the owner made link record `no` (`LK-n`): the write whose batch
+/// holds the record names the role `owner` in its engine record.
+pub fn link_made_by_owner(view: &View, no: u64) -> bool {
+    let Some(r) = view.links.get(no) else {
+        return false;
+    };
+    view.journal
+        .values()
+        .rev()
+        .take_while(|j| j.first_seq + u64::from(j.count) > r.seq)
+        .find(|j| j.first_seq <= r.seq)
+        .and_then(|j| j.blob.get("role"))
+        .and_then(|x| x.as_str())
         == Some(Role::Owner.as_str())
 }
 
@@ -424,7 +451,7 @@ impl RuleSet {
         let mut panics = Vec::new();
         // change rules: each changed field of each record
         for (i, r) in b.recs.iter().enumerate() {
-            for (item, field) in changed_fields(r) {
+            for (item, field, link) in changed_fields(b.before, r) {
                 let kinds = kinds_of(b.before, item, r);
                 for rule in &self.rules {
                     let Check::Change(f) = rule.check else {
@@ -439,6 +466,7 @@ impl RuleSet {
                         before: b.before,
                         item,
                         field,
+                        link,
                         role: b.role,
                         reason: b.steps.get(i).and_then(|s| s.reason.as_deref()),
                     };
@@ -1047,26 +1075,56 @@ fn kinds_of(before: &View, item: ItemId, r: &WriteRec) -> BTreeSet<String> {
     k
 }
 
-/// The fields a record changes (for change rules): field names, and the
-/// item's own state as the pseudo-fields `kind`, `parent`, `closed` (a close
-/// or a reopen) and `voided`.
-fn changed_fields(r: &WriteRec) -> Vec<(ItemId, &str)> {
+/// What a record changes, for change rules: field names; the item's own
+/// state as the pseudo-fields `kind`, `parent`, `closed` (a close or a
+/// reopen) and `voided`; and `links` for a link removal, with the record it
+/// takes away (on the link's source item).
+fn changed_fields<'r>(before: &View, r: &'r WriteRec) -> Vec<(ItemId, &'r str, Option<u64>)> {
+    let plain = |id: ItemId, fs: Vec<&'r str>| fs.into_iter().map(|f| (id, f, None)).collect();
     match r {
-        WriteRec::Patch { id, set, unset } => set
-            .keys()
-            .map(String::as_str)
-            .chain(unset.iter().map(String::as_str))
-            .map(|f| (*id, f))
-            .collect(),
-        WriteRec::KindChange { id, set, unset, .. } => std::iter::once("kind")
-            .chain(set.keys().map(String::as_str))
-            .chain(unset.iter().map(String::as_str))
-            .map(|f| (*id, f))
-            .collect(),
-        WriteRec::Tag { id, .. } => vec![(*id, "tags")],
-        WriteRec::Move { id, .. } => vec![(*id, "parent")],
-        WriteRec::Close { id, .. } | WriteRec::Reopen { id } => vec![(*id, "closed")],
-        WriteRec::Void { id } => vec![(*id, "voided")],
+        WriteRec::Patch { id, set, unset } => plain(
+            *id,
+            set.keys()
+                .map(String::as_str)
+                .chain(unset.iter().map(String::as_str))
+                .collect(),
+        ),
+        WriteRec::KindChange { id, set, unset, .. } => plain(
+            *id,
+            std::iter::once("kind")
+                .chain(set.keys().map(String::as_str))
+                .chain(unset.iter().map(String::as_str))
+                .collect(),
+        ),
+        WriteRec::Tag { id, .. } => vec![(*id, "tags", None)],
+        WriteRec::Move { id, .. } => vec![(*id, "parent", None)],
+        WriteRec::Close { id, .. } | WriteRec::Reopen { id } => vec![(*id, "closed", None)],
+        WriteRec::Void { id } => vec![(*id, "voided", None)],
+        WriteRec::Unlink { id, ty, to, lk } => {
+            let rec = match lk {
+                Some(l) => before.links.get(flynnos_items::ids::num_of(*l)),
+                None => {
+                    let (f, t) = (
+                        flynnos_items::model::ref_of_id(*id),
+                        flynnos_items::model::ref_of_id(*to),
+                    );
+                    match (f, t) {
+                        (Some(f), Some(t)) => before
+                            .links
+                            .find(&f, ty, &t)
+                            .or_else(|| before.links.find(&t, ty, &f)),
+                        _ => None,
+                    }
+                }
+            };
+            match rec.filter(|r| r.live()) {
+                Some(r) => {
+                    let src = flynnos_items::model::id_of_ref(&r.from).unwrap_or(*id);
+                    vec![(src, "links", Some(r.no))]
+                }
+                None => Vec::new(),
+            }
+        }
         _ => Vec::new(),
     }
 }

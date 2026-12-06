@@ -796,3 +796,45 @@ fn cancel_of_a_voided_item_is_a_no_op() {
     assert!(c.ops.as_array().unwrap().is_empty());
     assert!(t.cancel_ops(&[u64::MAX >> 8], false).is_err());
 }
+
+#[test]
+fn kr001_covers_closing_what_the_owner_created_and_removing_the_owners_links() {
+    let t = boot(vec![]);
+    let o = owner(&t);
+    run(
+        &t,
+        &o,
+        json!([
+            {"op": "create", "kind": "asset", "as": "$a", "fields": {"title": "Pump"}},
+            {"op": "create", "kind": "task", "fields": {"title": "Owner's"}, "links": [{"type": "about", "to": "$a"}]},
+            {"op": "create", "kind": "task", "fields": {"title": "Second"}}
+        ]),
+        "o1",
+    );
+    // adding a new link needs no reason, even on the owner's item
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "link", "from": "FT-2", "type": "about", "to": "AS-1"}]),
+        "link",
+    );
+    // removing the agent's own link needs none either
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "unlink", "id": "FT-2", "type": "about", "to": "AS-1"}]),
+        "unlink-own",
+    );
+    // removing a link the owner made does (it is also how a link is changed)
+    needs_reason(
+        &t,
+        json!({"op": "unlink", "id": "FT-1", "type": "about", "to": "AS-1"}),
+        "unlink-owners",
+    );
+    // closing a ticket the owner created (and so left open)
+    needs_reason(
+        &t,
+        json!({"op": "close", "id": "FT-2", "expected_version": "v:1", "resolution": "done"}),
+        "close",
+    );
+}
