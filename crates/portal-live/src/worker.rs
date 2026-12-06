@@ -156,18 +156,7 @@ impl Live {
 
     /// The lenses for the main view, reading this worker's data.
     pub fn lenses(&self) -> Vec<Box<dyn flynnos_ui_core::Lens>> {
-        vec![
-            Box::new(crate::system::SystemLens {
-                shared: self.shared(),
-            }),
-            Box::new(crate::tickets::TicketsLens {
-                shared: self.shared(),
-            }),
-            Box::new(crate::logs::LogsLens::new(self.shared())),
-            Box::new(crate::claude::ClaudeLens {
-                shared: self.shared(),
-            }),
-        ]
+        crate::gem::lenses_over(self.shared())
     }
 }
 

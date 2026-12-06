@@ -16,6 +16,7 @@ pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod daemon;
+pub mod gem;
 pub mod grants;
 pub mod health;
 pub mod logging;

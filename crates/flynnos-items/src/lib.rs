@@ -11,6 +11,7 @@
 
 pub mod canon;
 pub mod engine;
+pub mod gem;
 pub mod ids;
 pub mod model;
 pub mod plan;

@@ -40,6 +40,8 @@ Moving Mac to ARCADE: `flynnosd export f.flynnosx` on the Mac, copy f.flynnosx
 over, `flynnosd import f.flynnosx` and `sudo flynnosd install` on ARCADE.
 ";
 
+pub use crate::gem::{COMMANDS, FLAGS};
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Run,
@@ -283,6 +285,52 @@ mod tests {
             }
         );
         assert_eq!(p(&["--version"]).unwrap().command, Command::Version);
+    }
+
+    #[test]
+    fn registry_lists_match_the_parser_and_usage() {
+        for (name, _, _) in COMMANDS {
+            let mut words: Vec<&str> = name.split(' ').collect();
+            let e = p(&words).err().unwrap_or_default();
+            assert!(!e.contains("unknown command"), "{name}: {e}");
+            assert!(!e.contains("unknown `grants"), "{name}: {e}");
+            words.truncate(1);
+            assert!(USAGE.contains(words[0]), "{name} missing from USAGE");
+        }
+        for (f, _) in FLAGS {
+            assert!(USAGE.contains(f), "{f} missing from USAGE");
+            let e = p(&["run", f]).err().unwrap_or_default();
+            assert!(!e.contains("unknown flag"), "{f}: {e}");
+        }
+        // the other way: every flag the usage text shows is listed
+        for word in USAGE.split(|c: char| !(c == '-' || c.is_ascii_alphanumeric())) {
+            if word.starts_with("--") && word.len() > 2 {
+                assert!(
+                    FLAGS.iter().any(|(f, _)| f == &word),
+                    "{word} is in USAGE but not FLAGS"
+                );
+            }
+        }
+        // and every command named at the start of a usage line
+        let mut in_commands = false;
+        for line in USAGE.lines() {
+            if line.starts_with("commands:") {
+                in_commands = true;
+            } else if line.is_empty() {
+                in_commands = false;
+            } else if in_commands && line.starts_with("  ") && !line.starts_with("   ") {
+                let name = line.split_whitespace().next().unwrap_or("");
+                if name == "version" {
+                    continue; // "version | help": both listed
+                }
+                assert!(
+                    COMMANDS
+                        .iter()
+                        .any(|(c, _, _)| *c == name || c.starts_with(&format!("{name} "))),
+                    "{name} is in USAGE but not COMMANDS"
+                );
+            }
+        }
     }
 
     #[test]

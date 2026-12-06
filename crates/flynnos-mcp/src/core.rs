@@ -70,6 +70,11 @@ pub struct RemoteIdentity {
     pub scopes: flynnos_auth::ScopeSet,
 }
 
+/// The built-in `get` registry for this machine's status (RECOGNIZER). The
+/// others: [`crate::logs::REGISTRY`] and each plugin's `Schema::registries`.
+pub const SYSTEM_REGISTRY: &str = "@system";
+pub use crate::gem::REGISTRIES;
+
 pub struct Core<S: disc::Store> {
     /// Reads only.
     pub store: ItemReader<S>,
@@ -334,7 +339,7 @@ where
         max_bytes: usize,
     ) -> Option<Value> {
         match id {
-            "@system" => {
+            SYSTEM_REGISTRY => {
                 self.system.try_refresh();
                 let history = matches!(view, "full" | "history")
                     || sel
