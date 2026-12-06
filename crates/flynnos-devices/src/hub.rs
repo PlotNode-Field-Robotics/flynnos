@@ -384,6 +384,14 @@ impl Hub {
                     "shell commands are their own tool, which is not built yet",
                 ));
             }
+            Risk::R3Secret => {
+                // checked before anything can preview: a preview would see
+                // the secret's arguments
+                return Err(Problem::new(
+                    "not_supported",
+                    "secret ops go through the secrets tools only, not the device hub",
+                ));
+            }
             Risk::Eg4Setting => {
                 return Err(Problem::new(
                     "not_supported",

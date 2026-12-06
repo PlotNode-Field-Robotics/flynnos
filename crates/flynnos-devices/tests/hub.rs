@@ -303,3 +303,18 @@ fn rate_limits_survive_a_restart() {
     hub.run(&g, &c, 1).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_secret_op_is_refused_before_any_preview() {
+    let (fake, hub) = setup();
+    let args = json!({});
+    let c = call("lab", "fake.token.rotate", &args);
+    for e in [
+        hub.check(&Grant::all(), &c, 0).unwrap_err(),
+        hub.run(&Grant::all(), &c, 0).unwrap_err(),
+        hub.authorize(&Grant::all(), &c).unwrap_err(),
+    ] {
+        assert_eq!(e.code, "not_supported");
+    }
+    assert!(fake.ran().is_empty());
+}
