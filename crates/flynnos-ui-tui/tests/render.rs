@@ -124,7 +124,8 @@ fn focused_panel_is_heavy_and_cyan() {
     for (p, r) in rects {
         let corner = buf.cell((r.x, r.y)).unwrap();
         if p == m.focus() {
-            assert_eq!(corner.symbol(), "┏", "{p:?}");
+            assert_eq!(corner.symbol(), "⌜", "{p:?}");
+            assert_eq!(buf.cell((r.x + 1, r.y)).unwrap().symbol(), "━", "{p:?}");
             assert_eq!(corner.fg, color(&theme, Role::LineFocus));
         } else {
             assert_eq!(corner.symbol(), "┌", "{p:?}");
@@ -199,15 +200,21 @@ fn focused_pane_has_viewfinder_corners() {
     let (buf, _) = draw(&m);
     let theme = Theme::field_kit();
     for (p, r) in m.panel_rects() {
-        let tl = buf.cell((r.x + 1, r.y + 1)).unwrap();
-        let br = buf.cell((r.right() - 2, r.bottom() - 2)).unwrap();
+        let corners = [
+            (r.x, r.y),
+            (r.right() - 1, r.y),
+            (r.x, r.bottom() - 1),
+            (r.right() - 1, r.bottom() - 1),
+        ]
+        .map(|xy| buf.cell(xy).unwrap().symbol().to_string());
         if p == m.focus() {
-            assert_eq!((tl.symbol(), br.symbol()), ("⌜", "⌟"), "{p:?}");
-            assert_eq!(tl.fg, color(&theme, Role::Accent));
-            assert_eq!(buf.cell((r.right() - 2, r.y + 1)).unwrap().symbol(), "⌝");
-            assert_eq!(buf.cell((r.x + 1, r.bottom() - 2)).unwrap().symbol(), "⌞");
+            assert_eq!(corners, ["⌜", "⌝", "⌞", "⌟"], "{p:?}");
+            assert_eq!(
+                buf.cell((r.x, r.y)).unwrap().fg,
+                color(&theme, Role::LineFocus)
+            );
         } else {
-            assert_eq!(tl.symbol(), " ", "{p:?}");
+            assert_eq!(corners, ["┌", "┐", "└", "┘"], "{p:?}");
         }
     }
     let top = buffer_text(&buf).remove(0);

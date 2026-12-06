@@ -275,6 +275,26 @@ pub fn is_box(ch: char) -> bool {
     box_arms(ch).is_some()
 }
 
+/// Does this box character have a horizontal arm (a border's top or
+/// bottom run)?
+pub fn is_horizontal_box(ch: char) -> bool {
+    box_arms(ch).is_some_and(|[l, r, _, _]| l > 0 || r > 0)
+}
+
+/// A viewfinder corner used as a pane corner: the heavy box corner it
+/// stands for, so it joins the border it sits on. `toward` is the symbol of
+/// the neighbour its horizontal arm points at.
+pub fn joined_corner(ch: char, toward: Option<char>) -> Option<char> {
+    let corner = match ch {
+        '⌜' => '┏',
+        '⌝' => '┓',
+        '⌞' => '┗',
+        '⌟' => '┛',
+        _ => return None,
+    };
+    toward.filter(|c| is_horizontal_box(*c)).map(|_| corner)
+}
+
 /// Arms of a box-drawing character: left, right, up, down. 0 none,
 /// 1 light, 2 heavy, 3 double.
 fn box_arms(ch: char) -> Option<[u8; 4]> {

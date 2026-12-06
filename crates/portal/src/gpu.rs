@@ -6,7 +6,7 @@ use flynnos_ui_tui::RenderInfo;
 use ratatui_core::buffer::Buffer;
 use ratatui_core::style::{Color, Modifier};
 
-use crate::glyphs::{ATLAS_SIZE, Glyphs, is_box, procedural};
+use crate::glyphs::{ATLAS_SIZE, Glyphs, is_box, is_horizontal_box, joined_corner, procedural};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -66,6 +66,42 @@ fn bg_at(buf: &Buffer, x: u16, y: u16, dx: i32, dy: i32, clear: Color) -> Color 
     }
 }
 
+/// The first character of the cell at (x + dx, y).
+fn sym_at(buf: &Buffer, x: u16, y: u16, dx: i32) -> Option<char> {
+    let nx = u16::try_from(i32::from(x) + dx).ok()?;
+    buf.cell((nx, y))?.symbol().chars().next()
+}
+
+/// Is this (non-line) cell part of a border's top or bottom run, such as a
+/// title written over the border (` COMMAND `)? True when its colour region
+/// ends just above or below it and a horizontal border line continues on
+/// both sides of it in the same colour.
+fn on_border_run(buf: &Buffer, x: u16, y: u16, own: Color, clear: Color) -> bool {
+    let up = bg_at(buf, x, y, 0, -1, clear);
+    let down = bg_at(buf, x, y, 0, 1, clear);
+    if up == own && down == own {
+        return false;
+    }
+    let side = |step: i32| {
+        let mut i = i32::from(x) + step;
+        while let Ok(nx) = u16::try_from(i) {
+            let Some(c) = buf.cell((nx, y)) else {
+                return false;
+            };
+            let bg = if c.bg == Color::Reset { clear } else { c.bg };
+            if bg != own {
+                return false;
+            }
+            if c.symbol().chars().next().is_some_and(is_horizontal_box) {
+                return true;
+            }
+            i += step;
+        }
+        false
+    };
+    side(-1) && side(1)
+}
+
 /// Builds the quads for `buf`, placed at `origin` (pixels) with the
 /// glyphs' cell size. Colours are sRGB values blended in sRGB space, as a
 /// browser does, so the window matches the mockups.
@@ -95,9 +131,14 @@ pub fn build_frame(
             let Some(c) = buf.cell((x, y)) else { continue };
             let px = origin[0] + f32::from(x) * cell.w;
             let py = origin[1] + f32::from(y) * cell.h;
-            let first = c.symbol().chars().next();
+            let raw = c.symbol().chars().next();
+            // A viewfinder corner on a pane border joins the border.
+            let first = raw.map(|ch| {
+                let dx: i32 = if matches!(ch, '⌜' | '⌞') { 1 } else { -1 };
+                joined_corner(ch, sym_at(buf, x, y, dx)).unwrap_or(ch)
+            });
             let own = norm(c.bg);
-            if first.is_some_and(is_box) {
+            if first.is_some_and(is_box) || on_border_run(buf, x, y, own, clear_color) {
                 // A border cell: the line runs through its middle, so only
                 // the quarters on the inside of the line take the cell's
                 // fill; the outer quarters take the neighbour's colour. This
@@ -454,6 +495,40 @@ mod tests {
     use super::*;
     use ratatui_core::layout::Rect;
 
+    #[test]
+    fn viewfinder_corners_join_the_border_and_stay_corners_in_text() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 9, 1));
+        for (x, ch) in "⌜━⌝ ⌜AB⌟".chars().enumerate() {
+            buf.cell_mut((x as u16, 0)).unwrap().set_char(ch);
+        }
+        let theme = Theme::field_kit();
+        let mut glyphs = Glyphs::new(20.0);
+        let frame = build_frame(
+            &buf,
+            &RenderInfo::default(),
+            &theme,
+            Role::Bg,
+            &mut glyphs,
+            [0.0, 0.0],
+        );
+        let cell = glyphs.cell;
+        let cy = (cell.h / 2.0).floor();
+        let solids = &frame.quads[..frame.glow_start as usize];
+        // On the border: a line through the cell middle reaching its edge.
+        let joined = solids.iter().any(|q| {
+            q.rect[0] + q.rect[2] == cell.w && q.rect[1] < cy && q.rect[1] + q.rect[3] > cy
+        });
+        assert!(joined, "⌜ before ━ is drawn as a joined corner");
+        // In text (⌜AB⌟): strokes on the cap line, not the middle.
+        let cap_top = (cell.baseline - cell.cap).round();
+        let x4 = 4.0 * cell.w;
+        assert!(
+            solids
+                .iter()
+                .any(|q| q.rect[0] >= x4 && q.rect[0] < x4 + cell.w && q.rect[1] == cap_top)
+        );
+    }
+
     /// A bordered pane over the window background: no pane-coloured fill
     /// may reach outside the centre of its border lines.
     #[test]
@@ -462,7 +537,9 @@ mod tests {
         let pane = theme.color(Role::Pane);
         let pane_c = Color::Rgb(pane.0, pane.1, pane.2);
         let mut buf = Buffer::empty(Rect::new(0, 0, 7, 5));
-        let rows = [" ┌───┐ ", " │   │ ", " │   │ ", " └───┘ ", "       "];
+        // A focused pane: viewfinder corners, heavy lines and a title cell
+        // written over the top border.
+        let rows = [" ⌜━T━⌝ ", " ┃   ┃ ", " ┃   ┃ ", " ⌞━━━⌟ ", "       "];
         for (y, row) in rows.iter().enumerate() {
             for (x, ch) in row.chars().enumerate() {
                 let c = buf.cell_mut((x as u16, y as u16)).unwrap();

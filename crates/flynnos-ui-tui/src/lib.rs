@@ -317,10 +317,12 @@ fn render_panel(p: &PanelVm, theme: &Theme, buf: &mut Buffer) {
     if r.width < 4 || r.height < 3 {
         return;
     }
-    if p.focused && r.width >= 6 && r.height >= 4 {
-        // Viewfinder corners just inside the focused pane (Field Kit motif).
-        let st = style(theme, Role::Accent, Role::Pane);
-        let (l, rt, t, b) = (r.x + 1, r.right() - 2, r.y + 1, r.bottom() - 2);
+    if p.focused {
+        // Viewfinder corners on the focused pane (Field Kit motif): the
+        // heavy border's corners become ⌜ ⌝ ⌞ ⌟. PORTAL joins them to the
+        // border; a terminal shows the corner glyphs.
+        let st = style(theme, Role::LineFocus, Role::Pane);
+        let (l, rt, t, b) = (r.x, r.right() - 1, r.y, r.bottom() - 1);
         for (x, y, c) in [(l, t, '⌜'), (rt, t, '⌝'), (l, b, '⌞'), (rt, b, '⌟')] {
             if let Some(cell) = buf.cell_mut((x, y)) {
                 cell.set_char(c).set_style(st);

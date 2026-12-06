@@ -15,11 +15,51 @@ pub fn map(event: &KeyEvent, state: ModifiersState) -> Option<KeyPress> {
         alt: state.alt_key(),
     };
     let logical = if mods.cmd || mods.ctrl || mods.alt {
-        event.key_without_modifiers()
+        // That key drops shift too; put it back so ⌘⇧K is ⌘K (upper case)
+        // and ⌘+ is ⌘+ rather than ⌘=.
+        with_shift(event.key_without_modifiers(), state.shift_key())
     } else {
         event.logical_key.clone()
     };
     from_logical(&logical, mods, state.shift_key())
+}
+
+/// Applies shift to an unmodified key: letters go upper case, and the
+/// symbol row follows the US layout (the dev Macs' layout).
+pub fn with_shift(key: WKey, shift: bool) -> WKey {
+    let WKey::Character(s) = &key else {
+        return key;
+    };
+    let mut chars = s.chars();
+    let (Some(c), None, true) = (chars.next(), chars.next(), shift) else {
+        return key;
+    };
+    let shifted = match c {
+        'a'..='z' => c.to_ascii_uppercase(),
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        '`' => '~',
+        _ => return key,
+    };
+    WKey::Character(shifted.to_string().into())
 }
 
 pub fn from_logical(key: &WKey, mods: Mods, shift: bool) -> Option<KeyPress> {
@@ -77,6 +117,19 @@ mod tests {
         assert_eq!(
             from_logical(&WKey::Named(NamedKey::F1), Mods::NONE, false),
             None
+        );
+    }
+
+    #[test]
+    fn shift_survives_cmd_and_alt() {
+        let ch = |s: &str| WKey::Character(s.into());
+        assert_eq!(with_shift(ch("k"), true), ch("K"));
+        assert_eq!(with_shift(ch("="), true), ch("+"));
+        assert_eq!(with_shift(ch("/"), true), ch("?"));
+        assert_eq!(with_shift(ch("k"), false), ch("k"));
+        assert_eq!(
+            from_logical(&with_shift(ch("="), true), Mods::CMD, true),
+            Some(KeyPress::parse("cmd-+").unwrap())
         );
     }
 }

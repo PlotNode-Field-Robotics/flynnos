@@ -415,8 +415,8 @@ fn lens_registers_into_the_one_registry_and_leaves_no_trace() {
     m.install(Box::new(StubLens::default())).unwrap();
     assert_eq!(m.registry().len(), before + 1);
     assert_eq!(m.screens().len(), 1);
-    assert_eq!(m.registry().palette("ping")[0].keys, "space s");
-    keys(&mut m, "space s");
+    assert_eq!(m.palette("ping")[0].keys, "g p");
+    keys(&mut m, "g p");
     assert_eq!(m.view().toast.as_deref(), Some("stub: pong"));
     let ScreenVm::Main(vm) = m.view().screen else {
         panic!("main")
@@ -431,7 +431,7 @@ fn lens_registers_into_the_one_registry_and_leaves_no_trace() {
     m.uninstall("stub");
     assert_eq!(m.registry().len(), before);
     assert!(m.screens().is_empty());
-    assert_eq!(m.keymap().get(&KeySeq::parse("space s").unwrap()), None);
+    assert_eq!(m.keymap().get(&KeySeq::parse("g p").unwrap()), None);
 }
 
 #[test]
@@ -750,34 +750,177 @@ fn palette_lists_actions_of_the_active_scopes() {
     assert_eq!(sys.keys, "");
 }
 
+/// A lens that registers one action with one key in one scope.
+struct Probe {
+    id: &'static str,
+    scope: Scope,
+    key: &'static str,
+    over: bool,
+}
+
+impl Lens for Probe {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+    fn register(&self, r: &mut Registrar<'_>) -> Result<(), RegistryError> {
+        let a = Action::new(&format!("{}.x", self.id), "x").scope(self.scope.clone());
+        r.action(if self.over {
+            a.override_key(self.key)
+        } else {
+            a.key(self.key)
+        })
+    }
+}
+
+fn probe(
+    id: &'static str,
+    scope: Scope,
+    key: &'static str,
+    over: bool,
+) -> Result<(), RegistryError> {
+    let mut m = tickets_model();
+    let before = m.registry().len();
+    let r = m.install(Box::new(Probe {
+        id,
+        scope,
+        key,
+        over,
+    }));
+    if r.is_err() {
+        assert_eq!(
+            m.registry().len(),
+            before,
+            "a refused lens leaves nothing behind"
+        );
+    }
+    r
+}
+
 #[test]
 fn scoped_clashes_need_an_override() {
-    struct Bad(&'static str, Scope, &'static str);
-    impl Lens for Bad {
+    // `s` in the lens's own panel without an override: refused (global s).
+    assert!(matches!(
+        probe("logs", Scope::panel("logs"), "s", false),
+        Err(RegistryError::KeyTaken { .. })
+    ));
+    // With the override it is fine.
+    probe("logs", Scope::panel("logs"), "s", true).unwrap();
+    // A global K: refused (ui.gem has it). A global J: refused, the viewer
+    // uses J without an override.
+    assert!(probe("b2", Scope::Global, "K", false).is_err());
+    assert!(probe("b3", Scope::Global, "J", false).is_err());
+    // A free key in the lens's own panel is fine.
+    probe("logs", Scope::panel("logs"), "<", false).unwrap();
+}
+
+#[test]
+fn lenses_only_bind_in_scopes_they_own() {
+    // Another lens's panel, the core's screen, the core's palette overlay,
+    // another lens's overlay or screen: all refused.
+    for scope in [
+        Scope::panel("tickets"),
+        Scope::screen("main"),
+        Scope::overlay("palette"),
+        Scope::overlay("tickets.viewer"),
+        Scope::screen("tickets.list"),
+        Scope::overlay("logs."),
+    ] {
+        assert!(
+            matches!(
+                probe("logs", scope.clone(), "s", true),
+                Err(RegistryError::ScopeNotOwned { .. })
+            ),
+            "{scope}"
+        );
+    }
+    // Its own screen and overlay are fine.
+    probe("logs", Scope::screen("logs.feed"), "~", false).unwrap();
+    probe("logs", Scope::overlay("logs.detail"), "~", false).unwrap();
+}
+
+#[test]
+fn protected_keys_cannot_be_taken_by_any_lens() {
+    let own = [
+        Scope::Global,
+        Scope::panel("logs"),
+        Scope::screen("logs.feed"),
+        Scope::overlay("logs.detail"),
+    ];
+    for key in [
+        "space", "space p", "space q", "?", "cmd-k", ":", "cmd-q", "f",
+    ] {
+        for scope in &own {
+            for over in [false, true] {
+                assert!(
+                    matches!(
+                        probe("logs", scope.clone(), key, over),
+                        Err(RegistryError::ProtectedKey(_))
+                    ),
+                    "{key} in {scope} (override {over})"
+                );
+            }
+        }
+    }
+    // esc: only inside the lens's own overlay.
+    for scope in [Scope::panel("logs"), Scope::screen("logs.feed")] {
+        assert!(
+            matches!(
+                probe("logs", scope.clone(), "esc", true),
+                Err(RegistryError::ProtectedKey(_))
+            ),
+            "esc in {scope}"
+        );
+    }
+    probe("logs", Scope::overlay("logs.detail"), "esc", true).unwrap();
+}
+
+#[test]
+fn lens_overlays_stay_in_their_namespace_and_go_with_the_lens() {
+    struct Opener;
+    impl Lens for Opener {
         fn id(&self) -> &'static str {
-            self.0
+            "logs"
         }
         fn register(&self, r: &mut Registrar<'_>) -> Result<(), RegistryError> {
             r.action(
-                Action::new(&format!("{}.x", self.0), "x")
-                    .scope(self.1.clone())
-                    .key(self.2),
+                Action::new("logs.detail", "Detail")
+                    .scope(Scope::panel("logs"))
+                    .key("o"),
+            )?;
+            r.action(
+                Action::new("logs.rogue", "Rogue")
+                    .scope(Scope::panel("logs"))
+                    .key("p"),
             )
+        }
+        fn run(&mut self, a: &flynnos_ui_core::ActionId) -> LensOutcome {
+            if a.as_str() == "logs.detail" {
+                LensOutcome::OpenOverlay("logs.detail".into())
+            } else {
+                LensOutcome::OpenOverlay("palette".into())
+            }
         }
     }
     let mut m = tickets_model();
-    // `s` in a panel without override: refused (global s).
+    m.install(Box::new(Opener)).unwrap();
+    keys(&mut m, "l");
+    keys(&mut m, "p");
+    assert!(m.overlays().is_empty(), "a foreign overlay name is refused");
+    assert!(toast(&m).contains("may not open overlay"));
+    keys(&mut m, "o");
+    keys(&mut m, "o");
+    assert_eq!(m.overlays(), ["logs.detail"], "never pushed twice");
+    m.uninstall("logs");
     assert!(
-        m.install(Box::new(Bad("b1", Scope::panel("logs"), "s")))
-            .is_err()
+        m.overlays().is_empty(),
+        "uninstall closes the lens's overlays"
     );
-    // A global K: refused (ui.gem has it).
-    assert!(m.install(Box::new(Bad("b2", Scope::Global, "K"))).is_err());
-    // A global J: refused, the viewer uses J without an override.
-    assert!(m.install(Box::new(Bad("b3", Scope::Global, "J"))).is_err());
-    // A key in a sibling panel is fine.
-    m.install(Box::new(Bad("b4", Scope::panel("logs"), "<")))
-        .unwrap();
+    // Moving focus closes a lens overlay.
+    keys(&mut m, "t");
+    keys(&mut m, "o");
+    assert_eq!(m.overlays(), ["tickets.viewer"]);
+    keys(&mut m, "l");
+    assert!(m.overlays().is_empty());
 }
 
 /// Flynn's decision: `space` stays the leader everywhere, including in
@@ -803,21 +946,11 @@ fn space_is_the_leader_and_tickets_select_with_x_and_close_with_d() {
     keys(&mut m, "x");
     keys(&mut m, "D");
     assert!(m.view().toast.is_none());
-    // A lens cannot take `space` in a panel without an explicit override.
-    struct Grab;
-    impl Lens for Grab {
-        fn id(&self) -> &'static str {
-            "grab"
-        }
-        fn register(&self, r: &mut Registrar<'_>) -> Result<(), RegistryError> {
-            r.action(
-                Action::new("grab.space", "space")
-                    .scope(Scope::panel("logs"))
-                    .key("space"),
-            )
-        }
-    }
-    assert!(m.install(Box::new(Grab)).is_err());
+    // No lens can take `space`, even in its own panel with an override.
+    assert!(matches!(
+        probe("logs", Scope::panel("logs"), "space", true),
+        Err(RegistryError::ProtectedKey(_))
+    ));
 }
 
 #[test]

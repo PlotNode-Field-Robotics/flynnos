@@ -533,9 +533,14 @@ impl Model {
     /// Moves focus. Zoom follows focus: when a pane is zoomed, the newly
     /// focused pane is shown zoomed instead (one rule for every way of
     /// moving focus: panel keys, hints, ctrl-w, tab).
+    /// Lens overlays belong to the pane that opened them, so moving focus
+    /// to another pane closes them.
     fn set_focus(&mut self, p: PanelId) {
         if self.zoomed.is_some() {
             self.zoomed = Some(p);
+        }
+        if p != self.focus {
+            self.overlays.clear();
         }
         self.focus = p;
     }
@@ -563,12 +568,17 @@ impl Model {
         }
     }
 
-    fn apply_lens(&mut self, outcome: LensOutcome) {
+    fn apply_lens(&mut self, lens: &str, outcome: LensOutcome) {
         match outcome {
             LensOutcome::Message(m) => self.say(m),
             LensOutcome::OpenOverlay(o) => {
-                self.pending.clear();
-                self.overlays.push(o);
+                let own = format!("{lens}.");
+                if !o.starts_with(&own) || o.len() == own.len() {
+                    self.say(format!("lens {lens} may not open overlay {o:?}"));
+                } else if !self.overlays.contains(&o) {
+                    self.pending.clear();
+                    self.overlays.push(o);
+                }
             }
             LensOutcome::CloseOverlay => {
                 self.overlays.pop();
@@ -650,7 +660,7 @@ impl Model {
                     .find(|l| l.id() == owner)
                     .map(|l| l.run(id));
                 match outcome {
-                    Some(o) => self.apply_lens(o),
+                    Some(o) => self.apply_lens(&owner, o),
                     None => self.say(format!("no action {id}")),
                 }
             }
@@ -675,8 +685,9 @@ impl Model {
         if area.width >= WIDE_MIN_COLS - 2 && area.height >= 12 {
             return self.layout.resolve(area);
         }
-        // Narrow: stack the panels while each still gets a title and a row.
-        if area.height >= 12 {
+        // Narrow: stack the panels while each still gets a title and a row
+        // (four panels of three rows plus three one-cell gaps).
+        if area.height >= 15 {
             return Layout::stacked().resolve(area);
         }
         vec![(self.focus, area)]

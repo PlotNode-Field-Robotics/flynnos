@@ -150,11 +150,12 @@ impl Layout {
         }
     }
 
-    /// The main view's narrow form: the four panels stacked, Claude first.
+    /// The main view's narrow form: the four panels stacked, Claude first,
+    /// with the same one-cell gaps.
     pub fn stacked() -> Layout {
         Layout::Split {
             dir: Dir::Column,
-            gap: 0,
+            gap: 1,
             children: [
                 PanelId::CLAUDE,
                 PanelId::TICKETS,

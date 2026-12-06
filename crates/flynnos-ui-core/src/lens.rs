@@ -2,7 +2,8 @@
 //! into the one registry and fills panels with view-model bodies. Leaving a
 //! lens out leaves no trace.
 
-use crate::actions::{Action, ActionId, Registry, RegistryError};
+use crate::actions::{Action, ActionId, Registry, RegistryError, Scope};
+use crate::keys::{Key, KeyPress, KeySeq, Mods};
 use crate::layout::PanelId;
 use crate::view::Body;
 
@@ -46,6 +47,26 @@ pub trait Lens {
     }
 }
 
+/// Keys no lens may ever bind, in any scope: the leader (`space` and every
+/// sequence under it), `?` (keys), `⌘K` and `:` (palette), `⌘Q` (quit) and
+/// `f` (hints). They must work the same everywhere.
+pub fn protected_key(seq: &KeySeq) -> bool {
+    let Some(first) = seq.keys().first() else {
+        return false;
+    };
+    let single = seq.keys().len() == 1;
+    *first == KeyPress::ch(' ')
+        || (single
+            && [
+                KeyPress::ch('?'),
+                KeyPress::ch(':'),
+                KeyPress::ch('f'),
+                KeyPress::with(Key::Char('k'), Mods::CMD),
+                KeyPress::with(Key::Char('q'), Mods::CMD),
+            ]
+            .contains(first))
+}
+
 /// Handed to [`Lens::register`]: it keeps the lens inside its namespace.
 pub struct Registrar<'a> {
     lens: &'static str,
@@ -66,13 +87,39 @@ impl<'a> Registrar<'a> {
         }
     }
 
-    /// Registers an action; its id must be `<lens>.<name>`.
+    /// Registers an action. Its id must be `<lens>.<name>`; its scope must
+    /// be global or one the lens owns (a `<lens>.*` screen or overlay, or
+    /// the panel named like the lens); and it may not use a protected key
+    /// (see [`protected_key`]). `esc` may be overridden only inside the
+    /// lens's own overlays.
     pub fn action(&mut self, action: Action) -> Result<(), RegistryError> {
-        if action.id.owner() != self.lens || !action.id.as_str().contains('.') {
+        let lens = self.lens;
+        if action.id.owner() != lens || !action.id.as_str().contains('.') {
             return Err(RegistryError::WrongNamespace {
-                lens: self.lens.to_string(),
+                lens: lens.to_string(),
                 id: action.id,
             });
+        }
+        let own = format!("{lens}.");
+        let owned = match &action.scope {
+            Scope::Global => true,
+            Scope::Screen(s) | Scope::Overlay(s) => s.starts_with(&own) && s.len() > own.len(),
+            Scope::Panel(p) => p == lens,
+        };
+        if !owned {
+            return Err(RegistryError::ScopeNotOwned {
+                lens: lens.to_string(),
+                scope: action.scope,
+            });
+        }
+        for seq in &action.keys {
+            if protected_key(seq) {
+                return Err(RegistryError::ProtectedKey(seq.clone()));
+            }
+        }
+        let esc = KeySeq(vec![KeyPress::plain(Key::Esc)]);
+        if action.overrides.contains(&esc) && !matches!(action.scope, Scope::Overlay(_)) {
+            return Err(RegistryError::ProtectedKey(esc));
         }
         self.registry.register(action)
     }
@@ -103,7 +150,7 @@ impl Lens for StubLens {
         r.screen("hello", "Stub screen");
         r.action(
             Action::new("stub.ping", "Ping the stub lens")
-                .key("space s")
+                .key("g p")
                 .gem("stub/1/ping"),
         )
     }

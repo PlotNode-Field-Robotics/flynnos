@@ -236,6 +236,14 @@ pub enum RegistryError {
     BadLensId(String),
     /// A lens with this id is already installed.
     DuplicateLens(String),
+    /// A lens used a scope it does not own (another lens's, or the core's).
+    ScopeNotOwned {
+        lens: String,
+        scope: Scope,
+    },
+    /// A key that no lens may bind (the leader, `?`, `⌘K`, `:`, `⌘Q`, `f`;
+    /// `esc` outside the lens's own overlays).
+    ProtectedKey(KeySeq),
 }
 
 impl fmt::Display for RegistryError {
@@ -261,6 +269,10 @@ impl fmt::Display for RegistryError {
                 "lens id {id:?} is not allowed (empty, has a dot, or reserved)"
             ),
             RegistryError::DuplicateLens(id) => write!(f, "lens {id} is already installed"),
+            RegistryError::ScopeNotOwned { lens, scope } => {
+                write!(f, "lens {lens} may not bind keys in {scope}")
+            }
+            RegistryError::ProtectedKey(k) => write!(f, "{k} is reserved for the core"),
         }
     }
 }
