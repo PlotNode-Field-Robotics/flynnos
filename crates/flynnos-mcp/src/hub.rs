@@ -545,6 +545,7 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
     // held for long with no answer belongs to a process that does not share
     // the ledger (or GRID still starting).
     let mut busy: Option<Instant> = None;
+    let mut busy_why: Option<String> = None;
     loop {
         // A hub this client started that has already exited: busy means
         // another process holds the lock; a stop or an idle exit is a reason
@@ -559,6 +560,9 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
             match st.and_then(|st| st.code()) {
                 Some(EXIT_BUSY) => {
                     busy.get_or_insert_with(Instant::now);
+                    // read now: this hub's words are complete, and a later
+                    // start may have begun a new section of the log
+                    busy_why = hub_log_tail(&opts.ledger).or(busy_why);
                 }
                 None | Some(0) => {}
                 Some(code) => {
@@ -584,9 +588,13 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
         let held = busy.is_some_and(|t| t.elapsed() >= BUSY_PATIENCE);
         if held || Instant::now() >= deadline {
             let base = format!("no ledger service answered on {}", sock.display());
-            let said = hub_log_tail(&opts.ledger)
-                .map(|w| format!(" (the service said: {w})"))
-                .unwrap_or_default();
+            let said = if busy.is_some() {
+                busy_why.clone()
+            } else {
+                hub_log_tail(&opts.ledger)
+            }
+            .map(|w| format!(" (the service said: {w})"))
+            .unwrap_or_default();
             return Err(if busy.is_some() {
                 format!(
                     "{base}; the ledger is locked by a process that does not share it (another flynnos-mcp with --http, an older flynnos-mcp, or a flynnosd without the MCP socket){said}; stop it and try again"
