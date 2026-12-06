@@ -1,0 +1,30 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                      Flynn
+
+ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
+ ┃ TICKETS                                                                [t] ┃
+ ┃                                                                            ┃
+ ┃ / filter: open · sort: -urgency                                         14 ┃
+ ┃ [state: open ×] [sort ▾ -urgency] [group ▾ none]                           ┃
+ ┃                                                                            ┃
+ ┃   ID      SUBJECT                                       STATUS     DUE     ┃
+ ┃ ▌▲ FT-88   Solar charger firmware 1.4                    doing      -1d    ┃
+ ┃  ▲ FT-103  Kia oil change                                todo       -2d    ┃
+ ┃  ◆ FT-70   Solar upgrade                                 active     —      ┃
+ ┃  · FT-55   Truck registration                            todo       dec 14 ┃
+ ┃  · FT-62   Water filter swap                             todo       thu    ┃
+ ┃  · FT-74   Replace Ring cam battery                      todo       tue    ┃
+ ┃  · FT-91   Generator run test                            scheduled  today  ┃
+ ┃  ? FT-97   Approve: freezer import                       asked      today  ┃
+ ┃  ? FT-99   Which LoRa antenna?                           asked      —      ┃
+ ┃  $ FT-58   Buy freezer thermometer                       wanted     —      ┃
+ ┃  · FT-81   Gate opener replacement                       todo       —      ┃
+ ┃  ✦ FT-109  Idea: rain gauge on the mesh                  new        —      ┃
+ ┃  ■ FT-77   LoRa antenna (ordered)                        ordered    —      ┃
+ ┃  ■ FT-90   Battery bank capacity test                    todo       —      ┃
+ ┃                                                                            ┃
+ ┃                                                                            ┃
+ ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats $ purchase ✦ idea ┃
+ ┃ · j/k move · enter open                                                    ┃
+ ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
+
+ NORMAL  main › tickets   enter open   / filter   s sort         ? keys    14pt

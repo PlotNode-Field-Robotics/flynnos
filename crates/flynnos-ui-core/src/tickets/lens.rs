@@ -1,0 +1,290 @@
+//! The tickets lens: registers the view's actions (every key, in the one
+//! registry) and routes them to the state.
+
+use super::backend::TicketsBackend;
+use super::state::{
+    Modal, OV_CLOSE, OV_COMMENT, OV_EDIT, OV_FIELDS, OV_FILTER, OV_NEW, OV_PICK, OV_PREVIEW, State,
+};
+use crate::actions::{Action, ActionId, RegistryError, Scope};
+use crate::keys::KeyPress;
+use crate::layout::PanelId;
+use crate::lens::{Lens, LensOutcome, Registrar};
+use crate::view::Body;
+
+/// The tickets view as a lens. It fills the main view's Tickets panel and
+/// opens its dialogs as overlays.
+pub struct TicketsLens {
+    pub(super) s: State,
+}
+
+impl TicketsLens {
+    /// A lens over a service. It loads the list at once.
+    pub fn new(backend: Box<dyn TicketsBackend>) -> Self {
+        TicketsLens {
+            s: State::new(backend),
+        }
+    }
+}
+
+fn panel(id: &str, title: &str) -> Action {
+    Action::new(id, title).scope(Scope::panel("tickets"))
+}
+
+fn overlay(id: &str, title: &str, ov: &str) -> Action {
+    Action::new(id, title).scope(Scope::overlay(ov))
+}
+
+fn gem(a: Action) -> Action {
+    let g = format!("tickets/1/{}", a.id);
+    a.gem(&g)
+}
+
+impl Lens for TicketsLens {
+    fn id(&self) -> &'static str {
+        "tickets"
+    }
+
+    fn register(&self, r: &mut Registrar<'_>) -> Result<(), RegistryError> {
+        r.screen("list", "Tickets · list");
+        let acts: Vec<Action> = vec![
+            // The list (panel scope: the Tickets panel has focus).
+            panel("tickets.down", "Next ticket").key("j").key("down"),
+            panel("tickets.up", "Previous ticket").key("k").key("up"),
+            panel("tickets.top", "First ticket").key("g g"),
+            panel("tickets.bottom", "Last ticket").key("G"),
+            panel("tickets.open", "Open the ticket (narrow: show it full)")
+                .key("enter")
+                .footer("open"),
+            panel(
+                "tickets.filter",
+                "Filter: field:value, words, sort:, group:",
+            )
+            .key("/")
+            .footer("filter"),
+            panel("tickets.sort", "Sort by the next column")
+                .override_key("s")
+                .footer("sort"),
+            panel("tickets.sort.reverse", "Reverse the sort").key("r"),
+            panel("tickets.group", "Group by the next column").key("b"),
+            panel("tickets.state", "Show open, closed or any").key("S"),
+            panel("tickets.kind", "Filter by the next kind").key("F"),
+            panel("tickets.filter.clear", "Clear every filter").key("C"),
+            panel("tickets.new", "New ticket (kind first)")
+                .key("n")
+                .footer("new"),
+            panel("tickets.edit", "Edit a field of the ticket")
+                .key("e")
+                .footer("edit"),
+            panel("tickets.comment", "Comment on the ticket").key("c"),
+            panel("tickets.link", "Link the ticket to another").key("L"),
+            panel("tickets.attach", "Attach a file (needs the viewer)").key("a"),
+            panel(
+                "tickets.attachment.open",
+                "Open an attachment in the viewer",
+            )
+            .key("o"),
+            panel("tickets.close", "Close the ticket (previews)").key("D"),
+            panel("tickets.reopen", "Reopen a closed ticket").key("O"),
+            panel("tickets.release", "Release Claude's claim (owner)").key("R"),
+            panel("tickets.undo", "Undo the last change (15 min)").key("u"),
+            panel("tickets.refresh", "Reload the list").key("ctrl-r"),
+            // Dialogs.
+            overlay("tickets.filter.apply", "Apply the filter", OV_FILTER).key("enter"),
+            overlay("tickets.comment.send", "Send the comment", OV_COMMENT).key("enter"),
+            overlay("tickets.fields.next", "Next field", OV_FIELDS)
+                .key("j")
+                .key("down"),
+            overlay("tickets.fields.prev", "Previous field", OV_FIELDS)
+                .key("k")
+                .key("up"),
+            overlay("tickets.fields.go", "Edit this field", OV_FIELDS).key("enter"),
+            overlay("tickets.edit.next", "Next choice", OV_EDIT)
+                .key("j")
+                .key("down"),
+            overlay("tickets.edit.prev", "Previous choice", OV_EDIT)
+                .key("k")
+                .key("up"),
+            overlay("tickets.edit.save", "Save the field", OV_EDIT)
+                .key("enter")
+                .key("ctrl-s"),
+            overlay("tickets.edit.toggle", "Toggle the checklist row", OV_EDIT).key("x"),
+            overlay("tickets.edit.add", "Add a checklist row", OV_EDIT).key("a"),
+            overlay("tickets.edit.delete", "Delete the checklist row", OV_EDIT).key("d"),
+            overlay("tickets.edit.clear", "Clear the field", OV_EDIT).key("ctrl-d"),
+            overlay(
+                "tickets.preview.apply",
+                "Apply the previewed change",
+                OV_PREVIEW,
+            )
+            .key("enter"),
+            overlay("tickets.new.next", "Next kind", OV_NEW)
+                .key("j")
+                .key("down"),
+            overlay("tickets.new.prev", "Previous kind", OV_NEW)
+                .key("k")
+                .key("up"),
+            overlay("tickets.new.go", "Choose / next field / create", OV_NEW).key("enter"),
+            overlay("tickets.pick.next", "Next match", OV_PICK)
+                .key("down")
+                .key("ctrl-n"),
+            overlay("tickets.pick.prev", "Previous match", OV_PICK)
+                .key("up")
+                .key("ctrl-p"),
+            overlay("tickets.pick.type", "Next link type", OV_PICK).key("ctrl-t"),
+            overlay("tickets.pick.choose", "Pick this one", OV_PICK).key("enter"),
+            overlay("tickets.close.next", "Next resolution", OV_CLOSE)
+                .key("j")
+                .key("down"),
+            overlay("tickets.close.prev", "Previous resolution", OV_CLOSE)
+                .key("k")
+                .key("up"),
+            overlay("tickets.close.go", "Close with this resolution", OV_CLOSE).key("enter"),
+        ];
+        for mut a in acts {
+            // A dialog's keys win over the panel's while it is open.
+            if matches!(a.scope, Scope::Overlay(_)) {
+                a.overrides = a.keys.iter().cloned().collect();
+                let id = a.id.as_str();
+                let label = ["apply", "send", "save", "go", "choose"]
+                    .into_iter()
+                    .find(|w| id.ends_with(&format!(".{w}")));
+                if let Some(w) = label {
+                    a.footer = Some(if w == "go" { "ok" } else { w }.to_string());
+                }
+            }
+            r.action(gem(a))?;
+        }
+        Ok(())
+    }
+
+    fn panel_body(&self, panel: PanelId) -> Option<Body> {
+        (panel == PanelId::TICKETS).then(|| Body::Tickets(Box::new(self.s.vm())))
+    }
+
+    fn overlay_body(&self, overlay: &str) -> Option<Body> {
+        let _ = overlay;
+        self.s.modal_vm().map(|m| Body::Modal(Box::new(m)))
+    }
+
+    fn overlay_closed(&mut self, _overlay: &str) {
+        self.s.modal = Modal::None;
+    }
+
+    fn tick(&mut self, elapsed_ms: u64) {
+        self.s.tick(elapsed_ms);
+    }
+
+    fn wants_text(&self, overlay: &str) -> bool {
+        match overlay {
+            OV_FILTER | OV_COMMENT | OV_PICK => matches!(
+                (&self.s.modal, overlay),
+                (Modal::Filter { .. }, OV_FILTER)
+                    | (Modal::Comment { .. }, OV_COMMENT)
+                    | (Modal::Pick(_), OV_PICK)
+            ),
+            OV_EDIT => self.s.edit_wants_text(),
+            OV_NEW => self.s.new_wants_text(),
+            _ => false,
+        }
+    }
+
+    fn text_key(&mut self, overlay: &str, key: KeyPress) -> Option<LensOutcome> {
+        use super::state::type_into;
+        match (&mut self.s.modal, overlay) {
+            (Modal::Filter { input, error }, OV_FILTER) => {
+                type_into(input, key, false).then(|| {
+                    *error = None;
+                    LensOutcome::None
+                })
+            }
+            (Modal::Comment { input, error, .. }, OV_COMMENT) => {
+                type_into(input, key, false).then(|| {
+                    *error = None;
+                    LensOutcome::None
+                })
+            }
+            (Modal::Edit(_), OV_EDIT) => self.s.edit_text_key(key),
+            (Modal::New(_), OV_NEW) => self.s.new_text_key(key),
+            (Modal::Pick(_), OV_PICK) => self.s.pick_text_key(key),
+            _ => None,
+        }
+    }
+
+    fn run(&mut self, action: &ActionId) -> LensOutcome {
+        let s = &mut self.s;
+        match action.as_str() {
+            "tickets.down" => s.move_sel(1),
+            "tickets.up" => s.move_sel(-1),
+            "tickets.top" => s.go_to(0),
+            "tickets.bottom" => s.go_to(usize::MAX),
+            "tickets.open" => s.detail_open = !s.detail_open,
+            "tickets.filter" => return s.open_filter(),
+            "tickets.sort" => s.cycle_sort(),
+            "tickets.sort.reverse" => s.reverse_sort(),
+            "tickets.group" => s.cycle_group(),
+            "tickets.state" => s.cycle_state(),
+            "tickets.kind" => s.cycle_kind(),
+            "tickets.filter.clear" => s.clear_filters(),
+            "tickets.new" => return s.open_new(),
+            "tickets.edit" => return s.open_fields(),
+            "tickets.comment" => return s.open_comment(),
+            "tickets.link" => return s.open_link_picker(),
+            "tickets.attach" => {
+                return LensOutcome::Message(
+                    "attaching files arrives with the shared viewer (F-024)".into(),
+                );
+            }
+            "tickets.attachment.open" => {
+                return LensOutcome::Message(
+                    "attachments open in the shared viewer (F-024), which is designed next".into(),
+                );
+            }
+            "tickets.close" => return s.open_close(),
+            "tickets.reopen" => return s.reopen(),
+            "tickets.release" => return s.release(),
+            "tickets.undo" => return s.undo(),
+            "tickets.refresh" => s.reload(None),
+            "tickets.filter.apply" => return s.apply_filter(),
+            "tickets.comment.send" => return s.send_comment(),
+            "tickets.fields.next" => {
+                if let Modal::Fields { sel } = &mut s.modal {
+                    let n = s
+                        .ticket
+                        .as_ref()
+                        .map_or(0, |t| super::data::editable_fields(&t.row.kind).len());
+                    *sel = (*sel + 1) % n.max(1);
+                }
+            }
+            "tickets.fields.prev" => {
+                if let Modal::Fields { sel } = &mut s.modal {
+                    let n = s
+                        .ticket
+                        .as_ref()
+                        .map_or(0, |t| super::data::editable_fields(&t.row.kind).len());
+                    *sel = (*sel + n.max(1) - 1) % n.max(1);
+                }
+            }
+            "tickets.fields.go" => return s.fields_go(),
+            "tickets.edit.next" => s.edit_move(1),
+            "tickets.edit.prev" => s.edit_move(-1),
+            "tickets.edit.save" => return s.edit_save(),
+            "tickets.edit.toggle" => s.edit_toggle(),
+            "tickets.edit.add" => s.edit_add(),
+            "tickets.edit.delete" => s.edit_delete(),
+            "tickets.edit.clear" => return s.edit_clear(),
+            "tickets.preview.apply" => return s.preview_apply(),
+            "tickets.new.next" => s.new_move(1),
+            "tickets.new.prev" => s.new_move(-1),
+            "tickets.new.go" => return s.new_go(),
+            "tickets.pick.next" => s.pick_move(1),
+            "tickets.pick.prev" => s.pick_move(-1),
+            "tickets.pick.type" => s.pick_type(),
+            "tickets.pick.choose" => return s.pick_choose(),
+            "tickets.close.next" => s.close_move(1),
+            "tickets.close.prev" => s.close_move(-1),
+            "tickets.close.go" => return s.close_go(),
+            _ => {}
+        }
+        LensOutcome::None
+    }
+}

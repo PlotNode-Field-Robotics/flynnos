@@ -1,0 +1,1516 @@
+//! The tickets view's state and what its actions do. Every write is a list
+//! of [`Op`]s sent through `plan` and then `apply` (spec §11): a plan with
+//! no knock-on applies at once and can be undone (`u`); one with knock-ons
+//! is shown first.
+
+use super::backend::{
+    Cmp, Op, PickItem, PickKind, Plan, Query, Result, SortKey, StateFilter, Term, TicketsBackend,
+};
+use super::data::{
+    CheckItem, FieldDef, FieldType, Group, KINDS, RESOLUTIONS, Row, Ticket, Value, editable_fields,
+    kind_info, parse_money_input, parse_when_input,
+};
+use crate::keys::{Key, KeyPress};
+use crate::lens::LensOutcome;
+
+pub(super) const OV_FILTER: &str = "tickets.filter";
+pub(super) const OV_COMMENT: &str = "tickets.comment";
+pub(super) const OV_FIELDS: &str = "tickets.fields";
+pub(super) const OV_EDIT: &str = "tickets.edit";
+pub(super) const OV_PREVIEW: &str = "tickets.preview";
+pub(super) const OV_NEW: &str = "tickets.new";
+pub(super) const OV_PICK: &str = "tickets.pick";
+pub(super) const OV_CLOSE: &str = "tickets.close";
+
+/// How often the list reloads on its own.
+const POLL_MS: u64 = 5000;
+
+/// Columns a filter or sort may name (stored and computed).
+pub const FILTER_FIELDS: &[&str] = &[
+    "id",
+    "subject",
+    "kind",
+    "status",
+    "group",
+    "lane",
+    "category",
+    "priority",
+    "tags",
+    "due",
+    "start",
+    "planned",
+    "holder",
+    "overdue",
+    "ready",
+    "blocked",
+    "urgency",
+    "waiting_on",
+    "resolution",
+    "body",
+];
+
+/// The link types the picker offers: label, wire type, true when the new
+/// link points at the open ticket (`blocked by`).
+pub(super) const LINK_TYPES: &[(&str, &str, bool)] = &[
+    ("blocks", "blocks", false),
+    ("blocked by", "blocks", true),
+    ("relates to", "relates", false),
+    ("duplicates", "duplicates", false),
+    ("sparked", "sparked", false),
+];
+
+/// The waiting reasons the editor offers (spec §4.1).
+const WAITING: &[&str] = &[
+    "(none)",
+    "owner",
+    "part",
+    "weather",
+    "agent:claude",
+    "other…",
+];
+
+pub(super) enum Editor {
+    Choose {
+        items: Vec<String>,
+        sel: usize,
+    },
+    Line {
+        text: String,
+    },
+    Multi {
+        text: String,
+    },
+    Check {
+        items: Vec<CheckItem>,
+        sel: usize,
+        adding: Option<String>,
+    },
+}
+
+pub(super) struct FieldEdit {
+    pub id: String,
+    pub version: u32,
+    pub kind: String,
+    pub def: FieldDef,
+    pub editor: Editor,
+    /// Fields already chosen in this edit (a waiting status brings its
+    /// `waiting_on`).
+    pub pending: Vec<(String, Value)>,
+    pub error: Option<String>,
+}
+
+pub(super) enum NewStep {
+    Kind {
+        sel: usize,
+    },
+    /// Typing the required field `idx` (0 is the subject).
+    Field {
+        idx: usize,
+        text: String,
+    },
+}
+
+pub(super) struct NewState {
+    pub step: NewStep,
+    pub kind: String,
+    pub values: Vec<(String, Value)>,
+    pub error: Option<String>,
+}
+
+pub(super) enum PickFor {
+    Link { id: String },
+    Field { edit: Box<FieldEdit> },
+    New { state: Box<NewState> },
+}
+
+pub(super) struct PickState {
+    pub purpose: PickFor,
+    pub kind: PickKind,
+    pub query: String,
+    pub items: Vec<PickItem>,
+    pub sel: usize,
+    pub link_ty: usize,
+    pub error: Option<String>,
+}
+
+pub(super) struct CloseState {
+    pub id: String,
+    pub version: u32,
+    /// (resolution, status it lands on).
+    pub options: Vec<(String, String)>,
+    pub sel: usize,
+    pub note: Option<String>,
+}
+
+pub(super) enum Modal {
+    None,
+    Filter {
+        input: String,
+        error: Option<String>,
+    },
+    Comment {
+        id: String,
+        input: String,
+        error: Option<String>,
+    },
+    Fields {
+        sel: usize,
+    },
+    Edit(Box<FieldEdit>),
+    Preview {
+        plan: Plan,
+        title: String,
+    },
+    New(Box<NewState>),
+    Pick(Box<PickState>),
+    Close(CloseState),
+}
+
+/// What the view last did, for its status line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Last {
+    None,
+    Done(String),
+    Failed(String),
+}
+
+/// The lens's state. See [`super::TicketsLens`].
+pub struct State {
+    pub(super) backend: Box<dyn TicketsBackend>,
+    pub(super) today: String,
+    pub(super) query: Query,
+    pub(super) filter_text: String,
+    pub(super) rows: Vec<Row>,
+    pub(super) selected: usize,
+    pub(super) ticket: Option<Ticket>,
+    pub(super) detail_open: bool,
+    pub(super) modal: Modal,
+    pub(super) last: Last,
+    pub(super) receipt: Option<String>,
+    pub(super) categories: Vec<String>,
+    pub(super) polled_at: u64,
+}
+
+/// Parses `kind:build tag:solar due:<2026-12-10 sort:-due group:lane words`.
+/// Returns the query with the terms applied, or why it failed.
+pub fn parse_filter(text: &str, base: &Query) -> std::result::Result<Query, String> {
+    let mut q = Query {
+        terms: Vec::new(),
+        text: String::new(),
+        ..base.clone()
+    };
+    let mut words: Vec<&str> = Vec::new();
+    for tok in text.split_whitespace() {
+        let Some((field, value)) = tok.split_once(':') else {
+            words.push(tok);
+            continue;
+        };
+        if value.is_empty() {
+            return Err(format!("{field}: needs a value"));
+        }
+        match field {
+            "state" => {
+                q.state = match value {
+                    "open" => StateFilter::Open,
+                    "closed" => StateFilter::Closed,
+                    "any" => StateFilter::Any,
+                    _ => return Err("state is open, closed or any".into()),
+                }
+            }
+            "sort" => {
+                let (desc, f) = match value.strip_prefix('-') {
+                    Some(f) => (true, f),
+                    None => (false, value),
+                };
+                if !FILTER_FIELDS.contains(&f) {
+                    return Err(format!("no field {f} to sort by"));
+                }
+                q.order = vec![SortKey {
+                    field: f.to_string(),
+                    desc,
+                }];
+            }
+            "group" => {
+                if value == "none" {
+                    q.group_by = None;
+                } else if FILTER_FIELDS.contains(&value) {
+                    q.group_by = Some(value.to_string());
+                } else {
+                    return Err(format!("no field {value} to group by"));
+                }
+            }
+            f => {
+                if !FILTER_FIELDS.contains(&f) && !is_kind_field(f) {
+                    return Err(format!("no field {f}"));
+                }
+                let (cmp, v) = match value.as_bytes()[0] {
+                    b'<' => (Cmp::Lt, &value[1..]),
+                    b'>' => (Cmp::Gt, &value[1..]),
+                    b'!' => (Cmp::Not, &value[1..]),
+                    b'~' => (Cmp::Has, &value[1..]),
+                    _ => (Cmp::Eq, value),
+                };
+                if v.is_empty() {
+                    return Err(format!("{f}: needs a value"));
+                }
+                q.terms.push(Term {
+                    field: f.to_string(),
+                    cmp,
+                    value: v.to_string(),
+                });
+            }
+        }
+    }
+    q.text = words.join(" ");
+    Ok(q)
+}
+
+fn is_kind_field(name: &str) -> bool {
+    KINDS
+        .iter()
+        .any(|k| k.fields.iter().any(|f| f.name == name))
+}
+
+/// The filter line back as text.
+pub fn filter_to_text(q: &Query) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for t in &q.terms {
+        let op = match t.cmp {
+            Cmp::Eq => "",
+            Cmp::Not => "!",
+            Cmp::Lt => "<",
+            Cmp::Gt => ">",
+            Cmp::Has => "~",
+        };
+        parts.push(format!("{}:{op}{}", t.field, t.value));
+    }
+    if !q.text.is_empty() {
+        parts.push(q.text.clone());
+    }
+    parts.join(" ")
+}
+
+pub(super) fn type_into(buf: &mut String, key: KeyPress, multiline: bool) -> bool {
+    if !key.mods.is_empty() {
+        return false;
+    }
+    match key.key {
+        Key::Char(c) => {
+            buf.push(c);
+            true
+        }
+        Key::Backspace => {
+            buf.pop();
+            true
+        }
+        Key::Enter if multiline => {
+            buf.push('\n');
+            true
+        }
+        _ => false,
+    }
+}
+
+fn msg(s: impl Into<String>) -> LensOutcome {
+    LensOutcome::Message(s.into())
+}
+
+fn close() -> LensOutcome {
+    LensOutcome::CloseOverlay
+}
+
+fn open(name: &str) -> LensOutcome {
+    LensOutcome::OpenOverlay(name.to_string())
+}
+
+fn seq(v: Vec<LensOutcome>) -> LensOutcome {
+    LensOutcome::Sequence(v)
+}
+
+fn step(i: usize, len: usize, delta: i32) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    ((i as i64 + i64::from(delta)).rem_euclid(len as i64)) as usize
+}
+
+impl State {
+    pub(super) fn new(mut backend: Box<dyn TicketsBackend>) -> Self {
+        let today = backend.today();
+        let categories = backend.categories().unwrap_or_default();
+        let mut s = State {
+            backend,
+            today,
+            query: Query::default(),
+            filter_text: String::new(),
+            rows: Vec::new(),
+            selected: 0,
+            ticket: None,
+            detail_open: false,
+            modal: Modal::None,
+            last: Last::None,
+            receipt: None,
+            categories,
+            polled_at: 0,
+        };
+        s.reload(None);
+        s
+    }
+
+    pub(super) fn current_id(&self) -> Option<&str> {
+        self.rows.get(self.selected).map(|r| r.id.as_str())
+    }
+
+    /// Reloads the list (and the open ticket), keeping the selection on
+    /// `keep` (or the current ticket) when it is still listed.
+    pub(super) fn reload(&mut self, keep: Option<&str>) {
+        let want = keep
+            .map(String::from)
+            .or_else(|| self.current_id().map(String::from));
+        match self.backend.find(&self.query) {
+            Ok(rows) => {
+                self.rows = rows;
+                self.today = self.backend.today();
+            }
+            Err(e) => {
+                self.last = Last::Failed(e.to_string());
+                return;
+            }
+        }
+        self.selected = want
+            .and_then(|id| self.rows.iter().position(|r| r.id == id))
+            .unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
+        self.load_detail();
+    }
+
+    pub(super) fn load_detail(&mut self) {
+        self.ticket = match self.current_id().map(String::from) {
+            Some(id) => match self.backend.get(&id) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    self.last = Last::Failed(e.to_string());
+                    None
+                }
+            },
+            None => None,
+        };
+    }
+
+    pub(super) fn tick(&mut self, elapsed_ms: u64) {
+        if elapsed_ms >= self.polled_at + POLL_MS {
+            self.polled_at = elapsed_ms;
+            if matches!(self.modal, Modal::None) {
+                self.reload(None);
+            }
+        }
+    }
+
+    // ---- movement and filters --------------------------------------------
+
+    pub(super) fn move_sel(&mut self, delta: i64) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let max = self.rows.len() as i64 - 1;
+        self.selected = (self.selected as i64 + delta).clamp(0, max) as usize;
+        self.load_detail();
+    }
+
+    pub(super) fn go_to(&mut self, index: usize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        self.selected = index.min(self.rows.len() - 1);
+        self.load_detail();
+    }
+
+    pub(super) fn cycle_state(&mut self) {
+        self.query.state = self.query.state.next();
+        self.reload(None);
+    }
+
+    pub(super) fn cycle_sort(&mut self) {
+        let cols = [
+            "urgency", "due", "id", "status", "kind", "priority", "category", "updated",
+        ];
+        let cur = self.query.order.first().map(|k| k.field.as_str());
+        let i = cols
+            .iter()
+            .position(|c| Some(*c) == cur)
+            .map_or(0, |i| i + 1)
+            % cols.len();
+        let desc = cols[i] == "urgency";
+        self.query.order = vec![SortKey {
+            field: cols[i].into(),
+            desc,
+        }];
+        self.reload(None);
+    }
+
+    pub(super) fn reverse_sort(&mut self) {
+        if let Some(k) = self.query.order.first_mut() {
+            k.desc = !k.desc;
+        }
+        self.reload(None);
+    }
+
+    pub(super) fn cycle_group(&mut self) {
+        let cols = ["kind", "status", "category", "priority", "lane"];
+        self.query.group_by = match self.query.group_by.as_deref() {
+            None => Some(cols[0].to_string()),
+            Some(g) => cols
+                .iter()
+                .position(|c| *c == g)
+                .and_then(|i| cols.get(i + 1))
+                .map(|c| (*c).to_string()),
+        };
+        self.reload(None);
+    }
+
+    /// Cycles the kind filter: any, then each kind.
+    pub(super) fn cycle_kind(&mut self) {
+        let cur = self
+            .query
+            .terms
+            .iter()
+            .position(|t| t.field == "kind" && t.cmp == Cmp::Eq);
+        let next = match cur {
+            Some(i) => {
+                let name = self.query.terms.remove(i).value;
+                KINDS
+                    .iter()
+                    .position(|k| k.name == name)
+                    .and_then(|p| KINDS.get(p + 1))
+            }
+            None => KINDS.first(),
+        };
+        if let Some(k) = next {
+            self.query.terms.push(Term {
+                field: "kind".into(),
+                cmp: Cmp::Eq,
+                value: k.name.into(),
+            });
+        }
+        self.reload(None);
+    }
+
+    pub(super) fn clear_filters(&mut self) {
+        self.query = Query::default();
+        self.filter_text.clear();
+        self.reload(None);
+    }
+
+    pub(super) fn open_filter(&mut self) -> LensOutcome {
+        self.modal = Modal::Filter {
+            input: filter_to_text(&self.query),
+            error: None,
+        };
+        open(OV_FILTER)
+    }
+
+    pub(super) fn apply_filter(&mut self) -> LensOutcome {
+        let Modal::Filter { input, .. } = &self.modal else {
+            return LensOutcome::None;
+        };
+        let input = input.clone();
+        match parse_filter(&input, &self.query) {
+            Ok(q) => {
+                self.query = q;
+                self.filter_text = input;
+                self.modal = Modal::None;
+                self.reload(None);
+                close()
+            }
+            Err(e) => {
+                self.modal = Modal::Filter {
+                    input,
+                    error: Some(e),
+                };
+                LensOutcome::None
+            }
+        }
+    }
+
+    // ---- writes ------------------------------------------------------------
+
+    /// Plans, and applies at once when nothing needs a look.
+    pub(super) fn commit(&mut self, ops: Vec<Op>, title: &str) -> Committed {
+        let plan = match self.backend.plan(&ops) {
+            Ok(p) => p,
+            Err(e) => return Committed::Failed(e.to_string()),
+        };
+        if plan.needs_preview() {
+            return Committed::Preview(plan);
+        }
+        match self.finish(&plan) {
+            Ok(()) => Committed::Applied,
+            Err(e) => Committed::Failed(format!("{title}: {e}")),
+        }
+    }
+
+    /// Applies a plan and records the receipt.
+    pub(super) fn finish(&mut self, plan: &Plan) -> Result<()> {
+        let rc = self.backend.apply(&plan.plan_id)?;
+        let what = plan
+            .rows
+            .first()
+            .cloned()
+            .unwrap_or_else(|| rc.summary.clone());
+        let more = plan.rows.len().saturating_sub(1);
+        let text = if more > 0 {
+            format!("{what} (+{more}) · {} · u undo", rc.id)
+        } else {
+            format!("{what} · {} · u undo", rc.id)
+        };
+        self.last = Last::Done(text);
+        self.receipt = Some(rc.id.clone());
+        let keep = rc.created.first().filter(|c| c.starts_with("FT-")).cloned();
+        self.reload(keep.as_deref());
+        Ok(())
+    }
+
+    /// Runs a commit from a key (not from inside an editor): previews open
+    /// the preview dialog, failures show on the status line.
+    pub(super) fn commit_top(&mut self, ops: Vec<Op>, title: &str) -> LensOutcome {
+        match self.commit(ops, title) {
+            Committed::Applied => msg(self.status_text()),
+            Committed::Preview(plan) => {
+                self.modal = Modal::Preview {
+                    plan,
+                    title: title.to_string(),
+                };
+                open(OV_PREVIEW)
+            }
+            Committed::Failed(e) => {
+                self.last = Last::Failed(e.clone());
+                msg(e)
+            }
+        }
+    }
+
+    pub(super) fn status_text(&self) -> String {
+        match &self.last {
+            Last::Done(s) | Last::Failed(s) => s.clone(),
+            Last::None => String::new(),
+        }
+    }
+
+    pub(super) fn undo(&mut self) -> LensOutcome {
+        match self.receipt.clone() {
+            Some(rc) => self.commit_top(vec![Op::Undo { receipt: rc }], "undo"),
+            None => msg("nothing to undo"),
+        }
+    }
+
+    pub(super) fn preview_apply(&mut self) -> LensOutcome {
+        let Modal::Preview { plan, title } = std::mem::replace(&mut self.modal, Modal::None) else {
+            return LensOutcome::None;
+        };
+        match self.finish(&plan) {
+            Ok(()) => seq(vec![close(), msg(self.status_text())]),
+            Err(e) => {
+                let text = format!("{title}: {e}");
+                self.last = Last::Failed(text.clone());
+                seq(vec![close(), msg(text)])
+            }
+        }
+    }
+
+    pub(super) fn reopen(&mut self) -> LensOutcome {
+        let Some(t) = &self.ticket else {
+            return msg("no ticket");
+        };
+        if !t.row.group.finished() {
+            return msg(format!("{} is not closed", t.row.id));
+        }
+        let op = Op::Reopen {
+            id: t.row.id.clone(),
+            version: t.row.v,
+        };
+        self.commit_top(vec![op], "reopen")
+    }
+
+    pub(super) fn release(&mut self) -> LensOutcome {
+        let Some(t) = &self.ticket else {
+            return msg("no ticket");
+        };
+        let Some(h) = &t.holder else {
+            return msg(format!("{} has no claim", t.row.id));
+        };
+        let (id, agent) = (t.row.id.clone(), h.agent.clone());
+        match self
+            .backend
+            .release(&id, "released by the owner from the tickets view")
+        {
+            Ok(rc) => {
+                self.last = Last::Done(format!("released {agent}'s claim on {id} · {}", rc.id));
+                self.reload(None);
+                msg(self.status_text())
+            }
+            Err(e) => {
+                self.last = Last::Failed(e.to_string());
+                msg(e.to_string())
+            }
+        }
+    }
+
+    // ---- comment -----------------------------------------------------------
+
+    pub(super) fn open_comment(&mut self) -> LensOutcome {
+        let Some(id) = self.current_id().map(String::from) else {
+            return msg("no ticket");
+        };
+        self.modal = Modal::Comment {
+            id,
+            input: String::new(),
+            error: None,
+        };
+        open(OV_COMMENT)
+    }
+
+    pub(super) fn send_comment(&mut self) -> LensOutcome {
+        let Modal::Comment { id, input, .. } = &self.modal else {
+            return LensOutcome::None;
+        };
+        let (id, input) = (id.clone(), input.clone());
+        match self.backend.comment(&id, input.trim()) {
+            Ok(rc) => {
+                self.modal = Modal::None;
+                self.last = Last::Done(format!("comment added to {id} · {}", rc.id));
+                self.reload(None);
+                seq(vec![close(), msg(self.status_text())])
+            }
+            Err(e) => {
+                self.modal = Modal::Comment {
+                    id,
+                    input,
+                    error: Some(e.to_string()),
+                };
+                LensOutcome::None
+            }
+        }
+    }
+
+    // ---- field editing -----------------------------------------------------
+
+    pub(super) fn open_fields(&mut self) -> LensOutcome {
+        if self.ticket.is_none() {
+            return msg("no ticket");
+        }
+        self.modal = Modal::Fields { sel: 0 };
+        open(OV_FIELDS)
+    }
+
+    /// The editable fields of the open ticket, with why one is locked.
+    pub(super) fn field_list(&self) -> Vec<(FieldDef, Option<&'static str>)> {
+        let Some(t) = &self.ticket else {
+            return Vec::new();
+        };
+        editable_fields(&t.row.kind)
+            .into_iter()
+            .map(|d| {
+                let locked = if d.name == "answer" {
+                    Some("owner only (F-025)")
+                } else {
+                    None
+                };
+                (d, locked)
+            })
+            .collect()
+    }
+
+    pub(super) fn fields_go(&mut self) -> LensOutcome {
+        let Modal::Fields { sel } = self.modal else {
+            return LensOutcome::None;
+        };
+        let list = self.field_list();
+        let Some((def, locked)) = list.get(sel).copied() else {
+            return LensOutcome::None;
+        };
+        if let Some(why) = locked {
+            return msg(format!(
+                "{} is {why}: answering needs the owner path, not this client",
+                def.name
+            ));
+        }
+        self.open_editor(def)
+    }
+
+    /// Opens the editor for one field of the open ticket (replacing the
+    /// field list when that is what is up).
+    pub(super) fn open_editor(&mut self, def: FieldDef) -> LensOutcome {
+        let Some(t) = self.ticket.clone() else {
+            return msg("no ticket");
+        };
+        let was_list = matches!(self.modal, Modal::Fields { .. });
+        let cur = t.show_field(def.name);
+        let editor = match (def.name, def.ty) {
+            ("status", _) => {
+                let info = kind_info(&t.row.kind).expect("kind");
+                let items: Vec<String> = info
+                    .statuses
+                    .iter()
+                    .filter(|(_, g)| !g.finished())
+                    .map(|(s, _)| (*s).to_string())
+                    .collect();
+                let sel = items.iter().position(|s| *s == cur).unwrap_or(0);
+                Editor::Choose { items, sel }
+            }
+            ("kind", _) => {
+                let items: Vec<String> = KINDS.iter().map(|k| k.name.to_string()).collect();
+                let sel = items.iter().position(|s| *s == cur).unwrap_or(0);
+                Editor::Choose { items, sel }
+            }
+            ("category", _) => {
+                let items = self.categories.clone();
+                let sel = items.iter().position(|s| *s == cur).unwrap_or(0);
+                Editor::Choose { items, sel }
+            }
+            ("waiting_on", _) => {
+                let items: Vec<String> = WAITING.iter().map(|s| (*s).to_string()).collect();
+                let sel = items
+                    .iter()
+                    .position(|s| *s == cur)
+                    .unwrap_or(if cur.is_empty() { 0 } else { items.len() - 1 });
+                Editor::Choose { items, sel }
+            }
+            (_, FieldType::Enum(vals)) => {
+                let items: Vec<String> = vals.iter().map(|s| (*s).to_string()).collect();
+                let sel = items.iter().position(|s| *s == cur).unwrap_or(0);
+                Editor::Choose { items, sel }
+            }
+            (_, FieldType::Markdown) => Editor::Multi { text: cur },
+            (_, FieldType::TextList) => Editor::Multi {
+                text: match t.fields.get(def.name) {
+                    Some(Value::List(l)) => l.join("\n"),
+                    _ => String::new(),
+                },
+            },
+            (_, FieldType::Checklist) => Editor::Check {
+                items: match t.fields.get(def.name) {
+                    Some(Value::Checklist(c)) => c.clone(),
+                    _ => Vec::new(),
+                },
+                sel: 0,
+                adding: None,
+            },
+            (_, FieldType::Money) => Editor::Line {
+                text: match t.fields.get(def.name) {
+                    Some(Value::Money { amount, .. }) => amount.clone(),
+                    _ => String::new(),
+                },
+            },
+            (_, FieldType::Ref(prefix)) => {
+                let kind = if prefix == "AS" {
+                    PickKind::Asset
+                } else {
+                    PickKind::Ticket
+                };
+                let edit = Box::new(FieldEdit {
+                    id: t.row.id.clone(),
+                    version: t.row.v,
+                    kind: t.row.kind.clone(),
+                    def,
+                    editor: Editor::Line {
+                        text: String::new(),
+                    },
+                    pending: Vec::new(),
+                    error: None,
+                });
+                return self.open_pick(
+                    PickFor::Field { edit },
+                    kind,
+                    was_list.then_some(OV_FIELDS),
+                );
+            }
+            (_, FieldType::Tags) => Editor::Line {
+                text: t.row.tags.join(" "),
+            },
+            _ => Editor::Line { text: cur },
+        };
+        self.modal = Modal::Edit(Box::new(FieldEdit {
+            id: t.row.id.clone(),
+            version: t.row.v,
+            kind: t.row.kind.clone(),
+            def,
+            editor,
+            pending: Vec::new(),
+            error: None,
+        }));
+        if was_list {
+            seq(vec![close(), open(OV_EDIT)])
+        } else {
+            open(OV_EDIT)
+        }
+    }
+
+    fn edit_mut(&mut self) -> Option<&mut FieldEdit> {
+        match &mut self.modal {
+            Modal::Edit(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub(super) fn edit_move(&mut self, delta: i32) {
+        if let Some(e) = self.edit_mut() {
+            match &mut e.editor {
+                Editor::Choose { items, sel } => *sel = step(*sel, items.len(), delta),
+                Editor::Check {
+                    items,
+                    sel,
+                    adding: None,
+                } => *sel = step(*sel, items.len(), delta),
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn edit_toggle(&mut self) {
+        if let Some(Editor::Check {
+            items,
+            sel,
+            adding: None,
+        }) = self.edit_mut().map(|e| &mut e.editor)
+            && let Some(i) = items.get_mut(*sel)
+        {
+            i.done = !i.done;
+        }
+    }
+
+    pub(super) fn edit_add(&mut self) {
+        if let Some(Editor::Check { adding, .. }) = self.edit_mut().map(|e| &mut e.editor)
+            && adding.is_none()
+        {
+            *adding = Some(String::new());
+        }
+    }
+
+    pub(super) fn edit_delete(&mut self) {
+        if let Some(Editor::Check {
+            items,
+            sel,
+            adding: None,
+        }) = self.edit_mut().map(|e| &mut e.editor)
+            && *sel < items.len()
+        {
+            items.remove(*sel);
+            *sel = (*sel).min(items.len().saturating_sub(1));
+        }
+    }
+
+    /// Clears the field (unsets it) after a preview-less plan.
+    pub(super) fn edit_clear(&mut self) -> LensOutcome {
+        let Some(e) = self.edit_mut() else {
+            return LensOutcome::None;
+        };
+        if e.def.name == "subject" {
+            e.error = Some("a subject is required".into());
+            return LensOutcome::None;
+        }
+        let (id, version, name) = (e.id.clone(), e.version, e.def.name.to_string());
+        self.submit_edit(
+            Op::Update {
+                id,
+                version,
+                set: Vec::new(),
+                unset: vec![name],
+                reason: None,
+            },
+            "edit",
+        )
+    }
+
+    pub(super) fn edit_text_key(&mut self, key: KeyPress) -> Option<LensOutcome> {
+        let e = self.edit_mut()?;
+        match &mut e.editor {
+            Editor::Line { text } => type_into(text, key, false).then(|| {
+                e.error = None;
+                LensOutcome::None
+            }),
+            Editor::Multi { text } => type_into(text, key, true).then(|| {
+                e.error = None;
+                LensOutcome::None
+            }),
+            Editor::Check { adding, items, .. } => {
+                let buf = adding.as_mut()?;
+                if key.mods.is_empty() && key.key == Key::Enter {
+                    let text = buf.trim().to_string();
+                    *adding = None;
+                    if !text.is_empty() {
+                        items.push(CheckItem { text, done: false });
+                    }
+                    return Some(LensOutcome::None);
+                }
+                type_into(buf, key, false).then_some(LensOutcome::None)
+            }
+            Editor::Choose { .. } => None,
+        }
+    }
+
+    pub(super) fn edit_wants_text(&self) -> bool {
+        match &self.modal {
+            Modal::Edit(e) => match &e.editor {
+                Editor::Line { .. } | Editor::Multi { .. } => true,
+                Editor::Check { adding, .. } => adding.is_some(),
+                Editor::Choose { .. } => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Saves the editor: builds the value, plans, and applies or previews.
+    pub(super) fn edit_save(&mut self) -> LensOutcome {
+        let today = self.today.clone();
+        let Some(e) = self.edit_mut() else {
+            return LensOutcome::None;
+        };
+        let name = e.def.name;
+        // Checklist: a pending "adding" line is committed by enter in
+        // text_key, so enter here saves the list.
+        let value: std::result::Result<Option<Value>, String> = match &e.editor {
+            Editor::Choose { items, sel } => {
+                let pick = items.get(*sel).cloned().unwrap_or_default();
+                if name == "waiting_on" && pick == "other…" {
+                    e.editor = Editor::Line {
+                        text: String::new(),
+                    };
+                    return LensOutcome::None;
+                }
+                if name == "waiting_on" && pick == "(none)" {
+                    Ok(None)
+                } else if name == "status" {
+                    let info = kind_info(&e.kind).expect("kind");
+                    if info.group_of(&pick) == Some(Group::Waiting) {
+                        // A waiting status needs to say what it waits on.
+                        e.pending.push(("status".into(), Value::Text(pick)));
+                        e.def = editable_fields(&e.kind)
+                            .into_iter()
+                            .find(|d| d.name == "waiting_on")
+                            .expect("waiting_on");
+                        e.editor = Editor::Choose {
+                            items: WAITING.iter().map(|s| (*s).to_string()).collect(),
+                            sel: 1,
+                        };
+                        return LensOutcome::None;
+                    }
+                    Ok(Some(Value::Text(pick)))
+                } else {
+                    Ok(Some(Value::Text(pick)))
+                }
+            }
+            Editor::Line { text } => line_value(e.def, text, &today),
+            Editor::Multi { text } => match e.def.ty {
+                FieldType::TextList => {
+                    let list: Vec<String> = text
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(String::from)
+                        .collect();
+                    Ok((!list.is_empty()).then_some(Value::List(list)))
+                }
+                _ => {
+                    let t = text.trim_end().to_string();
+                    Ok((!t.is_empty()).then_some(Value::Text(t)))
+                }
+            },
+            Editor::Check { items, .. } => {
+                Ok((!items.is_empty()).then(|| Value::Checklist(items.clone())))
+            }
+        };
+        let value = match value {
+            Ok(v) => v,
+            Err(m) => {
+                e.error = Some(m);
+                return LensOutcome::None;
+            }
+        };
+        if name == "subject" && value.is_none() {
+            e.error = Some("a subject is required".into());
+            return LensOutcome::None;
+        }
+        let (id, version) = (e.id.clone(), e.version);
+        let mut set = std::mem::take(&mut e.pending);
+        let mut unset = Vec::new();
+        match value {
+            Some(v) => set.push((name.to_string(), v)),
+            None => unset.push(name.to_string()),
+        }
+        self.submit_edit(
+            Op::Update {
+                id,
+                version,
+                set,
+                unset,
+                reason: None,
+            },
+            "edit",
+        )
+    }
+
+    /// Sends an edit; on a refusal the editor stays up with the reason.
+    fn submit_edit(&mut self, op: Op, title: &str) -> LensOutcome {
+        match self.commit(vec![op], title) {
+            Committed::Applied => {
+                self.modal = Modal::None;
+                seq(vec![close(), msg(self.status_text())])
+            }
+            Committed::Preview(plan) => {
+                self.modal = Modal::Preview {
+                    plan,
+                    title: title.to_string(),
+                };
+                seq(vec![close(), open(OV_PREVIEW)])
+            }
+            Committed::Failed(m) => {
+                if let Some(e) = self.edit_mut() {
+                    e.error = Some(m);
+                }
+                LensOutcome::None
+            }
+        }
+    }
+
+    // ---- pickers -----------------------------------------------------------
+
+    pub(super) fn open_link_picker(&mut self) -> LensOutcome {
+        let Some(id) = self.current_id().map(String::from) else {
+            return msg("no ticket");
+        };
+        self.open_pick(PickFor::Link { id }, PickKind::Ticket, None)
+    }
+
+    pub(super) fn open_pick(
+        &mut self,
+        purpose: PickFor,
+        kind: PickKind,
+        replacing: Option<&str>,
+    ) -> LensOutcome {
+        let items = self.backend.pick(kind, "").unwrap_or_default();
+        self.modal = Modal::Pick(Box::new(PickState {
+            purpose,
+            kind,
+            query: String::new(),
+            items,
+            sel: 0,
+            link_ty: 0,
+            error: None,
+        }));
+        if replacing.is_some() {
+            seq(vec![close(), open(OV_PICK)])
+        } else {
+            open(OV_PICK)
+        }
+    }
+
+    pub(super) fn pick_text_key(&mut self, key: KeyPress) -> Option<LensOutcome> {
+        let Modal::Pick(p) = &mut self.modal else {
+            return None;
+        };
+        if !type_into(&mut p.query, key, false) {
+            return None;
+        }
+        p.error = None;
+        p.sel = 0;
+        let (kind, q) = (p.kind, p.query.clone());
+        let items = self.backend.pick(kind, &q).unwrap_or_default();
+        if let Modal::Pick(p) = &mut self.modal {
+            p.items = items;
+        }
+        Some(LensOutcome::None)
+    }
+
+    pub(super) fn pick_move(&mut self, delta: i32) {
+        if let Modal::Pick(p) = &mut self.modal {
+            p.sel = step(p.sel, p.items.len(), delta);
+        }
+    }
+
+    pub(super) fn pick_type(&mut self) {
+        if let Modal::Pick(p) = &mut self.modal
+            && matches!(p.purpose, PickFor::Link { .. })
+        {
+            p.link_ty = (p.link_ty + 1) % LINK_TYPES.len();
+        }
+    }
+
+    pub(super) fn pick_choose(&mut self) -> LensOutcome {
+        let Modal::Pick(p) = std::mem::replace(&mut self.modal, Modal::None) else {
+            return LensOutcome::None;
+        };
+        let mut p = p;
+        let Some(item) = p.items.get(p.sel).cloned() else {
+            p.error = Some("nothing picked: type to search".into());
+            self.modal = Modal::Pick(p);
+            return LensOutcome::None;
+        };
+        let version = self.ticket.as_ref().map_or(0, |t| t.row.v);
+        match p.purpose {
+            PickFor::Link { id } => {
+                let (_, ty, inward) = LINK_TYPES[p.link_ty];
+                let (from, to) = if inward {
+                    (item.id.clone(), id)
+                } else {
+                    (id, item.id.clone())
+                };
+                let op = Op::Link {
+                    from,
+                    ty: ty.to_string(),
+                    to,
+                };
+                match self.commit(vec![op], "link") {
+                    Committed::Applied => seq(vec![close(), msg(self.status_text())]),
+                    Committed::Preview(plan) => {
+                        self.modal = Modal::Preview {
+                            plan,
+                            title: "link".into(),
+                        };
+                        seq(vec![close(), open(OV_PREVIEW)])
+                    }
+                    Committed::Failed(m) => {
+                        self.last = Last::Failed(m.clone());
+                        seq(vec![close(), msg(m)])
+                    }
+                }
+            }
+            PickFor::Field { edit } => {
+                let op = Op::Update {
+                    id: edit.id.clone(),
+                    version: if version > 0 { version } else { edit.version },
+                    set: vec![(edit.def.name.to_string(), Value::Text(item.id))],
+                    unset: Vec::new(),
+                    reason: None,
+                };
+                match self.commit(vec![op], "edit") {
+                    Committed::Applied => seq(vec![close(), msg(self.status_text())]),
+                    Committed::Preview(plan) => {
+                        self.modal = Modal::Preview {
+                            plan,
+                            title: "edit".into(),
+                        };
+                        seq(vec![close(), open(OV_PREVIEW)])
+                    }
+                    Committed::Failed(m) => {
+                        self.last = Last::Failed(m.clone());
+                        seq(vec![close(), msg(m)])
+                    }
+                }
+            }
+            PickFor::New { state } => {
+                let mut st = *state;
+                let idx = match &st.step {
+                    NewStep::Field { idx, .. } => *idx,
+                    NewStep::Kind { .. } => 0,
+                };
+                let names = required_names(&st.kind);
+                st.values
+                    .push((names[idx].to_string(), Value::Text(item.id)));
+                self.new_advance(st, idx, true)
+            }
+        }
+    }
+
+    // ---- close -------------------------------------------------------------
+
+    pub(super) fn open_close(&mut self) -> LensOutcome {
+        let Some(t) = &self.ticket else {
+            return msg("no ticket");
+        };
+        if t.row.group.finished() {
+            return msg(format!("{} is already closed", t.row.id));
+        }
+        let info = kind_info(&t.row.kind).expect("kind");
+        let mut options = Vec::new();
+        let mut note = None;
+        for r in RESOLUTIONS {
+            let want = if *r == "done" {
+                Group::Done
+            } else {
+                Group::Canceled
+            };
+            let Some(st) = info.first_in(want) else {
+                continue;
+            };
+            if t.row.kind == "question" && *r == "done" {
+                note = Some(
+                    "answering a question is the answer panel (owner path), not close".to_string(),
+                );
+                continue;
+            }
+            options.push(((*r).to_string(), st.to_string()));
+        }
+        if options.is_empty() {
+            return msg("this ticket cannot be closed here");
+        }
+        self.modal = Modal::Close(CloseState {
+            id: t.row.id.clone(),
+            version: t.row.v,
+            options,
+            sel: 0,
+            note,
+        });
+        open(OV_CLOSE)
+    }
+
+    pub(super) fn close_move(&mut self, delta: i32) {
+        if let Modal::Close(c) = &mut self.modal {
+            c.sel = step(c.sel, c.options.len(), delta);
+        }
+    }
+
+    pub(super) fn close_go(&mut self) -> LensOutcome {
+        let Modal::Close(c) = std::mem::replace(&mut self.modal, Modal::None) else {
+            return LensOutcome::None;
+        };
+        let (resolution, status) = c.options[c.sel].clone();
+        let op = Op::Close {
+            id: c.id,
+            version: c.version,
+            status: Some(status),
+            resolution,
+        };
+        match self.commit(vec![op], "close") {
+            Committed::Applied => seq(vec![close(), msg(self.status_text())]),
+            Committed::Preview(plan) => {
+                self.modal = Modal::Preview {
+                    plan,
+                    title: "close".into(),
+                };
+                seq(vec![close(), open(OV_PREVIEW)])
+            }
+            Committed::Failed(m) => {
+                self.last = Last::Failed(m.clone());
+                seq(vec![close(), msg(m)])
+            }
+        }
+    }
+
+    // ---- new ---------------------------------------------------------------
+
+    pub(super) fn open_new(&mut self) -> LensOutcome {
+        self.modal = Modal::New(Box::new(NewState {
+            step: NewStep::Kind { sel: 0 },
+            kind: String::new(),
+            values: Vec::new(),
+            error: None,
+        }));
+        open(OV_NEW)
+    }
+
+    pub(super) fn new_move(&mut self, delta: i32) {
+        if let Modal::New(n) = &mut self.modal
+            && let NewStep::Kind { sel } = &mut n.step
+        {
+            *sel = step(*sel, KINDS.len(), delta);
+        }
+    }
+
+    pub(super) fn new_wants_text(&self) -> bool {
+        matches!(&self.modal, Modal::New(n) if matches!(n.step, NewStep::Field { .. }))
+    }
+
+    pub(super) fn new_text_key(&mut self, key: KeyPress) -> Option<LensOutcome> {
+        let Modal::New(n) = &mut self.modal else {
+            return None;
+        };
+        let NewStep::Field { text, .. } = &mut n.step else {
+            return None;
+        };
+        type_into(text, key, false).then(|| {
+            n.error = None;
+            LensOutcome::None
+        })
+    }
+
+    pub(super) fn new_go(&mut self) -> LensOutcome {
+        let Modal::New(n) = std::mem::replace(&mut self.modal, Modal::None) else {
+            return LensOutcome::None;
+        };
+        let mut st = *n;
+        match &st.step {
+            NewStep::Kind { sel } => {
+                st.kind = KINDS[*sel].name.to_string();
+                self.new_prompt(st, 0)
+            }
+            NewStep::Field { idx, text } => {
+                let idx = *idx;
+                let names = required_names(&st.kind);
+                let name = names[idx];
+                let def = editable_fields(&st.kind)
+                    .into_iter()
+                    .find(|d| d.name == name)
+                    .expect("required field");
+                match line_value(def, text, &self.today) {
+                    Ok(Some(v)) => {
+                        st.values.push((name.to_string(), v));
+                        self.new_advance(st, idx, false)
+                    }
+                    Ok(None) => {
+                        st.error = Some(format!("{name} is required"));
+                        self.modal = Modal::New(Box::new(st));
+                        LensOutcome::None
+                    }
+                    Err(m) => {
+                        st.error = Some(m);
+                        self.modal = Modal::New(Box::new(st));
+                        LensOutcome::None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Shows the prompt for required field `idx`, or the picker for a ref.
+    fn new_prompt(&mut self, st: NewState, idx: usize) -> LensOutcome {
+        let names = required_names(&st.kind);
+        let name = names[idx];
+        let def = editable_fields(&st.kind)
+            .into_iter()
+            .find(|d| d.name == name)
+            .expect("required field");
+        if let FieldType::Ref(prefix) = def.ty {
+            let kind = if prefix == "AS" {
+                PickKind::Asset
+            } else {
+                PickKind::Ticket
+            };
+            let mut st = st;
+            st.step = NewStep::Field {
+                idx,
+                text: String::new(),
+            };
+            return self.open_pick(
+                PickFor::New {
+                    state: Box::new(st),
+                },
+                kind,
+                Some(OV_NEW),
+            );
+        }
+        let mut st = st;
+        st.step = NewStep::Field {
+            idx,
+            text: String::new(),
+        };
+        self.modal = Modal::New(Box::new(st));
+        LensOutcome::None
+    }
+
+    /// After field `idx` is answered: the next prompt, or create.
+    fn new_advance(&mut self, st: NewState, idx: usize, from_pick: bool) -> LensOutcome {
+        let names = required_names(&st.kind);
+        if idx + 1 < names.len() {
+            let out = self.new_prompt(st, idx + 1);
+            // A picker answer came from the picker overlay: swap back.
+            return if from_pick && matches!(self.modal, Modal::New(_)) {
+                seq(vec![close(), open(OV_NEW)])
+            } else {
+                out
+            };
+        }
+        let op = Op::Create {
+            kind: st.kind.clone(),
+            fields: st.values.clone(),
+        };
+        let title = "new";
+        match self.commit(vec![op], title) {
+            Committed::Applied => {
+                self.modal = Modal::None;
+                seq(vec![close(), msg(self.status_text())])
+            }
+            Committed::Preview(plan) => {
+                self.modal = Modal::Preview {
+                    plan,
+                    title: title.into(),
+                };
+                seq(vec![close(), open(OV_PREVIEW)])
+            }
+            Committed::Failed(m) => {
+                let mut st = st;
+                st.error = Some(m);
+                let last = names.len() - 1;
+                st.values.pop();
+                st.step = NewStep::Field {
+                    idx: last,
+                    text: String::new(),
+                };
+                self.modal = Modal::New(Box::new(st));
+                if from_pick {
+                    seq(vec![close(), open(OV_NEW)])
+                } else {
+                    LensOutcome::None
+                }
+            }
+        }
+    }
+}
+
+/// What a commit did.
+pub(super) enum Committed {
+    Applied,
+    Preview(Plan),
+    Failed(String),
+}
+
+/// Required field names for create: the subject, then the kind's own.
+pub(super) fn required_names(kind: &str) -> Vec<&'static str> {
+    let mut v = vec!["subject"];
+    if let Some(k) = kind_info(kind) {
+        v.extend(k.fields.iter().filter(|d| d.required).map(|d| d.name));
+    }
+    v
+}
+
+fn line_value(
+    def: FieldDef,
+    text: &str,
+    today: &str,
+) -> std::result::Result<Option<Value>, String> {
+    let t = text.trim();
+    match def.ty {
+        FieldType::When => Ok(parse_when_input(t, today)?.map(Value::Text)),
+        FieldType::Money => {
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                parse_money_input(t).map(Some)
+            }
+        }
+        FieldType::Int => {
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                t.parse::<i64>()
+                    .map(|n| Some(Value::Int(n)))
+                    .map_err(|_| format!("{t:?} is not a whole number"))
+            }
+        }
+        FieldType::Tags => {
+            let tags: Vec<String> = t.split_whitespace().map(str::to_lowercase).collect();
+            for tag in &tags {
+                if !is_slug(tag) {
+                    return Err(format!("{tag:?} is not a tag: use a-z, 0-9 and -"));
+                }
+            }
+            Ok((!tags.is_empty()).then_some(Value::List(tags)))
+        }
+        FieldType::Slug => {
+            if t.is_empty() {
+                Ok(None)
+            } else if is_slug(t) {
+                Ok(Some(Value::Text(t.to_string())))
+            } else {
+                Err(format!("{t:?} is not a slug: use a-z, 0-9 and -"))
+            }
+        }
+        _ => Ok((!t.is_empty()).then(|| Value::Text(t.to_string()))),
+    }
+}
+
+fn is_slug(s: &str) -> bool {
+    let mut c = s.chars();
+    matches!(c.next(), Some(f) if f.is_ascii_lowercase() || f.is_ascii_digit())
+        && s.len() <= 40
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}

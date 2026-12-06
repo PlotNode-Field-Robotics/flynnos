@@ -1,0 +1,167 @@
+//! The tickets view drawn headless: list + full ticket and each dialog,
+//! compared with checked-in snapshots (`UPDATE_SNAPSHOTS=1` rewrites them).
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use flynnos_ui_core::tickets::{FakeBackend, TicketsLens};
+use flynnos_ui_core::{Event, KeySeq, Model, Theme};
+use flynnos_ui_tui::{buffer_text, render};
+use ratatui_core::backend::TestBackend;
+use ratatui_core::buffer::Buffer;
+use ratatui_core::terminal::Terminal;
+
+type Shared = Rc<RefCell<FakeBackend>>;
+
+fn model(cols: u16, rows: u16) -> (Model, Shared) {
+    let fake: Shared = Rc::new(RefCell::new(FakeBackend::sample()));
+    let mut m = Model::new();
+    m.install(Box::new(TicketsLens::new(Box::new(fake.clone()))))
+        .unwrap();
+    m.update(Event::Resize { cols, rows });
+    m.update(Event::Key(flynnos_ui_core::KeyPress::parse("esc").unwrap()));
+    // Focus the Tickets panel and zoom it: the view wants the whole screen.
+    keys(&mut m, "t z");
+    (m, fake)
+}
+
+fn keys(m: &mut Model, seq: &str) {
+    for k in KeySeq::parse(seq).unwrap().keys() {
+        m.update(Event::Key(*k));
+    }
+}
+
+fn typed(m: &mut Model, text: &str) {
+    for c in text.chars() {
+        m.update(Event::Key(flynnos_ui_core::KeyPress::ch(c)));
+    }
+}
+
+fn draw(m: &Model) -> Buffer {
+    let vm = m.view();
+    let theme = Theme::field_kit();
+    let mut term = Terminal::new(TestBackend::new(vm.cols, vm.rows)).unwrap();
+    term.draw(|f| {
+        render(&vm, &theme, f.buffer_mut());
+    })
+    .unwrap();
+    term.backend().buffer().clone()
+}
+
+fn snapshot(name: &str, m: &Model) {
+    let text = buffer_text(&draw(m)).join("\n") + "\n";
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/snapshots")
+        .join(format!("{name}.txt"));
+    if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&path)
+        .unwrap_or_else(|_| panic!("missing snapshot {path:?}; run with UPDATE_SNAPSHOTS=1"));
+    if want != text {
+        panic!(
+            "snapshot {name} differs.\n--- want\n{want}\n--- got\n{text}\nRun with UPDATE_SNAPSHOTS=1 if the change is intended."
+        );
+    }
+}
+
+#[test]
+fn list_and_full_ticket() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "j"); // FT-88
+    snapshot("tickets_list_wide", &m);
+}
+
+fn select(m: &mut Model, id: &str) {
+    keys(m, "g g");
+    for _ in 0..40 {
+        let on = match m.view().screen {
+            flynnos_ui_core::ScreenVm::Main(main) => main.panels.iter().any(|p| {
+                matches!(&p.body, flynnos_ui_core::Body::Tickets(t)
+                    if t.detail.as_ref().is_some_and(|d| d.id == id))
+            }),
+            _ => false,
+        };
+        if on {
+            return;
+        }
+        keys(m, "j");
+    }
+    panic!("{id} not listed");
+}
+
+#[test]
+fn list_with_a_filter_and_chips() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "/");
+    typed(&mut m, "kind:maintenance");
+    keys(&mut m, "enter");
+    snapshot("tickets_list_filtered", &m);
+}
+
+#[test]
+fn narrow_shows_the_list_then_the_ticket() {
+    let (mut m, _) = model(80, 30);
+    snapshot("tickets_narrow_list", &m);
+    keys(&mut m, "j enter");
+    snapshot("tickets_narrow_detail", &m);
+}
+
+#[test]
+fn full_ticket_with_links_comments_and_claim() {
+    let (m, _) = model(150, 40);
+    snapshot("tickets_full_ticket", &m);
+}
+
+#[test]
+fn field_list_and_editors() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "e");
+    snapshot("tickets_edit_fields", &m);
+    keys(&mut m, "esc");
+    select(&mut m, "FT-74");
+    keys(&mut m, "e j j j enter");
+    snapshot("tickets_edit_choose", &m);
+    keys(&mut m, "esc");
+    keys(&mut m, "e j j j j j j j j enter");
+    typed(&mut m, "someday");
+    keys(&mut m, "enter");
+    snapshot("tickets_edit_date_error", &m);
+}
+
+#[test]
+fn preview_for_a_claimed_ticket_and_for_close() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "e j j j enter j enter");
+    snapshot("tickets_preview_claim", &m);
+    keys(&mut m, "esc");
+    keys(&mut m, "D enter");
+    snapshot("tickets_preview_close", &m);
+}
+
+#[test]
+fn new_ticket_and_link_picker() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "n");
+    snapshot("tickets_new_kind", &m);
+    keys(&mut m, "j j j j enter");
+    typed(&mut m, "Service the generator");
+    keys(&mut m, "enter");
+    typed(&mut m, "gen");
+    snapshot("tickets_new_asset_picker", &m);
+    keys(&mut m, "esc");
+    keys(&mut m, "L");
+    typed(&mut m, "FT-7");
+    snapshot("tickets_link_picker", &m);
+}
+
+#[test]
+fn status_line_after_an_edit() {
+    let (mut m, _) = model(150, 40);
+    select(&mut m, "FT-74");
+    keys(&mut m, "e j j j enter j enter");
+    snapshot("tickets_after_edit", &m);
+}

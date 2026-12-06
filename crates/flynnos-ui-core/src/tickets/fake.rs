@@ -1,0 +1,1410 @@
+//! An in-memory tickets service for tests and demos: it follows the same
+//! rules the real engine enforces (spec §4, §8.2, §11.1) closely enough to
+//! drive the view: status and group rules, lanes, knock-on previews, version
+//! pins, per-field undo. Synthetic data only.
+
+use std::collections::BTreeMap;
+
+use super::backend::{
+    BackendError, Cmp, Op, PickItem, PickKind, Plan, Query, Receipt, Result, StateFilter,
+    TicketsBackend,
+};
+use super::data::{
+    Comment, Group, Holder, Lane, LinkVm, Row, Ticket, Value, kind_info, parse_date,
+};
+
+const NOW: &str = "2026-12-05T15:50";
+
+/// A stored link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkRec {
+    id: String,
+    from: String,
+    ty: String,
+    to: String,
+    label: String,
+}
+
+#[derive(Clone, Debug)]
+struct Change {
+    id: String,
+    before: Option<Ticket>,
+    after: Option<Ticket>,
+}
+
+#[derive(Clone, Debug)]
+struct Applied {
+    changes: Vec<Change>,
+    links_added: Vec<LinkRec>,
+    links_removed: Vec<LinkRec>,
+}
+
+/// The fake service.
+pub struct FakeBackend {
+    today: String,
+    tickets: BTreeMap<String, Ticket>,
+    assets: Vec<PickItem>,
+    categories: Vec<String>,
+    links: Vec<LinkRec>,
+    next_ft: u32,
+    next_lk: u32,
+    next_plan: u32,
+    next_rc: u32,
+    plans: BTreeMap<String, (Vec<Op>, Plan)>,
+    receipts: BTreeMap<String, Applied>,
+    /// Every call, for tests (`find`, `get`, `plan`, `apply`...).
+    pub calls: Vec<String>,
+    /// The ops of every applied plan, in order.
+    pub applied: Vec<Vec<Op>>,
+}
+
+struct Seed<'a> {
+    id: &'a str,
+    kind: &'a str,
+    subject: &'a str,
+    status: &'a str,
+    category: &'a str,
+    due: Option<&'a str>,
+    priority: &'a str,
+}
+
+impl FakeBackend {
+    /// An empty service.
+    pub fn empty() -> Self {
+        FakeBackend {
+            today: "2026-12-05".into(),
+            tickets: BTreeMap::new(),
+            assets: vec![
+                PickItem {
+                    id: "AS-12".into(),
+                    label: "charge controller · garage".into(),
+                },
+                PickItem {
+                    id: "AS-3".into(),
+                    label: "pickup truck".into(),
+                },
+                PickItem {
+                    id: "AS-8".into(),
+                    label: "generator · shed".into(),
+                },
+            ],
+            categories: [
+                "unsorted",
+                "home",
+                "home.solar",
+                "home.power",
+                "home.security",
+                "home.water",
+                "home.yard",
+                "home.kitchen",
+                "home.shop",
+                "vehicles",
+                "flynnos",
+                "flynnos.outlands",
+                "assets",
+                "purchase",
+            ]
+            .map(String::from)
+            .to_vec(),
+            links: Vec::new(),
+            next_ft: 110,
+            next_lk: 1,
+            next_plan: 1,
+            next_rc: 1,
+            plans: BTreeMap::new(),
+            receipts: BTreeMap::new(),
+            calls: Vec::new(),
+            applied: Vec::new(),
+        }
+    }
+
+    /// The sample data behind the approved mockups (synthetic).
+    pub fn sample() -> Self {
+        let mut b = FakeBackend::empty();
+        let seeds = [
+            Seed {
+                id: "FT-103",
+                kind: "maintenance",
+                subject: "Kia oil change",
+                status: "todo",
+                category: "vehicles",
+                due: Some("2026-12-03"),
+                priority: "high",
+            },
+            Seed {
+                id: "FT-88",
+                kind: "maintenance",
+                subject: "Solar charger firmware 1.4",
+                status: "doing",
+                category: "home.solar",
+                due: Some("2026-12-04"),
+                priority: "high",
+            },
+            Seed {
+                id: "FT-97",
+                kind: "question",
+                subject: "Approve: freezer import",
+                status: "asked",
+                category: "assets",
+                due: Some("2026-12-05"),
+                priority: "normal",
+            },
+            Seed {
+                id: "FT-91",
+                kind: "maintenance",
+                subject: "Generator run test",
+                status: "scheduled",
+                category: "home.power",
+                due: Some("2026-12-05"),
+                priority: "normal",
+            },
+            Seed {
+                id: "FT-81",
+                kind: "task",
+                subject: "Gate opener replacement",
+                status: "todo",
+                category: "home.security",
+                due: None,
+                priority: "none",
+            },
+            Seed {
+                id: "FT-74",
+                kind: "chore",
+                subject: "Replace Ring cam battery",
+                status: "todo",
+                category: "home.security",
+                due: Some("2026-12-08"),
+                priority: "normal",
+            },
+            Seed {
+                id: "FT-62",
+                kind: "maintenance",
+                subject: "Water filter swap",
+                status: "todo",
+                category: "home.water",
+                due: Some("2026-12-10"),
+                priority: "normal",
+            },
+            Seed {
+                id: "FT-58",
+                kind: "purchase",
+                subject: "Buy freezer thermometer",
+                status: "wanted",
+                category: "purchase",
+                due: None,
+                priority: "low",
+            },
+            Seed {
+                id: "FT-109",
+                kind: "idea",
+                subject: "Idea: rain gauge on the mesh",
+                status: "new",
+                category: "flynnos.outlands",
+                due: None,
+                priority: "none",
+            },
+            Seed {
+                id: "FT-55",
+                kind: "chore",
+                subject: "Truck registration",
+                status: "todo",
+                category: "vehicles",
+                due: Some("2026-12-14"),
+                priority: "normal",
+            },
+            Seed {
+                id: "FT-90",
+                kind: "build",
+                subject: "Battery bank capacity test",
+                status: "todo",
+                category: "home.solar",
+                due: None,
+                priority: "normal",
+            },
+            Seed {
+                id: "FT-77",
+                kind: "purchase",
+                subject: "LoRa antenna (ordered)",
+                status: "ordered",
+                category: "purchase",
+                due: None,
+                priority: "normal",
+            },
+            Seed {
+                id: "FT-99",
+                kind: "question",
+                subject: "Which LoRa antenna?",
+                status: "asked",
+                category: "flynnos.outlands",
+                due: None,
+                priority: "normal",
+            },
+            Seed {
+                id: "FT-86",
+                kind: "chore",
+                subject: "Fridge filter",
+                status: "done",
+                category: "home.kitchen",
+                due: None,
+                priority: "none",
+            },
+            Seed {
+                id: "FT-80",
+                kind: "task",
+                subject: "Old gate motor repair",
+                status: "canceled",
+                category: "home.security",
+                due: None,
+                priority: "none",
+            },
+            Seed {
+                id: "FT-70",
+                kind: "epic",
+                subject: "Solar upgrade",
+                status: "active",
+                category: "home.solar",
+                due: None,
+                priority: "normal",
+            },
+        ];
+        for s in seeds {
+            b.seed(s);
+        }
+        b.set_field_raw("FT-88", "body", "Update the charge controller to firmware 1.4 for the new lithium profile.\nBack up the current settings first; the update resets absorb voltage.");
+        b.fields_mut("FT-88")
+            .insert("parts".into(), Value::List(vec!["USB-RS485 cable".into()]));
+        b.fields_mut("FT-88").insert(
+            "cost".into(),
+            Value::Money {
+                amount: "18.00".into(),
+                currency: "USD".into(),
+            },
+        );
+        b.fields_mut("FT-88")
+            .insert("about".into(), Value::Text("AS-12".into()));
+        b.set_field_raw("FT-88", "tags", "firmware solar");
+        b.set_field_raw("FT-88", "start", "2026-12-01");
+        b.set_field_raw("FT-88", "planned", "2026-12-03");
+        b.tickets.get_mut("FT-88").unwrap().holder = Some(Holder {
+            agent: "claude".into(),
+            expires_in_s: 720,
+        });
+        b.tickets.get_mut("FT-88").unwrap().attachments = vec![
+            super::data::Attachment {
+                blob: "b:1".into(),
+                filename: "manual-v1.4.pdf".into(),
+                mime: "application/pdf".into(),
+            },
+            super::data::Attachment {
+                blob: "b:2".into(),
+                filename: "settings-before.jpg".into(),
+                mime: "image/jpeg".into(),
+            },
+        ];
+        b.tickets.get_mut("FT-88").unwrap().comments = vec![
+            Comment {
+                no: 1,
+                by: "claude".into(),
+                at: "14:02".into(),
+                body: "Downloaded 1.4 and checked the hash. Waiting on the cable.".into(),
+            },
+            Comment {
+                no: 2,
+                by: "flynn".into(),
+                at: "14:30".into(),
+                body: "Cable's in the truck, grab it tomorrow.".into(),
+            },
+        ];
+        b.tickets.get_mut("FT-88").unwrap().history_len = 7;
+        b.set_field_raw("FT-97", "choices", "A|B|C");
+        b.set_field_raw("FT-99", "choices", "A|B|C");
+        b.fields_mut("FT-99")
+            .insert("recommendation".into(), Value::Text("B".into()));
+        b.tickets.get_mut("FT-97").unwrap().row.waiting_on = Some("owner".into());
+        b.tickets.get_mut("FT-77").unwrap().row.waiting_on = Some("delivery".into());
+        b.tickets.get_mut("FT-80").unwrap().row.resolution = Some("obsolete".into());
+        b.tickets.get_mut("FT-86").unwrap().row.resolution = Some("done".into());
+        b.fields_mut("FT-77")
+            .insert("vendor".into(), Value::Text("Radio Shack".into()));
+        b.fields_mut("FT-58").insert("qty".into(), Value::Int(1));
+        b.link("FT-88", "blocks", "FT-90", "battery bank capacity test");
+        b.link("FT-88", "about", "AS-12", "charge controller · garage");
+        b.link("FT-88", "in_project", "PJ-2", "solar upgrade");
+        b.link("FT-70", "parent", "FT-88", "");
+        b.link("FT-91", "sparked", "FT-109", "");
+        b.refresh_all();
+        b
+    }
+
+    fn fields_mut(&mut self, id: &str) -> &mut BTreeMap<String, Value> {
+        &mut self.tickets.get_mut(id).unwrap().fields
+    }
+
+    fn set_field_raw(&mut self, id: &str, name: &str, v: &str) {
+        let t = self.tickets.get_mut(id).unwrap();
+        match name {
+            "body" => t.body = v.into(),
+            "tags" => t.row.tags = v.split_whitespace().map(String::from).collect(),
+            "start" => t.start = Some(v.into()),
+            "planned" => t.planned = Some(v.into()),
+            "choices" => {
+                t.fields.insert(
+                    name.into(),
+                    Value::List(v.split('|').map(String::from).collect()),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn seed(&mut self, s: Seed<'_>) {
+        let info = kind_info(s.kind).expect("sample kind");
+        let group = info.group_of(s.status).expect("sample status");
+        let row = Row {
+            id: s.id.into(),
+            v: 1,
+            kind: s.kind.into(),
+            subject: s.subject.into(),
+            status: s.status.into(),
+            group,
+            lane: Lane::Todo,
+            category: s.category.into(),
+            priority: s.priority.into(),
+            tags: Vec::new(),
+            due: s.due.map(String::from),
+            holder: None,
+            overdue: false,
+            repeats: false,
+            urgency: 0,
+            blocked_by: Vec::new(),
+            waiting_on: None,
+            resolution: None,
+            choices: 0,
+            recommendation: None,
+            sparked_by: None,
+            updated: NOW.into(),
+        };
+        self.tickets.insert(
+            s.id.into(),
+            Ticket {
+                row,
+                body: String::new(),
+                origin_note: String::new(),
+                start: None,
+                planned: None,
+                fields: BTreeMap::new(),
+                holder: None,
+                epic: None,
+                project: None,
+                links: Vec::new(),
+                attachments: Vec::new(),
+                comments: Vec::new(),
+                created: "2026-11-28".into(),
+                created_by: "flynn".into(),
+                updated_by: "claude".into(),
+                history_len: 1,
+            },
+        );
+    }
+
+    /// Adds a link between two items (test setup).
+    pub fn link(&mut self, from: &str, ty: &str, to: &str, label: &str) -> String {
+        let id = format!("LK-{}", self.next_lk);
+        self.next_lk += 1;
+        self.links.push(LinkRec {
+            id: id.clone(),
+            from: from.into(),
+            ty: ty.into(),
+            to: to.into(),
+            label: label.into(),
+        });
+        id
+    }
+
+    /// Direct access for tests that play "an agent wrote it".
+    pub fn ticket(&self, id: &str) -> Option<&Ticket> {
+        self.tickets.get(id)
+    }
+
+    /// Changes a ticket the way another writer would, bumping its version
+    /// (test helper for the clash and since-you-looked flows).
+    pub fn poke(&mut self, id: &str, f: impl FnOnce(&mut Ticket)) {
+        if let Some(t) = self.tickets.get_mut(id) {
+            f(t);
+            t.row.v += 1;
+            t.history_len += 1;
+            t.updated_by = "claude".into();
+            t.row.updated = NOW.into();
+        }
+        self.refresh_all();
+    }
+
+    fn open(group: Group) -> bool {
+        !group.finished()
+    }
+
+    /// Recomputes group, derived links, blocked-by, lane and overdue.
+    fn refresh_all(&mut self) {
+        let today = parse_date(&self.today);
+        let open: BTreeMap<String, bool> = self
+            .tickets
+            .iter()
+            .map(|(k, t)| (k.clone(), Self::open(t.row.group)))
+            .collect();
+        let links = self.links.clone();
+        for t in self.tickets.values_mut() {
+            let id = t.row.id.clone();
+            let info = kind_info(&t.row.kind).expect("kind");
+            t.row.group = info.group_of(&t.row.status).unwrap_or(Group::Todo);
+            t.links = links
+                .iter()
+                .filter(|l| l.from == id || l.to == id)
+                .map(|l| LinkVm {
+                    id: l.id.clone(),
+                    ty: l.ty.clone(),
+                    inward: l.to == id,
+                    other: if l.from == id {
+                        l.to.clone()
+                    } else {
+                        l.from.clone()
+                    },
+                    label: l.label.clone(),
+                })
+                .collect();
+            t.row.blocked_by = links
+                .iter()
+                .filter(|l| l.ty == "blocks" && l.to == id && *open.get(&l.from).unwrap_or(&false))
+                .map(|l| l.from.clone())
+                .collect();
+            t.row.sparked_by = links
+                .iter()
+                .find(|l| l.ty == "sparked" && l.to == id)
+                .map(|l| l.from.clone());
+            t.epic = links
+                .iter()
+                .find(|l| l.ty == "parent" && l.to == id)
+                .map(|l| l.from.clone());
+            t.project = links
+                .iter()
+                .find(|l| l.ty == "in_project" && l.from == id)
+                .map(|l| l.to.clone());
+            t.row.holder = t.holder.as_ref().map(|h| h.agent.clone());
+            t.row.choices = match t.fields.get("choices") {
+                Some(Value::List(l)) => l.len(),
+                _ => 0,
+            };
+            t.row.recommendation = match t.fields.get("recommendation") {
+                Some(Value::Text(s)) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            };
+            t.row.overdue = !t.row.group.finished()
+                && matches!((t.row.due.as_deref().and_then(parse_date), today), (Some(d), Some(n)) if d < n);
+            // Lane precedence (spec §11.1): Needs Flynn, Blocked/Waiting,
+            // then the group; closed is always Done.
+            let waiting_owner = t.row.waiting_on.as_deref() == Some("owner");
+            t.row.lane = if t.row.group.finished() {
+                Lane::Done
+            } else if waiting_owner || (t.row.kind == "question" && t.row.status == "asked") {
+                Lane::NeedsFlynn
+            } else if !t.row.blocked_by.is_empty() || t.row.group == Group::Waiting {
+                Lane::BlockedWaiting
+            } else {
+                match t.row.group {
+                    Group::Backlog => Lane::Ideas,
+                    Group::Todo => Lane::Todo,
+                    _ => Lane::InProgress,
+                }
+            };
+            let prio = match t.row.priority.as_str() {
+                "urgent" => 6,
+                "high" => 4,
+                "normal" => 2,
+                _ => 0,
+            };
+            t.row.urgency = prio
+                + if t.row.overdue { 12 } else { 0 }
+                + if t.row.group == Group::Active { 4 } else { 0 }
+                - if t.row.kind == "idea" { 3 } else { 0 }
+                - if t.row.lane == Lane::BlockedWaiting {
+                    5
+                } else {
+                    0
+                };
+        }
+    }
+
+    fn get_ref(&self, id: &str) -> Result<&Ticket> {
+        self.tickets
+            .get(id)
+            .ok_or_else(|| BackendError::new("not_found", format!("{id} does not exist")))
+    }
+
+    fn matches(&self, t: &Ticket, q: &Query) -> bool {
+        let open = Self::open(t.row.group);
+        match q.state {
+            StateFilter::Open if !open => return false,
+            StateFilter::Closed if open => return false,
+            _ => {}
+        }
+        if !q.text.is_empty() {
+            let needle = q.text.to_lowercase();
+            let hay = format!(
+                "{} {} {} {}",
+                t.row.id,
+                t.row.subject,
+                t.body,
+                t.comments
+                    .iter()
+                    .map(|c| c.body.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+            .to_lowercase();
+            if !hay.contains(&needle) {
+                return false;
+            }
+        }
+        q.terms.iter().all(|term| {
+            let have = field_text(t, &term.field);
+            let want = term.value.to_lowercase();
+            let have_l = have.to_lowercase();
+            match term.cmp {
+                Cmp::Eq => have_l == want || have_l.split(" · ").any(|p| p == want),
+                Cmp::Not => have_l != want,
+                Cmp::Has => have_l.contains(&want),
+                Cmp::Lt | Cmp::Gt => {
+                    let ord = match (have.parse::<i64>(), want.parse::<i64>()) {
+                        (Ok(a), Ok(b)) => Some(a.cmp(&b)),
+                        _ => match (parse_date(&have), parse_date(&term.value)) {
+                            (Some(a), Some(b)) => Some(a.cmp(&b)),
+                            _ => None,
+                        },
+                    };
+                    match (ord, term.cmp) {
+                        (Some(o), Cmp::Lt) => o.is_lt(),
+                        (Some(o), Cmp::Gt) => o.is_gt(),
+                        _ => false,
+                    }
+                }
+            }
+        })
+    }
+
+    /// Validates and previews ops against a scratch copy; returns the plan
+    /// and the changes `apply` will commit.
+    fn build(&self, ops: &[Op]) -> Result<(Plan, Applied)> {
+        let mut scratch = self.tickets.clone();
+        let mut plan = Plan::default();
+        let mut applied = Applied {
+            changes: Vec::new(),
+            links_added: Vec::new(),
+            links_removed: Vec::new(),
+        };
+        let mut next_ft = self.next_ft;
+        let mut next_lk = self.next_lk;
+        let mut links = self.links.clone();
+        for op in ops {
+            match op {
+                Op::Update {
+                    id,
+                    version,
+                    set,
+                    unset,
+                    ..
+                } => {
+                    let cur = scratch
+                        .get(id)
+                        .ok_or_else(|| BackendError::new("not_found", format!("{id} not found")))?
+                        .clone();
+                    if cur.row.v != *version {
+                        return Err(BackendError::new(
+                            "conflict",
+                            format!("{id} is at v{}, you edited v{version}", cur.row.v),
+                        )
+                        .fix("re-read the ticket"));
+                    }
+                    let mut t = cur.clone();
+                    for (name, val) in set {
+                        self.set_field(&mut t, name, Some(val), &mut plan)?;
+                    }
+                    for name in unset {
+                        self.set_field(&mut t, name, None, &mut plan)?;
+                    }
+                    self.check_rules(&t)?;
+                    if let Some(h) = &cur.holder {
+                        plan.ends_claim = Some(h.agent.clone());
+                        plan.knock_ons
+                            .push(format!("ends {}'s claim on {id}", h.agent));
+                    }
+                    for name in set.iter().map(|(n, _)| n).chain(unset.iter()) {
+                        let (a, b) = (cur.show_field(name), t.show_field(name));
+                        if a != b {
+                            plan.rows
+                                .push(format!("{id} {name}: {} → {}", dash(&a), dash(&b)));
+                        }
+                    }
+                    bump(&mut t);
+                    changed(&mut applied, id, &cur, &t);
+                    scratch.insert(id.clone(), t);
+                }
+                Op::Close {
+                    id,
+                    version,
+                    status,
+                    resolution,
+                } => {
+                    let cur = scratch
+                        .get(id)
+                        .ok_or_else(|| BackendError::new("not_found", format!("{id} not found")))?
+                        .clone();
+                    if cur.row.v != *version {
+                        return Err(BackendError::new("conflict", format!("{id} changed"))
+                            .fix("re-read the ticket"));
+                    }
+                    let info = kind_info(&cur.row.kind).expect("kind");
+                    let want = if resolution == "done" {
+                        Group::Done
+                    } else {
+                        Group::Canceled
+                    };
+                    let st = match status {
+                        Some(s) => {
+                            if info.group_of(s) != Some(want) {
+                                return Err(BackendError::new(
+                                    "illegal_state",
+                                    format!(
+                                        "{s} is not a {} status of {}",
+                                        want.as_str(),
+                                        cur.row.kind
+                                    ),
+                                ));
+                            }
+                            s.clone()
+                        }
+                        None => info
+                            .first_in(want)
+                            .ok_or_else(|| {
+                                BackendError::new(
+                                    "illegal_state",
+                                    format!("{} has no {} status", cur.row.kind, want.as_str()),
+                                )
+                            })?
+                            .to_string(),
+                    };
+                    if cur.row.kind == "question"
+                        && cur.row.status != "answered"
+                        && resolution == "done"
+                    {
+                        return Err(BackendError::new(
+                            "not_permitted",
+                            "only the owner marks a question answered (F-026): use the answer panel",
+                        ));
+                    }
+                    let mut t = cur.clone();
+                    t.row.status = st.clone();
+                    t.row.group = want;
+                    t.row.resolution = Some(resolution.clone());
+                    t.row.waiting_on = None;
+                    plan.rows
+                        .push(format!("{id} status: {} → {st}", cur.row.status));
+                    plan.rows.push(format!("{id} resolution: — → {resolution}"));
+                    plan.knock_ons.push(format!("{id} closed ({resolution})"));
+                    if let Some(h) = &cur.holder {
+                        plan.ends_claim = Some(h.agent.clone());
+                        plan.knock_ons
+                            .push(format!("ends {}'s claim on {id}", h.agent));
+                        t.holder = None;
+                    }
+                    for l in links.iter().filter(|l| l.ty == "blocks" && l.from == *id) {
+                        let others = links
+                            .iter()
+                            .filter(|o| {
+                                o.ty == "blocks"
+                                    && o.to == l.to
+                                    && o.from != *id
+                                    && scratch
+                                        .get(&o.from)
+                                        .is_some_and(|x| Self::open(x.row.group))
+                            })
+                            .count();
+                        if others == 0 {
+                            plan.knock_ons.push(format!("{} unblocked", l.to));
+                        }
+                    }
+                    bump(&mut t);
+                    changed(&mut applied, id, &cur, &t);
+                    scratch.insert(id.clone(), t);
+                }
+                Op::Reopen { id, version } => {
+                    let cur = scratch
+                        .get(id)
+                        .ok_or_else(|| BackendError::new("not_found", format!("{id} not found")))?
+                        .clone();
+                    if cur.row.v != *version {
+                        return Err(BackendError::new("conflict", format!("{id} changed")));
+                    }
+                    let info = kind_info(&cur.row.kind).expect("kind");
+                    let st = info
+                        .first_in(Group::Todo)
+                        .or_else(|| info.first_in(Group::Backlog))
+                        .or_else(|| info.first_in(Group::Active))
+                        .unwrap_or("todo");
+                    let mut t = cur.clone();
+                    t.row.status = st.into();
+                    t.row.resolution = None;
+                    plan.rows
+                        .push(format!("{id} status: {} → {st}", cur.row.status));
+                    bump(&mut t);
+                    changed(&mut applied, id, &cur, &t);
+                    scratch.insert(id.clone(), t);
+                }
+                Op::Create { kind, fields } => {
+                    let info = kind_info(kind).ok_or_else(|| {
+                        BackendError::new("invalid_argument", format!("no kind {kind}"))
+                    })?;
+                    let id = format!("FT-{next_ft}");
+                    next_ft += 1;
+                    let mut t = blank(&id, kind, info.statuses[0].0, info.statuses[0].1);
+                    for (n, v) in fields {
+                        self.set_field(&mut t, n, Some(v), &mut plan)?;
+                    }
+                    if t.row.subject.is_empty() {
+                        return Err(
+                            BackendError::new("invalid_argument", "a subject is required")
+                                .fix("type a subject"),
+                        );
+                    }
+                    for d in info.fields.iter().filter(|d| d.required) {
+                        if !t.fields.contains_key(d.name) {
+                            return Err(BackendError::new(
+                                "invalid_argument",
+                                format!("{kind} needs {}", d.name),
+                            ));
+                        }
+                    }
+                    plan.rows
+                        .push(format!("create {id} {kind}: {}", t.row.subject));
+                    applied.changes.push(Change {
+                        id: id.clone(),
+                        before: None,
+                        after: Some(t.clone()),
+                    });
+                    scratch.insert(id, t);
+                }
+                Op::Link { from, ty, to } => {
+                    for end in [from, to] {
+                        if end.starts_with("FT-") && !scratch.contains_key(end) {
+                            return Err(BackendError::new("not_found", format!("{end} not found")));
+                        }
+                    }
+                    let rec = LinkRec {
+                        id: format!("LK-{next_lk}"),
+                        from: from.clone(),
+                        ty: ty.clone(),
+                        to: to.clone(),
+                        label: String::new(),
+                    };
+                    next_lk += 1;
+                    plan.rows.push(format!("link {from} {ty} {to}"));
+                    links.push(rec.clone());
+                    applied.links_added.push(rec);
+                }
+                Op::Unlink { link } => {
+                    let Some(pos) = links.iter().position(|l| l.id == *link) else {
+                        return Err(BackendError::new("not_found", format!("{link} not found")));
+                    };
+                    let rec = links.remove(pos);
+                    plan.rows
+                        .push(format!("unlink {} {} {}", rec.from, rec.ty, rec.to));
+                    applied.links_removed.push(rec);
+                }
+                Op::Undo { receipt } => return self.build_undo(receipt),
+            }
+        }
+        Ok((plan, applied))
+    }
+
+    fn build_undo(&self, receipt: &str) -> Result<(Plan, Applied)> {
+        let rc = self
+            .receipts
+            .get(receipt)
+            .ok_or_else(|| BackendError::new("not_found", format!("no receipt {receipt}")))?;
+        let mut plan = Plan::default();
+        let mut applied = Applied {
+            changes: Vec::new(),
+            links_added: rc.links_removed.clone(),
+            links_removed: rc.links_added.clone(),
+        };
+        for ch in &rc.changes {
+            let (Some(before), Some(after)) = (&ch.before, &ch.after) else {
+                return Err(BackendError::new(
+                    "not_supported",
+                    "undo of a create is not built yet",
+                ));
+            };
+            let cur = self.get_ref(&ch.id)?;
+            let mut restored = cur.clone();
+            let names: Vec<String> = diff_fields(before, after);
+            for name in &names {
+                if cur.show_field(name) != after.show_field(name) {
+                    return Err(BackendError::new(
+                        "conflict",
+                        format!(
+                            "{} changed {name} after; undo would revert it",
+                            cur.updated_by
+                        ),
+                    ));
+                }
+                copy_field(before, &mut restored, name);
+                plan.rows.push(format!(
+                    "{} {name}: {} → {}",
+                    ch.id,
+                    dash(&cur.show_field(name)),
+                    dash(&before.show_field(name))
+                ));
+            }
+            bump(&mut restored);
+            applied.changes.push(Change {
+                id: ch.id.clone(),
+                before: Some(cur.clone()),
+                after: Some(restored),
+            });
+        }
+        for l in &rc.links_added {
+            plan.rows
+                .push(format!("unlink {} {} {}", l.from, l.ty, l.to));
+        }
+        if plan.rows.is_empty() {
+            return Err(BackendError::new("not_supported", "nothing to undo"));
+        }
+        Ok((plan, applied))
+    }
+
+    fn set_field(
+        &self,
+        t: &mut Ticket,
+        name: &str,
+        val: Option<&Value>,
+        plan: &mut Plan,
+    ) -> Result<()> {
+        let text = |v: Option<&Value>| match v {
+            Some(Value::Text(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        };
+        let info = kind_info(&t.row.kind).expect("kind");
+        match name {
+            "subject" => {
+                let s = text(val).ok_or_else(|| {
+                    BackendError::new("invalid_argument", "subject cannot be empty")
+                })?;
+                if s.chars().count() > 200 {
+                    return Err(BackendError::new(
+                        "invalid_argument",
+                        "subject is over 200 characters",
+                    ));
+                }
+                t.row.subject = s;
+            }
+            "status" => {
+                let s = text(val).ok_or_else(|| {
+                    BackendError::new("invalid_argument", "status cannot be empty")
+                })?;
+                let g = info.group_of(&s).ok_or_else(|| {
+                    BackendError::new(
+                        "invalid_argument",
+                        format!("{} has no status {s}", t.row.kind),
+                    )
+                    .fix(format!("one of {}", info.status_names().join(", ")))
+                })?;
+                if g.finished() {
+                    return Err(BackendError::new(
+                        "illegal_state",
+                        format!("{s} finishes the ticket: close it instead"),
+                    ));
+                }
+                t.row.status = s;
+                t.row.group = g;
+                if g != Group::Waiting && t.row.waiting_on.as_deref() == Some("owner") {
+                    t.row.waiting_on = None;
+                }
+            }
+            "kind" => {
+                let k = text(val)
+                    .ok_or_else(|| BackendError::new("invalid_argument", "kind cannot be empty"))?;
+                let ni = kind_info(&k)
+                    .ok_or_else(|| BackendError::new("invalid_argument", format!("no kind {k}")))?;
+                if t.row.kind == "question" && t.fields.contains_key("answer") {
+                    return Err(BackendError::new(
+                        "not_permitted",
+                        "only the owner changes the kind of a question (F-026)",
+                    ));
+                }
+                let old = t.row.kind.clone();
+                if !ni.statuses.iter().any(|(s, _)| *s == t.row.status) {
+                    let g = t.row.group;
+                    let st = ni.first_in(g).unwrap_or(ni.statuses[0].0);
+                    plan.knock_ons.push(format!(
+                        "status {} → {st} (no {} in {k})",
+                        t.row.status, t.row.status
+                    ));
+                    t.row.status = st.into();
+                }
+                let dropped: Vec<String> = t
+                    .fields
+                    .keys()
+                    .filter(|f| ni.field(f).is_none())
+                    .cloned()
+                    .collect();
+                for f in &dropped {
+                    t.fields.remove(f);
+                }
+                if !dropped.is_empty() {
+                    plan.knock_ons
+                        .push(format!("fields moved to extra: {}", dropped.join(", ")));
+                }
+                plan.knock_ons.push(format!("kind {old} → {k}"));
+                t.row.kind = k;
+            }
+            "priority" => {
+                let s = text(val).unwrap_or_else(|| "none".into());
+                if !super::data::PRIORITIES.contains(&s.as_str()) {
+                    return Err(BackendError::new(
+                        "invalid_argument",
+                        format!("no priority {s}"),
+                    ));
+                }
+                t.row.priority = s;
+            }
+            "category" => {
+                let s = text(val).unwrap_or_else(|| "unsorted".into());
+                if !self.categories.contains(&s) {
+                    return Err(
+                        BackendError::new("invalid_argument", format!("no category {s}"))
+                            .fix("pick a category from the list"),
+                    );
+                }
+                t.row.category = s;
+            }
+            "tags" => {
+                t.row.tags = match val {
+                    Some(Value::List(l)) => l.clone(),
+                    _ => Vec::new(),
+                };
+            }
+            "start" => t.start = text(val),
+            "planned" => t.planned = text(val),
+            "due" => t.row.due = text(val),
+            "waiting_on" => t.row.waiting_on = text(val),
+            "body" => t.body = text(val).unwrap_or_default(),
+            "origin_note" => t.origin_note = text(val).unwrap_or_default(),
+            other => {
+                if info.field(other).is_none() {
+                    return Err(BackendError::new(
+                        "invalid_argument",
+                        format!("{} has no field {other}", t.row.kind),
+                    ));
+                }
+                if other == "answer" {
+                    return Err(BackendError::new(
+                        "not_permitted",
+                        "only the owner writes an answer (F-025)",
+                    ));
+                }
+                match val {
+                    Some(v) if !v.is_empty() => {
+                        t.fields.insert(other.into(), v.clone());
+                    }
+                    _ => {
+                        t.fields.remove(other);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The CLU rules the view can trip: waiting needs `waiting_on` (TK-002),
+    /// required kind fields.
+    fn check_rules(&self, t: &Ticket) -> Result<()> {
+        if t.row.group == Group::Waiting
+            && t.row.waiting_on.is_none()
+            && !(t.row.kind == "question" && t.row.status == "asked")
+        {
+            return Err(BackendError::new(
+                "illegal_state",
+                format!("{} is waiting: say what on (waiting on)", t.row.id),
+            )
+            .fix("set waiting_on in the same edit"));
+        }
+        let info = kind_info(&t.row.kind).expect("kind");
+        for d in info.fields.iter().filter(|d| d.required) {
+            if !t.fields.contains_key(d.name) {
+                return Err(BackendError::new(
+                    "illegal_state",
+                    format!("{} needs {} to be a {}", t.row.id, d.name, t.row.kind),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn dash(s: &str) -> String {
+    if s.is_empty() {
+        "—".into()
+    } else {
+        s.replace('\n', " ")
+    }
+}
+
+fn bump(t: &mut Ticket) {
+    t.row.v += 1;
+    t.history_len += 1;
+    t.updated_by = "flynn".into();
+    t.row.updated = NOW.into();
+}
+
+fn changed(a: &mut Applied, id: &str, before: &Ticket, after: &Ticket) {
+    // Several ops on one ticket in a batch collapse to its first before.
+    if let Some(c) = a.changes.iter_mut().find(|c| c.id == id) {
+        c.after = Some(after.clone());
+    } else {
+        a.changes.push(Change {
+            id: id.into(),
+            before: Some(before.clone()),
+            after: Some(after.clone()),
+        });
+    }
+}
+
+fn blank(id: &str, kind: &str, status: &str, group: Group) -> Ticket {
+    Ticket {
+        row: Row {
+            id: id.into(),
+            v: 1,
+            kind: kind.into(),
+            subject: String::new(),
+            status: status.into(),
+            group,
+            lane: Lane::Todo,
+            category: "unsorted".into(),
+            priority: "none".into(),
+            tags: Vec::new(),
+            due: None,
+            holder: None,
+            overdue: false,
+            repeats: false,
+            urgency: 0,
+            blocked_by: Vec::new(),
+            waiting_on: None,
+            resolution: None,
+            choices: 0,
+            recommendation: None,
+            sparked_by: None,
+            updated: NOW.into(),
+        },
+        body: String::new(),
+        origin_note: String::new(),
+        start: None,
+        planned: None,
+        fields: BTreeMap::new(),
+        holder: None,
+        epic: None,
+        project: None,
+        links: Vec::new(),
+        attachments: Vec::new(),
+        comments: Vec::new(),
+        created: "2026-12-05".into(),
+        created_by: "flynn".into(),
+        updated_by: "flynn".into(),
+        history_len: 1,
+    }
+}
+
+const BASE_NAMES: [&str; 14] = [
+    "subject",
+    "status",
+    "kind",
+    "priority",
+    "category",
+    "tags",
+    "start",
+    "planned",
+    "due",
+    "waiting_on",
+    "body",
+    "origin_note",
+    "resolution",
+    "holder",
+];
+
+fn all_field_names(a: &Ticket, b: &Ticket) -> Vec<String> {
+    let mut names: Vec<String> = BASE_NAMES.iter().map(|s| s.to_string()).collect();
+    for k in a.fields.keys().chain(b.fields.keys()) {
+        if !names.contains(k) {
+            names.push(k.clone());
+        }
+    }
+    names
+}
+
+fn diff_fields(a: &Ticket, b: &Ticket) -> Vec<String> {
+    all_field_names(a, b)
+        .into_iter()
+        .filter(|n| a.show_field(n) != b.show_field(n))
+        .collect()
+}
+
+fn copy_field(from: &Ticket, to: &mut Ticket, name: &str) {
+    match name {
+        "subject" => to.row.subject = from.row.subject.clone(),
+        "status" => {
+            to.row.status = from.row.status.clone();
+            to.row.group = from.row.group;
+        }
+        "kind" => to.row.kind = from.row.kind.clone(),
+        "priority" => to.row.priority = from.row.priority.clone(),
+        "category" => to.row.category = from.row.category.clone(),
+        "tags" => to.row.tags = from.row.tags.clone(),
+        "start" => to.start = from.start.clone(),
+        "planned" => to.planned = from.planned.clone(),
+        "due" => to.row.due = from.row.due.clone(),
+        "waiting_on" => to.row.waiting_on = from.row.waiting_on.clone(),
+        "resolution" => to.row.resolution = from.row.resolution.clone(),
+        "body" => to.body = from.body.clone(),
+        "origin_note" => to.origin_note = from.origin_note.clone(),
+        other => match from.fields.get(other) {
+            Some(v) => {
+                to.fields.insert(other.into(), v.clone());
+            }
+            None => {
+                to.fields.remove(other);
+            }
+        },
+    }
+}
+
+/// A column's text for filtering and sorting (stored or computed).
+pub fn field_text(t: &Ticket, field: &str) -> String {
+    let r = &t.row;
+    match field {
+        "id" => r.id.clone(),
+        "group" => r.group.as_str().into(),
+        "lane" => r.lane.id().into(),
+        "overdue" => r.overdue.to_string(),
+        "ready" => {
+            (r.group == Group::Todo && r.blocked_by.is_empty() && t.holder.is_none()).to_string()
+        }
+        "urgency" => r.urgency.to_string(),
+        "holder" => r.holder.clone().unwrap_or_default(),
+        "blocked" => (!r.blocked_by.is_empty()).to_string(),
+        other => t.show_field(other),
+    }
+}
+
+impl TicketsBackend for FakeBackend {
+    fn today(&self) -> String {
+        self.today.clone()
+    }
+
+    fn find(&mut self, q: &Query) -> Result<Vec<Row>> {
+        self.calls.push("find".into());
+        let mut rows: Vec<&Ticket> = self
+            .tickets
+            .values()
+            .filter(|t| self.matches(t, q))
+            .collect();
+        let mut keys: Vec<(String, bool)> = Vec::new();
+        if let Some(g) = &q.group_by {
+            keys.push((g.clone(), false));
+        }
+        keys.extend(q.order.iter().map(|k| (k.field.clone(), k.desc)));
+        rows.sort_by(|a, b| {
+            for (field, desc) in &keys {
+                let (x, y) = (field_text(a, field), field_text(b, field));
+                let ord = match (x.parse::<i64>(), y.parse::<i64>()) {
+                    (Ok(p), Ok(q)) => p.cmp(&q),
+                    _ => {
+                        // Empty dates and values sort last either way.
+                        match (x.is_empty(), y.is_empty()) {
+                            (true, false) => return std::cmp::Ordering::Greater,
+                            (false, true) => return std::cmp::Ordering::Less,
+                            _ => x.cmp(&y),
+                        }
+                    }
+                };
+                let ord = if *desc { ord.reverse() } else { ord };
+                if ord.is_ne() {
+                    return ord;
+                }
+            }
+            a.row.id.cmp(&b.row.id)
+        });
+        Ok(rows
+            .into_iter()
+            .take(q.limit)
+            .map(|t| t.row.clone())
+            .collect())
+    }
+
+    fn get(&mut self, id: &str) -> Result<Ticket> {
+        self.calls.push(format!("get {id}"));
+        self.get_ref(id).cloned()
+    }
+
+    fn categories(&mut self) -> Result<Vec<String>> {
+        Ok(self.categories.clone())
+    }
+
+    fn pick(&mut self, kind: PickKind, text: &str) -> Result<Vec<PickItem>> {
+        self.calls.push(format!("pick {text}"));
+        let n = text.to_lowercase();
+        let bare = n.trim_start_matches("ft-").trim_start_matches("as-");
+        Ok(match kind {
+            PickKind::Ticket => self
+                .tickets
+                .values()
+                .filter(|t| {
+                    n.is_empty()
+                        || t.row.subject.to_lowercase().contains(&n)
+                        || t.row.id.to_lowercase().contains(&n)
+                        || t.row.id.trim_start_matches("FT-") == bare
+                })
+                .take(8)
+                .map(|t| PickItem {
+                    id: t.row.id.clone(),
+                    label: t.row.subject.clone(),
+                })
+                .collect(),
+            PickKind::Asset => self
+                .assets
+                .iter()
+                .filter(|a| {
+                    n.is_empty()
+                        || a.label.to_lowercase().contains(&n)
+                        || a.id.to_lowercase().contains(&n)
+                })
+                .cloned()
+                .collect(),
+        })
+    }
+
+    fn plan(&mut self, ops: &[Op]) -> Result<Plan> {
+        self.calls.push("plan".into());
+        let (mut plan, _) = self.build(ops)?;
+        plan.plan_id = format!("pl-{}", self.next_plan);
+        self.next_plan += 1;
+        self.plans
+            .insert(plan.plan_id.clone(), (ops.to_vec(), plan.clone()));
+        Ok(plan)
+    }
+
+    fn apply(&mut self, plan_id: &str) -> Result<Receipt> {
+        self.calls.push("apply".into());
+        let (ops, _) = self
+            .plans
+            .remove(plan_id)
+            .ok_or_else(|| BackendError::new("plan_not_found", format!("no plan {plan_id}")))?;
+        // Re-run on the live state: a write since the plan refuses it.
+        let (_, applied) = self.build(&ops)?;
+        let mut created = Vec::new();
+        for ch in &applied.changes {
+            match &ch.after {
+                Some(t) => {
+                    if ch.before.is_none() {
+                        created.push(t.row.id.clone());
+                        let n: u32 = t.row.id.trim_start_matches("FT-").parse().unwrap_or(0);
+                        self.next_ft = self.next_ft.max(n + 1);
+                    }
+                    self.tickets.insert(ch.id.clone(), t.clone());
+                }
+                None => {
+                    self.tickets.remove(&ch.id);
+                }
+            }
+        }
+        for l in &applied.links_removed {
+            self.links.retain(|x| x.id != l.id);
+        }
+        for l in &applied.links_added {
+            let n: u32 = l.id.trim_start_matches("LK-").parse().unwrap_or(0);
+            self.next_lk = self.next_lk.max(n + 1);
+            self.links.push(l.clone());
+        }
+        // A claim ends when the owner edits (spec §8.2.2, F-020 #3).
+        for ch in &applied.changes {
+            if let Some(t) = self.tickets.get_mut(&ch.id)
+                && ch.before.as_ref().is_some_and(|b| b.holder.is_some())
+            {
+                t.holder = None;
+            }
+        }
+        self.refresh_all();
+        let id = format!("rc-{}", self.next_rc);
+        self.next_rc += 1;
+        // The receipt keeps the state after refresh for undo checks.
+        let mut applied = applied;
+        for ch in &mut applied.changes {
+            if let Some(t) = self.tickets.get(&ch.id) {
+                ch.after = Some(t.clone());
+            }
+        }
+        self.receipts.insert(id.clone(), applied);
+        self.applied.push(ops);
+        Ok(Receipt {
+            id,
+            summary: format!("{} change(s)", self.receipts.len()),
+            created,
+        })
+    }
+
+    fn comment(&mut self, id: &str, body: &str) -> Result<Receipt> {
+        self.calls.push("comment".into());
+        let t = self
+            .tickets
+            .get_mut(id)
+            .ok_or_else(|| BackendError::new("not_found", format!("{id} not found")))?;
+        if body.trim().is_empty() {
+            return Err(BackendError::new(
+                "invalid_argument",
+                "a comment cannot be empty",
+            ));
+        }
+        let no = t.comments.len() as u32 + 1;
+        t.comments.push(Comment {
+            no,
+            by: "flynn".into(),
+            at: "15:50".into(),
+            body: body.into(),
+        });
+        let rc = format!("rc-{}", self.next_rc);
+        self.next_rc += 1;
+        Ok(Receipt {
+            id: rc,
+            summary: format!("{id}#c{no}"),
+            created: vec![format!("{id}#c{no}")],
+        })
+    }
+
+    fn release(&mut self, id: &str, reason: &str) -> Result<Receipt> {
+        self.calls.push(format!("release {id} {reason}"));
+        let t = self
+            .tickets
+            .get_mut(id)
+            .ok_or_else(|| BackendError::new("not_found", format!("{id} not found")))?;
+        if t.holder.take().is_none() {
+            return Err(BackendError::new(
+                "claim_not_found",
+                format!("{id} has no claim"),
+            ));
+        }
+        self.refresh_all();
+        let rc = format!("rc-{}", self.next_rc);
+        self.next_rc += 1;
+        Ok(Receipt {
+            id: rc,
+            summary: format!("released {id}"),
+            created: Vec::new(),
+        })
+    }
+}

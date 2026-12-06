@@ -26,6 +26,8 @@ pub enum LensOutcome {
     CloseOverlay,
     /// Nothing visible.
     None,
+    /// Several outcomes in order (close one overlay, open the next).
+    Sequence(Vec<LensOutcome>),
 }
 
 /// A UI plugin.
@@ -45,6 +47,37 @@ pub trait Lens {
     fn run(&mut self, _action: &ActionId) -> LensOutcome {
         LensOutcome::None
     }
+
+    /// Whether the open overlay (the innermost one, owned by this lens) is
+    /// taking typed text. While it is, plain keys go to [`Lens::text_key`]
+    /// first; keys it does not take (enter, esc, ctrl and ⌘ keys) still go
+    /// through the registry, so every command key stays an action.
+    fn wants_text(&self, _overlay: &str) -> bool {
+        false
+    }
+
+    /// A key typed into a text overlay. `None` means "not taken": the core
+    /// then looks it up in the keymap as usual.
+    fn text_key(&mut self, _overlay: &str, _key: KeyPress) -> Option<LensOutcome> {
+        None
+    }
+
+    /// Pasted text: into the lens's open text overlay, or (with no overlay
+    /// open) while the lens's panel has focus. `None` means not taken.
+    fn paste(&mut self, _overlay: Option<&str>, _text: &str) -> Option<LensOutcome> {
+        None
+    }
+
+    /// What one of this lens's overlays shows.
+    fn overlay_body(&self, _overlay: &str) -> Option<Body> {
+        None
+    }
+
+    /// The core closed one of this lens's overlays (esc, or focus moved).
+    fn overlay_closed(&mut self, _overlay: &str) {}
+
+    /// Time passes (milliseconds since the shell started); a lens may poll.
+    fn tick(&mut self, _elapsed_ms: u64) {}
 }
 
 /// Keys no lens may ever bind, in any scope: the leader (`space` and every

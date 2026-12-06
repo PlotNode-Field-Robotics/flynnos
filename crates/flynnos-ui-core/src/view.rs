@@ -5,6 +5,7 @@ use crate::actions::{FooterHint, PaletteEntry, WhichKeyEntry};
 use crate::hints::Hint;
 use crate::layout::{PanelId, Rect};
 use crate::theme::Role;
+use crate::tickets::vm::{ModalVm, TicketsVm};
 
 /// A run of text in one role.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +49,10 @@ pub enum Body {
         items: Vec<Line>,
         selected: Option<usize>,
     },
+    /// The tickets view (list + full ticket, or lanes).
+    Tickets(Box<TicketsVm>),
+    /// A lens dialog: editors, previews, the question panel.
+    Modal(Box<ModalVm>),
 }
 
 /// One panel of the main view.
@@ -146,9 +151,9 @@ pub enum OverlayVm {
     Help { entries: Vec<WhichKeyEntry> },
     /// ⌘`: the pop-up terminal (a placeholder until the ARCADE shell lands).
     Terminal { message: String },
-    /// A lens overlay (viewer, editor, question panel); the lens draws its
-    /// content later, the core only knows it is open.
-    Lens { name: String },
+    /// A lens overlay (viewer, editor, question panel). `body` is what the
+    /// lens fills it with; `None` while the lens has nothing to draw yet.
+    Lens { name: String, body: Option<Body> },
 }
 
 /// Everything a shell needs for one frame.

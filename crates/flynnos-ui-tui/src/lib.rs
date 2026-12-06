@@ -7,6 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+mod tickets;
+pub use tickets::{render_modal, render_tickets};
+
 use flynnos_ui_core::view::{Line, OverlayVm, StatusVm, TopBarVm};
 use flynnos_ui_core::{
     Body, BootVm, CheckState, Hint, MainVm, PanelVm, Role, ScreenVm, Span, Theme, ViewModel,
@@ -391,6 +394,8 @@ fn render_body(body: &Body, area: Rect, theme: &Theme, buf: &mut Buffer) {
                 );
             }
         }
+        Body::Tickets(vm) => render_tickets(vm, area, theme, buf),
+        Body::Modal(m) => render_modal(m, area, theme, buf),
         Body::List { items, selected } => {
             for (i, line) in items.iter().take(usize::from(area.height)).enumerate() {
                 let sel = *selected == Some(i);
@@ -671,7 +676,10 @@ fn render_overlay(o: &OverlayVm, theme: &Theme, buf: &mut Buffer) {
                 );
             }
         }
-        OverlayVm::Lens { name } => {
+        OverlayVm::Lens {
+            body: Some(body), ..
+        } => render_body(body, area, theme, buf),
+        OverlayVm::Lens { name, body: None } => {
             let r = centered(area, 48, 5);
             let inner = popup(r, &name.to_uppercase(), theme, buf);
             if inner.height > 0 {
