@@ -2,7 +2,7 @@
 //!
 //! - **Pattern:** Elm / Crux. [`Event`] → [`Model::update`] → [`Model::view`]
 //!   gives a [`ViewModel`]. Time, the grid size and service status arrive as
-//!   events; the only effect out is [`Effect::Quit`]. No I/O, std only.
+//!   events; the effects out are [`Effect::Quit`] and the pop-up terminal's open, close and keys. No I/O, std only.
 //! - **One actions registry** ([`Registry`]): each action is defined once with
 //!   an id, a title, default keys and a GEM page. The keymap, which-key, the
 //!   ⌘K / `:` palette, the status-bar key hints and the help overlay are all
@@ -39,5 +39,6 @@ pub use layout::{Direction, Layout, PanelId, Rect};
 pub use lens::{Lens, LensOutcome, Registrar, StubLens};
 pub use theme::{Rgb, Role, Theme};
 pub use view::{
-    Body, BootCheck, BootVm, CheckState, MainVm, OverlayVm, PanelVm, ScreenVm, Span, ViewModel,
+    Body, BootCheck, BootVm, CheckState, MainVm, OverlayVm, PanelVm, ScreenVm, Span, TerminalVm,
+    ViewModel, terminal_grid, terminal_rect,
 };

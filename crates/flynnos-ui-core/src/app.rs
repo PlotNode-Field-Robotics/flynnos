@@ -13,7 +13,7 @@ use crate::text_size::TextSize;
 use crate::theme::Role;
 use crate::view::{
     Body, BootCheck, BootVm, CheckState, MainVm, OverlayVm, PanelVm, ScreenVm, Span, StatusVm,
-    TopBarVm, ViewModel,
+    TerminalVm, TopBarVm, ViewModel,
 };
 
 /// The owner's name inside FlynnOS (F-018 #8).
@@ -50,6 +50,9 @@ pub enum Event {
     Run(ActionId),
     /// Pasted text (the shell's paste, with newlines kept).
     Paste(String),
+    /// The pop-up terminal's screen from the shell (a session grid), or
+    /// `None` when the shell has no session.
+    Terminal(Option<TerminalVm>),
 }
 
 /// The service as the shell sees it.
@@ -64,6 +67,13 @@ pub enum GriddStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     Quit,
+    /// The pop-up terminal opened: start a session (size: [`crate::terminal_grid`]).
+    TerminalOpen,
+    /// The pop-up terminal was closed: end the session.
+    TerminalClose,
+    /// A key for the live terminal session (it owns the keyboard while it
+    /// runs; only ⌘T and ⌘Q stay with the UI).
+    TerminalKey(KeyPress),
 }
 
 /// Input mode.
@@ -121,6 +131,7 @@ pub struct Model {
     hint_typed: String,
     help_open: bool,
     terminal_open: bool,
+    terminal_screen: Option<TerminalVm>,
     /// Lens overlays (viewer, editor, question), innermost last.
     overlays: Vec<String>,
     boot_checks: Vec<BootCheck>,
@@ -145,7 +156,7 @@ fn core_actions() -> Vec<Action> {
             .key("f")
             .footer("hints"),
         Action::new("ui.terminal", "Pop-up terminal on ARCADE")
-            .key("cmd-`")
+            .key("cmd-t")
             .footer("terminal"),
         Action::new("ui.focus.logs", "Focus Logs")
             .key("l")
@@ -228,6 +239,7 @@ impl Model {
             hint_typed: String::new(),
             help_open: false,
             terminal_open: false,
+            terminal_screen: None,
             overlays: Vec::new(),
             boot_checks: Vec::new(),
             boot_done_at: None,
@@ -396,6 +408,10 @@ impl Model {
                 Vec::new()
             }
             Event::Run(id) => self.run(&id),
+            Event::Terminal(t) => {
+                self.terminal_screen = t;
+                Vec::new()
+            }
             Event::Key(key) => self.key(key),
         }
     }
@@ -427,6 +443,16 @@ impl Model {
             }
             self.screen = Screen::Main;
             return Vec::new();
+        }
+        // A live terminal owns the keyboard. ⌘T closes it and ⌘Q quits;
+        // everything else, esc and the leader included, is the shell's.
+        if self.terminal_open && self.terminal_screen.as_ref().is_some_and(|t| t.live) {
+            return match self.keymap().feed(&[], key) {
+                KeyMatch::Action(id) if matches!(id.as_str(), "ui.terminal" | "ui.quit") => {
+                    self.run(&id)
+                }
+                _ => vec![Effect::TerminalKey(key)],
+            };
         }
         match self.mode {
             Mode::Palette => self.palette_key(key),
@@ -682,7 +708,14 @@ impl Model {
                     self.mode = Mode::Hints;
                 }
             }
-            "ui.terminal" => self.terminal_open = !self.terminal_open,
+            "ui.terminal" => {
+                self.terminal_open = !self.terminal_open;
+                return vec![if self.terminal_open {
+                    Effect::TerminalOpen
+                } else {
+                    Effect::TerminalClose
+                }];
+            }
             "ui.focus.logs" => self.set_focus(PanelId::LOGS),
             "ui.focus.tickets" => self.set_focus(PanelId::TICKETS),
             "ui.focus.system" => self.set_focus(PanelId::SYSTEM),
@@ -720,6 +753,7 @@ impl Model {
             "ui.cancel" => {
                 if self.terminal_open {
                     self.terminal_open = false;
+                    return vec![Effect::TerminalClose];
                 } else if self.help_open {
                     self.help_open = false;
                 } else if !self.overlays.is_empty() {
@@ -948,9 +982,8 @@ impl Model {
         }
         if self.terminal_open {
             return Some(OverlayVm::Terminal {
-                message:
-                    "The pop-up terminal opens a shell on ARCADE. It arrives with the arcade lens."
-                        .to_string(),
+                message: "starting the session on ARCADE…".to_string(),
+                screen: self.terminal_screen.clone(),
             });
         }
         if self.help_open {

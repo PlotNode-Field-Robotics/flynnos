@@ -41,4 +41,4 @@
  ┃ purchase ✦ idea · j/k move · enter open                         │                                                                                                                        ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets   enter open   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump   V views   x select   ⌘K command   f hints   ⌘` terminal    ? keys    14pt
+ NORMAL  main › tickets   enter open   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump   V views   x select   ⌘K command   f hints   ⌘T terminal    ? keys    14pt

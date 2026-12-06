@@ -133,6 +133,37 @@ pub enum ScreenVm {
     Main(MainVm),
 }
 
+/// A terminal session's screen, drawn into the pop-up. The shell fills it
+/// (the core never touches a pty): `lines` are exactly the grid rows
+/// ([`terminal_grid`] says how big it is), in theme roles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalVm {
+    /// `flynn@arcade`: what the session is connected to.
+    pub title: String,
+    pub lines: Vec<Line>,
+    /// (column, row) of the cursor in the grid, if visible.
+    pub cursor: Option<(u16, u16)>,
+    /// True while the session runs; keys then go to it, not the keymap.
+    pub live: bool,
+    /// The border's right-hand note: `ssh`, `session ended`, ...
+    pub status: String,
+}
+
+/// Where the pop-up terminal sits for a grid of `cols` x `rows`: centred,
+/// nine tenths wide and four fifths tall.
+pub fn terminal_rect(cols: u16, rows: u16) -> Rect {
+    let w = (cols / 10 * 9).max(40).min(cols);
+    let h = (rows / 5 * 4).max(8).min(rows);
+    Rect::new((cols - w) / 2, (rows - h) / 2, w, h)
+}
+
+/// The cells inside the pop-up's border and padding: (columns, rows). The
+/// shell sizes the session's pty to this, the renderer draws exactly this.
+pub fn terminal_grid(cols: u16, rows: u16) -> (u16, u16) {
+    let r = terminal_rect(cols, rows);
+    (r.width.saturating_sub(4), r.height.saturating_sub(2))
+}
+
 /// A pop-up over the screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayVm {
@@ -149,8 +180,12 @@ pub enum OverlayVm {
     },
     /// `?`: the keys you can press now.
     Help { entries: Vec<WhichKeyEntry> },
-    /// ⌘`: the pop-up terminal (a placeholder until the ARCADE shell lands).
-    Terminal { message: String },
+    /// ⌘T: the pop-up terminal. `screen` is the live session's grid when the
+    /// shell has one; `message` says what to do when it does not.
+    Terminal {
+        message: String,
+        screen: Option<TerminalVm>,
+    },
     /// A lens overlay (viewer, editor, question panel). `body` is what the
     /// lens fills it with; `None` while the lens has nothing to draw yet.
     Lens { name: String, body: Option<Body> },
