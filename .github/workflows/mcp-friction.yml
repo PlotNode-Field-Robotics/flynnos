@@ -1,0 +1,174 @@
+# Runs a Claude agent against our own MCP server, from the inside, and writes a
+# friction report. Manual only, and it spends real API credits.
+#
+# - `workflow_dispatch` is the only trigger. The job refuses any ref but main,
+#   so a dispatch from another branch cannot run that branch's code with the key.
+# - The key lives in the Environment `tool-budget` (restricted to main) and is in
+#   the env of the one step that runs the agent. It is never printed. The build,
+#   the seed and the install steps run without it.
+# - Bounded three ways: `--max-turns` (input, default 150), `--max-budget-usd`
+#   (fixed at 10; the pinned Claude Code supports it) and a hard `timeout`.
+# - The agent has only the FlynnOS MCP server: built-in tools are switched off
+#   (`--tools ""`), only `mcp__flynnos__*` is allowed and `--strict-mcp-config`
+#   ignores every other server.
+# - Synthetic data only: the ledger is a fresh temp file seeded by
+#   .github/scripts/mcp_seed.py through the binary's own MCP tools.
+name: mcp-friction
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Claude model for the agent
+        type: string
+        default: claude-opus-5-5
+      max_turns:
+        description: Maximum agent turns (1 to 300)
+        type: string
+        default: "150"
+
+permissions: {}
+
+concurrency:
+  group: mcp-friction
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  # Exact pin: bump on purpose. Has --max-turns and --max-budget-usd.
+  CLAUDE_CODE_VERSION: 2.1.337
+  MAX_BUDGET_USD: "10"
+
+jobs:
+  friction:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    environment: tool-budget
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash # -eo pipefail
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check the inputs
+        env:
+          MODEL: ${{ inputs.model }}
+          MAX_TURNS: ${{ inputs.max_turns }}
+        run: |
+          [[ "$MODEL" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo "bad model name"; exit 1; }
+          [[ "$MAX_TURNS" =~ ^[0-9]{1,3}$ ]] && (( MAX_TURNS >= 1 && MAX_TURNS <= 300 )) \
+            || { echo "max_turns must be 1 to 300"; exit 1; }
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Build and install with no secret in the environment (build scripts and
+      # npm install run here). npm runs with --ignore-scripts.
+      - name: Build flynnos-mcp (release)
+        run: cargo build --release -p flynnos-mcp --locked
+
+      # package.json and package-lock.json pin the version and the integrity hashes.
+      - name: Install the pinned Claude Code
+        run: |
+          mkdir -p "$RUNNER_TEMP/cc"
+          cp .github/mcp-friction/package.json .github/mcp-friction/package-lock.json "$RUNNER_TEMP/cc/"
+          (cd "$RUNNER_TEMP/cc" && npm ci --ignore-scripts --no-audit --no-fund)
+          v=$("$RUNNER_TEMP/cc/node_modules/.bin/claude" --version)
+          echo "$v"
+          [[ "$v" == "${CLAUDE_CODE_VERSION}"* ]] || { echo "unexpected claude version"; exit 1; }
+
+      - name: Seed a fresh ledger
+        run: |
+          work="$RUNNER_TEMP/friction"
+          mkdir -p "$work/home" "$work/cwd"
+          python3 -I .github/scripts/mcp_seed.py "$PWD/target/release/flynnos-mcp" "$work/ledger.seg"
+          # stop the shared ledger service the seed started; the agent starts its own
+          pkill -f "flynnos-mcp .*--hub" -u "$(id -u)" || true
+          # the server starts without the key even though claude has it
+          cat > "$work/mcp.json" <<JSON
+          {"mcpServers":{"flynnos":{"command":"/usr/bin/env",
+            "args":["-u","ANTHROPIC_API_KEY","$PWD/target/release/flynnos-mcp",
+              "--data","$work/ledger.seg","--agent","friction-agent","--session","friction"]}}}
+          JSON
+          python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$work/mcp.json"
+
+      # The only step that sees the key.
+      - name: Run the agent
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MODEL: ${{ inputs.model }}
+          MAX_TURNS: ${{ inputs.max_turns }}
+          HOME: ${{ runner.temp }}/friction/home
+          DISABLE_AUTOUPDATER: "1"
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+        run: |
+          work="$RUNNER_TEMP/friction"
+          prompt=$(cat "$PWD/.github/prompts/mcp-friction.md")
+          claude="$RUNNER_TEMP/cc/node_modules/.bin/claude"
+          # Run from an empty directory so no CLAUDE.md or .claude/ of this repo loads.
+          cd "$work/cwd"
+          set +e
+          timeout --signal=TERM --kill-after=30s 60m \
+            "$claude" -p "$prompt" \
+              --mcp-config "$work/mcp.json" --strict-mcp-config \
+              --setting-sources "" --permission-mode dontAsk \
+              --tools "" --allowedTools "mcp__flynnos__*" \
+              --disallowedTools "Bash,Read,Write,Edit,WebFetch,WebSearch,Task,NotebookEdit" \
+              --disable-slash-commands --no-session-persistence \
+              --max-turns "$MAX_TURNS" --max-budget-usd "$MAX_BUDGET_USD" \
+              --model "$MODEL" \
+              --output-format stream-json --verbose \
+              < /dev/null > "$work/transcript.jsonl" 2> "$work/stderr.log"
+          echo "claude exit code: $?"
+          exit 0
+
+      - name: Extract the report
+        env:
+          MODEL: ${{ inputs.model }}
+          MAX_TURNS: ${{ inputs.max_turns }}
+        run: |
+          work="$RUNNER_TEMP/friction"
+          out="$work/out"; mkdir -p "$out"
+          # The agent must have had only the FlynnOS tools. Fail before publishing.
+          jq -e -s '[.[] | select(.type=="system" and .subtype=="init")] | length >= 1
+            and all(.[]; (.tools | length) > 0 and all(.tools[]; startswith("mcp__flynnos__")))' \
+            "$work/transcript.jsonl" > /dev/null \
+            || { echo "the init message lists tools other than mcp__flynnos__*; not publishing"; exit 1; }
+          # Belt and braces: the key is never in the env of the earlier steps and
+          # is not echoed, but refuse to publish anything shaped like one.
+          if grep -qE 'sk-ant-[A-Za-z0-9_-]{10,}|Bearer |ANTHROPIC_API_KEY=' "$work"/transcript.jsonl "$work"/stderr.log; then
+            echo "a key-shaped string is in the transcript; not publishing it"; exit 1
+          fi
+          cp "$work/transcript.jsonl" "$out/transcript.jsonl"
+          tail -c 20000 "$work/stderr.log" > "$out/stderr-tail.log"
+          jq -r 'select(.type=="result") | .result // empty' "$out/transcript.jsonl" > "$out/report.md" || true
+          jq -c 'select(.type=="result") | del(.result)' "$out/transcript.jsonl" > "$out/run-stats.json" || true
+          {
+            echo "## MCP friction report"
+            echo
+            echo "Model \`${MODEL}\`, max turns ${MAX_TURNS}, budget cap \$${MAX_BUDGET_USD}, Claude Code ${CLAUDE_CODE_VERSION}, commit \`${GITHUB_SHA}\`."
+            echo
+            if [ -s "$out/report.md" ]; then
+              head -c 500000 "$out/report.md"
+            else
+              echo "_The agent did not produce a final report (turn or budget limit, or an error). Run stats:_"
+              echo
+              echo '```json'; head -c 4000 "$out/run-stats.json"; echo '```'
+            fi
+          } > "$out/summary.md"
+          cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mcp-friction-${{ github.run_id }}
+          path: ${{ runner.temp }}/friction/out
+          retention-days: 7
+          if-no-files-found: error
