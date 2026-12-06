@@ -292,6 +292,7 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 4. Grants live on ARCADE in a locked auth folder, outside the ledger and exports.
 5. Refresh reuse grace: up to 3 within 30 seconds.
 6. Claude Code's localhost login is built and tested, then shipped switched off.
+7. An approval lasts at most 1 year (renewing silently inside that), then needs the PIN again.
 
 ## F-031 (2026-12-06): Claude has its own admin account on ARCADE
 Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 12:03).
