@@ -61,8 +61,8 @@ pub struct Checked {
 }
 
 /// A consent page just opened: the id goes in the form, the cookie in the
-/// browser.
-#[derive(Clone, Debug)]
+/// browser. `Debug` hides the cookie.
+#[derive(Clone)]
 pub struct Opened {
     pub id: String,
     pub display: String,
@@ -87,7 +87,8 @@ pub struct ConsentView {
     pub pin_locked: bool,
 }
 
-#[derive(Clone, Debug)]
+/// `Debug` hides the PIN.
+#[derive(Clone)]
 pub enum Decision {
     Approve {
         pin: String,
@@ -97,7 +98,8 @@ pub enum Decision {
     Deny,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` hides the query of a redirect (it may carry a code).
+#[derive(Clone, PartialEq, Eq)]
 pub enum Confirmed {
     /// Send the browser here (a code, or `error=access_denied`).
     Redirect { url: String, approved: bool },
@@ -119,8 +121,9 @@ pub enum Begin {
     VerifyPin { scopes: ScopeSet, label: String },
 }
 
-/// The form of `POST /token`.
-#[derive(Clone, Debug, Default)]
+/// The form of `POST /token`. `Debug` hides the code, verifier and refresh
+/// token.
+#[derive(Clone, Default)]
 pub struct TokenRequest {
     pub grant_type: Option<String>,
     pub code: Option<String>,
@@ -132,7 +135,8 @@ pub struct TokenRequest {
     pub scope: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` hides both tokens.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenOk {
     pub access_token: String,
     pub refresh_token: String,
@@ -171,7 +175,96 @@ pub struct AccessOk {
     /// Token scopes ∩ the client's current config scopes. May be empty
     /// (then the caller answers 403 `insufficient_scope`).
     pub scopes: ScopeSet,
-    pub token_hash: String,
+    /// The first 8 hex of the token's hash: all a log may carry.
+    pub token_prefix: String,
+}
+
+const HIDDEN: &str = "<hidden>";
+
+fn hide(o: &Option<String>) -> Option<&'static str> {
+    o.as_ref().map(|_| HIDDEN)
+}
+
+/// A URL without its query (where a code would be).
+fn url_head(u: &str) -> String {
+    match u.split_once('?') {
+        Some((h, _)) => format!("{h}?<hidden>"),
+        None => u.to_string(),
+    }
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Opened")
+            .field("id", &self.id)
+            .field("display", &self.display)
+            .field("cookie", &HIDDEN)
+            .field("created", &self.created)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Decision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Decision::Approve { scopes, label, .. } => f
+                .debug_struct("Approve")
+                .field("pin", &HIDDEN)
+                .field("scopes", scopes)
+                .field("label", label)
+                .finish(),
+            Decision::Deny => f.write_str("Deny"),
+        }
+    }
+}
+
+impl std::fmt::Debug for Confirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Confirmed::Redirect { url, approved } => f
+                .debug_struct("Redirect")
+                .field("url", &url_head(url))
+                .field("approved", approved)
+                .finish(),
+            Confirmed::Retry { message, wrong_pin } => f
+                .debug_struct("Retry")
+                .field("message", message)
+                .field("wrong_pin", wrong_pin)
+                .finish(),
+            Confirmed::Locked => f.write_str("Locked"),
+            Confirmed::SourceBlocked => f.write_str("SourceBlocked"),
+            Confirmed::Gone => f.write_str("Gone"),
+        }
+    }
+}
+
+impl std::fmt::Debug for TokenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenRequest")
+            .field("grant_type", &self.grant_type)
+            .field("code", &hide(&self.code))
+            .field("redirect_uri", &self.redirect_uri)
+            .field("code_verifier", &hide(&self.code_verifier))
+            .field("client_id", &self.client_id)
+            .field("refresh_token", &hide(&self.refresh_token))
+            .field("resource", &self.resource)
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for TokenOk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenOk")
+            .field("access_token", &HIDDEN)
+            .field("refresh_token", &HIDDEN)
+            .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
+            .field("grant_id", &self.grant_id)
+            .field("event", &self.event)
+            .field("replaced", &self.replaced)
+            .finish()
+    }
 }
 
 /// Percent-encode for a query value (everything but unreserved).
@@ -211,11 +304,21 @@ fn source_mut<'s>(st: &'s mut State, addr: &str) -> &'s mut Source {
     if let Some(i) = st.sources.iter().position(|s| s.addr == addr) {
         return &mut st.sources[i];
     }
+    if st.sources.len() >= MAX_SOURCES {
+        // forget the oldest source that is not blocked; blocked ones stay
+        if let Some(i) = (0..st.sources.len())
+            .filter(|&i| !st.sources[i].blocked)
+            .min_by_key(|&i| st.sources[i].window_start)
+        {
+            st.sources.remove(i);
+        }
+    }
     st.sources.push(Source {
         addr: addr.to_string(),
         ..Default::default()
     });
-    st.sources.last_mut().expect("just pushed")
+    let n = st.sources.len();
+    &mut st.sources[n - 1]
 }
 
 fn source_blocked(st: &State, addr: &str) -> bool {
@@ -240,7 +343,7 @@ impl Engine {
     }
 
     /// The same, allowing a plain-http loopback issuer: tests only.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn for_tests(
         clients: Vec<ClientConfig>,
         issuer: &str,
@@ -330,9 +433,10 @@ impl Engine {
         }
         let requested = match p.scope.as_deref() {
             None => client.preselect.clone(),
+            Some(s) if s.len() > MAX_SCOPE_PARAM => return e("invalid_scope", "scope is too long"),
             Some(s) => match ScopeSet::parse(s) {
                 Ok(x) => x,
-                Err(m) => return e("invalid_scope", &m),
+                Err(_) => return e("invalid_scope", "unknown scope"),
             },
         };
         Ok(Checked {
@@ -380,16 +484,7 @@ impl Engine {
         if source_blocked(st, source) {
             return Err(AuthorizeError::SourceBlocked);
         }
-        let s = source_mut(st, source);
-        if now - s.window_start >= 60 * 60 * 1000 || now < s.window_start {
-            s.window_start = now;
-            s.consents = 0;
-        }
-        s.consents += 1;
-        if s.consents > SOURCE_CONSENTS_PER_HOUR {
-            s.blocked = true;
-            return Err(AuthorizeError::SourceBlocked);
-        }
+        // the global limit first: a refused request costs no source entry
         if st.consents.len() >= MAX_OPEN_CONSENTS {
             return Err(self.err_redirect(
                 &c.redirect_uri,
@@ -397,6 +492,16 @@ impl Engine {
                 "temporarily_unavailable",
                 "too many approvals are waiting; try again in a few minutes",
             ));
+        }
+        let s = source_mut(st, source);
+        if now.saturating_sub(s.window_start) >= 60 * 60 * 1000 || now < s.window_start {
+            s.window_start = now;
+            s.consents = 0;
+        }
+        s.consents = s.consents.saturating_add(1);
+        if s.consents > SOURCE_CONSENTS_PER_HOUR {
+            s.blocked = true;
+            return Err(AuthorizeError::SourceBlocked);
         }
         let cookie = secret::new_secret(rng, secret::COOKIE);
         let o = Opened {
@@ -520,6 +625,10 @@ impl Engine {
     /// answers [`Begin::VerifyPin`] the try is already counted in `st`: save
     /// it, release the lock, run the (single-flight) PIN check, then call
     /// [`Engine::finish_confirm`] under the lock again.
+    ///
+    /// The caller must take the single Argon2 slot **before** calling this
+    /// (and answer 429 when it is busy), so at most one PIN check runs at a
+    /// time and no try is counted that will not be checked.
     #[allow(clippy::too_many_arguments)]
     pub fn begin_confirm(
         &self,
@@ -546,7 +655,13 @@ impl Engine {
         if let Some((sc, lb)) = st.consents[idx].local_approval.clone() {
             return Begin::Done(self.issue_code(st, idx, sc, lb, "local", now, rng));
         }
-        if source_blocked(st, source) {
+        if source_blocked(st, source)
+            || st
+                .sources
+                .iter()
+                .any(|s| s.addr == source && s.wrong_pins >= SOURCE_WRONG_PINS_TO_BLOCK)
+        {
+            source_mut(st, source).blocked = true;
             return Begin::Done(Confirmed::SourceBlocked);
         }
         let client = self
@@ -583,9 +698,12 @@ impl Engine {
             st.pin_lock.locked = true;
             return Begin::Done(Confirmed::Locked);
         }
-        // count the try before the check, so parallel tries cannot exceed it
-        st.pin_lock.failures += 1;
-        st.consents[idx].tries += 1;
+        // count the try before the check (globally, per request and per
+        // source), so parallel tries cannot exceed any limit
+        st.pin_lock.failures = st.pin_lock.failures.saturating_add(1);
+        st.consents[idx].tries = st.consents[idx].tries.saturating_add(1);
+        let s = source_mut(st, source);
+        s.wrong_pins = s.wrong_pins.saturating_add(1);
         Begin::VerifyPin { scopes, label }
     }
 
@@ -609,18 +727,26 @@ impl Engine {
             if let Some(s) = st.sources.iter_mut().find(|s| s.addr == source) {
                 s.wrong_pins = 0;
             }
-            return match idx {
-                Some(i) if self.client(&st.consents[i].client_id).is_some() => {
-                    self.issue_code(st, i, scopes, label, "pin", now, rng)
-                }
-                _ => Confirmed::Gone,
+            let Some(i) = idx else {
+                return Confirmed::Gone;
             };
+            // the client may have changed while the PIN was checked
+            let ok = self.client(&st.consents[i].client_id).is_some_and(|c| {
+                !scopes.is_empty()
+                    && scopes.is_subset(&c.scopes)
+                    && scopes.check_consistent().is_ok()
+                    && client::label_ok(&label)
+            });
+            if !ok {
+                return self.denied(st, i, "this app's allowed access changed; try again");
+            }
+            return self.issue_code(st, i, scopes, label, "pin", now, rng);
         }
         if st.pin_lock.failures >= PIN_FAILURES_TO_LOCK {
             st.pin_lock.locked = true;
         }
+        // the try was already counted for this source in begin_confirm
         let s = source_mut(st, source);
-        s.wrong_pins += 1;
         if s.wrong_pins >= SOURCE_WRONG_PINS_TO_BLOCK {
             s.blocked = true;
         }
@@ -742,13 +868,17 @@ impl Engine {
         let at = secret::new_secret(rng, secret::ACCESS);
         let rt = secret::new_secret(rng, secret::REFRESH);
         g.refresh.hash = secret::hash(&rt);
-        g.refresh.expires = (now + REFRESH_TTL_MS).min(g.ends);
+        g.refresh.expires = now.saturating_add(REFRESH_TTL_MS).min(g.ends);
         g.access.push(Access {
             hash: secret::hash(&at),
-            expires: (now + ACCESS_TTL_MS).min(g.ends),
+            expires: now.saturating_add(ACCESS_TTL_MS).min(g.ends),
             generation: g.refresh.generation,
             scopes: scopes.clone(),
         });
+        let n = g.access.len();
+        if n > ACCESS_KEEP {
+            g.access.drain(..n - ACCESS_KEEP);
+        }
         g.last_used = now;
         (at, rt)
     }
@@ -824,14 +954,12 @@ impl Engine {
         if !ct_eq(secret::s256(v).as_bytes(), c.challenge.as_bytes()) {
             return fail(st, terr("invalid_grant", "PKCE verification failed"));
         }
-        if let Some(res) = r.resource.as_deref()
-            && res != c.resource
-        {
+        if r.resource.as_deref() != Some(c.resource.as_str()) {
             return fail(
                 st,
                 terr(
                     "invalid_target",
-                    "resource does not match the authorization",
+                    "resource is missing or does not match the authorization",
                 ),
             );
         }
@@ -852,7 +980,7 @@ impl Engine {
             }
         }
         let ends = if self.grant_max_ms > 0 {
-            now + self.grant_max_ms
+            now.saturating_add(self.grant_max_ms)
         } else {
             i64::MAX
         };
@@ -901,37 +1029,54 @@ impl Engine {
         now: i64,
         rng: &dyn Rng,
     ) -> Result<TokenOk, TokenError> {
-        let cid = r
-            .client_id
-            .as_deref()
-            .ok_or_else(|| terr("invalid_request", "client_id is missing"))?;
-        let rt = r
-            .refresh_token
-            .as_deref()
-            .ok_or_else(|| terr("invalid_request", "refresh_token is missing"))?;
         let dead = || {
             terr(
                 "invalid_grant",
                 "the refresh token is invalid, expired or revoked; connect again",
             )
         };
-        let Some(client) = self.client(cid).cloned() else {
-            return Err(terr("invalid_client", "unknown or disabled client"));
-        };
+        let rt = r
+            .refresh_token
+            .as_deref()
+            .ok_or_else(|| terr("invalid_request", "refresh_token is missing"))?;
         if !secret::shaped(rt, secret::REFRESH) {
             return Err(dead());
         }
         let h = secret::hash(rt);
-        let found = st.grants.iter().position(|g| {
+        // classify the token first: a reuse revokes the grant whatever else
+        // the request says (client, resource, scope)
+        let Some(gi) = st.grants.iter().position(|g| {
             g.refresh.hash == h
                 || g.refresh.prev_hash.as_deref() == Some(h.as_str())
                 || g.refresh.retired.contains(&h)
-        });
-        let Some(gi) = found else {
+        }) else {
             return Err(dead());
         };
-        // every check below runs for a normal refresh and a grace reuse alike
         let g = &st.grants[gi];
+        let since = now.saturating_sub(g.refresh.rotated_at);
+        let current = g.refresh.hash == h;
+        let grace = !current
+            && g.refresh.prev_hash.as_deref() == Some(h.as_str())
+            && (0..=REFRESH_GRACE_MS).contains(&since)
+            && g.refresh.grace_used < REFRESH_GRACE_REUSES;
+        if !current && !grace {
+            let id = g.id.clone();
+            let was_live = g.live();
+            Self::revoke_idx(st, gi, "refresh token reused", now);
+            let mut e = dead();
+            if was_live {
+                e.revoked_grant = Some(id);
+            }
+            return Err(e);
+        }
+        // every check below runs for a normal refresh and a grace reuse alike
+        let cid = r
+            .client_id
+            .as_deref()
+            .ok_or_else(|| terr("invalid_request", "client_id is missing"))?;
+        let Some(client) = self.client(cid).cloned() else {
+            return Err(terr("invalid_client", "unknown or disabled client"));
+        };
         if g.client_id != cid || !g.live() || g.refresh.expires <= now || g.ends <= now {
             return Err(dead());
         }
@@ -943,8 +1088,11 @@ impl Engine {
         let allowed = g.scopes.intersect(&client.scopes);
         let scopes = match r.scope.as_deref() {
             None => allowed,
+            Some(s) if s.len() > MAX_SCOPE_PARAM => {
+                return Err(terr("invalid_scope", "scope is too long"));
+            }
             Some(s) => {
-                let x = ScopeSet::parse(s).map_err(|m| terr("invalid_scope", m))?;
+                let x = ScopeSet::parse(s).map_err(|_| terr("invalid_scope", "unknown scope"))?;
                 if !x.is_subset(&allowed) {
                     return Err(terr("invalid_scope", "scope may only narrow the grant"));
                 }
@@ -955,39 +1103,36 @@ impl Engine {
             return Err(terr("invalid_scope", "no scope this app may still have"));
         }
         let g = &mut st.grants[gi];
-        let since = now - g.refresh.rotated_at;
+        let retire = |g: &mut Grant, old: String| {
+            g.refresh.retired.push(old);
+            let n = g.refresh.retired.len();
+            if n > RETIRED_KEEP {
+                g.refresh.retired.drain(..n - RETIRED_KEEP);
+            }
+        };
         let event;
-        if g.refresh.hash == h {
-            // a normal rotation
+        if current {
+            // a normal rotation: the presented token becomes the previous one
             let old = std::mem::take(&mut g.refresh.hash);
             if let Some(p) = g.refresh.prev_hash.take() {
-                g.refresh.retired.push(p);
-                let n = g.refresh.retired.len();
-                if n > RETIRED_KEEP {
-                    g.refresh.retired.drain(..n - RETIRED_KEEP);
-                }
+                retire(g, p);
             }
             g.refresh.prev_hash = Some(old);
             g.refresh.rotated_at = now;
             g.refresh.grace_used = 0;
             g.refresh.generation += 1;
             event = "token.refreshed";
-        } else if g.refresh.prev_hash.as_deref() == Some(h.as_str())
-            && (0..=REFRESH_GRACE_MS).contains(&since)
-            && g.refresh.grace_used < REFRESH_GRACE_REUSES
-        {
-            // a retry after a lost response: replace the pair issued last
+        } else {
+            // a retry after a lost response: the pair issued last is replaced,
+            // and its refresh token is retired, so whoever holds it gets the
+            // grant revoked rather than a lasting copy
             let last = g.refresh.generation;
             g.access.retain(|a| a.generation != last);
+            let superseded = std::mem::take(&mut g.refresh.hash);
+            retire(g, superseded);
             g.refresh.grace_used += 1;
             g.refresh.generation += 1;
             event = "refresh.grace";
-        } else {
-            let id = g.id.clone();
-            Self::revoke_idx(st, gi, "refresh token reused", now);
-            let mut e = dead();
-            e.revoked_grant = Some(id);
-            return Err(e);
         }
         let (at, rt) = Self::new_pair(g, &scopes, now, rng);
         Ok(TokenOk {
@@ -1056,7 +1201,7 @@ impl Engine {
                 label: g.label.clone(),
                 agent: g.agent.clone(),
                 scopes: a.scopes.intersect(&client.scopes),
-                token_hash: h,
+                token_prefix: secret::short(&h).to_string(),
             });
         }
         None

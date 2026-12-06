@@ -740,7 +740,7 @@ fn code_rules() {
         "invalid_grant"
     );
     // wrong redirect, other client, wrong resource, expired
-    let checks: [(EditToken, &str, i64); 5] = [
+    let checks: [(EditToken, &str, i64); 6] = [
         (
             &|q| q.redirect_uri = Some("https://app.example/other".into()),
             "invalid_grant",
@@ -757,6 +757,7 @@ fn code_rules() {
             "invalid_target",
             21,
         ),
+        (&|q| q.resource = None, "invalid_target", 21),
         (&|_| (), "invalid_grant", 20 + CODE_TTL_MS),
     ];
     for (f, want, at) in checks {
@@ -767,6 +768,7 @@ fn code_rules() {
             redirect_uri: Some(claude().redirect_uris[0].clone()),
             code_verifier: Some(VERIFIER.into()),
             client_id: Some(claude().client_id),
+            resource: Some(RES.into()),
             ..Default::default()
         };
         f(&mut q);
@@ -841,6 +843,201 @@ fn refresh_grace_three_reuses_in_thirty_seconds() {
             .error,
         "invalid_grant"
     );
+}
+
+#[test]
+fn a_token_superseded_in_the_grace_revokes_the_grant() {
+    let e = eng();
+    let r = CounterRng::default();
+    let (mut st, t) = connected(&e, &r);
+    // the client rotates; a thief who stole the old token uses it in the grace
+    let legit = refresh(&e, &mut st, &claude(), &t.refresh_token, 1000, &r).unwrap();
+    let thief = refresh(&e, &mut st, &claude(), &t.refresh_token, 2000, &r).unwrap();
+    assert_eq!(thief.event, "refresh.grace");
+    // the client's next refresh uses its (now superseded) token: the grant
+    // dies, so the thief keeps nothing
+    let err = refresh(&e, &mut st, &claude(), &legit.refresh_token, 3000, &r).unwrap_err();
+    assert_eq!(err.revoked_grant.as_deref(), Some(t.grant_id.as_str()));
+    assert!(e.check_access(&st, &thief.access_token, 3001).is_none());
+    assert_eq!(
+        refresh(&e, &mut st, &claude(), &thief.refresh_token, 3002, &r)
+            .unwrap_err()
+            .error,
+        "invalid_grant"
+    );
+}
+
+#[test]
+fn a_reused_token_revokes_whatever_else_the_request_says() {
+    let e = eng();
+    let r = CounterRng::default();
+    let (mut st, t) = connected(&e, &r);
+    refresh(&e, &mut st, &claude(), &t.refresh_token, 1000, &r).unwrap();
+    // out of the grace, with a wrong client and a bad scope: still revoked
+    let q = TokenRequest {
+        grant_type: Some("refresh_token".into()),
+        refresh_token: Some(t.refresh_token.clone()),
+        client_id: Some("https://nobody.example/".into()),
+        scope: Some("owner".into()),
+        ..Default::default()
+    };
+    let err = e
+        .token(&mut st, &q, 1000 + REFRESH_GRACE_MS + 1, &r)
+        .unwrap_err();
+    assert_eq!(err.revoked_grant.as_deref(), Some(t.grant_id.as_str()));
+    assert!(!st.grants[0].live());
+}
+
+#[test]
+fn access_tokens_per_grant_are_bounded() {
+    let e = eng();
+    let r = CounterRng::default();
+    let (mut st, t) = connected(&e, &r);
+    let mut rt = t.refresh_token;
+    for i in 0..20 {
+        rt = refresh(&e, &mut st, &claude(), &rt, 10 + i, &r)
+            .unwrap()
+            .refresh_token;
+    }
+    assert_eq!(st.grants[0].access.len(), ACCESS_KEEP);
+}
+
+#[test]
+fn debug_never_shows_a_secret() {
+    let e = eng();
+    let r = CounterRng::default();
+    let mut st = State::default();
+    let c = e.check_authorize(&claude_params()).unwrap();
+    let o = e.open_consent(&mut st, &c, SRC, 0, &r).unwrap();
+    assert!(!format!("{o:?}").contains(&o.cookie));
+    let d = approve(ScopeSet::full_agent(), "main");
+    assert!(!format!("{d:?}").contains(PIN));
+    let conf = e.confirm(
+        &mut st,
+        Some(PIN_HASH),
+        &o.id,
+        &o.cookie,
+        d,
+        SRC,
+        0,
+        &r,
+        &verify,
+    );
+    let Confirmed::Redirect { url, .. } = &conf else {
+        panic!("{conf:?}")
+    };
+    let code = query(url, "code").unwrap();
+    assert!(!format!("{conf:?}").contains(&code));
+    let q = TokenRequest {
+        grant_type: Some("authorization_code".into()),
+        code: Some(code.clone()),
+        redirect_uri: Some(claude().redirect_uris[0].clone()),
+        code_verifier: Some(VERIFIER.into()),
+        client_id: Some(claude().client_id),
+        resource: Some(RES.into()),
+        refresh_token: Some("fos_rt_secret".into()),
+        ..Default::default()
+    };
+    let dq = format!("{q:?}");
+    for s in [code.as_str(), VERIFIER, "fos_rt_secret"] {
+        assert!(!dq.contains(s), "{dq}");
+    }
+    let t = e.token(&mut st, &q, 1, &r).unwrap();
+    let dt = format!("{t:?}");
+    assert!(
+        !dt.contains(&t.access_token) && !dt.contains(&t.refresh_token),
+        "{dt}"
+    );
+    let a = e.check_access(&st, &t.access_token, 2).unwrap();
+    assert_eq!(a.token_prefix.len(), 8);
+    assert!(!format!("{a:?}").contains(&secret::hash(&t.access_token)));
+}
+
+#[test]
+fn scope_parameter_is_capped_and_not_echoed() {
+    let e = eng();
+    let mut p = claude_params();
+    p.scope = Some("x".repeat(MAX_SCOPE_PARAM + 1));
+    assert!(matches!(
+        e.check_authorize(&p),
+        Err(AuthorizeError::Redirect {
+            error: "invalid_scope",
+            ..
+        })
+    ));
+    p.scope = Some("<script>".into());
+    match e.check_authorize(&p) {
+        Err(AuthorizeError::Redirect {
+            url, description, ..
+        }) => {
+            assert!(!url.contains("%3Cscript") && !description.contains("<script"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_client_narrowed_during_the_pin_check_gets_no_code() {
+    let e = eng();
+    let r = CounterRng::default();
+    let mut st = State::default();
+    let c = e.check_authorize(&claude_params()).unwrap();
+    let o = e.open_consent(&mut st, &c, SRC, 0, &r).unwrap();
+    let d = approve(ScopeSet::full_agent(), "main");
+    let Begin::VerifyPin { scopes, label } =
+        e.begin_confirm(&mut st, true, &o.id, &o.cookie, &d, SRC, 0, &r)
+    else {
+        panic!()
+    };
+    let mut narrowed = claude();
+    narrowed.scopes = ScopeSet::read_only();
+    narrowed.preselect = ScopeSet::read_only();
+    let e2 = Engine::new(vec![narrowed], ISS, 365).unwrap();
+    assert!(matches!(
+        e2.finish_confirm(&mut st, &o.id, scopes, label, true, SRC, 1, &r),
+        Confirmed::Redirect {
+            approved: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn source_tries_are_counted_before_the_check() {
+    let e = eng();
+    let r = CounterRng::default();
+    let mut st = State::default();
+    let c = e.check_authorize(&claude_params()).unwrap();
+    let o = e.open_consent(&mut st, &c, SRC, 0, &r).unwrap();
+    let d = wrong();
+    let mut checks = 0;
+    for _ in 0..10 {
+        if let Begin::VerifyPin { .. } =
+            e.begin_confirm(&mut st, true, &o.id, &o.cookie, &d, SRC, 0, &r)
+        {
+            checks += 1;
+        }
+    }
+    assert_eq!(checks, SOURCE_WRONG_PINS_TO_BLOCK);
+}
+
+#[test]
+fn sources_are_bounded_and_blocked_ones_kept() {
+    let e = eng();
+    let r = CounterRng::default();
+    let mut st = State::default();
+    st.sources.push(crate::state::Source {
+        addr: "bad".into(),
+        blocked: true,
+        ..Default::default()
+    });
+    let c = e.check_authorize(&claude_params()).unwrap();
+    for i in 0..(MAX_SOURCES + 50) {
+        let _ = e.open_consent(&mut st, &c, &format!("s{i}"), i as i64, &r);
+        st.consents.clear();
+    }
+    assert!(st.sources.len() <= MAX_SOURCES);
+    assert!(st.sources.iter().any(|s| s.addr == "bad" && s.blocked));
 }
 
 #[test]

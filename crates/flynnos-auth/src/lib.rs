@@ -68,6 +68,12 @@ pub const DEFAULT_LABEL: &str = "main";
 /// Retired refresh-token hashes kept per grant, to recognise an old token's
 /// reuse (and revoke the grant) rather than treat it as unknown.
 pub const RETIRED_KEEP: usize = 64;
+/// Access tokens kept per grant (live ones; the oldest go first).
+pub const ACCESS_KEEP: usize = 8;
+/// Source addresses remembered at once (blocked ones are kept first).
+pub const MAX_SOURCES: usize = 1024;
+/// The longest `scope` parameter accepted.
+pub const MAX_SCOPE_PARAM: usize = 512;
 /// Revoked grants stay listed this long, then are dropped.
 pub const REVOKED_KEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -89,8 +95,10 @@ impl Rng for OsRng {
 }
 
 /// Predictable bytes, for tests only.
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Default)]
 pub struct CounterRng(std::sync::atomic::AtomicU64);
+#[cfg(any(test, feature = "test-util"))]
 impl Rng for CounterRng {
     fn fill(&self, buf: &mut [u8]) {
         let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

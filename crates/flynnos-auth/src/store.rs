@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 pub enum StoreError {
     Io(io::Error),
     Corrupt(String),
+    /// The auth dir is a symlink, another user's, or open to others.
+    Unsafe(String),
 }
 
 impl std::fmt::Display for StoreError {
@@ -28,6 +30,7 @@ impl std::fmt::Display for StoreError {
         match self {
             StoreError::Io(e) => write!(f, "auth store: {e}"),
             StoreError::Corrupt(m) => write!(f, "auth store is damaged: {m}"),
+            StoreError::Unsafe(m) => write!(f, "auth store refused: {m}"),
         }
     }
 }
@@ -61,16 +64,23 @@ fn open_private(path: &Path, write: bool, create: bool) -> io::Result<File> {
 }
 
 fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+    // under the exclusive lock, so a leftover temp file is stale: remove it
+    // and create a fresh one 0600 (never reuse a file someone else made)
     let tmp = dir.join(format!("{name}.tmp"));
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     {
-        let mut f = OpenOptions::new();
-        f.write(true).create(true).truncate(true);
+        let mut o = OpenOptions::new();
+        o.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            f.mode(0o600);
+            o.mode(0o600);
         }
-        let mut f = f.open(&tmp)?;
+        let mut f = o.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
     }
@@ -78,20 +88,70 @@ fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+/// Refuse an auth dir that is a symlink, not ours, or open to others.
+#[cfg(unix)]
+fn check_dir(dir: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let m = fs::symlink_metadata(dir)?;
+    if m.file_type().is_symlink() || !m.is_dir() {
+        return Err(StoreError::Unsafe(format!(
+            "{} is not a plain directory",
+            dir.display()
+        )));
+    }
+    // who we are: the owner of a file we create now
+    let probe = dir.join(format!(".probe-{}", std::process::id()));
+    let _ = fs::remove_file(&probe);
+    let me = {
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)?;
+        let uid = f.metadata()?.uid();
+        drop(f);
+        fs::remove_file(&probe)?;
+        uid
+    };
+    if m.uid() != me {
+        return Err(StoreError::Unsafe(format!(
+            "{} belongs to another user; run as the service's user",
+            dir.display()
+        )));
+    }
+    if m.permissions().mode() & 0o077 != 0 {
+        return Err(StoreError::Unsafe(format!(
+            "{} is open to other users; it must be mode 0700",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_dir(_: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
 impl AuthDir {
-    /// `dir` is `<data dir>/auth`. Created 0700 if missing; an existing dir
-    /// that others can read is refused.
+    /// `dir` is `<data dir>/auth`. Created 0700 if missing (its parent must
+    /// exist). An existing dir that is a symlink, belongs to another user or
+    /// is open to others is refused, never repaired.
     pub fn open(dir: impl Into<PathBuf>) -> Result<AuthDir, StoreError> {
         let dir = dir.into();
-        fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&dir)?.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        if fs::symlink_metadata(&dir).is_err() {
+            let mut b = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            match b.create(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
             }
         }
+        check_dir(&dir)?;
         open_private(&dir.join(LOCK), true, true)?;
         Ok(AuthDir { dir })
     }
@@ -127,12 +187,8 @@ impl AuthDir {
         r
     }
 
-    /// Read-modify-write under the exclusive lock. `f` sees the state as on
-    /// disk now; if it changed anything, the new state is written with
-    /// `generation + 1`. Returns `f`'s result and the state as saved.
-    pub fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> Result<(R, State), StoreError> {
-        let l = self.lock()?;
-        l.lock()?;
+    /// Read-modify-write; the caller holds the exclusive lock.
+    fn rmw<R>(&self, f: impl FnOnce(&mut State) -> R) -> Result<(R, State), StoreError> {
         let before = self.load()?;
         let mut st = before.clone();
         let r = f(&mut st);
@@ -143,8 +199,18 @@ impl AuthDir {
             bytes.push(b'\n');
             write_atomic(&self.dir, GRANTS, &bytes)?;
         }
-        drop(l);
         Ok((r, st))
+    }
+
+    /// Read-modify-write under the exclusive lock. `f` sees the state as on
+    /// disk now; if it changed anything, the new state is written with
+    /// `generation + 1`. Returns `f`'s result and the state as saved.
+    pub fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> Result<(R, State), StoreError> {
+        let l = self.lock()?;
+        l.lock()?;
+        let r = self.rmw(f);
+        drop(l);
+        r
     }
 
     /// The stored PIN hash, if a PIN is set.
@@ -160,14 +226,16 @@ impl AuthDir {
         r
     }
 
-    /// Store a new PIN hash and, in the same lock, run `also` on the state
-    /// (`set-pin` clears the lock).
+    /// Store a new PIN hash and run `also` on the state (`set-pin` clears
+    /// the lock), both in one exclusive lock section.
     pub fn set_pin(&self, hash: &str, also: impl FnOnce(&mut State)) -> Result<(), StoreError> {
         let l = self.lock()?;
         l.lock()?;
-        write_atomic(&self.dir, PIN, format!("{hash}\n").as_bytes())?;
+        let r = write_atomic(&self.dir, PIN, format!("{hash}\n").as_bytes())
+            .map_err(StoreError::from)
+            .and_then(|()| self.rmw(also).map(|_| ()));
         drop(l);
-        self.update(also).map(|_| ())
+        r
     }
 }
 
@@ -180,6 +248,7 @@ mod tests {
         let mut b = [0u8; 8];
         crate::Rng::fill(&crate::OsRng, &mut b);
         let p = std::env::temp_dir().join(format!("flynnos-auth-test-{}", crate::secret::hex(&b)));
+        fs::create_dir_all(&p).unwrap();
         p.join("auth")
     }
 
@@ -230,6 +299,39 @@ mod tests {
         let s = a.read().unwrap();
         assert_eq!(s.pin_lock.failures, 80);
         assert_eq!(s.generation, 80);
+        fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_dirs_are_refused_not_repaired() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp();
+        fs::create_dir(&p).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(AuthDir::open(&p), Err(StoreError::Unsafe(_))));
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(AuthDir::open(&p).is_ok());
+        let link = p.parent().unwrap().join("link");
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        assert!(matches!(AuthDir::open(&link), Err(StoreError::Unsafe(_))));
+        // a missing parent is an error, not a tree of new dirs
+        assert!(AuthDir::open(p.parent().unwrap().join("no/such/auth")).is_err());
+        fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_stale_temp_file_is_replaced() {
+        let p = tmp();
+        let d = AuthDir::open(&p).unwrap();
+        fs::write(p.join(format!("{GRANTS}.tmp")), b"junk").unwrap();
+        d.update(|s| s.pin_lock.failures = 1).unwrap();
+        assert_eq!(d.read().unwrap().pin_lock.failures, 1);
+        assert!(!p.join(format!("{GRANTS}.tmp")).exists());
         fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 

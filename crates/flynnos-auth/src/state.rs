@@ -151,6 +151,9 @@ fn i(v: &Value, k: &str) -> Result<i64, String> {
         .and_then(Value::as_i64)
         .ok_or_else(|| format!("{k}: missing or not an integer"))
 }
+fn u32_(v: &Value, k: &str) -> Result<u32, String> {
+    u32::try_from(u(v, k)?).map_err(|_| format!("{k}: out of range"))
+}
 fn u(v: &Value, k: &str) -> Result<u64, String> {
     v.get(k)
         .and_then(Value::as_u64)
@@ -190,7 +193,7 @@ impl Consent {
             resource: s(v, "resource")?,
             created: i(v, "created")?,
             expires: i(v, "expires")?,
-            tries: u(v, "tries")? as u32,
+            tries: u32_(v, "tries")?,
             source: s(v, "source")?,
             local_approval: match v.get("local_approval") {
                 None | Some(Value::Null) => None,
@@ -286,7 +289,7 @@ impl Grant {
                 generation: u(r, "generation")?,
                 prev_hash: os(r, "prev_hash")?,
                 rotated_at: i(r, "rotated_at")?,
-                grace_used: u(r, "grace_used")? as u32,
+                grace_used: u32_(r, "grace_used")?,
                 retired,
             },
             access,
@@ -349,7 +352,7 @@ impl State {
                 .map(Code::from_json)
                 .collect::<Result<_, _>>()?,
             pin_lock: PinLock {
-                failures: u(p, "failures")? as u32,
+                failures: u32_(p, "failures")?,
                 locked: p
                     .get("locked")
                     .and_then(Value::as_bool)
@@ -361,8 +364,8 @@ impl State {
                     Ok(Source {
                         addr: s(x, "addr")?,
                         window_start: i(x, "window_start")?,
-                        consents: u(x, "consents")? as u32,
-                        wrong_pins: u(x, "wrong_pins")? as u32,
+                        consents: u32_(x, "consents")?,
+                        wrong_pins: u32_(x, "wrong_pins")?,
                         blocked: x
                             .get("blocked")
                             .and_then(Value::as_bool)

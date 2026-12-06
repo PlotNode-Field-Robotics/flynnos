@@ -142,6 +142,7 @@ pub fn verify(stored: &str, pin: &str) -> bool {
 }
 
 /// A cheap cost for tests only.
+#[cfg(any(test, feature = "test-util"))]
 pub const TEST_COST: Cost = Cost {
     m_kib: 64,
     t: 1,
