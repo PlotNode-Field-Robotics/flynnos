@@ -44,6 +44,8 @@ lightcycle = { path = "../lightcycle" }
 # I/O TOWER, the log feed read by find {view:"logs"} and get @logs (no adapters here).
 iotower = { path = "../iotower", default-features = false }
 serde_json = "1"
+# The device hub: `get @devices` and `device` ops (docs/design/devices.md).
+flynnos-devices = { path = "../flynnos-devices" }
 # Remote MCP authorization: the scopes a remote caller's grant carries.
 flynnos-auth = { path = "../flynnos-auth" }
 # default-features = false turns off chrono (RUSTSEC-2026-0543).

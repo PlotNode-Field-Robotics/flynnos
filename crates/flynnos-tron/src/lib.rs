@@ -43,7 +43,10 @@ pub mod undo;
 
 /// CLU, the rules layer, for plugins and tests that build rule packs.
 pub use clu;
-pub use interim::{ApplyErr, ApplyOk, Done, MAX_INLINE_OPS, PLAN_TTL_MS, PlanOut};
+pub use interim::{
+    ApplyErr, ApplyOk, DeviceApplyErr, DeviceApplyOk, DevicePlanOut, Done, MAX_INLINE_OPS,
+    PLAN_TTL_MS, PlanOut, StepResult,
+};
 pub use plugin::{
     Mode, OpCtx, OpHandler, OpSpec, Plugin, Plugins, PluginsBuilder, Rule, RulePack, RuleSet,
 };
@@ -74,6 +77,9 @@ pub struct TronConfig {
     pub owner_verifier: Option<Arc<dyn OwnerVerifier>>,
     /// The archive writer for [`Tron::export`].
     pub exporter: Option<Arc<dyn Exporter>>,
+    /// The device hub: `device` ops in plan and apply run through it.
+    /// `None`: this box has no devices and refuses device ops.
+    pub devices: Option<Arc<flynnos_devices::Hub>>,
 }
 
 /// Why TRON would not start.
@@ -134,6 +140,15 @@ where
         let b = Arc::as_ptr(plugins.schema()) as *const ();
         if a != b {
             return Err(OpenErr::SchemaMismatch);
+        }
+        // a device's fence never repeats: lift each above every fence the
+        // ledger holds
+        if let Some(hub) = &cfg.devices {
+            reader.read(|v, _| {
+                for a in v.device_actions.values() {
+                    hub.holds().seed(&a.rec.device, a.rec.fence);
+                }
+            });
         }
         let interim = interim::Interim::rebuild(&reader);
         let settings = settings::Settings::rebuild(&reader);

@@ -26,6 +26,8 @@ recognizer = { path = "../recognizer" }
 # (flynnos_mcp::hub): every `flynnos-mcp --data <data dir>/disc.seg` started
 # by an app connects here instead of opening the ledger itself.
 flynnos-mcp = { path = "../flynnos-mcp" }
+# The device hub: `[[device]]` sections and the plugins (docs/design/devices.md).
+flynnos-devices = { path = "../flynnos-devices" }
 # Remote MCP authorization: the [remote] client allowlist, `flynnosd grants`.
 flynnos-auth = { path = "../flynnos-auth" }
 # The runtime the MCP socket is served on (already in the tree via flynnos-mcp).

@@ -2696,6 +2696,7 @@ fn the_engine_path_runs_clu_with_reasons_and_records_the_role() {
             TronConfig {
                 owner_verifier: Some(Arc::new(V)),
                 exporter: None,
+                devices: None,
             },
             Arc::new(ManualClock::new(1_000)),
             Arc::new(CounterRng::default()),

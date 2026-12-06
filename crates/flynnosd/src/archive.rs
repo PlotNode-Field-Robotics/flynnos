@@ -128,8 +128,9 @@ fn list_files(root: &Path) -> Result<Vec<String>, ArchiveError> {
                 // state, not data
                 continue;
             }
-            if rel == crate::store::AUTH_DIR {
-                // remote MCP grants and the owner PIN hash: never leave the box
+            if rel == crate::store::AUTH_DIR || rel == crate::store::SECRETS_DIR {
+                // remote MCP grants, the owner PIN hash, device secrets and
+                // the SSH CA key: never leave the box
                 continue;
             }
             if ft.is_dir() {
@@ -303,6 +304,7 @@ fn read_all(
             IMPORT_STAGING,
             crate::store::MCP_RUN_DIR,
             crate::store::AUTH_DIR,
+            crate::store::SECRETS_DIR,
         ]
         .contains(&top)
         {
@@ -557,6 +559,23 @@ mod tests {
     }
 
     #[test]
+    fn the_secrets_dir_is_never_archived_or_imported() {
+        let base = tmpdir("arch-secrets");
+        let (src, file) = (base.join("src"), base.join("x.flynnosx"));
+        sample(&src);
+        let n = export(&src, &file).unwrap().files;
+        let sec = src.join(crate::store::SECRETS_DIR);
+        fs::create_dir_all(sec.join("values")).unwrap();
+        fs::create_dir_all(sec.join("ca")).unwrap();
+        fs::write(sec.join("values").join("nuc.secret.json"), b"{}").unwrap();
+        fs::write(sec.join("ca").join("ca"), b"-----BEGIN-----").unwrap();
+        let file2 = base.join("y.flynnosx");
+        assert_eq!(export(&src, &file2).unwrap().files, n);
+        assert_eq!(fs::read(&file).unwrap(), fs::read(&file2).unwrap());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn every_kind_of_damage_is_caught() {
         let base = tmpdir("arch-bad");
         let (src, file) = (base.join("src"), base.join("x.flynnosx"));
@@ -636,6 +655,8 @@ mod tests {
             ".import-staging/disc.seg",
             "auth/grants.json",
             "auth/pin",
+            "secrets/values/nuc.secret.json",
+            "secrets/ca/ca",
         ] {
             write_archive_naming(&file, name);
             let err = verify(&file).unwrap_err();
