@@ -34,3 +34,39 @@ pub fn system_fields() -> Value {
 pub fn registry_reply(id: &str, fields: Value) -> Value {
     json!({"items": [{"id": id, "kind": "registry", "fields": fields}], "view": "full"})
 }
+
+/// `brief {}` on a ledger with tickets (the keys PORTAL reads).
+pub fn brief_reply() -> Value {
+    json!({
+        "today": "2026-12-06", "marker": "m:412",
+        "counts": {"task": {"open": 20, "closed": 80}, "question": {"open": 2, "closed": 3},
+                   "maintenance": {"open": 12, "closed": 9}},
+        "needs_flynn_total": 2,
+        "needs_flynn": [
+            {"id": "FT-97", "kind": "question", "title": "Approve freezer import"},
+            {"id": "FT-98", "kind": "decision", "title": "Pick the new charger"}],
+        "overdue_total": 3,
+        "overdue": [{"id": "FT-1", "kind": "task", "title": "Kia oil change", "due": "2026-12-04"}],
+        "due_soon_total": 1, "due_soon": [], "blocked_total": 1, "in_progress": [],
+        "new_ideas": {"count": 0, "newest": []}
+    })
+}
+
+/// `find` with the lane count queries and the due list.
+pub fn find_reply() -> Value {
+    let count = |label: &str, n: u64| {
+        json!({"label": label, "query": 0, "state": "open",
+        "counts": {"by_kind": {}, "total": n}})
+    };
+    json!({"queries": 4, "results": [
+        count("blocked_waiting", 1), count("todo", 23), count("in_progress", 5),
+        {"label": "due", "query": 3, "state": "open", "counts": {"total": 5, "by_kind": {}},
+         "rows": [
+            {"id": "FT-1", "kind": "task", "subject": "Kia oil change", "due": "2026-12-04", "v": "v:1"},
+            {"id": "FT-4", "kind": "task", "subject": "Truck registration", "due": "2026-12-14", "v": "v:1"},
+            {"id": "FT-3", "kind": "task", "subject": "Solar charger firmware", "due": "2026-12-03", "v": "v:2"},
+            {"id": "FT-2", "kind": "task", "subject": "Water filter swap", "due": "2026-12-08", "v": "v:1"},
+            {"id": "FT-9", "kind": "task", "subject": "No date really", "v": "v:1"}],
+         "shown": 5}
+    ]})
+}

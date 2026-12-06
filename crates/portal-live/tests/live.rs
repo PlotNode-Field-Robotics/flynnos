@@ -108,6 +108,34 @@ fn connects_reads_system_and_reports_on_the_load_screen() {
 }
 
 #[test]
+fn reads_tickets_and_shows_the_summary() {
+    let live = Live::start(Some(conn(&[])));
+    let ev = wait(&live, |e| {
+        matches!(check_state(e, "tickets"), Some((CheckState::Ok, _)))
+    });
+    let (_, d) = check_state(&ev, "tickets").unwrap();
+    assert_eq!(d, "34 open · 2 need Flynn");
+    let lens = live.lenses().remove(1);
+    let t = text(lens.panel_body(PanelId::TICKETS).unwrap());
+    for want in [
+        "FLYNN",
+        "▲ WAITING ON FLYNN · 2",
+        "Pick the new charger",
+        "-3d",
+        "Solar charger firmwa",
+    ] {
+        assert!(t.contains(want), "missing {want:?} in:\n{t}");
+    }
+    // the system lens does not answer for the tickets panel and vice versa
+    assert!(
+        live.lenses()
+            .remove(0)
+            .panel_body(PanelId::TICKETS)
+            .is_none()
+    );
+}
+
+#[test]
 fn no_connector_says_so_and_does_not_hold_the_load_screen() {
     let live = Live::start(None);
     let ev = live.drain();
@@ -177,4 +205,22 @@ fn a_dropped_link_is_marked_then_reconnected() {
         live.shared().read(|s| matches!(s.link, Link::Up { .. }))
             && !system_text(&live).contains("link down")
     });
+}
+
+#[test]
+fn an_over_long_line_from_the_server_drops_the_link_instead_of_filling_memory() {
+    let live = Live::start(Some(conn(&["--huge-reply"])));
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let down = live.shared().read(|s| match &s.link {
+            Link::Down { reason } => Some(reason.clone()),
+            _ => None,
+        });
+        if let Some(r) = down {
+            assert!(r.contains("too long"), "{r}");
+            return;
+        }
+        assert!(Instant::now() < end, "the link never went down");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

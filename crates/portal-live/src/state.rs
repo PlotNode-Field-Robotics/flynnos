@@ -5,6 +5,7 @@
 //! moves. Nothing here blocks on I/O.
 
 use crate::system::SystemView;
+use crate::tickets::TicketsView;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -64,6 +65,7 @@ impl<T> Fetched<T> {
 pub struct State {
     pub link: Link,
     pub system: Fetched<SystemView>,
+    pub tickets: Fetched<TicketsView>,
 }
 
 pub struct Shared {
@@ -77,6 +79,7 @@ impl Shared {
             state: Mutex::new(State {
                 link,
                 system: Fetched::default(),
+                tickets: Fetched::default(),
             }),
             generation: AtomicU64::new(0),
         }

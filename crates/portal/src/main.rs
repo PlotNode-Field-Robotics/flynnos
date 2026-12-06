@@ -96,12 +96,16 @@ fn feed(model: &mut Model, live: &Live) {
 
 /// The connector from `--config PATH` or the default `flynnos.toml`.
 fn load_live_config(args: &[String]) -> LiveConfig {
-    let path = args
-        .iter()
-        .position(|a| a == "--config")
-        .and_then(|i| args.get(i + 1))
-        .map(std::path::PathBuf::from)
-        .or_else(portal_live::config::default_path);
+    let explicit = args.iter().position(|a| a == "--config").map(|i| {
+        match args.get(i + 1).filter(|v| !v.starts_with("--")) {
+            Some(v) => std::path::PathBuf::from(v),
+            None => {
+                eprintln!("portal: --config needs a file");
+                std::process::exit(2);
+            }
+        }
+    });
+    let path = explicit.or_else(portal_live::config::default_path);
     let Some(path) = path else {
         return LiveConfig::default();
     };
