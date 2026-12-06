@@ -4,6 +4,7 @@
 //! (inside the UI model) read, and the shell redraws when the generation
 //! moves. Nothing here blocks on I/O.
 
+use crate::logs::LogsView;
 use crate::system::SystemView;
 use crate::tickets::TicketsView;
 use std::sync::Mutex;
@@ -66,6 +67,7 @@ pub struct State {
     pub link: Link,
     pub system: Fetched<SystemView>,
     pub tickets: Fetched<TicketsView>,
+    pub logs: Fetched<LogsView>,
 }
 
 pub struct Shared {
@@ -80,6 +82,7 @@ impl Shared {
                 link,
                 system: Fetched::default(),
                 tickets: Fetched::default(),
+                logs: Fetched::default(),
             }),
             generation: AtomicU64::new(0),
         }

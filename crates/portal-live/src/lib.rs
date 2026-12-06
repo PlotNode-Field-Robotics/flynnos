@@ -20,6 +20,7 @@
 pub mod client;
 pub mod config;
 pub mod fixtures;
+pub mod logs;
 pub mod state;
 pub mod system;
 pub mod text;
