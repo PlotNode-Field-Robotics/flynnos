@@ -142,7 +142,7 @@ impl Snapshot {
     pub fn estimate(catalog: &[ToolDef], instructions: &str) -> Snapshot {
         Snapshot {
             estimated: true,
-            method: "estimate: characters / 3.0, rounded up (conservative); refresh with `cargo run -p flynnos-mcp --bin tool-budget -- refresh`".into(),
+            method: "estimate: characters / 3.0, rounded up (conservative); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`".into(),
             hash: surface_hash(catalog, instructions),
             instructions_tokens: estimate_tokens(instructions),
             tools: catalog
@@ -174,7 +174,7 @@ pub fn first_sentence(desc: &str) -> &str {
 pub fn check(catalog: &[ToolDef], instructions: &str, snap: &Snapshot) -> Report {
     let mut r = Report::default();
     if snap.hash != surface_hash(catalog, instructions) {
-        r.errors.push("tool-tokens.json is stale: the rendered tools or instructions changed. Run `cargo run -p flynnos-mcp --bin tool-budget -- refresh` (needs ANTHROPIC_API_KEY) or `-- estimate`, and commit it.".into());
+        r.errors.push("tool-tokens.json is stale: the rendered tools or instructions changed. Run `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh` (needs ANTHROPIC_API_KEY) or `-- estimate`, and commit it.".into());
     }
     let names: Vec<&str> = catalog.iter().map(|d| d.name).collect();
     let snap_names: Vec<&str> = snap.tools.iter().map(|(n, _)| n.as_str()).collect();
@@ -287,8 +287,9 @@ pub fn max_overlap(catalog: &[ToolDef]) -> f64 {
     m
 }
 
-/// BM25 over tool name plus description. Returns tool names, best first.
-pub fn bm25_rank(catalog: &[ToolDef], query: &str) -> Vec<String> {
+/// BM25 over tool name plus description: (tool name, score), best first.
+/// A tool with score 0 shares no word with the query.
+pub fn bm25_scores(catalog: &[ToolDef], query: &str) -> Vec<(String, f64)> {
     const K1: f64 = 1.5;
     const B: f64 = 0.75;
     let docs: Vec<Vec<String>> = catalog
@@ -329,6 +330,14 @@ pub fn bm25_rank(catalog: &[ToolDef], query: &str) -> Vec<String> {
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     scored
         .into_iter()
-        .map(|(_, i)| catalog[i].name.to_owned())
+        .map(|(s, i)| (catalog[i].name.to_owned(), s))
+        .collect()
+}
+
+/// Tool names, best first.
+pub fn bm25_rank(catalog: &[ToolDef], query: &str) -> Vec<String> {
+    bm25_scores(catalog, query)
+        .into_iter()
+        .map(|(n, _)| n)
         .collect()
 }

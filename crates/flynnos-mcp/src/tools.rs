@@ -74,7 +74,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "brief",
             title: "Orient: what changed, who holds what, what is blocked",
-            description: "Start here: orient on what changed, who holds what, what is in progress and blocked, and suggested next work. Returns what changed since your marker, what is in progress and who holds it, what is blocked, and suggested next work, as ids and short rows (no bodies). Example: {} for the first look; then {\"since\":\"m:120\"} with the marker the last brief returned. Read-only.".into(),
+            description: "Start here: orient on status and overview, what changed, who holds what, what is in progress and blocked, and suggested next work. Returns what changed since your marker, what is in progress and who holds it, what is blocked, and suggested next work, as ids and short rows (no bodies). Example: {} for the first look; then {\"since\":\"m:120\"} with the marker the last brief returned. Read-only.".into(),
             schema: obj(json!({
                 "since":{"type":"string","description":"A marker from an earlier brief, like \"m:120\". Omit for the latest changes."},
                 "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Rows per section (default 10)."}
@@ -84,19 +84,18 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search, list and count items (tasks, epics, tickets) by kind, status, text or filter. Takes queries (1 to 10; even one is a list). Returns results[] of compact rows and a cursor; rows carry v for expected_version. Examples: {\"queries\":[{\"text\":\"login\"}]}; {\"queries\":[{\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"}},{\"count_only\":true}]}. Filter keys: item fields, kind, parent, closed, claimed, blocked, has_children; operators: eq, ne, in, lt, lte, gt, gte, exists, contains. Queries share max_bytes; a cut one reports next_cursor, an unaffordable one skipped_queries. Read-only.".into(),
+            description: "Search, list and count items (tasks, epics, tickets) by kind, status, tag, text mention or filter. Takes queries (1 to 10; even one is a list). Returns results[] of compact rows and a cursor; rows carry v for expected_version. Examples: {\"queries\":[{\"text\":\"login\"}]}; {\"queries\":[{\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"}},{\"count_only\":true}]}. Filter keys: item fields, kind, parent, closed, claimed, blocked, has_children; operators: eq, ne, in, lt, lte, gt, gte, exists, contains. Queries share max_bytes; a cut one reports next_cursor, an unaffordable one skipped_queries. Read-only.".into(),
             schema: {
-                // Everything is a batch: one query is a one-item list. Query
-                // is defined once and referenced once.
+                // Everything is a batch: one query is a one-item list. The
+                // Query schema is inline (it is used once; no $ref needed).
                 let mut q = find_query_props();
                 if let Some(m) = q.as_object_mut() {
                     m.insert("label".into(), json!({"type":"string","maxLength":80}));
                 }
                 json!({
                     "type":"object","additionalProperties":false,
-                    "$defs":{"Query":{"type":"object","additionalProperties":false,"properties":q}},
                     "properties":{
-                        "queries":{"type":"array","minItems":1,"maxItems":10,"items":{"$ref":"#/$defs/Query"}},
+                        "queries":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","additionalProperties":false,"properties":q}},
                         "max_bytes": max_bytes(),
                         "cost_hint":{"type":"boolean","description":"Add the cost."}
                     },
@@ -108,7 +107,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "get",
             title: "Get items by id (several at once)",
-            description: "Get (read, open) up to 50 items by id at once. views: summary (default, small), work (what you need to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. Read-only.".into(),
+            description: "Get (read, open, load) up to 50 items by id at once: details, current version. views: summary (default, small), work (what you need to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. Registry @system: this machine's CPU, memory, disk, temperature, power and links ({\"ids\":[\"@system\"]}; view full adds sparklines). Read-only.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "view":{"type":"string","enum":["summary","work","full","history"]},
@@ -121,7 +120,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "history",
             title: "Change history of one item, or the change feed",
-            description: "Who changed what and when. With id: that item's changes, newest first. With ids (up to 50): each item's changes, newest first, in one response with one shared byte budget (limit applies per item; a cut item says truncated; items the budget cannot afford are listed in omitted_ids). With since: every change after a marker, oldest first (a feed you can follow). Examples: {\"id\":\"FT-12\"}; {\"ids\":[\"FT-12\",\"FT-13\",\"FT-1\"],\"limit\":5}; {\"since\":\"m:120\",\"limit\":50}. Read-only.".into(),
+            description: "Change history (changelog, audit trail): who changed what and when. With id: that item's changes, newest first. With ids (up to 50): each item's changes, newest first, in one response with one shared byte budget (limit applies per item; a cut item says truncated; items the budget cannot afford are listed in omitted_ids). With since: every change after a marker, oldest first (a feed you can follow). Examples: {\"id\":\"FT-12\"}; {\"ids\":[\"FT-12\",\"FT-13\",\"FT-1\"],\"limit\":5}; {\"since\":\"m:120\",\"limit\":50}. Read-only.".into(),
             schema: obj(json!({
                 "id":{"type":"string"},
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Many items at once; instead of id and since."},
@@ -151,7 +150,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "claim",
             title: "Claim items (a lease) or renew one",
-            description: "Claim (lock, reserve) items with a lease so others cannot change them until it expires. Returns claim id, a token (keep it) and a generation per item. Repeating the same call with the same idempotency_key returns the same token while the lease is live and the server has not restarted (the token is held in memory only, never in the ledger or logs). Writes to claimed items must present the claim; a lease that ran out and was taken by someone else is refused as stale_generation. Examples: {\"ids\":[\"FT-12\"],\"ttl_s\":600,\"idempotency_key\":\"k-1a2b3c4d\"}; renew: {\"renew\":{\"id\":\"cl-3\",\"token\":\"...\"},\"ttl_s\":600,\"idempotency_key\":\"k-5e6f7a8b\"}. Comments are never locked.".into(),
+            description: "Claim (lock, reserve, take, mark as mine) items with a lease so others cannot change them until it expires. Returns claim id, a token (keep it) and a generation per item. Repeating the same call with the same idempotency_key returns the same token while the lease is live and the server has not restarted (the token is held in memory only, never in the ledger or logs). Writes to claimed items must present the claim; a lease that ran out and was taken by someone else is refused as stale_generation. Examples: {\"ids\":[\"FT-12\"],\"ttl_s\":600,\"idempotency_key\":\"k-1a2b3c4d\"}; renew: {\"renew\":{\"id\":\"cl-3\",\"token\":\"...\"},\"ttl_s\":600,\"idempotency_key\":\"k-5e6f7a8b\"}. Comments are never locked.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "ttl_s":{"type":"integer","minimum":1,"maximum":3600,"description":"Lease length (default 900)."},
@@ -164,7 +163,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "release",
             title: "Release claims (one or many, all or nothing)",
-            description: "Release (unlock, free) a lease you hold, one claim or up to 50 at once. Needs the claim id and its token; if the token is lost (for example after a server restart) the agent that took the claim may release it without the token. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"idempotency_key\":\"k-9d8c7b6a\"}; tokenless: {\"claim\":\"cl-3\",\"idempotency_key\":\"k-9d8c7b6b\"}. Batch, all or nothing in one ledger batch under one key (a claim that cannot be released, or a duplicate, refuses all and names each problem): {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"},{\"claim\":\"cl-4\"}],\"idempotency_key\":\"k-9d8c7b6c\"}. Identity is self-asserted until per-agent auth, so that fallback is only as strong as the agent name.".into(),
+            description: "Release (unlock, free, hand back, give back) a lease you hold, one claim or up to 50 at once. Needs the claim id and its token; if the token is lost (for example after a server restart) the agent that took the claim may release it without the token. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"idempotency_key\":\"k-9d8c7b6a\"}; tokenless: {\"claim\":\"cl-3\",\"idempotency_key\":\"k-9d8c7b6b\"}. Batch, all or nothing in one ledger batch under one key (a claim that cannot be released, or a duplicate, refuses all and names each problem): {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"},{\"claim\":\"cl-4\"}],\"idempotency_key\":\"k-9d8c7b6c\"}. Identity is self-asserted until per-agent auth, so that fallback is only as strong as the agent name.".into(),
             schema: obj(json!({
                 "claim":{"type":"string"},"token":{"type":"string"},
                 "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},

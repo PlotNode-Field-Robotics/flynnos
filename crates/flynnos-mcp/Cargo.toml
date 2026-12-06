@@ -18,6 +18,12 @@ path = "src/bin/flynnos-mcp.rs"
 [[bin]]
 name = "tool-budget"
 path = "src/bin/tool-budget.rs"
+# Only built on request: cargo run -p flynnos-mcp --features dev-tools --bin tool-budget
+required-features = ["dev-tools"]
+
+[features]
+# the tool-budget dev binary (calls Anthropic count_tokens through curl)
+dev-tools = []
 
 [dependencies]
 flynnos-items = { path = "../flynnos-items" }
@@ -29,6 +35,8 @@ disc-store-file = { path = "../disc-store-file" }
 disc-sha256 = { path = "../disc-sha256" }
 # HomeZone (the home time zone, F-013): one value type, no global state.
 flynnos-platform = { path = "../flynnos-platform" }
+# RECOGNIZER: the read-only system status behind `get @system` (F-023).
+recognizer = { path = "../recognizer" }
 # LIGHTCYCLE: the live activity feed of tool calls (std only).
 lightcycle = { path = "../lightcycle" }
 serde_json = "1"

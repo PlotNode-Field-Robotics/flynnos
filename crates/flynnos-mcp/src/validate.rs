@@ -37,18 +37,6 @@ fn type_ok(t: &str, v: &Value) -> bool {
 }
 
 pub fn check(schema: &Value, v: &Value, path: &str, out: &mut Vec<ArgError>) {
-    check_in(schema, schema, v, path, out);
-}
-
-/// `root` resolves local `$ref`s ("#/$defs/...", a JSON Pointer).
-fn check_in(root: &Value, schema: &Value, v: &Value, path: &str, out: &mut Vec<ArgError>) {
-    if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
-        match r.strip_prefix('#').and_then(|p| root.pointer(p)) {
-            Some(target) => check_in(root, target, v, path, out),
-            None => out.push(e(path, format!("schema $ref {r} does not resolve"))),
-        }
-        return;
-    }
     let shown = if path.is_empty() { "arguments" } else { path };
     if let Some(t) = schema.get("type") {
         let ok = match t {
@@ -115,7 +103,7 @@ fn check_in(root: &Value, schema: &Value, v: &Value, path: &str, out: &mut Vec<A
         }
         if let Some(items) = schema.get("items") {
             for (i, x) in a.iter().enumerate() {
-                check_in(root, items, x, &format!("{path}/{i}"), out);
+                check(items, x, &format!("{path}/{i}"), out);
             }
         }
     }
@@ -131,7 +119,7 @@ fn check_in(root: &Value, schema: &Value, v: &Value, path: &str, out: &mut Vec<A
         let closed = schema.get("additionalProperties") == Some(&Value::Bool(false));
         for (k, x) in o {
             match props.and_then(|p| p.get(k)) {
-                Some(s) => check_in(root, s, x, &format!("{path}/{k}"), out),
+                Some(s) => check(s, x, &format!("{path}/{k}"), out),
                 None if closed => {
                     let known: Vec<&str> = props
                         .map(|p| p.keys().map(String::as_str).collect())
@@ -143,7 +131,7 @@ fn check_in(root: &Value, schema: &Value, v: &Value, path: &str, out: &mut Vec<A
                 }
                 None => {
                     if let Some(ap) = schema.get("additionalProperties").filter(|a| a.is_object()) {
-                        check_in(root, ap, x, &format!("{path}/{k}"), out);
+                        check(ap, x, &format!("{path}/{k}"), out);
                     }
                 }
             }

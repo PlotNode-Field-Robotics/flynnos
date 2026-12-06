@@ -3,6 +3,7 @@
 //! ```text
 //! tool-budget check      # offline: the same checks CI makes
 //! tool-budget estimate   # rewrite tool-tokens.json with chars/3.0 estimates
+//!                        # (refuses to replace real counts without --force)
 //! tool-budget refresh    # rewrite it with Anthropic count_tokens numbers
 //! ```
 //!
@@ -51,6 +52,16 @@ fn count(key: &str, model: &str, system: Option<&str>, tools: &[Value]) -> Resul
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run curl: {e}"))?;
+    // the key goes into a curl config line: refuse anything that could break out of it
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            "ANTHROPIC_API_KEY has characters outside A-Z a-z 0-9 _ - (not printed)".into(),
+        );
+    }
     let cfg = format!("header = \"x-api-key: {key}\"\n");
     child
         .stdin
@@ -61,7 +72,11 @@ fn count(key: &str, model: &str, system: Option<&str>, tools: &[Value]) -> Resul
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
-        return Err(format!("count_tokens failed: {}", text.trim()));
+        return Err(format!(
+            "count_tokens failed: {} {}",
+            text.trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("bad reply: {e}"))?;
     v["input_tokens"]
@@ -129,7 +144,19 @@ fn main() {
             );
             std::process::exit(i32::from(!r.errors.is_empty()));
         }
-        "estimate" => Snapshot::estimate(&catalog, &instr),
+        "estimate" => {
+            let force = std::env::args().any(|a| a == "--force");
+            let old = std::fs::read_to_string(budget::snapshot_path())
+                .ok()
+                .and_then(|t| Snapshot::parse(&t).ok());
+            if old.is_some_and(|o| !o.estimated) && !force {
+                eprintln!(
+                    "tool-budget: tool-tokens.json holds real count_tokens numbers; `estimate` would replace them with estimates. Pass --force to do it anyway."
+                );
+                std::process::exit(1);
+            }
+            Snapshot::estimate(&catalog, &instr)
+        }
         "refresh" => refresh().unwrap_or_else(|e| {
             eprintln!("tool-budget: {e}");
             std::process::exit(1)

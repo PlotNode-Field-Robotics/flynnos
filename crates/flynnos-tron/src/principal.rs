@@ -22,26 +22,8 @@
 
 use flynnos_items::Actor;
 
-/// What a principal may do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Role {
-    Owner,
-    Agent,
-    Connector,
-}
-
-impl Role {
-    /// Every role, for an op any caller may run.
-    pub const ALL: &'static [Role] = &[Role::Owner, Role::Agent, Role::Connector];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Role::Owner => "owner",
-            Role::Agent => "agent",
-            Role::Connector => "connector",
-        }
-    }
-}
+/// What a principal may do (defined by CLU, which reads it).
+pub use clu::Role;
 
 /// How the call reached TRON.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

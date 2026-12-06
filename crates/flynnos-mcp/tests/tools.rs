@@ -513,6 +513,7 @@ fn budgets_cursors_fields_and_cost_hints() {
     let r = t.ok("find", json!({"limit": 200, "max_bytes": 1500}), &a);
     assert_eq!(r["counts"]["total"], 40);
     assert_eq!(r["truncated"], true);
+    assert_eq!(r["narrow"]["argument"], "limit");
     assert!(r["shown"].as_u64().unwrap() < 40);
     // pages with the cursor cover everything exactly once
     let mut seen = r["rows"].as_array().unwrap().len();
@@ -556,6 +557,7 @@ fn budgets_cursors_fields_and_cost_hints() {
     // cost hint
     let r = t.ok("find", json!({"limit": 10, "cost_hint": true}), &a);
     assert!(r["cost"]["approx_tokens"].as_u64().unwrap() > 0);
+    assert!(!r["cost"]["cheaper"].as_array().unwrap().is_empty());
     // multi-get over budget names what was left out
     let ids: Vec<String> = (1..=30).map(|i| format!("T-{i}")).collect();
     let r = t.ok(
@@ -1145,10 +1147,19 @@ fn find_queries_answer_per_query_in_one_budgeted_response() {
         "/queries/3/filter/nope"
     );
     assert_eq!(res[3]["query"], 3);
-    // the single form still works
-    let one = t.ok("find", json!({"kinds": ["task"]}), &a);
-    assert_eq!(one["counts"]["total"], 3);
-    assert!(one.get("results").is_none());
+    // the old single form is refused: find takes only queries
+    let (sc, err, _) = t.call_raw("find", json!({"kinds": ["task"]}), &a);
+    assert!(err);
+    let args: Vec<&str> = sc["error"]["argument_errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["argument"].as_str().unwrap())
+        .collect();
+    assert!(
+        args.contains(&"/queries") && args.contains(&"/kinds"),
+        "{args:?}"
+    );
 }
 
 #[test]
@@ -1350,7 +1361,7 @@ fn batch_responses_never_exceed_max_bytes_plus_64() {
             }
         }
     }
-    // a one-query batch at 500 answers like the single form: rows that fit
+    // a one-query batch at 500 answers with the rows that fit
     let r = t.ok(
         "find",
         json!({"queries": [{"kinds": ["task"]}], "max_bytes": 500}),

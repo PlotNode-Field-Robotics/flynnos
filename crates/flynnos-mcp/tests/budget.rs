@@ -1,7 +1,7 @@
 //! The tool-surface checks (F-023), all offline and free: the token budget
 //! against the committed snapshot, the description lints, the overlap lint
 //! and the BM25 retrieval test. The snapshot is refreshed by
-//! `cargo run -p flynnos-mcp --bin tool-budget -- refresh`.
+//! `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`.
 
 use flynnos_mcp::budget::{self, Snapshot};
 use flynnos_mcp::{server_instructions, tools};
@@ -126,30 +126,43 @@ fn descriptions_do_not_overlap() {
 #[test]
 fn retrieval_finds_the_tool_in_the_top_five() {
     let c = tools::catalog();
-    let text = include_str!("fixtures/tool-requests.tsv");
+    let sets = [
+        ("main", include_str!("fixtures/tool-requests.tsv")),
+        (
+            "held-out",
+            include_str!("fixtures/tool-requests-heldout.tsv"),
+        ),
+    ];
     let (mut total, mut hit, mut top1) = (0, 0, 0);
     let mut misses = Vec::new();
     let mut per_tool = std::collections::BTreeMap::<&str, usize>::new();
-    for line in text
-        .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-    {
-        let (tool, req) = line.split_once('\t').expect("tool<TAB>request");
-        assert!(
-            c.iter().any(|d| d.name == tool),
-            "unknown tool {tool} in fixtures"
-        );
-        *per_tool.entry(tool).or_default() += 1;
-        let ranked = budget::bm25_rank(&c, req);
-        total += 1;
-        if ranked.iter().take(5).any(|n| n == tool) {
-            hit += 1;
-        } else {
-            misses.push(format!("{tool}: {req} -> {:?}", &ranked[..5]));
+    for (set, text) in sets {
+        let (mut n, mut h) = (0, 0);
+        for line in text
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let (tool, req) = line.split_once('\t').expect("tool<TAB>request");
+            assert!(
+                c.iter().any(|d| d.name == tool),
+                "unknown tool {tool} in fixtures"
+            );
+            *per_tool.entry(tool).or_default() += 1;
+            let ranked = budget::bm25_scores(&c, req);
+            n += 1;
+            // a hit needs a real match: score above zero, within the top 5
+            if ranked.iter().take(5).any(|(t, s)| t == tool && *s > 0.0) {
+                h += 1;
+            } else {
+                misses.push(format!("[{set}] {tool}: {req} -> {:?}", &ranked[..5]));
+            }
+            if ranked[0].0 == tool && ranked[0].1 > 0.0 {
+                top1 += 1;
+            }
         }
-        if ranked[0] == tool {
-            top1 += 1;
-        }
+        eprintln!("retrieval {set}: top-5 {h}/{n}");
+        total += n;
+        hit += h;
     }
     for d in &c {
         assert!(
@@ -158,11 +171,61 @@ fn retrieval_finds_the_tool_in_the_top_five() {
             d.name
         );
     }
-    assert!(total >= 60, "only {total} sample requests");
+    assert!(total >= 80, "only {total} sample requests");
     let rate = hit as f64 / total as f64;
     eprintln!("retrieval: top-5 {hit}/{total}, top-1 {top1}/{total}");
     assert!(
         rate >= budget::RETRIEVAL_MIN,
         "top-5 rate {rate:.3}; misses: {misses:#?}"
     );
+}
+
+#[test]
+fn overlap_lint_fails_on_a_duplicated_description() {
+    let mut c = tools::catalog();
+    let d = c[0].description.clone();
+    c[1].description = d;
+    let bad = budget::overlaps(&c, budget::OVERLAP_MAX);
+    assert!(
+        bad.iter()
+            .any(|(a, b, j)| a == "brief" && b == "find" && *j > 0.99),
+        "{bad:?}"
+    );
+}
+
+#[test]
+fn no_schema_uses_refs_or_combinators() {
+    // Some MCP clients do not resolve $ref/$defs or allOf-style keywords, and
+    // the argument validator does not either; schemas stay plain.
+    fn walk(v: &serde_json::Value, at: &str, bad: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, x) in m {
+                    if [
+                        "$ref",
+                        "$defs",
+                        "allOf",
+                        "anyOf",
+                        "oneOf",
+                        "unevaluatedProperties",
+                    ]
+                    .contains(&k.as_str())
+                    {
+                        bad.push(format!("{at}/{k}"));
+                    }
+                    walk(x, &format!("{at}/{k}"), bad);
+                }
+            }
+            serde_json::Value::Array(a) => a
+                .iter()
+                .enumerate()
+                .for_each(|(i, x)| walk(x, &format!("{at}/{i}"), bad)),
+            _ => {}
+        }
+    }
+    let mut bad = Vec::new();
+    for d in tools::catalog() {
+        walk(&d.schema, d.name, &mut bad);
+    }
+    assert!(bad.is_empty(), "{bad:?}");
 }

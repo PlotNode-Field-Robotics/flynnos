@@ -34,6 +34,12 @@ pub struct Runtime {
 /// `[mcp]` table in `config.rs`. Nothing else in the daemon needs to change.
 fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     let mut handles = Vec::new();
+    // RECOGNIZER: read-only system telemetry, polled on its own thread on a
+    // staggered schedule and served at /system. It writes nothing, so it
+    // does not go through TRON.
+    let system = Arc::new(recognizer::SystemStatus::platform());
+    rt.status.attach_system(Arc::clone(&system));
+    handles.push(poll_system(system, rt.shutdown.clone()));
     if rt.config.health_enabled {
         let addr = rt.config.health_listen;
         let listener = health::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
@@ -51,6 +57,30 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         ));
     }
     Ok(handles)
+}
+
+/// Tick RECOGNIZER once a second until shutdown; the schedule decides what
+/// is actually read on each tick, and each tick publishes the snapshot that
+/// `/system` serves. A panic in a collector is logged and the thread goes
+/// on with the next tick.
+fn poll_system(system: Arc<recognizer::SystemStatus>, shutdown: Shutdown) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut warned = false;
+        loop {
+            let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| system.refresh()));
+            if tick.is_err() && !warned {
+                // Once: a source that panics every tick must not flood the log.
+                logging::warn(
+                    "system monitor tick panicked; continuing",
+                    &[("component", recognizer::COMPONENT)],
+                );
+                warned = true;
+            }
+            if shutdown.sleep(Duration::from_secs(1)) {
+                break;
+            }
+        }
+    })
 }
 
 pub fn run(ctx: &Ctx) -> Result<(), String> {
