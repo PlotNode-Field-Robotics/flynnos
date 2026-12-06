@@ -334,7 +334,7 @@ impl App {
     }
 }
 
-/// ⌘`: starts an ssh session as the owner, sized to the pop-up, and gives
+/// ⌘T: starts an ssh session as the owner, sized to the pop-up, and gives
 /// the model its first screen (or why there is none).
 fn start_terminal(model: &mut Model, cfg: &Option<TerminalConfig>) -> Option<Session> {
     let vm = model.view();

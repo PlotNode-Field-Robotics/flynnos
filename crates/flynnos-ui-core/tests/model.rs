@@ -89,7 +89,7 @@ fn footer_hints_match_the_key_map_and_the_keymap() {
         [
             "⌘K command",
             "f hints",
-            "⌘` terminal",
+            "⌘T terminal",
             "l logs",
             "t tickets",
             "m claude live",
@@ -388,9 +388,9 @@ fn help_lists_root_keys_and_terminal_is_a_placeholder() {
         "prefixes show as groups"
     );
     keys(&mut m, "esc");
-    keys(&mut m, "cmd-`");
+    keys(&mut m, "cmd-t");
     assert!(matches!(m.view().overlay, Some(OverlayVm::Terminal { .. })));
-    keys(&mut m, "cmd-`");
+    keys(&mut m, "cmd-t");
     assert!(m.view().overlay.is_none());
 }
 
@@ -1046,7 +1046,7 @@ fn live_terminal() -> TerminalVm {
 fn the_terminal_asks_the_shell_for_a_session_and_owns_the_keys_while_it_lives() {
     let mut m = main_at(120, 40);
     // open: the shell is asked to start a session
-    assert_eq!(keys(&mut m, "cmd-`"), vec![Effect::TerminalOpen]);
+    assert_eq!(keys(&mut m, "cmd-t"), vec![Effect::TerminalOpen]);
     let Some(OverlayVm::Terminal { screen: None, .. }) = m.view().overlay else {
         panic!("a pop-up without a screen yet")
     };
@@ -1054,7 +1054,7 @@ fn the_terminal_asks_the_shell_for_a_session_and_owns_the_keys_while_it_lives() 
     assert_eq!(keys(&mut m, "esc"), vec![Effect::TerminalClose]);
     assert!(m.view().overlay.is_none());
 
-    keys(&mut m, "cmd-`");
+    keys(&mut m, "cmd-t");
     m.update(Event::Terminal(Some(live_terminal())));
     let Some(OverlayVm::Terminal {
         screen: Some(t), ..
@@ -1072,11 +1072,11 @@ fn the_terminal_asks_the_shell_for_a_session_and_owns_the_keys_while_it_lives() 
     assert_eq!(m.mode(), Mode::Normal);
     // PORTAL's own keys still work
     assert_eq!(keys(&mut m, "cmd-q"), vec![Effect::Quit]);
-    assert_eq!(keys(&mut m, "cmd-`"), vec![Effect::TerminalClose]);
+    assert_eq!(keys(&mut m, "cmd-t"), vec![Effect::TerminalClose]);
     assert!(m.view().overlay.is_none());
 
     // a session that ended gives the keyboard back
-    keys(&mut m, "cmd-`");
+    keys(&mut m, "cmd-t");
     let mut ended = live_terminal();
     ended.live = false;
     ended.status = "session ended".into();

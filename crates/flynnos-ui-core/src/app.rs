@@ -70,7 +70,7 @@ pub enum Effect {
     /// The pop-up terminal was closed: end the session.
     TerminalClose,
     /// A key for the live terminal session (it owns the keyboard while it
-    /// runs; only ⌘` and ⌘Q stay with the UI).
+    /// runs; only ⌘T and ⌘Q stay with the UI).
     TerminalKey(KeyPress),
 }
 
@@ -154,7 +154,7 @@ fn core_actions() -> Vec<Action> {
             .key("f")
             .footer("hints"),
         Action::new("ui.terminal", "Pop-up terminal on ARCADE")
-            .key("cmd-`")
+            .key("cmd-t")
             .footer("terminal"),
         Action::new("ui.focus.logs", "Focus Logs")
             .key("l")
@@ -435,7 +435,7 @@ impl Model {
             self.screen = Screen::Main;
             return Vec::new();
         }
-        // A live terminal owns the keyboard. ⌘` closes it and ⌘Q quits;
+        // A live terminal owns the keyboard. ⌘T closes it and ⌘Q quits;
         // everything else, esc and the leader included, is the shell's.
         if self.terminal_open && self.terminal_screen.as_ref().is_some_and(|t| t.live) {
             return match self.keymap().feed(&[], key) {

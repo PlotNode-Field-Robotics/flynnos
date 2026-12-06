@@ -2,7 +2,7 @@
 
  ┌──────────────────────────┐ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝ ┌────────────────────────────┐
  │ SYSTEM · ARCADE      [s] │ ┃ CLAUDE · LIVE  LIGHTCYCLE                     [m] full ┃ │ TICKETS                [t] │
- │    ┏━ TERMINAL · arcade ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ssh · ⌘` hide ━┓    │
+ │    ┏━ TERMINAL · arcade ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ssh · ⌘T hide ━┓    │
  │    ┃ arcade> arcade status                                                                                    ┃    │
  │    ┃ backup  3h ago  ok                                                                                       ┃    │
  │    ┃ updates 4 pending                                                                                        ┃    │
@@ -33,4 +33,4 @@
  │                          │ │                                                                                       │
  └──────────────────────────┘ └───────────────────────────────────────────────────────────────────────────────────────┘
 
- NORMAL  main › claude · live   ⌘K command   f hints   ⌘` terminal   l logs   t tickets                  ? keys    14pt
+ NORMAL  main › claude · live   ⌘K command   f hints   ⌘T terminal   l logs   t tickets                  ? keys    14pt

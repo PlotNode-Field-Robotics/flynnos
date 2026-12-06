@@ -175,7 +175,7 @@ pub enum OverlayVm {
     },
     /// `?`: the keys you can press now.
     Help { entries: Vec<WhichKeyEntry> },
-    /// ⌘`: the pop-up terminal. `screen` is the live session's grid when the
+    /// ⌘T: the pop-up terminal. `screen` is the live session's grid when the
     /// shell has one; `message` says what to do when it does not.
     Terminal {
         message: String,

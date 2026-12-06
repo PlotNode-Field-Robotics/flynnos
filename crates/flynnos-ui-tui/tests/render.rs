@@ -176,7 +176,7 @@ fn every_size_renders_without_panicking() {
         for rows in [0u16, 1, 2, 3, 5, 8, 12, 16, 24, 60] {
             let mut m = main_model(cols, rows);
             draw(&m);
-            for seq in ["cmd-k", "esc", "?", "esc", "cmd-`", "esc", "f"] {
+            for seq in ["cmd-k", "esc", "?", "esc", "cmd-t", "esc", "f"] {
                 keys(&mut m, seq);
                 draw(&m);
             }
@@ -225,7 +225,7 @@ fn focused_pane_has_viewfinder_corners() {
 fn terminal_popup_draws_the_session_grid_and_cursor() {
     use flynnos_ui_core::{Span, TerminalVm};
     let mut m = main_model(120, 36);
-    keys(&mut m, "cmd-`");
+    keys(&mut m, "cmd-t");
     let (cols, rows) = flynnos_ui_core::terminal_grid(120, 36);
     let line = |t: &str, r: Role| vec![Span::new(t.to_string(), r)];
     m.update(Event::Terminal(Some(TerminalVm {
@@ -244,7 +244,7 @@ fn terminal_popup_draws_the_session_grid_and_cursor() {
     let (buf, _) = draw(&m);
     let text = buffer_text(&buf);
     assert!(text.iter().any(|l| l.contains("TERMINAL · arcade")));
-    assert!(text.iter().any(|l| l.contains("ssh · ⌘` hide")));
+    assert!(text.iter().any(|l| l.contains("ssh · ⌘T hide")));
     let at = |needle: &str| {
         text.iter()
             .enumerate()

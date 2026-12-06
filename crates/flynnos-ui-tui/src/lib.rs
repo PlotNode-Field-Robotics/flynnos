@@ -711,7 +711,7 @@ fn render_overlay(o: &OverlayVm, theme: &Theme, buf: &mut Buffer) {
                 return;
             };
             // The border's right-hand note and the hint to close.
-            let note = format!(" {} · ⌘` hide ", t.status);
+            let note = format!(" {} · ⌘T hide ", t.status);
             let w = note.chars().count() as u16;
             if r.width > w + 4 {
                 put(

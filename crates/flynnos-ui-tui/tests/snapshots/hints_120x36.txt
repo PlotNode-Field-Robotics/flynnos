@@ -33,4 +33,4 @@
  │                          │ │                                                                                       │
  └──────────────────────────┘ └───────────────────────────────────────────────────────────────────────────────────────┘
 
- HINTS  main › claude · live   ⌘K command   f hints   ⌘` terminal   l logs   t tickets   m claude live   ? keys    14pt
+ HINTS  main › claude · live   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live   ? keys    14pt

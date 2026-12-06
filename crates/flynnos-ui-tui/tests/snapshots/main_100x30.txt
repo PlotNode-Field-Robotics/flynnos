@@ -27,4 +27,4 @@
  │                          │ │                                                                   │
  └──────────────────────────┘ └───────────────────────────────────────────────────────────────────┘
 
- NORMAL  main › claude · live   ⌘K command   f hints   ⌘` terminal   l logs          ? keys    14pt
+ NORMAL  main › claude · live   ⌘K command   f hints   ⌘T terminal   l logs          ? keys    14pt
