@@ -483,7 +483,8 @@ fn the_link_picker_makes_links_in_either_direction() {
         Op::Link {
             from: "FT-74".into(),
             ty: "blocks".into(),
-            to: "FT-81".into()
+            to: "FT-81".into(),
+            reason: Some("Flynn, in the tickets view: link".into()),
         }
     );
     let d = list(&m).detail.unwrap();
@@ -539,8 +540,9 @@ fn a_question_cannot_be_closed_done_here() {
 }
 
 #[test]
-fn comment_and_release() {
+fn comment_and_the_owners_release() {
     let (mut m, fake) = setup();
+    fake.borrow_mut().owner = true;
     keys(&mut m, "c");
     typed(&mut m, "Cable is in the truck");
     keys(&mut m, "enter");
@@ -551,9 +553,133 @@ fn comment_and_release() {
         fake.borrow()
             .calls
             .iter()
-            .any(|c| c.starts_with("release FT-88"))
+            .any(|c| c.starts_with("release 1 "))
     );
     assert_eq!(field(&m, "holder"), "—");
+}
+
+#[test]
+fn a_connection_that_is_not_the_owner_cannot_release_without_the_token() {
+    let (mut m, _) = setup();
+    keys(&mut m, "R");
+    let st = list(&m).status.unwrap().text;
+    assert!(st.contains("not_permitted"), "{st}");
+    assert_eq!(field(&m, "holder"), "claude");
+}
+
+#[test]
+fn every_write_op_carries_a_reason_and_every_apply_a_key() {
+    let (mut m, fake) = setup();
+    select(&mut m, "FT-74");
+    edit_field(&mut m, "priority");
+    keys(&mut m, "j enter");
+    keys(&mut m, "D enter");
+    for ops in &fake.borrow().applied {
+        for op in ops {
+            assert!(op.reason().is_some(), "{op:?}");
+        }
+    }
+    let calls = fake.borrow().calls.clone();
+    let applies: Vec<&String> = calls.iter().filter(|c| c.starts_with("apply ")).collect();
+    assert!(!applies.is_empty());
+    assert!(
+        applies.iter().all(|c| c.starts_with("apply k-")),
+        "{applies:?}"
+    );
+}
+
+#[test]
+fn the_same_key_replays_and_a_reused_key_is_refused() {
+    use flynnos_ui_core::tickets::TicketsBackend;
+    let mut f = FakeBackend::sample();
+    let op = |v| Op::Update {
+        id: "FT-74".into(),
+        version: v,
+        set: vec![(
+            "priority".into(),
+            flynnos_ui_core::tickets::data::Value::Text("high".into()),
+        )],
+        unset: Vec::new(),
+        reason: Some("test".into()),
+    };
+    let p1 = f.plan(&[op(1)]).unwrap();
+    let a = f.apply(&p1.plan_id, "k-00000001").unwrap();
+    let again = f.apply(&p1.plan_id, "k-00000001").unwrap();
+    assert_eq!(a, again);
+    assert_eq!(f.applied.len(), 1);
+    let p2 = f.plan(&[op(2)]).unwrap();
+    let e = f.apply(&p2.plan_id, "k-00000001").unwrap_err();
+    assert_eq!(e.code, "idempotency_key_reused");
+}
+
+#[test]
+fn a_preview_that_timed_out_is_planned_again_and_shown_again() {
+    let (mut m, fake) = setup();
+    edit_field(&mut m, "priority");
+    keys(&mut m, "j enter");
+    assert!(modal(&m).unwrap().title.starts_with("PREVIEW"));
+    fake.borrow_mut().expire_plans();
+    keys(&mut m, "enter");
+    let again = modal(&m).expect("a fresh preview, not an applied change");
+    assert!(again.title.starts_with("PREVIEW"));
+    assert!(fake.borrow().applied.is_empty());
+    assert!(list(&m).status.unwrap().text.contains("fresh preview"));
+    keys(&mut m, "enter");
+    assert!(modal(&m).is_none());
+    assert_eq!(fake.borrow().applied.len(), 1);
+}
+
+#[test]
+fn a_long_list_says_more_and_m_loads_the_next_page() {
+    let (mut m, fake) = setup();
+    fake.borrow_mut().page_size = 5;
+    keys(&mut m, "ctrl-r");
+    let v = list(&m);
+    assert_eq!(v.rows.len(), 5);
+    let more = v.more.expect("more row");
+    assert!(more.starts_with("more… 5 of "), "{more}");
+    keys(&mut m, "+");
+    assert_eq!(list(&m).rows.len(), 10);
+    keys(&mut m, "+ + +");
+    let v = list(&m);
+    assert!(v.more.is_none(), "{:?}", v.more);
+    assert!(v.rows.len() > 10);
+}
+
+#[test]
+fn hostile_server_text_never_reaches_the_view() {
+    let (mut m, fake) = setup();
+    let evil = "Pay\u{202e}drawer\u{200b} \u{1b}[31mred\u{7}\r\tend\u{85}";
+    fake.borrow_mut().poke("FT-74", |t| {
+        t.row.subject = evil.into();
+        t.body = format!("{evil}\r\nnext\u{2028}line");
+        t.comments.push(flynnos_ui_core::tickets::data::Comment {
+            no: 9,
+            by: "claude\u{202e}".into(),
+            at: "14:02".into(),
+            body: evil.into(),
+        });
+    });
+    keys(&mut m, "ctrl-r");
+    select(&mut m, "FT-74");
+    let v = list(&m);
+    let d = v.detail.unwrap();
+    let mut all = vec![d.subject.clone()];
+    all.extend(d.body.clone());
+    all.extend(v.rows.iter().map(|r| r.subject.clone()));
+    for sec in &d.sections {
+        for l in &sec.lines {
+            all.push(l.iter().map(|s| s.text.as_str()).collect());
+        }
+    }
+    let bad = |c: char| {
+        c.is_control() && c != '\n'
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}' | '\u{2028}' | '\u{2029}')
+    };
+    for t in &all {
+        assert!(!t.chars().any(bad), "{t:?}");
+    }
+    assert!(d.subject.contains("Paydrawer [31mred"), "{}", d.subject);
 }
 
 #[test]
@@ -894,7 +1020,7 @@ fn into_blocked_by_a_ticket_makes_a_blocks_link_and_keeps_the_status() {
     assert!(modal(&m).is_none());
     let ops = fake.borrow().applied.last().cloned().unwrap();
     assert!(
-        matches!(&ops[0], Op::Link { from, ty, to } if from == "FT-55" && ty == "blocks" && to == "FT-74")
+        matches!(&ops[0], Op::Link { from, ty, to, .. } if from == "FT-55" && ty == "blocks" && to == "FT-74")
     );
     assert_eq!(fake.borrow().ticket("FT-74").unwrap().row.status, "doing");
     assert_eq!(lane_of(&m, "FT-74"), "BLOCKED / WAITING");
@@ -1047,7 +1173,12 @@ fn capture_from_any_panel_writes_one_idea_with_a_receipt() {
     typed(&mut m, "Check the well pump pressure");
     keys(&mut m, "enter");
     assert!(modal(&m).is_none());
-    assert!(fake.borrow().calls.iter().any(|c| c == "capture 1"));
+    assert!(
+        fake.borrow()
+            .calls
+            .iter()
+            .any(|c| c.starts_with("capture 1 k-"))
+    );
     let f = fake.borrow();
     let t = f.ticket("FT-110").unwrap();
     assert_eq!(t.row.kind, "idea");
@@ -1094,7 +1225,8 @@ fn pasting_lines_makes_one_idea_per_non_empty_line_in_one_call() {
         .filter(|c| c.starts_with("capture"))
         .cloned()
         .collect();
-    assert_eq!(calls, ["capture 3"], "one call");
+    assert_eq!(calls.len(), 1, "one call");
+    assert!(calls[0].starts_with("capture 3 k-"), "{calls:?}");
     let f = fake.borrow();
     assert_eq!(
         f.ticket("FT-110").unwrap().row.subject,
@@ -1139,7 +1271,12 @@ fn more_than_two_hundred_lines_is_refused_before_sending_with_the_count() {
     paste(&mut m, &exact);
     assert_eq!(modal(&m).unwrap().lines.len(), 200);
     keys(&mut m, "enter");
-    assert!(fake.borrow().calls.iter().any(|c| c == "capture 200"));
+    assert!(
+        fake.borrow()
+            .calls
+            .iter()
+            .any(|c| c.starts_with("capture 200 k-"))
+    );
 }
 
 #[test]
@@ -1445,20 +1582,95 @@ fn a_bulk_edit_sets_one_field_on_every_selected_ticket_in_one_change() {
     assert!(ops.iter().all(|o| matches!(o, Op::Update { .. })));
 }
 
+fn text_of(l: &[flynnos_ui_core::Span]) -> String {
+    l.iter().map(|s| s.text.as_str()).collect()
+}
+
 #[test]
-fn a_bulk_close_asks_for_one_resolution_and_closes_them_all() {
+fn a_bulk_close_asks_for_one_resolution_then_always_previews_and_closes_them_all() {
     let (mut m, fake) = setup();
     keys(&mut m, "g g x j x D");
     let v = modal(&m).unwrap();
-    assert!(v.note.is_some() || !v.prompt.is_empty());
-    // A bulk close always previews: it ends claims or has knock-ons, or not.
+    assert!(v.title.contains("2 SELECTED"), "{}", v.title);
+    assert!(v.lines.iter().any(|l| text_of(l).starts_with("done")));
     keys(&mut m, "enter");
-    if modal(&m).is_some() {
-        keys(&mut m, "enter");
-    }
-    let ops = fake.borrow().applied.last().cloned().unwrap_or_default();
+    // A bulk change is always previewed, even with no knock-on (spec 11.5).
+    let pv = modal(&m).expect("a bulk close is previewed");
+    assert!(pv.title.starts_with("PREVIEW"), "{}", pv.title);
+    assert!(
+        fake.borrow().applied.is_empty(),
+        "nothing written before apply"
+    );
+    keys(&mut m, "enter");
+    assert!(modal(&m).is_none());
+    let ops = fake.borrow().applied.last().cloned().unwrap();
     assert_eq!(ops.len(), 2, "{ops:?}");
     assert!(ops.iter().all(|o| matches!(o, Op::Close { .. })));
+}
+
+fn mark_ids(m: &mut Model, ids: &[&str]) {
+    for id in ids {
+        select(m, id);
+        keys(m, "x");
+    }
+}
+
+#[test]
+fn a_bulk_close_with_an_unanswered_question_is_refused_for_an_agent_connection() {
+    let (mut m, fake) = setup();
+    mark_ids(&mut m, &["FT-74", "FT-97"]);
+    keys(&mut m, "D");
+    assert!(modal(&m).is_none());
+    let st = list(&m).status.unwrap().text;
+    assert!(
+        st.contains("FT-97") && st.contains("only the owner closes"),
+        "{st}"
+    );
+    assert!(fake.borrow().applied.is_empty());
+}
+
+#[test]
+fn for_the_owner_a_bulk_close_with_a_question_does_not_offer_done_and_says_why() {
+    let (mut m, fake) = setup();
+    fake.borrow_mut().owner = true;
+    mark_ids(&mut m, &["FT-74", "FT-97"]);
+    keys(&mut m, "D");
+    let v = modal(&m).expect("the resolution list");
+    assert!(
+        v.lines.iter().all(|l| !text_of(l).starts_with("done")),
+        "done must not be offered"
+    );
+    assert!(v.lines.iter().any(|l| text_of(l).starts_with("wont_do")));
+    let note = v.note.unwrap().text;
+    assert!(
+        note.contains("`done` is not offered") && note.contains("FT-97"),
+        "{note}"
+    );
+}
+
+#[test]
+fn a_bulk_close_of_any_finished_ticket_is_refused() {
+    let (mut m, _) = setup();
+    keys(&mut m, "S"); // open -> closed
+    keys(&mut m, "g g x j x D");
+    assert!(modal(&m).is_none());
+    let st = list(&m).status.unwrap().text;
+    assert!(st.contains("is already closed"), "{st}");
+}
+
+#[test]
+fn a_jump_that_has_to_reset_the_filter_says_so() {
+    let (mut m, _) = setup();
+    keys(&mut m, "#");
+    typed(&mut m, "86");
+    keys(&mut m, "enter");
+    let st = list(&m).status.unwrap().text;
+    assert!(st.contains("filter was reset"), "{st}");
+    keys(&mut m, "#");
+    typed(&mut m, "74");
+    keys(&mut m, "enter");
+    let st = list(&m).status.unwrap().text;
+    assert!(!st.contains("reset"), "{st}");
 }
 
 #[test]
@@ -1472,4 +1684,103 @@ fn more_than_two_hundred_selected_is_refused_with_the_count() {
     keys(&mut m, "ctrl-r X e");
     assert!(modal(&m).is_none());
     assert!(list(&m).status.unwrap().text.contains("too_many"));
+}
+
+// ---- review fixes for T-3 -----------------------------------------------------
+
+#[test]
+fn i_does_not_replace_a_dialog_that_is_open() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "e");
+    let before = modal(&m).unwrap().title;
+    keys(&mut m, "i");
+    let after = modal(&m).expect("the field list is still up");
+    assert_eq!(before, after.title);
+    assert!(
+        fake.borrow()
+            .calls
+            .iter()
+            .all(|c| !c.starts_with("capture"))
+    );
+    // Also with a preview waiting to be applied.
+    keys(&mut m, "esc");
+    select(&mut m, "FT-74");
+    keys(&mut m, "D");
+    keys(&mut m, "enter");
+    let pv = modal(&m).map(|v| v.title);
+    keys(&mut m, "i");
+    assert_eq!(modal(&m).map(|v| v.title), pv);
+    assert!(fake.borrow().applied.is_empty() || pv.is_none());
+}
+
+#[test]
+fn a_pasted_free_answer_keeps_every_line_and_space_verbatim() {
+    let (mut m, fake) = setup();
+    fake.borrow_mut().owner = true;
+    open_panel(&mut m, "FT-99");
+    keys(&mut m, "a");
+    m.update(Event::Paste("First line  \n  second line\n\nlast".into()));
+    keys(&mut m, "enter");
+    keys(&mut m, "enter");
+    let ans = fake
+        .borrow()
+        .ticket("FT-99")
+        .unwrap()
+        .fields
+        .get("answer")
+        .cloned();
+    assert_eq!(
+        ans,
+        Some(flynnos_ui_core::tickets::data::Value::Text(
+            "First line  \n  second line\n\nlast".into()
+        ))
+    );
+}
+
+#[test]
+fn a_free_answer_over_the_cap_is_refused_whole_with_a_message() {
+    let (mut m, fake) = setup();
+    fake.borrow_mut().owner = true;
+    open_panel(&mut m, "FT-99");
+    keys(&mut m, "a");
+    m.update(Event::Paste("x".repeat(5000)));
+    let note = modal(&m).unwrap().note.unwrap().text;
+    assert!(note.contains("at most 4000"), "{note}");
+    assert_eq!(modal(&m).unwrap().input.unwrap().1, "");
+}
+
+#[test]
+fn a_huge_capture_paste_is_refused_whole() {
+    let (mut m, fake) = setup();
+    m.update(Event::Paste("idea\n".repeat(20_000)));
+    let note = modal(&m).unwrap().note.unwrap().text;
+    assert!(note.contains("limit is 64 KiB"), "{note}");
+    keys(&mut m, "enter");
+    assert!(
+        fake.borrow()
+            .calls
+            .iter()
+            .all(|c| !c.starts_with("capture"))
+    );
+}
+
+#[test]
+fn a_too_long_idea_is_refused_with_its_line_number() {
+    let (mut m, _) = setup();
+    m.update(Event::Paste(format!(
+        "fine\n{}\nalso fine",
+        "y".repeat(250)
+    )));
+    let note = modal(&m).unwrap().note.unwrap().text;
+    assert!(note.contains("line 2 is 250 characters"), "{note}");
+}
+
+#[test]
+fn a_capture_has_no_undo_hint() {
+    let (mut m, _) = setup();
+    keys(&mut m, "i");
+    typed(&mut m, "something");
+    keys(&mut m, "enter");
+    let st = list(&m).status.unwrap().text;
+    assert!(!st.contains("u undo"), "{st}");
 }

@@ -2,7 +2,7 @@
 
 use super::backend::{Op, Query, SavedView, StateFilter};
 use super::capture::CAPTURE_MAX;
-use super::data::{FieldDef, FieldType, KINDS, RESOLUTIONS, editable_fields, kind_info};
+use super::data::{FieldDef, FieldType, KINDS, RESOLUTIONS, Row, editable_fields, kind_info};
 use super::state::{
     CloseState, Committed, Editor, FieldEdit, Last, Modal, OV_CLOSE, OV_EDIT, OV_FIELDS, State,
     ViewMode, type_into,
@@ -104,7 +104,9 @@ impl State {
         let ticket = self.backend.get(&id).map_err(|e| e.to_string())?;
         let listed = |s: &State| s.rows.iter().any(|r| r.id == id);
         self.reload(Some(&id));
+        let mut reset = false;
         if !listed(self) {
+            reset = true;
             self.query = Query {
                 state: StateFilter::Any,
                 ..Query::default()
@@ -118,7 +120,11 @@ impl State {
             self.ticket = Some(ticket);
             self.detail_open = true;
         }
-        self.last = Last::Done(format!("jumped to {id}"));
+        self.last = Last::Done(if reset {
+            format!("jumped to {id} · the filter was reset to any state because it hid {id}")
+        } else {
+            format!("jumped to {id}")
+        });
         Ok(())
     }
 
@@ -176,7 +182,14 @@ impl State {
         if v.builtin {
             return msg(format!("{} is built in and cannot be deleted", v.name));
         }
-        match self.commit(vec![Op::DeleteView { id: v.id.clone() }], "delete view") {
+        match self.commit(
+            vec![Op::DeleteView {
+                id: v.id.clone(),
+                version: v.v,
+                reason: None,
+            }],
+            "delete view",
+        ) {
             Committed::Applied => {
                 if self.view_name.as_deref() == Some(v.name.as_str()) {
                     self.view_name = None;
@@ -218,6 +231,7 @@ impl State {
             name: name.clone(),
             query: self.query.clone(),
             shared: false,
+            reason: None,
         };
         match self.commit(vec![op], "save view") {
             Committed::Applied => {
@@ -370,27 +384,58 @@ impl State {
                 return msg(e);
             }
         };
-        if targets.iter().any(|(id, _)| {
-            self.rows
-                .iter()
-                .any(|r| &r.id == id && r.kind == "question" && r.group.finished())
-        }) {
-            return msg("a closed ticket is selected");
-        }
-        let options = RESOLUTIONS
+        let picked: Vec<&Row> = self
+            .rows
             .iter()
+            .filter(|r| targets.iter().any(|(id, _)| *id == r.id))
+            .collect();
+        // Any ticket that is already finished, of any kind, stops the close.
+        if let Some(r) = picked.iter().find(|r| r.group.finished()) {
+            let m = format!("{} is already closed: unselect it first", r.id);
+            self.last = Last::Failed(m.clone());
+            return msg(m);
+        }
+        // An unanswered question is closed by its answer, and only the owner
+        // closes one without (F-026).
+        let questions: Vec<&str> = picked
+            .iter()
+            .filter(|r| r.kind == "question")
+            .map(|r| r.id.as_str())
+            .collect();
+        if !questions.is_empty() && !self.backend.is_owner() {
+            let m = format!(
+                "{} unanswered question{} selected ({}): only the owner closes those (F-026). Unselect them first.",
+                questions.len(),
+                if questions.len() == 1 { "" } else { "s" },
+                questions.join(", ")
+            );
+            self.last = Last::Failed(m.clone());
+            return msg(m);
+        }
+        let options: Vec<(String, String)> = RESOLUTIONS
+            .iter()
+            .filter(|r| questions.is_empty() || **r != "done")
             .map(|r| ((*r).to_string(), "each kind's own".to_string()))
             .collect();
+        let mut note = format!(
+            "{} tickets close with the resolution; each kind picks its own status",
+            targets.len()
+        );
+        if !questions.is_empty() {
+            note.push_str(&format!(
+                ". `done` is not offered: {} unanswered question{} selected ({}), answered in the answer panel, not closed done.",
+                questions.len(),
+                if questions.len() == 1 { " is" } else { "s are" },
+                questions.join(", ")
+            ));
+        }
         let _ = KINDS;
         self.modal = Modal::Close(CloseState {
             id: String::new(),
             version: 0,
             options,
             sel: 0,
-            note: Some(format!(
-                "{} tickets close with the resolution; each kind picks its own status",
-                targets.len()
-            )),
+            note: Some(note),
             bulk: Some(targets),
         });
         open(OV_CLOSE)
