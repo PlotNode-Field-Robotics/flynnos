@@ -1,4 +1,4 @@
-//! Command-line parsing. Hand written: the interface is six words and four flags.
+//! Command-line parsing. Hand written: a few words and a few flags.
 
 use flynnos_platform::Overrides;
 use std::path::PathBuf;
@@ -17,6 +17,13 @@ commands:
   export <file>       copy the data dir into one verified archive (service must be stopped)
   import <file>       verify an archive and unpack it into an empty data dir
   paths               print the config file and the data, config and log dirs
+  grants <what>       remote MCP access (run as the service's user):
+    set-pin             set or change the owner PIN typed on the consent page
+    unlock              unlock the PIN and blocked sources after too many wrong tries
+    list                every grant: client, label, agent, scopes, last use, expiry
+    pending             consent pages waiting now (display id, time, source)
+    approve <ID>        approve a waiting consent page from here (no PIN)
+    revoke <grant>      revoke one grant now (or --all)
   version | help
 
 flags:
@@ -27,6 +34,7 @@ flags:
 
 install flags:   --user <name> (Linux service account, default flynnos), --no-start
 import flags:    --sha256 <hex> (refuse unless the archive digest matches)
+grants flags:    approve: --scopes \"flynnos:read flynnos:write\", --label <name>; revoke: --all
 
 Moving Mac to ARCADE: `flynnosd export f.flynnosx` on the Mac, copy f.flynnosx
 over, `flynnosd import f.flynnosx` and `sudo flynnosd install` on ARCADE.
@@ -49,8 +57,25 @@ pub enum Command {
         sha256: Option<String>,
     },
     Paths,
+    Grants(Grants),
     Version,
     Help,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Grants {
+    SetPin,
+    Unlock,
+    List,
+    Pending,
+    Approve {
+        display: String,
+        scopes: Option<String>,
+        label: Option<String>,
+    },
+    Revoke {
+        id: Option<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -68,6 +93,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut user = None;
     let mut no_start = false;
     let mut sha256 = None;
+    let mut scopes = None;
+    let mut label = None;
+    let mut all = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut it = args.iter();
@@ -85,6 +113,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--user" => user = Some(value("--user")?),
             "--sha256" => sha256 = Some(value("--sha256")?.to_ascii_lowercase()),
             "--no-start" => no_start = true,
+            "--scopes" => scopes = Some(value("--scopes")?),
+            "--label" => label = Some(value("--label")?),
+            "--all" => all = true,
             "-h" | "--help" => positional.push("help".into()),
             "-V" | "--version" => positional.push("version".into()),
             s if s.starts_with("--") => return Err(format!("unknown flag {s}")),
@@ -107,6 +138,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             ("--user", user.is_some()),
             ("--no-start", no_start),
             ("--sha256", sha256.is_some()),
+            ("--scopes", scopes.is_some()),
+            ("--label", label.is_some()),
+            ("--all", all),
         ] {
             if set && !allowed.contains(&flag) {
                 return Err(format!("{flag} does not apply to `{name}`"));
@@ -156,6 +190,55 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             Command::Import {
                 file: PathBuf::from(&rest[0]),
                 sha256,
+            }
+        }
+        "grants" => {
+            let sub = rest
+                .first()
+                .ok_or("`grants` needs one of: set-pin, unlock, list, pending, approve, revoke")?;
+            let args = &rest[1..];
+            let none = |what: &str| -> Result<(), String> {
+                if args.is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!("`grants {what}` takes no arguments"))
+                }
+            };
+            match sub.as_str() {
+                "set-pin" | "unlock" | "list" | "pending" => {
+                    none(sub)?;
+                    flags_ok(&[])?;
+                    Command::Grants(match sub.as_str() {
+                        "set-pin" => Grants::SetPin,
+                        "unlock" => Grants::Unlock,
+                        "list" => Grants::List,
+                        _ => Grants::Pending,
+                    })
+                }
+                "approve" => {
+                    flags_ok(&["--scopes", "--label"])?;
+                    let [display] = args else {
+                        return Err(
+                            "`grants approve` takes one argument: the id shown on the page".into(),
+                        );
+                    };
+                    Command::Grants(Grants::Approve {
+                        display: display.clone(),
+                        scopes,
+                        label,
+                    })
+                }
+                "revoke" => {
+                    flags_ok(&["--all"])?;
+                    match (args, all) {
+                        ([id], false) => Command::Grants(Grants::Revoke {
+                            id: Some(id.clone()),
+                        }),
+                        ([], true) => Command::Grants(Grants::Revoke { id: None }),
+                        _ => return Err("`grants revoke` takes a grant id, or --all".into()),
+                    }
+                }
+                other => return Err(format!("unknown `grants {other}` (try `flynnosd help`)")),
             }
         }
         "version" => Command::Version,
@@ -215,5 +298,56 @@ mod tests {
                 .unwrap_err()
                 .contains("does not apply")
         );
+    }
+
+    #[test]
+    fn grants() {
+        let g = |a: &[&str]| match p(a).unwrap().command {
+            Command::Grants(g) => g,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(g(&["grants", "set-pin"]), Grants::SetPin);
+        assert_eq!(g(&["grants", "unlock"]), Grants::Unlock);
+        assert_eq!(g(&["grants", "list"]), Grants::List);
+        assert_eq!(g(&["grants", "pending"]), Grants::Pending);
+        assert_eq!(
+            g(&[
+                "grants",
+                "approve",
+                "K7Q-4MD",
+                "--label",
+                "work",
+                "--scopes",
+                "flynnos:read"
+            ]),
+            Grants::Approve {
+                display: "K7Q-4MD".into(),
+                scopes: Some("flynnos:read".into()),
+                label: Some("work".into())
+            }
+        );
+        assert_eq!(
+            g(&["grants", "revoke", "gabc"]),
+            Grants::Revoke {
+                id: Some("gabc".into())
+            }
+        );
+        assert_eq!(
+            g(&["grants", "revoke", "--all"]),
+            Grants::Revoke { id: None }
+        );
+        for bad in [
+            &["grants"][..],
+            &["grants", "nope"],
+            &["grants", "list", "x"],
+            &["grants", "approve"],
+            &["grants", "revoke"],
+            &["grants", "revoke", "g1", "--all"],
+            &["grants", "list", "--all"],
+            &["grants", "revoke", "g1", "--label", "x"],
+            &["run", "--scopes", "x"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
     }
 }

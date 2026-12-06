@@ -17,16 +17,52 @@
 //! sync = "always"                   # always (fdatasync per batch) | manual
 //! recovery = "truncate"             # torn tail at start: truncate (keeping a copy) | refuse
 //! verify_on_start = true            # replay the whole hash chain at start
+//!
+//! [remote]                          # remote MCP with OAuth (docs/design/remote-mcp.md); absent = off
+//! enabled = true
+//! listen = "127.0.0.1:8790"         # loopback only
+//! public_url = "https://mcp.example"
+//! grant_max_days = 365              # absolute grant lifetime; 0 = none
+//!
+//! [[remote.client]]                 # one per client app
+//! client_id = "https://…"           # the exact CIMD URL
+//! name = "Claude"
+//! agent = "claude"                  # grants write as remote-claude[-label]
+//! redirect_uris = ["https://…"]     # exact; http on localhost/127.0.0.1 may vary the port
+//! scopes = ["flynnos:read", "flynnos:write"]
+//! preselect = ["flynnos:read"]      # default: scopes
+//! enabled = true
 //! ```
 
 use crate::logging::{Format, Level};
 use disc_store_file::{Recovery, SyncPolicy};
+use flynnos_auth::{ClientConfig, ScopeSet};
 use flynnos_platform::HomeZone;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7870";
+pub const DEFAULT_REMOTE_LISTEN: &str = "127.0.0.1:8790";
+
+/// `[remote]`: the remote MCP endpoints (off unless the section is present
+/// and `enabled`). Checked as a whole when parsed: a bad client, a
+/// non-loopback listen address or a bad public URL refuses the config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remote {
+    pub enabled: bool,
+    pub listen: SocketAddr,
+    pub public_url: String,
+    pub grant_max_days: u32,
+    pub clients: Vec<ClientConfig>,
+}
+
+impl Remote {
+    /// The authorization engine for this config.
+    pub fn engine(&self) -> Result<flynnos_auth::Engine, String> {
+        flynnos_auth::Engine::new(self.clients.clone(), &self.public_url, self.grant_max_days)
+    }
+}
 
 /// The commented template written by `flynnosd install` when no config exists.
 pub const TEMPLATE: &str = "\
@@ -67,6 +103,7 @@ pub struct Config {
     pub sync: SyncPolicy,
     pub recovery: Recovery,
     pub verify_on_start: bool,
+    pub remote: Option<Remote>,
 }
 
 impl Default for Config {
@@ -81,6 +118,7 @@ impl Default for Config {
             sync: SyncPolicy::Always,
             recovery: Recovery::TruncateTornTail,
             verify_on_start: true,
+            remote: None,
         }
     }
 }
@@ -135,6 +173,107 @@ fn string(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<String>, 
         Some(toml::Value::String(s)) => Ok(Some(s)),
         Some(_) => Err(invalid(full, "a string")),
     }
+}
+
+fn strings(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<Vec<String>>, ConfigError> {
+    match t.remove(key) {
+        None => Ok(None),
+        Some(toml::Value::Array(a)) => a
+            .into_iter()
+            .map(|v| match v {
+                toml::Value::String(s) => Ok(s),
+                _ => Err(invalid(full, "a list of strings")),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(_) => Err(invalid(full, "a list of strings")),
+    }
+}
+
+fn scopes(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<ScopeSet>, ConfigError> {
+    match strings(t, key, full)? {
+        None => Ok(None),
+        Some(v) => ScopeSet::from_iter_checked(v.iter().map(String::as_str))
+            .map(Some)
+            .map_err(|e| invalid(full, &format!("known scopes ({e})"))),
+    }
+}
+
+fn client(mut t: toml::Table, i: usize) -> Result<ClientConfig, ConfigError> {
+    let p = format!("remote.client[{i}].");
+    let need = |v: Option<String>, k: &str| v.ok_or_else(|| invalid(&format!("{p}{k}"), "set"));
+    let client_id = need(
+        string(&mut t, "client_id", &format!("{p}client_id"))?,
+        "client_id",
+    )?;
+    let name = need(string(&mut t, "name", &format!("{p}name"))?, "name")?;
+    let agent = need(string(&mut t, "agent", &format!("{p}agent"))?, "agent")?;
+    let redirect_uris = strings(&mut t, "redirect_uris", &format!("{p}redirect_uris"))?
+        .ok_or_else(|| invalid(&format!("{p}redirect_uris"), "set"))?;
+    let max = scopes(&mut t, "scopes", &format!("{p}scopes"))?
+        .ok_or_else(|| invalid(&format!("{p}scopes"), "set"))?;
+    let preselect =
+        scopes(&mut t, "preselect", &format!("{p}preselect"))?.unwrap_or_else(|| max.clone());
+    let enabled = boolean(&mut t, "enabled", &format!("{p}enabled"))?.unwrap_or(true);
+    no_leftovers(&t, &p)?;
+    Ok(ClientConfig {
+        client_id,
+        name,
+        agent,
+        redirect_uris,
+        scopes: max,
+        preselect,
+        enabled,
+    })
+}
+
+fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
+    let enabled = boolean(&mut t, "enabled", "remote.enabled")?.unwrap_or(true);
+    let listen: SocketAddr = string(&mut t, "listen", "remote.listen")?
+        .unwrap_or_else(|| DEFAULT_REMOTE_LISTEN.into())
+        .parse()
+        .map_err(|_| invalid("remote.listen", "an address like 127.0.0.1:8790"))?;
+    if !listen.ip().is_loopback() {
+        return Err(invalid(
+            "remote.listen",
+            "a loopback address (the tunnel connects to it)",
+        ));
+    }
+    let public_url = string(&mut t, "public_url", "remote.public_url")?
+        .ok_or_else(|| invalid("remote.public_url", "set, like https://mcp.example"))?;
+    let grant_max_days = match t.remove("grant_max_days") {
+        None => flynnos_auth::DEFAULT_GRANT_MAX_DAYS,
+        Some(toml::Value::Integer(n)) if (0..=3650).contains(&n) => n as u32,
+        Some(_) => {
+            return Err(invalid(
+                "remote.grant_max_days",
+                "a whole number of days from 0 to 3650",
+            ));
+        }
+    };
+    let clients = match t.remove("client") {
+        None => vec![],
+        Some(toml::Value::Array(a)) => a
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| match v {
+                toml::Value::Table(c) => client(c, i),
+                _ => Err(invalid("remote.client", "[[remote.client]] tables")),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(invalid("remote.client", "[[remote.client]] tables")),
+    };
+    no_leftovers(&t, "remote.")?;
+    let r = Remote {
+        enabled,
+        listen,
+        public_url,
+        grant_max_days,
+        clients,
+    };
+    r.engine()
+        .map_err(|e| invalid("remote", &format!("valid ({e})")))?;
+    Ok(r)
 }
 
 fn boolean(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<bool>, ConfigError> {
@@ -207,6 +346,10 @@ impl Config {
             c.verify_on_start = b;
         }
         no_leftovers(&store, "store.")?;
+
+        if root.contains_key("remote") {
+            c.remote = Some(remote(section(&mut root, "remote")?)?);
+        }
 
         no_leftovers(&root, "")?;
         Ok(c)
@@ -327,6 +470,104 @@ verify_on_start = false
             err("[store]\nsync = \"sometimes\""),
             ConfigError::Invalid { .. }
         ));
+    }
+
+    const REMOTE: &str = r#"
+[remote]
+public_url = "https://mcp.example"
+
+[[remote.client]]
+client_id = "https://client.example/oauth/metadata.json"
+name = "Claude"
+agent = "claude"
+redirect_uris = ["https://app.example/api/mcp/auth_callback"]
+scopes = ["flynnos:read", "flynnos:write"]
+
+[[remote.client]]
+client_id = "https://cli.example/oauth/client.json"
+name = "Claude Code"
+agent = "claude-code"
+redirect_uris = ["http://localhost/callback", "http://127.0.0.1/callback"]
+scopes = ["flynnos:read", "flynnos:write"]
+preselect = ["flynnos:read"]
+enabled = false
+"#;
+
+    #[test]
+    fn remote_section() {
+        assert_eq!(Config::parse("").unwrap().remote, None);
+        let r = Config::parse(REMOTE).unwrap().remote.unwrap();
+        assert!(r.enabled);
+        assert_eq!(r.listen, DEFAULT_REMOTE_LISTEN.parse().unwrap());
+        assert_eq!(r.grant_max_days, 365);
+        assert_eq!(r.clients.len(), 2);
+        assert_eq!(
+            r.clients[0].preselect,
+            ScopeSet::full_agent(),
+            "preselect defaults to scopes"
+        );
+        assert_eq!(r.clients[1].preselect, ScopeSet::read_only());
+        assert!(!r.clients[1].enabled);
+        let e = r.engine().unwrap();
+        assert_eq!(e.resource, "https://mcp.example/mcp");
+        assert!(
+            e.client("https://cli.example/oauth/client.json").is_none(),
+            "disabled"
+        );
+    }
+
+    #[test]
+    fn remote_section_is_checked() {
+        let err = |extra: &str| {
+            Config::parse(&REMOTE.replace("[remote]\n", &format!("[remote]\n{extra}\n")))
+                .unwrap_err()
+        };
+        assert!(matches!(
+            err("listen = \"0.0.0.0:8790\""),
+            ConfigError::Invalid { .. }
+        ));
+        assert!(matches!(
+            err("grant_max_days = -1"),
+            ConfigError::Invalid { .. }
+        ));
+        assert!(matches!(err("bogus = 1"), ConfigError::Unknown(_)));
+        let bad = |from: &str, to: &str| Config::parse(&REMOTE.replacen(from, to, 1)).unwrap_err();
+        assert!(matches!(
+            bad("https://mcp.example", "http://mcp.example"),
+            ConfigError::Invalid { .. }
+        ));
+        assert!(matches!(
+            bad("\"flynnos:write\"]", "\"owner\"]"),
+            ConfigError::Invalid { .. }
+        ));
+        assert!(matches!(
+            bad("\"flynnos:write\"]", "\"tickets:read\"]"),
+            ConfigError::Invalid { .. }
+        ));
+        assert!(matches!(
+            bad("agent = \"claude\"", "agent = \"remote-claude\""),
+            ConfigError::Invalid { .. }
+        ));
+        assert!(matches!(
+            bad("name = \"Claude\"", "nme = \"Claude\""),
+            ConfigError::Unknown(_) | ConfigError::Invalid { .. }
+        ));
+        assert!(matches!(
+            bad(
+                "https://app.example/api/mcp/auth_callback",
+                "http://app.example/cb"
+            ),
+            ConfigError::Invalid { .. }
+        ));
+        let dup = REMOTE.replace(
+            "https://cli.example/oauth/client.json",
+            "https://client.example/oauth/metadata.json",
+        );
+        assert!(Config::parse(&dup).is_err());
+        assert!(
+            Config::parse("[remote]\nenabled = true").is_err(),
+            "public_url is required"
+        );
     }
 
     #[test]

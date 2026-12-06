@@ -108,6 +108,7 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
         Command::Status => status(&context(cli)?),
         Command::Export { file } => export(&context(cli)?, file),
         Command::Import { file, sha256 } => import(&context(cli)?, file, sha256.as_deref()),
+        Command::Grants(g) => crate::grants::run(&context(cli)?, g),
     }
 }
 

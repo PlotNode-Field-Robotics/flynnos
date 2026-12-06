@@ -17,6 +17,9 @@ pub const MCP_RUN_DIR: &str = "disc.seg.mcp";
 /// The ledger's own lock file (taken by this service and by flynnos-mcp):
 /// lock state, never archived.
 pub const LEDGER_LOCK: &str = "disc.seg.lock";
+/// The remote MCP grant store and owner PIN hash (`flynnos-auth`). Secrets'
+/// hashes: never exported, never imported, left out of backups.
+pub const AUTH_DIR: &str = "auth";
 
 /// The most bytes a torn tail may have for start-up to cut it by itself. One
 /// partial batch is the only thing a crash can leave; a bigger "tail" means a
