@@ -4,6 +4,7 @@
 
 use crate::config::Config;
 use flynnos_devices::{DevicePlugin, Hub, NoCredentials};
+use std::path::Path;
 use std::sync::Arc;
 
 /// The device plugins this build has. Each later build step adds its own
@@ -14,12 +15,12 @@ pub fn plugins() -> Vec<Arc<dyn DevicePlugin>> {
 
 /// Build the hub from the config: `None` when no `[[device]]` is set. A
 /// device naming a plugin this build does not have stops the start.
-pub fn build(config: &Config) -> Result<Option<Arc<Hub>>, String> {
+pub fn build(config: &Config, data: &Path) -> Result<Option<Arc<Hub>>, String> {
     if config.devices.is_empty() {
         return Ok(None);
     }
     Hub::new(plugins(), config.devices.clone(), Arc::new(NoCredentials))
-        .map(|h| Some(Arc::new(h)))
+        .map(|h| Some(Arc::new(h.persist_rates(data.join("devices-rates.json")))))
         .map_err(|e| format!("the device hub did not start: {e}"))
 }
 
@@ -29,13 +30,17 @@ mod tests {
 
     #[test]
     fn no_devices_means_no_hub() {
-        assert!(build(&Config::default()).unwrap().is_none());
+        assert!(
+            build(&Config::default(), Path::new("/nonexistent"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn a_device_with_no_such_plugin_stops_the_start() {
         let c = Config::parse("[[device]]\nid=\"a\"\nplugin=\"nope\"").unwrap();
-        let e = build(&c).err().unwrap();
+        let e = build(&c, Path::new("/nonexistent")).err().unwrap();
         assert!(e.contains("no plugin named"), "{e}");
     }
 

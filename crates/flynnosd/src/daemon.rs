@@ -427,7 +427,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     // by default, with today's date in the home zone (F-013).
     let zone = ctx.config.time_zone.clone();
     let plugins = flynnos_tickets::default_plugins(Arc::new(move |ms| zone.date(ms)))?;
-    let devices = crate::devices::build(&ctx.config)?;
+    let devices = crate::devices::build(&ctx.config, data)?;
     let tron = Tron::boot(
         opened.store,
         plugins,

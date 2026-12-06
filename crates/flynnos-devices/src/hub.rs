@@ -65,6 +65,8 @@ pub struct Hub {
     creds: Arc<dyn Credentials>,
     /// (device, op) -> when it last started, for the per-op rate limit.
     last: Mutex<BTreeMap<(String, String), i64>>,
+    /// Where those times are kept, so a restart does not reset the limits.
+    rate_file: Option<std::path::PathBuf>,
 }
 
 fn valid_op_name(s: &str) -> bool {
@@ -79,6 +81,40 @@ fn valid_op_name(s: &str) -> bool {
 }
 
 impl Hub {
+    /// Keep the per-op rate-limit times in `path` (loaded now, written at
+    /// every start of a limited op), so a restart does not reset them. A file
+    /// that cannot be read is ignored: limits then start empty.
+    ///
+    /// Limits are per (device, op). Two `[[device]]` entries that point at the
+    /// same host are two devices to the hub and limit separately: give one
+    /// host one entry.
+    pub fn persist_rates(mut self, path: std::path::PathBuf) -> Hub {
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&text)
+        {
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in m {
+                if let (Some((d, o)), Some(t)) = (k.split_once('\n'), v.as_i64()) {
+                    last.insert((d.to_owned(), o.to_owned()), t);
+                }
+            }
+        }
+        self.rate_file = Some(path);
+        self
+    }
+
+    fn save_rates(&self, last: &BTreeMap<(String, String), i64>) {
+        let Some(path) = &self.rate_file else { return };
+        let m: serde_json::Map<String, Value> = last
+            .iter()
+            .map(|((d, o), t)| (format!("{d}\n{o}"), json!(t)))
+            .collect();
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, Value::Object(m).to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
     /// Build the registry. Refuses, changing nothing, on any mistake.
     pub fn new(
         plugins: Vec<Arc<dyn DevicePlugin>>,
@@ -144,6 +180,7 @@ impl Hub {
             devices,
             creds,
             last: Mutex::new(BTreeMap::new()),
+            rate_file: None,
         })
     }
 
@@ -401,6 +438,7 @@ impl Hub {
                 .fix(format!("try again in about {wait} s")));
             }
             last.insert(key, now_ms);
+            self.save_rates(&last);
         }
         let cx = Ctx {
             device: &d.cfg,
