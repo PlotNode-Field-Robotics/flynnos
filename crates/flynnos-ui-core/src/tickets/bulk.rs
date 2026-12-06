@@ -358,6 +358,7 @@ impl State {
             pending: Vec::new(),
             error: None,
             bulk: Some(targets),
+            clash: None,
         }));
         seq(vec![close(), open(OV_EDIT)])
     }

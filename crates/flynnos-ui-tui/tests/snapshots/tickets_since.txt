@@ -1,0 +1,44 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                                                                    Flynn
+
+ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
+ ┃ TICKETS                                                                                                                                                                              [t] ┃
+ ┃                                                                                                                                                                    LIST  LANES  v switch ┃
+ ┃ / filter: open · sort: -urgency                              14 │ FT-88  maintenance · home.solar · v3  ◐ held by claude · 12m                                                           ┃
+ ┃ [state: open ×] [sort ▾ -urgency] [group ▾ none]                │ Solar charger firmware 1.4                                                                                             ┃
+ ┃                                                                 │ e edit · c comment · a attach · L link · D close · R release claim                                                     ┃
+ ┃   ID      SUBJECT                            STATUS     DUE     │                                                                                                                        ┃
+ ┃ ▌▲ FT-88   Solar charger firmware 1.4 ● 2     doing      -1d    │ SINCE YOU LOOKED · 2 CHANGES BY CLAUDE                                                 seen v1 → now v3 · . mark seen  ┃
+ ┃  ▲ FT-103  Kia oil change                     todo       -2d    │ 14:02  priority high → urgent  "cable shipping delayed"                                                                ┃
+ ┃  ◆ FT-70   Solar upgrade                      active     —      │        planned 2026-12-03 → 2026-12-06                                                                                 ┃
+ ┃  · FT-55   Truck registration                 todo       dec 14 │ 14:02  comment added  "cable arrives dec 5"                                                                            ┃
+ ┃  · FT-62   Water filter swap                  todo       thu    │                                                                                                                        ┃
+ ┃  · FT-74   Replace Ring cam battery           todo       tue    │ Update the charge controller to firmware 1.4 for the new lithium profile.              │status     doing ▾             ┃
+ ┃  · FT-91   Generator run test                 scheduled  today  │ Back up the current settings first; the update resets absorb voltage.                  │kind       maintenance ▾       ┃
+ ┃  ? FT-97   Approve: freezer import            asked      today  │                                                                                        │priority   urgent ← high       ┃
+ ┃  ? FT-99   Which LoRa antenna?                asked      —      │ PARTS                                                                                  │category   home › solar ▾      ┃
+ ┃  $ FT-58   Buy freezer thermometer            wanted     —      │ USB-RS485 cable                                                                        │tags       firmware · solar    ┃
+ ┃  · FT-81   Gate opener replacement            todo       —      │                                                                                        │start      dec 1               ┃
+ ┃  ✦ FT-109  Idea: rain gauge on the mesh       new        —      │ COST                                                                                   │planned    dec 6 ← dec 3       ┃
+ ┃  ■ FT-77   LoRa antenna (ordered)             ordered    —      │ $18.00                                                                                 │due        dec 4 · 1d late     ┃
+ ┃  ■ FT-90   Battery bank capacity test         todo       —      │                                                                                        │waiting on —                   ┃
+ ┃                                                                 │ LINKS                                                                                  │holder     claude              ┃
+ ┃                                                                 │ blocks FT-90 battery bank capacity test                                                │epic       FT-70               ┃
+ ┃                                                                 │ about AS-12 charge controller · garage                                                 │created    nov 28 · flynn      ┃
+ ┃                                                                 │ in project PJ-2 solar upgrade                                                          │edited     15:50 · claude      ┃
+ ┃                                                                 │ epic FT-70                                                                             │history    9 changes · who · w ┃
+ ┃                                                                 │                                                                                                                        ┃
+ ┃                                                                 │ ATTACHMENTS · o open                                                                                                   ┃
+ ┃                                                                 │ PDF manual-v1.4.pdf                                                                                                    ┃
+ ┃                                                                 │ IMG settings-before.jpg                                                                                                ┃
+ ┃                                                                 │                                                                                                                        ┃
+ ┃                                                                 │ COMMENTS · 3                                                                                                           ┃
+ ┃                                                                 │ claude 14:02 Downloaded 1.4 and checked the hash. Waiting on the cable.                                                ┃
+ ┃                                                                 │ flynn 14:30 Cable's in the truck, grab it tomorrow.                                                                    ┃
+ ┃                                                                 │ claude 14:02 Batch 0x3f2 touched 3 tickets.                                                                            ┃
+ ┃                                                                 │                                                                                                                        ┃
+ ┃                                                                 │                                                                                                                        ┃
+ ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats $      │                                                                                                                        ┃
+ ┃ purchase ✦ idea · j/k move · enter open                         │                                                                                                                        ┃
+ ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
+
+ NORMAL  main › tickets   enter open   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump   V views   x select   ⌘K command   f hints   ⌘` terminal    ? keys    14pt

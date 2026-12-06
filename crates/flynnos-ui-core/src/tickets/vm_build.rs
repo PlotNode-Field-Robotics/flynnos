@@ -1,15 +1,47 @@
 //! Builds the view-models from the state.
 
-use super::data::{Group, Lane, Row, Ticket, Value, due_label, short_date};
+use super::data::{FieldChange, Group, Lane, Row, Ticket, Value, due_label, short_date};
 use super::state::{
     Editor, FILTER_FIELDS, LINK_TYPES, Last, Modal, NewStep, PickFor, State, ViewMode,
     required_names,
 };
 use super::vm::{
-    CardVm, Chip, DetailVm, FieldRowVm, LaneVm, LanesVm, ModalVm, RowVm, SectionVm, TicketsVm,
+    CardVm, Chip, DetailVm, FieldRowVm, LaneVm, LanesVm, ModalVm, RowVm, SectionVm, SinceLineVm,
+    SinceVm, TicketsVm,
 };
 use crate::theme::Role;
 use crate::view::{Line, Span};
+
+/// The editor's banner when someone else wrote the ticket meanwhile.
+fn clash_text(c: &super::seen::ClashNote) -> String {
+    let mut t = format!(
+        "{} changed {} while you edit (now v{}){}",
+        c.by,
+        if c.fields.is_empty() {
+            "the ticket".to_string()
+        } else {
+            c.fields.join(", ").replace('_', " ")
+        },
+        c.version,
+        c.reason
+            .as_ref()
+            .map_or(String::new(), |r| format!(" · \"{r}\"")),
+    );
+    t.push_str(if c.same_field {
+        " · the same field: you choose on save"
+    } else {
+        " · other fields merge on save"
+    });
+    t
+}
+
+fn dash(s: &str) -> String {
+    if s.is_empty() {
+        "—".into()
+    } else {
+        s.replace('\n', " ")
+    }
+}
 
 const DETAIL_KEYS: &str = "e edit · c comment · a attach · L link · D close · R release claim";
 
@@ -60,6 +92,7 @@ impl State {
             due: due_span(r, &self.today),
             current: i == self.selected,
             marked: self.marked.contains(&r.id),
+            unseen: r.unseen,
             dim: r.group == Group::Canceled,
         }
     }
@@ -284,45 +317,55 @@ impl State {
             Group::Active => Role::Warn,
             _ => Role::Text,
         };
-        let fields = vec![
+        let mut fields = vec![
             FieldRowVm {
                 label: "status".into(),
+                changed: false,
                 value: vec![Span::new(format!("{} ▾", r.status), status_role)],
             },
             FieldRowVm {
                 label: "kind".into(),
+                changed: false,
                 value: val(&format!("{} ▾", r.kind)),
             },
             FieldRowVm {
                 label: "priority".into(),
+                changed: false,
                 value: val(&format!("{} ▾", r.priority)),
             },
             FieldRowVm {
                 label: "category".into(),
+                changed: false,
                 value: val(&format!("{} ▾", r.category.replace('.', " › "))),
             },
             FieldRowVm {
                 label: "tags".into(),
+                changed: false,
                 value: or_none(r.tags.join(" · ")),
             },
             FieldRowVm {
                 label: "start".into(),
+                changed: false,
                 value: or_none(t.start.as_deref().map(short_date).unwrap_or_default()),
             },
             FieldRowVm {
                 label: "planned".into(),
+                changed: false,
                 value: or_none(t.planned.as_deref().map(short_date).unwrap_or_default()),
             },
             FieldRowVm {
                 label: "due".into(),
+                changed: false,
                 value: due,
             },
             FieldRowVm {
                 label: "waiting on".into(),
+                changed: false,
                 value: or_none(r.waiting_on.clone().unwrap_or_default()),
             },
             FieldRowVm {
                 label: "holder".into(),
+                changed: false,
                 value: match &r.holder {
                     Some(h) => vec![Span::new(h.clone(), Role::Warn)],
                     None => none(),
@@ -330,6 +373,7 @@ impl State {
             },
             FieldRowVm {
                 label: "epic".into(),
+                changed: false,
                 value: match &t.epic {
                     Some(e) => vec![Span::new(e.clone(), Role::Accent)],
                     None => none(),
@@ -337,10 +381,12 @@ impl State {
             },
             FieldRowVm {
                 label: "created".into(),
+                changed: false,
                 value: val(&format!("{} · {}", short_date(&t.created), t.created_by)),
             },
             FieldRowVm {
                 label: "edited".into(),
+                changed: false,
                 value: val(&format!(
                     "{} · {}",
                     r.updated.get(11..).unwrap_or(&r.updated),
@@ -349,10 +395,13 @@ impl State {
             },
             FieldRowVm {
                 label: "history".into(),
+                changed: false,
                 value: dim(&format!("{} changes · who · why", t.history_len)),
             },
         ];
+        self.highlight_changes(t, &mut fields);
         DetailVm {
+            since: self.since_vm(t),
             id: r.id.clone(),
             meta: format!("{} · {} · v{}", r.kind, r.category, r.v),
             claim: t
@@ -365,6 +414,85 @@ impl State {
             sections,
             fields,
         }
+    }
+
+    /// Fields others changed since Flynn looked: the new value, then the old
+    /// one after `←` (spec 11.4).
+    fn highlight_changes(&self, t: &Ticket, fields: &mut [FieldRowVm]) {
+        for f in fields.iter_mut() {
+            let name = f.label.replace(' ', "_");
+            let hits: Vec<&FieldChange> = t
+                .changes
+                .iter()
+                .flat_map(|c| c.fields.iter())
+                .filter(|x| x.field == name)
+                .collect();
+            let (Some(first), Some(last)) = (hits.first(), hits.last()) else {
+                continue;
+            };
+            let show = |v: &str| {
+                let v = if matches!(name.as_str(), "start" | "planned" | "due") && !v.is_empty() {
+                    short_date(v)
+                } else {
+                    v.to_string()
+                };
+                if v.is_empty() { "—".to_string() } else { v }
+            };
+            f.changed = true;
+            f.value = vec![
+                Span::new(show(&last.to), Role::Warn),
+                Span::new(format!(" ← {}", show(&first.from)), Role::TextDim),
+            ];
+        }
+    }
+
+    /// The banner: who changed what in this ticket since Flynn looked.
+    fn since_vm(&self, t: &Ticket) -> Option<SinceVm> {
+        if t.changes.is_empty() {
+            return None;
+        }
+        let mut who: Vec<String> = Vec::new();
+        for c in &t.changes {
+            if !who.contains(&c.agent) {
+                who.push(c.agent.clone());
+            }
+        }
+        let n = t.changes.len();
+        let mut lines = Vec::new();
+        for c in &t.changes {
+            let mut parts: Vec<Line> = c
+                .fields
+                .iter()
+                .map(|f| {
+                    vec![
+                        Span::new(format!("{} ", f.field.replace('_', " ")), Role::TextDim),
+                        Span::new(format!("{} → {}", dash(&f.from), dash(&f.to)), Role::Text),
+                    ]
+                })
+                .collect();
+            if !c.note.is_empty() {
+                parts.push(vec![Span::new(c.note.clone(), Role::Text)]);
+            }
+            if parts.is_empty() {
+                parts.push(vec![Span::new("changed", Role::TextDim)]);
+            }
+            for (i, text) in parts.into_iter().enumerate() {
+                lines.push(SinceLineVm {
+                    time: if i == 0 { c.at.clone() } else { String::new() },
+                    text,
+                    why: if i == 0 { c.reason.clone() } else { None },
+                });
+            }
+        }
+        Some(SinceVm {
+            title: format!(
+                "SINCE YOU LOOKED · {n} CHANGE{} BY {}",
+                if n == 1 { "" } else { "S" },
+                who.join(" · ").to_uppercase()
+            ),
+            right: format!("seen v{} → now v{} · . mark seen", t.seen, t.row.v),
+            lines,
+        })
     }
 
     // ---- lanes -------------------------------------------------------------
@@ -418,6 +546,7 @@ impl State {
             foot,
             current,
             marked: self.marked.contains(&r.id),
+            unseen: r.unseen,
             dim: r.group == Group::Canceled,
         }
     }
@@ -509,6 +638,52 @@ impl State {
                 note: error.as_ref().map(|e| Span::new(e.clone(), Role::Danger)),
                 footer: "enter send · esc cancel".into(),
             }),
+            Modal::Clash(c) => {
+                let mut lines: Vec<Line> = Vec::new();
+                for o in &c.overlap {
+                    let name = o.field.replace('_', " ");
+                    lines.push(vec![Span::new(name.to_uppercase(), Role::TextMuted)]);
+                    lines.push(vec![
+                        Span::new(format!("{:<9}", "original"), Role::TextDim),
+                        Span::new(dash(&o.original), Role::TextDim),
+                    ]);
+                    lines.push(vec![
+                        Span::new(format!("{:<9}", "yours"), Role::TextDim),
+                        Span::new(dash(&c.mine(&o.field)), Role::Accent),
+                    ]);
+                    let mut theirs = vec![
+                        Span::new(format!("{:<9}", o.by), Role::TextDim),
+                        Span::new(dash(&o.current), Role::Warn),
+                        Span::new(format!(" · {}", o.at), Role::TextDim),
+                    ];
+                    if let Some(r) = &o.reason {
+                        theirs.push(Span::new(format!(" · \"{r}\""), Role::TextDim));
+                    }
+                    lines.push(theirs);
+                }
+                let who = c
+                    .overlap
+                    .first()
+                    .map_or("another writer", |o| o.by.as_str());
+                let what: Vec<String> = c
+                    .overlap
+                    .iter()
+                    .map(|o| o.field.replace('_', " "))
+                    .collect();
+                Some(ModalVm {
+                    title: format!(
+                        "CLASH · YOU AND {} BOTH CHANGED {}",
+                        who.to_uppercase(),
+                        what.join(", ").to_uppercase()
+                    ),
+                    prompt: vec![plain("Nothing is saved until you pick.")],
+                    input: None,
+                    lines,
+                    selected: None,
+                    note: c.error.as_ref().map(|m| Span::new(m.clone(), Role::Danger)),
+                    footer: "1 keep mine · 2 keep theirs · e edit again · esc cancel".into(),
+                })
+            }
             Modal::Jump { input, error } => Some(ModalVm {
                 title: "JUMP TO TICKET".into(),
                 prompt: vec![plain("Type a ticket number: 88 or FT-88.")],
@@ -851,7 +1026,11 @@ impl State {
 
     fn edit_vm(&self, e: &super::state::FieldEdit) -> ModalVm {
         let plain = |s: &str| vec![Span::new(s.to_string(), Role::Text)];
-        let note = e.error.as_ref().map(|m| Span::new(m.clone(), Role::Danger));
+        let note = match (&e.error, &e.clash) {
+            (Some(m), _) => Some(Span::new(m.clone(), Role::Danger)),
+            (None, Some(c)) => Some(Span::new(clash_text(c), Role::Warn)),
+            _ => None,
+        };
         let who = match &e.bulk {
             Some(b) => format!("{} SELECTED", b.len()),
             None => e.id.clone(),

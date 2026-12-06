@@ -17,12 +17,13 @@ pub mod data;
 pub mod fake;
 mod lanes;
 mod lens;
+mod seen;
 mod state;
 pub mod vm;
 mod vm_build;
 
 pub use backend::{
-    BackendError, Cmp, Op, PickItem, PickKind, Plan, Query, Receipt, SavedView, SortKey,
+    BackendError, Cmp, Op, Overlap, PickItem, PickKind, Plan, Query, Receipt, SavedView, SortKey,
     StateFilter, Term, TicketsBackend,
 };
 pub use bulk::parse_ticket_ref;
@@ -71,5 +72,8 @@ impl<T: TicketsBackend> TicketsBackend for Rc<RefCell<T>> {
     }
     fn release(&mut self, id: &str, reason: &str) -> backend::Result<Receipt> {
         self.borrow_mut().release(id, reason)
+    }
+    fn mark_seen(&mut self, ids: Option<&[String]>) -> backend::Result<usize> {
+        self.borrow_mut().mark_seen(ids)
     }
 }

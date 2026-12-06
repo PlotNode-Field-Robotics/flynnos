@@ -4,6 +4,7 @@
 use super::backend::TicketsBackend;
 use super::bulk::{OV_JUMP, OV_SAVEVIEW, OV_VIEWS};
 use super::capture::{OV_CAPTURE, OV_QUESTION};
+use super::seen::OV_CLASH;
 use super::state::{
     Modal, OV_CHOOSE, OV_CLOSE, OV_COMMENT, OV_EDIT, OV_FIELDS, OV_FILTER, OV_NEW, OV_PICK,
     OV_PREVIEW, OV_REASON, State,
@@ -127,6 +128,8 @@ impl Lens for TicketsLens {
                 .key("V")
                 .footer("views"),
             panel("tickets.view.save", "Save the filter as a view").key("Z"),
+            panel("tickets.seen", "Mark the ticket seen").key("."),
+            panel("tickets.seen.all", "Mark every listed ticket seen").key("M"),
             panel(
                 "tickets.mark",
                 "Select / unselect the ticket for a bulk edit",
@@ -193,6 +196,14 @@ impl Lens for TicketsLens {
                 .key("up"),
             overlay("tickets.choose.go", "Choose this", OV_CHOOSE).key("enter"),
             overlay("tickets.reason.send", "Send", OV_REASON).key("enter"),
+            overlay("tickets.clash.mine", "Keep mine", OV_CLASH).key("1"),
+            overlay("tickets.clash.theirs", "Keep the other writer's", OV_CLASH).key("2"),
+            overlay(
+                "tickets.clash.edit",
+                "Edit again on the new version",
+                OV_CLASH,
+            )
+            .key("e"),
             overlay("tickets.jump.go", "Jump to the ticket", OV_JUMP).key("enter"),
             overlay("tickets.saveview.go", "Save the view", OV_SAVEVIEW).key("enter"),
             overlay("tickets.views.next", "Next view", OV_VIEWS)
@@ -334,6 +345,7 @@ impl Lens for TicketsLens {
                     return s.open_answer();
                 }
                 s.detail_open = !s.detail_open;
+                s.see_current();
             }
             "tickets.filter" => return s.open_filter(),
             "tickets.sort" => s.cycle_sort(),
@@ -382,6 +394,11 @@ impl Lens for TicketsLens {
             "tickets.release" => return s.release(),
             "tickets.undo" => return s.undo(),
             "tickets.refresh" => s.reload(None),
+            "tickets.seen" => return s.mark_seen_current(),
+            "tickets.seen.all" => return s.mark_seen_listed(),
+            "tickets.clash.mine" => return s.clash_keep_mine(),
+            "tickets.clash.theirs" => return s.clash_take_theirs(),
+            "tickets.clash.edit" => return s.clash_edit_again(),
             "tickets.jump" => return s.open_jump(),
             "tickets.views" => return s.open_views(),
             "tickets.view.save" => return s.open_save_view(),

@@ -102,6 +102,8 @@ pub(super) struct FieldEdit {
     pub error: Option<String>,
     /// Bulk edit: every selected ticket with its version (always previewed).
     pub bulk: Option<Vec<(String, u32)>>,
+    /// Someone else wrote this ticket while the editor was open.
+    pub clash: Option<super::seen::ClashNote>,
 }
 
 impl FieldEdit {
@@ -218,6 +220,7 @@ pub(super) enum Modal {
         error: Option<String>,
     },
     Question(Box<super::capture::QuestionState>),
+    Clash(Box<super::seen::ClashState>),
 }
 
 /// What the view last did, for its status line.
@@ -254,6 +257,8 @@ pub struct State {
     pub(super) views: Vec<super::backend::SavedView>,
     /// The saved view in force, by name.
     pub(super) view_name: Option<String>,
+    /// The last refusal in full (a conflict carries its overlap).
+    pub(super) last_err: Option<super::backend::BackendError>,
 }
 
 /// Which of the two views is up (`v` switches).
@@ -431,6 +436,7 @@ impl State {
             marked: std::collections::BTreeSet::new(),
             views: Vec::new(),
             view_name: None,
+            last_err: None,
         };
         s.reload(None);
         s
@@ -498,6 +504,8 @@ impl State {
             self.polled_at = elapsed_ms;
             if matches!(self.modal, Modal::None) {
                 self.reload(None);
+            } else {
+                self.probe_clash();
             }
         }
     }
@@ -661,16 +669,25 @@ impl State {
 
     /// Like [`State::commit`]; `force` always shows the preview (bulk).
     pub(super) fn commit_with(&mut self, ops: Vec<Op>, title: &str, force: bool) -> Committed {
+        self.last_err = None;
         let plan = match self.backend.plan(&ops) {
             Ok(p) => p,
-            Err(e) => return Committed::Failed(e.to_string()),
+            Err(e) => {
+                let text = e.to_string();
+                self.last_err = Some(e);
+                return Committed::Failed(text);
+            }
         };
         if force || plan.needs_preview() {
             return Committed::Preview(plan);
         }
         match self.finish(&plan) {
             Ok(()) => Committed::Applied,
-            Err(e) => Committed::Failed(format!("{title}: {e}")),
+            Err(e) => {
+                let text = format!("{title}: {e}");
+                self.last_err = Some(e);
+                Committed::Failed(text)
+            }
         }
     }
 
@@ -687,6 +704,11 @@ impl State {
             format!("{what} (+{more}) · {} · u undo", rc.id)
         } else {
             format!("{what} · {} · u undo", rc.id)
+        };
+        let text = if plan.replanned.is_empty() {
+            text
+        } else {
+            format!("{text} · re-planned: {}", plan.replanned.join("; "))
         };
         self.last = Last::Done(text);
         self.receipt = Some(rc.id.clone());
@@ -956,6 +978,7 @@ impl State {
                     pending: Vec::new(),
                     error: None,
                     bulk: None,
+                    clash: None,
                 });
                 return self.open_pick(
                     PickFor::Field { edit },
@@ -977,6 +1000,7 @@ impl State {
             pending: Vec::new(),
             error: None,
             bulk: None,
+            clash: None,
         }));
         if was_list {
             seq(vec![close(), open(OV_EDIT)])
@@ -1187,6 +1211,7 @@ impl State {
             }
             return LensOutcome::None;
         }
+        let keep = ops.clone();
         match self.commit_with(ops, title, force) {
             Committed::Applied => {
                 self.modal = Modal::None;
@@ -1200,6 +1225,9 @@ impl State {
                 seq(vec![close(), open(OV_PREVIEW)])
             }
             Committed::Failed(m) => {
+                if let Some(out) = self.open_clash(keep) {
+                    return out;
+                }
                 if let Some(e) = self.edit_mut() {
                     e.error = Some(m);
                 }

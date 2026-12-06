@@ -1,6 +1,6 @@
 //! Draws the tickets view (list + full ticket) and its dialogs.
 
-use flynnos_ui_core::tickets::vm::{DetailVm, LanesVm, ModalVm, TicketsVm};
+use flynnos_ui_core::tickets::vm::{DetailVm, LanesVm, ModalVm, SinceVm, TicketsVm};
 use flynnos_ui_core::{Role, Span, Theme};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
@@ -229,6 +229,11 @@ fn render_lanes(vm: &TicketsVm, lanes: &LanesVm, a: Rect, theme: &Theme, buf: &m
                 &[
                     Span::new(mark, Role::Accent),
                     Span::new(c.id.clone(), if c.current { Role::Accent } else { idr }),
+                    if c.unseen > 0 {
+                        Span::new(format!(" ● {}", c.unseen), Role::Warn)
+                    } else {
+                        Span::new("", Role::Pane)
+                    },
                 ],
                 theme,
                 Role::Pane,
@@ -424,7 +429,7 @@ fn render_list(vm: &TicketsVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
             Span {
                 text: format!(
                     "{:<sj$} ",
-                    clip(&row.subject, usize::from(subj_w)),
+                    with_unseen(&row.subject, row.unseen, usize::from(subj_w)),
                     sj = usize::from(subj_w)
                 ),
                 role: text_role,
@@ -497,6 +502,17 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
     lines
 }
 
+/// A subject clipped to `w` columns, with `● n` after it when others
+/// changed the ticket since Flynn looked.
+fn with_unseen(subject: &str, unseen: u32, w: usize) -> String {
+    if unseen == 0 {
+        return clip(subject, w);
+    }
+    let tag = format!(" ● {unseen}");
+    let room = w.saturating_sub(tag.chars().count());
+    format!("{}{tag}", clip(subject, room))
+}
+
 fn render_detail(d: &DetailVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
     let mut head = vec![
         Span::bold(d.id.clone(), Role::Accent),
@@ -530,7 +546,10 @@ fn render_detail(d: &DetailVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
         theme,
         Role::Pane,
     );
-    let top = a.y + 4;
+    let mut top = a.y + 4;
+    if let Some(sv) = &d.since {
+        top = render_since(sv, a, top, theme, buf);
+    }
     let h = a.bottom().saturating_sub(top);
     if h == 0 {
         return;
@@ -607,6 +626,54 @@ fn render_detail(d: &DetailVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
             }
         }
     }
+}
+
+/// The since-you-looked banner at the top of the detail pane; returns the
+/// row where the rest starts.
+fn render_since(sv: &SinceVm, a: Rect, top: u16, theme: &Theme, buf: &mut Buffer) -> u16 {
+    let w = usize::from(a.width).saturating_sub(2);
+    let mut y = top;
+    let right = clip(&sv.right, w.saturating_sub(sv.title.chars().count() + 2));
+    let gap = w.saturating_sub(sv.title.chars().count() + right.chars().count());
+    put(
+        buf,
+        a.x + 1,
+        y,
+        a.right(),
+        &[
+            Span::bold(sv.title.clone(), Role::Warn),
+            Span::new(" ".repeat(gap), Role::Pane),
+            Span::new(right, Role::TextDim),
+        ],
+        theme,
+        Role::Pane,
+    );
+    y += 1;
+    for l in sv.lines.iter().take(5) {
+        let mut spans = vec![Span::new(format!("{:<7}", l.time), Role::TextDim)];
+        spans.extend(l.text.iter().cloned());
+        if let Some(why) = &l.why {
+            spans.push(Span::new(format!("  \"{why}\""), Role::TextDim));
+        }
+        put(buf, a.x + 1, y, a.right(), &spans, theme, Role::Pane);
+        y += 1;
+    }
+    if sv.lines.len() > 5 {
+        put(
+            buf,
+            a.x + 1,
+            y,
+            a.right(),
+            &[Span::new(
+                format!("+{} more · h history", sv.lines.len() - 5),
+                Role::TextDim,
+            )],
+            theme,
+            Role::Pane,
+        );
+        y += 1;
+    }
+    y + 1
 }
 
 /// Draws a dialog centred in `area`.

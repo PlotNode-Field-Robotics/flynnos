@@ -16,6 +16,21 @@ pub struct BackendError {
     pub code: String,
     pub message: String,
     pub fix: Option<String>,
+    /// A `conflict` over real field overlap: what each field is now and who
+    /// wrote it (spec 2, per-field conflicts).
+    pub overlap: Vec<Overlap>,
+}
+
+/// One field both sides changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overlap {
+    pub field: String,
+    /// The value at the version the edit started from.
+    pub original: String,
+    pub current: String,
+    pub by: String,
+    pub at: String,
+    pub reason: Option<String>,
 }
 
 impl BackendError {
@@ -24,7 +39,14 @@ impl BackendError {
             code: code.to_string(),
             message: message.into(),
             fix: None,
+            overlap: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn overlap(mut self, o: Vec<Overlap>) -> Self {
+        self.overlap = o;
+        self
     }
 
     #[must_use]
@@ -217,6 +239,9 @@ pub struct Plan {
     pub warnings: Vec<String>,
     /// The claim an owner edit would end (`claude`).
     pub ends_claim: Option<String>,
+    /// Stale edits re-planned on the head because nothing they want changed:
+    /// `FT-88 v4 → v7 (planned changed meanwhile)`.
+    pub replanned: Vec<String>,
 }
 
 impl Plan {
@@ -283,4 +308,8 @@ pub trait TicketsBackend {
     fn comment(&mut self, id: &str, body: &str) -> Result<Receipt>;
     /// The owner releases a claim without its token (spec §8.2.2).
     fn release(&mut self, id: &str, reason: &str) -> Result<Receipt>;
+    /// Moves Flynn's seen markers forward (`apply mark_seen`, inline, no
+    /// plan, never conflicts, not undoable; spec 11.4). `None` = every
+    /// ticket. Returns how many markers moved.
+    fn mark_seen(&mut self, ids: Option<&[String]>) -> Result<usize>;
 }

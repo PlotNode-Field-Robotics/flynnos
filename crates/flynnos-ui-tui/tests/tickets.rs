@@ -311,3 +311,91 @@ fn bulk_close_dialog() {
     keys(&mut m, "g g x j x D");
     snapshot("tickets_bulk_close", &m);
 }
+
+fn claude_writes_ft88(fake: &Shared) {
+    fake.borrow_mut()
+        .poke_by("FT-88", "claude", Some("cable shipping delayed"), |t| {
+            t.row.priority = "urgent".into();
+            t.planned = Some("2026-12-06".into());
+        });
+    fake.borrow_mut()
+        .poke_by("FT-88", "claude", Some("cable arrives dec 5"), |t| {
+            t.comments.push(flynnos_ui_core::tickets::data::Comment {
+                no: 3,
+                by: "claude".into(),
+                at: "14:02".into(),
+                body: "Batch 0x3f2 touched 3 tickets.".into(),
+            });
+        });
+}
+
+#[test]
+fn since_you_looked_banner_dot_and_highlighted_fields() {
+    let (mut m, fake) = model(190, 44);
+    claude_writes_ft88(&fake);
+    keys(&mut m, "ctrl-r g g");
+    snapshot("tickets_since", &m);
+    keys(&mut m, ".");
+    snapshot("tickets_since_marked", &m);
+}
+
+#[test]
+fn lane_cards_show_the_unseen_dot() {
+    let (mut m, fake) = model(190, 44);
+    claude_writes_ft88(&fake);
+    keys(&mut m, "v ctrl-r");
+    snapshot("tickets_since_lanes", &m);
+}
+
+/// Opens the editor for one field of the current ticket.
+fn edit_field(m: &mut Model, label: &str) {
+    keys(m, "e");
+    for _ in 0..30 {
+        let vm = m.view();
+        let Some(flynnos_ui_core::view::OverlayVm::Lens {
+            body: Some(flynnos_ui_core::Body::Modal(mv)),
+            ..
+        }) = vm.overlay
+        else {
+            panic!("no field list");
+        };
+        let row: String = mv.lines[mv.selected.unwrap()]
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        if row.trim_start().starts_with(label) {
+            keys(m, "enter");
+            return;
+        }
+        keys(m, "j");
+    }
+    panic!("no field {label}");
+}
+
+#[test]
+fn clash_banner_in_the_editor_when_another_field_changed() {
+    let (mut m, fake) = model(150, 40);
+    keys(&mut m, "g g");
+    edit_field(&mut m, "priority");
+    fake.borrow_mut()
+        .poke_by("FT-88", "claude", Some("cable arrives dec 5"), |t| {
+            t.planned = Some("2026-12-06".into());
+        });
+    m.update(Event::Tick { elapsed_ms: 6000 });
+    snapshot("tickets_clash_banner", &m);
+}
+
+#[test]
+fn the_three_way_choice_on_a_real_overlap() {
+    let (mut m, fake) = model(150, 40);
+    keys(&mut m, "g g");
+    edit_field(&mut m, "priority");
+    fake.borrow_mut()
+        .poke_by("FT-88", "claude", Some("cable shipping delayed"), |t| {
+            t.row.priority = "urgent".into();
+        });
+    m.update(Event::Tick { elapsed_ms: 6000 });
+    snapshot("tickets_clash_banner_same_field", &m);
+    keys(&mut m, "k enter");
+    snapshot("tickets_clash_choice", &m);
+}

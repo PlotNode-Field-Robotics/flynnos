@@ -6,11 +6,12 @@
 use std::collections::BTreeMap;
 
 use super::backend::{
-    BackendError, Cmp, Op, PickItem, PickKind, Plan, Query, Receipt, Result, SavedView,
+    BackendError, Cmp, Op, Overlap, PickItem, PickKind, Plan, Query, Receipt, Result, SavedView,
     StateFilter, Term, TicketsBackend,
 };
 use super::data::{
-    Comment, Group, Holder, Lane, LinkVm, Row, Ticket, Value, kind_info, parse_date,
+    Change as Hist, Comment, FieldChange, Group, Holder, Lane, LinkVm, Row, Ticket, Value,
+    kind_info, parse_date,
 };
 
 const NOW: &str = "2026-12-05T15:50";
@@ -56,6 +57,10 @@ pub struct FakeBackend {
     pre_wait: BTreeMap<String, String>,
     saved: Vec<SavedView>,
     next_vw: u32,
+    /// Every write per ticket (`history`).
+    hist: BTreeMap<String, Vec<Hist>>,
+    /// Flynn's seen markers.
+    seen: BTreeMap<String, u32>,
     /// Whether this connection is the verified owner (F-025). The sample is
     /// an agent connection, like PORTAL over MCP.
     pub owner: bool,
@@ -123,6 +128,8 @@ impl FakeBackend {
             pre_wait: BTreeMap::new(),
             saved: Vec::new(),
             next_vw: 1,
+            hist: BTreeMap::new(),
+            seen: BTreeMap::new(),
             owner: false,
             calls: Vec::new(),
             applied: Vec::new(),
@@ -375,6 +382,11 @@ impl FakeBackend {
         b.link("FT-70", "parent", "FT-88", "");
         b.link("FT-91", "sparked", "FT-109", "");
         b.refresh_all();
+        // Flynn has looked at everything as it stands.
+        let ids: Vec<String> = b.tickets.keys().cloned().collect();
+        for id in ids {
+            b.see(&id);
+        }
         b
     }
 
@@ -425,6 +437,7 @@ impl FakeBackend {
             recommendation: None,
             sparked_by: None,
             updated: NOW.into(),
+            unseen: 0,
         };
         self.tickets.insert(
             s.id.into(),
@@ -445,6 +458,8 @@ impl FakeBackend {
                 created_by: "flynn".into(),
                 updated_by: "claude".into(),
                 history_len: 1,
+                seen: 0,
+                changes: Vec::new(),
             },
         );
     }
@@ -468,17 +483,75 @@ impl FakeBackend {
         self.tickets.get(id)
     }
 
-    /// Changes a ticket the way another writer would, bumping its version
-    /// (test helper for the clash and since-you-looked flows).
+    /// Changes a ticket the way another writer would (`claude`), bumping its
+    /// version (test helper for the clash and since-you-looked flows).
     pub fn poke(&mut self, id: &str, f: impl FnOnce(&mut Ticket)) {
+        self.poke_by(id, "claude", None, f);
+    }
+
+    /// Like [`FakeBackend::poke`], naming the writer and the reason; the
+    /// change lands in the ticket's history.
+    pub fn poke_by(
+        &mut self,
+        id: &str,
+        agent: &str,
+        reason: Option<&str>,
+        f: impl FnOnce(&mut Ticket),
+    ) {
         if let Some(t) = self.tickets.get_mut(id) {
+            let before = t.clone();
             f(t);
             t.row.v += 1;
             t.history_len += 1;
-            t.updated_by = "claude".into();
+            t.updated_by = agent.into();
             t.row.updated = NOW.into();
+            let rec = Hist {
+                version: t.row.v,
+                at: "14:02".into(),
+                agent: agent.into(),
+                fields: diff(&before, t),
+                reason: reason.map(String::from),
+                note: if t.comments.len() > before.comments.len() {
+                    "comment added".into()
+                } else {
+                    String::new()
+                },
+                mine: false,
+            };
+            self.hist.entry(id.into()).or_default().push(rec);
         }
         self.refresh_all();
+    }
+
+    /// Marks a ticket seen at its current version (test setup).
+    pub fn see(&mut self, id: &str) {
+        if let Some(t) = self.tickets.get(id) {
+            self.seen.insert(id.into(), t.row.v);
+        }
+    }
+
+    fn unseen_count(&self, id: &str) -> u32 {
+        let seen = self.seen.get(id).copied().unwrap_or(0);
+        self.hist.get(id).map_or(0, |h| {
+            h.iter().filter(|c| c.version > seen && !c.mine).count() as u32
+        })
+    }
+
+    fn decorate(&self, t: &mut Ticket) {
+        let seen = self.seen.get(&t.row.id).copied().unwrap_or(0);
+        let changes: Vec<Hist> = self
+            .hist
+            .get(&t.row.id)
+            .map(|h| {
+                h.iter()
+                    .filter(|c| c.version > seen && !c.mine)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        t.seen = seen;
+        t.row.unseen = changes.len() as u32;
+        t.changes = changes;
     }
 
     /// Built-ins first (spec 8.5), then the saved ones.
@@ -686,11 +759,52 @@ impl FakeBackend {
                         .ok_or_else(|| BackendError::new("not_found", format!("{id} not found")))?
                         .clone();
                     if cur.row.v != *version {
-                        return Err(BackendError::new(
-                            "conflict",
-                            format!("{id} is at v{}, you edited v{version}", cur.row.v),
-                        )
-                        .fix("re-read the ticket"));
+                        let later: Vec<&Hist> = self
+                            .hist
+                            .get(id)
+                            .map(|h| h.iter().filter(|c| c.version > *version).collect())
+                            .unwrap_or_default();
+                        let wanted: Vec<&str> = set
+                            .iter()
+                            .map(|(n, _)| n.as_str())
+                            .chain(unset.iter().map(String::as_str))
+                            .collect();
+                        let mut overlap = Vec::new();
+                        let mut others = Vec::new();
+                        for c in &later {
+                            for f in &c.fields {
+                                if wanted.contains(&f.field.as_str()) {
+                                    if overlap.iter().any(|o: &Overlap| o.field == f.field) {
+                                        continue;
+                                    }
+                                    overlap.push(Overlap {
+                                        field: f.field.clone(),
+                                        original: f.from.clone(),
+                                        current: cur.show_field(&f.field),
+                                        by: c.agent.clone(),
+                                        at: c.at.clone(),
+                                        reason: c.reason.clone(),
+                                    });
+                                } else if !others.contains(&f.field) {
+                                    others.push(f.field.clone());
+                                }
+                            }
+                        }
+                        // Something changed that the log does not explain
+                        // (a kind change, say): refuse as a plain conflict.
+                        if later.is_empty() || !overlap.is_empty() {
+                            return Err(BackendError::new(
+                                "conflict",
+                                format!("{id} is at v{}, you edited v{version}", cur.row.v),
+                            )
+                            .fix("re-read the ticket")
+                            .overlap(overlap));
+                        }
+                        plan.replanned.push(format!(
+                            "{id} v{version} → v{} ({} changed meanwhile)",
+                            cur.row.v,
+                            others.join(", ")
+                        ));
                     }
                     let mut t = cur.clone();
                     for (name, val) in set {
@@ -1310,6 +1424,36 @@ fn dash(s: &str) -> String {
     }
 }
 
+const DIFF_FIELDS: [&str; 12] = [
+    "subject",
+    "status",
+    "kind",
+    "priority",
+    "category",
+    "tags",
+    "start",
+    "planned",
+    "due",
+    "waiting_on",
+    "resolution",
+    "body",
+];
+
+/// The fields that differ between two versions of a ticket.
+fn diff(before: &Ticket, after: &Ticket) -> Vec<FieldChange> {
+    DIFF_FIELDS
+        .iter()
+        .filter_map(|f| {
+            let (a, b) = (before.show_field(f), after.show_field(f));
+            (a != b).then(|| FieldChange {
+                field: (*f).into(),
+                from: a,
+                to: b,
+            })
+        })
+        .collect()
+}
+
 fn bump(t: &mut Ticket) {
     t.row.v += 1;
     t.history_len += 1;
@@ -1355,6 +1499,7 @@ fn blank(id: &str, kind: &str, status: &str, group: Group) -> Ticket {
             recommendation: None,
             sparked_by: None,
             updated: NOW.into(),
+            unseen: 0,
         },
         body: String::new(),
         origin_note: String::new(),
@@ -1371,6 +1516,8 @@ fn blank(id: &str, kind: &str, status: &str, group: Group) -> Ticket {
         created_by: "flynn".into(),
         updated_by: "flynn".into(),
         history_len: 1,
+        seen: 0,
+        changes: Vec::new(),
     }
 }
 
@@ -1556,13 +1703,19 @@ impl TicketsBackend for FakeBackend {
         Ok(rows
             .into_iter()
             .take(q.limit)
-            .map(|t| t.row.clone())
+            .map(|t| {
+                let mut row = t.row.clone();
+                row.unseen = self.unseen_count(&row.id);
+                row
+            })
             .collect())
     }
 
     fn get(&mut self, id: &str) -> Result<Ticket> {
         self.calls.push(format!("get {id}"));
-        self.get_ref(id).cloned()
+        let mut t = self.get_ref(id).cloned()?;
+        self.decorate(&mut t);
+        Ok(t)
     }
 
     fn categories(&mut self) -> Result<Vec<String>> {
@@ -1643,6 +1796,22 @@ impl TicketsBackend for FakeBackend {
             let n: u32 = l.id.trim_start_matches("LK-").parse().unwrap_or(0);
             self.next_lk = self.next_lk.max(n + 1);
             self.links.push(l.clone());
+        }
+        for ch in &applied.changes {
+            if let (Some(b), Some(a)) = (&ch.before, &ch.after) {
+                let fields = diff(b, a);
+                if !fields.is_empty() {
+                    self.hist.entry(ch.id.clone()).or_default().push(Hist {
+                        version: a.row.v,
+                        at: "15:50".into(),
+                        agent: "portal".into(),
+                        fields,
+                        reason: None,
+                        note: String::new(),
+                        mine: true,
+                    });
+                }
+            }
         }
         for ch in &applied.changes {
             if let (Some(b), Some(a)) = (&ch.before, &ch.after)
@@ -1726,6 +1895,28 @@ impl TicketsBackend for FakeBackend {
             summary: format!("{id}#c{no}"),
             created: vec![format!("{id}#c{no}")],
         })
+    }
+
+    fn mark_seen(&mut self, ids: Option<&[String]>) -> Result<usize> {
+        self.calls.push(match ids {
+            Some(i) => format!("mark_seen {}", i.join(",")),
+            None => "mark_seen all".into(),
+        });
+        let targets: Vec<(String, u32)> = self
+            .tickets
+            .values()
+            .filter(|t| ids.is_none_or(|i| i.contains(&t.row.id)))
+            .map(|t| (t.row.id.clone(), t.row.v))
+            .collect();
+        let mut moved = 0;
+        for (id, v) in targets {
+            let cur = self.seen.get(&id).copied().unwrap_or(0);
+            if v > cur {
+                self.seen.insert(id, v);
+                moved += 1;
+            }
+        }
+        Ok(moved)
     }
 
     fn release(&mut self, id: &str, reason: &str) -> Result<Receipt> {

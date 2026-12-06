@@ -557,17 +557,18 @@ fn comment_and_release() {
 }
 
 #[test]
-fn a_stale_edit_is_refused_with_the_reason() {
+fn a_stale_edit_on_the_same_field_asks_instead_of_overwriting() {
     let (mut m, fake) = setup();
     select(&mut m, "FT-74");
     edit_field(&mut m, "priority");
-    // Someone else writes the ticket while the editor is open.
+    // Someone else writes the same field while the editor is open.
     fake.borrow_mut()
         .poke("FT-74", |t| t.row.priority = "urgent".into());
     keys(&mut m, "j");
     keys(&mut m, "enter");
-    let mv = modal(&m).expect("the editor stays up");
-    assert!(mv.note.unwrap().text.contains("conflict"));
+    let mv = modal(&m).expect("the choice stays up");
+    assert!(mv.title.starts_with("CLASH"), "{}", mv.title);
+    assert!(fake.borrow().applied.is_empty());
 }
 
 #[test]
@@ -1472,4 +1473,252 @@ fn more_than_two_hundred_selected_is_refused_with_the_count() {
     keys(&mut m, "ctrl-r X e");
     assert!(modal(&m).is_none());
     assert!(list(&m).status.unwrap().text.contains("too_many"));
+}
+
+// ---- T-5: since you looked, and the clash banner ----------------------------
+
+fn text_of(l: &[flynnos_ui_core::Span]) -> String {
+    l.iter().map(|s| s.text.as_str()).collect()
+}
+
+fn other_writes_ft88(fake: &Shared) {
+    fake.borrow_mut()
+        .poke_by("FT-88", "claude", Some("cable shipping delayed"), |t| {
+            t.row.priority = "urgent".into();
+            t.planned = Some("2026-12-06".into());
+        });
+}
+
+#[test]
+fn a_ticket_others_changed_gets_a_dot_and_a_banner_with_who_and_why() {
+    let (mut m, fake) = setup();
+    assert!(list(&m).rows.iter().all(|r| r.unseen == 0));
+    other_writes_ft88(&fake);
+    keys(&mut m, "ctrl-r");
+    select(&mut m, "FT-88");
+    let v = list(&m);
+    let row = v.rows.iter().find(|r| r.id == "FT-88").unwrap();
+    assert_eq!(row.unseen, 1);
+    let since = v.detail.unwrap().since.expect("banner");
+    assert_eq!(since.title, "SINCE YOU LOOKED · 1 CHANGE BY CLAUDE");
+    assert!(since.right.contains("seen v1 → now v2"), "{}", since.right);
+    let first = &since.lines[0];
+    assert_eq!(first.why.as_deref(), Some("cable shipping delayed"));
+    assert!(
+        text_of(&first.text).contains("→ urgent"),
+        "{}",
+        text_of(&first.text)
+    );
+}
+
+#[test]
+fn changed_fields_are_highlighted_with_the_old_value() {
+    let (mut m, fake) = setup();
+    other_writes_ft88(&fake);
+    keys(&mut m, "ctrl-r");
+    select(&mut m, "FT-88");
+    let d = list(&m).detail.unwrap();
+    let prio = d.fields.iter().find(|f| f.label == "priority").unwrap();
+    assert!(prio.changed);
+    assert!(
+        text_of(&prio.value).starts_with("urgent ← "),
+        "{}",
+        text_of(&prio.value)
+    );
+    let planned = d.fields.iter().find(|f| f.label == "planned").unwrap();
+    assert!(planned.changed);
+    let kind = d.fields.iter().find(|f| f.label == "kind").unwrap();
+    assert!(!kind.changed);
+}
+
+#[test]
+fn flynns_own_writes_never_count_as_unseen() {
+    let (mut m, _) = setup();
+    select(&mut m, "FT-74");
+    edit_field(&mut m, "priority");
+    keys(&mut m, "j enter");
+    let v = list(&m);
+    assert!(v.rows.iter().all(|r| r.unseen == 0));
+    assert!(v.detail.unwrap().since.is_none());
+}
+
+#[test]
+fn dot_marks_the_ticket_seen_and_opening_it_does_too() {
+    let (mut m, fake) = setup();
+    other_writes_ft88(&fake);
+    fake.borrow_mut()
+        .poke_by("FT-74", "claude", None, |t| t.row.priority = "low".into());
+    keys(&mut m, "ctrl-r");
+    select(&mut m, "FT-88");
+    keys(&mut m, ".");
+    assert!(list(&m).detail.unwrap().since.is_none());
+    assert!(fake.borrow().calls.iter().any(|c| c == "mark_seen FT-88"));
+    // The other one is still unseen until it is opened.
+    select(&mut m, "FT-74");
+    assert!(list(&m).detail.unwrap().since.is_some());
+    keys(&mut m, "enter");
+    assert!(list(&m).detail.unwrap().since.is_none());
+}
+
+#[test]
+fn mark_all_seen_marks_every_listed_ticket_in_one_call() {
+    let (mut m, fake) = setup();
+    other_writes_ft88(&fake);
+    fake.borrow_mut()
+        .poke_by("FT-74", "claude", None, |t| t.row.priority = "low".into());
+    keys(&mut m, "ctrl-r M");
+    assert!(list(&m).rows.iter().all(|r| r.unseen == 0));
+    let calls = fake
+        .borrow()
+        .calls
+        .iter()
+        .filter(|c| c.starts_with("mark_seen"))
+        .count();
+    assert_eq!(calls, 1);
+    keys(&mut m, "M");
+    assert_eq!(
+        fake.borrow()
+            .calls
+            .iter()
+            .filter(|c| c.starts_with("mark_seen"))
+            .count(),
+        1,
+        "nothing new: no call"
+    );
+}
+
+#[test]
+fn marking_seen_writes_no_ticket_version() {
+    let (mut m, fake) = setup();
+    other_writes_ft88(&fake);
+    keys(&mut m, "ctrl-r");
+    let v = fake.borrow().ticket("FT-88").unwrap().row.v;
+    keys(&mut m, "M");
+    assert_eq!(fake.borrow().ticket("FT-88").unwrap().row.v, v);
+    assert!(fake.borrow().applied.is_empty());
+}
+
+#[test]
+fn a_change_to_another_field_while_editing_shows_a_banner_and_merges_on_save() {
+    let (mut m, fake) = setup();
+    select(&mut m, "FT-74");
+    edit_field(&mut m, "priority");
+    fake.borrow_mut()
+        .poke_by("FT-74", "claude", Some("battery arrives dec 5"), |t| {
+            t.planned = Some("2026-12-06".into())
+        });
+    m.update(Event::Tick { elapsed_ms: 6000 });
+    let note = modal(&m).unwrap().note.unwrap().text;
+    assert!(note.contains("claude changed planned"), "{note}");
+    assert!(note.contains("battery arrives dec 5"), "{note}");
+    assert!(note.contains("other fields merge"), "{note}");
+    // The editor keeps its place and saves: re-planned, not refused.
+    keys(&mut m, "j enter");
+    assert!(modal(&m).is_none());
+    let status = list(&m).status.unwrap().text;
+    assert!(status.contains("re-planned"), "{status}");
+    assert!(status.contains("planned changed meanwhile"), "{status}");
+    let t = fake.borrow().ticket("FT-74").unwrap().clone();
+    assert_eq!(
+        t.planned.as_deref(),
+        Some("2026-12-06"),
+        "their change kept"
+    );
+    assert_ne!(t.row.priority, "none");
+}
+
+#[test]
+fn a_change_to_the_same_field_says_so_and_save_opens_the_three_way_choice() {
+    let (mut m, fake) = setup();
+    select(&mut m, "FT-74");
+    edit_field(&mut m, "priority");
+    fake.borrow_mut()
+        .poke_by("FT-74", "claude", Some("it is on fire"), |t| {
+            t.row.priority = "urgent".into()
+        });
+    m.update(Event::Tick { elapsed_ms: 6000 });
+    let note = modal(&m).unwrap().note.unwrap().text;
+    assert!(note.contains("you choose on save"), "{note}");
+    keys(&mut m, "k k k k enter");
+    let v = modal(&m).unwrap();
+    assert!(
+        v.title.contains("YOU AND CLAUDE BOTH CHANGED PRIORITY"),
+        "{}",
+        v.title
+    );
+    let all: Vec<String> = v.lines.iter().map(|l| text_of(l)).collect();
+    assert!(all.iter().any(|l| l.starts_with("original")), "{all:?}");
+    assert!(all.iter().any(|l| l.starts_with("yours")), "{all:?}");
+    assert!(
+        all.iter().any(|l| l.starts_with("claude")
+            && l.contains("urgent")
+            && l.contains("it is on fire")),
+        "{all:?}"
+    );
+    assert!(fake.borrow().applied.is_empty(), "nothing saved yet");
+}
+
+fn open_priority_clash(m: &mut Model, fake: &Shared) {
+    select(m, "FT-74");
+    edit_field(m, "priority");
+    fake.borrow_mut()
+        .poke_by("FT-74", "claude", Some("it is on fire"), |t| {
+            t.row.priority = "urgent".into()
+        });
+    keys(m, "j enter");
+    assert!(modal(m).unwrap().title.starts_with("CLASH"));
+}
+
+#[test]
+fn keep_mine_sends_flynns_value_over_the_new_head() {
+    let (mut m, fake) = setup();
+    open_priority_clash(&mut m, &fake);
+    keys(&mut m, "1");
+    assert!(modal(&m).is_none());
+    assert_eq!(fake.borrow().ticket("FT-74").unwrap().row.priority, "high");
+    assert_eq!(fake.borrow().applied.len(), 1);
+}
+
+#[test]
+fn keep_theirs_saves_nothing() {
+    let (mut m, fake) = setup();
+    open_priority_clash(&mut m, &fake);
+    keys(&mut m, "2");
+    assert!(modal(&m).is_none());
+    assert_eq!(
+        fake.borrow().ticket("FT-74").unwrap().row.priority,
+        "urgent"
+    );
+    assert!(fake.borrow().applied.is_empty());
+    assert!(
+        list(&m)
+            .status
+            .unwrap()
+            .text
+            .contains("kept claude's change")
+    );
+}
+
+#[test]
+fn edit_again_returns_to_the_editor_on_the_new_version() {
+    let (mut m, fake) = setup();
+    open_priority_clash(&mut m, &fake);
+    keys(&mut m, "e");
+    assert!(modal(&m).unwrap().title.contains("PRIORITY"));
+    keys(&mut m, "enter");
+    assert!(modal(&m).is_none());
+    assert_eq!(fake.borrow().applied.len(), 1);
+}
+
+#[test]
+fn escape_on_the_choice_saves_nothing() {
+    let (mut m, fake) = setup();
+    open_priority_clash(&mut m, &fake);
+    keys(&mut m, "esc");
+    assert!(modal(&m).is_none());
+    assert!(fake.borrow().applied.is_empty());
+    assert_eq!(
+        fake.borrow().ticket("FT-74").unwrap().row.priority,
+        "urgent"
+    );
 }

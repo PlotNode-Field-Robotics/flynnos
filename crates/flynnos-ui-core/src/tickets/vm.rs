@@ -23,6 +23,8 @@ pub struct RowVm {
     pub current: bool,
     /// Selected for a bulk edit.
     pub marked: bool,
+    /// Changes by others since Flynn looked (the dot and its count).
+    pub unseen: u32,
     /// Dimmed (canceled).
     pub dim: bool,
 }
@@ -39,6 +41,29 @@ pub struct SectionVm {
 pub struct FieldRowVm {
     pub label: String,
     pub value: Line,
+    /// Changed by someone else since Flynn looked (highlighted, with the
+    /// old value after `←`).
+    pub changed: bool,
+}
+
+/// One line of the since-you-looked banner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SinceLineVm {
+    /// `14:02`, on the first line of each change only.
+    pub time: String,
+    pub text: Line,
+    /// The writer's reason, quoted.
+    pub why: Option<String>,
+}
+
+/// "Since you looked" (spec 11.4): what others changed in this ticket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SinceVm {
+    /// `SINCE YOU LOOKED · 3 CHANGES BY CLAUDE`.
+    pub title: String,
+    /// `seen v4 → now v7 · . mark seen`.
+    pub right: String,
+    pub lines: Vec<SinceLineVm>,
 }
 
 /// The full ticket.
@@ -55,6 +80,7 @@ pub struct DetailVm {
     pub body: Vec<String>,
     pub sections: Vec<SectionVm>,
     pub fields: Vec<FieldRowVm>,
+    pub since: Option<SinceVm>,
 }
 
 /// One card in a lane.
@@ -68,6 +94,7 @@ pub struct CardVm {
     pub foot: String,
     pub current: bool,
     pub marked: bool,
+    pub unseen: u32,
     pub dim: bool,
 }
 

@@ -465,6 +465,9 @@ pub struct Row {
     pub recommendation: Option<String>,
     pub sparked_by: Option<String>,
     pub updated: String,
+    /// Changes by others since Flynn last looked (0 = seen). The dot on the
+    /// row (spec 11.4).
+    pub unseen: u32,
 }
 
 /// A whole ticket (`get view=full`).
@@ -486,6 +489,36 @@ pub struct Ticket {
     pub created_by: String,
     pub updated_by: String,
     pub history_len: u32,
+    /// The seen marker: the version Flynn last looked at (0 = never).
+    pub seen: u32,
+    /// What others changed since the marker, oldest first (from `history`:
+    /// who, which fields, why).
+    pub changes: Vec<Change>,
+}
+
+/// One field of one change: `priority normal → high`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldChange {
+    pub field: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// One write to a ticket, as `history` shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    /// The version it produced.
+    pub version: u32,
+    /// When (`14:02`).
+    pub at: String,
+    /// Who (`claude`).
+    pub agent: String,
+    pub fields: Vec<FieldChange>,
+    pub reason: Option<String>,
+    /// What else it did when it changed no field (`comment added`).
+    pub note: String,
+    /// Flynn's own write: it never counts as unseen.
+    pub mine: bool,
 }
 
 impl Ticket {
