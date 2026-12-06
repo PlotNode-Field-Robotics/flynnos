@@ -6,6 +6,7 @@
 //! portal [--config flynnos.toml] open the window (live against ARCADE)
 //! portal --screenshot out.ppm    render one frame off-screen and exit
 //!        [--size 1440x900] [--scale 2] [--screen boot|main] [--keys "f"]
+//! portal --tour steps.txt --out DIR   one frame per step of a key tour
 //! ```
 //!
 //! The renderer is our own small wgpu cell renderer (see `gpu.rs`): the
@@ -451,7 +452,9 @@ fn screenshot(args: &[String]) -> Result<(), String> {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    let out = get("--screenshot").ok_or("--screenshot needs a file")?;
+    let out = get("--screenshot")
+        .or_else(|| get("--tour").map(|_| String::new()))
+        .ok_or("--screenshot needs a file")?;
     let (w, h) = get("--size")
         .and_then(|s| {
             let (a, b) = s.split_once('x')?;
@@ -531,9 +534,133 @@ fn screenshot(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let frame = compose(&mut model, &theme, &mut glyphs, size, scale);
     let mut renderer = Renderer::new(&device, format);
-    renderer.upload_glyphs(&queue, &mut glyphs);
+    let mut shoot = |model: &mut Model, glyphs: &mut Glyphs, path: &str| {
+        write_ppm(
+            &device,
+            &queue,
+            &mut renderer,
+            model,
+            &theme,
+            glyphs,
+            size,
+            scale,
+            path,
+        )
+    };
+
+    if let Some(steps) = get("--tour") {
+        // `--tour STEPS --out DIR`: many frames from one run (a UI tour).
+        let dir = get("--out").ok_or("--tour needs --out DIR")?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let text = std::fs::read_to_string(&steps).map_err(|e| format!("{steps}: {e}"))?;
+        let steps = parse_tour(&text)?;
+        let mut tick = 10_000u64;
+        for (i, step) in steps.iter().enumerate() {
+            for k in &step.keys {
+                model.update(Event::Key(*k));
+                // a write goes to the server on the key press: let it land
+                feed(&mut model, &live);
+            }
+            std::thread::sleep(Duration::from_millis(step.wait_ms));
+            feed(&mut model, &live);
+            tick += 1_000;
+            model.update(Event::Tick { elapsed_ms: tick });
+            let path = format!("{dir}/{:02}-{}.ppm", i + 1, step.name);
+            shoot(&mut model, &mut glyphs, &path)?;
+            eprintln!("portal: tour step {} {}", i + 1, step.name);
+        }
+        return Ok(());
+    }
+    shoot(&mut model, &mut glyphs, &out)
+}
+
+/// One step of a tour: some keys, then a frame named after the step.
+struct TourStep {
+    name: String,
+    keys: Vec<flynnos_ui_core::KeyPress>,
+    wait_ms: u64,
+}
+
+/// The tour file: one step per line, `name: item item ...`. An item is a key
+/// (`t`, `enter`, `cmd-k`, `space`, as `KeySeq` reads them), a quoted text that
+/// is typed one character at a time (`"hello there"`), or `wait=MS` (how long
+/// to let the server and the panels settle before the frame; default 400).
+/// Blank lines and `#` lines are skipped.
+fn parse_tour(text: &str) -> Result<Vec<TourStep>, String> {
+    let mut steps = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let err = |m: &str| format!("tour line {}: {m}", n + 1);
+        let (name, rest) = line.split_once(':').ok_or_else(|| err("needs `name:`"))?;
+        let name = name.trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(err("the name is letters, digits and -"));
+        }
+        let mut keys = Vec::new();
+        let mut wait_ms = 400;
+        let mut chars = rest.trim().chars().peekable();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() {
+                chars.next();
+            } else if c == '"' {
+                chars.next();
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some(ch) => keys.push(flynnos_ui_core::KeyPress::ch(ch)),
+                        None => return Err(err("unterminated quote")),
+                    }
+                }
+            } else {
+                let mut word = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c.is_whitespace() {
+                        break;
+                    }
+                    word.push(c);
+                    chars.next();
+                }
+                if let Some(ms) = word.strip_prefix("wait=") {
+                    wait_ms = ms.parse().map_err(|_| err("wait=MS needs a number"))?;
+                } else {
+                    let k = flynnos_ui_core::KeyPress::parse(&word)
+                        .map_err(|e| err(&format!("{word}: {e}")))?;
+                    keys.push(k);
+                }
+            }
+        }
+        steps.push(TourStep {
+            name: name.to_string(),
+            keys,
+            wait_ms,
+        });
+    }
+    if steps.is_empty() {
+        return Err("the tour has no steps".into());
+    }
+    Ok(steps)
+}
+
+/// Draws the model off-screen and writes it as a PPM.
+#[allow(clippy::too_many_arguments)]
+fn write_ppm(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    model: &mut Model,
+    theme: &Theme,
+    glyphs: &mut Glyphs,
+    size: [u32; 2],
+    scale: f32,
+    out: &str,
+) -> Result<(), String> {
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let frame = compose(model, theme, glyphs, size, scale);
+    renderer.upload_glyphs(queue, glyphs);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("screenshot"),
         size: wgpu::Extent3d {
@@ -559,7 +686,7 @@ fn screenshot(args: &[String]) -> Result<(), String> {
     });
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    renderer.draw(&device, &queue, &mut encoder, &view, size, &frame);
+    renderer.draw(device, queue, &mut encoder, &view, size, &frame);
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: &target,
@@ -596,8 +723,8 @@ fn screenshot(args: &[String]) -> Result<(), String> {
             ppm.extend_from_slice(&data[p..p + 3]);
         }
     }
-    std::fs::write(&out, ppm).map_err(|e| e.to_string())?;
-    eprintln!("portal: wrote {out} ({}x{}, {backend})", size[0], size[1]);
+    std::fs::write(out, ppm).map_err(|e| e.to_string())?;
+    eprintln!("portal: wrote {out} ({}x{})", size[0], size[1]);
     Ok(())
 }
 
@@ -609,7 +736,7 @@ fn main() {
         );
         return;
     }
-    if args.iter().any(|a| a == "--screenshot") {
+    if args.iter().any(|a| a == "--screenshot" || a == "--tour") {
         if let Err(e) = screenshot(&args) {
             eprintln!("portal: {e}");
             std::process::exit(1);
@@ -630,5 +757,34 @@ fn main() {
     }
     if app.failed {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tour;
+
+    #[test]
+    fn a_tour_line_is_keys_text_and_a_wait() {
+        let s = parse_tour("# c\n\n01-a: t j \"a b\" cmd-k wait=50\n02-b:\n").unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].name, "01-a");
+        assert_eq!(s[0].keys.len(), 6);
+        assert_eq!(s[0].wait_ms, 50);
+        assert!(s[1].keys.is_empty() && s[1].wait_ms == 400);
+    }
+
+    #[test]
+    fn a_bad_tour_is_refused() {
+        assert!(parse_tour("").is_err());
+        assert!(parse_tour("no colon").is_err());
+        assert!(parse_tour("a: \"open").is_err());
+        assert!(parse_tour("a: nonsense-key").is_err());
+    }
+
+    #[test]
+    fn the_checked_in_tour_parses() {
+        let s = parse_tour(include_str!("../tour/ui-tour.txt")).unwrap();
+        assert!(s.len() > 20);
     }
 }
