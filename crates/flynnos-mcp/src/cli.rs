@@ -40,6 +40,22 @@ pub enum Parsed {
 /// One-line usage, printed for `--help`.
 pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS]";
 
+/// Every flag of the binary and its value, for GEM (`gem-check`). A test keeps
+/// it in step with [`parse_args`] and [`USAGE`].
+pub const FLAGS: &[(&str, &str)] = &[
+    ("--data", "FILE"),
+    ("--http", "ADDR"),
+    ("--agent", "NAME"),
+    ("--session", "LABEL"),
+    ("--read-only", "true|false"),
+    ("--http-token-env", "VAR"),
+    ("--allowed-host", "HOST"),
+    ("--allowed-origin", "ORIGIN"),
+    ("--time-zone", "IANA_NAME"),
+    ("--hub", ""),
+    ("--hub-idle", "SECS"),
+];
+
 /// The environment values that seed the options (`FLYNNOS_AGENT`,
 /// `FLYNNOS_SESSION`, `FLYNNOS_READ_ONLY`, `FLYNNOS_TIME_ZONE`).
 #[derive(Debug, Default, Clone)]
@@ -332,6 +348,23 @@ mod tests {
         assert_eq!(o.token_env, None);
         assert!(o.allowed_hosts.is_empty());
         assert!(o.allowed_origins.is_empty());
+    }
+
+    #[test]
+    fn flags_list_matches_usage_and_parser() {
+        for (flag, _) in FLAGS {
+            assert!(USAGE.contains(flag), "{flag} missing from USAGE");
+            let e = parse_args(vec![(*flag).to_string()], EnvSeed::default()).err();
+            assert!(
+                !e.unwrap_or_default().contains("unknown argument"),
+                "{flag} is not read by parse_args"
+            );
+        }
+        assert_eq!(
+            USAGE.matches("--").count(),
+            FLAGS.len(),
+            "USAGE has a flag FLAGS lacks"
+        );
     }
 
     #[test]

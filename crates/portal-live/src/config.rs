@@ -18,6 +18,20 @@
 
 use std::path::{Path, PathBuf};
 
+/// The keys of `[connectors.arcade]` (also what GEM documents; the parser
+/// refuses any other).
+pub const CONNECTOR_KEYS: &[&str] = &[
+    "transport",
+    "host",
+    "identity",
+    "ssh_args",
+    "program",
+    "args",
+];
+
+/// The keys of `[portal.terminal]`.
+pub const TERMINAL_KEYS: &[&str] = &["host"];
+
 /// How the MCP child process is started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -90,7 +104,7 @@ pub fn parse(text: &str, home: Option<&str>) -> Result<LiveConfig, String> {
         let p = table(p, "portal")?;
         if let Some(t) = p.get("terminal") {
             let t = table(t, "portal.terminal")?;
-            keys(t, &["host"], "portal.terminal")?;
+            keys(t, TERMINAL_KEYS, "portal.terminal")?;
             cfg.terminal = Some(TerminalConfig {
                 host: host_of(t, "portal.terminal")?,
             });
@@ -161,18 +175,7 @@ fn list(t: &toml::Table, key: &str, name: &str) -> Result<Vec<String>, String> {
 
 fn connector(t: &toml::Table, home: Option<&str>) -> Result<Connector, String> {
     let name = "connectors.arcade";
-    keys(
-        t,
-        &[
-            "transport",
-            "host",
-            "identity",
-            "ssh_args",
-            "program",
-            "args",
-        ],
-        name,
-    )?;
+    keys(t, CONNECTOR_KEYS, name)?;
     let transport = string(t, "transport", name)?.unwrap_or_else(|| "ssh".into());
     match transport.as_str() {
         "ssh" => {

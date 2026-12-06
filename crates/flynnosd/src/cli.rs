@@ -40,6 +40,43 @@ Moving Mac to ARCADE: `flynnosd export f.flynnosx` on the Mac, copy f.flynnosx
 over, `flynnosd import f.flynnosx` and `sudo flynnosd install` on ARCADE.
 ";
 
+/// Every command and its synopsis, for GEM (`gem-check`). A test keeps it in
+/// step with [`parse`] and [`USAGE`].
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("run", "run"),
+    ("install", "install [--user NAME] [--no-start]"),
+    ("uninstall", "uninstall"),
+    ("status", "status"),
+    ("export", "export FILE"),
+    ("import", "import FILE [--sha256 HEX]"),
+    ("paths", "paths"),
+    ("grants set-pin", "grants set-pin"),
+    ("grants unlock", "grants unlock"),
+    ("grants list", "grants list"),
+    ("grants pending", "grants pending"),
+    (
+        "grants approve",
+        "grants approve ID [--scopes S] [--label NAME]",
+    ),
+    ("grants revoke", "grants revoke GRANT | --all"),
+    ("version", "version"),
+    ("help", "help"),
+];
+
+/// Every flag, for GEM (`gem-check`).
+pub const FLAGS: &[&str] = &[
+    "--config",
+    "--data-dir",
+    "--config-dir",
+    "--log-dir",
+    "--user",
+    "--sha256",
+    "--no-start",
+    "--scopes",
+    "--label",
+    "--all",
+];
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Run,
@@ -283,6 +320,23 @@ mod tests {
             }
         );
         assert_eq!(p(&["--version"]).unwrap().command, Command::Version);
+    }
+
+    #[test]
+    fn registry_lists_match_the_parser_and_usage() {
+        for (name, _) in COMMANDS {
+            let mut words: Vec<&str> = name.split(' ').collect();
+            let e = p(&words).err().unwrap_or_default();
+            assert!(!e.contains("unknown command"), "{name}: {e}");
+            assert!(!e.contains("unknown `grants"), "{name}: {e}");
+            words.truncate(1);
+            assert!(USAGE.contains(words[0]), "{name} missing from USAGE");
+        }
+        for f in FLAGS {
+            assert!(USAGE.contains(f), "{f} missing from USAGE");
+            let e = p(&["run", f]).err().unwrap_or_default();
+            assert!(!e.contains("unknown flag"), "{f}: {e}");
+        }
     }
 
     #[test]

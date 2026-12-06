@@ -1,0 +1,21 @@
+[package]
+name = "gem-check"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "GEM CHECK: every FlynnOS thing the code registers has a GEM page (docs/gem), the page's spec_hash matches the thing's machine-readable spec, and no page is an orphan. `pr` checks what a pull request touched; `audit` checks everything."
+license.workspace = true
+
+[dependencies]
+flynnos-items = { path = "../../crates/flynnos-items" }
+flynnos-tickets = { path = "../../crates/flynnos-tickets" }
+flynnos-mcp = { path = "../../crates/flynnos-mcp" }
+flynnosd = { path = "../../crates/flynnosd" }
+flynnos-ui-core = { path = "../../crates/flynnos-ui-core" }
+portal-live = { path = "../../crates/portal-live" }
+disc-sha256 = { path = "../../crates/disc-sha256" }
+
+[[bin]]
+name = "gem-check"
+path = "src/main.rs"

@@ -33,3 +33,11 @@ pub use client::{LinkError, McpClient};
 pub use config::{LiveConfig, load as load_config};
 pub use state::{Link, Shared};
 pub use worker::{Live, UiEvent};
+
+/// The lenses the main view installs, over an unconnected state: for tools
+/// that list what the lenses register (GEM, `gem-check`). Not for the shells.
+pub fn registry_lenses() -> Vec<Box<dyn flynnos_ui_core::Lens>> {
+    vec![Box::new(system::SystemLens {
+        shared: std::sync::Arc::new(Shared::new(Link::Connecting)),
+    })]
+}
