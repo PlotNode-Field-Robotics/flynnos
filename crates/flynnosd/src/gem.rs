@@ -1,5 +1,5 @@
-//! Lists `gem-check` reads (docs/gem/README.md). Changing this file needs the
-//! `flynn-approved` label on the PR (.github/gem-protected-paths.txt).
+//! Lists `gem-check` reads (docs/gem/README.md). Flynn reviews changes to this
+//! file (.github/CODEOWNERS).
 
 /// Every command and its synopsis, for GEM (`gem-check`). A test keeps it in
 /// step with [`parse`] and [`USAGE`].

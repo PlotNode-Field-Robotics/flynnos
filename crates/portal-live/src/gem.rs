@@ -1,5 +1,5 @@
-//! Lists `gem-check` reads (docs/gem/README.md). Changing this file needs the
-//! `flynn-approved` label on the PR (.github/gem-protected-paths.txt).
+//! Lists `gem-check` reads (docs/gem/README.md). Flynn reviews changes to this
+//! file (.github/CODEOWNERS).
 
 /// The keys of `[connectors.arcade]` (also what GEM documents; the parser
 /// refuses any other).

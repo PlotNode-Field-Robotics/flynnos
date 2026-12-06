@@ -1,5 +1,5 @@
-//! Lists `gem-check` reads (docs/gem/README.md). Changing this file needs the
-//! `flynn-approved` label on the PR (.github/gem-protected-paths.txt).
+//! Lists `gem-check` reads (docs/gem/README.md). Flynn reviews changes to this
+//! file (.github/CODEOWNERS).
 
 /// The core plan/apply op types and each one's spec version, for GEM
 /// (`gem-check`). Bump an op's number when its arguments or behaviour change:

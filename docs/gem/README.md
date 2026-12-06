@@ -73,6 +73,6 @@ Honest limits:
 4. `cargo run -p gem-check -- --stamp <kind/id>` rewrites the `spec_hash` to match the code. It refuses a stub and a page whose text equals `origin/main`'s (use `--text-unchanged "why"` if the change truly needs no doc change). Do this after editing the text, never instead of it.
 5. A removed thing: delete its page (the nightly audit lists orphans).
 
-## Changing the checker needs Flynn's approval
+## Changing the checker needs Flynn's review
 
-The check itself and the lists it reads are protected: the paths in `.github/gem-protected-paths.txt` (`tools/gem-check/`, this README, and the `gem.rs` file of each crate that holds a list). A pull request that touches any of them fails the `gem-guard` step of the required `ci` check, which prints the protected paths it changed, unless the PR carries the label `flynn-approved`. The PM adds that label only after Flynn approves in chat; no one else adds it. Adding or removing the label re-runs CI. Adding an entry to a list (a new op, flag or key) is such a change too: the list is where the thing becomes known to GEM.
+The check itself and the lists it reads are code-owned by Flynn (`.github/CODEOWNERS`): `tools/gem-check/`, this README, and the `gem.rs` file of each crate that holds a list. A pull request that touches any of them needs his approving review on GitHub before it can merge (the main branch rules require a code-owner review). Adding an entry to a list (a new op, flag or key) is such a change too: the list is where the thing becomes known to GEM.
