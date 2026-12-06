@@ -93,7 +93,7 @@ Claude (Anthropic cloud) ──HTTPS──▶ Cloudflare edge ──tunnel──
   [[remote.client]]                    # one entry per client app
   client_id = "https://claude.ai/…"    # the exact CIMD URL (pinned, §4)
   name = "Claude"
-  agent = "claude"                     # grants write as remote-claude[-label]
+  agent = "claude"                     # grants write as remote-claude[.label]
   redirect_uris = ["https://claude.ai/api/mcp/auth_callback"]
   scopes = ["flynnos:read", "flynnos:write"]    # the most it can ever get
   preselect = ["flynnos:read", "flynnos:write"] # ticked on the consent page
@@ -205,7 +205,7 @@ Threats and answers:
     effective scopes do not cover are left out of `tools/list` and refused in
     the MCP core per request (§6.1).
 11. **Identity collision.** Undo, claims and plan binding are keyed by agent
-    name. Remote grants write as `remote-<agent>[-<label>]`, a prefix that the
+    name. Remote grants write as `remote-<agent>[.<label>]`, a prefix that the
     stdio `--agent` flag, the `x-flynnos-agent` header and the hub hello
     refuse, so no self-asserted local client can act as a remote grant or the
     reverse.
@@ -382,13 +382,15 @@ scope idea from IsoKron):
 ### 6.2 Identity
 
 - Agent: `remote-<client agent>` for the label `main`, else
-  `remote-<client agent>-<label>` (at most 48 characters; labels are 1 to 16
+  `remote-<client agent>.<label>` (at most 48 characters; labels are 1 to 16
   of `a-z0-9-`). The prefix `remote-` is reserved: `--agent`, the
   `x-flynnos-agent` header and the hub hello refuse it.
 - Session: `<grant id>`; every write in the ledger records
   it, so "who changed what" names the grant.
 - Subagents of the same Claude share the grant's agent name, as the owner
-  asked; LIGHTCYCLE tells their calls apart by turn.
+  asked. LIGHTCYCLE records their calls at grant level; calls are told
+  apart only when the client sends a turn key (`x-flynnos-turn` or the
+  `_meta` key), so there is no per-chat separation otherwise.
 
 ### 6.3 The grant store
 

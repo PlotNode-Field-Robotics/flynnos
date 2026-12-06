@@ -44,18 +44,23 @@ pub fn label_ok(s: &str) -> bool {
 pub const MAX_CLIENT_AGENT: usize = 48 - crate::REMOTE_PREFIX.len() - 1 - 16;
 
 /// The agent name a grant writes as: `remote-<agent>` for the default label,
-/// else `remote-<agent>-<label>`.
+/// else `remote-<agent>.<label>`. Client agents and labels never contain
+/// `.`, so two (agent, label) pairs never give the same name.
 pub fn remote_agent(agent: &str, label: &str) -> String {
     if label == crate::DEFAULT_LABEL {
         format!("{}{agent}", crate::REMOTE_PREFIX)
     } else {
-        format!("{}{agent}-{label}", crate::REMOTE_PREFIX)
+        format!("{}{agent}.{label}", crate::REMOTE_PREFIX)
     }
 }
 
 /// Is this a reserved remote agent name (refused for local clients)?
 pub fn is_remote_name(s: &str) -> bool {
-    s.starts_with(crate::REMOTE_PREFIX)
+    // any case, and the look-alike separators `_` and `.`
+    let l = s.to_ascii_lowercase();
+    ["remote-", "remote_", "remote."]
+        .iter()
+        .any(|p| l.starts_with(p))
 }
 
 /// Split `http://HOST[:PORT]/PATH...` for a loopback host. `None` when not
@@ -124,10 +129,11 @@ impl ClientConfig {
         }
         if !name_ok(&self.agent)
             || self.agent.len() > MAX_CLIENT_AGENT
+            || self.agent.contains('.')
             || is_remote_name(&self.agent)
         {
             return Err(format!(
-                "client {id}: agent {:?} must be 1 to {MAX_CLIENT_AGENT} letters, digits, '.', '_' or '-', not starting with remote-",
+                "client {id}: agent {:?} must be 1 to {MAX_CLIENT_AGENT} letters, digits, '_' or '-' (no '.'), not starting with remote",
                 self.agent
             ));
         }
@@ -286,15 +292,36 @@ pub(crate) mod tests {
             assert!(!label_ok(bad), "{bad}");
         }
         assert_eq!(remote_agent("claude", "main"), "remote-claude");
-        assert_eq!(remote_agent("claude", "work"), "remote-claude-work");
+        assert_eq!(remote_agent("claude", "work"), "remote-claude.work");
+        // no two (agent, label) pairs collide
+        assert_ne!(
+            remote_agent("claude-code", "main"),
+            remote_agent("claude", "code")
+        );
+        assert_ne!(
+            remote_agent("claude", "code-x"),
+            remote_agent("claude-code", "x")
+        );
         let longest = remote_agent(&"a".repeat(MAX_CLIENT_AGENT), "abcdefghijklmnop");
         assert!(name_ok(&longest), "{longest}");
         assert!(is_remote_name("remote-claude") && !is_remote_name("claude"));
+        for look_alike in [
+            "Remote-claude",
+            "REMOTE-x",
+            "remote_claude",
+            "remote.claude",
+            "ReMoTe.x",
+        ] {
+            assert!(is_remote_name(look_alike), "{look_alike}");
+        }
+        assert!(!is_remote_name("remotely") && !is_remote_name("remote"));
         let mut c = claude();
         c.agent = "remote-x".into();
         assert!(c.check().is_err());
         c.agent = "a".repeat(MAX_CLIENT_AGENT + 1);
         assert!(c.check().is_err());
+        c.agent = "claude.x".into();
+        assert!(c.check().is_err(), "'.' separates the label");
     }
 
     #[test]

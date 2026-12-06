@@ -38,12 +38,32 @@ use std::time::Instant;
 pub const MAX_MCP_BODY: usize = 1024 * 1024;
 /// The largest form body (`/token`, `/revoke`, `/authorize/confirm`).
 pub const MAX_FORM_BODY: usize = 16 * 1024;
-pub const COOKIE: &str = "__Host-fos_consent";
+/// The consent cookie's name is this plus the first 16 characters of the
+/// request id, so a second consent tab does not overwrite the first.
+pub const COOKIE: &str = "__Host-fos_c_";
 /// `/mcp` per grant: steady rate and burst.
 pub const MCP_PER_MIN: u32 = 120;
 pub const MCP_BURST: u32 = 30;
-/// `/token` and `/revoke` failures per source address.
+/// `/token` failures per source address.
 pub const TOKEN_FAIL_PER_MIN: u32 = 20;
+/// `/revoke` requests per source address.
+pub const REVOKE_PER_MIN: u32 = 30;
+/// `/mcp` requests answered 401, per source address.
+pub const MCP_FAIL_PER_MIN: u32 = 30;
+
+/// The peer address of a connection, put on each request by [`serve`].
+#[derive(Clone, Copy, Debug)]
+pub struct PeerAddr(pub std::net::SocketAddr);
+
+/// The cookie name for a consent request.
+pub fn cookie_name(id: &str) -> String {
+    let p: String = id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(16)
+        .collect();
+    format!("{COOKIE}{p}")
+}
 
 /// Wall-clock milliseconds (injectable for tests).
 pub type WallClock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -60,6 +80,8 @@ pub fn system_wall() -> WallClock {
 struct Limits {
     mcp: Limiter,
     token_fail: Limiter,
+    revoke: Limiter,
+    mcp_fail: Limiter,
 }
 
 /// The remote endpoints' shared state.
@@ -99,6 +121,8 @@ impl Remote {
             limits: Mutex::new(Limits {
                 mcp: Limiter::new(MCP_PER_MIN, MCP_BURST, 4096),
                 token_fail: Limiter::new(TOKEN_FAIL_PER_MIN, TOKEN_FAIL_PER_MIN, 4096),
+                revoke: Limiter::new(REVOKE_PER_MIN, REVOKE_PER_MIN, 4096),
+                mcp_fail: Limiter::new(MCP_FAIL_PER_MIN, MCP_FAIL_PER_MIN, 4096),
             }),
             started: Instant::now(),
             wall,
@@ -118,8 +142,29 @@ impl Remote {
         self.logs.log("flynnos.auth", level, event, fields);
     }
 
+    /// Grant-store I/O (file locks, fsync) never blocks a runtime worker:
+    /// on a multi-thread runtime it runs in `block_in_place`.
+    fn blocking<T>(f: impl FnOnce() -> T) -> T {
+        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+            _ => f(),
+        }
+    }
+
     fn update<R>(&self, f: impl FnOnce(&mut AuthState) -> R) -> Result<R, Response> {
-        self.dir.update(f).map(|(r, _)| r).map_err(|e| {
+        Self::blocking(|| self.dir.update(f))
+            .map(|(r, _)| r)
+            .map_err(|e| {
+                self.audit(Level::Error, "store.error", &[("error", &e.to_string())]);
+                plain(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the grant store is unavailable",
+                )
+            })
+    }
+
+    fn read(&self) -> Result<AuthState, Response> {
+        Self::blocking(|| self.dir.read()).map_err(|e| {
             self.audit(Level::Error, "store.error", &[("error", &e.to_string())]);
             plain(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -128,14 +173,21 @@ impl Remote {
         })
     }
 
-    fn read(&self) -> Result<AuthState, Response> {
-        self.dir.read().map_err(|e| {
-            self.audit(Level::Error, "store.error", &[("error", &e.to_string())]);
-            plain(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the grant store is unavailable",
-            )
-        })
+    /// Is this source over `which` limit already? (Checked before any work.)
+    fn over(&self, which: fn(&mut Limits) -> &mut Limiter, source: &str) -> Option<Response> {
+        let mono = self.mono();
+        let mut l = self.limits.lock().expect("limits lock");
+        if which(&mut l).would_allow(source, mono) {
+            return None;
+        }
+        drop(l);
+        Some(too_many(self, source, 60))
+    }
+
+    /// Count one event for `source` against `which`.
+    fn count(&self, which: fn(&mut Limits) -> &mut Limiter, source: &str) {
+        let mono = self.mono();
+        let _ = which(&mut self.limits.lock().expect("limits lock")).take(source, mono);
     }
 
     fn resource_metadata_url(&self) -> String {
@@ -147,6 +199,18 @@ impl Remote {
 }
 
 // ---------------------------------------------------------------- helpers
+
+fn too_many(r: &Remote, source: &str, wait: u64) -> Response {
+    r.audit(Level::Warn, "rs.rate_limited", &[("source", source)]);
+    let mut resp = plain(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many requests; slow down",
+    );
+    if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
 
 fn plain(status: StatusCode, msg: &str) -> Response {
     (
@@ -229,20 +293,49 @@ fn one(f: &[(String, String)], k: &str) -> Result<Option<String>, String> {
 /// The source address: `CF-Connecting-IP` when it parses as an address (only
 /// cloudflared reaches the loopback listener), else `direct`. Used for
 /// limits and logs, never to grant anything.
-pub fn source_of(h: &HeaderMap) -> String {
-    h.get("cf-connecting-ip")
+pub fn source_of(h: &HeaderMap, peer: Option<std::net::IpAddr>) -> String {
+    let ip = h
+        .get("cf-connecting-ip")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-        .map_or_else(|| "direct".to_string(), |ip| ip.to_string())
+        .or(peer);
+    match ip {
+        Some(ip) => bucket(ip),
+        None => "unknown".to_string(),
+    }
 }
 
-fn cookie_of(h: &HeaderMap) -> Option<String> {
+/// The key a source is counted under: an IPv4 address, or an IPv6 /64
+/// (one host usually holds a whole /64).
+pub fn bucket(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(a) => a.to_string(),
+        std::net::IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = a.segments();
+                let net = std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+                format!("{net}/64")
+            }
+        },
+    }
+}
+
+fn source_of_req(req: &Request) -> String {
+    source_of(
+        req.headers(),
+        req.extensions().get::<PeerAddr>().map(|p| p.0.ip()),
+    )
+}
+
+fn cookie_of(h: &HeaderMap, id: &str) -> Option<String> {
+    let name = cookie_name(id);
     h.get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|c| c.trim().split_once('='))
-        .find(|(k, _)| *k == COOKIE)
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_string())
 }
 
@@ -373,7 +466,7 @@ async fn as_meta(State(r): State<Arc<Remote>>) -> Response {
 // ---------------------------------------------------------------- consent
 
 async fn authorize(State(r): State<Arc<Remote>>, req: Request) -> Response {
-    let source = source_of(req.headers());
+    let source = source_of_req(&req);
     let q = parse_form(req.uri().query().unwrap_or(""));
     let get = |k: &str| one(&q, k);
     let p = match (|| -> Result<AuthorizeParams, String> {
@@ -419,7 +512,8 @@ async fn authorize(State(r): State<Arc<Remote>>, req: Request) -> Response {
     );
     let mut resp = page::consent(&view, None, &r.zone);
     let c = format!(
-        "{COOKIE}={}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}",
+        "{}={}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}",
+        cookie_name(&o.id),
         o.cookie,
         flynnos_auth::CONSENT_TTL_MS / 1000
     );
@@ -461,12 +555,12 @@ fn authorize_error(r: &Remote, e: AuthorizeError, source: &str, client: Option<&
 }
 
 async fn confirm(State(r): State<Arc<Remote>>, req: Request) -> Response {
-    let source = source_of(req.headers());
+    let source = source_of_req(&req);
     let origin_ok = req
         .headers()
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|o| o == r.engine.issuer);
+        .is_some_and(|o| o == r.engine.issuer || o == format!("{}:443", r.engine.issuer));
     if !origin_ok {
         return page::error(
             StatusCode::FORBIDDEN,
@@ -476,14 +570,14 @@ async fn confirm(State(r): State<Arc<Remote>>, req: Request) -> Response {
     if !is_form(req.headers()) {
         return page::error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected a form");
     }
-    let cookie = cookie_of(req.headers()).unwrap_or_default();
-    let (_, body) = match body_text(req, MAX_FORM_BODY).await {
+    let (parts, body) = match body_text(req, MAX_FORM_BODY).await {
         Ok(x) => x,
         Err(e) => return e,
     };
     let f = parse_form(&body);
     let field = |k: &str| one(&f, k).ok().flatten().unwrap_or_default();
     let id = field("id");
+    let cookie = cookie_of(&parts.headers, &id).unwrap_or_default();
     let decision = if field("decision") == "deny" {
         Decision::Deny
     } else {
@@ -503,14 +597,33 @@ async fn confirm(State(r): State<Arc<Remote>>, req: Request) -> Response {
             label,
         }
     };
-    // the single Argon2 slot is taken before the try is counted
-    let Ok(_slot) = r.pin_slot.try_acquire() else {
-        return page::error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "another approval is being checked; try again",
-        );
+    // the single Argon2 slot is taken before the try is counted; a Deny or
+    // a request already approved on ARCADE needs no PIN check, so no slot
+    let needs_pin = matches!(decision, Decision::Approve { .. })
+        && !r
+            .read()
+            .ok()
+            .and_then(|st| {
+                st.consents
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.local_approval.is_some())
+            })
+            .unwrap_or(false);
+    let _slot = if needs_pin {
+        match r.pin_slot.try_acquire() {
+            Ok(s) => Some(s),
+            Err(_) => {
+                return page::error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "another approval is being checked; try again",
+                );
+            }
+        }
+    } else {
+        None
     };
-    let pin_hash = match r.dir.pin() {
+    let pin_hash = match Remote::blocking(|| r.dir.pin()) {
         Ok(p) => p,
         Err(e) => {
             r.audit(Level::Error, "store.error", &[("error", &e.to_string())]);
@@ -654,7 +767,11 @@ fn note_failure(r: &Remote, source: &str) -> Option<Response> {
 }
 
 async fn token(State(r): State<Arc<Remote>>, req: Request) -> Response {
-    let source = source_of(req.headers());
+    let source = source_of_req(&req);
+    // a source over its failure limit gets no work done at all
+    if let Some(resp) = r.over(|l| &mut l.token_fail, &source) {
+        return resp;
+    }
     if !is_form(req.headers()) {
         return oauth_error(
             "invalid_request",
@@ -757,7 +874,11 @@ async fn token(State(r): State<Arc<Remote>>, req: Request) -> Response {
 }
 
 async fn revoke(State(r): State<Arc<Remote>>, req: Request) -> Response {
-    let source = source_of(req.headers());
+    let source = source_of_req(&req);
+    if let Some(resp) = r.over(|l| &mut l.revoke, &source) {
+        return resp;
+    }
+    r.count(|l| &mut l.revoke, &source);
     if !is_form(req.headers()) {
         return oauth_error(
             "invalid_request",
@@ -815,6 +936,11 @@ fn bearer(h: &HeaderMap) -> Option<&str> {
 }
 
 async fn mcp_guard(State(r): State<Arc<Remote>>, req: Request, next: Next) -> Response {
+    let source = source_of_req(&req);
+    // a source that keeps sending bad tokens gets no work done
+    if let Some(resp) = r.over(|l| &mut l.mcp_fail, &source) {
+        return resp;
+    }
     // who is calling
     let Some(tok) = bearer(req.headers()).map(str::to_owned) else {
         r.audit(Level::Info, "rs.unauthorized", &[("why", "no token")]);
@@ -831,8 +957,10 @@ async fn mcp_guard(State(r): State<Arc<Remote>>, req: Request, next: Next) -> Re
             &[
                 ("why", "invalid token"),
                 ("token", secret::short(&secret::hash(&tok))),
+                ("source", &source),
             ],
         );
+        r.count(|l| &mut l.mcp_fail, &source);
         return r.unauthorized(true);
     };
     if who.scopes.is_empty() {

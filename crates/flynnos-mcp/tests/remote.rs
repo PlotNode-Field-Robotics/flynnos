@@ -10,7 +10,8 @@ use flynnos_auth::{AuthDir, Engine, OsRng, ScopeSet, pin, secret};
 use flynnos_items::TestSchema;
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::remote::{
-    COOKIE, MAX_MCP_BODY, Remote, TOKEN_FAIL_PER_MIN, parse_form, router, source_of,
+    MAX_MCP_BODY, MCP_FAIL_PER_MIN, Remote, TOKEN_FAIL_PER_MIN, bucket, cookie_name, parse_form,
+    router, source_of,
 };
 use flynnos_mcp::{Config, Core, FlynnServer};
 use flynnos_platform::HomeZone;
@@ -232,7 +233,7 @@ impl H {
             &format!("id={id}&{body}"),
             &[
                 ("origin", ISS),
-                ("cookie", &format!("{COOKIE}={cookie}")),
+                ("cookie", &format!("{}={cookie}", cookie_name(id))),
                 ("cf-connecting-ip", source),
             ],
         )
@@ -433,7 +434,8 @@ async fn metadata_and_the_401() {
     assert_eq!(r.status, StatusCode::MISDIRECTED_REQUEST);
 }
 
-#[tokio::test]
+// multi-thread, as in GRID: grant-store I/O runs in block_in_place
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_whole_flow_as_a_full_agent() {
     let h = h();
     let (_, _, page) = h.open(CLAUDE, CB, "203.0.113.5").await;
@@ -649,7 +651,10 @@ async fn the_consent_gate() {
         pct(PIN)
     );
     for origin in [None, Some("https://evil.example")] {
-        let mut extra = vec![("cookie".to_string(), format!("{COOKIE}={cookie}"))];
+        let mut extra = vec![(
+            "cookie".to_string(),
+            format!("{}={cookie}", cookie_name(&id)),
+        )];
         if let Some(o) = origin {
             extra.push(("origin".into(), o.into()));
         }
@@ -903,10 +908,99 @@ fn form_parsing() {
     );
     let mut h = HeaderMap::new();
     h.insert("cf-connecting-ip", HeaderValue::from_static("not an ip"));
-    assert_eq!(source_of(&h), "direct");
+    assert_eq!(source_of(&h, None), "unknown");
+    let peer: std::net::IpAddr = "192.0.2.4".parse().unwrap();
+    assert_eq!(
+        source_of(&h, Some(peer)),
+        "192.0.2.4",
+        "the peer when the header is bad"
+    );
     h.insert(
         "cf-connecting-ip",
         HeaderValue::from_static(" 2001:db8::1 "),
     );
-    assert_eq!(source_of(&h), "2001:db8::1");
+    assert_eq!(
+        source_of(&h, Some(peer)),
+        "2001:db8::/64",
+        "IPv6 is counted per /64"
+    );
+    assert_eq!(
+        bucket("2001:db8:0:1:aaaa::1".parse().unwrap()),
+        "2001:db8:0:1::/64"
+    );
+    assert_eq!(bucket("::ffff:192.0.2.9".parse().unwrap()), "192.0.2.9");
+}
+
+#[tokio::test]
+async fn a_second_consent_tab_does_not_break_the_first() {
+    let h = h();
+    let (id1, c1, _) = h.open(CLAUDE, CB, "203.0.113.5").await;
+    let (_id2, _c2, page2) = h.open(CLAUDE, CB, "203.0.113.5").await;
+    assert_ne!(
+        page2.header("set-cookie").split('=').next(),
+        Some(cookie_name(&id1).as_str()),
+        "each request has its own cookie name"
+    );
+    // the browser holds both cookies; the first page still works
+    let r = h
+        .confirm(
+            &id1,
+            &c1,
+            &format!(
+                "decision=approve&scope=flynnos%3Aread&label=main&pin={}",
+                pct(PIN)
+            ),
+            "203.0.113.5",
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+}
+
+#[tokio::test]
+async fn the_origin_may_carry_the_default_port() {
+    let h = h();
+    let (id, cookie, _) = h.open(CLAUDE, CB, "203.0.113.5").await;
+    let r = h
+        .form(
+            "/authorize/confirm",
+            &format!("id={id}&decision=deny"),
+            &[
+                ("origin", "https://mcp.example:443"),
+                ("cookie", &format!("{}={cookie}", cookie_name(&id))),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+}
+
+#[tokio::test]
+async fn bad_tokens_at_mcp_are_limited_per_source() {
+    let h = h();
+    let mut limited = false;
+    for _ in 0..(MCP_FAIL_PER_MIN + 5) {
+        let r = h
+            .mcp(
+                "fos_at_nope",
+                None,
+                json!({}),
+                &[("cf-connecting-ip", "198.51.100.20")],
+            )
+            .await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    assert!(limited);
+    // another source is not affected, and a request with no token (discovery) is not counted
+    let r = h
+        .mcp(
+            "fos_at_nope",
+            None,
+            json!({}),
+            &[("cf-connecting-ip", "198.51.100.21")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
