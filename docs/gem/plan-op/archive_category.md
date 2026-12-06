@@ -2,7 +2,7 @@
 id: archive_category
 kind: plan-op
 summary: plan/apply op `archive_category` (tickets plugin)
-spec_hash: 16b068fa72a4e293
+spec_hash: 5992946eccec0cc5
 ---
 
 # archive_category
