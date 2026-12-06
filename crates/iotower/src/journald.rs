@@ -30,12 +30,28 @@ pub trait Runner {
     fn start(&self, program: &str, args: &[&str]) -> io::Result<Running>;
 }
 
-/// Runs the real program, stdout piped, stdin and stderr closed.
+/// The program to run: the path given if it exists, else the same file
+/// name found on `PATH` (as an absolute path), else nothing.
+pub fn resolve(program: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(program);
+    if p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    let name = p.file_name()?;
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(name))
+        .find(|c| c.is_file())
+}
+
+/// Runs the real program, stdout piped, stdin and stderr closed. The program
+/// is [`PROGRAM`], or `journalctl` on `PATH` when that is missing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcessRunner;
 
 impl Runner for ProcessRunner {
     fn start(&self, program: &str, args: &[&str]) -> io::Result<Running> {
+        let program = resolve(program).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         let mut child: Child = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
@@ -322,6 +338,17 @@ not json
         assert_eq!(bus.summary().unacked, 1);
         assert!(spawn(bus, &Missing, &[]).is_err());
     }
+    #[test]
+    fn the_program_is_found_by_path_then_on_path() {
+        let dir = std::env::temp_dir().join(format!("iotower-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("journalctl-fake");
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(resolve(exe.to_str().unwrap()), Some(exe.clone()));
+        assert!(resolve("/nonexistent-dir/iotower-no-such-program").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn units_are_grouped_and_carry_no_uid() {
         for (u, g) in [

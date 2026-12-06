@@ -13,6 +13,8 @@ use serde_json::{Map, Value, json};
 /// The registry id `get` answers with the log summary.
 pub const REGISTRY: &str = "@logs";
 
+const NARROW_HINT: &str = "lower limit, filter by source or level, or raise max_bytes";
+
 /// The find view name.
 pub const VIEW: &str = "logs";
 
@@ -238,7 +240,13 @@ where
         let mut truncated = false;
         // fit the budget: following (since) keeps the oldest changes and moves
         // the cursor back to the last one kept; a plain tail keeps the newest
-        let room = max_bytes.saturating_sub(300);
+        // what the answer costs besides its rows (at its biggest)
+        let skeleton = size_of(&json!({
+            "view": VIEW, "feed": iotower::NAME, "entries": [], "cursor": u64::MAX,
+            "more": true, "floor": "debug", "truncated": true,
+            "narrow": {"argument": "filter", "hint": NARROW_HINT},
+        }));
+        let room = max_bytes.saturating_sub(skeleton + 16);
         let mut used: usize = rows.iter().map(|r| size_of(r) + 1).sum();
         while used > room && rows.len() > 1 {
             truncated = true;
@@ -249,18 +257,20 @@ where
             };
             used -= gone.map_or(0, |r| size_of(&r) + 1);
         }
-        // one row still too big: shorten its message, then drop its fields
+        // one row still too big: drop its fields first, then shorten its message
         if used > room
             && let Some(row) = rows.first_mut()
         {
             truncated = true;
-            shorten(row, used - room);
+            if let Some(o) = row.as_object_mut()
+                && o.remove("fields").is_some()
+            {
+                o.insert("fields_cut".into(), json!(true));
+            }
             used = size_of(row) + 1;
             if used > room {
-                if let Some(o) = row.as_object_mut() {
-                    o.remove("fields");
-                    o.insert("fields_cut".into(), json!(true));
-                }
+                // room for the "message_cut" flag and the ellipsis too
+                shorten(row, used - room + 24);
                 used = size_of(row) + 1;
             }
             if used > room {
@@ -268,9 +278,12 @@ where
                     "payload_too_large",
                     format!(
                         "max_bytes {max_bytes} cannot hold one log entry; send at least {}",
-                        used + 300
+                        used + skeleton + 16
                     ),
-                    vec![aerr("/max_bytes", format!("at least {}", used + 300))],
+                    vec![aerr(
+                        "/max_bytes",
+                        format!("at least {}", used + skeleton + 16),
+                    )],
                 ));
             }
         }
@@ -287,7 +300,7 @@ where
         });
         if truncated {
             out["truncated"] = json!(true);
-            out["narrow"] = json!({"argument": "filter", "hint": "lower limit, filter by source or level, or raise max_bytes"});
+            out["narrow"] = json!({"argument": "filter", "hint": NARROW_HINT});
         }
         Ok(out)
     }

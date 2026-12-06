@@ -369,7 +369,28 @@ fn one_huge_entry_still_fits_max_bytes() {
         assert_eq!(sc["truncated"], true);
         assert_eq!(sc["entries"].as_array().unwrap().len(), 1);
         assert_eq!(sc["entries"][0]["message_cut"], true);
+        assert_eq!(sc["entries"][0]["fields_cut"], true);
     }
+}
+
+#[test]
+fn a_big_row_loses_its_fields_before_its_message() {
+    let t = t(false);
+    let fields: Vec<(String, String)> = (0..20)
+        .map(|i| (format!("f{i}"), "v".repeat(400)))
+        .collect();
+    let fr: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    t.bus
+        .log("usb", Level::Warn, "short message kept whole", &fr);
+    let (sc, err, text) = t.call("find", json!({"view": "logs", "max_bytes": 1500}));
+    assert!(!err, "{text}");
+    let row = &sc["entries"][0];
+    assert_eq!(row["fields_cut"], true);
+    assert_eq!(row["message"], "short message kept whole");
+    assert!(row.get("message_cut").is_none());
 }
 
 #[test]

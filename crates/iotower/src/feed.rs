@@ -177,6 +177,9 @@ pub struct Feed {
 
 const RETIRED: &str = "iotower.retired";
 
+/// Text is cut to this many times its kept size before it is redacted.
+const PRE_CUT: usize = 4;
+
 /// Approximate bytes an entry holds.
 fn esize(e: &Entry) -> usize {
     96 + e.message.len()
@@ -317,7 +320,7 @@ impl Feed {
                     .saturating_mul(rate);
                 k.as_str() != OVERFLOW
                     && now.saturating_sub(st.stats.last_ms.max(st.refilled_ms)) >= idle
-                    && st.notice.is_none()
+                    // a full bucket closes any rate-limit notice
                     && st.tokens.saturating_add(refill) >= full
             })
             .map(|(k, _)| k.clone())
@@ -371,14 +374,20 @@ impl Feed {
 
     /// Masks secrets and bounds sizes.
     fn sanitize(&self, mut r: Record) -> Record {
-        let mut msg = clean_text(&redact_message(&r.message));
+        // bound the work first: redaction runs on at most a few times the
+        // kept size, then the result is cut to size
+        let mut raw = std::mem::take(&mut r.message);
+        cut(&mut raw, PRE_CUT * self.cfg.max_message_bytes);
+        let mut msg = clean_text(&redact_message(&raw));
         cut(&mut msg, self.cfg.max_message_bytes);
         r.message = msg;
         let mut fields = BTreeMap::new();
-        for (k, v) in std::mem::take(&mut r.fields) {
+        for (mut k, mut v) in std::mem::take(&mut r.fields) {
             if fields.len() >= self.cfg.max_fields {
                 break;
             }
+            cut(&mut k, 4096);
+            cut(&mut v, PRE_CUT * self.cfg.max_field_bytes);
             let secret = is_secret_key(&k);
             let mut k = clean_text(&k);
             cut(&mut k, 64);
@@ -1240,5 +1249,39 @@ mod tests {
         };
         let e = f.get(seq).unwrap();
         assert!(e.fields.values().all(|v| v == MASK), "{:?}", e.fields);
+    }
+    #[test]
+    fn a_source_with_a_drop_notice_retires_once_its_bucket_refills() {
+        let mut f = Feed::new(Config {
+            max_sources: 1,
+            idle_ms: 1000,
+            burst: 1,
+            rate_per_sec: 1,
+            ..Config::default()
+        });
+        f.ingest(rec("a", Level::Info, "x"), 0);
+        assert!(matches!(
+            f.ingest(rec("a", Level::Info, "y"), 0),
+            Outcome::Dropped { .. }
+        ));
+        f.ingest(rec("b", Level::Info, "z"), 10_000);
+        let names: Vec<String> = f.summary().sources.into_iter().map(|s| s.source).collect();
+        assert!(names.contains(&"b".to_string()), "{names:?}");
+        assert!(!names.contains(&"a".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn huge_text_is_cut_before_it_is_redacted() {
+        let mut f = Feed::new(Config {
+            max_message_bytes: 100,
+            ..Config::default()
+        });
+        let big = format!("password={} {}", "S".repeat(50), "x".repeat(1_000_000));
+        let Outcome::Added { seq } = f.ingest(rec("mcp", Level::Info, &big), 0) else {
+            panic!()
+        };
+        let e = f.get(seq).unwrap();
+        assert!(e.message.len() <= 100);
+        assert!(!e.message.contains("SSSS"), "{}", e.message);
     }
 }
