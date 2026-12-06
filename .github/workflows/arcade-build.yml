@@ -96,7 +96,8 @@ jobs:
           name="flynnos-aarch64-linux-$SHORT"
           mkdir -p dist "stage/$name"
           cp "$out/flynnosd" "$out/flynnos-mcp" "stage/$name/"
-          echo "$SHORT" > "stage/$name/VERSION"
+          # "<shortsha> <commit time>": the updater refuses to go back in time.
+          echo "$SHORT $(git log -1 --format=%ct)" > "stage/$name/VERSION"
           tar -C stage -czf "dist/$name.tar.gz" "$name"
           ls -l dist
 
@@ -168,22 +169,21 @@ jobs:
           SHORT: ${{ needs.build.outputs.shortsha }}
         run: |
           tag=arcade-latest
-          # Moving the tag needs the ref API (the release API alone keeps the old commit).
-          if gh api "repos/$REPO/git/ref/tags/$tag" > /dev/null 2>&1; then
-            gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true > /dev/null
-          else
-            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$SHA" > /dev/null
-          fi
           notes="Rolling ARCADE build of commit $SHA. Replaced on every push to main. Install with scripts/arcade-update.sh."
-          if gh release view "$tag" --repo "$REPO" > /dev/null 2>&1; then
-            gh release edit "$tag" --repo "$REPO" --prerelease --latest=false \
-              --title "ARCADE latest ($SHORT)" --notes "$notes"
-          else
+          # Order matters: the new files go up first, so the release never sits
+          # empty; stale files go next; the tag and title move last.
+          if ! gh release view "$tag" --repo "$REPO" > /dev/null 2>&1; then
+            # First run: the tag must exist before the release is created.
+            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$SHA" > /dev/null
             gh release create "$tag" --repo "$REPO" --verify-tag --prerelease \
               --title "ARCADE latest ($SHORT)" --notes "$notes"
           fi
-          # The per-commit tarball name is kept; the previous one is removed so the
-          # release always holds one tarball, SHA256SUMS and nothing stale.
-          gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name' \
-            | while read -r a; do gh release delete-asset "$tag" "$a" --repo "$REPO" --yes; done
           gh release upload "$tag" dist/*.tar.gz dist/SHA256SUMS --repo "$REPO" --clobber
+          keep=$(cd dist && ls)
+          gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name' \
+            | while read -r a; do
+                printf '%s\n' "$keep" | grep -qxF -- "$a" || gh release delete-asset "$tag" "$a" --repo "$REPO" --yes
+              done
+          gh api -X PATCH "repos/$REPO/git/refs/tags/$tag" -f sha="$SHA" -F force=true > /dev/null
+          gh release edit "$tag" --repo "$REPO" --prerelease --latest=false \
+            --title "ARCADE latest ($SHORT)" --notes "$notes"

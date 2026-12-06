@@ -2,27 +2,37 @@
 # Update flynnosd and flynnos-mcp on ARCADE from the rolling `arcade-latest` release.
 #
 # Run as the normal user (flynn); it uses sudo only to install and restart.
-# Needs: curl, sha256sum, tar, sudo, systemd. `gh` is optional (see below).
+# Needs: curl, sha256sum, tar, sudo, systemd, and gh (see "Trust").
 #
 # What it does:
 #   1. downloads SHA256SUMS and the tarball it names from the arcade-latest release
-#   2. verifies the checksum
-#   3. verifies the build provenance attestation if `gh attestation verify` exists
-#   4. keeps the current binaries as <name>.prev, installs the new ones atomically
-#      (copy to a temp name in the same directory, then mv)
-#   5. restarts flynnosd and checks `flynnosd status`; if that fails, puts the
-#      .prev binaries back, restarts again, and exits 1
+#   2. verifies the checksum and the build attestation (signed by this repo's
+#      arcade-build.yml workflow, on refs/heads/main)
+#   3. checks the tarball (only regular files, no absolute or .. paths, expected
+#      top directory), runs the new flynnosd (and checks the machine is aarch64)
+#      before touching BIN_DIR, and refuses a downgrade unless FORCE=1
+#   4. copies the working binaries to <name>.prev, installs the new ones atomically
+#      (temp name in BIN_DIR, then mv)
+#   5. restarts flynnosd and checks systemctl is-active, `flynnosd status`, the
+#      version the daemon reports, and that the running process is the new file;
+#      on any failure puts the .prev binaries back, restarts, and exits 1
 #   6. prints the version now running
 #
-# Trust: without `gh`, the checksum file comes from the same release as the tarball,
-# so it catches a bad download but NOT a tampered release. The attestation is the
-# real check (it ties the files to this repo's workflow run). Install `gh` on
-# ARCADE and the check turns on by itself; set REQUIRE_ATTESTATION=1 to refuse to
-# install without it.
+# Trust: the checksum file comes from the same release as the tarball, so on its
+# own it catches a bad download but NOT a tampered release. The attestation is the
+# real check, so it is required: without `gh` the script refuses to install.
+# Set REQUIRE_ATTESTATION=0 only to knowingly accept a checksum-only update.
+# `gh attestation verify` needs a GitHub token even though the repo is public:
+# run `gh auth login`, or export GH_TOKEN (a token with no scopes is enough).
+#
+# flynnos-mcp is started by clients (one process per session), so a running
+# session keeps using the old binary until it is restarted.
 #
 # Environment (all optional):
 #   REPO=PlotNode-Field-Robotics/flynnos   TAG=arcade-latest
-#   BIN_DIR=/usr/local/bin   SERVICE=flynnosd   REQUIRE_ATTESTATION=0
+#   BIN_DIR=/usr/local/bin   SERVICE=flynnosd
+#   STATE_DIR=/usr/local/share/flynnos      (remembers the installed build time)
+#   REQUIRE_ATTESTATION=1   FORCE=0 (allow a downgrade or a reinstall)
 #   STATUS_TRIES=10   (one try per 2 seconds; the daemon needs a moment to come up)
 set -euo pipefail
 
@@ -30,91 +40,148 @@ REPO=${REPO:-PlotNode-Field-Robotics/flynnos}
 TAG=${TAG:-arcade-latest}
 BIN_DIR=${BIN_DIR:-/usr/local/bin}
 SERVICE=${SERVICE:-flynnosd}
-REQUIRE_ATTESTATION=${REQUIRE_ATTESTATION:-0}
+STATE_DIR=${STATE_DIR:-/usr/local/share/flynnos}
+REQUIRE_ATTESTATION=${REQUIRE_ATTESTATION:-1}
+FORCE=${FORCE:-0}
 STATUS_TRIES=${STATUS_TRIES:-10}
 BINS="flynnosd flynnos-mcp"
 BASE="https://github.com/$REPO/releases/download/$TAG"
+SIGNER_WORKFLOW="$REPO/.github/workflows/arcade-build.yml"
 
 say() { printf '%s\n' "$*"; }
-die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+err() { printf '%s\n' "$*" >&2; }
+die() { err "error: $*"; exit 1; }
 
 [ "$(id -u)" -ne 0 ] || die "run as your normal user (flynn), not root; sudo is used where needed"
-for c in curl sha256sum tar sudo; do command -v "$c" > /dev/null || die "$c is required"; done
+for c in curl sha256sum tar sudo systemctl; do command -v "$c" > /dev/null || die "$c is required"; done
+[ "$(uname -m)" = aarch64 ] || die "this build is for aarch64, this machine is $(uname -m)"
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+  rm -rf "$work"
+  for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new" 2> /dev/null || true; done
+}
+trap cleanup EXIT
+cleanup_leftovers() { for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new"; done; }
+cleanup_leftovers # from an earlier interrupted run
+
+fetch() { curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o "$1" "$2"; }
 
 say "Downloading $TAG from $REPO"
-curl --proto '=https' --tlsv1.2 -fsSL -o "$work/SHA256SUMS" "$BASE/SHA256SUMS"
+fetch "$work/SHA256SUMS" "$BASE/SHA256SUMS"
 tarball=$(awk 'NF==2 && $2 ~ /^flynnos-aarch64-linux-[0-9a-f]+\.tar\.gz$/ {print $2}' "$work/SHA256SUMS")
 [ "$(printf '%s\n' "$tarball" | grep -c .)" -eq 1 ] || die "SHA256SUMS must name exactly one tarball"
-curl --proto '=https' --tlsv1.2 -fsSL -o "$work/$tarball" "$BASE/$tarball"
+[ "$(grep -c . "$work/SHA256SUMS")" -eq 1 ] || die "SHA256SUMS must hold exactly one line"
+fetch "$work/$tarball" "$BASE/$tarball"
+topdir=${tarball%.tar.gz}
 
 say "Verifying checksum"
 (cd "$work" && sha256sum -c SHA256SUMS)
 
 if command -v gh > /dev/null && gh attestation verify --help > /dev/null 2>&1; then
   say "Verifying attestation"
-  gh attestation verify "$work/$tarball" --repo "$REPO" > /dev/null \
-    || die "attestation check failed for $tarball"
-  gh attestation verify "$work/SHA256SUMS" --repo "$REPO" > /dev/null \
-    || die "attestation check failed for SHA256SUMS"
+  for f in "$tarball" SHA256SUMS; do
+    gh attestation verify "$work/$f" --repo "$REPO" \
+      --signer-workflow "$SIGNER_WORKFLOW" --source-ref refs/heads/main > /dev/null \
+      || die "attestation check failed for $f (gh needs a login or GH_TOKEN)"
+  done
 elif [ "$REQUIRE_ATTESTATION" = 1 ]; then
-  die "gh is not installed and REQUIRE_ATTESTATION=1"
+  die "gh is not installed, so the attestation cannot be checked (install gh, or set REQUIRE_ATTESTATION=0 to accept the checksum alone)"
 else
-  say "warning: gh not found, so only the checksum was checked (it comes from the same release)."
-  say "         Install gh on ARCADE to verify the build attestation."
+  err "warning: gh not found, so only the checksum was checked (it comes from the same release)."
 fi
 
-# Unpack into a fresh directory; only the two expected files are used.
+# Check the archive before unpacking it.
+listing=$(tar -tzf "$work/$tarball") || die "cannot read the tarball"
+while IFS= read -r p; do
+  case "$p" in
+    /* | .. | ../* | */.. | */../*) die "unsafe path in the tarball: $p" ;;
+  esac
+  case "$p" in
+    "$topdir" | "$topdir"/*) ;;
+    *) die "unexpected path in the tarball (not under $topdir/): $p" ;;
+  esac
+done <<< "$listing"
+kinds=$(tar -tvzf "$work/$tarball" | cut -c1 | sort -u | tr -d '\n')
+case "$kinds" in *[!-d]*) die "the tarball holds something other than files and directories" ;; esac
 mkdir "$work/x"
-tar -xzf "$work/$tarball" -C "$work/x"
-src=$(find "$work/x" -mindepth 1 -maxdepth 1 -type d | head -1)
-[ -n "$src" ] || die "unexpected tarball layout"
-for b in $BINS; do [ -x "$src/$b" ] || die "$b missing from the tarball"; done
-new_version=$("$src/flynnosd" version 2>&1 | head -1 || true)
-
-# Put the new files next to their final names, so the final mv is atomic.
-for b in $BINS; do
-  sudo install -m 0755 "$src/$b" "$BIN_DIR/.$b.new"
+tar -xzf "$work/$tarball" -C "$work/x" --no-same-owner
+src="$work/x/$topdir"
+[ -d "$src" ] && [ ! -L "$src" ] || die "unexpected tarball layout"
+for b in $BINS VERSION; do
+  [ -f "$src/$b" ] && [ ! -L "$src/$b" ] || die "$b is missing or not a regular file in the tarball"
 done
+chmod 0755 "$src/flynnosd" "$src/flynnos-mcp"
 
-had_prev=0
-for b in $BINS; do
-  if [ -e "$BIN_DIR/$b" ]; then
-    sudo cp -p "$BIN_DIR/$b" "$BIN_DIR/$b.prev"
-    had_prev=1
-  fi
-done
-for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
+# Run the new binary before touching BIN_DIR.
+new_out=$("$src/flynnosd" version) || die "the new flynnosd does not run on this machine"
+new_ver=${new_out#flynnosd }
+[ -n "$new_ver" ] && [ "$new_ver" != "$new_out" ] || die "unexpected output from the new flynnosd: $new_out"
+read -r new_sha new_epoch < "$src/VERSION" || true
+case "$new_epoch" in '' | *[!0-9]*) die "bad VERSION file in the tarball" ;; esac
 
-status_ok() {
+old_epoch=0
+old_sha=none
+if [ -r "$STATE_DIR/arcade-build" ]; then read -r old_sha old_epoch < "$STATE_DIR/arcade-build" || true; fi
+case "$old_epoch" in '' | *[!0-9]*) old_epoch=0 ;; esac
+if [ "$FORCE" != 1 ]; then
+  [ "$new_sha" != "$old_sha" ] || { say "Already up to date ($new_sha, flynnosd $new_ver). FORCE=1 reinstalls."; exit 0; }
+  [ "$new_epoch" -ge "$old_epoch" ] || die "refusing a downgrade (installed build $old_sha is newer than $new_sha); FORCE=1 overrides"
+fi
+
+check_up() { # one pass: is the service healthy and running the new files?
+  sudo systemctl is-active --quiet "$SERVICE" || return 1
+  out=$("$BIN_DIR/flynnosd" status 2> /dev/null) || return 1
+  case "$out" in
+    *"health:   disabled"*) ;; # no version in this output; the process check below still runs
+    *) case "$out" in *"\"version\":\"$new_ver\""*) ;; *) return 1 ;; esac ;;
+  esac
+  pid=$(systemctl show -p MainPID --value "$SERVICE")
+  [ -n "$pid" ] && [ "$pid" != 0 ] || return 1
+  [ "$(sudo sha256sum "/proc/$pid/exe" | cut -d' ' -f1)" = "$(sha256sum "$src/flynnosd" | cut -d' ' -f1)" ]
+}
+wait_for() { # $1 = a command that succeeds when the service is right
   i=0
   while [ "$i" -lt "$STATUS_TRIES" ]; do
-    if "$BIN_DIR/flynnosd" status > /dev/null 2>&1; then return 0; fi
+    "$@" && return 0
     i=$((i + 1)); sleep 2
   done
   return 1
 }
+plain_ok() { sudo systemctl is-active --quiet "$SERVICE" && "$BIN_DIR/flynnosd" status > /dev/null 2>&1; }
+
+# Keep .prev only from an install that works right now (both files together).
+have_current=1
+for b in $BINS; do [ -f "$BIN_DIR/$b" ] || have_current=0; done
+if [ "$have_current" = 1 ] && plain_ok; then
+  for b in $BINS; do sudo cp -p "$BIN_DIR/$b" "$BIN_DIR/.$b.new"; done
+  for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b.prev"; done
+elif [ "$have_current" = 1 ]; then
+  err "note: the current install is not healthy, so $BIN_DIR/*.prev is left as it was"
+fi
+
+for b in $BINS; do sudo install -m 0755 "$src/$b" "$BIN_DIR/.$b.new"; done
+for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
 
 say "Restarting $SERVICE"
-sudo systemctl restart "$SERVICE" || true
-if status_ok; then
-  say "OK: $SERVICE is up"
+if sudo systemctl restart "$SERVICE" && wait_for check_up; then
+  say "OK: $SERVICE is up and running the new binary"
 else
-  say "flynnosd status failed after the update" >&2
-  if [ "$had_prev" = 1 ]; then
-    say "Rolling back to the previous binaries" >&2
-    for b in $BINS; do
-      [ -e "$BIN_DIR/$b.prev" ] && sudo cp -p "$BIN_DIR/$b.prev" "$BIN_DIR/.$b.new" && sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"
-    done
-    sudo systemctl restart "$SERVICE" || true
-    if status_ok; then say "Rolled back; previous version is running" >&2
-    else say "Rollback also failed; check: sudo journalctl -u $SERVICE" >&2; fi
+  err "the update did not come up cleanly"
+  rollback_ok=0
+  if [ -f "$BIN_DIR/flynnosd.prev" ] && [ -f "$BIN_DIR/flynnos-mcp.prev" ]; then
+    err "Rolling back to the previous binaries"
+    for b in $BINS; do sudo cp -p "$BIN_DIR/$b.prev" "$BIN_DIR/.$b.new"; done
+    for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
+    if sudo systemctl restart "$SERVICE" && wait_for plain_ok; then rollback_ok=1; fi
+    if [ "$rollback_ok" = 1 ]; then err "Rolled back; the previous version is running"
+    else err "Rollback also failed; check: sudo journalctl -u $SERVICE"; fi
   else
-    say "No previous binaries to roll back to" >&2
+    err "No previous binaries to roll back to; check: sudo journalctl -u $SERVICE"
   fi
   exit 1
 fi
 
-say "Running now: $("$BIN_DIR/flynnosd" version 2>&1 | head -1) (tarball $tarball, built from $new_version)"
+sudo mkdir -p "$STATE_DIR"
+printf '%s %s\n' "$new_sha" "$new_epoch" | sudo tee "$STATE_DIR/arcade-build" > /dev/null
+say "Running now: $("$BIN_DIR/flynnosd" version) (build $new_sha). flynnos-mcp sessions already open keep the old binary until restarted."

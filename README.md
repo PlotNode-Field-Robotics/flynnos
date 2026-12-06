@@ -62,7 +62,12 @@ PlotNode-Field-Robotics/flynnos`).
 Every push to `main` also builds the ARCADE binaries (`flynnosd`, `flynnos-mcp`, linux arm64,
 glibc 2.36 floor) on a free arm64 runner and publishes them to the rolling prerelease
 `arcade-latest`. On ARCADE, `scripts/arcade-update.sh` installs them, restarts
-`flynnosd`, and rolls back if `flynnosd status` fails.
+`flynnosd`, and rolls back if the daemon does not come up on the new binary. It
+checks the build attestation (signed by `arcade-build.yml` on `main`) and refuses to
+install without it, so ARCADE needs `gh` (`sudo apt install gh` on Raspberry Pi OS
+trixie). `gh attestation verify` needs a GitHub token even for this public repo: run
+`gh auth login` once, or export `GH_TOKEN` (no scopes needed). Open `flynnos-mcp`
+sessions keep the old binary until they restart.
 
 ### Time zone
 
