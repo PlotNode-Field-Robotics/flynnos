@@ -59,6 +59,11 @@ binaries for macOS arm64/x86_64 and Linux arm64/x86_64 with `SHA256SUMS` and a
 build provenance attestation (`gh attestation verify <file> --repo
 PlotNode-Field-Robotics/flynnos`).
 
+Every push to `main` also builds the ARCADE binaries (`flynnosd`, `flynnos-mcp`, linux arm64,
+glibc 2.36 floor) on a free arm64 runner and publishes them to the rolling prerelease
+`arcade-latest`. On ARCADE, `scripts/arcade-update.sh` installs them, restarts
+`flynnosd`, and rolls back if `flynnosd status` fails.
+
 ### Time zone
 
 Times shown to people use one home zone (decision F-013), set with `time_zone` in
