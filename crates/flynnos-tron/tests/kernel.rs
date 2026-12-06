@@ -442,6 +442,28 @@ fn registration_refuses_clashing_ops_and_rules() {
 }
 
 #[test]
+fn another_principal_cannot_cancel_a_plan() {
+    // #133: a foreign apply is NotFound and leaves the plan for its owner
+    let t = boot(MemStore::new());
+    seed(&t);
+    let ops =
+        json!([{"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"title": "b"}}]);
+    let a1 = Principal::cli("x", "s1");
+    let p = t.plan(&a1, &ops, None).unwrap();
+    for other in [
+        Principal::cli("x", "s2"),
+        Principal::cli("y", "s1"),
+        Principal::web("x", "s1"),
+    ] {
+        assert!(matches!(
+            t.apply(&other, p.n, "k-other"),
+            Err(flynnos_tron::ApplyErr::NotFound)
+        ));
+    }
+    applied(t.apply(&a1, p.n, "k-owner").unwrap());
+}
+
+#[test]
 fn a_plan_is_bound_to_its_whole_principal_and_ids_are_not_sequential() {
     let t = boot(MemStore::new());
     seed(&t);
