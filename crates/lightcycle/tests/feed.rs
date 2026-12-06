@@ -475,3 +475,23 @@ fn a_long_lived_turn_whose_first_seq_was_forgotten_is_partial() {
     let fresh = go("fresh");
     assert!(!f.timeline(fresh).partial);
 }
+
+#[test]
+fn tail_returns_only_the_newest_in_order() {
+    let (f, _) = manual(FeedConfig::default());
+    for _ in 0..5 {
+        start(&f, "s", "items", "find").finished(String::new(), 0, false);
+    }
+    let all = f.snapshot();
+    let t = f.tail(3);
+    assert_eq!(t.len(), 3);
+    assert_eq!(
+        t.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        all[all.len() - 3..]
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(f.tail(0).len(), 0);
+    assert_eq!(f.tail(1000).len(), all.len());
+}
