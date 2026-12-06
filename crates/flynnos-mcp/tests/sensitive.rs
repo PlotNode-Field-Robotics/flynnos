@@ -186,7 +186,9 @@ fn a_conflict_replan_masks_sensitive_values_in_the_json_and_the_text_mirror() {
         "apply",
         json!({"plan_id": p["plan_id"], "idempotency_key": "key-sens-1001"}),
     );
-    // two writers plan against v:1; the first changes a different field
+    // two writers plan against v:1; the first changes a different field:
+    // the second is planned again under the lock and applies (F-021 #3),
+    // and nothing in its result echoes the secret
     let (pa, _, _) = call(
         &c,
         "plan",
@@ -208,6 +210,21 @@ fn a_conflict_replan_masks_sensitive_values_in_the_json_and_the_text_mirror() {
         "apply",
         json!({"plan_id": pb["plan_id"], "idempotency_key": "key-sens-1003"}),
     );
+    assert!(!err, "{text}");
+    assert_eq!(
+        sc["data"]["replanned"][0]["others_changed"],
+        json!(["name"])
+    );
+    assert!(
+        !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
+        "{text}"
+    );
+    // a version the item never had is still a conflict, with a safe re-plan
+    let (sc, err, text) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:9","set":{"serial":"SECRET-7"}}]}),
+    );
     assert!(err);
     assert_eq!(sc["mws"]["code"], "conflict");
     let replan = &sc["error"]["replan"];
@@ -215,11 +232,38 @@ fn a_conflict_replan_masks_sensitive_values_in_the_json_and_the_text_mirror() {
         replan["tool"], "plan",
         "a safe re-plan is still offered: {sc}"
     );
-    assert_eq!(replan["arguments"]["ops"][0]["expected_version"], "v:2");
+    assert_eq!(replan["arguments"]["ops"][0]["expected_version"], "v:3");
     assert_eq!(
         replan["arguments"]["ops"][0]["set"]["serial"],
         "<sensitive>"
     );
+    assert!(
+        !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
+        "{text}"
+    );
+    // a real overlap names the field, its value masked
+    let (pa, _, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:3","set":{"serial":"SECRET-5"}}]}),
+    );
+    let (pb, _, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:3","set":{"serial":"SECRET-6"}}]}),
+    );
+    call(
+        &c,
+        "apply",
+        json!({"plan_id": pa["plan_id"], "idempotency_key": "key-sens-1004"}),
+    );
+    let (sc, err, text) = call(
+        &c,
+        "apply",
+        json!({"plan_id": pb["plan_id"], "idempotency_key": "key-sens-1005"}),
+    );
+    assert!(err);
+    assert_eq!(sc["error"]["conflicts"][0]["overlap"][0]["field"], "serial");
     assert!(
         !sc.to_string().contains("SECRET") && !text.contains("SECRET"),
         "{text}"
@@ -259,27 +303,13 @@ fn seed(c: &Core<MemStore>) {
     );
 }
 
-/// b plans `ops` against v:1 and loses to a rename of the same item.
+/// b plans `ops`, which name a version the item never had (v:9): a
+/// conflict at plan time. (A stale version whose fields nobody touched is
+/// planned again, not refused, F-021 #3.)
 fn lose_to_rename(c: &Core<MemStore>, ops: Value) -> (Value, String) {
-    let (pa, _, _) = call(
-        c,
-        "plan",
-        json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:1","set":{"name":"gen2"}}]}),
-    );
-    let (pb, err, text) = call(c, "plan", json!({"ops": ops}));
-    assert!(!err, "{text}");
-    let (_, err, _) = call(
-        c,
-        "apply",
-        json!({"plan_id": pa["plan_id"], "idempotency_key": "key-sens-3002"}),
-    );
-    assert!(!err);
-    let (sc, err, text) = call(
-        c,
-        "apply",
-        json!({"plan_id": pb["plan_id"], "idempotency_key": "key-sens-3003"}),
-    );
-    assert!(err);
+    let (sc, err, text) = call(c, "plan", json!({"ops": ops}));
+    assert!(err, "{text}");
+    assert_eq!(sc["error"]["code"], "conflict", "{sc}");
     (sc, text)
 }
 
@@ -290,7 +320,7 @@ fn a_for_each_template_in_a_conflict_replan_is_masked_and_listed() {
     let (sc, text) = lose_to_rename(
         &c,
         json!([
-            {"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"SECRET-9"}},
+            {"op":"update","id":"AS-1","expected_version":"v:9","set":{"serial":"SECRET-9"}},
             {"op":"for_each","values":["a"],"template":{"op":"create","kind":"asset","fields":{"name":"n-{value}","serial":"SECRET-T"}}}
         ]),
     );
@@ -317,7 +347,7 @@ fn a_template_that_builds_a_sensitive_value_from_the_values_gets_no_replan() {
     let (sc, text) = lose_to_rename(
         &c,
         json!([
-            {"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"SECRET-9"}},
+            {"op":"update","id":"AS-1","expected_version":"v:9","set":{"serial":"SECRET-9"}},
             {"op":"for_each","values":["VSECRET"],"template":{"op":"create","kind":"asset","fields":{"name":"n","serial":"{value}"}}}
         ]),
     );
@@ -399,7 +429,7 @@ fn a_substitution_inside_a_sensitive_compound_gets_no_replan() {
     let (sc, text) = lose_to_rename(
         &c,
         json!([
-            {"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"SECRET-9"}},
+            {"op":"update","id":"AS-1","expected_version":"v:9","set":{"serial":"SECRET-9"}},
             {"op":"for_each","values":["VSECRET"],"template":{"op":"create","kind":"asset","fields":{"name":"n","keys":[{"text":"{value}","done":false}]}}}
         ]),
     );

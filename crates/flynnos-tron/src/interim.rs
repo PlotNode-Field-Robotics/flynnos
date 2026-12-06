@@ -18,12 +18,12 @@
 
 use crate::Tron;
 use crate::core::{self, Decision, KeyState as Key};
-use crate::principal::Principal;
+use crate::principal::{Principal, Role};
 use flynnos_items::canon::hash_value;
 use flynnos_items::model::JournalRec;
 use flynnos_items::plan::{Planned, Presented, Refused};
 use flynnos_items::schema::Problem;
-use flynnos_items::store::{ClaimGrant, Committed, Failure, ItemReader};
+use flynnos_items::store::{ClaimGrant, Committed, Failure, ItemReader, ReleaseAs};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -380,49 +380,103 @@ where
         Ok(Done::Applied(r))
     }
 
-    /// Give a claim back (without the token only its own agent may).
+    /// Give a claim back. With its token anyone may; without it only the
+    /// owner (a principal TRON verified, never a role named in the request):
+    /// owner beats claims (tickets spec §8.2.2, F-015 #2). An owner release
+    /// moves each item's generation on, so the holder's next write with the
+    /// claim is `stale_generation`, and shows in each item's history with
+    /// the holder and `reason`. A non-owner without the token is refused
+    /// `not_permitted`.
     pub fn release(
         &self,
         who: &Principal,
         claim: u64,
         token: Option<&str>,
+        reason: Option<&str>,
         key: &str,
     ) -> Result<Done<Committed>, Failure> {
         let actor = who.actor();
-        let hash = hash_value(&json!({"op": "release", "claim": claim}));
+        let reason = Self::release_reason(reason)?;
+        let mut req = json!({"op": "release", "claim": claim});
+        if let Some(r) = &reason {
+            // only when given, so the hash of a request without one is as before
+            req["reason"] = json!(r);
+        }
+        let hash = hash_value(&req);
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claim": claim});
+        let blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claim": claim, "role": who.role().as_str()});
+        let how = Self::release_as(who, reason);
         let c = self
             .writer
-            .release(&actor, &self.stamp(who), claim, token, blob)?;
+            .release(&actor, &self.stamp(who), claim, token, &how, blob)?;
         im.bind(&actor.agent, key, &hash, c.no);
         Ok(Done::Applied(c))
     }
 
-    /// Release many claims, one batch, one key: all or nothing.
+    /// Release many claims, one batch, one key: all or nothing. The same
+    /// rules as [`Tron::release`], one `reason` for all.
     pub fn release_many(
         &self,
         who: &Principal,
         list: &[(u64, Option<String>)],
+        reason: Option<&str>,
         key: &str,
     ) -> Result<Done<Committed>, Failure> {
         let actor = who.actor();
+        let reason = Self::release_reason(reason)?;
         let ids: Vec<u64> = list.iter().map(|(c, _)| *c).collect();
         // tokens are secrets: only the claim ids are part of the request hash
-        let hash = hash_value(&json!({"op": "release", "claims": ids}));
+        let mut req = json!({"op": "release", "claims": ids});
+        if let Some(r) = &reason {
+            req["reason"] = json!(r);
+        }
+        let hash = hash_value(&req);
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claims": ids});
+        let blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claims": ids, "role": who.role().as_str()});
+        let how = Self::release_as(who, reason);
         let c = self
             .writer
-            .release_many(&actor, &self.stamp(who), list, blob)?;
+            .release_many(&actor, &self.stamp(who), list, &how, blob)?;
         im.bind(&actor.agent, key, &hash, c.no);
         Ok(Done::Applied(c))
+    }
+
+    /// A release reason, cleaned like an op's (1 to [`MAX_REASON_CHARS`]).
+    fn release_reason(reason: Option<&str>) -> Result<Option<String>, Failure> {
+        match reason.map(clean_reason) {
+            None => Ok(None),
+            Some(t) if !t.trim().is_empty() && t.chars().count() <= MAX_REASON_CHARS => Ok(Some(t)),
+            Some(_) => {
+                let mut f = Failure {
+                    code: "invalid_argument",
+                    message: format!(
+                        "reason must be 1 to {MAX_REASON_CHARS} characters and not blank"
+                    ),
+                    ..Default::default()
+                };
+                f.problems.push(Problem::new(
+                    "/reason",
+                    "invalid_argument",
+                    f.message.clone(),
+                ));
+                Err(f)
+            }
+        }
+    }
+
+    /// Who releases: the owner only when TRON verified the principal as the
+    /// owner; nothing in the request can say so.
+    fn release_as(who: &Principal, reason: Option<String>) -> ReleaseAs {
+        ReleaseAs {
+            owner: who.role() == Role::Owner,
+            reason,
+        }
     }
 
     /// Plan a batch: caps and plugin ops first (§2.4), then the item planner.
@@ -601,6 +655,23 @@ where
                 .unwrap_or("")
                 .to_owned();
             if !self.plugins.is_op(&name) {
+                // the core `answer` is the owner's (tickets spec §8.2: the
+                // owner's words, verbatim); the role is TRON's, never the
+                // request's
+                if name == "answer" && who.role() != Role::Owner {
+                    problems.push(
+                        Problem::new(
+                            format!("{path}/op"),
+                            "not_permitted",
+                            format!(
+                                "op answer is for the owner; this caller is {} on {}",
+                                who.role().as_str(),
+                                who.channel().as_str()
+                            ),
+                        )
+                        .fix("only the owner answers a question; comment on it instead"),
+                    );
+                }
                 out.push(op);
                 continue;
             }

@@ -105,7 +105,28 @@ pub enum Op {
         tags: Vec<String>,
         remove: bool,
     },
+    /// Ask the owner (tickets spec §8.2): create a question that `blocks`
+    /// each `on` ticket, and set each of them that can wait to waiting on
+    /// the owner.
+    Ask {
+        fields: FieldMap,
+        on: Vec<u64>,
+        handle: Option<String>,
+    },
+    /// Answer a question (owner only; TRON checks the role): close it as
+    /// answered and, in the same batch, end the wait of each ticket it
+    /// blocks (tickets spec §8.2.1).
+    Answer {
+        id: u64,
+        expected: u32,
+        answer: Value,
+    },
 }
+
+/// The most tickets one `ask` may be about.
+pub const MAX_ASK_ON: usize = 20;
+/// What a ticket waits on when it waits for the owner.
+pub const WAITING_OWNER: &str = "owner";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ref {
@@ -221,6 +242,62 @@ pub struct Conflict {
     pub changed: Vec<String>,
     /// the fields (pointers) the refused op wanted to change
     pub wanted: Vec<String>,
+    /// the fields both sides touched: `{field, value, by}` each, `value` the
+    /// current one (masked when sensitive), `by` who wrote it last (empty
+    /// when the conflict is not about fields, like a moved read)
+    pub overlap: Vec<Value>,
+}
+
+/// A stale op that was planned again on the current version because the
+/// changes since the caller's version touched none of the fields it wants
+/// (tickets spec §2, F-021 #3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replanned {
+    pub id: u64,
+    /// the version the caller sent
+    pub from: u32,
+    /// the version it was planned on
+    pub to: u32,
+    /// the fields others changed in between (names, like `planned`)
+    pub others_changed: Vec<String>,
+}
+
+impl Replanned {
+    pub fn to_json(&self) -> Value {
+        json!({"id": crate::ids::display(self.id), "from": format!("v:{}", self.from), "to": format!("v:{}", self.to), "others_changed": self.others_changed})
+    }
+}
+
+/// What a pointer from `Event::changed` names, for people: `/fields/planned`
+/// is `planned`, `/parent` is `parent`.
+pub fn field_name(ptr: &str) -> String {
+    ptr.strip_prefix("/fields/")
+        .or_else(|| ptr.strip_prefix('/'))
+        .unwrap_or(ptr)
+        .to_owned()
+}
+
+/// Every part of an item, for an op that wants all of it (a kind change, a
+/// void) and for a change that touched all of it (a kind change since).
+/// Links are not here: they are records of their own and never conflict.
+pub const ALL_FIELDS: &[&str] = &["/kind", "/fields", "/parent", "/closed", "/voided"];
+
+/// What `close` and `reopen` want: open or closed, and the fields a close
+/// decides (`status`, `resolution`, `waiting_on`).
+fn close_wants() -> Vec<String> {
+    [
+        "/closed",
+        "/fields/status",
+        "/fields/resolution",
+        "/fields/waiting_on",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect()
+}
+
+fn all_fields() -> Vec<String> {
+    ALL_FIELDS.iter().map(|s| (*s).to_owned()).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +316,8 @@ pub struct Planned {
     /// a later check (the rules layer) can point at the step that touched an
     /// item (`ops[effect_op[i]].src`).
     pub effect_op: Vec<usize>,
+    /// stale ops planned again on the current version (F-021 #3)
+    pub replanned: Vec<Replanned>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -330,7 +409,7 @@ struct Parser<'a> {
 }
 
 const OP_NAMES: &str =
-    "create, update, move, link, unlink, close, reopen, void, tag, untag, for_each";
+    "create, update, move, link, unlink, close, reopen, void, tag, untag, ask, answer, for_each";
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [
     "update", "move", "unlink", "close", "reopen", "void", "tag", "untag",
@@ -1100,6 +1179,98 @@ impl<'a> Parser<'a> {
                     remove: name == "untag",
                 }
             }
+            "ask" | "answer" if self.schema.questions().is_none() => {
+                self.problems.push(Problem::new(
+                    format!("{path}/op"),
+                    "not_supported",
+                    format!("op {name}: this model has no questions"),
+                ));
+                return None;
+            }
+            "ask" => {
+                let q = self.schema.questions()?;
+                let qk = self.schema.kind(&q.kind).cloned();
+                let mut allowed: Vec<&str> = vec!["op", "as", "on", "fields"];
+                if let Some(k) = &qk {
+                    allowed.extend(k.fields.iter().map(|f| f.name.as_str()));
+                }
+                self.only_keys(o, &allowed, path);
+                // the question's fields: `fields`, and any of them given flat
+                let mut fields = self.fields_of(o.get("fields"), &format!("{path}/fields"));
+                for (k, v) in o {
+                    if !["op", "as", "on", "fields"].contains(&k.as_str())
+                        && allowed.contains(&k.as_str())
+                    {
+                        if fields.contains_key(k) {
+                            self.bad(
+                                &format!("{path}/{k}"),
+                                format!("{k} is given twice (also in fields)"),
+                            );
+                        }
+                        fields.insert(k.clone(), v.clone());
+                    }
+                }
+                if fields.contains_key("status") {
+                    self.bad(
+                        &format!("{path}/status"),
+                        format!("ask sets the question's status itself ({})", q.asked),
+                    );
+                }
+                let mut on = Vec::new();
+                match o.get("on") {
+                    None => {}
+                    Some(Value::Array(a)) if a.len() <= MAX_ASK_ON => {
+                        for (k, x) in a.iter().enumerate() {
+                            let p = format!("{path}/on/{k}");
+                            match x.as_str() {
+                                Some(h) if h.starts_with('$') => self.bad(&p, "ask is about items that exist; a new item can be created waiting instead"),
+                                Some(id) => match parse_id(self.schema, id) {
+                                    Ok(n) if on.contains(&n) => self.bad(&p, format!("{id} is named twice")),
+                                    Ok(n) => on.push(n),
+                                    Err(m) => self.bad(&p, m),
+                                },
+                                None => self.bad(&p, "an item id string"),
+                            }
+                        }
+                    }
+                    Some(_) => self.bad(
+                        &format!("{path}/on"),
+                        format!("on must be a list of up to {MAX_ASK_ON} item ids"),
+                    ),
+                }
+                let handle = match o.get("as") {
+                    None => None,
+                    Some(Value::String(h)) if valid_handle(h) => Some(h.clone()),
+                    Some(_) => {
+                        self.bad(&format!("{path}/as"), "as must be a handle like \"$q\"");
+                        None
+                    }
+                };
+                Op::Ask { fields, on, handle }
+            }
+            "answer" => {
+                self.only_keys(o, &["op", "id", "expected_version", "answer"], path);
+                let id = self.id_of(o, "id", path);
+                let expected = self.expected_of(o, path, true);
+                let answer = match o.get("answer") {
+                    Some(a) => Some(a.clone()),
+                    None => {
+                        self.bad(
+                            &format!("{path}/answer"),
+                            "answer is required (the owner's words, verbatim)",
+                        );
+                        None
+                    }
+                };
+                match (id, expected, answer) {
+                    (Some(id), Some(expected), Some(answer)) => Op::Answer {
+                        id,
+                        expected,
+                        answer,
+                    },
+                    _ => return None,
+                }
+            }
             other => {
                 self.problems.push(
                     Problem::new(
@@ -1299,12 +1470,13 @@ fn parse_ops_scoped(
     }
     let creates = out
         .iter()
-        .filter(|o| matches!(o.op, Op::Create { .. }))
+        .filter(|o| matches!(o.op, Op::Create { .. } | Op::Ask { .. }))
         .count();
     let links: usize = out
         .iter()
         .map(|o| match &o.op {
             Op::Create { links, .. } => links.len(),
+            Op::Ask { on, .. } => on.len(),
             Op::Link { .. } => 1,
             _ => 0,
         })
@@ -1362,6 +1534,8 @@ struct Sim<'a> {
     base_new: Vec<Vec<(String, Tgt)>>,
     /// link records removed so far in this batch
     unlinked: BTreeSet<u64>,
+    /// stale ops planned again on the head
+    replanned: Vec<Replanned>,
 }
 
 /// An item created earlier in the batch (not in the view yet).
@@ -1659,6 +1833,14 @@ impl<'a> Sim<'a> {
         true
     }
 
+    /// Per-field conflicts (tickets spec §2, F-021 #3). A stale
+    /// `expected` is planned again on the current version when nothing
+    /// changed since touches what the op wants (`changed ∩ wanted = ∅`);
+    /// only a real overlap is a `conflict`, with the overlapping fields,
+    /// their current values and who wrote them. A kind change since counts
+    /// as every field; fields compare whole (no merge inside a text). An op
+    /// picked by a `where` is never planned again: its set is only as fresh
+    /// as its versions.
     fn conflict(&mut self, id: u64, expected: u32, path: &str, wanted: Vec<String>) -> bool {
         let Some(it) = self.view.items.get(&id) else {
             return true;
@@ -1668,18 +1850,24 @@ impl<'a> Sim<'a> {
         }
         let newer: Vec<_> = it.history.iter().filter(|h| h.version > expected).collect();
         let mut changed: Vec<String> = newer.iter().flat_map(|h| h.ev.changed()).collect();
+        if newer
+            .iter()
+            .any(|h| matches!(h.ev, crate::model::Event::KindChanged { .. }))
+        {
+            changed.extend(all_fields());
+        }
         changed.sort();
         changed.dedup();
-        // Merge-safe rule: a stale version is not a conflict when every
-        // change since it commutes (tags, links) and none touched a pointer
-        // this op wants. The plan then relies on the version the caller
-        // saw, so a later such change does not disturb the apply either.
-        if !self.strict
-            && !newer.is_empty()
-            && newer.iter().all(|h| h.ev.merge_safe())
-            && !overlaps(&changed, &wanted)
-        {
-            self.reads.insert(id, expected);
+        // a version from the future, or one we cannot see the changes since
+        let readable = expected < it.version && !newer.is_empty();
+        if !self.strict && readable && !overlaps(&changed, &wanted) {
+            self.reads.insert(id, it.version);
+            self.replanned.push(Replanned {
+                id,
+                from: expected,
+                to: it.version,
+                others_changed: changed.iter().map(|c| field_name(c)).collect(),
+            });
             return true;
         }
         let last = newer.last().map(|h| &h.meta).unwrap_or(&it.updated);
@@ -1687,16 +1875,32 @@ impl<'a> Sim<'a> {
             "agent": last.agent, "session": last.session, "t": last.t, "receipt": format!("rc-{}", last.rc),
             "versions": format!("v:{}..v:{}", expected + 1, it.version)
         });
-        self.r.problems.push(
-            Problem::new(
-                format!("{path}/expected_version"),
-                "conflict",
-                format!(
-                    "{} is at v:{} but you sent v:{expected}; it changed since you read it (by {}); nothing was written",
-                    self.id_s(id), it.version, last.agent
-                ),
+        let overlap = self.overlap_of(it, &newer, &changed, &wanted);
+        let both: Vec<String> = overlap
+            .iter()
+            .filter_map(|o| o["field"].as_str().map(str::to_owned))
+            .collect();
+        let msg = if both.is_empty() || self.strict {
+            format!(
+                "{} is at v:{} but you sent v:{expected}; it changed since you read it (by {}); nothing was written",
+                self.id_s(id),
+                it.version,
+                last.agent
             )
-            .fix(format!("the current state is in conflicts[]; read {} again before writing", self.id_s(id))),
+        } else {
+            format!(
+                "{} is at v:{} but you sent v:{expected}; {} changed {} since, which this op also changes; nothing was written",
+                self.id_s(id),
+                it.version,
+                last.agent,
+                both.join(", ")
+            )
+        };
+        self.r.problems.push(
+            Problem::new(format!("{path}/expected_version"), "conflict", msg).fix(format!(
+                "the current state is in conflicts[]; read {} again before writing",
+                self.id_s(id)
+            )),
         );
         self.r.conflicts.push(Conflict {
             id,
@@ -1706,9 +1910,62 @@ impl<'a> Sim<'a> {
             changed_by,
             changed,
             wanted,
+            overlap,
         });
         self.r.lead = Some("conflict");
         false
+    }
+
+    /// The fields both the changes since `newer` and the op touch, each with
+    /// its current value (masked when sensitive) and its last writer.
+    fn overlap_of(
+        &self,
+        it: &ItemState,
+        newer: &[&crate::model::HistEntry],
+        changed: &[String],
+        wanted: &[String],
+    ) -> Vec<Value> {
+        let kind = self.schema.kind(&it.kind);
+        let mut out = Vec::new();
+        for c in changed {
+            if !overlaps(std::slice::from_ref(c), wanted) {
+                continue;
+            }
+            let name = field_name(c);
+            let value = match c.strip_prefix("/fields/") {
+                Some(f) => {
+                    let hide = kind
+                        .and_then(|k| k.field(f))
+                        .is_some_and(|fs| crate::schema::is_sensitive(&fs.ty));
+                    match it.fields.get(f) {
+                        Some(_) if hide => json!(crate::schema::MASK),
+                        Some(v) => v.clone(),
+                        None => Value::Null,
+                    }
+                }
+                None => match c.as_str() {
+                    "/kind" => json!(it.kind),
+                    "/parent" => it
+                        .parent
+                        .map_or(Value::Null, |p| json!(crate::ids::display(p))),
+                    "/closed" => json!(it.closed.is_some()),
+                    "/voided" => json!(it.voided),
+                    _ => Value::Null,
+                },
+            };
+            let by = newer
+                .iter()
+                .rev()
+                .find(|h| {
+                    let ch = h.ev.changed();
+                    ch.contains(c)
+                        || matches!(h.ev, crate::model::Event::KindChanged { .. })
+                })
+                .map(|h| json!({"agent": h.meta.agent, "session": h.meta.session, "receipt": format!("rc-{}", h.meta.rc), "v": format!("v:{}", h.version)}))
+                .unwrap_or(Value::Null);
+            out.push(json!({"field": name, "value": value, "by": by}));
+        }
+        out
     }
 
     /// Guard for an op that takes no version: exists, writable, nothing read.
@@ -1823,6 +2080,12 @@ impl<'a> Sim<'a> {
                     tags,
                     remove,
                 } => self.tag(i, path, *id, *expected, tags, *remove),
+                Op::Ask { fields, on, handle } => self.ask(i, path, fields, on, handle),
+                Op::Answer {
+                    id,
+                    expected,
+                    answer,
+                } => self.answer(i, path, *id, *expected, answer),
             }
             self.effect_op.resize(self.effects.len(), i);
         }
@@ -2016,8 +2279,8 @@ impl<'a> Sim<'a> {
             .map(|k| format!("/fields/{k}"))
             .collect();
         if kind_val.is_some() {
-            wanted.push("/kind".into());
-            wanted.push("/fields".into());
+            // setting kind wants every field
+            wanted.extend(all_fields());
         }
         if !self.target(id, expected, path, wanted, false) {
             return;
@@ -2354,7 +2617,7 @@ impl<'a> Sim<'a> {
 
     fn void(&mut self, i: usize, path: &str, id: u64, expected: u32) {
         self.add_count("void");
-        if !self.target(id, expected, path, vec!["/voided".into()], true) {
+        if !self.target(id, expected, path, all_fields(), true) {
             return;
         }
         let open_children: Vec<String> = self
@@ -2969,7 +3232,7 @@ impl<'a> Sim<'a> {
 
     fn close(&mut self, i: usize, path: &str, id: u64, expected: u32, resolution: &Option<String>) {
         self.add_count("close");
-        if !self.target(id, expected, path, vec!["/closed".into()], false) {
+        if !self.target(id, expected, path, close_wants(), false) {
             return;
         }
         let open_children: Vec<String> = self
@@ -3037,7 +3300,7 @@ impl<'a> Sim<'a> {
     fn reopen(&mut self, i: usize, path: &str, id: u64, expected: u32) {
         self.add_count("reopen");
         if !self.exists(id, &format!("{path}/id"))
-            || !self.conflict(id, expected, path, vec!["/closed".into()])
+            || !self.conflict(id, expected, path, close_wants())
         {
             return;
         }
@@ -3057,6 +3320,300 @@ impl<'a> Sim<'a> {
         self.effects.push(Effect::Reopen { id });
         self.preview
             .push(json!({"i": i, "op": "reopen", "at": path, "id": self.id_s(id)}));
+    }
+
+    /// `ask` (tickets spec §8.2): a question that `blocks` each `on` ticket;
+    /// each of them that is open and can wait is set to its waiting status
+    /// with `waiting_on = owner`, in the same batch. The status each had is
+    /// kept by the ledger (the patch's `before`), for the answer.
+    fn ask(
+        &mut self,
+        i: usize,
+        path: &str,
+        fields: &FieldMap,
+        on: &[u64],
+        handle: &Option<String>,
+    ) {
+        let Some(q) = self.schema.questions() else {
+            return;
+        };
+        let n0 = self.r.problems.len();
+        for (k, id) in on.iter().enumerate() {
+            // located at the op's `on`, and the version it was read at kept
+            let _ = self.exists(*id, &format!("{path}/on/{k}"));
+        }
+        if self.r.problems.len() > n0 {
+            return;
+        }
+        let mut f = fields.clone();
+        f.insert("status".into(), json!(q.asked));
+        let links: Vec<(String, Ref)> = on
+            .iter()
+            .map(|id| ("blocks".to_owned(), Ref::Id(*id)))
+            .collect();
+        self.create(i, path, &q.kind, &f, &None, &links, handle);
+        // a link problem points at the ticket it is about
+        let links_at = format!("{path}/links/");
+        for p in &mut self.r.problems[n0..] {
+            if let Some(rest) = p.path.strip_prefix(&links_at) {
+                let k = rest.split('/').next().unwrap_or("0");
+                p.path = format!("{path}/on/{k}");
+            }
+        }
+        if self.r.problems.len() > n0 {
+            return;
+        }
+        let mut waits = Vec::new();
+        for (k, id) in on.iter().enumerate() {
+            let at = format!("{path}/on/{k}");
+            let Some(it) = self.state(*id).cloned() else {
+                continue;
+            };
+            if it.closed.is_some() {
+                continue;
+            }
+            let Some(ks) = self.schema.kind(&it.kind).cloned() else {
+                continue;
+            };
+            let Some(ws) = self.schema.waiting_status(&ks) else {
+                continue;
+            };
+            if ks.field("waiting_on").is_none() {
+                continue;
+            }
+            let mut set = FieldMap::new();
+            if it.fields.get("status").and_then(Value::as_str) != Some(ws.as_str()) {
+                set.insert("status".into(), json!(ws));
+            }
+            if it.fields.get("waiting_on").and_then(Value::as_str) != Some(WAITING_OWNER) {
+                set.insert("waiting_on".into(), json!(WAITING_OWNER));
+            }
+            if set.is_empty() {
+                waits.push(json!({"id": self.id_s(*id), "already_waiting": WAITING_OWNER}));
+                continue;
+            }
+            if !self.gate(*id, &at) {
+                continue;
+            }
+            let probs = validate_fields(self.schema, &ks, &set, &at, false);
+            if !probs.is_empty() {
+                self.r.problems.extend(probs);
+                continue;
+            }
+            let from = it.fields.get("status").cloned().unwrap_or(Value::Null);
+            let c = self.cur.get_mut(id).unwrap();
+            for (fk, v) in &set {
+                c.fields.insert(fk.clone(), v.clone());
+            }
+            self.effects.push(Effect::Patch {
+                id: *id,
+                set: set.clone(),
+                unset: vec![],
+            });
+            waits.push(json!({"id": self.id_s(*id), "status": {"from": from, "to": ws}, "waiting_on": WAITING_OWNER,
+                "text": format!("{} {}→{}({WAITING_OWNER})", self.id_s(*id), from.as_str().unwrap_or("-"), ws)}));
+        }
+        if !waits.is_empty() {
+            self.preview
+                .push(json!({"i": i, "op": "ask", "at": path, "waiting": waits}));
+        }
+    }
+
+    /// `answer` (tickets spec §8.2.1): set the answer, close the question
+    /// as answered and, in the same batch, for each ticket it `blocks` that
+    /// waits on the owner because of an `ask`: unset `waiting_on` and put
+    /// the status back to the one before the ask (from the ledger; the
+    /// kind's first todo status if there is none). A ticket another open
+    /// question still blocks stays waiting; one set to wait on the owner by
+    /// hand is not touched. Every knock-on is in the preview. The knock-ons
+    /// are not stopped by a claim on the ticket: the answer is the owner's
+    /// (TRON checks), and the owner beats claims.
+    fn answer(&mut self, i: usize, path: &str, id: u64, expected: u32, answer: &Value) {
+        self.add_count("answer");
+        let Some(q) = self.schema.questions() else {
+            return;
+        };
+        let wanted = vec![
+            "/fields/answer".to_owned(),
+            "/fields/status".to_owned(),
+            "/closed".to_owned(),
+        ];
+        if !self.target(id, expected, path, wanted, false) {
+            return;
+        }
+        let it = self.state(id).cloned().unwrap();
+        if it.kind != q.kind {
+            self.errp(
+                Problem::new(
+                    format!("{path}/id"),
+                    "invalid_argument",
+                    format!("{} is a {}, not a {}", self.id_s(id), it.kind, q.kind),
+                )
+                .fix("answer a question; to change another item use update"),
+            );
+            return;
+        }
+        let Some(ks) = self.schema.kind(&q.kind).cloned() else {
+            return;
+        };
+        let mut set = FieldMap::new();
+        set.insert("answer".into(), answer.clone());
+        set.insert("status".into(), json!(q.answered));
+        let probs = validate_fields(self.schema, &ks, &set, path, false);
+        if !probs.is_empty() {
+            self.r.problems.extend(probs);
+            return;
+        }
+        let mut eff = FieldMap::new();
+        for (k, v) in &set {
+            if it.fields.get(k) != Some(v) {
+                eff.insert(k.clone(), v.clone());
+            }
+        }
+        let from = it.fields.get("status").cloned().unwrap_or(Value::Null);
+        {
+            let c = self.cur.get_mut(&id).unwrap();
+            for (k, v) in &set {
+                c.fields.insert(k.clone(), v.clone());
+            }
+            c.closed = Some(crate::model::Closed {
+                resolution: Some("done".into()),
+                t: self.now,
+                agent: String::new(),
+            });
+        }
+        if !eff.is_empty() {
+            self.effects.push(Effect::Patch {
+                id,
+                set: eff,
+                unset: vec![],
+            });
+        }
+        self.effects.push(Effect::Close {
+            id,
+            resolution: Some("done".into()),
+        });
+        let mut knock = vec![
+            json!({"id": self.id_s(id), "status": {"from": from, "to": q.answered},
+            "text": format!("{} {}→{}", self.id_s(id), from.as_str().unwrap_or("-"), q.answered)}),
+        ];
+        let mut still = Vec::new();
+        let mut kept = Vec::new();
+        let blocked: Vec<u64> = it
+            .links
+            .iter()
+            .filter(|l| l.ty == "blocks")
+            .map(|l| l.to)
+            .collect();
+        for t in blocked {
+            if !self.view.items.get(&t).is_some_and(|x| !x.voided) || self.closed(t) {
+                continue;
+            }
+            // the knock-on depends on the ticket as it is now
+            let _ = self.exists(t, path);
+            let ts = self.state(t).cloned().unwrap();
+            let others: Vec<u64> = self
+                .view
+                .open_blockers(t)
+                .into_iter()
+                .filter(|b| *b != id && !self.closed(*b))
+                .collect();
+            let waits_owner =
+                ts.fields.get("waiting_on").and_then(Value::as_str) == Some(WAITING_OWNER);
+            if !waits_owner {
+                if others.is_empty() {
+                    knock.push(json!({"id": self.id_s(t), "unblocked": true, "text": format!("{} unblocked", self.id_s(t))}));
+                }
+                continue;
+            }
+            let open_q: Vec<String> = others
+                .iter()
+                .filter(|b| self.kind_of(Tgt::Item(**b)) == q.kind)
+                .map(|b| self.id_s(*b))
+                .collect();
+            if !open_q.is_empty() {
+                still.push(json!({"id": self.id_s(t), "waiting_on": WAITING_OWNER, "because": open_q,
+                    "text": format!("{} stays waiting: still blocked by {}", self.id_s(t), open_q.join(", "))}));
+                continue;
+            }
+            let Some(before) = self.ask_wait(t, &q.kind) else {
+                kept.push(json!({"id": self.id_s(t), "waiting_on": WAITING_OWNER,
+                    "text": format!("{} waits on the owner by hand, not by a question; left as it is", self.id_s(t))}));
+                continue;
+            };
+            let Some(tks) = self.schema.kind(&ts.kind).cloned() else {
+                continue;
+            };
+            let restore = before.or_else(|| self.schema.todo_status(&tks));
+            let mut tset = FieldMap::new();
+            if let Some(r) = &restore
+                && ts.fields.get("status").and_then(Value::as_str) != Some(r.as_str())
+            {
+                tset.insert("status".into(), json!(r));
+            }
+            let tfrom = ts.fields.get("status").cloned().unwrap_or(Value::Null);
+            {
+                let c = self.cur.get_mut(&t).unwrap();
+                for (k, v) in &tset {
+                    c.fields.insert(k.clone(), v.clone());
+                }
+                c.fields.remove("waiting_on");
+            }
+            self.effects.push(Effect::Patch {
+                id: t,
+                set: tset,
+                unset: vec!["waiting_on".into()],
+            });
+            let to = restore.clone().map_or(tfrom.clone(), Value::String);
+            knock.push(json!({"id": self.id_s(t), "status": {"from": tfrom, "to": to}, "unset": ["waiting_on"],
+                "text": format!("{} {}({WAITING_OWNER})→{}", self.id_s(t), tfrom.as_str().unwrap_or("-"), to.as_str().unwrap_or("-"))}));
+            if others.is_empty() {
+                knock.push(json!({"id": self.id_s(t), "unblocked": true, "text": format!("{} unblocked", self.id_s(t))}));
+            }
+        }
+        let mut row = json!({"i": i, "op": "answer", "at": path, "id": self.id_s(id), "from_version": format!("v:{expected}"),
+            "answer": answer, "knock_ons": knock});
+        if !still.is_empty() {
+            row["still_waiting"] = json!(still);
+        }
+        if !kept.is_empty() {
+            row["kept"] = json!(kept);
+        }
+        self.preview.push(row);
+    }
+
+    /// Whether ticket `t` waits on the owner because of an `ask`: the last
+    /// write that set its `waiting_on` to the owner was in the same batch
+    /// that created a question (`qkind`) blocking it. `Some(status before
+    /// the ask)` then (`None` inside when the ask did not change the status),
+    /// `None` when the wait was set by hand.
+    fn ask_wait(&self, t: u64, qkind: &str) -> Option<Option<String>> {
+        use crate::model::Event;
+        let it = self.view.items.get(&t)?;
+        let owner =
+            |m: &FieldMap| m.get("waiting_on").and_then(Value::as_str) == Some(WAITING_OWNER);
+        let h = it.history.iter().rev().find(|h| match &h.ev {
+            Event::Patched { set, .. } | Event::KindChanged { set, .. } => owner(set),
+            Event::Created { fields, .. } => owner(fields),
+            _ => false,
+        })?;
+        let Event::Patched { before, .. } = &h.ev else {
+            return None;
+        };
+        let asked = self
+            .view
+            .inbound
+            .get(&t)?
+            .iter()
+            .filter(|(ty, _)| ty == "blocks")
+            .filter_map(|(_, q)| self.view.items.get(q))
+            .any(|q| q.kind == qkind && q.created.rc == h.meta.rc);
+        asked.then(|| {
+            before
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
     }
 }
 
@@ -3120,6 +3677,14 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             tags,
             remove,
         } => json!({"op": if *remove {"untag"} else {"tag"},"id":id,"v":expected,"tags":tags}),
+        Op::Ask { fields, on, handle } => {
+            json!({"op":"ask","fields":fields,"on":on,"as":handle})
+        }
+        Op::Answer {
+            id,
+            expected,
+            answer,
+        } => json!({"op":"answer","id":id,"v":expected,"answer":answer}),
     }
 }
 
@@ -3233,6 +3798,7 @@ pub fn recheck_bound(view: &View, now: i64, ops: &[SrcOp]) -> Result<(), Refused
                 changed_by: last,
                 changed: vec!["/where".into()],
                 wanted: vec![],
+                overlap: vec![],
             });
         }
     }
@@ -3326,6 +3892,7 @@ fn plan_inner(
         base_items: BTreeMap::new(),
         base_new: Vec::new(),
         unlinked: BTreeSet::new(),
+        replanned: Vec::new(),
     };
     s.run(&ops);
     if !s.r.problems.is_empty() {
@@ -3351,6 +3918,7 @@ fn plan_inner(
         handles: s.handles,
         created_kinds,
         effect_op: s.effect_op,
+        replanned: s.replanned,
     };
     Ok(Stepped {
         planned,

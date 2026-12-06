@@ -178,6 +178,16 @@ impl Schema for Registry {
             .map(|(a, b)| (a.clone(), b.clone()))
             .collect()
     }
+    /// The first plugin that has questions.
+    fn questions(&self) -> Option<crate::schema::Questions> {
+        self.plugins.iter().find_map(|p| p.questions())
+    }
+    fn waiting_status(&self, kind: &KindSpec) -> Option<String> {
+        self.plugin_of(kind)?.waiting_status(kind)
+    }
+    fn todo_status(&self, kind: &KindSpec) -> Option<String> {
+        self.plugin_of(kind)?.todo_status(kind)
+    }
     fn map_status(&self, from: &KindSpec, to: &KindSpec, status: &str) -> Option<String> {
         match self.plugin_of(to) {
             Some(p) => p.map_status(from, to, status),

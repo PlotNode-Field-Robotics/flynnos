@@ -163,10 +163,11 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "release",
             title: "Release claims (one or many, all or nothing)",
-            description: "Release (unlock, free, return, unassign, drop) a lease you hold, one claim or up to 50 at once. Needs the claim id and its token; if the token is lost (for example after a server restart) the agent that took the claim may release it without the token. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"idempotency_key\":\"k-9d8c7b6a\"}; tokenless: {\"claim\":\"cl-3\",\"idempotency_key\":\"k-9d8c7b6b\"}. Batch, all or nothing in one ledger batch under one key (a claim that cannot be released, or a duplicate, refuses all and names each problem): {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"},{\"claim\":\"cl-4\"}],\"idempotency_key\":\"k-9d8c7b6c\"}. Identity is self-asserted until per-agent auth, so that fallback is only as strong as the agent name.".into(),
+            description: "Release (unlock, free, return, unassign, drop) a lease you hold, one claim or up to 50 at once, with each claim's token (claim returned it once). Only the owner may release a claim without its token; over MCP the token is always needed. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"reason\":\"done for now\",\"idempotency_key\":\"k-9d8c7b6a\"}. Batch, all or nothing in one ledger batch under one key (a claim that cannot be released, or a duplicate, refuses all and names each problem): {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"},{\"claim\":\"cl-4\",\"token\":\"...\"}],\"idempotency_key\":\"k-9d8c7b6c\"}.".into(),
             schema: obj(json!({
                 "claim":{"type":"string"},"token":{"type":"string"},
                 "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},
+                "reason":{"type":"string","minLength":1,"maxLength":500,"description":"Why, kept with the release in history."},
                 "idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
         },
