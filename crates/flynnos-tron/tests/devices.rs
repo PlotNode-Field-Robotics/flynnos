@@ -271,7 +271,10 @@ fn a_held_device_refuses_the_write_and_logs_no_intent() {
     let p = t
         .plan_devices(&me(), &Grant::all(), &json!([set("a", "b")]))
         .unwrap();
-    let held = h.holds().acquire("lab", "someone-else", 1_000).unwrap();
+    let held = h
+        .holds()
+        .acquire("lab", "someone-else", 1_000, 600_000)
+        .unwrap();
     let a = applied(t.apply_devices(&me(), &Grant::all(), p.n, "k").unwrap());
     assert_eq!(a.results[0].code, Some("locked"));
     assert!(fake.ran().is_empty() && actions(&t).is_empty());
@@ -279,24 +282,23 @@ fn a_held_device_refuses_the_write_and_logs_no_intent() {
 }
 
 #[test]
-fn a_secret_ops_arguments_are_never_recorded_and_device_text_is_marked() {
-    let (_, h) = hub();
+fn a_secret_op_is_refused_in_plan_and_device_text_is_marked() {
+    let (fake, h) = hub();
     let t = boot(MemStore::new(), Some(h));
-    let p = t
+    let e = t
         .plan_devices(
             &me(),
             &Grant::all(),
-            &json!([dev("lab", "fake.token.rotate", json!({}))]),
+            &json!([dev(
+                "lab",
+                "fake.token.rotate",
+                json!({"token": "hunter2-hunter2"})
+            )]),
         )
-        .unwrap();
-    assert!(p.flags.iter().any(|f| f.starts_with("R3")));
-    applied(t.apply_devices(&me(), &Grant::all(), p.n, "k").unwrap());
-    t.reader().read(|v, _| {
-        for a in v.device_actions.values() {
-            assert!(a.rec.args.is_none());
-            assert_eq!(a.rec.args_hash.len(), 64);
-        }
-    });
+        .unwrap_err();
+    assert_eq!(e.problems[0].code, "not_supported");
+    assert!(!format!("{e:?}").contains("hunter2"));
+    assert!(fake.ran().is_empty() && actions(&t).is_empty());
     // a read applies inline, and the device's words come back marked
     let a = applied(
         t.apply_devices_inline(
@@ -308,6 +310,8 @@ fn a_secret_ops_arguments_are_never_recorded_and_device_text_is_marked() {
         .unwrap(),
     );
     assert_eq!(a.results[0].data["status"]["untrusted_device_data"], true);
+    // ... and a read leaves no hold and no record
+    assert!(a.results[0].hold.is_none() && actions(&t).is_empty());
     // a write does not
     let e = t
         .apply_devices_inline(&me(), &Grant::all(), &json!([set("a", "b")]), "r2")
