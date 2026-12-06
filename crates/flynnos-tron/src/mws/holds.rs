@@ -196,4 +196,30 @@ where
         })?;
         Some(self.hold_of(&info, Assurance::SelfAsserted))
     }
+
+    /// Every live engine hold. Interim claims share the ledger but are not
+    /// engine holds, so they are left out (as the trait asks of a store that
+    /// shares storage with locks of its own).
+    fn list(&self, now_ms: u64) -> Result<Vec<Hold>, HoldRefusal> {
+        let infos: Vec<HoldInfo> = self.store.read(|v, _| {
+            v.item_claim
+                .keys()
+                .filter_map(|&item| {
+                    v.live_claim(item, ms(now_ms))
+                        .filter(|c| is_engine_hold(c))
+                        .map(|c| HoldInfo {
+                            claim: c.no,
+                            item,
+                            holder: c.holder.clone(),
+                            fence: c.items[&item],
+                            expires_ms: c.expires_ms,
+                        })
+                })
+                .collect()
+        });
+        Ok(infos
+            .iter()
+            .map(|i| self.hold_of(i, Assurance::SelfAsserted))
+            .collect())
+    }
 }
