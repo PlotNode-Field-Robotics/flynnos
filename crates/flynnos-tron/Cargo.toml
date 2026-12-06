@@ -11,6 +11,8 @@ license.workspace = true
 clu = { path = "../clu" }
 flynnos-items = { path = "../flynnos-items" }
 flynnos-links = { path = "../flynnos-links" }
+# The device hub: `device` ops in plan and apply (docs/design/devices.md).
+flynnos-devices = { path = "../flynnos-devices" }
 disc = { path = "../disc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

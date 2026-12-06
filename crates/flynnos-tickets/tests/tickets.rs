@@ -41,6 +41,7 @@ fn boot() -> T {
         TronConfig {
             owner_verifier: Some(Arc::new(TestVerifier)),
             exporter: None,
+            devices: None,
         },
         clock.clone(),
         Arc::new(CounterRng::default()),

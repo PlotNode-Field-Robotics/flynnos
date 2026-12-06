@@ -16,6 +16,9 @@
 //! The request hashes are the ones the MCP server used before the move, so
 //! keys used before this change still replay.
 
+mod devices;
+pub use devices::{DeviceApplyErr, DeviceApplyOk, DevicePlanOut, StepResult};
+
 use crate::Tron;
 use crate::core::{self, Decision, KeyState as Key};
 use crate::principal::{Principal, Role};
@@ -138,6 +141,8 @@ pub const MAX_INLINE_COMMENT_CHARS: usize = 4000;
 #[derive(Default)]
 pub(crate) struct Interim {
     plans: BTreeMap<u64, PlanRec>,
+    /// device plans (docs/design/devices.md), same numbering as `plans`
+    device_plans: BTreeMap<u64, devices::DevicePlan>,
     /// plan number -> digest of every plan applied (from the ledger), so a
     /// replay can be checked against the plan it was made for
     applied: BTreeMap<u64, String>,
@@ -286,7 +291,11 @@ where
             let mut raw = [0u8; 6];
             self.rng.fill(&mut raw);
             let n = raw.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b));
-            if n != 0 && !im.plans.contains_key(&n) && !im.applied.contains_key(&n) {
+            if n != 0
+                && !im.plans.contains_key(&n)
+                && !im.device_plans.contains_key(&n)
+                && !im.applied.contains_key(&n)
+            {
                 return Ok(n);
             }
         }

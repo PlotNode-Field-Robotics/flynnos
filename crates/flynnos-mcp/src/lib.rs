@@ -15,6 +15,7 @@ pub mod activity;
 pub mod budget;
 pub mod cli;
 pub mod core;
+pub mod devices;
 pub mod hub;
 pub mod logs;
 pub mod reads;

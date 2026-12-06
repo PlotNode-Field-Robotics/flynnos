@@ -67,7 +67,7 @@ where
         args["idempotency_key"].as_str().unwrap_or("").to_owned()
     }
 
-    fn reused(&self, op: &str, key: &str, rc: u64) -> CallToolResult {
+    pub(crate) fn reused(&self, op: &str, key: &str, rc: u64) -> CallToolResult {
         write_refused(
             op,
             "idempotency_key_reused",
@@ -807,6 +807,9 @@ where
                 .collect();
             return arg_refused(self.def(op), &errs);
         }
+        if flynnos_tron::Tron::<S>::is_device_batch(&args["ops"]) {
+            return self.plan_device_ops(&args["ops"], who, &Self::principal(&actor));
+        }
         match self
             .tron
             .plan(&Self::principal(&actor), &args["ops"], presented.clone())
@@ -833,7 +836,7 @@ where
         }
     }
 
-    fn plan_refused(
+    pub(crate) fn plan_refused(
         &self,
         r: Refused,
         ops: &Value,
@@ -893,6 +896,10 @@ where
                     .collect();
                 return arg_refused(self.def(op), &errs);
             }
+            // device ops: only reads apply without a plan
+            if flynnos_tron::Tron::<S>::is_device_batch(ops) {
+                return self.apply_device_ops(Err(ops), &key, who, &Self::principal(&actor));
+            }
             // seen markers are a settings write, not an item batch
             if flynnos_tron::Tron::<S>::is_seen_batch(ops) {
                 return self.apply_seen_inline(&actor, ops, &key);
@@ -914,6 +921,9 @@ where
                 }],
             );
         };
+        if inline.is_none() && self.tron.is_device_plan(n) {
+            return self.apply_device_ops(Ok(n), &key, who, &Self::principal(&actor));
+        }
         let result = match inline {
             Some(ops) => self.tron.apply_inline(&Self::principal(&actor), ops, &key),
             None => self.tron.apply(&Self::principal(&actor), n, &key),

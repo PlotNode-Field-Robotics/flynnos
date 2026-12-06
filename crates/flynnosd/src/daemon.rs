@@ -434,6 +434,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         TronConfig {
             owner_verifier: None,
             exporter: Some(Arc::new(DirExporter(data.clone()))),
+            devices: devices.clone(),
         },
         Arc::new(SystemClock),
         Arc::new(OsRng),

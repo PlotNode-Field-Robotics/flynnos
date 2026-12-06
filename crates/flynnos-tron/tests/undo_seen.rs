@@ -39,6 +39,7 @@ where
         TronConfig {
             owner_verifier: Some(Arc::new(TestVerifier)),
             exporter: None,
+            devices: None,
         },
         clock,
         Arc::new(CounterRng::default()),
@@ -1128,6 +1129,7 @@ mod answers {
             TronConfig {
                 owner_verifier: Some(Arc::new(TestVerifier)),
                 exporter: None,
+                devices: None,
             },
             Arc::new(ManualClock::new(1_000_000)),
             Arc::new(CounterRng::default()),

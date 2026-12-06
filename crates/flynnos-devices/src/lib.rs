@@ -19,13 +19,15 @@
 
 pub mod config;
 pub mod fake;
+pub mod holds;
 pub mod hub;
 pub mod plugin;
 pub mod schema;
 pub mod untrusted;
 
 pub use config::{ConfigError, DeviceConfig, NativeDoor, SshDoor, parse_devices};
-pub use hub::{Hub, HubError};
+pub use holds::{DeviceHolds, Held};
+pub use hub::{Call, Checked, Hub, HubError};
 pub use plugin::{
     Credentials, Ctx, DevicePlugin, Door, DoorSpec, Grant, NoCredentials, OpSpec, Outcome, Preview,
     Problem, Risk, Scope, Secret,

@@ -4,6 +4,7 @@
 //! the caller's scope covers the op, the arguments fit the op's schema.
 
 use crate::config::DeviceConfig;
+use crate::holds::DeviceHolds;
 use crate::plugin::{
     Credentials, Ctx, DevicePlugin, Door, Grant, OpSpec, Outcome, Preview, Problem, Risk,
 };
@@ -63,6 +64,7 @@ pub struct Checked {
 pub struct Hub {
     devices: BTreeMap<String, Device>,
     creds: Arc<dyn Credentials>,
+    holds: DeviceHolds,
     /// (device, op) -> when it last started, for the per-op rate limit.
     last: Mutex<BTreeMap<(String, String), i64>>,
 }
@@ -143,8 +145,14 @@ impl Hub {
         Ok(Hub {
             devices,
             creds,
+            holds: DeviceHolds::new(),
             last: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// The holds on the devices: one write at a time on each.
+    pub fn holds(&self) -> &DeviceHolds {
+        &self.holds
     }
 
     pub fn device_ids(&self) -> impl Iterator<Item = &str> {
@@ -358,6 +366,13 @@ impl Hub {
             );
         }
         Ok((d, o))
+    }
+
+    /// The checks that need no device contact: the op exists, its door is
+    /// configured, its class is open, the grant covers it, the arguments
+    /// fit. Apply runs this for every op of a plan before it runs any.
+    pub fn authorize(&self, grant: &Grant, call: &Call<'_>) -> Result<(), Problem> {
+        self.gate(grant, call).map(|_| ())
     }
 
     /// Check a call and preview it. Nothing is changed (unless the op's

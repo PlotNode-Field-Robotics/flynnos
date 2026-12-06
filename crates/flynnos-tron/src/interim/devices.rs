@@ -1,0 +1,645 @@
+//! `device` ops in plan and apply (docs/design/devices.md §5.2).
+//!
+//! ```text
+//! plan  {"ops":[{"op":"device","device":"ha","action":"ha.dashboard.set",
+//!                "args":{...},"why":"add a solar card"}]}
+//! apply {"plan_id":"pl-4","idempotency_key":"..."}
+//! ```
+//!
+//! A device plan holds only `device` ops (a batch is either items or
+//! devices, never both: an external write can't be rolled back with a
+//! ledger batch). Unlike an item batch it is not all-or-nothing: ops run in
+//! order and stop at the first one that fails.
+//!
+//! Plan checks every op with the hub, with the caller's device scopes: the
+//! scope is judged per op type, before any preview. Apply checks them again
+//! and then, for each op: takes the device's hold (one write at a time per
+//! device), writes a `DeviceAction` *intent* record to DISC, runs the op,
+//! writes the *outcome* record (with the snapshot the write saved), and
+//! releases the hold. If the intent can't be written, the op does not run:
+//! no log, no door. Plans live in memory like item plans, single use, bound
+//! to the caller, and void at restart.
+
+use super::{Done, Interim, PLAN_TTL_MS, gate};
+use crate::Tron;
+use crate::principal::Principal;
+use flynnos_devices::{Call, Grant, Risk};
+use flynnos_items::canon::hash_value;
+use flynnos_items::model::DeviceActionRec;
+use flynnos_items::plan::Refused;
+use flynnos_items::schema::Problem;
+use serde_json::{Value, json};
+
+/// The most device ops one plan carries.
+pub const MAX_DEVICE_OPS: usize = 20;
+/// The longest `why`.
+pub const MAX_WHY_CHARS: usize = 200;
+/// A snapshot larger than this is not copied into the ledger (its hash is).
+pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024;
+/// The longest summary or message kept in a DISC record.
+const MAX_NOTE_CHARS: usize = 200;
+
+/// One op of a device plan.
+#[derive(Clone, Debug)]
+pub(crate) struct Step {
+    device: String,
+    action: String,
+    args: Value,
+    why: String,
+    risk: Risk,
+    version: u32,
+}
+
+/// A device plan, in memory.
+pub(crate) struct DevicePlan {
+    who: Principal,
+    steps: Vec<Step>,
+    digest: String,
+    expires_ms: i64,
+}
+
+/// A new device plan.
+#[derive(Debug)]
+pub struct DevicePlanOut {
+    pub n: u64,
+    pub digest: String,
+    pub ttl_ms: i64,
+    /// One entry per op: what it will do, its class, its scope, flags.
+    pub steps: Vec<Value>,
+    /// Plan-wide flags (any R2 or R3 step).
+    pub flags: Vec<String>,
+}
+
+/// What became of one op.
+#[derive(Clone, Debug)]
+pub struct StepResult {
+    pub index: usize,
+    pub device: String,
+    pub action: String,
+    pub risk: &'static str,
+    pub ok: bool,
+    pub code: Option<&'static str>,
+    pub message: Option<String>,
+    pub summary: Option<String>,
+    /// The op's result, with device text marked untrusted.
+    pub data: Value,
+    /// The receipt of the outcome record (`rc-N`), when one was written.
+    pub receipt: Option<u64>,
+    pub hold: Option<String>,
+    pub fence: Option<u64>,
+}
+
+impl StepResult {
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({
+            "index": self.index, "device": self.device, "action": self.action,
+            "risk": self.risk, "outcome": if self.ok { "applied" } else { "failed" },
+        });
+        let o = v.as_object_mut().expect("object");
+        if let Some(c) = self.code {
+            o.insert("code".into(), json!(c));
+        }
+        if let Some(m) = &self.message {
+            o.insert("message".into(), json!(m));
+        }
+        if let Some(s) = &self.summary {
+            o.insert("summary".into(), json!(s));
+        }
+        if !self.data.is_null() {
+            o.insert("data".into(), self.data.clone());
+        }
+        if let Some(r) = self.receipt {
+            o.insert("receipt".into(), json!(format!("rc-{r}")));
+        }
+        if let Some(h) = &self.hold {
+            o.insert("hold".into(), json!(h));
+        }
+        if let Some(f) = self.fence {
+            o.insert("fence".into(), json!(f));
+        }
+        v
+    }
+}
+
+/// An applied device plan.
+#[derive(Debug)]
+pub struct DeviceApplyOk {
+    /// Ops that ran or failed, in order.
+    pub results: Vec<StepResult>,
+    /// How many ops the plan had; the ones after a failure did not run.
+    pub total: usize,
+    /// The receipt of the last record written (what a replay returns).
+    pub last_receipt: Option<u64>,
+}
+
+impl DeviceApplyOk {
+    pub fn ok(&self) -> bool {
+        self.results.len() == self.total && self.results.iter().all(|r| r.ok)
+    }
+}
+
+/// Why a device apply ran nothing.
+#[derive(Debug)]
+pub enum DeviceApplyErr {
+    NotFound,
+    Expired,
+    Refused(Refused),
+}
+
+fn refused(
+    path: String,
+    code: &'static str,
+    message: impl Into<String>,
+    fix: Option<&str>,
+) -> Refused {
+    let mut p = Problem::new(path, code, message);
+    if let Some(f) = fix {
+        p = p.fix(f);
+    }
+    Refused::one(p)
+}
+
+fn cut(s: &str) -> String {
+    s.chars().take(MAX_NOTE_CHARS).collect()
+}
+
+impl<S: disc::Store> Tron<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// Is any op of `ops` a device op?
+    pub fn is_device_batch(ops: &Value) -> bool {
+        ops.as_array()
+            .is_some_and(|a| a.iter().any(|o| o["op"] == "device"))
+    }
+
+    /// Is `n` a live device plan (so `apply` takes the device path)?
+    pub fn is_device_plan(&self, n: u64) -> bool {
+        self.im().device_plans.contains_key(&n)
+    }
+
+    fn hub(&self, path: &str) -> Result<&flynnos_devices::Hub, Refused> {
+        self.cfg.devices.as_deref().ok_or_else(|| {
+            refused(
+                path.to_owned(),
+                "not_supported",
+                "this box has no devices configured",
+                Some("add a [[device]] section to flynnos.toml"),
+            )
+        })
+    }
+
+    /// Plan a batch of `device` ops. `grant` is the caller's device scopes.
+    /// Nothing is run; previews read only (a writing preview needs the write
+    /// scope, which the hub checks).
+    pub fn plan_devices(
+        &self,
+        who: &Principal,
+        grant: &Grant,
+        ops: &Value,
+    ) -> Result<DevicePlanOut, Refused> {
+        let list = ops.as_array().map(Vec::as_slice).unwrap_or_default();
+        if list.is_empty() || list.len() > MAX_DEVICE_OPS {
+            return Err(refused(
+                "/ops".into(),
+                "invalid_argument",
+                format!("a device plan has 1 to {MAX_DEVICE_OPS} ops"),
+                None,
+            ));
+        }
+        let mut problems = Vec::new();
+        for (i, o) in list.iter().enumerate() {
+            if o["op"] != "device" {
+                problems.push(
+                    Problem::new(
+                        format!("/ops/{i}/op"),
+                        "not_supported",
+                        "a plan holds device ops or item ops, not both",
+                    )
+                    .fix("plan the item ops and the device ops separately"),
+                );
+            }
+        }
+        if !problems.is_empty() {
+            return Err(Refused {
+                problems,
+                ..Default::default()
+            });
+        }
+        let hub = self.hub("/ops/0")?;
+        let now = self.reader.now_ms();
+        let mut steps = Vec::new();
+        let mut shown = Vec::new();
+        let mut flags: Vec<String> = Vec::new();
+        for (i, o) in list.iter().enumerate() {
+            let at = |k: &str| format!("/ops/{i}/{k}");
+            let m = o.as_object().expect("op is an object when op == device");
+            for k in m.keys() {
+                if !["op", "device", "action", "args", "why"].contains(&k.as_str()) {
+                    problems.push(Problem::new(
+                        at(k),
+                        "invalid_argument",
+                        "unknown key (a device op has device, action, args, why)",
+                    ));
+                }
+            }
+            let text = |k: &str| o[k].as_str().filter(|s| !s.is_empty());
+            let (Some(device), Some(action)) = (text("device"), text("action")) else {
+                problems.push(Problem::new(
+                    at("device"),
+                    "invalid_argument",
+                    "device and action are required texts",
+                ));
+                continue;
+            };
+            let why = text("why").unwrap_or("");
+            if why.is_empty()
+                || why.chars().count() > MAX_WHY_CHARS
+                || why.chars().any(char::is_control)
+            {
+                problems.push(
+                    Problem::new(
+                        at("why"),
+                        "invalid_argument",
+                        format!("why is required: one line, up to {MAX_WHY_CHARS} characters"),
+                    )
+                    .fix("say in a few words why the op is needed; it is recorded"),
+                );
+                continue;
+            }
+            let args = o.get("args").cloned().unwrap_or_else(|| json!({}));
+            if !args.is_object() {
+                problems.push(Problem::new(
+                    at("args"),
+                    "invalid_argument",
+                    "args must be an object",
+                ));
+                continue;
+            }
+            match hub.check(
+                grant,
+                &Call {
+                    device,
+                    action,
+                    args: &args,
+                },
+                now,
+            ) {
+                Err(p) => {
+                    let mut pr = Problem::new(at("action"), p.code, p.message);
+                    if let Some(f) = p.fix {
+                        pr = pr.fix(f);
+                    }
+                    problems.push(pr);
+                }
+                Ok(c) => {
+                    let (class, note) = match c.op.risk {
+                        Risk::R2Service => (
+                            "R2",
+                            Some("R2 service: may interrupt the device or be hard to reverse"),
+                        ),
+                        Risk::R3Secret => (
+                            "R3",
+                            Some("R3 secret: changes a credential; its arguments are not recorded"),
+                        ),
+                        r => (r.as_str(), None),
+                    };
+                    let mut entry = json!({
+                        "n": i, "device": device, "action": action, "risk": class,
+                        "scope": c.op.scope().as_str(), "summary": c.preview.summary,
+                        "details": c.preview.details, "undoable": c.op.undoable, "why": why,
+                    });
+                    if let Some(n) = note {
+                        entry["flag"] = json!(n);
+                        if !flags.iter().any(|f| f == n) {
+                            flags.push(n.to_owned());
+                        }
+                    }
+                    if c.op.min_interval_ms > 0 {
+                        entry["rate_limit_s"] = json!(c.op.min_interval_ms / 1000);
+                    }
+                    shown.push(entry);
+                    steps.push(Step {
+                        device: device.to_owned(),
+                        action: action.to_owned(),
+                        args,
+                        why: why.to_owned(),
+                        risk: c.op.risk,
+                        version: c.op.version,
+                    });
+                }
+            }
+        }
+        if !problems.is_empty() {
+            let lead = problems.first().map(|p| p.code);
+            return Err(Refused {
+                problems,
+                lead,
+                ..Default::default()
+            });
+        }
+        let digest = hash_value(&json!({"device_ops": list}));
+        let mut im = self.im();
+        im.prune(now);
+        im.device_plans.retain(|_, p| p.expires_ms > now);
+        // at most 32 live plans per agent: drop the oldest
+        let mine: Vec<u64> = im
+            .device_plans
+            .iter()
+            .filter(|(_, p)| p.who.agent() == who.agent())
+            .map(|(n, _)| *n)
+            .collect();
+        if mine.len() >= 32 {
+            for n in &mine[..mine.len() - 31] {
+                im.device_plans.remove(n);
+            }
+        }
+        let n = self.plan_number(&im)?;
+        im.device_plans.insert(
+            n,
+            DevicePlan {
+                who: who.clone(),
+                steps,
+                digest: digest.clone(),
+                expires_ms: now + PLAN_TTL_MS,
+            },
+        );
+        Ok(DevicePlanOut {
+            n,
+            digest,
+            ttl_ms: PLAN_TTL_MS,
+            steps: shown,
+            flags,
+        })
+    }
+
+    /// Plan and apply in one call, for ops that only read (every op R0).
+    /// Anything else is refused with the fix "plan, then apply".
+    pub fn apply_devices_inline(
+        &self,
+        who: &Principal,
+        grant: &Grant,
+        ops: &Value,
+        key: &str,
+    ) -> Result<Done<DeviceApplyOk>, DeviceApplyErr> {
+        let out = self
+            .plan_devices(who, grant, ops)
+            .map_err(DeviceApplyErr::Refused)?;
+        let writes = self
+            .im()
+            .device_plans
+            .get(&out.n)
+            .is_some_and(|p| p.steps.iter().any(|s| s.risk.writes()));
+        if writes {
+            self.im().device_plans.remove(&out.n);
+            return Err(DeviceApplyErr::Refused(refused(
+                "/ops".into(),
+                "not_supported",
+                "only read ops (R0) apply without a plan",
+                Some("plan, then apply the plan_id"),
+            )));
+        }
+        self.apply_devices(who, grant, out.n, key)
+    }
+
+    /// Apply device plan `n` once, under `key`.
+    pub fn apply_devices(
+        &self,
+        who: &Principal,
+        grant: &Grant,
+        n: u64,
+        key: &str,
+    ) -> Result<Done<DeviceApplyOk>, DeviceApplyErr> {
+        let hub = self.hub("/plan_id").map_err(DeviceApplyErr::Refused)?;
+        let actor = who.actor();
+        let now = self.reader.now_ms();
+        let (plan, hash) = {
+            let mut im = self.im();
+            let hash =
+                hash_value(&json!({"op": "apply", "plan_id": n, "digest": im.digest_of_device(n)}));
+            if let Some(d) = gate::<()>(&im, im.check(&actor.agent, key, &hash)) {
+                return Ok(match d {
+                    Done::Replay { rc, .. } => Done::Replay { rc, token: None },
+                    Done::Reused { rc } => Done::Reused { rc },
+                    Done::Applied(_) => unreachable!("the gate never applies"),
+                });
+            }
+            let Some(p) = im.device_plans.get(&n).filter(|p| p.who == *who) else {
+                return Err(DeviceApplyErr::NotFound);
+            };
+            // the scope is judged per op type again, for every op, before
+            // any op runs: a grant can be narrower than at plan time
+            for (i, st) in p.steps.iter().enumerate() {
+                let call = Call {
+                    device: &st.device,
+                    action: &st.action,
+                    args: &st.args,
+                };
+                if let Err(e) = hub.authorize(grant, &call) {
+                    let mut pr = Problem::new(format!("/plan_id/ops/{i}"), e.code, e.message);
+                    if let Some(f) = e.fix {
+                        pr = pr.fix(f);
+                    }
+                    return Err(DeviceApplyErr::Refused(Refused {
+                        lead: Some(pr.code),
+                        problems: vec![pr],
+                        ..Default::default()
+                    }));
+                }
+            }
+            // single use: gone after this call, whatever happens
+            let plan = im.device_plans.remove(&n).expect("checked just above");
+            if plan.expires_ms <= now {
+                return Err(DeviceApplyErr::Expired);
+            }
+            (plan, hash)
+        };
+        // the lock is not held while ops run: they can take a while
+        let total = plan.steps.len();
+        let mut results: Vec<StepResult> = Vec::new();
+        let mut last_receipt = None;
+        for (i, st) in plan.steps.iter().enumerate() {
+            let last = i + 1 == total;
+            let r = self.run_step(
+                hub,
+                who,
+                grant,
+                n,
+                &plan.digest,
+                i,
+                st,
+                if last {
+                    Some((key, hash.as_str()))
+                } else {
+                    None
+                },
+            );
+            if let Some(rc) = r.receipt {
+                last_receipt = Some(rc);
+            }
+            let failed = !r.ok;
+            results.push(r);
+            if failed {
+                // the failed op's record carries no key; bind it below
+                break;
+            }
+        }
+        let mut im = self.im();
+        if let Some(rc) = last_receipt {
+            im.bind(&actor.agent, key, &hash, rc);
+        }
+        im.note_applied(n, &plan.digest);
+        Ok(Done::Applied(DeviceApplyOk {
+            results,
+            total,
+            last_receipt,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_step(
+        &self,
+        hub: &flynnos_devices::Hub,
+        who: &Principal,
+        grant: &Grant,
+        plan: u64,
+        digest: &str,
+        index: usize,
+        st: &Step,
+        key: Option<(&str, &str)>,
+    ) -> StepResult {
+        let mut res = StepResult {
+            index,
+            device: st.device.clone(),
+            action: st.action.clone(),
+            risk: st.risk.as_str(),
+            ok: false,
+            code: None,
+            message: None,
+            summary: None,
+            data: Value::Null,
+            receipt: None,
+            hold: None,
+            fence: None,
+        };
+        let now = self.reader.now_ms();
+        let held = match hub.holds().acquire(&st.device, who.agent(), now) {
+            Ok(h) => h,
+            Err(p) => {
+                res.code = Some(p.code);
+                res.message = Some(p.message);
+                return res;
+            }
+        };
+        res.hold = Some(held.id.clone());
+        res.fence = Some(held.fence);
+        let actor = who.actor();
+        let stamp = self.stamp(who);
+        let args_hash = hash_value(&st.args);
+        let base = DeviceActionRec {
+            phase: "intent".into(),
+            device: st.device.clone(),
+            action: st.action.clone(),
+            version: st.version,
+            risk: st.risk.as_str().into(),
+            plan: format!("pl-{plan}"),
+            // a secret op's arguments are never written down
+            args: (st.risk != Risk::R3Secret).then(|| st.args.clone()),
+            args_hash,
+            why: st.why.clone(),
+            hold: held.id.clone(),
+            fence: held.fence,
+            intent: None,
+            ok: None,
+            code: None,
+            summary: None,
+            snapshot: None,
+            snapshot_hash: None,
+        };
+        let role = who.role().as_str();
+        let intent_no = match self.writer.device_action(&actor, &stamp, base.clone(), |no| {
+            json!({"interim": 1, "op": "device", "phase": "intent", "da": no, "plan": format!("pl-{plan}"), "role": role})
+        }) {
+            Ok((no, _)) => no,
+            Err(f) => {
+                // no log, no door: nothing ran
+                res.code = Some("unavailable");
+                res.message = Some(format!(
+                    "the intent could not be recorded ({}); the op did not run",
+                    cut(&f.message)
+                ));
+                return res;
+            }
+        };
+        let call = Call {
+            device: &st.device,
+            action: &st.action,
+            args: &st.args,
+        };
+        let run = hub.run(grant, &call, self.reader.now_ms());
+        let mut rec = DeviceActionRec {
+            phase: "outcome".into(),
+            intent: Some(intent_no),
+            ..base
+        };
+        match &run {
+            Ok(o) => {
+                res.ok = true;
+                res.summary = Some(cut(&o.summary));
+                rec.ok = Some(true);
+                rec.summary = Some(cut(&o.summary));
+                if let Some(s) = &o.snapshot {
+                    let text = flynnos_items::canon::canonical(s);
+                    rec.snapshot_hash = Some(hash_value(s));
+                    if text.len() <= MAX_SNAPSHOT_BYTES {
+                        rec.snapshot = Some(s.clone());
+                    }
+                }
+                res.data = flynnos_devices::untrusted::mark_value(
+                    &format!("device.{}", st.device),
+                    &o.data,
+                );
+            }
+            Err(p) => {
+                res.code = Some(p.code);
+                res.message = Some(p.message.clone());
+                rec.ok = Some(false);
+                rec.code = Some(p.code.into());
+                rec.summary = Some(cut(&p.message));
+            }
+        }
+        let ok = res.ok;
+        let digest = digest.to_owned();
+        let write = self.writer.device_action(&actor, &stamp, rec, |no| {
+            let mut b = json!({"interim": 1, "op": "device", "phase": "outcome", "da": no, "plan": format!("pl-{plan}"), "digest": digest, "role": role});
+            // the key is bound by the last record of the call
+            if let Some((k, h)) = key.filter(|_| ok) {
+                b["key"] = json!(k);
+                b["hash"] = json!(h);
+            }
+            b
+        });
+        match write {
+            Ok((_, c)) => res.receipt = Some(c.no),
+            Err(f) => {
+                // the op ran; say so, and that it is not in the ledger
+                res.message = Some(format!(
+                    "the outcome could not be recorded ({}); check the device",
+                    cut(&f.message)
+                ));
+            }
+        }
+        drop(held);
+        res
+    }
+}
+
+impl Interim {
+    /// The digest of device plan `n`, live or already applied.
+    pub(crate) fn digest_of_device(&self, n: u64) -> Option<String> {
+        self.device_plans
+            .get(&n)
+            .map(|p| p.digest.clone())
+            .or_else(|| self.applied.get(&n).cloned())
+    }
+}
