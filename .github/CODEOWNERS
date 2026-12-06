@@ -1,0 +1,10 @@
+# The GEM checker and the lists it reads change only with Flynn's review
+# (docs/gem/README.md). Branch rules require a code-owner review on main.
+/.github/CODEOWNERS @rafe-walker
+/tools/gem-check/ @rafe-walker
+/docs/gem/README.md @rafe-walker
+/crates/flynnos-items/src/gem.rs @rafe-walker
+/crates/flynnos-mcp/src/gem.rs @rafe-walker
+/crates/flynnos-tickets/src/gem.rs @rafe-walker
+/crates/flynnosd/src/gem.rs @rafe-walker
+/crates/portal-live/src/gem.rs @rafe-walker

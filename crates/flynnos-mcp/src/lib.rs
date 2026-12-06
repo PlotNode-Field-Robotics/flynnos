@@ -16,6 +16,7 @@ pub mod budget;
 pub mod cli;
 pub mod core;
 pub mod devices;
+pub mod gem;
 pub mod hub;
 pub mod logs;
 pub mod reads;

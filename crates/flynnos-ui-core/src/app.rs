@@ -48,6 +48,8 @@ pub enum Event {
     Gridd(GriddStatus),
     /// Runs an action directly (a click, a menu item).
     Run(ActionId),
+    /// Pasted text (the shell's paste, with newlines kept).
+    Paste(String),
     /// The pop-up terminal's screen from the shell (a session grid), or
     /// `None` when the shell has no session.
     Terminal(Option<TerminalVm>),
@@ -380,6 +382,13 @@ impl Model {
             Event::Tick { elapsed_ms } => {
                 self.elapsed_ms = elapsed_ms;
                 self.advance_boot();
+                for l in &mut self.lenses {
+                    l.tick(elapsed_ms);
+                }
+                Vec::new()
+            }
+            Event::Paste(text) => {
+                self.paste(&text);
                 Vec::new()
             }
             Event::BootCheck(check) => {
@@ -451,7 +460,70 @@ impl Model {
                 self.hint_key(key);
                 Vec::new()
             }
-            Mode::Normal => self.normal_key(key),
+            Mode::Normal => {
+                if self.text_key(key) {
+                    return Vec::new();
+                }
+                self.normal_key(key)
+            }
+        }
+    }
+
+    /// The lens that owns the innermost open overlay, by id.
+    fn overlay_owner(&self) -> Option<(String, String)> {
+        let o = self.overlays.last()?;
+        let owner = o.split('.').next()?.to_string();
+        Some((owner, o.clone()))
+    }
+
+    /// Offers a key to the lens whose text overlay is open. True when taken.
+    fn text_key(&mut self, key: KeyPress) -> bool {
+        let Some((owner, overlay)) = self.overlay_owner() else {
+            return false;
+        };
+        let outcome = self
+            .lenses
+            .iter_mut()
+            .find(|l| l.id() == owner && l.wants_text(&overlay))
+            .and_then(|l| l.text_key(&overlay, key));
+        match outcome {
+            Some(o) => {
+                self.pending.clear();
+                self.apply_lens(&owner, o);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        if self.screen != Screen::Main || self.mode != Mode::Normal {
+            return;
+        }
+        let (owner, overlay) = match self.overlay_owner() {
+            Some((o, name)) => (o, Some(name)),
+            // No overlay: the lens named like the focused panel gets it.
+            None => (self.focus.as_str().to_string(), None),
+        };
+        let outcome = self
+            .lenses
+            .iter_mut()
+            .find(|l| l.id() == owner)
+            .and_then(|l| l.paste(overlay.as_deref(), text));
+        if let Some(o) = outcome {
+            self.apply_lens(&owner, o);
+        }
+    }
+
+    fn close_overlays_from(&mut self, keep: usize) {
+        while self.overlays.len() > keep {
+            let Some(name) = self.overlays.pop() else {
+                break;
+            };
+            let owner = name.split('.').next().unwrap_or_default().to_string();
+            if let Some(l) = self.lenses.iter_mut().find(|l| l.id() == owner) {
+                l.overlay_closed(&name);
+            }
         }
     }
 
@@ -566,7 +638,7 @@ impl Model {
             self.zoomed = Some(p);
         }
         if p != self.focus {
-            self.overlays.clear();
+            self.close_overlays_from(0);
         }
         self.focus = p;
     }
@@ -608,6 +680,11 @@ impl Model {
             }
             LensOutcome::CloseOverlay => {
                 self.overlays.pop();
+            }
+            LensOutcome::Sequence(list) => {
+                for o in list {
+                    self.apply_lens(lens, o);
+                }
             }
             LensOutcome::None => {}
         }
@@ -680,7 +757,7 @@ impl Model {
                 } else if self.help_open {
                     self.help_open = false;
                 } else if !self.overlays.is_empty() {
-                    self.overlays.pop();
+                    self.close_overlays_from(self.overlays.len() - 1);
                 } else {
                     self.zoomed = None;
                 }
@@ -915,7 +992,16 @@ impl Model {
             });
         }
         if let Some(o) = self.overlays.last() {
-            return Some(OverlayVm::Lens { name: o.clone() });
+            let owner = o.split('.').next().unwrap_or_default();
+            let body = self
+                .lenses
+                .iter()
+                .find(|l| l.id() == owner)
+                .and_then(|l| l.overlay_body(o));
+            return Some(OverlayVm::Lens {
+                name: o.clone(),
+                body,
+            });
         }
         None
     }

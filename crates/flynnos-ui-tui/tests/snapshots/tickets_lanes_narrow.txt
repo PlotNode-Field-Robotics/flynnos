@@ -1,0 +1,30 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                          Flynn
+
+ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
+ ┃ TICKETS                                                                                    [t] ┃
+ ┃                                                                          LIST  LANES  v switch ┃
+ ┃ / filter: open + done in 7d · sort: -urgency   lanes come from status groups · open + done in  ┃
+ ┃                                                                                                ┃
+ ┃ ┏━━━━━━━━━━━━┓ ┌────────────┐ ┌────────────┐ ┌────────────┐ ┏━━━━━━━━━━━━┓ ┌────────────┐      ┃
+ ┃ ┃✦ IDEAS    2┃ │· TO DO    6│ │◆ IN PROG… 2│ │■ BLOCKED… 2│ ┃? NEEDS F… 2┃ │✓ DONE     4│      ┃
+ ┃ ┃            ┃ │            │ │            │ │            │ ┃            ┃ │            │      ┃
+ ┃ ┃▌FT-58   wa…┃ │ FT-103  -2…│ │ FT-88   ◐ …│ │ FT-77   wa…│ ┃ FT-97   ch…┃ │ FT-86   to…│      ┃
+ ┃ ┃ Buy freezer┃ │ Kia oil    │ │ Solar      │ │ LoRa       │ ┃ Approve:   ┃ │ Fridge     │      ┃
+ ┃ ┃ thermometer┃ │ change     │ │ charger    │ │ antenna    │ ┃ freezer    ┃ │ filter     │      ┃
+ ┃ ┃ purchase ·…┃ │ vehicles   │ │ home.solar │ │ purchase ·…│ ┃ question ·…┃ │ home.kitch…│      ┃
+ ┃ ┃            ┃ │            │ │            │ │            │ ┃            ┃ │            │      ┃
+ ┃ ┃ FT-109  sp…┃ │ FT-55   de…│ │ FT-70   ac…│ │ FT-90   by…│ ┃ FT-99   Cl…┃ │ FT-84   ye…│      ┃
+ ┃ ┃ Idea: rain ┃ │ Truck      │ │ Solar      │ │ Battery    │ ┃ Which LoRa ┃ │ Backup     │      ┃
+ ┃ ┃ gauge on   ┃ │ registratio│ │ upgrade    │ │ bank       │ ┃ antenna?   ┃ │ restore    │      ┃
+ ┃ ┃ flynnos.ou…┃ │ vehicles   │ │ home.solar │ │ home.solar │ ┃ question ·…┃ │ flynnos    │      ┃
+ ┃ ┃            ┃ │            │ │            │ │            │ ┃            ┃ │            │      ┃
+ ┃ ┃            ┃ │ FT-62   thu│ │            │ │            │ ┃            ┃ │ FT-80   ca…│      ┃
+ ┃ ┃            ┃ │ Water      │ │            │ │            │ ┃            ┃ │ Old gate   │      ┃
+ ┃ ┃            ┃ │ filter swap│ │            │ │            │ ┃            ┃ │ motor      │      ┃
+ ┃ ┃            ┃ │ home.water │ │            │ │            │ ┃            ┃ │ canceled ·…│      ┃
+ ┃ ┗━━━━━━━━━━━━┛ └────────────┘ └────────────┘ └────────────┘ ┗━━━━━━━━━━━━┛ └────────────┘      ┃
+ ┃                                                                                                ┃
+ ┃ h/l lane · j/k card · < > move card · enter open · v list · W done window                      ┃
+ ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
+
+ NORMAL  main › tickets   enter open   / filter   s sort   v lanes / list            ? keys    14pt

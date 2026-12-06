@@ -478,7 +478,6 @@ fn screenshot(args: &[String]) -> Result<(), String> {
     let live = go_live(&mut model, cfg);
     let backend = adapter.get_info().backend.to_string();
     boot_checks(&mut model, &theme, &glyphs, &backend);
-    model.update(Event::Clock("14:22 MST".into()));
     // Live data: wait until every check has an answer (or 25 s), as the real
     // load screen does, so a screenshot shows what the window would.
     if get("--screen").as_deref() != Some("boot") || get("--wait").is_some() {

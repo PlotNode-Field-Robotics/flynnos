@@ -10,6 +10,9 @@
 #            It also holds the tamper lemmas (docs/proofs/chain-tamper.md). The old
 #            whole-ledger harness chain_tamper_detected is gone: it ran the runner
 #            out of memory. kani.sh has a memory guard (exit 3, "out of memory").
+#   gem      gem-check audit: every registered thing has a GEM page, no stale or
+#            orphan page, and the stub count. Findings open or update the issue
+#            "nightly: GEM audit".
 #   report   the only job with issues: write. Files the issues above.
 name: nightly
 
@@ -170,8 +173,41 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  # GEM audit: every registered thing has a page, no stale hash, no orphan page,
+  # and the total stub count. Never blocks anything; `report` files the issue.
+  gem:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Audit
+        run: |
+          mkdir -p "$RUNNER_TEMP/gem"
+          # exit 0 clean, 1 findings (a finding, not a failure), anything else is a failed job
+          rc=0
+          cargo run --locked -q -p gem-check -- audit --summary "$RUNNER_TEMP/gem/audit.md" > "$RUNNER_TEMP/gem/out.txt" || rc=$?
+          cat "$RUNNER_TEMP/gem/out.txt" >> "$GITHUB_STEP_SUMMARY"
+          case $rc in
+            0) ;;
+            1) echo findings > "$RUNNER_TEMP/gem/failed" ;;
+            *) echo "::error::gem-check audit failed to run (exit $rc)"; exit "$rc" ;;
+          esac
+          [ -s "$RUNNER_TEMP/gem/audit.md" ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gem-audit
+          path: ${{ runner.temp }}/gem
+          retention-days: 14
+
   report:
-    needs: [mutants, kani]
+    needs: [mutants, kani, gem]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -182,6 +218,12 @@ jobs:
         with:
           pattern: mutants-shard-*
           path: ${{ runner.temp }}/shards
+        continue-on-error: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gem-audit
+          path: ${{ runner.temp }}/gem
         continue-on-error: true
 
       - name: File the issues
@@ -240,6 +282,27 @@ jobs:
             else
               gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/body.md"
             fi
+          fi
+
+          # 1b. GEM audit: missing, stale or orphan pages open or update one issue; stubs alone are debt and only counted.
+          gem_ok=$(echo "$NEEDS" | jq -r '.gem.result')
+          if [ "$gem_ok" != success ]; then
+            echo "the gem job did not succeed ($gem_ok): the GEM issue is left alone"
+          elif [ -f "$RUNNER_TEMP/gem/failed" ] && [ -s "$RUNNER_TEMP/gem/audit.md" ]; then
+            title="nightly: GEM audit"
+            # a GitHub issue body holds 65536 characters; cut on a line (LC_ALL=C: bytes), never mid-character
+            { awk '{ n += length($0) + 1; if (n > 60000) exit; print }' "$RUNNER_TEMP/gem/audit.md"; echo; echo "Run: $run_url. How to fix: docs/gem/README.md. Rewritten each night; this never blocks a pull request."; } > "$RUNNER_TEMP/gembody.md"
+            num=$(find_issue "$title" all)
+            if [ -n "$num" ]; then
+              gh issue edit "$num" --repo "$repo" --body-file "$RUNNER_TEMP/gembody.md"
+              gh issue reopen "$num" --repo "$repo" 2>/dev/null || true
+            else
+              gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/gembody.md"
+            fi
+          elif [ -s "$RUNNER_TEMP/gem/audit.md" ]; then
+            # clean: only when the audit report was downloaded (that step may fail quietly)
+            num=$(find_issue "nightly: GEM audit" open)
+            [ -z "$num" ] || gh issue close "$num" --repo "$repo" --comment "The GEM audit is clean as of $run_url"
           fi
 
           # 2. A red job is a finding too.

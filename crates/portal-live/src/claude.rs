@@ -202,7 +202,9 @@ pub fn poll(client: &mut McpClient, shared: &Shared) -> Result<String, LinkError
             let v = ClaudeView::parse(fields, "portal");
             let n = fields["events"].as_array().map_or(0, Vec::len);
             let d = format!("{n} events in the window");
+            let started = fields["epoch"].as_u64().and_then(feed_started_ms);
             shared.update(|s| {
+                s.claude_feed_started_ms = started;
                 s.claude.set(v);
             });
             Ok(d)
@@ -237,6 +239,29 @@ fn ago(ms: u64) -> String {
         format!("{}m ago", s / 60)
     } else {
         format!("{}h ago", s / 3600)
+    }
+}
+
+/// The wall-clock start of a feed from its boot epoch (milliseconds times
+/// 1024, plus a counter). `None` for an epoch that is not a plausible time.
+fn feed_started_ms(epoch: u64) -> Option<u64> {
+    let ms = epoch / 1024;
+    (ms > 1_000_000_000_000).then_some(ms)
+}
+
+/// HH:MM in the home zone (`FLYNNOS_TIME_ZONE`, else America/Phoenix).
+fn home_hhmm(ms: u64) -> Option<String> {
+    let name = std::env::var("FLYNNOS_TIME_ZONE").unwrap_or_else(|_| "America/Phoenix".into());
+    let tz = jiff::tz::TimeZone::get(&name).unwrap_or(jiff::tz::TimeZone::UTC);
+    let ts = jiff::Timestamp::from_millisecond(i64::try_from(ms).ok()?).ok()?;
+    Some(ts.to_zoned_datetime(tz).strftime("%H:%M").to_string())
+}
+
+/// What the panel says when the feed holds nothing from any agent.
+fn empty_text(started_ms: Option<u64>) -> String {
+    match started_ms.and_then(home_hhmm) {
+        Some(t) => format!("feed restarted at {t} · waiting for the first call"),
+        None => "no Claude session yet · waiting for the first call".into(),
     }
 }
 
@@ -431,9 +456,7 @@ impl Lens for ClaudeLens {
                         l.extend(lines(v));
                         Body::Text(l)
                     }
-                    (Some(None), _) => {
-                        Body::Empty("no Claude session yet · waiting for the first call".into())
-                    }
+                    (Some(None), _) => Body::Empty(empty_text(s.claude_feed_started_ms)),
                     (None, _) => Body::Empty(match &s.link {
                         Link::NotConfigured => "no connector · see the System panel".into(),
                         Link::Down { .. } => "no data · ARCADE unreachable".into(),
@@ -484,6 +507,21 @@ mod tests {
             .collect();
         f["events"] = Value::Array(only);
         assert!(ClaudeView::parse(&f, "portal").is_none());
+    }
+
+    #[test]
+    fn an_empty_feed_says_when_it_restarted() {
+        // 2026-12-06 22:12 UTC is 15:12 in Phoenix (no DST, UTC-7)
+        let ms: u64 = 1_796_595_120_000;
+        assert_eq!(feed_started_ms(ms * 1024 + 5), Some(ms));
+        assert_eq!(feed_started_ms(1), None);
+        assert_eq!(home_hhmm(ms).as_deref().map(str::len), Some(5), "HH:MM");
+        let t = empty_text(Some(ms));
+        assert!(
+            t.starts_with("feed restarted at ") && t.contains("waiting"),
+            "{t}"
+        );
+        assert!(empty_text(None).starts_with("no Claude session yet"));
     }
 
     #[test]

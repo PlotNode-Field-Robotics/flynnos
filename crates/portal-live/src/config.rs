@@ -18,6 +18,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub use crate::gem::{CONNECTOR_KEYS, TERMINAL_KEYS};
+
 /// How the MCP child process is started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -90,7 +92,7 @@ pub fn parse(text: &str, home: Option<&str>) -> Result<LiveConfig, String> {
         let p = table(p, "portal")?;
         if let Some(t) = p.get("terminal") {
             let t = table(t, "portal.terminal")?;
-            keys(t, &["host"], "portal.terminal")?;
+            keys(t, TERMINAL_KEYS, "portal.terminal")?;
             cfg.terminal = Some(TerminalConfig {
                 host: host_of(t, "portal.terminal")?,
             });
@@ -104,11 +106,15 @@ fn table<'a>(v: &'a toml::Value, name: &str) -> Result<&'a toml::Table, String> 
         .ok_or_else(|| format!("flynnos.toml: [{name}] must be a table"))
 }
 
-fn keys(t: &toml::Table, allowed: &[&str], name: &str) -> Result<(), String> {
-    match t.keys().find(|k| !allowed.contains(&k.as_str())) {
+fn keys(t: &toml::Table, allowed: &[(&str, &str)], name: &str) -> Result<(), String> {
+    match t.keys().find(|k| !allowed.iter().any(|(a, _)| a == k)) {
         Some(k) => Err(format!(
             "flynnos.toml: unknown key `{k}` in [{name}] (known: {})",
-            allowed.join(", ")
+            allowed
+                .iter()
+                .map(|(a, _)| *a)
+                .collect::<Vec<_>>()
+                .join(", ")
         )),
         None => Ok(()),
     }
@@ -161,18 +167,7 @@ fn list(t: &toml::Table, key: &str, name: &str) -> Result<Vec<String>, String> {
 
 fn connector(t: &toml::Table, home: Option<&str>) -> Result<Connector, String> {
     let name = "connectors.arcade";
-    keys(
-        t,
-        &[
-            "transport",
-            "host",
-            "identity",
-            "ssh_args",
-            "program",
-            "args",
-        ],
-        name,
-    )?;
+    keys(t, CONNECTOR_KEYS, name)?;
     let transport = string(t, "transport", name)?.unwrap_or_else(|| "ssh".into());
     match transport.as_str() {
         "ssh" => {

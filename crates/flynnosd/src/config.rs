@@ -64,6 +64,8 @@ impl Remote {
     }
 }
 
+pub use crate::gem::KEYS;
+
 /// The commented template written by `flynnosd install` when no config exists.
 pub const TEMPLATE: &str = "\
 # FlynnOS service config. Every key is optional; these are the defaults.
@@ -449,6 +451,66 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_list_is_what_the_parser_reads() {
+        // A float is never valid for any key, so a known key fails as
+        // "invalid"; only an unknown key fails as "unknown".
+        let unknown = |text: &str| matches!(Config::parse(text), Err(ConfigError::Unknown(_)));
+        let client = "[[remote.client]]\nclient_id = \"https://c.example/id\"\nname = \"n\"\nagent = \"a\"\nredirect_uris = [\"https://c.example/cb\"]\nscopes = [\"flynnos:read\"]\n";
+        for (k, _) in KEYS {
+            let text = if let Some(key) = k.strip_prefix("remote.client[].") {
+                // everything else valid, so an unread key reaches the leftovers check
+                client
+                    .lines()
+                    .filter(|l| !l.starts_with(&format!("{key} =")))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + &format!("\n{key} = 0.5\n[remote]\npublic_url = \"https://m.example\"")
+            } else if let Some(key) = k.strip_prefix("device[].") {
+                // device keys are checked by flynnos-devices, which names a
+                // wrong key's place (never `Unknown`); it must still parse
+                let (door, key) = key.split_once('.').unwrap_or(("", key));
+                if door.is_empty() {
+                    format!("[[device]]\n{key} = 0.5")
+                } else {
+                    format!("[[device]]\n[device.{door}]\n{key} = 0.5")
+                }
+            } else if let Some(key) = k.strip_prefix("remote.") {
+                format!("[remote]\npublic_url = \"https://m.example\"\n{key} = 0.5")
+            } else {
+                match k.split_once('.') {
+                    None => format!("{k} = 0.5"),
+                    Some((section, key)) => format!("[{section}]\n{key} = 0.5"),
+                }
+            };
+            assert!(!unknown(&text), "{k} is not read by Config::parse");
+        }
+        // the other way: every key the template sets is listed
+        let t: toml::Table = TEMPLATE.parse().unwrap();
+        for (sec, v) in &t {
+            match v {
+                toml::Value::Table(inner) => {
+                    for key in inner.keys() {
+                        let full = format!("{sec}.{key}");
+                        assert!(
+                            KEYS.iter().any(|(k, _)| *k == full),
+                            "{full} is in TEMPLATE but not KEYS"
+                        );
+                    }
+                }
+                _ => assert!(
+                    KEYS.iter().any(|(k, _)| k == sec),
+                    "{sec} is in TEMPLATE but not KEYS"
+                ),
+            }
+        }
+        assert!(unknown("no_such_key = 1"));
+        assert!(unknown("[log]\nno_such_key = 1"));
+        assert!(unknown(
+            "[remote]\npublic_url = \"https://m.example\"\nno_such_key = 1"
+        ));
+    }
 
     #[test]
     fn empty_is_defaults() {

@@ -1,0 +1,40 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                            Flynn
+
+ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
+ ┃ TICKETS                                                                                                                                      [t] ┃
+ ┃                                                                                                                            LIST  LANES  v switch ┃
+ ┃ / filter: open · kind=idea · status=new · sort: -urg…  1 │ FT-109  idea · flynnos.outlands · v1                                                  ┃
+ ┃ [state: open ×] [kind: idea ×] [status: new ×]           │ Idea: rain gauge on the mesh                                                          ┃
+ ┃                                                          │ e edit · c comment · a attach · L link · D close · R release claim                    ┃
+ ┃   ID      SUBJECT                     STATUS     DUE     │                                                                                       ┃
+ ┃ ▌✦ FT-109  Idea: rain gauge on the me… new        —      │ LINKS                                                                                 ┃
+ ┃                                                          │ sparked by FT-91                                                                      ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │ status     new ▾                                                                      ┃
+ ┃                                                          │ kind       idea ▾                                                                     ┃
+ ┃                                                          │ priority   none ▾                                                                     ┃
+ ┃                                                          │ category   flynnos › outlands ▾                                                       ┃
+ ┃                                                          │ tags       —                                                                          ┃
+ ┃                                                          │ start      —                                                                          ┃
+ ┃                                                          │ planned    —                                                                          ┃
+ ┃                                                          │ due        —                                                                          ┃
+ ┃                                                          │ waiting on —                                                                          ┃
+ ┃                                                          │ holder     —                                                                          ┃
+ ┃                                                          │ epic       —                                                                          ┃
+ ┃                                                          │ created    nov 28 · flynn                                                             ┃
+ ┃                                                          │ edited     15:50 · claude                                                             ┃
+ ┃                                                          │ history    1 changes · who · why                                                      ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃ view inbox                                               │                                                                                       ┃
+ ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats │                                                                                       ┃
+ ┃ $ purchase ✦ idea · j/k move · enter open                │                                                                                       ┃
+ ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
+
+ NORMAL  main › tickets   enter open   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump   V views            ? keys    14pt
