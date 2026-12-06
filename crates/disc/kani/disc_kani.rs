@@ -28,14 +28,21 @@
 //!   `header_refuses_epoch_zero`: the named defect gives the named refusal.
 //! - `seal_roundtrip`, `seal_refuses_wrong_length`: the 45-byte payload.
 //!
-//! State harnesses (compiled only with `--cfg kani_state`; the nightly workflow
-//! runs `chain_tamper_detected` that way, as a separate and slower job step):
-//! - `chain_tamper_detected`: one fixed two-record ledger, 257 exported bytes;
-//!   flipping any bits of any one byte is refused by `decode_all` or
-//!   `verify_chain`, or moves the chain head. Not a claim about every ledger.
-//!   KNOWN ISSUE: with unwind 34 this fails its unwinding assertion; it needs
-//!   an unwind bound of at least 170, which is set below. It may still be too
-//!   slow; the workflow gives it its own time limit and reports the outcome.
+//! Tamper lemmas (the structure behind "a changed ledger has a different head";
+//! the written argument is `docs/proofs/chain-tamper.md`). They replace the
+//! old whole-ledger harness `chain_tamper_detected` (unwind 170), which ran the
+//! runner out of memory and is gone. No hash is involved in any of them:
+//! - `record_decode_is_canonical`: whatever `Record::decode` accepts,
+//!   `Record::encode` reproduces byte for byte.
+//! - `different_headers_encode_differently`: two headers that both encode and
+//!   are not equal give different bytes.
+//! - `step_checks_sound`: when one replay step's checks pass, the record's
+//!   `seq`, `prev`, `phash` and `plen` are exactly the expected values, time and
+//!   epoch do not go back, and b2 is set only on a clamp.
+//! - `step_refuses_seq`, `step_refuses_prev`, `step_refuses_phash`: the named
+//!   defect gives the named refusal.
+//!
+//! State harnesses (compiled only with `--cfg kani_state`; NOT run):
 //! - `append_from_empty`, `append_leaves_input_alone`,
 //!   `replay_reproduces_append`: NOT RUN. They need `State`'s B-trees in
 //!   symbolic execution, which Kani 0.68.0 could not finish in 25 minutes each
@@ -50,8 +57,8 @@
 #[cfg(kani)]
 mod proofs {
     use disc::{
-        append, Ctx, Digest, Draft, FormatError, Header, Seal, State, BASE_LEN, BASIS_LEN,
-        FLAG_CLAMPED, SEAL_LEN,
+        append, step_checks, Ctx, Digest, Draft, FormatError, Header, Record, Seal, State,
+        VerifyKind, BASE_LEN, BASIS_LEN, FLAG_CLAMPED, SEAL_LEN,
     };
 
     /// A digest that changes whenever any one byte of the input changes. Each
@@ -136,6 +143,7 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::solver(kissat)]
     #[kani::unwind(140)]
     fn header_roundtrip() {
         let h = any_header();
@@ -161,6 +169,7 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::solver(kissat)]
     #[kani::unwind(140)]
     fn header_decode_is_canonical() {
         let buf: [u8; 137] = kani::any();
@@ -177,6 +186,107 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::solver(kissat)]
+    #[kani::unwind(140)]
+    fn record_decode_is_canonical() {
+        let buf: [u8; 139] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= 139);
+        if let Ok((r, used)) = Record::decode(&buf[..n]) {
+            kani::cover!(r.header.basis.is_none(), "an accepted record without a basis");
+            kani::cover!(!r.payload.is_empty(), "an accepted record with a payload");
+            assert!(used <= n);
+            let again = r.encode().expect("an accepted record re-encodes");
+            assert!(again.len() == used);
+            assert!(again[..] == buf[..used]);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    #[kani::unwind(140)]
+    fn different_headers_encode_differently() {
+        let a = any_header();
+        let b = any_header();
+        kani::assume(a != b);
+        if let (Ok(x), Ok(y)) = (a.encode(), b.encode()) {
+            kani::cover!(true, "two different headers that both encode");
+            assert!(x != y);
+        }
+    }
+
+    fn any_step() -> (Header, usize, [u8; 32], u64, [u8; 32], Option<i64>, u16) {
+        let has_t: bool = kani::any();
+        let t: i64 = kani::any();
+        (
+            any_header(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            if has_t { Some(t) } else { None },
+            kani::any(),
+        )
+    }
+
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    #[kani::unwind(140)]
+    fn step_checks_sound() {
+        let (hd, plen, ph, seq, prev, t_prev, epoch) = any_step();
+        if step_checks(&hd, plen, &ph, seq, &prev, t_prev, epoch).is_ok() {
+            kani::cover!(t_prev.is_some(), "a step that passes with a previous time");
+            kani::cover!(hd.flags & FLAG_CLAMPED != 0, "a step that passes on a clamp");
+            assert!(hd.check().is_ok());
+            assert!(usize::try_from(hd.plen) == Ok(plen));
+            assert!(hd.seq == seq);
+            assert!(hd.prev == prev);
+            assert!(hd.phash == ph);
+            if let Some(p) = t_prev {
+                assert!(hd.t >= p);
+            }
+            if hd.flags & FLAG_CLAMPED != 0 {
+                assert!(t_prev == Some(hd.t));
+            }
+            assert!(hd.epoch >= epoch);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    #[kani::unwind(140)]
+    fn step_refuses_seq() {
+        let (hd, plen, ph, seq, prev, t_prev, epoch) = any_step();
+        kani::assume(hd.check().is_ok() && usize::try_from(hd.plen) == Ok(plen));
+        kani::assume(hd.seq != seq);
+        kani::cover!(true, "the assumptions can be met");
+        assert!(step_checks(&hd, plen, &ph, seq, &prev, t_prev, epoch) == Err(VerifyKind::Seq));
+    }
+
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    #[kani::unwind(140)]
+    fn step_refuses_prev() {
+        let (hd, plen, ph, seq, prev, t_prev, epoch) = any_step();
+        kani::assume(hd.check().is_ok() && usize::try_from(hd.plen) == Ok(plen));
+        kani::assume(hd.seq == seq && hd.prev != prev);
+        kani::cover!(true, "the assumptions can be met");
+        assert!(step_checks(&hd, plen, &ph, seq, &prev, t_prev, epoch) == Err(VerifyKind::Prev));
+    }
+
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    #[kani::unwind(140)]
+    fn step_refuses_phash() {
+        let (hd, plen, ph, seq, prev, t_prev, epoch) = any_step();
+        kani::assume(hd.check().is_ok() && usize::try_from(hd.plen) == Ok(plen));
+        kani::assume(hd.seq == seq && hd.prev == prev && hd.phash != ph);
+        kani::cover!(true, "the assumptions can be met");
+        assert!(step_checks(&hd, plen, &ph, seq, &prev, t_prev, epoch) == Err(VerifyKind::Phash));
+    }
+
+    #[kani::proof]
+    #[kani::solver(kissat)]
     #[kani::unwind(140)]
     fn header_refuses_short() {
         let buf: [u8; 137] = kani::any();
@@ -194,6 +304,7 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::solver(kissat)]
     #[kani::unwind(140)]
     fn header_refuses_version() {
         let buf: [u8; 137] = kani::any();
@@ -203,6 +314,7 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::solver(kissat)]
     #[kani::unwind(140)]
     fn header_refuses_reserved_flags() {
         let buf: [u8; 137] = kani::any();
@@ -213,6 +325,7 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::solver(kissat)]
     #[kani::unwind(140)]
     fn header_refuses_label() {
         let buf: [u8; 137] = kani::any();
@@ -224,6 +337,7 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::solver(kissat)]
     #[kani::unwind(140)]
     fn header_refuses_epoch_zero() {
         let buf: [u8; 137] = kani::any();
@@ -238,6 +352,7 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::solver(kissat)]
     fn seal_roundtrip() {
         let s = Seal {
             first: kani::any(),
@@ -258,6 +373,7 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::solver(kissat)]
     #[kani::unwind(60)]
     fn seal_refuses_wrong_length() {
         let buf: [u8; 48] = kani::any();
@@ -271,8 +387,7 @@ mod proofs {
     // sealed payload hashes in `BTreeMap` / `BTreeSet`. They sit in a module
     // that is compiled only with `--cfg kani_state`, and carry the proof
     // attribute only behind `cfg_attr`, so the workflow's plain-attribute
-    // search does not find them. Only `chain_tamper_detected` is run (by name,
-    // in its own step). The others are NOT run. Reason (GitHub runs, Kani
+    // search does not find them. None of them is run. Reason (GitHub runs, Kani
     // 0.68.0, 2026-12-05): with the 32-byte `memcmp` floor on the unwind bound
     // (33), a single `append` from the empty ledger with a concrete draft
     // already runs past 25 minutes in symbolic execution, because Kani unrolls
@@ -287,47 +402,6 @@ mod proofs {
             append, decode_all, encode_all, replay, verify_chain, Ctx, Draft, Seal, State,
             FLAG_CLAMPED,
         };
-
-        // chain_tamper_detected: unwind bound, worst case. The fixed ledger is
-        // record 0 (105-byte header + 2-byte payload = 107 bytes) and record 1,
-        // the seal (105 + 45 = 150), so 257 bytes. Flipping byte 40, the low byte
-        // of record 0's `plen`, can make `plen` as large as 257 - 105 = 152 and
-        // still leave enough bytes for `decode` to accept the record, so
-        // `payload_hash` can see 152 bytes: ceil(152 / 32) = 5 blocks of `Lin`,
-        // 5 + 1 = 6 for the unwinding assertion. The binding loop is `memcmp` on
-        // a 32-byte array (every `prev` / `phash` / head comparison): 32 trips
-        // need unwind 33. 34 covers both of those, but it is NOT enough: the
-        // check fails its unwinding assertion at 34, so some loop on this path
-        // runs more often than the two counted above. The bound needs to be at
-        // least 170, so it is 170. Unwinding assertions stay on, so a too-low
-        // bound fails the proof instead of passing it. Whether the proof then
-        // finishes in reasonable time is what the nightly run reports.
-        #[cfg_attr(kani, kani::proof)]
-        #[kani::unwind(170)]
-        fn chain_tamper_detected() {
-            let s = append(&State::new(), &[draft(1, b"hi")], &ctx(1000), &Lin).expect("append");
-            let head = s.head();
-            let mut bytes = encode_all(s.records()).expect("encode");
-            let i: usize = kani::any();
-            kani::assume(i < bytes.len());
-            let m: u8 = kani::any();
-            kani::assume(m != 0);
-            bytes[i] ^= m;
-            let detected = match decode_all(&bytes) {
-                Err(_) => {
-                    kani::cover!(true, "a tamper that decode_all refuses");
-                    true
-                }
-                Ok(rs) => match verify_chain(&rs, &Lin) {
-                    Err(_) => {
-                        kani::cover!(true, "a tamper that decodes but fails verify_chain");
-                        true
-                    }
-                    Ok(h) => h != head,
-                },
-            };
-            assert!(detected);
-        }
 
         #[cfg_attr(kani, kani::proof)]
         #[kani::unwind(34)]

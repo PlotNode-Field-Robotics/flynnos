@@ -7,9 +7,9 @@
 #            the job summary; a survivor that was not in the last issue is a "new
 #            survivor" and opens or updates the issue "nightly: mutation survivors".
 #   kani     the Kani proof harnesses in crates/disc/kani/disc_kani.rs, Kani pinned.
-#            `chain_tamper_detected` (unwind 170) is heavy and runs only on a manual
-#            dispatch with heavy_kani ticked; a memory guard in kani.sh ends it
-#            cleanly ("out of memory", exit 3) instead of killing the runner.
+#            It also holds the tamper lemmas (docs/proofs/chain-tamper.md). The old
+#            whole-ledger harness chain_tamper_detected is gone: it ran the runner
+#            out of memory. kani.sh has a memory guard (exit 3, "out of memory").
 #   report   the only job with issues: write. Files the issues above.
 name: nightly
 
@@ -17,11 +17,6 @@ on:
   schedule:
     - cron: "41 4 * * *"
   workflow_dispatch:
-    inputs:
-      heavy_kani:
-        description: "Also prove chain_tamper_detected (unwind 170). Heavy: needs a lot of RAM; manual only, never on the schedule."
-        type: boolean
-        default: false
 
 permissions: {}
 
@@ -115,9 +110,6 @@ jobs:
   kani:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    outputs:
-      chain_timed_out: ${{ steps.chain.outputs.timed_out }}
-      chain_oom: ${{ steps.chain.outputs.oom }}
     permissions:
       contents: read
     steps:
@@ -156,14 +148,12 @@ jobs:
             (cd "$1" && cargo generate-lockfile)
           }
           mk "$RUNNER_TEMP/kani-main" 's/\r$//'
-          # The state harnesses sit behind cfg(kani_state); this copy turns them on.
-          mk "$RUNNER_TEMP/kani-state" 's/cfg(kani_state)/cfg(kani)/'
           # The plain-attribute harnesses, found from the file itself.
           awk '/#\[kani::proof\]/ {p=1; next} p && match($0, /fn [a-z_0-9]+/) {print "proofs::" substr($0, RSTART+3, RLENGTH-3); p=0}' crates/disc/kani/disc_kani.rs > "$RUNNER_TEMP/harnesses.txt"
           [ -s "$RUNNER_TEMP/harnesses.txt" ] || { echo "::error::no harness found"; exit 1; }
           echo "harnesses: $(tr '\n' ' ' < "$RUNNER_TEMP/harnesses.txt")"
 
-      - name: Prove the main harnesses (25 minutes each)
+      - name: Prove the main harnesses (25 minutes each, memory guarded)
         run: |
           allok=1
           { echo; echo "| harness | verdict | seconds |"; echo "|---|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
@@ -171,27 +161,6 @@ jobs:
             .github/scripts/kani.sh "$RUNNER_TEMP/kani-main" "$h" 1500 "$RUNNER_TEMP/kani-logs" >> "$GITHUB_STEP_SUMMARY" 2>"$RUNNER_TEMP/err.txt" || { allok=0; cat "$RUNNER_TEMP/err.txt" >> "$GITHUB_STEP_SUMMARY"; }
           done < "$RUNNER_TEMP/harnesses.txt"
           [ "$allok" -eq 1 ]
-
-      - name: Prove chain_tamper_detected (manual only, unwind 170, 60 minutes)
-        id: chain
-        if: always() && steps.mk.conclusion == 'success' && github.event_name == 'workflow_dispatch' && inputs.heavy_kani
-        # Known issue: it needs unwind of at least 170 and may still be too slow.
-        # A time-out does not fail the job: the table row says "timed out" and the
-        # report job files one known-issue ticket (once, no nightly comments). A
-        # real failure of the harness still fails the job.
-        run: |
-          { echo; echo "| state harness | verdict | seconds |"; echo "|---|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
-          set +e
-          .github/scripts/kani.sh "$RUNNER_TEMP/kani-state" proofs::state_proofs::chain_tamper_detected 3600 "$RUNNER_TEMP/kani-logs" >> "$GITHUB_STEP_SUMMARY" 2>"$RUNNER_TEMP/err.txt"
-          rc=$?
-          set -e
-          case $rc in
-            0) ;;
-            2) echo "timed_out=true" >> "$GITHUB_OUTPUT" ;;
-            3) echo "oom=true" >> "$GITHUB_OUTPUT"
-               echo "::warning::chain_tamper_detected ran out of memory (known limit); stopped cleanly by the memory guard" ;;
-            *) cat "$RUNNER_TEMP/err.txt" >> "$GITHUB_STEP_SUMMARY"; exit 1 ;;
-          esac
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -219,7 +188,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
-          CHAIN_TIMED_OUT: ${{ needs.kani.outputs.chain_timed_out }}
         run: |
           set -uo pipefail
           export LC_ALL=C
@@ -271,15 +239,6 @@ jobs:
               { echo "New in $run_url :"; echo; echo "Survivors:"; sed 's/^/- /' "$RUNNER_TEMP/new.txt"; echo; echo "Timeouts:"; sed 's/^/- /' "$RUNNER_TEMP/tnew.txt"; } | gh issue comment "$num" --repo "$repo" --body-file -
             else
               gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/body.md"
-            fi
-          fi
-
-          # 1b. Known issue: the Kani chain_tamper_detected harness times out. Filed once (open or closed), never commented on nightly.
-          if [ "$CHAIN_TIMED_OUT" = "true" ]; then
-            ktitle="known issue: Kani chain_tamper_detected times out"
-            if [ -z "$(find_issue "$ktitle" all)" ]; then
-              printf 'The Kani harness chain_tamper_detected did not finish within its 60 minute limit (unwind 170). It shows as "timed out" in the nightly Kani table and does not fail the job. This issue is filed once; the nightly run does not comment here. First seen: %s\n' "$run_url" \
-                | gh issue create --repo "$repo" --title "$ktitle" --label nightly --body-file -
             fi
           fi
 
