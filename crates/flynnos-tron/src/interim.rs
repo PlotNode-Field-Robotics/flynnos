@@ -492,9 +492,12 @@ where
         presented: Option<Presented>,
     ) -> Result<PlanOut, Refused> {
         let (expanded, reasons, plugin_ops) = self.expand(who, ops)?;
-        let mut planned = self
-            .reader
-            .plan(&who.actor(), presented.as_ref(), &expanded)?;
+        let mut planned = self.reader.plan_as(
+            &who.actor(),
+            who.role() == Role::Owner,
+            presented.as_ref(),
+            &expanded,
+        )?;
         self.judge_plan(who, &mut planned, &reasons)?;
         let now = self.reader.now_ms();
         let mut im = self.im();

@@ -1182,7 +1182,8 @@ fn an_owner_release_and_a_holder_write_race_one_way_or_the_other() {
 fn many_owner_releases_and_holder_writes_from_threads_stay_consistent() {
     // real threads: the owner releases while holders write with their
     // claims; every holder write either lands before the release or is
-    // refused stale_generation, and the ledger replays to the same state
+    // refused stale_generation (replay is covered by
+    // replanned_writes_replay_to_the_same_state)
     let (t, _) = mem();
     let a = agent();
     let ops: Vec<Value> = (0..8)
@@ -1248,4 +1249,282 @@ fn many_owner_releases_and_holder_writes_from_threads_stay_consistent() {
             }
         }
     });
+}
+
+// ----------------------------------------- review fixes and F-025
+
+#[test]
+fn a_for_each_template_cannot_smuggle_an_answer() {
+    let (t, _) = mem();
+    seed(&t);
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "ask", "on": ["FT-1"], "title": "Q"}]),
+        "ask",
+    );
+    for who in [agent(), Principal::cli("owner", "cli-9")] {
+        let r = refused(
+            &t,
+            &who,
+            json!([{"op": "for_each", "values": ["yes"], "template": {"op": "answer", "id": "FT-2", "expected_version": "v:1", "answer": "{value}"}}]),
+        );
+        assert!(
+            r.problems.iter().any(|p| p.code == "not_permitted"),
+            "{:?}",
+            r.problems
+        );
+    }
+    assert!(!closed(&t, 2));
+    assert_eq!(fields(&t, 1)["waiting_on"], "owner");
+    // the owner may use a template like any other op
+    run(
+        &t,
+        &owner(&t),
+        json!([{"op": "for_each", "values": ["yes"], "template": {"op": "answer", "id": "FT-2", "expected_version": "v:1", "answer": "{value}"}}]),
+        "o-each",
+    );
+    assert_eq!(fields(&t, 2)["answer"], "yes");
+    assert_eq!(fields(&t, 1)["status"], "doing");
+}
+
+#[test]
+fn a_parts_wait_survives_the_answer() {
+    let (t, _) = mem();
+    let a = agent();
+    run(
+        &t,
+        &a,
+        json!([{"op": "create", "kind": "task", "fields": {"title": "Fit", "status": "waiting", "waiting_on": "parts"}}]),
+        "seed",
+    );
+    run(
+        &t,
+        &a,
+        json!([{"op": "ask", "on": ["FT-1"], "title": "Which part?"}]),
+        "ask",
+    );
+    assert_eq!(fields(&t, 1)["waiting_on"], "owner");
+    let p = plan(
+        &t,
+        &owner(&t),
+        json!([{"op": "answer", "id": "FT-2", "expected_version": "v:1", "answer": "the 40 A one"}]),
+    );
+    let row = p
+        .planned
+        .preview
+        .iter()
+        .find(|r| r["op"] == "answer")
+        .unwrap();
+    assert_eq!(
+        row["knock_ons"][1]["text"],
+        "FT-1 waiting(owner)→waiting(parts)"
+    );
+    apply(&t, &owner(&t), &p, "answer");
+    let f = fields(&t, 1);
+    assert_eq!(
+        (f["status"].clone(), f["waiting_on"].clone()),
+        (json!("waiting"), json!("parts"))
+    );
+}
+
+#[test]
+fn a_status_changed_since_the_ask_is_kept_and_only_the_wait_is_cleared() {
+    let (t, _) = mem();
+    seed(&t);
+    let a = agent();
+    run(
+        &t,
+        &a,
+        json!([{"op": "ask", "on": ["FT-1"], "title": "Q"}]),
+        "ask",
+    );
+    run(
+        &t,
+        &a,
+        json!([{"op": "update", "id": "FT-1", "expected_version": "v:2", "set": {"status": "backlog"}}]),
+        "a-status",
+    );
+    run(
+        &t,
+        &owner(&t),
+        json!([{"op": "answer", "id": "FT-2", "expected_version": "v:1", "answer": "x"}]),
+        "answer",
+    );
+    let f = fields(&t, 1);
+    assert_eq!(f["status"], "backlog");
+    assert!(f.get("waiting_on").is_none());
+}
+
+#[test]
+fn an_answer_clears_its_wait_after_the_blocks_link_was_removed() {
+    let (t, _) = mem();
+    seed(&t);
+    let a = agent();
+    run(
+        &t,
+        &a,
+        json!([{"op": "ask", "on": ["FT-1"], "title": "Q"}]),
+        "ask",
+    );
+    run(
+        &t,
+        &a,
+        json!([{"op": "unlink", "id": "FT-2", "type": "blocks", "to": "FT-1"}]),
+        "unlink",
+    );
+    t.reader()
+        .read(|v, _| assert!(v.open_blockers(id(1)).is_empty()));
+    let p = plan(
+        &t,
+        &owner(&t),
+        json!([{"op": "answer", "id": "FT-2", "expected_version": "v:1", "answer": "x"}]),
+    );
+    let row = p
+        .planned
+        .preview
+        .iter()
+        .find(|r| r["op"] == "answer")
+        .unwrap();
+    let texts: Vec<&str> = row["knock_ons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["FT-2 asked→answered", "FT-1 waiting(owner)→doing"]);
+    apply(&t, &owner(&t), &p, "answer");
+    assert_eq!(fields(&t, 1)["status"], "doing");
+    assert!(fields(&t, 1).get("waiting_on").is_none());
+}
+
+#[test]
+fn a_concurrent_change_since_is_named_link_and_releases_are_not_writers() {
+    let (t, _) = mem();
+    seed(&t);
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "create", "kind": "task", "fields": {"title": "Other"}}]),
+        "other",
+    );
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"priority": 4}}]),
+        "a-priority",
+    );
+    let g = applied(
+        t.claim(&Principal::mcp("bot", "s"), &[id(1)], 60_000, None, "c")
+            .unwrap(),
+    );
+    applied(t.release(&owner(&t), g.claim, None, None, "o-rel").unwrap());
+    // the last writer is the agent's edit, not the owner's release
+    let r = refused(
+        &t,
+        &owner(&t),
+        json!([{"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"priority": 0}}]),
+    );
+    assert_eq!(r.conflicts[0].changed_by["agent"], "claude");
+}
+
+/// An owner-made question with an answer already (FT-2), and FT-1.
+fn answered_question<S: disc::Store>(t: &Tron<S>)
+where
+    S::Error: std::fmt::Debug,
+{
+    seed(t);
+    run(
+        t,
+        &owner(t),
+        json!([{"op": "create", "kind": "question", "fields": {"title": "Colour?", "status": "open", "answer": "black"}}]),
+        "o-q",
+    );
+}
+
+fn not_permitted_answer(r: &Refused) {
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.code == "not_permitted" && p.path.ends_with("/answer")),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn f025_only_the_owner_writes_an_answer_by_any_path() {
+    let (t, _) = mem();
+    answered_question(&t);
+    let a = agent();
+    let why = "the owner said so in chat";
+    // update set and unset
+    not_permitted_answer(&refused(
+        &t,
+        &a,
+        json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"answer": "white"}, "reason": why}]),
+    ));
+    not_permitted_answer(&refused(
+        &t,
+        &a,
+        json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "unset": ["answer"], "reason": why}]),
+    ));
+    // a create of a question with an answer
+    not_permitted_answer(&refused(
+        &t,
+        &a,
+        json!([{"op": "create", "kind": "question", "fields": {"title": "Q", "answer": "made up"}}]),
+    ));
+    // a kind change out of a question moves the answer away
+    not_permitted_answer(&refused(
+        &t,
+        &a,
+        json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"kind": "task"}, "reason": why}]),
+    ));
+    // a for_each template
+    not_permitted_answer(&refused(
+        &t,
+        &a,
+        json!([{"op": "for_each", "values": ["white"], "template": {"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"answer": "{value}"}}, "reason": why}]),
+    ));
+    // a bulk where
+    not_permitted_answer(&refused(
+        &t,
+        &a,
+        json!([{"op": "update", "where": {"kinds": ["question"]}, "all": true, "set": {"answer": "white"}, "reason": why}]),
+    ));
+    // a kind change into a question that brings an answer back from extra
+    run(
+        &t,
+        &owner(&t),
+        json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"kind": "task"}}]),
+        "o-kind",
+    );
+    not_permitted_answer(&refused(
+        &t,
+        &a,
+        json!([{"op": "update", "id": "FT-2", "expected_version": "v:2", "set": {"kind": "question"}, "reason": why}]),
+    ));
+    // other fields stay open, with a reason
+    run(
+        &t,
+        &owner(&t),
+        json!([{"op": "update", "id": "FT-2", "expected_version": "v:2", "set": {"kind": "question"}}]),
+        "o-back",
+    );
+    assert_eq!(fields(&t, 2)["answer"], "black");
+    run(
+        &t,
+        &a,
+        json!([{"op": "update", "id": "FT-2", "expected_version": "v:3", "set": {"title": "Which colour?"}, "reason": why}]),
+        "a-title",
+    );
+    // and the owner writes the answer by update too
+    run(
+        &t,
+        &owner(&t),
+        json!([{"op": "update", "id": "FT-2", "expected_version": "v:4", "set": {"answer": "white"}}]),
+        "o-answer",
+    );
+    assert_eq!(fields(&t, 2)["answer"], "white");
 }

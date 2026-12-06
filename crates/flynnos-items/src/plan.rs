@@ -296,6 +296,24 @@ fn close_wants() -> Vec<String> {
     .collect()
 }
 
+/// Whether a history entry is a change to the item, and not a record shown
+/// on it without a version of its own (an owner's claim release).
+pub fn is_change(h: &crate::model::HistEntry) -> bool {
+    !matches!(h.ev, crate::model::Event::ClaimReleased { .. })
+}
+
+/// What a change touched, as conflicts name it: [`crate::model::Event::changed`],
+/// with a link record as `link:<type>` (tickets spec §2).
+pub fn changes_of(ev: &crate::model::Event) -> Vec<String> {
+    use crate::model::Event;
+    match ev {
+        Event::LinkAdded { link } | Event::LinkRemoved { link } => {
+            vec![format!("link:{}", link.ty)]
+        }
+        e => e.changed(),
+    }
+}
+
 fn all_fields() -> Vec<String> {
     ALL_FIELDS.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -318,6 +336,8 @@ pub struct Planned {
     pub effect_op: Vec<usize>,
     /// stale ops planned again on the current version (F-021 #3)
     pub replanned: Vec<Replanned>,
+    /// planned for the owner (as TRON verified it); apply plans again the same way
+    pub owner: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1536,6 +1556,8 @@ struct Sim<'a> {
     unlinked: BTreeSet<u64>,
     /// stale ops planned again on the head
     replanned: Vec<Replanned>,
+    /// the caller is the owner (TRON's verified principal, never the ops)
+    owner: bool,
 }
 
 /// An item created earlier in the batch (not in the view yet).
@@ -1564,6 +1586,16 @@ pub struct Stepped {
     pub planned: Planned,
     pub new: Vec<NewItem>,
     pub cur: BTreeMap<u64, ItemState>,
+}
+
+/// What an `ask` did to a ticket, read back from its patch in the ledger.
+struct AskWait {
+    /// the waiting status the ask set (`None`: the status was left as it was)
+    set_status: Option<String>,
+    /// the status before the ask, when the ask changed it
+    status: Option<String>,
+    /// `waiting_on` before the ask, when it had one
+    waiting_on: Option<Value>,
 }
 
 /// The outcome of planning a kind change.
@@ -1848,8 +1880,12 @@ impl<'a> Sim<'a> {
         if it.version == expected {
             return true;
         }
-        let newer: Vec<_> = it.history.iter().filter(|h| h.version > expected).collect();
-        let mut changed: Vec<String> = newer.iter().flat_map(|h| h.ev.changed()).collect();
+        let newer: Vec<_> = it
+            .history
+            .iter()
+            .filter(|h| h.version > expected && is_change(h))
+            .collect();
+        let mut changed: Vec<String> = newer.iter().flat_map(|h| changes_of(&h.ev)).collect();
         if newer
             .iter()
             .any(|h| matches!(h.ev, crate::model::Event::KindChanged { .. }))
@@ -1957,7 +1993,7 @@ impl<'a> Sim<'a> {
                 .iter()
                 .rev()
                 .find(|h| {
-                    let ch = h.ev.changed();
+                    let ch = changes_of(&h.ev);
                     ch.contains(c)
                         || matches!(h.ev, crate::model::Event::KindChanged { .. })
                 })
@@ -2092,6 +2128,62 @@ impl<'a> Sim<'a> {
         self.finish_links();
         let last = ops.len().saturating_sub(1);
         self.effect_op.resize(self.effects.len(), last);
+        self.answer_is_the_owners(ops);
+    }
+
+    /// F-025: a question's `answer` is the owner's, the one protected
+    /// field. Whatever op writes it (an update's set or unset, a create, a
+    /// kind change into or out of a question, a for_each template, a bulk
+    /// `where`), a caller TRON did not verify as the owner is refused
+    /// `not_permitted` at that op.
+    fn answer_is_the_owners(&mut self, ops: &[SrcOp]) {
+        if self.owner {
+            return;
+        }
+        let Some(q) = self.schema.questions() else {
+            return;
+        };
+        let touches = |set: &FieldMap, unset: &[String]| {
+            set.contains_key("answer") || unset.iter().any(|u| u == "answer")
+        };
+        let mut hits = Vec::new();
+        for (k, e) in self.effects.iter().enumerate() {
+            let hit = match e {
+                Effect::Create { kind, fields, .. } => {
+                    *kind == q.kind && fields.contains_key("answer")
+                }
+                Effect::Patch { id, set, unset } => {
+                    let was = self.view.items.get(id).map(|i| i.kind.as_str());
+                    let now = self.cur.get(id).map(|i| i.kind.as_str());
+                    (was == Some(q.kind.as_str()) || now == Some(q.kind.as_str()))
+                        && touches(set, unset)
+                }
+                Effect::KindChange { id, to, set, unset } => {
+                    let was = self.view.items.get(id).map(|i| i.kind.as_str());
+                    (was == Some(q.kind.as_str()) || *to == q.kind) && touches(set, unset)
+                }
+                _ => false,
+            };
+            if hit {
+                let at = ops
+                    .get(self.effect_op[k])
+                    .map(|o| o.src.clone())
+                    .unwrap_or_default();
+                if !hits.contains(&at) {
+                    hits.push(at);
+                }
+            }
+        }
+        for at in hits {
+            self.errp(
+                Problem::new(
+                    format!("{at}/answer"),
+                    "not_permitted",
+                    "a question's answer is the owner's own words: only the owner writes it (F-025)",
+                )
+                .fix("ask the owner (op ask), or comment on the question"),
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3433,6 +3525,19 @@ impl<'a> Sim<'a> {
         let Some(q) = self.schema.questions() else {
             return;
         };
+        // owner only, wherever the op sits (a for_each template too); the
+        // role is the one TRON verified, never anything in the request
+        if !self.owner {
+            self.errp(
+                Problem::new(
+                    format!("{path}/op"),
+                    "not_permitted",
+                    "op answer is for the owner (the owner's words, verbatim)",
+                )
+                .fix("only the owner answers a question; comment on it instead"),
+            );
+            return;
+        }
         let wanted = vec![
             "/fields/answer".to_owned(),
             "/fields/status".to_owned(),
@@ -3499,12 +3604,18 @@ impl<'a> Sim<'a> {
         ];
         let mut still = Vec::new();
         let mut kept = Vec::new();
-        let blocked: Vec<u64> = it
+        // the tickets this question was asked on: every `blocks` record from
+        // it, a removed one too (its ask's wait is still its to clear)
+        let qref = crate::model::ref_of_id(id);
+        let mut blocked: Vec<u64> = self
+            .view
             .links
-            .iter()
-            .filter(|l| l.ty == "blocks")
-            .map(|l| l.to)
+            .records()
+            .filter(|r| r.ty == "blocks" && Some(&r.from) == qref.as_ref())
+            .filter_map(|r| crate::model::id_of_ref(&r.to))
             .collect();
+        blocked.sort();
+        blocked.dedup();
         for t in blocked {
             if !self.view.items.get(&t).is_some_and(|x| !x.voided) || self.closed(t) {
                 continue;
@@ -3518,10 +3629,11 @@ impl<'a> Sim<'a> {
                 .into_iter()
                 .filter(|b| *b != id && !self.closed(*b))
                 .collect();
+            let still_blocks = self.view.open_blockers(t).contains(&id);
             let waits_owner =
                 ts.fields.get("waiting_on").and_then(Value::as_str) == Some(WAITING_OWNER);
             if !waits_owner {
-                if others.is_empty() {
+                if still_blocks && others.is_empty() {
                     knock.push(json!({"id": self.id_s(t), "unblocked": true, "text": format!("{} unblocked", self.id_s(t))}));
                 }
                 continue;
@@ -3544,12 +3656,41 @@ impl<'a> Sim<'a> {
             let Some(tks) = self.schema.kind(&ts.kind).cloned() else {
                 continue;
             };
-            let restore = before.or_else(|| self.schema.todo_status(&tks));
+            // owner beats claims; anyone else's knock-on respects them
+            if !self.owner && !self.gate(t, &format!("{path}/id")) {
+                continue;
+            }
+            let cur_status = ts.fields.get("status").and_then(Value::as_str);
             let mut tset = FieldMap::new();
-            if let Some(r) = &restore
-                && ts.fields.get("status").and_then(Value::as_str) != Some(r.as_str())
+            let mut tunset = Vec::new();
+            // the status goes back only while it is still the waiting status
+            // the ask set; a status someone changed since is theirs
+            if let Some(asked) = &before.set_status
+                && cur_status == Some(asked.as_str())
             {
-                tset.insert("status".into(), json!(r));
+                match before
+                    .status
+                    .clone()
+                    .or_else(|| self.schema.todo_status(&tks))
+                {
+                    Some(r) if Some(r.as_str()) != cur_status => {
+                        tset.insert("status".into(), json!(r));
+                    }
+                    _ => {}
+                }
+            }
+            // waiting_on goes back to what it was before the ask (a "parts"
+            // wait survives), or is unset
+            match &before.waiting_on {
+                Some(w) => {
+                    tset.insert("waiting_on".into(), w.clone());
+                }
+                None => tunset.push("waiting_on".to_owned()),
+            }
+            let probs = validate_fields(self.schema, &tks, &tset, &format!("{path}/id"), false);
+            if !probs.is_empty() {
+                self.r.problems.extend(probs);
+                continue;
             }
             let tfrom = ts.fields.get("status").cloned().unwrap_or(Value::Null);
             {
@@ -3557,17 +3698,33 @@ impl<'a> Sim<'a> {
                 for (k, v) in &tset {
                     c.fields.insert(k.clone(), v.clone());
                 }
-                c.fields.remove("waiting_on");
+                for k in &tunset {
+                    c.fields.remove(k);
+                }
             }
+            let to = tset.get("status").cloned().unwrap_or(tfrom.clone());
+            let wto = tset.get("waiting_on").cloned().unwrap_or(Value::Null);
             self.effects.push(Effect::Patch {
                 id: t,
                 set: tset,
-                unset: vec!["waiting_on".into()],
+                unset: tunset.clone(),
             });
-            let to = restore.clone().map_or(tfrom.clone(), Value::String);
-            knock.push(json!({"id": self.id_s(t), "status": {"from": tfrom, "to": to}, "unset": ["waiting_on"],
-                "text": format!("{} {}({WAITING_OWNER})→{}", self.id_s(t), tfrom.as_str().unwrap_or("-"), to.as_str().unwrap_or("-"))}));
-            if others.is_empty() {
+            let text = match wto.as_str() {
+                Some(w) => format!(
+                    "{} {}({WAITING_OWNER})→{}({w})",
+                    self.id_s(t),
+                    tfrom.as_str().unwrap_or("-"),
+                    to.as_str().unwrap_or("-")
+                ),
+                None => format!(
+                    "{} {}({WAITING_OWNER})→{}",
+                    self.id_s(t),
+                    tfrom.as_str().unwrap_or("-"),
+                    to.as_str().unwrap_or("-")
+                ),
+            };
+            knock.push(json!({"id": self.id_s(t), "status": {"from": tfrom, "to": to}, "waiting_on": {"from": WAITING_OWNER, "to": wto}, "text": text}));
+            if still_blocks && others.is_empty() {
                 knock.push(json!({"id": self.id_s(t), "unblocked": true, "text": format!("{} unblocked", self.id_s(t))}));
             }
         }
@@ -3583,11 +3740,11 @@ impl<'a> Sim<'a> {
     }
 
     /// Whether ticket `t` waits on the owner because of an `ask`: the last
-    /// write that set its `waiting_on` to the owner was in the same batch
-    /// that created a question (`qkind`) blocking it. `Some(status before
-    /// the ask)` then (`None` inside when the ask did not change the status),
-    /// `None` when the wait was set by hand.
-    fn ask_wait(&self, t: u64, qkind: &str) -> Option<Option<String>> {
+    /// write that set its `waiting_on` to the owner was in the batch that
+    /// created a question (`qkind`) with a `blocks` record to it (live or
+    /// removed since). Then what the ask changed and what was there before
+    /// (the ask patch's `before`); `None` when the wait was set by hand.
+    fn ask_wait(&self, t: u64, qkind: &str) -> Option<AskWait> {
         use crate::model::Event;
         let it = self.view.items.get(&t)?;
         let owner =
@@ -3597,22 +3754,25 @@ impl<'a> Sim<'a> {
             Event::Created { fields, .. } => owner(fields),
             _ => false,
         })?;
-        let Event::Patched { before, .. } = &h.ev else {
+        let Event::Patched { set, before, .. } = &h.ev else {
             return None;
         };
+        let tref = crate::model::ref_of_id(t)?;
         let asked = self
             .view
-            .inbound
-            .get(&t)?
-            .iter()
-            .filter(|(ty, _)| ty == "blocks")
-            .filter_map(|(_, q)| self.view.items.get(q))
+            .links
+            .records()
+            .filter(|r| r.ty == "blocks" && r.to == tref)
+            .filter_map(|r| crate::model::id_of_ref(&r.from))
+            .filter_map(|q| self.view.items.get(&q))
             .any(|q| q.kind == qkind && q.created.rc == h.meta.rc);
-        asked.then(|| {
-            before
+        asked.then(|| AskWait {
+            set_status: set.get("status").and_then(Value::as_str).map(str::to_owned),
+            status: before
                 .get("status")
                 .and_then(Value::as_str)
-                .map(str::to_owned)
+                .map(str::to_owned),
+            waiting_on: before.get("waiting_on").cloned(),
         })
     }
 }
@@ -3776,7 +3936,7 @@ pub fn recheck_bound(view: &View, now: i64, ops: &[SrcOp]) -> Result<(), Refused
             let last = view
                 .items
                 .get(&id)
-                .and_then(|i| i.history.last())
+                .and_then(|i| i.history.iter().rev().find(|h| is_change(h)))
                 .map(|h| json!({"agent": h.meta.agent, "session": h.meta.session, "t": h.meta.t, "receipt": format!("rc-{}", h.meta.rc)}))
                 .unwrap_or(Value::Null);
             r.problems.push(
@@ -3835,7 +3995,23 @@ pub fn plan_parsed(
     presented: Option<&Presented>,
     ops: Vec<SrcOp>,
 ) -> Result<Planned, Refused> {
-    plan_inner(schema, view, now, actor, presented, ops, None).map(|s| s.planned)
+    plan_inner(schema, view, now, actor, false, presented, ops, None).map(|s| s.planned)
+}
+
+/// [`plan_parsed`] for a caller TRON verified as the owner (`owner`), or
+/// not. The role is never read from the ops: owner-only ops (`answer`) are
+/// refused for anyone else wherever they sit in the batch, `for_each`
+/// templates included.
+pub fn plan_parsed_as(
+    schema: &dyn Schema,
+    view: &View,
+    now: i64,
+    actor: &Actor,
+    owner: bool,
+    presented: Option<&Presented>,
+    ops: Vec<SrcOp>,
+) -> Result<Planned, Refused> {
+    plan_inner(schema, view, now, actor, owner, presented, ops, None).map(|s| s.planned)
 }
 
 /// Check `ops` as the shared engine does: no legacy claim gate (holds are the
@@ -3848,14 +4024,16 @@ pub fn plan_overlay(
     ops: Vec<SrcOp>,
     overlay: Overlay,
 ) -> Result<Stepped, Refused> {
-    plan_inner(schema, view, now, actor, None, ops, Some(overlay))
+    plan_inner(schema, view, now, actor, false, None, ops, Some(overlay))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_inner(
     schema: &dyn Schema,
     view: &View,
     now: i64,
     actor: &Actor,
+    owner: bool,
     presented: Option<&Presented>,
     ops: Vec<SrcOp>,
     overlay: Option<Overlay>,
@@ -3893,6 +4071,7 @@ fn plan_inner(
         base_new: Vec::new(),
         unlinked: BTreeSet::new(),
         replanned: Vec::new(),
+        owner,
     };
     s.run(&ops);
     if !s.r.problems.is_empty() {
@@ -3919,6 +4098,7 @@ fn plan_inner(
         created_kinds,
         effect_op: s.effect_op,
         replanned: s.replanned,
+        owner,
     };
     Ok(Stepped {
         planned,

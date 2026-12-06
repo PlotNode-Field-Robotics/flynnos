@@ -409,7 +409,19 @@ where
         presented: Option<&Presented>,
         ops: &Value,
     ) -> Result<Planned, Refused> {
-        self.s.plan(actor, presented, ops)
+        self.s.plan(actor, false, presented, ops)
+    }
+
+    /// [`ItemReader::plan`] for a caller TRON verified as the owner
+    /// (`owner`), or not; the planner refuses owner-only ops otherwise.
+    pub fn plan_as(
+        &self,
+        actor: &Actor,
+        owner: bool,
+        presented: Option<&Presented>,
+        ops: &Value,
+    ) -> Result<Planned, Refused> {
+        self.s.plan(actor, owner, presented, ops)
     }
 
     /// Whether `other` reads the same store as this reader.
@@ -717,6 +729,7 @@ where
     pub fn plan(
         &self,
         actor: &Actor,
+        owner: bool,
         presented: Option<&Presented>,
         ops: &Value,
     ) -> Result<Planned, Refused> {
@@ -737,11 +750,12 @@ where
             None => plan::parse_ops_in(&*self.schema, &g.view, self.clock.now_ms(), ops)
                 .map_err(refused)?,
         };
-        plan::plan_parsed(
+        plan::plan_parsed_as(
             &*self.schema,
             &g.view,
             self.clock.now_ms(),
             actor,
+            owner,
             presented,
             parsed,
         )
@@ -766,11 +780,12 @@ where
         // a `where` picks its items when planned; if the live state would
         // pick others now, the plan is stale
         plan::recheck_bound(&g.view, now, &planned.ops)?;
-        let live = plan::plan_parsed(
+        let live = plan::plan_parsed_as(
             &*self.schema,
             &g.view,
             now,
             actor,
+            planned.owner,
             presented,
             planned.ops.clone(),
         )?;
@@ -811,7 +826,11 @@ where
                         Problem::new(
                             c.path.clone(),
                             "conflict",
-                            format!("{} changed since the plan read it (v:{} then, v:{} now), and the plan made again now would do something else than the preview showed; nothing was written", plan::fmt_id(&*self.schema, &g.view, c.id), c.expected, c.current),
+                            if c.expected == 0 {
+                                format!("{} was not read by the plan, but the plan made again now depends on it (v:{} now) and would do something else than the preview showed; nothing was written", plan::fmt_id(&*self.schema, &g.view, c.id), c.current)
+                            } else {
+                                format!("{} changed since the plan read it (v:{} then, v:{} now), and the plan made again now would do something else than the preview showed; nothing was written", plan::fmt_id(&*self.schema, &g.view, c.id), c.expected, c.current)
+                            },
                         )
                         .fix("look at fresh_plan (what it would do now) and plan again")
                     })
@@ -855,8 +874,8 @@ where
                         let mut ch: Vec<String> = it
                             .history
                             .iter()
-                            .filter(|h| h.version > v0)
-                            .flat_map(|h| h.ev.changed())
+                            .filter(|h| h.version > v0 && plan::is_change(h))
+                            .flat_map(|h| plan::changes_of(&h.ev))
                             .map(|c| plan::field_name(&c))
                             .collect();
                         ch.sort();
@@ -1712,9 +1731,13 @@ fn entry_of(r: &disc::Record) -> Entry {
 fn drift_conflict(view: &View, id: u64, expected: u32, current: u32) -> Conflict {
     let (changed_by, changed) = match view.items.get(&id) {
         Some(it) => {
-            let newer: Vec<_> = it.history.iter().filter(|h| h.version > expected).collect();
+            let newer: Vec<_> = it
+                .history
+                .iter()
+                .filter(|h| h.version > expected && plan::is_change(h))
+                .collect();
             let last = newer.last().map(|h| &h.meta).unwrap_or(&it.updated);
-            let mut ch: Vec<String> = newer.iter().flat_map(|h| h.ev.changed()).collect();
+            let mut ch: Vec<String> = newer.iter().flat_map(|h| plan::changes_of(&h.ev)).collect();
             ch.sort();
             ch.dedup();
             (
