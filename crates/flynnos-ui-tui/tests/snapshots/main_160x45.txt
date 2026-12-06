@@ -42,4 +42,4 @@
  │                                  │ │                                                                                                                       │
  └──────────────────────────────────┘ └───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
- NORMAL  main › claude · live   ⌘K command   f hints   ⌘` terminal   l logs   t tickets   m claude live   w widgets (none on)   K GEM            ? keys    14pt
+ NORMAL  main › claude · live   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live   w widgets (none on)   K GEM            ? keys    14pt

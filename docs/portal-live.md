@@ -1,0 +1,124 @@
+# PORTAL live: how it connects to FlynnOS on ARCADE
+
+PORTAL (the Mac window) shows the main view against the real FlynnOS on ARCADE.
+This is the connection design (F-029: ARCADE is reached over SSH for now) and
+the setup.
+
+## How it connects
+
+```
+PORTAL (Mac)                                   ARCADE
+ worker thread --- ssh (forced command) --->   flynnos-mcp --agent portal --read-only true
+      |   MCP on stdio                              |  (client of the ledger service, flynnosd)
+      v   initialize, then tools/call              v
+ shared state --> lenses --> panels            the one ledger
+```
+
+- **Same path as the Claude app:** PORTAL starts `ssh` and speaks MCP on
+  stdio to `flynnos-mcp`. No new port, no new service, nothing on the network
+  but SSH (keys only, home network).
+- **Its own identity:** the agent name is `portal`. The name is **not** chosen
+  by PORTAL: ssh runs the key's forced command, so the name is fixed on ARCADE
+  in `authorized_keys`. That is stronger than a self-asserted name, and it keeps
+  PORTAL's calls separate from Claude's in history and in LIGHTCYCLE.
+- **Read-mostly:** the forced command passes `--read-only true`, so even a
+  bug in PORTAL cannot write. PORTAL calls only `get`, `find` and `brief`.
+- **Owner actions stay out of MCP (F-015).** Approving, settings and anything
+  only the owner may do will need the owner path (the PIN / owner session on
+  ARCADE), not this link. When PORTAL gets such actions (ticket edits by Flynn,
+  the question panel) they need: an owner proof step (not an MCP tool), a
+  second, separate connection for it, and TRON recording the actor as the owner.
+  Until then PORTAL is read-only on purpose.
+
+## Set it up (once)
+
+1. **A key for PORTAL on the Mac** (not the Claude app's key):
+   `ssh-keygen -t ed25519 -f ~/.ssh/flynnos-portal -C portal`
+2. **On ARCADE**, add one line to the `flynnos` user's `~/.ssh/authorized_keys`
+   (one line; adjust the data path to the install):
+   ```
+   restrict,command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent portal --read-only true" ssh-ed25519 AAAA... portal
+   ```
+   `restrict` turns off forwarding, ptys and the rest; `command` is the only
+   thing the key can run.
+3. **On the Mac**, in `~/.config/flynnos/flynnos.toml` (or `$FLYNNOS_CONFIG`):
+   ```toml
+   [connectors.arcade]
+   host = "flynnos@ARCADE-HOST"
+   identity = "~/.ssh/flynnos-portal"
+   ```
+   Unknown keys are errors, so a typo is caught on start.
+4. **Run it:** `portal` (or `portal --config path/to/flynnos.toml`).
+
+`ssh flynnos@ARCADE-HOST` with that key must work without a prompt (BatchMode):
+accept the host key once by hand first (`ssh -i ~/.ssh/flynnos-portal
+flynnos@ARCADE-HOST` just sits waiting for input; press
+ctrl-D).
+
+## Trust boundary: flynnos.toml runs code
+
+`flynnos.toml` decides which program PORTAL starts. `ssh_args` go to `ssh`
+(`-o ProxyCommand=...` and `-o LocalCommand=...` run commands), and
+`transport = "command"` runs any `program`. Treat the file like a shell
+profile: only you may write it, and Claude changes it only through the config
+tools (F-017), never by editing the file directly. PORTAL itself adds
+`ClearAllForwardings=yes` and `--` before the host, caps what the server may
+send per line, and strips control and bidi characters from everything the
+server says before drawing it.
+
+## What the load screen and panels do when it fails
+
+- No `[connectors.arcade]`: the load screen says so (skipped) and the panels
+  say how to configure it.
+- Cannot connect (no key, host down, host key changed): the link check fails
+  with ssh's own last line, the other checks are skipped, PORTAL opens the main
+  view and keeps retrying (2 s, doubling to 30 s).
+- Link lost while running: panels keep the last reading, marked
+  "link down, showing the last reading", and reconnect on their own.
+
+## Local trial without ARCADE
+
+```toml
+[connectors.arcade]
+transport = "command"
+program = "/path/to/flynnos-mcp"
+args = ["--agent", "portal", "--read-only", "true"]
+```
+
+This runs a local in-memory `flynnos-mcp` (the Mac's own system numbers).
+
+## Polling and the activity feed
+
+PORTAL polls gently: system every 5 s, tickets every 15 s, logs every 3 s
+(the lane list every 10 s), the Claude feed every 2 s. `get @activity` is
+filtered on the server: a local caller (the ssh forced command is stdio) sees
+every other agent's events but not its own, so PORTAL's polling does not fill
+the 150-event window; a remote caller sees only its own agent's events. The
+hub in the Claude panel is named after the agent that made the latest turn.
+
+## The pop-up terminal (⌘T)
+
+A real shell on ARCADE inside PORTAL (M-7). It is **not** the `portal` link
+above: it logs in as **you**, through your normal ssh setup.
+
+```toml
+[portal.terminal]
+host = "arcade"        # a Host from ~/.ssh/config (or user@host)
+```
+
+- PORTAL runs `ssh -tt -o BatchMode=yes ... -- <host> 'stty cols C rows R;
+  exec "$SHELL" -l'` (the host is checked first and follows `--`, so it can
+  never be read as an option). The host is passed to `ssh` untouched, so your `~/.ssh/config` (user, key, jump
+  host) and your agent decide everything; PORTAL stores no key or password.
+- Keys need to work without a prompt (agent or an unencrypted key): PORTAL has
+  no tty for ssh to ask on.
+- While the session lives it owns the keyboard (esc, `space`, `l` and the rest
+  go to the shell). ⌘T hides it and ends the session; ⌘Q still quits PORTAL.
+- Without `[portal.terminal]` the pop-up says how to set it up.
+- Not done yet: resizing a running session, scrollback, copy and paste,
+  Home/End/PageUp/Delete/function keys (the core key set has none), true
+  colour (the 16 ANSI colours fold onto the theme's roles), tabs and tiling.
+
+Scope note: this terminal is a full login shell as the owner. Whether it
+should instead be limited to the toolkit is Flynn's call; it stays as built
+until he decides.

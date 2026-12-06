@@ -322,6 +322,21 @@ impl Feed {
         self.lock().ring.iter().map(|e| Event::clone(e)).collect()
     }
 
+    /// The newest `n` events, in order. Clones only those, so a reader that
+    /// wants a window does not copy a large ring.
+    pub fn tail(&self, n: usize) -> Vec<Event> {
+        let g = self.lock();
+        let mut out: Vec<Event> = g
+            .ring
+            .iter()
+            .rev()
+            .take(n)
+            .map(|e| Event::clone(e))
+            .collect();
+        out.reverse();
+        out
+    }
+
     /// The events with `seq` greater than `after` (a client catching up
     /// after a lag), in order.
     pub fn since(&self, after: u64) -> Vec<Event> {

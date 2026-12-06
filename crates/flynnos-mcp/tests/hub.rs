@@ -20,6 +20,16 @@ fn dir(tag: &str) -> PathBuf {
     d
 }
 
+/// Spawn one process at a time: where pipes are not created close-on-exec
+/// atomically (macOS), a process forked while another thread makes its pipes
+/// inherits that pipe's write end, and then its owner never sees end-of-file
+/// when it closes it (the "client did not exit" flake).
+fn spawn_alone(cmd: &mut Command) -> Child {
+    static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    cmd.spawn().unwrap()
+}
+
 struct Client {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -62,7 +72,11 @@ impl Client {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().unwrap();
+        // Spawn one process at a time: where pipes are not created
+        // close-on-exec atomically (macOS), a client forked while another
+        // thread makes its pipes inherits that client's stdin write end, and
+        // then neither sees end-of-file when its app closes it.
+        let mut child = spawn_alone(&mut cmd);
         let stdin = child.stdin.take();
         let stdout = BufReader::new(Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>);
         let mut c = Client {
@@ -120,6 +134,32 @@ impl Client {
             "apply",
             json!({"plan_id": p["plan_id"], "idempotency_key": key}),
         )
+    }
+
+    /// After the owner died: a call sent before the client noticed gets the
+    /// documented "restarted while this call was in flight" error (the
+    /// contract is to check and retry). Ping until the service answers again.
+    fn settle(&mut self) {
+        let start = Instant::now();
+        loop {
+            let r = self.request(
+                "tools/call",
+                json!({"name":"find","arguments":{"queries":[{"count_only": true}]}}),
+            );
+            if r.get("error").is_none() {
+                return;
+            }
+            let msg = r["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains("restarted"),
+                "unexpected error while settling: {r}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "service did not come back: {r}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn total(&mut self) -> u64 {
@@ -275,12 +315,18 @@ fn clients_reconnect_when_the_owner_dies_and_a_dead_socket_is_replaced() {
     });
     assert!(socket(&ledger).exists(), "a crash leaves the socket file");
     // both clients carry on: a new owner is started, the data is all there
+    a.settle();
+    b.settle();
     assert_eq!(b.total(), 1);
     a.create("after", "key-alpha-0002");
     assert_eq!(b.total(), 2);
     // a brand new client joins the new owner
     let mut c = Client::start(&ledger, "gamma", 30);
     assert_eq!(c.total(), 2);
+    // the log line follows the bind, so a client can be served a moment first
+    wait_until("the second owner is logged", || {
+        hub_pids(&ledger).len() == 2
+    });
     let pids = hub_pids(&ledger);
     assert_eq!(pids.len(), 2, "{}", hub_log(&ledger));
     assert_ne!(pids[0], pids[1]);
@@ -289,8 +335,9 @@ fn clients_reconnect_when_the_owner_dies_and_a_dead_socket_is_replaced() {
     wait_until("the second owner is gone", || unsafe {
         libc::kill(pids[1], 0) != 0
     });
+    c.settle();
     assert_eq!(c.total(), 2);
-    assert_eq!(hub_pids(&ledger).len(), 3);
+    wait_until("the third owner is logged", || hub_pids(&ledger).len() == 3);
     for x in [a, b, c] {
         x.close();
     }
@@ -330,13 +377,13 @@ fn a_ledger_held_by_a_non_sharing_process_is_a_clear_error() {
     let ledger = d.join("l.seg");
     let _hubs = Hubs(ledger.clone());
     // an --http server owns the ledger directly and does not share it
-    let mut http = Command::new(BIN)
-        .args(["--data", ledger.to_str().unwrap(), "--http", "127.0.0.1:0"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut http = spawn_alone(
+        Command::new(BIN)
+            .args(["--data", ledger.to_str().unwrap(), "--http", "127.0.0.1:0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    );
     let mut line = String::new();
     BufReader::new(http.stdout.take().unwrap())
         .read_line(&mut line)

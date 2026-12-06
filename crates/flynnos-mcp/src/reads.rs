@@ -1,6 +1,6 @@
 //! find, get, history.
 
-use crate::core::{Core, DEFAULT_MAX_BYTES, id_str, parse_marker, qhash, size_of, vtok};
+use crate::core::{Core, DEFAULT_MAX_BYTES, Ident, id_str, parse_marker, qhash, size_of, vtok};
 use crate::result::{error, read_ok};
 use crate::validate::ArgError;
 use flynnos_items::model::{ItemState, View};
@@ -583,7 +583,7 @@ where
         })
     }
 
-    pub(crate) fn get(&self, args: &Value) -> CallToolResult {
+    pub(crate) fn get(&self, args: &Value, who: &Ident) -> CallToolResult {
         let view = args
             .get("view")
             .and_then(Value::as_str)
@@ -629,7 +629,10 @@ where
         let registries: BTreeMap<&str, Option<Value>> = targets
             .iter()
             .filter_map(|t| match t {
-                Target::Registry(r) => Some((r.as_str(), self.registry_item(r, view, &sel))),
+                Target::Registry(r) => Some((
+                    r.as_str(),
+                    self.registry_item(r, view, &sel, who, max_bytes),
+                )),
                 Target::Item(_) => None,
             })
             .collect();

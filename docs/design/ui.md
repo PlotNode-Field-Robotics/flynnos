@@ -169,7 +169,7 @@ Approved in F-018; Flynn's words in everything-app `docs/source/2026-12-05-ui-2.
 - **Four panels:** System · ARCADE, Claude · Live (LIGHTCYCLE), Tickets, Logs.
 - **Load screen** on start.
 - **Full-screen LIGHTCYCLE on `m`** (Circuit plus Flight recorder).
-- **Pop-up terminal on ⌘`**: a PORTAL shell on ARCADE (the `arcade` toolkit, `--json` and `--dry-run`, same commands as MCP tools).
+- **Pop-up terminal on ⌘T**: Flynn's own full login shell on ARCADE, opened over ssh with his normal ssh config (his decision: the full shell, not toolkit-only). It is separate from the read-only `portal` MCP link.
 - **Logs** (I/O TOWER feed) show info and above by default.
 - **Tickets:** "waiting on Flynn" comes first, in amber.
 - **Widgets are off by default.**
@@ -196,7 +196,7 @@ Mockups: `docs/design/mockups/tickets-view-r1/` (8 screens). Spec: `tickets-spec
 Mockups: `docs/design/mockups/viewer-r1/`. Design: `viewer.md`. One viewer/editor for tickets, knowledge, GEM and Projects: PDF marks with a dark page, text/Markdown with live preview, GEM pages with marks and favourites, spreadsheet cells. Claude's edits apply without Flynn's approval unless he has the file open.
 
 ## 6d. Keys (F-022, F-023 #6)
-`space` leader · `?` keys · `K` GEM page · `x` select · `D` close/done · `<` `>` move a card · `J`/`K` viewer pages · `R` release a claim · `/` search · `#` jump. Keys are scoped (global → screen → panel → overlay); core keys (`space`, `?`, ⌘K, `:`, ⌘Q, `f`) can't be taken by a plugin.
+`space` leader · `?` keys · ⌘T pop-up terminal (his own full login shell) · `K` GEM page · `x` select · `D` close/done · `<` `>` move a card · `J`/`K` viewer pages · `R` release a claim · `/` search · `#` jump. Keys are scoped (global → screen → panel → overlay); core keys (`space`, `?`, ⌘K, `:`, ⌘Q, `f`) can't be taken by a plugin.
 
 ## 8. Next designs
 1. **Projects** (the visual playground plugin).

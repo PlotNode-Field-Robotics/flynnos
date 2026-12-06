@@ -3,7 +3,7 @@
 //! IBM Plex Mono, driven by `flynnos-ui-core` (event -> update -> view).
 //!
 //! ```text
-//! portal                         open the window
+//! portal [--config flynnos.toml] open the window (live against ARCADE)
 //! portal --screenshot out.ppm    render one frame off-screen and exit
 //!        [--size 1440x900] [--scale 2] [--screen boot|main] [--keys "f"]
 //! ```
@@ -22,9 +22,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use flynnos_ui_core::theme::apca_lc;
-use flynnos_ui_core::{
-    BootCheck, CheckState, Effect, Event, GriddStatus, KeySeq, Model, Role, ScreenVm, Theme,
-};
+use flynnos_ui_core::{BootCheck, CheckState, Effect, Event, KeySeq, Model, Role, ScreenVm, Theme};
+use portal_live::config::TerminalConfig;
+use portal_live::terminal::{self, Session};
+use portal_live::{Live, LiveConfig, UiEvent};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 use winit::application::ApplicationHandler;
@@ -73,12 +74,6 @@ fn boot_checks(model: &mut Model, theme: &Theme, glyphs: &Glyphs, gpu: &str) {
             CheckState::Ok,
         ),
         ("gpu", "gpu".to_string(), gpu.to_lowercase(), CheckState::Ok),
-        (
-            "gridd",
-            "gridd".to_string(),
-            "not wired yet".to_string(),
-            CheckState::Skipped,
-        ),
     ];
     for (id, label, detail, state) in checks {
         model.update(Event::BootCheck(BootCheck {
@@ -88,8 +83,50 @@ fn boot_checks(model: &mut Model, theme: &Theme, glyphs: &Glyphs, gpu: &str) {
             state,
         }));
     }
-    model.update(Event::Gridd(GriddStatus::NotConnected));
     model.update(Event::Clock(clock_text()));
+}
+
+/// Hands the worker's load-screen and service events to the UI core.
+fn feed(model: &mut Model, live: &Live) {
+    for e in live.drain() {
+        model.update(match e {
+            UiEvent::Boot(b) => Event::BootCheck(b),
+            UiEvent::Gridd(g) => Event::Gridd(g),
+        });
+    }
+}
+
+/// The connector from `--config PATH` or the default `flynnos.toml`.
+fn load_live_config(args: &[String]) -> LiveConfig {
+    let explicit = args.iter().position(|a| a == "--config").map(|i| {
+        match args.get(i + 1).filter(|v| !v.starts_with("--")) {
+            Some(v) => std::path::PathBuf::from(v),
+            None => {
+                eprintln!("portal: --config needs a file");
+                std::process::exit(2);
+            }
+        }
+    });
+    let path = explicit.or_else(portal_live::config::default_path);
+    let Some(path) = path else {
+        return LiveConfig::default();
+    };
+    portal_live::load_config(&path).unwrap_or_else(|e| {
+        eprintln!("portal: {e}");
+        std::process::exit(2);
+    })
+}
+
+/// Starts the worker and puts its lenses in the model.
+fn go_live(model: &mut Model, cfg: LiveConfig) -> Live {
+    let live = Live::start(cfg.arcade);
+    for lens in live.lenses() {
+        if let Err(e) = model.install(lens) {
+            eprintln!("portal: cannot install a lens: {e}");
+        }
+    }
+    feed(model, &live);
+    live
 }
 
 /// Fits the grid to a pixel size: (cols, rows, origin offset).
@@ -142,6 +179,13 @@ struct Gpu {
 
 struct App {
     model: Model,
+    live: Live,
+    live_gen: u64,
+    /// `[portal.terminal]`: where the pop-up terminal goes.
+    terminal: Option<TerminalConfig>,
+    /// The running pop-up terminal session, if open.
+    term: Option<Session>,
+    term_ver: u64,
     theme: Theme,
     glyphs: Glyphs,
     gpu: Option<Gpu>,
@@ -153,9 +197,17 @@ struct App {
 }
 
 impl App {
-    fn new() -> App {
+    fn new(cfg: LiveConfig) -> App {
+        let mut model = Model::new();
+        let terminal = cfg.terminal.clone();
+        let live = go_live(&mut model, cfg);
         App {
-            model: Model::new(),
+            model,
+            terminal,
+            term: None,
+            term_ver: 0,
+            live_gen: live.generation(),
+            live,
             theme: Theme::field_kit(),
             glyphs: Glyphs::new(28.0),
             gpu: None,
@@ -261,12 +313,45 @@ impl App {
         for effect in self.model.update(event) {
             match effect {
                 Effect::Quit => event_loop.exit(),
+                Effect::TerminalOpen => {
+                    self.term = start_terminal(&mut self.model, &self.terminal);
+                    self.term_ver = self.term.as_ref().map_or(0, Session::version);
+                }
+                Effect::TerminalClose => {
+                    self.term = None;
+                    self.model.update(Event::Terminal(None));
+                }
+                Effect::TerminalKey(k) => {
+                    if let Some(t) = self.term.as_mut() {
+                        t.send_key(k);
+                    }
+                }
             }
         }
         if let Some(gpu) = &self.gpu {
             gpu.window.request_redraw();
         }
     }
+}
+
+/// ⌘T: starts an ssh session as the owner, sized to the pop-up, and gives
+/// the model its first screen (or why there is none).
+fn start_terminal(model: &mut Model, cfg: &Option<TerminalConfig>) -> Option<Session> {
+    let vm = model.view();
+    let (cols, rows) = flynnos_ui_core::terminal_grid(vm.cols, vm.rows);
+    let (screen, session) = match cfg {
+        None => (terminal::not_configured(), None),
+        Some(t) => {
+            match terminal::command(&t.host, cols, rows)
+                .and_then(|spec| Session::start(&spec, &t.host, "ssh", cols, rows))
+            {
+                Ok(s) => (s.screen(), Some(s)),
+                Err(e) => (terminal::failed(&e), None),
+            }
+        }
+    };
+    model.update(Event::Terminal(Some(screen)));
+    session
 }
 
 impl ApplicationHandler for App {
@@ -310,6 +395,22 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        feed(&mut self.model, &self.live);
+        if self.live.generation() != self.live_gen {
+            self.live_gen = self.live.generation();
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
+        if let Some(t) = &self.term
+            && t.version() != self.term_ver
+        {
+            self.term_ver = t.version();
+            self.model.update(Event::Terminal(Some(t.screen())));
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
         let elapsed = self.started.elapsed().as_millis() as u64;
         let was_main = self.model.on_main();
         self.model.update(Event::Tick {
@@ -327,8 +428,10 @@ impl ApplicationHandler for App {
         {
             gpu.window.request_redraw();
         }
+        // Typing into the terminal must feel immediate: poll fast while it runs.
+        let wait = if self.term.is_some() { 16 } else { 250 };
         event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(250),
+            Instant::now() + Duration::from_millis(wait),
         ));
     }
 }
@@ -370,16 +473,55 @@ fn screenshot(args: &[String]) -> Result<(), String> {
     let theme = Theme::field_kit();
     let mut glyphs = Glyphs::new(28.0);
     let mut model = Model::new();
+    let cfg = load_live_config(args);
+    let terminal_cfg = cfg.terminal.clone();
+    let live = go_live(&mut model, cfg);
     let backend = adapter.get_info().backend.to_string();
     boot_checks(&mut model, &theme, &glyphs, &backend);
     model.update(Event::Clock("14:22 MST".into()));
+    // Live data: wait until every check has an answer (or 25 s), as the real
+    // load screen does, so a screenshot shows what the window would.
+    if get("--screen").as_deref() != Some("boot") || get("--wait").is_some() {
+        let end = Instant::now() + Duration::from_secs(25);
+        loop {
+            feed(&mut model, &live);
+            let ScreenVm::Boot(b) = model.view().screen else {
+                break;
+            };
+            if Instant::now() >= end
+                || (!b.checks.iter().any(|c| c.state == CheckState::Pending) && b.checks.len() > 4)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // let the first reads of every job land
+        std::thread::sleep(Duration::from_millis(300));
+        feed(&mut model, &live);
+    }
     if get("--screen").as_deref() != Some("boot") {
         model.update(Event::Tick { elapsed_ms: 10_000 });
     }
     if let Some(seq) = get("--keys") {
         let seq = KeySeq::parse(&seq).map_err(|e| e.to_string())?;
+        let mut session = None;
         for k in seq.keys() {
-            model.update(Event::Key(*k));
+            for e in model.update(Event::Key(*k)) {
+                match e {
+                    Effect::TerminalOpen => session = start_terminal(&mut model, &terminal_cfg),
+                    Effect::TerminalKey(k) => {
+                        if let Some(s) = session.as_mut() {
+                            s.send_key(k);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(s) = &session {
+            // let the shell answer, then show what it drew
+            std::thread::sleep(Duration::from_secs(3));
+            model.update(Event::Terminal(Some(s.screen())));
         }
     }
 
@@ -457,7 +599,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "portal: the FlynnOS Mac shell\n\n  portal                       open the window\n  portal --screenshot F.ppm    render one frame off-screen\n         [--size WxH] [--scale N] [--screen boot|main] [--keys \"KEYS\"]"
+            "portal: the FlynnOS Mac shell\n\n  portal                       open the window\n  portal --screenshot F.ppm    render one frame off-screen\n         [--size WxH] [--scale N] [--screen boot|main] [--keys \"KEYS\"]\n\n  --config PATH   flynnos.toml to read (default ~/.config/flynnos/flynnos.toml,\n                  or $FLYNNOS_CONFIG); its [connectors.arcade] says how to reach ARCADE"
         );
         return;
     }
@@ -475,7 +617,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let mut app = App::new();
+    let mut app = App::new(load_live_config(&args));
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("portal: {e}");
         std::process::exit(1);
