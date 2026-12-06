@@ -125,7 +125,7 @@ fn registries_computed_fields_and_brief() {
         &c,
         json!([
             {"op":"create","kind":"task","as":"$a","fields":{"subject":"wire the shed","status":"todo","tags":["solar"]}},
-            {"op":"create","kind":"question","fields":{"subject":"which breaker?","status":"asked","waiting_on":"owner","choices":["20A","30A"]}},
+            {"op":"ask","fields":{"subject":"which breaker?","choices":["20A","30A"]}},
             {"op":"create","kind":"bug","as":"$b","fields":{"subject":"gauge reads zero","status":"confirmed","priority":"urgent"}},
             {"op":"link","from":"$b","type":"blocks","to":"$a"}
         ]),

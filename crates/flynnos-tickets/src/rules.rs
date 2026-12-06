@@ -240,17 +240,18 @@ fn sub_has_area(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         .then(|| Witness::at("code"))
 }
 
-/// TK-014: archiving or unarchiving a top-level category (an area) is the
-/// owner's, like adding one (F-012 #3); agents may archive `area.sub`.
+/// TK-014: archiving, unarchiving, voiding or restoring a top-level
+/// category (an area) is the owner's, like adding one (F-012 #3); agents
+/// may archive `area.sub`.
 pub const TK_014: Rule = Rule {
     id: "TK-014",
     rev: 1,
-    says: "Only the owner archives or unarchives a top-level category",
+    says: "Only the owner archives, unarchives, voids or restores a top-level category",
     fix: "ask the owner; agents may archive second-level categories (area.sub)",
     gem: "rules/TK-014",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
-    watch: watch(CATS, &["archived"]),
+    watch: watch(CATS, &["archived", "voided"]),
     check: Check::State(area_archive_by_owner),
 };
 
@@ -264,6 +265,9 @@ fn area_archive_by_owner(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         .is_none()
         .then_some(())?;
     let arch = |x: &ItemState| x.fields.get("archived").and_then(Value::as_bool) == Some(true);
+    if it.voided != before.voided {
+        return Some(Witness::at(""));
+    }
     (arch(it) != arch(before)).then(|| Witness::at("archived"))
 }
 
@@ -319,7 +323,7 @@ fn code_fixed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 pub const TK_015: Rule = Rule {
     id: "TK-015",
     rev: 1,
-    says: "Only the owner marks a question with no answer as answered or done",
+    says: "Only the owner marks a question with no answer as answered or done, or changes its kind",
     fix: "leave it for the owner to answer; to drop it, close it as canceled with a reason",
     gem: "rules/TK-015",
     code: RuleCode::NotPermitted,
@@ -333,6 +337,14 @@ fn unanswered_done_by_owner(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         return None;
     }
     let it = l.item(id)?;
+    // judged on the kind it had before the batch too: a kind change out of
+    // an unanswered question would let it be closed done as something else
+    let was_unanswered_q = l.before(id).is_some_and(|b| {
+        b.kind == "question" && !b.fields.contains_key("answer") && b.closed.is_none()
+    });
+    if was_unanswered_q && it.kind != "question" {
+        return Some(Witness::at("kind"));
+    }
     if it.voided || it.kind != "question" || it.fields.contains_key("answer") {
         return None;
     }
@@ -346,24 +358,38 @@ fn unanswered_done_by_owner(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 pub const TK_016: Rule = Rule {
     id: "TK-016",
     rev: 1,
-    says: "Closing a question with no answer needs a short reason unless the owner does it",
-    fix: "add \"reason\": \"why\" to the close; it is recorded with the change",
+    says: "Closing or voiding a question with no answer needs a short reason unless the owner does it",
+    fix: "add \"reason\": \"why\" to the op; it is recorded with the change",
     gem: "rules/TK-016",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
-    watch: watch(&["question"], &["closed"]),
+    watch: watch(&["question"], &["closed", "voided"]),
     check: Check::Change(unanswered_close_needs_reason),
 };
 
 fn unanswered_close_needs_reason(c: &Change<'_>) -> Option<Witness> {
-    if c.role == Role::Owner || c.field != "closed" {
+    if c.role == Role::Owner || !matches!(c.field, "closed" | "voided") {
         return None;
     }
-    let it = c.before.items.get(&c.item)?;
-    let closing = it.closed.is_none() && it.kind == "question";
-    let unanswered = !it.fields.contains_key("answer");
     let blank = c.reason.is_none_or(|r| r.trim().is_empty());
-    (closing && unanswered && blank).then(|| Witness::at("reason"))
+    if !blank {
+        return None;
+    }
+    // the kind before the batch, or the kind it is created with in it (a
+    // question created and canceled in one batch is judged the same; it
+    // cannot carry an answer, which is the owner's alone)
+    let ends = match c.before.items.get(&c.item) {
+        Some(it) => {
+            it.kind == "question"
+                && !it.fields.contains_key("answer")
+                && match c.field {
+                    "closed" => it.closed.is_none(),
+                    _ => !it.voided,
+                }
+        }
+        None => c.created_kind == Some("question"),
+    };
+    ends.then(|| Witness::at("reason"))
 }
 
 /// The tickets plugin's rule pack.
@@ -374,5 +400,36 @@ pub fn pack() -> RulePack {
             TK_001, TK_002, TK_003, TK_005, TK_006, TK_010, TK_011, TK_012, TK_013, TK_014, TK_015,
             TK_016,
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flynnos_items::model::View;
+
+    /// TK-016 judges a question created in the same batch by the kind it is
+    /// created with (no plan op can close a handle today; this covers any
+    /// path that does).
+    #[test]
+    fn a_question_created_and_closed_in_one_batch_needs_a_reason() {
+        let before = View::default();
+        let c = |reason: Option<&'static str>, kind: Option<&'static str>| Change {
+            before: &before,
+            item: 7,
+            field: "closed",
+            link: None,
+            role: Role::Agent,
+            reason,
+            created_kind: kind,
+        };
+        assert!(unanswered_close_needs_reason(&c(None, Some("question"))).is_some());
+        assert!(unanswered_close_needs_reason(&c(Some("why"), Some("question"))).is_none());
+        assert!(unanswered_close_needs_reason(&c(None, Some("task"))).is_none());
+        let owner = Change {
+            role: Role::Owner,
+            ..c(None, Some("question"))
+        };
+        assert!(unanswered_close_needs_reason(&owner).is_none());
     }
 }

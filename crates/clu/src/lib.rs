@@ -184,6 +184,8 @@ pub struct Change<'a> {
     pub role: Role,
     /// The reason the op that made the change gave, if any.
     pub reason: Option<&'a str>,
+    /// The item's kind when this batch creates it (it is not in `before`).
+    pub created_kind: Option<&'a str>,
 }
 
 impl Change<'_> {
@@ -449,10 +451,22 @@ impl RuleSet {
         let touched = touches(b);
         let mut findings = Vec::new();
         let mut panics = Vec::new();
+        // items this batch creates, with their kinds: a later record of the
+        // same batch (a close) is judged on the kind it was made with
+        let created: BTreeMap<ItemId, &str> = b
+            .recs
+            .iter()
+            .filter_map(|r| match r {
+                WriteRec::Create { id, kind, .. } => Some((*id, kind.as_str())),
+                _ => None,
+            })
+            .collect();
         // change rules: each changed field of each record
         for (i, r) in b.recs.iter().enumerate() {
             for (item, field, link) in changed_fields(b.before, r) {
-                let kinds = kinds_of(b.before, item, r);
+                let mut kinds = kinds_of(b.before, item, r);
+                let created_kind = created.get(&item).copied();
+                kinds.extend(created_kind.map(str::to_owned));
                 for rule in &self.rules {
                     let Check::Change(f) = rule.check else {
                         continue;
@@ -469,6 +483,7 @@ impl RuleSet {
                         link,
                         role: b.role,
                         reason: b.steps.get(i).and_then(|s| s.reason.as_deref()),
+                        created_kind,
                     };
                     let (witness, panicked) = guarded(|| f(&c));
                     if panicked {

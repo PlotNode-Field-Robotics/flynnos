@@ -371,11 +371,15 @@ fn lanes_follow_section_11() {
         "task",
         json!({"subject":"needs a call","status":"waiting","waiting_on":"owner"}),
     );
-    let asked = t.create(
-        &a,
-        "question",
-        json!({"subject":"which panel?","status":"asked","waiting_on":"owner","choices":["a","b"]}),
-    );
+    // an asked question, as ask makes it
+    let asked = {
+        let c = t.run(
+            &a,
+            json!([{"op":"ask","fields":{"subject":"which panel?","choices":["a","b"]}}]),
+        );
+        flynnos_items::ids::display(c.created[0].0)
+    };
+    assert_eq!(t.status(&asked), "asked");
     let blocked = t.create(&a, "chore", json!({"subject":"after the pump"}));
     t.run(
         &a,
@@ -1035,4 +1039,158 @@ fn an_unanswered_question_is_finished_by_the_owner() {
         json!([{"op":"close","id":z,"expected_version":t.v(&z)}]),
     );
     assert_eq!(t.status(&z), "answered");
+}
+
+/// An asked question (made by ask, about `on`), with waiting_on set.
+fn asked_question(t: &T, a: &Principal, on: &str) -> String {
+    let c = t.run(
+        a,
+        json!([{"op":"ask","on":[on],"fields":{"subject":"which roof screws?","choices":["a","b"]}}]),
+    );
+    let q = flynnos_items::ids::display(c.created[0].0);
+    t.run(
+        a,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":{"waiting_on":"owner"}}]),
+    );
+    assert_eq!(t.status(&q), "asked");
+    q
+}
+
+#[test]
+fn an_unanswered_question_cannot_leave_by_kind_change() {
+    let t = boot();
+    let a = agent();
+    let task = t.create(&a, "task", json!({"subject":"roof","status":"todo"}));
+    let q = asked_question(&t, &a, &task);
+    // separate batches: the kind change is refused, reason or not
+    for reason in [None, Some("really a task")] {
+        let mut op = json!({"op":"update","id":q,"expected_version":t.v(&q),"set":{"kind":"task"}});
+        if let Some(r) = reason {
+            op["reason"] = json!(r);
+        }
+        let r = t.refused(&a, json!([op]));
+        assert!(codes(&r).contains(&"not_permitted"), "{:?}", r.problems);
+        assert!(has_rule(&r, "TK-015"), "{:?}", r.problems);
+    }
+    // one batch: kind change then close done, reason or not
+    for reason in [None, Some("done in chat")] {
+        let mut ops = json!([
+            {"op":"update","id":q,"expected_version":t.v(&q),"set":{"kind":"task"}},
+            {"op":"close","id":q,"expected_version":t.v(&q)}
+        ]);
+        if let Some(r) = reason {
+            ops[0]["reason"] = json!(r);
+            ops[1]["reason"] = json!(r);
+        }
+        let r = t.refused(&a, ops);
+        assert!(has_rule(&r, "TK-015"), "{:?}", r.problems);
+    }
+    assert_eq!(t.item(&q).kind, "question");
+    // the owner may change its kind
+    let o = t.owner();
+    t.run(
+        &o,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":{"kind":"task"}}]),
+    );
+}
+
+#[test]
+fn an_agent_sets_asked_only_through_ask() {
+    let t = boot();
+    let a = agent();
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"question","fields":{"subject":"q","status":"asked","waiting_on":"owner"}}]),
+    );
+    assert_eq!(codes(&r), ["not_permitted"]);
+    assert_eq!(r.problems[0].path, "/ops/0/status");
+    let q = t.create(&a, "question", json!({"subject":"q2"}));
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":{"status":"asked","waiting_on":"owner"}}]),
+    );
+    assert_eq!(codes(&r), ["not_permitted"]);
+    // the owner may
+    let o = t.owner();
+    t.run(
+        &o,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":{"status":"asked","waiting_on":"owner"}}]),
+    );
+}
+
+#[test]
+fn voiding_needs_a_reason_or_the_owner() {
+    let t = boot();
+    let a = agent();
+    let o = t.owner();
+    // an unanswered question: voided by an agent only with a reason
+    let task = t.create(&a, "task", json!({"subject":"gutter","status":"todo"}));
+    let q = asked_question(&t, &a, &task);
+    let r = t.refused(&a, json!([{"op":"void","id":q,"expected_version":t.v(&q)}]));
+    assert!(has_rule(&r, "TK-016"), "{:?}", r.problems);
+    t.run(
+        &a,
+        json!([{"op":"void","id":q,"expected_version":t.v(&q),"reason":"asked twice"}]),
+    );
+    assert!(t.item(&q).voided);
+    // a top-level category: only the owner voids it, reason or not
+    t.run(
+        &o,
+        json!([{"op":"add_category","code":"home","label":"Home"}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"add_category","code":"home.roof","label":"Roof"}]),
+    );
+    let reg = t.registry("@categories");
+    let id = |code: &str| {
+        reg["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["code"] == json!(code))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (home, roof) = (id("home"), id("home.roof"));
+    let r = t.refused(
+        &a,
+        json!([{"op":"void","id":home,"expected_version":t.v(&home),"reason":"unused"}]),
+    );
+    assert!(codes(&r).contains(&"not_permitted"));
+    assert!(has_rule(&r, "TK-014"), "{:?}", r.problems);
+    // a sub may be voided by an agent; the owner voids the area
+    t.run(
+        &a,
+        json!([{"op":"void","id":roof,"expected_version":t.v(&roof)}]),
+    );
+    t.run(
+        &o,
+        json!([{"op":"void","id":home,"expected_version":t.v(&home)}]),
+    );
+}
+
+#[test]
+fn inline_comments_go_on_tickets_only() {
+    let t = boot();
+    let a = agent();
+    let o = t.owner();
+    t.run(
+        &o,
+        json!([{"op":"add_category","code":"shop","label":"Shop"}]),
+    );
+    let cat = t.registry("@categories")["categories"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    match t.tron.apply_inline(
+        &a,
+        &json!([{"op":"comment","id":cat,"body":"hi"}]),
+        "k-cmt-cat-1",
+    ) {
+        Err(ApplyErr::Refused(r)) => assert_eq!(r.problems[0].path, "/ops/0/id"),
+        other => panic!("{other:?}"),
+    }
 }

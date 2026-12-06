@@ -725,9 +725,13 @@ where
                 ..Default::default()
             }));
         }
+        // Planned for the whole principal, as `plan` does: the actor names
+        // the writer and the role TRON verified says whether owner-only
+        // checks (F-025, F-026, asked only by ask) apply. MCP callers are
+        // never the owner, so for them this is the agent path.
         let mut planned = self
             .reader
-            .plan(&actor, None, &expanded)
+            .plan_as(&actor, who.role() == Role::Owner, None, &expanded)
             .map_err(ApplyErr::Refused)?;
         self.judge_plan(who, &mut planned, &reasons)
             .map_err(ApplyErr::Refused)?;
@@ -819,6 +823,25 @@ where
                     continue;
                 }
             };
+            // comments go on listed items (tickets), not on registry
+            // records such as categories; a missing id is the writer's
+            // not_found
+            let kind = self
+                .reader
+                .read(|v, _| v.items.get(&id).map(|i| i.kind.clone()));
+            if let Some(k) = kind
+                && !schema.listed(&k)
+            {
+                problems.push(
+                    Problem::new(
+                        format!("{path}/id"),
+                        "invalid_argument",
+                        format!("a {k} is a registry record and takes no comments"),
+                    )
+                    .fix("comment on a ticket"),
+                );
+                continue;
+            }
             match o.get("body").and_then(Value::as_str) {
                 Some(b)
                     if !b.trim().is_empty() && b.chars().count() <= MAX_INLINE_COMMENT_CHARS =>

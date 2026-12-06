@@ -2268,6 +2268,54 @@ impl<'a> Sim<'a> {
         let last = ops.len().saturating_sub(1);
         self.effect_op.resize(self.effects.len(), last);
         self.answer_is_the_owners(ops);
+        self.asked_only_by_ask(ops);
+    }
+
+    /// A question is `asked` only through `ask` (tickets spec §8.2), which
+    /// also blocks the tickets it is about and sets them waiting on the
+    /// owner. A caller TRON did not verify as the owner that sets the asked
+    /// status any other way (a create, an update, a kind change) is refused
+    /// `not_permitted` at that op, with `ask` as the fix.
+    fn asked_only_by_ask(&mut self, ops: &[SrcOp]) {
+        if self.owner {
+            return;
+        }
+        let Some(q) = self.schema.questions() else {
+            return;
+        };
+        let asked =
+            |set: &FieldMap| set.get("status").and_then(Value::as_str) == Some(q.asked.as_str());
+        let mut hits = Vec::new();
+        for (k, e) in self.effects.iter().enumerate() {
+            let op = ops.get(self.effect_op[k]);
+            if op.is_some_and(|o| matches!(o.op, Op::Ask { .. })) {
+                continue;
+            }
+            let hit = match e {
+                Effect::Create { kind, fields, .. } => *kind == q.kind && asked(fields),
+                Effect::Patch { id, set, .. } => {
+                    self.cur.get(id).is_some_and(|i| i.kind == q.kind) && asked(set)
+                }
+                Effect::KindChange { to, set, .. } => *to == q.kind && asked(set),
+                _ => false,
+            };
+            if hit {
+                let at = op.map(|o| o.src.clone()).unwrap_or_default();
+                if !hits.contains(&at) {
+                    hits.push(at);
+                }
+            }
+        }
+        for at in hits {
+            self.errp(
+                Problem::new(
+                    format!("{at}/status"),
+                    "not_permitted",
+                    format!("a question becomes {} only through ask", q.asked),
+                )
+                .fix("{\"op\":\"ask\",\"on\":[\"FT-n\"],\"fields\":{\"subject\":\"...\",\"choices\":[\"a\",\"b\"]}}"),
+            );
+        }
     }
 
     /// F-025: a question's `answer` is the owner's, the one protected
