@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Viewer: spreadsheet cells and Claude's proposed edit</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=IBM+Plex+Sans:wght@400;600&amp;family=Chakra+Petch:wght@500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#07090C}
+a{color:#39E6F0}a:hover{color:#8FF3F8}
+</style>
+</helmet>
+<div style="width:1440px;height:900px;box-sizing:border-box;background:#07090C;color:#E8E4D8;font-family:'IBM Plex Mono',monospace;font-size:12px;display:flex;flex-direction:column">
+<div style="height:34px;display:flex;align-items:center;gap:16px;padding:0 16px;border-bottom:1px solid #1B232B">
+<span style="font-family:'Chakra Petch',sans-serif;font-weight:700;letter-spacing:3px;color:#39E6F0;font-size:14px">⌜FLYNNOS⌟</span>
+<span style="color:#7E8A94">VIEWER ›</span><span>parts-list.xlsx</span><span style="color:#5E6A74">from FT-77 · Sheet1</span>
+<span style="flex-grow:1"></span><span style="color:#CFCABC">17:44 MST</span>
+</div>
+<div style="flex-grow:1;display:flex;gap:10px;padding:10px;min-height:0">
+<section style="flex-grow:1;background:#0B1015;border:1px solid #1B232B;display:flex;flex-direction:column;min-width:0;position:relative">
+<div style="display:flex;gap:12px;padding:8px 12px;border-bottom:1px solid #1B232B"><span style="color:#39E6F0">C3</span><span style="border:1px solid #39E6F0;padding:0 8px;flex-grow:1">2</span><span style="color:#7E8A94">⏎ set · = formula · tab next</span></div>
+<div style="display:grid;grid-template-columns:40px 260px 70px 90px 100px minmax(0,1fr);border-bottom:1px solid #1B232B;color:#5E6A74"><span style="padding:4px 8px"></span><span style="padding:4px 8px">A</span><span style="padding:4px 8px">B</span><span style="padding:4px 8px">C</span><span style="padding:4px 8px">D</span><span style="padding:4px 8px">E</span></div>
+<div style="display:grid;grid-template-columns:40px 260px 70px 90px 100px minmax(0,1fr);border-bottom:1px solid #1B232B"><span style="padding:6px 8px;color:#5E6A74;">1</span><span style="padding:6px 8px;color:#5E6A74;">item</span><span style="padding:6px 8px;color:#5E6A74;">qty</span><span style="padding:6px 8px;color:#5E6A74;">unit $</span><span style="padding:6px 8px;color:#5E6A74;">total $</span><span style="padding:6px 8px;color:#5E6A74;">vendor</span></div><div style="display:grid;grid-template-columns:40px 260px 70px 90px 100px minmax(0,1fr);border-bottom:1px solid #1B232B"><span style="padding:6px 8px;color:#5E6A74;">2</span><span style="padding:6px 8px;">RS-485 cable</span><span style="padding:6px 8px;">1</span><span style="padding:6px 8px;">18.00</span><span style="padding:6px 8px;">18.00</span><span style="padding:6px 8px;">[vendor]</span></div><div style="display:grid;grid-template-columns:40px 260px 70px 90px 100px minmax(0,1fr);border-bottom:1px solid #1B232B"><span style="padding:6px 8px;color:#5E6A74;">3</span><span style="padding:6px 8px;">LoRa antenna 5.8 dBi</span><span style="padding:6px 8px;background:#13202A;outline:1px solid #39E6F0;">2</span><span style="padding:6px 8px;">38.00</span><span style="padding:6px 8px;">76.00</span><span style="padding:6px 8px;">[vendor]</span></div><div style="display:grid;grid-template-columns:40px 260px 70px 90px 100px minmax(0,1fr);border-bottom:1px solid #1B232B"><span style="padding:6px 8px;color:#5E6A74;">4</span><span style="padding:6px 8px;">Roof bracket</span><span style="padding:6px 8px;">2</span><span style="padding:6px 8px;">9.50</span><span style="padding:6px 8px;">19.00</span><span style="padding:6px 8px;">[vendor]</span></div><div style="display:grid;grid-template-columns:40px 260px 70px 90px 100px minmax(0,1fr);border-bottom:1px solid #1B232B"><span style="padding:6px 8px;color:#5E6A74;">5</span><span style="padding:6px 8px;">Fuse 30 A</span><span style="padding:6px 8px;">4</span><span style="padding:6px 8px;">2.25</span><span style="padding:6px 8px;">9.00</span><span style="padding:6px 8px;">[vendor]</span></div><div style="display:grid;grid-template-columns:40px 260px 70px 90px 100px minmax(0,1fr);border-bottom:1px solid #1B232B"><span style="padding:6px 8px;color:#5E6A74;">6</span><span style="padding:6px 8px;"></span><span style="padding:6px 8px;"></span><span style="padding:6px 8px;">total</span><span style="padding:6px 8px;">122.00</span><span style="padding:6px 8px;"></span></div>
+<div style="flex-grow:1"></div>
+<div style="display:flex;gap:16px;padding:6px 12px;border-top:1px solid #1B232B;color:#7E8A94"><span>Sheet1</span><span style="color:#5E6A74">only edited cells are rewritten; charts and formatting left as they were</span></div>
+<div style="position:absolute;left:40px;right:40px;bottom:50px;background:#05080B;border:1px solid #FFC247;padding:12px 14px;display:flex;flex-direction:column;gap:6px">
+<div style="display:flex;justify-content:space-between"><span style="font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px;color:#FFC247">CLAUDE EDITED THIS WHILE YOU HAD IT OPEN · 2 CELLS</span><span style="color:#7E8A94">plan p-58 · file v3 · "add the spare fuse and fix the bracket price"</span></div>
+<div style="display:grid;grid-template-columns:60px 200px minmax(0,1fr);gap:3px 10px"><span>B5</span><span>4 → <span style="color:#39E6F0">5</span></span><span style="color:#7E8A94">D5 and D6 recalculate</span><span>C4</span><span>9.50 → <span style="color:#39E6F0">11.50</span></span><span style="color:#7E8A94">from the vendor page on FT-81</span></div>
+<div style="display:flex;gap:16px;color:#7E8A94"><span><span style="color:#39E6F0">⏎</span> apply</span><span><span style="color:#39E6F0">esc</span> reject</span><span>shown only because you have this file open; when you don't, Claude's edits just apply and show up in "since you looked", with undo</span></div>
+</div></section></div>
+<div style="height:26px;display:flex;align-items:center;gap:16px;padding:0 16px;border-top:1px solid #1B232B;color:#7E8A94"><span><span style="color:#39E6F0">hjkl</span> move</span><span><span style="color:#39E6F0">⏎</span> edit cell</span><span><span style="color:#39E6F0">=</span> formula</span><span><span style="color:#39E6F0">u</span> undo</span><span><span style="color:#39E6F0">E</span> export</span><span><span style="color:#39E6F0">esc</span> close</span><span style="flex-grow:1"></span><span style="color:#3A454F">sample data</span></div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>
