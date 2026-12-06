@@ -55,6 +55,17 @@ accept the host key once by hand first (`ssh -i ~/.ssh/flynnos-portal
 flynnos@ARCADE-HOST` just sits waiting for input; press
 ctrl-D).
 
+## Trust boundary: flynnos.toml runs code
+
+`flynnos.toml` decides which program PORTAL starts. `ssh_args` go to `ssh`
+(`-o ProxyCommand=...` and `-o LocalCommand=...` run commands), and
+`transport = "command"` runs any `program`. Treat the file like a shell
+profile: only you may write it, and Claude changes it only through the config
+tools (F-017), never by editing the file directly. PORTAL itself adds
+`ClearAllForwardings=yes` and `--` before the host, caps what the server may
+send per line, and strips control and bidi characters from everything the
+server says before drawing it.
+
 ## What the load screen and panels do when it fails
 
 - No `[connectors.arcade]`: the load screen says so (skipped) and the panels

@@ -11,8 +11,9 @@
 //! kills the child.
 
 use crate::config::CommandSpec;
+use crate::text::{Line, clean, read_line_capped};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,11 @@ use std::time::{Duration, Instant};
 
 /// The MCP revision PORTAL asks for. The server answers with the one it
 /// speaks; PORTAL only uses `tools/call`, which has not changed.
+/// The longest line PORTAL accepts from the server (a reply is one line).
+const MAX_LINE: usize = 8 << 20;
+/// The longest stderr line kept.
+const MAX_STDERR_LINE: usize = 4096;
+
 const PROTOCOL: &str = "2025-06-18";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,24 +99,45 @@ impl McpClient {
             .ok_or(LinkError::Closed(String::new()))?;
 
         let (tx, rx) = channel();
+        // What the child last said on stderr (where ssh says why), or why PORTAL
+        // cut it off.
+        let tail = Arc::new(Mutex::new(String::new()));
+        let note = Arc::clone(&tail);
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if let Ok(v) = serde_json::from_str::<Value>(&line)
-                    && tx.send(v).is_err()
-                {
-                    break;
+            let mut r = BufReader::new(stdout);
+            loop {
+                match read_line_capped(&mut r, MAX_LINE) {
+                    Ok(Line::Text(line)) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&line)
+                            && tx.send(v).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Line::TooLong) => {
+                        *note.lock().unwrap_or_else(|e| e.into_inner()) =
+                            "the server sent a line that is too long".into();
+                        break;
+                    }
+                    _ => break,
                 }
             }
-            // dropping tx tells the caller the pipe closed
+            // dropping the sender tells the caller the pipe closed
         });
-        let tail = Arc::new(Mutex::new(String::new()));
         let t2 = Arc::clone(&tail);
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                if !line.trim().is_empty() {
-                    *t2.lock().unwrap_or_else(|e| e.into_inner()) = line.trim().to_string();
+            let mut r = BufReader::new(stderr);
+            loop {
+                match read_line_capped(&mut r, MAX_STDERR_LINE) {
+                    Ok(Line::Text(line)) => {
+                        let line = clean(&line);
+                        if !line.trim().is_empty() {
+                            *t2.lock().unwrap_or_else(|e| e.into_inner()) = line.trim().to_string();
+                        }
+                    }
+                    // an over-long line is read on in pieces, each bounded
+                    Ok(Line::TooLong) => {}
+                    _ => break,
                 }
             }
         });
@@ -136,8 +163,8 @@ impl McpClient {
             timeout,
         )?;
         c.server = ServerInfo {
-            name: init["serverInfo"]["name"].as_str().unwrap_or("").into(),
-            version: init["serverInfo"]["version"].as_str().unwrap_or("").into(),
+            name: clean(init["serverInfo"]["name"].as_str().unwrap_or("")),
+            version: clean(init["serverInfo"]["version"].as_str().unwrap_or("")),
         };
         c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
         Ok(c)
@@ -185,9 +212,9 @@ impl McpClient {
                 continue;
             }
             if let Some(e) = msg.get("error") {
-                return Err(LinkError::Protocol(
-                    e["message"].as_str().unwrap_or("error").to_string(),
-                ));
+                return Err(LinkError::Protocol(clean(
+                    e["message"].as_str().unwrap_or("error"),
+                )));
             }
             return Ok(msg["result"].clone());
         }
@@ -211,8 +238,8 @@ impl McpClient {
         if r["isError"].as_bool() == Some(true) {
             let e = &body["error"];
             return Err(LinkError::Tool(
-                e["code"].as_str().unwrap_or("error").to_string(),
-                e["message"].as_str().unwrap_or("").to_string(),
+                clean(e["code"].as_str().unwrap_or("error")),
+                clean(e["message"].as_str().unwrap_or("")),
             ));
         }
         Ok(body)

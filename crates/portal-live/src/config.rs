@@ -190,6 +190,10 @@ fn connector(t: &toml::Table, home: Option<&str>) -> Result<Connector, String> {
                 "ServerAliveInterval=10",
                 "-o",
                 "ServerAliveCountMax=3",
+                // no port, agent or X11 forwarding from a config line or a
+                // `Host` block: this link carries MCP and nothing else
+                "-o",
+                "ClearAllForwardings=yes",
             ]
             .map(String::from)
             .to_vec();
@@ -201,6 +205,8 @@ fn connector(t: &toml::Table, home: Option<&str>) -> Result<Connector, String> {
                 args.extend(["-i".into(), id, "-o".into(), "IdentitiesOnly=yes".into()]);
             }
             args.extend(list(t, "ssh_args", name)?);
+            // `--`: whatever the host is, ssh reads it as the destination
+            args.push("--".into());
             args.push(host.clone());
             Ok(Connector {
                 name: "arcade".into(),
@@ -249,7 +255,10 @@ mod tests {
         let a = c.arcade.unwrap();
         assert_eq!(a.spawn.program, "ssh");
         assert_eq!(a.label, "ssh flynnos@ARCADE-HOST");
-        assert_eq!(a.spawn.args.last().unwrap(), "flynnos@ARCADE-HOST");
+        let n = a.spawn.args.len();
+        assert_eq!(a.spawn.args[n - 2], "--");
+        assert_eq!(a.spawn.args[n - 1], "flynnos@ARCADE-HOST");
+        assert!(a.spawn.args.join(" ").contains("ClearAllForwardings=yes"));
         let s = a.spawn.args.join(" ");
         assert!(s.contains("-i /home/x/.ssh/k -o IdentitiesOnly=yes"), "{s}");
         assert!(s.contains("BatchMode=yes") && s.contains("-p 2222"), "{s}");

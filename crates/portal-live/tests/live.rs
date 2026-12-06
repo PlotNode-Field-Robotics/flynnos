@@ -206,3 +206,21 @@ fn a_dropped_link_is_marked_then_reconnected() {
             && !system_text(&live).contains("link down")
     });
 }
+
+#[test]
+fn an_over_long_line_from_the_server_drops_the_link_instead_of_filling_memory() {
+    let live = Live::start(Some(conn(&["--huge-reply"])));
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let down = live.shared().read(|s| match &s.link {
+            Link::Down { reason } => Some(reason.clone()),
+            _ => None,
+        });
+        if let Some(r) = down {
+            assert!(r.contains("too long"), "{r}");
+            return;
+        }
+        assert!(Instant::now() < end, "the link never went down");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

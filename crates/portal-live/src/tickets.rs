@@ -9,6 +9,7 @@
 
 use crate::client::{LinkError, McpClient};
 use crate::state::{Link, Shared};
+use crate::text::clean;
 use flynnos_ui_core::view::Line;
 use flynnos_ui_core::{Body, Lens, PanelId, Role, Span};
 use serde_json::{Value, json};
@@ -33,7 +34,9 @@ pub struct TicketsView {
     pub todo: u64,
     pub open: u64,
     /// Today in the ledger's home zone, as days since 1970-01-01.
-    pub today: i64,
+    ///
+    /// `None` when the server sent none: the due column then shows `?`.
+    pub today: Option<i64>,
     pub waiting: Vec<Row>,
     /// Open tickets with a due date, soonest first.
     pub coming: Vec<Row>,
@@ -95,8 +98,8 @@ fn rows(v: &Value, title_key: &str) -> Vec<Row> {
             a.iter()
                 .filter_map(|r| {
                     Some(Row {
-                        id: r["id"].as_str()?.to_string(),
-                        title: r[title_key].as_str().unwrap_or("").to_string(),
+                        id: clean(r["id"].as_str()?),
+                        title: clean(r[title_key].as_str().unwrap_or("")),
                         due: r["due"].as_str().and_then(days_from_date),
                     })
                 })
@@ -132,10 +135,7 @@ impl TicketsView {
                 .as_object()
                 .map(|m| m.values().filter_map(|k| k["open"].as_u64()).sum())
                 .unwrap_or(0),
-            today: brief["today"]
-                .as_str()
-                .and_then(days_from_date)
-                .unwrap_or(0),
+            today: brief["today"].as_str().and_then(days_from_date),
             waiting: rows(&brief["needs_flynn"], "title"),
             coming,
         }
@@ -250,7 +250,12 @@ pub fn lines(v: &TicketsView, age_s: Option<u64>) -> Vec<Line> {
         out.push(vec![Span::new("nothing has a due date", Role::TextMuted)]);
     }
     for r in v.coming.iter().take(8) {
-        let (label, role) = due_label(r.due.unwrap_or(v.today), v.today);
+        // Without the ledger's own "today" no date is called late or soon:
+        // better a `?` than a wrong word from the Mac's clock.
+        let (label, role) = match (r.due, v.today) {
+            (Some(d), Some(t)) => due_label(d, t),
+            _ => ("?".to_string(), Role::TextMuted),
+        };
         out.push(item(
             Span::new(format!("{label:<6}"), role),
             &r.title,
@@ -339,6 +344,32 @@ mod tests {
         // soonest first, ties by id, rows without a date dropped
         let ids: Vec<&str> = v.coming.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["FT-3", "FT-1", "FT-2", "FT-4"]);
+    }
+
+    #[test]
+    fn without_a_today_the_due_column_says_question_mark() {
+        let mut brief = fixtures::brief_reply();
+        brief.as_object_mut().unwrap().remove("today");
+        let v = TicketsView::parse(&brief, &fixtures::find_reply());
+        assert_eq!(v.today, None);
+        let t: Vec<String> = lines(&v, None)
+            .iter()
+            .map(|l| l.iter().map(|s| s.text.as_str()).collect())
+            .collect();
+        let all = t.join("\n");
+        assert!(all.contains("?     Solar charger"), "{all}");
+        assert!(
+            !all.contains("-2d") && !all.contains("today") && !all.contains("tue"),
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn control_characters_from_the_server_are_dropped() {
+        let mut brief = fixtures::brief_reply();
+        brief["needs_flynn"][0]["title"] = serde_json::json!("Pay\u{1b}[2J \u{202e}evil");
+        let v = TicketsView::parse(&brief, &fixtures::find_reply());
+        assert_eq!(v.waiting[0].title, "Pay[2J evil");
     }
 
     #[test]

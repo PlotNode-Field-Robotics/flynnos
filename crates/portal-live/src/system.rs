@@ -7,6 +7,7 @@
 
 use crate::client::{LinkError, McpClient};
 use crate::state::{Link, Shared};
+use crate::text::clean;
 use flynnos_ui_core::view::Line;
 use flynnos_ui_core::{Body, Lens, PanelId, Role, Span};
 use serde_json::{Value, json};
@@ -58,9 +59,9 @@ impl SystemView {
             )
         });
         let os = fields["os"].as_object().map(|o| {
-            let name = o.get("name").and_then(Value::as_str).unwrap_or("linux");
+            let name = clean(o.get("name").and_then(Value::as_str).unwrap_or("linux"));
             match o.get("arch").and_then(Value::as_str) {
-                Some(a) => format!("{name} · {a}"),
+                Some(a) => format!("{name} · {}", clean(a)),
                 None => name.to_string(),
             }
         });
@@ -79,7 +80,7 @@ impl SystemView {
                 .as_array()
                 .map(|a| {
                     a.iter()
-                        .filter_map(|i| Some((i["name"].as_str()?.to_string(), i["up"].as_bool()?)))
+                        .filter_map(|i| Some((clean(i["name"].as_str()?), i["up"].as_bool()?)))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -93,7 +94,7 @@ impl SystemView {
                 .as_array()
                 .map(|a| {
                     a.iter()
-                        .filter_map(|s| s.as_str().map(|s| s.replace('_', " ")))
+                        .filter_map(|s| s.as_str().map(|s| clean(&s.replace('_', " "))))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -357,5 +358,21 @@ impl Lens for SystemLens {
                 Body::Text(l)
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures;
+
+    #[test]
+    fn server_text_is_cleaned_at_the_boundary() {
+        let mut f = fixtures::system_fields();
+        f["os"]["name"] = json!("Evil\u{1b}[2J\u{202e}OS");
+        f["net"][0]["name"] = json!("eth\u{7}0");
+        let v = SystemView::parse(&f);
+        assert_eq!(v.os.as_deref(), Some("Evil[2JOS · aarch64"));
+        assert_eq!(v.net[0].0, "eth0");
     }
 }

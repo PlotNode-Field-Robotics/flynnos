@@ -5,6 +5,7 @@
 //! ```text
 //! fake-arcade [--exit-after N]     exit after N tool calls (link-loss tests)
 //!             [--fail-system]      answer @system with a tool error
+//!             [--huge-reply]       answer the first tool call with one 9 MiB line
 //! ```
 
 use portal_live::fixtures;
@@ -44,6 +45,7 @@ fn main() {
         .position(|a| a == "--exit-after")
         .and_then(|i| args.get(i + 1)?.parse().ok());
     let fail_system = args.iter().any(|a| a == "--fail-system");
+    let huge = args.iter().any(|a| a == "--huge-reply");
     let mut calls = 0u64;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
@@ -66,6 +68,15 @@ fn main() {
                     std::process::exit(0);
                 }
                 calls += 1;
+                if huge {
+                    let pad = "x".repeat(9 << 20);
+                    let _ = writeln!(
+                        out,
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":\"{pad}\"}}"
+                    );
+                    let _ = out.flush();
+                    continue;
+                }
                 call(
                     msg["params"]["name"].as_str().unwrap_or(""),
                     &msg["params"]["arguments"],
