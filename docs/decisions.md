@@ -235,3 +235,21 @@ Flynn's words: everything-app `docs/source/2026-12-05-ui-3.md` (16:34, 17:08). R
    A paid test of how well real Claude picks tools comes later, run by hand or on a schedule.
 5. **Risky operations are flagged inside the `plan` preview.** There is no separate "dangerous apply" tool.
 6. **Keys** (ui-3, 16:59): `space` stays the leader; select is `x`; close/done is `D`.
+## F-024 (2026-12-05): the shared viewer and editor, round 1 approved
+Flynn's words: everything-app `docs/source/2026-12-05-viewer-1.md`. Mockups: `docs/design/mockups/viewer-r1/`. Research: `docs/research/viewer/`.
+1. **One viewer and editor for the whole system**, used by tickets, knowledge, GEM and Projects. One viewer service in GRID makes safe, cached previews; jailed workers open the files.
+2. **PDF:**
+   - highlight, underline, strike and notes, saved beside the PDF;
+   - `E` exports a copy with the marks baked in;
+   - `d` gives a dark page.
+3. **Text and Markdown:** a vim editor with a live preview, plus `$EDITOR` handoff. HTML is shown through a safe, sanitized preview.
+4. **GEM pages open in the viewer.**
+   - Flynn can highlight, underline and add notes.
+   - `b` stars a page; favourites, recent pages and marked pages sit in a side list.
+   - Marks survive when a page is regenerated.
+5. **Spreadsheets:**
+   - cell edits, vim style, in v1;
+   - only the edited parts of the file are rewritten;
+   - Word paragraph edits come later.
+6. **No approval bottleneck.** Claude's edits apply directly. A preview appears only when Flynn has the same file open. Otherwise the change shows up in "since you looked", with undo.
+7. **Every edit is a recorded change through TRON,** with undo, and is the same operation for Flynn and for Claude (`plan`/`apply`).

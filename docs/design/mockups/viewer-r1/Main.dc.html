@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Viewer: PDF with marks</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=IBM+Plex+Sans:wght@400;600&amp;family=Chakra+Petch:wght@500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#07090C}
+a{color:#39E6F0}a:hover{color:#8FF3F8}
+</style>
+</helmet>
+<div style="width:1440px;height:900px;box-sizing:border-box;background:#07090C;color:#E8E4D8;font-family:'IBM Plex Mono',monospace;font-size:12px;display:flex;flex-direction:column">
+<div style="height:34px;display:flex;align-items:center;gap:16px;padding:0 16px;border-bottom:1px solid #1B232B">
+<span style="font-family:'Chakra Petch',sans-serif;font-weight:700;letter-spacing:3px;color:#39E6F0;font-size:14px">⌜FLYNNOS⌟</span>
+<span style="color:#7E8A94">VIEWER ›</span><span>manual-v1.4.pdf</span><span style="color:#5E6A74">from FT-88 · page 3 / 48 · 110%</span>
+<span style="flex-grow:1"></span><span style="color:#7E8A94">★ add to favourites (b)</span><span style="color:#CFCABC">17:44 MST</span>
+</div>
+<div style="flex-grow:1;display:flex;gap:10px;padding:10px;min-height:0">
+<section style="flex-grow:1;background:#0B1015;border:1px solid #1B232B;position:relative;display:flex;align-items:center;justify-content:center"><div style="position:absolute;top:12px;left:50%;transform:translateX(-50%);display:flex;gap:6px;background:#05080B;border:1px solid #39E6F0;padding:6px 10px;font-size:11px"><span style="color:#39E6F0">MARK</span><span style="background:#FFE08A;color:#05080B;padding:1px 6px">h highlight</span><span style="border:1px solid #39E6F0;padding:1px 6px">u underline</span><span style="border:1px solid #1B232B;padding:1px 6px">s strike</span><span style="border:1px solid #1B232B;padding:1px 6px">n note</span><span style="color:#7E8A94">1–4 colour · v select text · d dark page</span></div><div style="width:560px;height:740px;background:#E8E4D8;color:#1B232B;padding:40px 44px;box-sizing:border-box;display:flex;flex-direction:column;gap:11px;font-family:'IBM Plex Sans',sans-serif;font-size:13px;line-height:1.5"><div style="font-weight:600;font-size:17px">3. Firmware update</div>
+<div>Before updating, record the current absorb and float voltages. <span style="background:#FFE08A">The update restores factory charging profiles and resets absorb voltage to 14.2 V.</span> Re-enter your values after the controller restarts.</div>
+<div>Connect the RS-485 cable to the COM port. <span style="text-decoration:underline;text-decoration-color:#0A8F99;text-decoration-thickness:2px">Do not disconnect power during the update; an interrupted update can leave the controller unbootable.</span></div>
+<div style="height:150px;border:1px solid #9C978A;display:flex;align-items:center;justify-content:center;color:#6F6A5E;font-size:11px">[wiring diagram]</div>
+<div>The update takes about four minutes. The status LED blinks amber while writing.</div>
+<div><span style="background:#A6EEF2">Lithium profile: absorb 14.4 V, float 13.5 V, no equalise.</span> <span style="background:#FFC247;color:#1B232B;font-size:10px;padding:0 4px">✎ note</span></div>
+<div style="height:7px;background:#BDB8AA;width:92%"></div><div style="height:7px;background:#BDB8AA;width:84%"></div><div style="height:7px;background:#BDB8AA;width:60%"></div></div></section><section style="width:330px;background:#0B1015;border:1px solid #1B232B;padding:12px 14px;display:flex;flex-direction:column;gap:10px">
+<div style="display:flex;justify-content:space-between"><span style="font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px;color:#39E6F0">MARKS · 4</span><span style="color:#5E6A74">m list</span></div>
+<div style="border-left:3px solid #FFE08A;padding-left:8px"><div style="color:#7E8A94">p3 · highlight · you</div><div>"…resets absorb voltage to 14.2 V."</div></div>
+<div style="border-left:3px solid #39E6F0;padding-left:8px"><div style="color:#7E8A94">p3 · underline · you</div><div>"Do not disconnect power…"</div></div>
+<div style="border-left:3px solid #A6EEF2;padding-left:8px"><div style="color:#7E8A94">p3 · highlight + note · you</div><div>"Lithium profile…"</div><div style="color:#FFC247;margin-top:3px">✎ use these after the update, not the defaults</div></div>
+<div style="border-left:3px solid #FFC247;padding-left:8px"><div style="color:#7E8A94">p7 · highlight · claude · "spec for FT-88"</div><div>"Max PV input 150 V"</div></div>
+<div style="flex-grow:1"></div>
+<div style="color:#5E6A74;font-size:11px;line-height:1.5">Marks are saved beside the PDF, never inside it. Every mark is a recorded change with undo. <span style="color:#39E6F0">E</span> export a copy with marks baked in.</div>
+</section></div>
+<div style="height:26px;display:flex;align-items:center;gap:16px;padding:0 16px;border-top:1px solid #1B232B;color:#7E8A94"><span><span style="color:#39E6F0">J K</span> page</span><span><span style="color:#39E6F0">v</span> select</span><span><span style="color:#39E6F0">h u s n</span> mark</span><span><span style="color:#39E6F0">m</span> marks</span><span><span style="color:#39E6F0">/</span> find</span><span><span style="color:#39E6F0">+ −</span> zoom</span><span><span style="color:#39E6F0">d</span> dark page</span><span><span style="color:#39E6F0">E</span> export</span><span><span style="color:#39E6F0">esc</span> close</span><span style="flex-grow:1"></span><span style="color:#3A454F">sample data</span></div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>
