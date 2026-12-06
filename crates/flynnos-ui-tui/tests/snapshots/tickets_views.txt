@@ -1,0 +1,40 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                            Flynn
+
+ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
+ ┃ TICKETS                                                                                                                                      [t] ┃
+ ┃                                                                                                                            LIST  LANES  v switch ┃
+ ┃ / filter: open · kind=task · sort: -urgency · view: …  1 │ FT-81  task · home.security · v1                                                      ┃
+ ┃ [state: open ×] [kind: task ×] [sort ▾ -urgency]         │ Gate opener replacement                                                               ┃
+ ┃                                                          │ e edit · c comment · a attach · L link · D close · R release claim                    ┃
+ ┃   ID      SUBJECT                     STATUS     DUE     │                                                                                       ┃
+ ┃ ▌· FT-81   Gate opener replacement     todo       —      │ status     todo ▾                                                                     ┃
+ ┃                                                          │ kind       task ▾                                                                     ┃
+ ┃                                                          │ priority   none ▾                                                                     ┃
+ ┃                                                          │ category   home › security ▾                                                          ┃
+ ┃                                                          │ tags       —                                                                          ┃
+ ┃                                                          │ start      —                                                                          ┃
+ ┃                                   ┏━ SAVED VIEWS ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
+ ┃                                   ┃ Pick a view to apply it to the list and the lanes.                       ┃                                   ┃
+ ┃                                   ┃   inbox                 built in                                         ┃                                   ┃
+ ┃                                   ┃   ready                 built in                                         ┃                                   ┃
+ ┃                                   ┃   overdue               built in                                         ┃                                   ┃
+ ┃                                   ┃   waiting-on-owner      built in                                         ┃                                   ┃
+ ┃                                   ┃ ▌ my-tasks              yours                                            ┃                                   ┃
+ ┃                                   ┃                                                                          ┃                                   ┃
+ ┃                                   ┃ j/k move · enter apply · d delete · esc cancel                           ┃                                   ┃
+ ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃ saved view my-tasks                                      │                                                                                       ┃
+ ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats │                                                                                       ┃
+ ┃ $ purchase ✦ idea · j/k move · enter open                │                                                                                       ┃
+ ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
+
+ NORMAL  main › tickets › tickets.views   enter ok   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump        ? keys    14pt

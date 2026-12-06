@@ -26,6 +26,7 @@ pub mod layout;
 pub mod lens;
 pub mod text_size;
 pub mod theme;
+pub mod tickets;
 pub mod view;
 
 pub use actions::{

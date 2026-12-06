@@ -13,3 +13,6 @@ flynnos-ui-core = { path = "../flynnos-ui-core" }
 # style, TestBackend) and ratatui-widgets; no terminal backend is pulled in.
 ratatui-core = "0.1"
 ratatui-widgets = { version = "0.3", default-features = false }
+# Display width of text (wide characters take two columns); already in the
+# tree through ratatui.
+unicode-width = "0.2"

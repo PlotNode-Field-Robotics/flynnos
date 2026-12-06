@@ -949,6 +949,7 @@ dependencies = [
  "flynnos-ui-core",
  "ratatui-core",
  "ratatui-widgets",
+ "unicode-width",
 ]
 
 [[package]]

@@ -1,0 +1,40 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                            Flynn
+
+ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
+ ┃ TICKETS                                                                                                                                      [t] ┃
+ ┃                                                                                                                            LIST  LANES  v switch ┃
+ ┃ / filter: open · sort: -urgency · 2 selected          14 │ FT-103  maintenance · vehicles · v1                                                   ┃
+ ┃ [state: open ×] [sort ▾ -urgency] [group ▾ none]         │ Kia oil change                                                                        ┃
+ ┃                                                          │ e edit · c comment · a attach · L link · D close · R release claim                    ┃
+ ┃   ID      SUBJECT                     STATUS     DUE     │                                                                                       ┃
+ ┃ ●▲ FT-88   Solar charger firmware 1.4  doing      -1d    │ status     todo ▾                                                                     ┃
+ ┃ ▌▲ FT-103  Kia oil change              todo       -2d    │ kind       maintenance ▾                                                              ┃
+ ┃  ◆ FT-70   Solar upgrade               active     —      │ priority   high ▾                                                                     ┃
+ ┃  · FT-55   Truck registration          todo       dec 14 │ category   vehicles ▾                                                                 ┃
+ ┃  · FT-62   Water filter swap           todo       thu    │ tags       —                                                                          ┃
+ ┃  · FT-74   Replace Ring cam battery    todo       tue    │ start      —                                                                          ┃
+ ┃  · FT-91   Generator run test     ┏━ EDIT · 2 SELECTED · PRIORITY ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
+ ┃  ? FT-97   Approve: freezer import┃ ▌ none                                                                   ┃                                   ┃
+ ┃  ? FT-99   Which LoRa antenna?    ┃   low                                                                    ┃                                   ┃
+ ┃  $ FT-58   Buy freezer thermometer┃   normal                                                                 ┃                                   ┃
+ ┃  · FT-81   Gate opener replacement┃   high                                                                   ┃                                   ┃
+ ┃  ✦ FT-109  Idea: rain gauge on the┃   urgent                                                                 ┃                                   ┃
+ ┃  ■ FT-77   LoRa antenna (ordered) ┃                                                                          ┃                                   ┃
+ ┃  ■ FT-90   Battery bank capacity t┃ j/k move · enter save · ctrl-d clear · esc cancel                        ┃                                   ┃
+ ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats │                                                                                       ┃
+ ┃ $ purchase ✦ idea · j/k move · enter open                │                                                                                       ┃
+ ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
+
+ NORMAL  main › tickets › tickets.edit   enter save   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump       ? keys    14pt

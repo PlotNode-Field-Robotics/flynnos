@@ -1,0 +1,40 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                            Flynn
+
+ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
+ ┃ TICKETS                                                                                                                                      [t] ┃
+ ┃                                                                                                                            LIST  LANES  v switch ┃
+ ┃ / filter: open · sort: -urgency                       14 │ FT-88  maintenance · home.solar · v1  ◐ held by claude · 12m                          ┃
+ ┃ [state: open ×] [sort ▾ -urgency] [group ▾ none]         │ Solar charger firmware 1.4                                                            ┃
+ ┃                                                          │ e edit · c comment · a attach · L link · D close · R release claim                    ┃
+ ┃   ID      SUBJECT                     STATUS     DUE     │                                                                                       ┃
+ ┃ ▌▲ FT-88   Solar charger firmware 1.4  doing      -1d    │ Update the charge controller to firmware 1.4 for the new lithium profile.             ┃
+ ┃  ▲ FT-103  Kia oil change              todo       -2d    │ Back up the current settings first; the update resets absorb voltage.                 ┃
+ ┃  ◆ FT-70   Solar upgrade               active     —      │                                                                                       ┃
+ ┃  · FT-55   Truck registration          todo       dec 14 │ PARTS                                                                                 ┃
+ ┃  · FT-62   Water filter swap           todo       thu    │ USB-RS485 cable                                                                       ┃
+ ┃  · FT-74   Replace Ring cam battery    todo       tue    │                                                                                       ┃
+ ┃  · FT-91   Generator run test          scheduled  today  │ COST                                                                                  ┃
+ ┃  ? FT-97   Approve: freezer import┏━ PREVIEW · EDIT ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
+ ┃  ? FT-99   Which LoRa antenna?    ┃ This changes more than the one field:                                    ┃                                   ┃
+ ┃  $ FT-58   Buy freezer thermometer┃   FT-88 priority: high → urgent                                          ┃                                   ┃
+ ┃  · FT-81   Gate opener replacement┃   Also:                                                                  ┃                                   ┃
+ ┃  ✦ FT-109  Idea: rain gauge on the┃     ends claude's claim on FT-88                                         ┃                                   ┃
+ ┃  ■ FT-77   LoRa antenna (ordered) ┃                                                                          ┃                                   ┃
+ ┃  ■ FT-90   Battery bank capacity t┃ enter apply · esc cancel                                                 ┃                                   ┃
+ ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃                                                          │ ATTACHMENTS · o open                                                                  ┃
+ ┃                                                          │ PDF manual-v1.4.pdf                                                                   ┃
+ ┃                                                          │ IMG settings-before.jpg                                                               ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │ COMMENTS · 2                                                                          ┃
+ ┃                                                          │ claude 14:02 Downloaded 1.4 and checked the hash. Waiting on the cable.               ┃
+ ┃                                                          │ flynn 14:30 Cable's in the truck, grab it tomorrow.                                   ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │ status     doing ▾                                                                    ┃
+ ┃                                                          │ kind       maintenance ▾                                                              ┃
+ ┃                                                          │ priority   high ▾                                                                     ┃
+ ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats │ category   home › solar ▾                                                             ┃
+ ┃ $ purchase ✦ idea · j/k move · enter open                │ tags       firmware · solar                                                           ┃
+ ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
+
+ NORMAL  main › tickets › tickets.preview   enter apply   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump   ? keys    14pt

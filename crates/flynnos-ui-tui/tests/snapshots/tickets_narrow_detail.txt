@@ -1,0 +1,30 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                      Flynn
+
+ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
+ ┃ TICKETS                                                                [t] ┃
+ ┃                                                      LIST  LANES  v switch ┃
+ ┃  FT-103  maintenance · vehicles · v1                                       ┃
+ ┃  Kia oil change                                                            ┃
+ ┃  e edit · c comment · a attach · L link · D close · R release claim        ┃
+ ┃                                                                            ┃
+ ┃  status     todo ▾                                                         ┃
+ ┃  kind       maintenance ▾                                                  ┃
+ ┃  priority   high ▾                                                         ┃
+ ┃  category   vehicles ▾                                                     ┃
+ ┃  tags       —                                                              ┃
+ ┃  start      —                                                              ┃
+ ┃  planned    —                                                              ┃
+ ┃  due        dec 3 · 2d late                                                ┃
+ ┃  waiting on —                                                              ┃
+ ┃  holder     —                                                              ┃
+ ┃  epic       —                                                              ┃
+ ┃  created    nov 28 · flynn                                                 ┃
+ ┃  edited     15:50 · claude                                                 ┃
+ ┃  history    1 changes · who · why                                          ┃
+ ┃                                                                            ┃
+ ┃                                                                            ┃
+ ┃                                                                            ┃
+ ┃                                                                            ┃
+ ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
+
+ NORMAL  main › tickets   enter open   / filter   s sort         ? keys    14pt

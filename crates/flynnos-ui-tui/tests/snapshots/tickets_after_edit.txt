@@ -1,0 +1,40 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                            Flynn
+
+ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
+ ┃ TICKETS                                                                                                                                      [t] ┃
+ ┃                                                                                                                            LIST  LANES  v switch ┃
+ ┃ / filter: open · sort: -urgency                       14 │ FT-74  chore · home.security · v2                                                     ┃
+ ┃ [state: open ×] [sort ▾ -urgency] [group ▾ none]         │ Replace Ring cam battery                                                              ┃
+ ┃                                                          │ e edit · c comment · a attach · L link · D close · R release claim                    ┃
+ ┃   ID      SUBJECT                     STATUS     DUE     │                                                                                       ┃
+ ┃  ▲ FT-88   Solar charger firmware 1.4  doing      -1d    │ status     todo ▾                                                                     ┃
+ ┃  ▲ FT-103  Kia oil change              todo       -2d    │ kind       chore ▾                                                                    ┃
+ ┃  ◆ FT-70   Solar upgrade               active     —      │ priority   high ▾                                                                     ┃
+ ┃ ▌· FT-74   Replace Ring cam battery    todo       tue    │ category   home › security ▾                                                          ┃
+ ┃  · FT-55   Truck registration          todo       dec 14 │ tags       —                                                                          ┃
+ ┃  · FT-62   Water filter swap           todo       thu    │ start      —                                                                          ┃
+ ┃  · FT-91   Generator run test          scheduled  today  │ planned    —                                                                          ┃
+ ┃  ? FT-97   Approve: freezer import     asked      today  │ due        dec 8                                                                      ┃
+ ┃  ? FT-99   Which LoRa antenna?         asked      —      │ waiting on —                                                                          ┃
+ ┃  $ FT-58   Buy freezer thermometer     wanted     —      │ holder     —                                                                          ┃
+ ┃  · FT-81   Gate opener replacement     todo       —      │ epic       —                                                                          ┃
+ ┃  ✦ FT-109  Idea: rain gauge on the me… new        —      │ created    nov 28 · flynn                                                             ┃
+ ┃  ■ FT-77   LoRa antenna (ordered)      ordered    —      │ edited     15:50 · flynn                                                              ┃
+ ┃  ■ FT-90   Battery bank capacity test  todo       —      │ history    2 changes · who · why                                                      ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃                                                          │                                                                                       ┃
+ ┃ FT-74 priority: normal → high · rc-1 · u undo            │                                                                                       ┃
+ ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats │                                                                                       ┃
+ ┃ $ purchase ✦ idea · j/k move · enter open                │                                                                                       ┃
+ ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
+                                                                                                       FT-74 priority: normal → high · rc-1 · u undo
+ NORMAL  main › tickets   enter open   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump   V views            ? keys    14pt
