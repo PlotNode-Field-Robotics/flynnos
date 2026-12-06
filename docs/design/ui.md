@@ -177,16 +177,30 @@ Approved in F-018; Flynn's words in everything-app `docs/source/2026-12-05-ui-2.
 Still open: the index lens and the landing view. One config file, `flynnos.toml`: see F-017.
 
 ## 7. Build order (UI)
+
+Main view: #88–#95 (stats, logs, Claude feed merged or in review; UI core #120). Tickets view: #109–#119. Viewer: issues to be filed after the tickets view.
+
 The main view is being built (F-018): U-0 and U-1 are superseded by **M-5, UI core and Mac window skeleton (#92)**, with M-1 system stats (#88), M-2 log feed (#89), M-3 LIGHTCYCLE feed (#90), M-4 arcade toolkit (#91), M-6 main view lenses (#93), M-7 pop-up terminal (#94) and M-8 snapshot tests (#95). Everything below stays on hold until designed.
 
 1. **U-2, theme modules:** the three directions plus importers and the contrast check.
 2. **U-3, GEM:** the page format and generator, the CI check, the MCP resources, and the `?`/`K` pager.
 3. **Later:** the LAN web view, which needs sign-in first (F-007, F-015); then iPhone quick capture.
 
+## 6b. Tickets view (approved: F-020, F-021, F-022)
+Mockups: `docs/design/mockups/tickets-view-r1/` (8 screens). Spec: `tickets-spec.md` §11.
+- **Two views, `v` switches:** list + full ticket, and status lanes (Ideas, To do, In progress, Blocked / Waiting, Needs Flynn, Done). One lane per open ticket: Needs Flynn, then Blocked / Waiting, then its status lane. Closed tickets always sit in Done; canceled ones show dimmed.
+- **Editing:** any part of a ticket. One-field edits apply at once with undo; a preview shows only for knock-on effects. Clashes are per field.
+- **Also in v1:** quick capture (`i`, paste many lines), `n` new (kind first), the question panel (1–8), field editors, link/asset picker, search `/`, jump `#`, saved views, bulk select (`x`), "since you looked", the clash banner, ⌘+/− text size.
+
+## 6c. Shared viewer and editor (approved: F-024)
+Mockups: `docs/design/mockups/viewer-r1/`. Design: `viewer.md`. One viewer/editor for tickets, knowledge, GEM and Projects: PDF marks with a dark page, text/Markdown with live preview, GEM pages with marks and favourites, spreadsheet cells. Claude's edits apply without Flynn's approval unless he has the file open.
+
+## 6d. Keys (F-022, F-023 #6)
+`space` leader · `?` keys · `K` GEM page · `x` select · `D` close/done · `<` `>` move a card · `J`/`K` viewer pages · `R` release a claim · `/` search · `#` jump. Keys are scoped (global → screen → panel → overlay); core keys (`space`, `?`, ⌘K, `:`, ⌘Q, `f`) can't be taken by a plugin.
+
 ## 8. Next designs
-1. **Tickets view (in design now).** Flynn's wants are in everything-app `docs/source/2026-12-05-ui-3.md`: status lanes (idea, todo, in progress, done, blocked, needs Flynn); a list on the left and the full ticket on the right; filters and sorts on all fields; edit any part of a ticket. See `tickets.md`.
-2. **Shared media viewer.** One system-wide viewer for PDFs, images, HTML, occasional video and Projects' design-tool files. The knowledge store viewer is its biggest user. To be discussed with Flynn before building.
-3. **Projects.**
+1. **Projects** (the visual playground plugin).
+2. Widgets and the Index lens (landing view), when Flynn describes them.
 
 ## 9. Open questions for Flynn
 More will follow as he adds concrete wants.
