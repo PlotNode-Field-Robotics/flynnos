@@ -33,7 +33,7 @@
 #![forbid(unsafe_code)]
 
 use flynnos_items::model::{ItemState, Meta, View};
-use flynnos_items::rec::{WriteRec, after_view};
+use flynnos_items::rec::{Delta, WriteRec, after_delta};
 use flynnos_items::schema::{Problem, Warning};
 use flynnos_links::LinkTable;
 use std::collections::{BTreeMap, BTreeSet};
@@ -261,22 +261,41 @@ fn owner_field_needs_reason(c: &Change<'_>) -> Option<Witness> {
     (c.role != Role::Owner && blank && c.set_by_owner()).then(|| Witness::at(c.field))
 }
 
+/// The pseudo-fields: an item's own state, which change rules see as
+/// fields (`kind`, `parent`, `closed` for close and reopen, `voided`).
+pub const PSEUDO_FIELDS: &[&str] = &["kind", "parent", "closed", "voided"];
+
 /// Whether the value of `field` on `item` in `view` was last set by the
-/// owner: the newest history entry that changed it belongs to a write whose
+/// owner: the newest history entry that set it belongs to a write whose
 /// engine record names the role `owner`.
+///
+/// Fields are found by their history pointer (`/fields/<name>`); the
+/// pseudo-fields by theirs (`/kind`, `/parent`, `/closed`, `/voided`).
+/// Creating an item sets its `kind`, its `parent` and that it is not
+/// `voided`; its `closed` state is set only by a close or a reopen.
 ///
 /// A stand-in until K-3's per-field provenance labels (`label_of(id, field)
 /// == owner`); only TRON writes the engine record, so the role in it is the
 /// one TRON gave the writer.
 pub fn set_by_owner(view: &View, item: ItemId, field: &str) -> bool {
+    use flynnos_items::model::Event;
     let Some(it) = view.items.get(&item) else {
         return false;
     };
-    let ptr = format!("/fields/{field}");
+    let pseudo = PSEUDO_FIELDS.contains(&field);
+    let ptr = if pseudo {
+        format!("/{field}")
+    } else {
+        format!("/fields/{field}")
+    };
+    let created_sets = matches!(field, "kind" | "parent" | "voided");
     it.history
         .iter()
         .rev()
-        .find(|h| h.ev.changed().contains(&ptr))
+        .find(|h| {
+            h.ev.changed().contains(&ptr)
+                || (pseudo && created_sets && matches!(h.ev, Event::Created { .. }))
+        })
         .and_then(|h| view.journal.get(&h.meta.rc))
         .and_then(|j| j.blob.get("role"))
         .and_then(|r| r.as_str())
@@ -357,7 +376,11 @@ impl RuleSet {
             .rules
             .iter()
             .map(|r| {
-                let k = format!("{}:{}:{}:{:?}", r.id.len(), r.id, r.rev, r.mode);
+                let mode = match r.mode {
+                    Mode::Enforce => "enforce",
+                    Mode::Shadow => "shadow",
+                };
+                let k = format!("{}:{}:{}:{mode}", r.id.len(), r.id, r.rev);
                 format!("{}:{k}", k.len())
             })
             .collect();
@@ -398,6 +421,7 @@ impl RuleSet {
     pub fn judge(&self, b: &Batch<'_>) -> Result<Judgement, String> {
         let touched = touches(b);
         let mut findings = Vec::new();
+        let mut panics = Vec::new();
         // change rules: each changed field of each record
         for (i, r) in b.recs.iter().enumerate() {
             for (item, field) in changed_fields(r) {
@@ -419,6 +443,14 @@ impl RuleSet {
                         reason: b.steps.get(i).and_then(|s| s.reason.as_deref()),
                     };
                     let (witness, panicked) = guarded(|| f(&c));
+                    if panicked {
+                        panics.push(Panic {
+                            rule: rule.id,
+                            mode: rule.mode,
+                            item,
+                            when: When::After,
+                        });
+                    }
                     if witness.is_some() || panicked {
                         findings.push(Finding::new(
                             rule,
@@ -450,10 +482,11 @@ impl RuleSet {
             }
         }
         if !seeds.is_empty() {
-            let after = after_view(b.before, b.table, b.recs, b.meta)?;
+            let delta = after_delta(b.before, b.table, b.recs, b.meta)?;
+            let after = Src::Delta(b.before, &delta);
             let mut hopped: BTreeMap<(usize, ItemId), usize> = BTreeMap::new();
             for ((ri, id), step) in &seeds {
-                for n in hop(self.rules[*ri].watch.hop, b.before, &after, *id) {
+                for n in hop(self.rules[*ri].watch.hop, Src::View(b.before), after, *id) {
                     if !seeds.contains_key(&(*ri, n)) {
                         let e = hopped.entry((*ri, n)).or_insert(*step);
                         *e = (*e).max(*step);
@@ -462,14 +495,29 @@ impl RuleSet {
             }
             seeds.extend(hopped);
             let before_look = Look::new(b.before, b.before, b.role, b.now);
-            let after_look = Look::new(&after, b.before, b.role, b.now);
+            let after_look = Look {
+                cur: after,
+                prev: b.before,
+                role: b.role,
+                now: b.now,
+            };
             for ((ri, id), step) in seeds {
                 let rule = &self.rules[ri];
                 let Check::State(f) = rule.check else {
                     continue;
                 };
-                let (was, _) = guarded(|| f(&before_look, id));
+                let (was, panicked_before) = guarded(|| f(&before_look, id));
                 let (now, panicked) = guarded(|| f(&after_look, id));
+                for (p, when) in [(panicked_before, When::Before), (panicked, When::After)] {
+                    if p {
+                        panics.push(Panic {
+                            rule: rule.id,
+                            mode: rule.mode,
+                            item: id,
+                            when,
+                        });
+                    }
+                }
                 let v = Verdict {
                     before: was.is_some(),
                     after: now.is_some() || panicked,
@@ -481,7 +529,8 @@ impl RuleSet {
         }
         findings.sort_by(|a, b| (a.rule, a.item, &a.at).cmp(&(b.rule, b.item, &b.at)));
         findings.dedup_by(|a, b| a.rule == b.rule && a.item == b.item && a.at == b.at);
-        Ok(Judgement { findings })
+        panics.sort();
+        Ok(Judgement { findings, panics })
     }
 }
 
@@ -635,6 +684,51 @@ impl Finding {
 pub struct Judgement {
     /// Every seed that breaks a rule before or after the batch, sorted.
     pub findings: Vec<Finding>,
+    /// Every check that panicked, for the operational log (F-015 #8): a
+    /// panic after the batch also refuses (Enforce) or warns (Shadow); one
+    /// on the state before it (an old record) changes no verdict but is a
+    /// rule bug all the same.
+    pub panics: Vec<Panic>,
+}
+
+/// When a check ran: on the state before the batch or after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum When {
+    Before,
+    After,
+}
+
+/// A check that panicked.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Panic {
+    pub rule: &'static str,
+    pub mode: Mode,
+    pub item: ItemId,
+    pub when: When,
+}
+
+impl Panic {
+    /// One log line.
+    pub fn log_line(&self) -> String {
+        format!(
+            "{NAME}: rule {} ({}) panicked judging {} {} the batch{}",
+            self.rule,
+            match self.mode {
+                Mode::Enforce => "enforce",
+                Mode::Shadow => "shadow",
+            },
+            flynnos_items::ids::display(self.item),
+            match self.when {
+                When::Before => "before",
+                When::After => "after",
+            },
+            match (self.when, self.mode) {
+                (When::Before, _) => " (an old record; no verdict changed)",
+                (When::After, Mode::Shadow) => " (shadow: warned, not refused)",
+                (When::After, Mode::Enforce) => " (refused: internal_error)",
+            }
+        )
+    }
 }
 
 impl Judgement {
@@ -707,9 +801,38 @@ fn guarded<T>(f: impl FnOnce() -> Option<T>) -> (Option<T>, bool) {
     }
 }
 
+/// Where a [`Look`] reads its current state: a whole view, or a view with a
+/// batch's [`Delta`] over it.
+#[derive(Clone, Copy)]
+enum Src<'a> {
+    View(&'a View),
+    Delta(&'a View, &'a Delta),
+}
+
+impl<'a> Src<'a> {
+    fn item(self, id: ItemId) -> Option<&'a ItemState> {
+        match self {
+            Src::View(v) => v.items.get(&id),
+            Src::Delta(v, d) => d.items.get(&id).or_else(|| v.items.get(&id)),
+        }
+    }
+    fn children(self, id: ItemId) -> Option<&'a BTreeSet<ItemId>> {
+        match self {
+            Src::View(v) => v.children.get(&id),
+            Src::Delta(v, d) => d.children.get(&id).or_else(|| v.children.get(&id)),
+        }
+    }
+    fn inbound(self, id: ItemId) -> Option<&'a BTreeSet<(String, ItemId)>> {
+        match self {
+            Src::View(v) => v.inbound.get(&id),
+            Src::Delta(v, d) => d.inbound.get(&id).or_else(|| v.inbound.get(&id)),
+        }
+    }
+}
+
 /// A read-only view of one state, with the state before the batch beside it.
 pub struct Look<'a> {
-    cur: &'a View,
+    cur: Src<'a>,
     prev: &'a View,
     role: Role,
     now: i64,
@@ -779,7 +902,17 @@ impl<'a> Look<'a> {
     /// the state before the batch, pass it as both.
     pub fn new(cur: &'a View, prev: &'a View, role: Role, now: i64) -> Self {
         Look {
-            cur,
+            cur: Src::View(cur),
+            prev,
+            role,
+            now,
+        }
+    }
+
+    /// A look at the state `delta` leaves over `prev`.
+    pub fn after(delta: &'a Delta, prev: &'a View, role: Role, now: i64) -> Self {
+        Look {
+            cur: Src::Delta(prev, delta),
             prev,
             role,
             now,
@@ -788,7 +921,7 @@ impl<'a> Look<'a> {
 
     /// The item as it stands (voided items included; see [`group_of`]).
     pub fn item(&self, id: ItemId) -> Option<&'a ItemState> {
-        self.cur.items.get(&id)
+        self.cur.item(id)
     }
 
     /// The item as it stood before the batch.
@@ -804,9 +937,8 @@ impl<'a> Look<'a> {
 
     pub fn children(&self, id: ItemId) -> Vec<&'a ItemState> {
         self.cur
-            .children
-            .get(&id)
-            .map(|s| s.iter().filter_map(|c| self.cur.items.get(c)).collect())
+            .children(id)
+            .map(|s| s.iter().filter_map(|c| self.cur.item(*c)).collect())
             .unwrap_or_default()
     }
 
@@ -840,9 +972,8 @@ impl<'a> Look<'a> {
     }
 }
 
-fn links_from(v: &View, id: ItemId, ty: &str) -> Vec<ItemId> {
-    v.items
-        .get(&id)
+fn links_from(v: Src<'_>, id: ItemId, ty: &str) -> Vec<ItemId> {
+    v.item(id)
         .map(|i| {
             i.links
                 .iter()
@@ -853,20 +984,19 @@ fn links_from(v: &View, id: ItemId, ty: &str) -> Vec<ItemId> {
         .unwrap_or_default()
 }
 
-fn links_to(v: &View, id: ItemId, ty: &str) -> Vec<ItemId> {
-    v.inbound
-        .get(&id)
+fn links_to(v: Src<'_>, id: ItemId, ty: &str) -> Vec<ItemId> {
+    v.inbound(id)
         .map(|s| s.iter().filter(|(t, _)| t == ty).map(|(_, f)| *f).collect())
         .unwrap_or_default()
 }
 
-fn hop(h: Hop, before: &View, after: &View, id: ItemId) -> BTreeSet<ItemId> {
+fn hop(h: Hop, before: Src<'_>, after: Src<'_>, id: ItemId) -> BTreeSet<ItemId> {
     let mut out = BTreeSet::new();
     for v in [before, after] {
         match h {
             Hop::None => {}
-            Hop::Parent => out.extend(v.items.get(&id).and_then(|i| i.parent)),
-            Hop::Children => out.extend(v.children.get(&id).into_iter().flatten().copied()),
+            Hop::Parent => out.extend(v.item(id).and_then(|i| i.parent)),
+            Hop::Children => out.extend(v.children(id).into_iter().flatten().copied()),
             Hop::LinkFrom(ty) => out.extend(links_from(v, id, ty)),
             Hop::LinkTo(ty) => out.extend(links_to(v, id, ty)),
         }
@@ -917,16 +1047,26 @@ fn kinds_of(before: &View, item: ItemId, r: &WriteRec) -> BTreeSet<String> {
     k
 }
 
-/// The fields a record changes (for change rules).
+/// The fields a record changes (for change rules): field names, and the
+/// item's own state as the pseudo-fields `kind`, `parent`, `closed` (a close
+/// or a reopen) and `voided`.
 fn changed_fields(r: &WriteRec) -> Vec<(ItemId, &str)> {
     match r {
-        WriteRec::Patch { id, set, unset } | WriteRec::KindChange { id, set, unset, .. } => set
+        WriteRec::Patch { id, set, unset } => set
             .keys()
             .map(String::as_str)
             .chain(unset.iter().map(String::as_str))
             .map(|f| (*id, f))
             .collect(),
+        WriteRec::KindChange { id, set, unset, .. } => std::iter::once("kind")
+            .chain(set.keys().map(String::as_str))
+            .chain(unset.iter().map(String::as_str))
+            .map(|f| (*id, f))
+            .collect(),
         WriteRec::Tag { id, .. } => vec![(*id, "tags")],
+        WriteRec::Move { id, .. } => vec![(*id, "parent")],
+        WriteRec::Close { id, .. } | WriteRec::Reopen { id } => vec![(*id, "closed")],
+        WriteRec::Void { id } => vec![(*id, "voided")],
         _ => Vec::new(),
     }
 }

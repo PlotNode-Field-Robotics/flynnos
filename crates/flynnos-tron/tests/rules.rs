@@ -700,3 +700,99 @@ fn the_rules_list_names_every_rule_with_its_gem_page() {
             .all(|r| r.gem.starts_with("rules/"))
     );
 }
+
+/// An agent's op that changes something the owner set: refused by KR-001
+/// without a reason, passes with one.
+fn needs_reason<S: disc::Store>(t: &Tron<S>, op: Value, key: &str)
+where
+    S::Error: std::fmt::Debug,
+{
+    let r = t.plan(&agent(), &json!([op.clone()]), None).unwrap_err();
+    assert_eq!(r.problems.len(), 1, "{op}: {r:?}");
+    assert_eq!(r.problems[0].code, "not_permitted", "{op}: {r:?}");
+    assert!(r.problems[0].message.contains("CLU KR-001"), "{r:?}");
+    let mut with = op;
+    with["reason"] = json!("the owner asked in chat");
+    run(t, &agent(), json!([with]), key);
+}
+
+#[test]
+fn kr001_covers_kind_parent_closed_and_voided() {
+    let t = boot(vec![]);
+    let o = owner(&t);
+    run(
+        &t,
+        &o,
+        json!([
+            {"op": "create", "kind": "epic", "as": "$e", "fields": {"title": "E"}},
+            {"op": "create", "kind": "task", "parent": "$e", "fields": {"title": "Under the epic"}},
+            {"op": "create", "kind": "task", "fields": {"title": "To close"}},
+            {"op": "create", "kind": "task", "fields": {"title": "To void"}}
+        ]),
+        "o1",
+    );
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "create", "kind": "task", "fields": {"title": "Agent's"}}]),
+        "a0",
+    );
+    run(
+        &t,
+        &o,
+        json!([
+            {"op": "close", "id": "FT-3", "expected_version": "v:1", "resolution": "done"},
+            {"op": "update", "id": "FT-5", "expected_version": "v:1", "set": {"kind": "epic"}}
+        ]),
+        "o2",
+    );
+    // reopen of an owner-closed ticket
+    needs_reason(
+        &t,
+        json!({"op": "reopen", "id": "FT-3", "expected_version": "v:2"}),
+        "reopen",
+    );
+    // void of an owner-created item
+    needs_reason(
+        &t,
+        json!({"op": "void", "id": "FT-4", "expected_version": "v:1"}),
+        "void",
+    );
+    // moving out of an owner-set parent
+    needs_reason(
+        &t,
+        json!({"op": "move", "id": "FT-2", "expected_version": "v:1", "parent": null}),
+        "move",
+    );
+    // changing a kind the owner set (on an item an agent created)
+    needs_reason(
+        &t,
+        json!({"op": "update", "id": "FT-5", "expected_version": "v:2", "set": {"kind": "task"}}),
+        "kind",
+    );
+    // the agent set FT-5's kind now: no reason needed to change it again
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "update", "id": "FT-5", "expected_version": "v:3", "set": {"kind": "epic"}}]),
+        "kind2",
+    );
+}
+
+#[test]
+fn cancel_of_a_voided_item_is_a_no_op() {
+    let t = boot(vec![]);
+    epic_and_child(&t);
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "void", "id": "FT-2", "expected_version": "v:1"}]),
+        "void",
+    );
+    let child = t
+        .reader()
+        .read(|v, _| *v.items.keys().find(|k| v.items[k].kind == "task").unwrap());
+    let c = t.cancel_ops(&[child], true).unwrap();
+    assert!(c.ops.as_array().unwrap().is_empty());
+    assert!(t.cancel_ops(&[u64::MAX >> 8], false).is_err());
+}

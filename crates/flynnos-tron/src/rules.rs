@@ -74,7 +74,7 @@ pub(crate) fn judge(
 ) -> Result<Judgement, String> {
     let table = schema.link_table();
     let m = meta(view, who, now);
-    rules.judge(&Batch {
+    let j = rules.judge(&Batch {
         before: view,
         recs,
         steps,
@@ -82,7 +82,12 @@ pub(crate) fn judge(
         now,
         table: &table,
         meta: &m,
-    })
+    })?;
+    // a rule that panics is a bug in its pack: say so in the service log
+    for p in &j.panics {
+        eprintln!("{}", p.log_line());
+    }
+    Ok(j)
 }
 
 /// The commit-time check: judge under the lock and let

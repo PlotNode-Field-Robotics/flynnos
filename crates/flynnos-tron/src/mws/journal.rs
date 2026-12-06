@@ -341,6 +341,19 @@ where
     fn commit_atomic(&mut self, batch: &AtomicBatch) -> Result<AtomicResult, JournalError> {
         let mut recs: Vec<WriteRec> = Vec::new();
         let mut steps: Vec<clu::Step> = Vec::new();
+        // the reason each step gave, from the intent's steps (KR-001)
+        let reasons: BTreeMap<usize, String> = batch
+            .intent
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, st)| {
+                st.get("args")
+                    .and_then(|a| a.get("reason"))
+                    .and_then(Value::as_str)
+                    .map(|r| (i, crate::interim::clean_reason(r)))
+            })
+            .collect();
         for (i, step) in batch.effects.iter().enumerate() {
             for e in step {
                 let r = serde_json::from_value::<WriteRec>(e.clone()).map_err(|e| {
@@ -349,7 +362,8 @@ where
                 recs.push(r);
                 steps.push(clu::Step {
                     at: format!("/steps/{i}"),
-                    ..Default::default()
+                    fields: None,
+                    reason: reasons.get(&i).cloned(),
                 });
             }
         }
@@ -384,6 +398,9 @@ where
                 .collect();
             json!({
                 "mws": ATOMIC_TAG,
+                // the writer's role, so a later batch can tell a field the
+                // owner set (CLU's KR-001)
+                "role": caller_of(&batch.expect.principal).role().as_str(),
                 "seq": no,
                 "intent": batch.intent,
                 "outcome": outcome,

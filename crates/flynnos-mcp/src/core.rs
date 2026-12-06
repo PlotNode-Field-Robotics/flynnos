@@ -414,6 +414,29 @@ where
             }
             _ => {}
         }
+        // who wrote it and why, from the write's engine record: the role
+        // TRON gave the writer, and the reasons its ops gave (F-015 #5)
+        if let Some(j) = v.journal.get(&h.meta.rc) {
+            if let Some(r) = j.blob.get("role").and_then(Value::as_str) {
+                o["role"] = json!(r);
+            }
+            let mut reasons: Vec<&str> = Vec::new();
+            if let Some(m) = j.blob.get("reasons").and_then(Value::as_object) {
+                reasons.extend(m.values().filter_map(Value::as_str));
+            }
+            if let Some(st) = j.blob.pointer("/intent/steps").and_then(Value::as_array) {
+                reasons.extend(
+                    st.iter()
+                        .filter_map(|s| s.pointer("/args/reason")?.as_str()),
+                );
+            }
+            reasons.dedup();
+            match reasons.as_slice() {
+                [] => {}
+                [one] => o["reason"] = json!(one),
+                many => o["reasons"] = json!(many),
+            }
+        }
         o
     }
 

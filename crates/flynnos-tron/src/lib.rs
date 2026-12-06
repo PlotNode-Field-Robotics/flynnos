@@ -207,7 +207,7 @@ where
     /// engine, and its journal trusts the batch it is handed.
     #[cfg(feature = "conformance")]
     pub fn mws_domain(&self) -> mws::ItemsMws<S> {
-        mws::ItemsMws::new(self.reader.clone())
+        mws::ItemsMws::new(self.reader.clone(), self.plugins.rules_shared())
     }
 
     /// The `mws-engine` atomic journal over this kernel's store (test and
@@ -246,12 +246,21 @@ where
     S::Error: std::fmt::Debug,
 {
     /// The ops that cancel `ids`: each open target is closed as canceled
-    /// (`wont_do`); one already closed is left as it is. By default the open
-    /// children of a canceled epic stay open and are listed in `left_open`
-    /// (F-015 #3); with `close_children` every open descendant is closed in
-    /// the same batch. CLU judges the batch like any other: an agent's
-    /// cancel is an ordinary close (F-015 #1). The owner's always-works
-    /// cancel (a SENTRY right, judged in report mode) is K-3.
+    /// (`wont_do`); one already closed or voided is left as it is (a no-op).
+    /// By default the open children of a canceled epic stay open and are
+    /// listed in `left_open` (F-015 #3); with `close_children` every open
+    /// descendant is closed in the same batch. CLU judges the batch like any
+    /// other: an agent's cancel is an ordinary close (F-015 #1).
+    ///
+    /// **Interim until SENTRY (K-3).** This is a cancel built from ordinary
+    /// ops, not the owner's always-works right. Its gaps, which SENTRY's own
+    /// cancel path closes:
+    /// - the close ops pin each target's version (`expected_version`), so a
+    ///   concurrent change refuses them; SENTRY's cancel needs no version;
+    /// - another principal's claim on a target blocks them; SENTRY's cancel
+    ///   breaks the claim (owner beats claims, F-015 #2, F-021 #4);
+    /// - rules judge them with the normal gate; SENTRY judges in report mode
+    ///   (`clu::Gate::Rights`) and lists what it went past.
     pub fn cancel_ops(&self, ids: &[u64], close_children: bool) -> Result<CancelOps, String> {
         use flynnos_items::ids::display;
         self.reader.read(|v, _| {
@@ -272,7 +281,7 @@ where
                 })
             };
             for id in ids {
-                if !v.items.get(id).is_some_and(|i| !i.voided) {
+                if !v.items.contains_key(id) {
                     return Err(format!("{} does not exist", display(*id)));
                 }
                 if open(*id) && done.insert(*id) {

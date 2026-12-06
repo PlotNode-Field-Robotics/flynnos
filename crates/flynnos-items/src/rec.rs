@@ -276,6 +276,193 @@ pub fn after_view(
     Ok(after)
 }
 
+/// What a batch changes in the read model, without copying it: the items it
+/// creates or changes (as they would stand after it; their `history` is left
+/// empty), and the `children` and `inbound` entries it changes (whole, as
+/// they would stand). Everything else reads as in the view. The rules layer
+/// judges the after state through this, so its cost grows with the batch,
+/// not with the ledger.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Delta {
+    pub items: BTreeMap<u64, crate::model::ItemState>,
+    pub children: BTreeMap<u64, std::collections::BTreeSet<u64>>,
+    pub inbound: BTreeMap<u64, std::collections::BTreeSet<(String, u64)>>,
+}
+
+/// The [`Delta`] of `recs` over `view`: the batch's events (from
+/// [`events_for`]) folded as the projection folds them, into copies of only
+/// the entries they touch. `meta` is stamped on what the events stamp.
+pub fn after_delta(
+    view: &View,
+    table: &LinkTable,
+    recs: &[WriteRec],
+    meta: &crate::model::Meta,
+) -> Result<Delta, String> {
+    use crate::model::{Closed, ItemState, Link, id_of_ref};
+    let evs = events_for(view, table, recs)?;
+    let mut d = Delta::default();
+    fn item<'d>(d: &'d mut Delta, view: &View, id: u64) -> Result<&'d mut ItemState, String> {
+        match d.items.entry(id) {
+            std::collections::btree_map::Entry::Occupied(o) => Ok(o.into_mut()),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let it = view
+                    .items
+                    .get(&id)
+                    .ok_or_else(|| format!("item {id} does not exist"))?;
+                Ok(slot.insert(ItemState {
+                    id: it.id,
+                    kind: it.kind.clone(),
+                    fields: it.fields.clone(),
+                    parent: it.parent,
+                    links: it.links.clone(),
+                    closed: it.closed.clone(),
+                    voided: it.voided,
+                    version: it.version,
+                    created: it.created.clone(),
+                    updated: it.updated.clone(),
+                    history: Vec::new(),
+                }))
+            }
+        }
+    }
+    fn children<'d>(
+        d: &'d mut Delta,
+        view: &View,
+        id: u64,
+    ) -> &'d mut std::collections::BTreeSet<u64> {
+        d.children
+            .entry(id)
+            .or_insert_with(|| view.children.get(&id).cloned().unwrap_or_default())
+    }
+    fn inbound<'d>(
+        d: &'d mut Delta,
+        view: &View,
+        id: u64,
+    ) -> &'d mut std::collections::BTreeSet<(String, u64)> {
+        d.inbound
+            .entry(id)
+            .or_insert_with(|| view.inbound.get(&id).cloned().unwrap_or_default())
+    }
+    let ends = |l: &LinkBody| -> Result<(u64, Option<u64>), String> {
+        let from = l
+            .from
+            .as_deref()
+            .map(Ref::parse)
+            .ok_or("a link record names its source")?
+            .map_err(|e| e.to_string())?;
+        let to = Ref::parse(&l.to).map_err(|e| e.to_string())?;
+        let fid = id_of_ref(&from).ok_or("a link starts at an item")?;
+        Ok((fid, id_of_ref(&to)))
+    };
+    for (stream, ev) in evs {
+        match ev {
+            Event::Created {
+                kind,
+                fields,
+                parent,
+                ..
+            } => {
+                if let Some(p) = parent {
+                    children(&mut d, view, p).insert(stream);
+                }
+                d.items.insert(
+                    stream,
+                    ItemState {
+                        id: stream,
+                        kind,
+                        fields,
+                        parent,
+                        links: Vec::new(),
+                        closed: None,
+                        voided: false,
+                        version: 1,
+                        created: meta.clone(),
+                        updated: meta.clone(),
+                        history: Vec::new(),
+                    },
+                );
+            }
+            Event::LinkAdded { link } => {
+                let (fid, tid) = ends(&link)?;
+                if let Some(tid) = tid {
+                    inbound(&mut d, view, tid).insert((link.ty.clone(), fid));
+                    item(&mut d, view, fid)?.links.push(Link {
+                        ty: link.ty.clone(),
+                        to: tid,
+                    });
+                }
+            }
+            Event::LinkRemoved { link } => {
+                let (fid, tid) = ends(&link)?;
+                if let Some(tid) = tid {
+                    inbound(&mut d, view, tid).remove(&(link.ty.clone(), fid));
+                    item(&mut d, view, fid)?
+                        .links
+                        .retain(|l| !(l.ty == link.ty && l.to == tid));
+                }
+            }
+            Event::Patched { set, unset, .. } => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                for (k, x) in set {
+                    it.fields.insert(k, x);
+                }
+                for k in unset {
+                    it.fields.remove(&k);
+                }
+            }
+            Event::KindChanged { to, set, unset, .. } => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                it.kind = to;
+                for (k, x) in set {
+                    it.fields.insert(k, x);
+                }
+                for k in unset {
+                    it.fields.remove(&k);
+                }
+            }
+            Event::Tagged { add, remove } => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                crate::model::apply_tags(&mut it.fields, &add, &remove);
+            }
+            Event::Moved { from, to } => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                it.parent = to;
+                if let Some(f) = from {
+                    children(&mut d, view, f).remove(&stream);
+                }
+                if let Some(t) = to {
+                    children(&mut d, view, t).insert(stream);
+                }
+            }
+            Event::Closed { resolution } => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                it.closed = Some(Closed {
+                    resolution,
+                    t: meta.t,
+                    agent: meta.agent.clone(),
+                });
+            }
+            Event::Reopened { .. } => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                it.closed = None;
+            }
+            Event::Voided {} => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                it.voided = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(d)
+}
+
 /// The ledger events for `recs`, in order, with `before` values taken from
 /// `view` and from the records before them. Errors when a record names an
 /// item that neither exists nor is created earlier in `recs`.

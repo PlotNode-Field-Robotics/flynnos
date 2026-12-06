@@ -236,6 +236,23 @@ enum G {
     Void(usize),
 }
 
+/// Batch ops: biased to the state changes the rules watch (close, reopen,
+/// status, moves under epics, blocks links).
+fn gb() -> impl Strategy<Value = G> {
+    prop_oneof![
+        3 => (0..40usize, any::<bool>()).prop_map(|(i, b)| G::Close(i, b)),
+        3 => (0..40usize).prop_map(G::Reopen),
+        3 => (0..40usize, 0..4usize).prop_map(|(i, s)| G::Status(i, s)),
+        1 => (0..40usize, any::<bool>()).prop_map(|(i, b)| G::WaitingOn(i, b)),
+        2 => (0..40usize, proptest::option::of(0..40usize)).prop_map(|(i, p)| G::Move(i, p)),
+        2 => (0..40usize, any::<bool>(), 0..40usize).prop_map(|(i, b, t)| G::Link(i, b, t)),
+        2 => (0..40usize, any::<bool>(), 0..40usize).prop_map(|(i, b, t)| G::Unlink(i, b, t)),
+        1 => (0..40usize, 0..3usize).prop_map(|(i, k)| G::Kind(i, k)),
+        1 => (0..40usize).prop_map(G::Void),
+        1 => g(),
+    ]
+}
+
 fn g() -> impl Strategy<Value = G> {
     prop_oneof![
         3 => (0..4usize, proptest::option::of(0..40usize), proptest::option::of(0..4usize), any::<bool>(), proptest::option::of(0..40usize))
@@ -261,6 +278,16 @@ fn op_json(view: &View, g: &G) -> Option<Value> {
         .map(|i| i.id)
         .collect();
     let pick = |n: usize| (!ids.is_empty()).then(|| ids[n % ids.len()]);
+    // close picks among open items, reopen among closed ones, so both are
+    // usually valid
+    let pick_where = |n: usize, closed: bool| {
+        let c: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|i| view.items[i].closed.is_some() == closed)
+            .collect();
+        (!c.is_empty()).then(|| c[n % c.len()])
+    };
     let d = flynnos_items::ids::display;
     let ver = |id: u64| format!("v:{}", view.items[&id].version);
     Some(match g {
@@ -300,11 +327,11 @@ fn op_json(view: &View, g: &G) -> Option<Value> {
             }
         }
         G::Close(i, done) => {
-            let id = pick(*i)?;
+            let id = pick_where(*i, false)?;
             json!({"op": "close", "id": d(id), "expected_version": ver(id), "resolution": if *done { "done" } else { "wont_do" }})
         }
         G::Reopen(i) => {
-            let id = pick(*i)?;
+            let id = pick_where(*i, true)?;
             json!({"op": "reopen", "id": d(id), "expected_version": ver(id)})
         }
         G::Move(i, p) => {
@@ -356,6 +383,21 @@ fn world(gs: &[G]) -> Store {
         Arc::new(CounterRng::default()),
     )
     .unwrap();
+    // a scaffold, so every world has epics with children, assets, a
+    // maintenance ticket and a blocks link
+    let scaffold = json!([
+        {"op": "create", "kind": "asset", "as": "$a", "fields": {"title": "a"}},
+        {"op": "create", "kind": "epic", "as": "$e1", "fields": {"title": "e"}},
+        {"op": "create", "kind": "epic", "as": "$e2", "fields": {"title": "e", "status": "done"}},
+        {"op": "create", "kind": "task", "as": "$t1", "parent": "$e1", "fields": {"title": "t"}},
+        {"op": "create", "kind": "task", "parent": "$e1", "fields": {"title": "t", "status": "done"}},
+        {"op": "create", "kind": "task", "parent": "$e2", "fields": {"title": "t", "status": "done"}},
+        {"op": "create", "kind": "maintenance", "parent": "$e1", "fields": {"title": "m"}, "links": [{"type": "about", "to": "$a"}]},
+        {"op": "create", "kind": "task", "fields": {"title": "t", "status": "done"}, "links": [{"type": "blocks", "to": "$t1"}]}
+    ]);
+    let p = r.plan(&actor(), None, &scaffold).unwrap();
+    w.commit(&actor(), &Stamp::AI_GUESS, None, &p, json!({}))
+        .unwrap();
     for g in gs {
         let Some(op) = r.read(|v, _| op_json(v, g)) else {
             continue;
@@ -446,18 +488,45 @@ fn refused(j: &clu::Judgement) -> Pairs {
         .collect()
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(
-        std::env::var("PROPTEST_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(64)
-    ))]
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(64)
+}
 
-    #[test]
-    fn seeded_is_full_and_old_violations_never_block(
-        w in proptest::collection::vec(g(), 0..30),
-        b in proptest::collection::vec(g(), 1..8),
-    ) {
+fn world_and_batch() -> impl Strategy<Value = (Vec<G>, Vec<G>)> {
+    (
+        proptest::collection::vec(g(), 0..22),
+        proptest::collection::vec(gb(), 1..8),
+    )
+}
+
+/// Seeded check = full check, old violations never block, rights never
+/// refuse; and the run must reach every rule (a minimum coverage, so a
+/// generator that stops producing violations fails instead of passing
+/// vacuously).
+#[test]
+fn seeded_is_full_and_old_violations_never_block() {
+    use std::sync::Mutex;
+    let seen: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let old_seen = Mutex::new(0usize);
+    // In `ci` (no PROPTEST_CASES) the run is 256 cases from a fixed seed, so
+    // the coverage floor below is stable; the nightly run is random and long.
+    let mut runner = match std::env::var("PROPTEST_CASES") {
+        Ok(_) => proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(cases())),
+        Err(_) => proptest::test_runner::TestRunner::new_with_rng(
+            ProptestConfig::with_cases(256),
+            proptest::test_runner::TestRng::deterministic_rng(
+                proptest::test_runner::RngAlgorithm::ChaCha,
+            ),
+        ),
+    };
+    let res = runner.run(&world_and_batch(), |(w, b)| {
         let (r, _w) = world(&w);
-        let Some(p) = batch(&r, &b) else { return Ok(()) };
+        let Some(p) = batch(&r, &b) else {
+            return Ok(());
+        };
         let set = set_of(vec![tk(), as_pack()]);
         r.read(|v, _| {
             let j = judge(&set, v, &p);
@@ -465,17 +534,91 @@ proptest! {
             let got = refused(&j);
             prop_assert_eq!(&got, &new);
             prop_assert!(got.is_disjoint(&old));
-            // rights never refuse; they list what they went past
             prop_assert!(j.refusals(Gate::Rights).is_empty());
             prop_assert_eq!(j.warned(Gate::Rights).len(), got.len());
+            seen.lock()
+                .unwrap()
+                .extend(got.iter().map(|(r, _)| r.clone()));
+            if !old.is_empty() {
+                *old_seen.lock().unwrap() += 1;
+            }
             Ok(())
-        })?;
+        })
+    });
+    if let Err(e) = res {
+        panic!("{e}");
     }
+    let seen = seen.into_inner().unwrap();
+    for id in ["TK-001", "TK-002", "TK-003", "AS-001"] {
+        assert!(seen.contains(id), "no case refused by {id}: {seen:?}");
+    }
+    assert!(
+        old_seen.into_inner().unwrap() > 0,
+        "no case had an old violation"
+    );
+}
+
+/// Reordering independent ops (each on its own existing item, nothing
+/// created) does not change which rules refuse on which items.
+#[test]
+fn reordering_independent_ops_keeps_the_verdict() {
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(cases()));
+    let res = runner.run(&(world_and_batch(), any::<u64>()), |((w, b), seed)| {
+        let (r, _w) = world(&w);
+        let Some(p) = batch(&r, &b) else {
+            return Ok(());
+        };
+        // the request ops back as JSON, one per item, no creates
+        let ops: Vec<Value> = r.read(|v, _| b.iter().filter_map(|g| op_json(v, g)).collect());
+        let mut items = BTreeSet::new();
+        let indep: Vec<Value> = ops
+            .into_iter()
+            .filter(|o| o["op"] != "create")
+            .filter(|o| {
+                let id = o.get("id").or_else(|| o.get("from")).cloned();
+                let to = o.get("to").or_else(|| o.get("parent")).cloned();
+                let fresh =
+                    |x: &Option<Value>| x.as_ref().is_none_or(|x| !items.contains(&x.to_string()));
+                let ok = fresh(&id) && fresh(&to);
+                if ok {
+                    for x in [id, to].into_iter().flatten() {
+                        items.insert(x.to_string());
+                    }
+                }
+                ok
+            })
+            .collect();
+        let _ = p;
+        let Ok(p1) = r.plan(&actor(), None, &Value::Array(indep.clone())) else {
+            return Ok(());
+        };
+        let mut shuffled = indep;
+        // a seeded rotation and reversal
+        let n = shuffled.len().max(1);
+        shuffled.rotate_left((seed as usize) % n);
+        if seed % 2 == 0 {
+            shuffled.reverse();
+        }
+        let p2 = r
+            .plan(&actor(), None, &Value::Array(shuffled))
+            .expect("independent ops plan in any order");
+        let set = set_of(vec![tk(), as_pack()]);
+        r.read(|v, _| {
+            prop_assert_eq!(refused(&judge(&set, v, &p1)), refused(&judge(&set, v, &p2)));
+            Ok(())
+        })
+    });
+    if let Err(e) = res {
+        panic!("{e}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
 
     #[test]
     fn judging_is_deterministic_and_order_free_and_packs_only_tighten(
-        w in proptest::collection::vec(g(), 0..30),
-        b in proptest::collection::vec(g(), 1..8),
+        (w, b) in world_and_batch(),
     ) {
         let (r, _w) = world(&w);
         let Some(p) = batch(&r, &b) else { return Ok(()) };
@@ -491,4 +634,215 @@ proptest! {
             Ok(())
         })?;
     }
+}
+
+fn child_of_done_epic_finished(l: &Look<'_>, id: u64) -> Option<Witness> {
+    let c = l.item(id)?;
+    let p = l.parent(id)?;
+    (p.kind == "epic" && l.group(p) == Group::Done && !group_of(c).finished())
+        .then(|| Witness::with("status", vec![p.id]))
+}
+
+fn open_blocks_done(l: &Look<'_>, id: u64) -> Option<Witness> {
+    let b = l.item(id)?;
+    if group_of(b).finished() {
+        return None;
+    }
+    let done: Vec<u64> = l
+        .links_from(id, "blocks")
+        .into_iter()
+        .filter(|t| l.item(*t).is_some_and(|t| l.group(t) == Group::Done))
+        .collect();
+    (!done.is_empty()).then(|| Witness::with("status", done))
+}
+
+/// Over the scaffold plus `setup`, judge `ops` with `rule` alone: what the
+/// seeded check refuses, and what the full check finds new.
+fn hop_case(setup: Value, ops: Value, rule: Rule) -> (Pairs, Pairs) {
+    let (r, w) = world(&[]);
+    if setup.as_array().is_some_and(|a| !a.is_empty()) {
+        let p = r.plan(&actor(), None, &setup).unwrap();
+        w.commit(&actor(), &Stamp::AI_GUESS, None, &p, json!({}))
+            .unwrap();
+    }
+    let p = r.plan(&actor(), None, &ops).unwrap();
+    let set = set_of(vec![RulePack {
+        plugin: "hop",
+        rules: vec![rule],
+    }]);
+    r.read(|v, _| (refused(&judge(&set, v, &p)), full(&set, v, &p).1))
+}
+
+/// Each hop is needed: with it the seeded check finds the violation on the
+/// far item (as the full check does); with `Hop::None` it is missed.
+#[test]
+fn each_hop_reaches_its_far_item() {
+    let watch = |hop| Watch {
+        kinds: &["*"],
+        fields: &["status", "closed", "voided", "parent", "kind"],
+        links: &["blocks", "parent"],
+        hop,
+    };
+    type CheckFn = fn(&Look<'_>, u64) -> Option<Witness>;
+    let cases: Vec<(&str, Value, Value, Hop, CheckFn, &str)> = vec![
+        // a child of the done epic FT-2 reopens: the epic (its parent) breaks
+        (
+            "parent",
+            json!([]),
+            json!([{"op": "update", "id": "FT-5", "expected_version": "v:1", "set": {"status": "todo"}}]),
+            Hop::Parent,
+            epic_closes_last,
+            "FT-2",
+        ),
+        // epic FT-1 becomes done: its open child FT-3 breaks
+        (
+            "children",
+            json!([]),
+            json!([{"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"status": "done"}}]),
+            Hop::Children,
+            child_of_done_epic_finished,
+            "FT-3",
+        ),
+        // the blocker FT-7 reopens: the done FT-3 it blocks breaks
+        (
+            "link-from",
+            json!([{"op": "update", "id": "FT-3", "expected_version": "v:1", "set": {"status": "done"}}]),
+            json!([{"op": "update", "id": "FT-7", "expected_version": "v:1", "set": {"status": "todo"}}]),
+            Hop::LinkFrom("blocks"),
+            done_not_blocked,
+            "FT-3",
+        ),
+        // FT-3 becomes done: its open blocker FT-7 breaks
+        (
+            "link-to",
+            json!([{"op": "update", "id": "FT-7", "expected_version": "v:1", "set": {"status": "todo"}}]),
+            json!([{"op": "update", "id": "FT-3", "expected_version": "v:1", "set": {"status": "done"}}]),
+            Hop::LinkTo("blocks"),
+            open_blocks_done,
+            "FT-7",
+        ),
+    ];
+    for (name, setup, ops, hop, check, far) in cases {
+        let far = flynnos_items::plan::parse_id(&Tix::new(), far).unwrap();
+        let r = |hop| rule("HP-001", watch(hop), check);
+        let (got, new) = hop_case(setup.clone(), ops.clone(), r(hop));
+        assert!(
+            new.contains(&("HP-001".to_owned(), far)),
+            "{name}: full check {new:?}"
+        );
+        assert_eq!(got, new, "{name}");
+        let (got, _) = hop_case(setup, ops, r(Hop::None));
+        assert!(
+            !got.contains(&("HP-001".to_owned(), far)),
+            "{name}: found without the hop, so the case does not test it"
+        );
+    }
+}
+
+/// Judging a small batch costs the same over a small and a large ledger:
+/// the after state is a delta over the view, never a copy of it.
+#[test]
+fn judge_time_does_not_grow_with_the_ledger() {
+    let build = |n: usize| {
+        let (r, w) = world(&[]);
+        for _ in 0..n / 50 {
+            let ops: Vec<Value> = (0..50)
+                .map(|_| json!({"op": "create", "kind": "task", "fields": {"title": "filler", "status": "todo"}}))
+                .collect();
+            let p = r.plan(&actor(), None, &Value::Array(ops)).unwrap();
+            w.commit(&actor(), &Stamp::AI_GUESS, None, &p, json!({}))
+                .unwrap();
+        }
+        (r, w)
+    };
+    let set = set_of(vec![tk(), as_pack()]);
+    let ops = json!([
+        {"op": "update", "id": "FT-5", "expected_version": "v:1", "set": {"status": "todo"}},
+        {"op": "update", "id": "FT-3", "expected_version": "v:1", "set": {"status": "waiting"}}
+    ]);
+    let time = |n: usize| {
+        let (r, _w) = build(n);
+        let p = r.plan(&actor(), None, &ops).unwrap();
+        r.read(|v, _| {
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..40 {
+                let t = std::time::Instant::now();
+                let j = judge(&set, v, &p);
+                best = best.min(t.elapsed());
+                assert_eq!(refused(&j).len(), 2);
+            }
+            best
+        })
+    };
+    let small = time(50);
+    let large = time(1_000);
+    eprintln!("judge: {small:?} at 50 items, {large:?} at 1,000");
+    assert!(
+        large <= small * 4 + std::time::Duration::from_micros(500),
+        "judging over 1,000 items took {large:?}, over 50 items {small:?}"
+    );
+}
+
+fn boom_on_done(l: &Look<'_>, id: u64) -> Option<Witness> {
+    let t = l.item(id)?;
+    if text(t, "status") == Some("done") {
+        panic!("a broken rule");
+    }
+    None
+}
+
+/// Panics are listed for the log: on an old record (no verdict changes) and
+/// after the batch (Enforce refuses, Shadow only warns).
+#[test]
+fn panics_are_listed_for_the_log() {
+    let watch = Watch {
+        kinds: &["*"],
+        fields: &["status"],
+        links: &[],
+        hop: Hop::None,
+    };
+    let enforce = rule("BX-001", watch, boom_on_done);
+    let shadow = Rule {
+        id: "BX-002",
+        mode: Mode::Shadow,
+        ..rule("BX-002", watch, boom_on_done)
+    };
+    let (r, _w) = world(&[]);
+    let set = set_of(vec![RulePack {
+        plugin: "bx",
+        rules: vec![enforce, shadow],
+    }]);
+    // FT-5 is done before: an old record the check panics on
+    let p = r
+        .plan(
+            &actor(),
+            None,
+            &json!([{"op": "update", "id": "FT-5", "expected_version": "v:1", "set": {"status": "todo"}}]),
+        )
+        .unwrap();
+    r.read(|v, _| {
+        let j = judge(&set, v, &p);
+        assert!(j.refusals(Gate::Enforce).is_empty(), "{j:?}");
+        assert_eq!(j.panics.len(), 2);
+        assert!(j.panics.iter().all(|p| p.when == clu::When::Before));
+        assert!(j.panics[0].log_line().contains("an old record"));
+    });
+    // FT-3 becomes done: both panic after the batch
+    let p = r
+        .plan(
+            &actor(),
+            None,
+            &json!([{"op": "update", "id": "FT-3", "expected_version": "v:1", "set": {"status": "done"}}]),
+        )
+        .unwrap();
+    r.read(|v, _| {
+        let j = judge(&set, v, &p);
+        let refused: Vec<&str> = j.refusals(Gate::Enforce).iter().map(|f| f.rule).collect();
+        assert_eq!(refused, ["BX-001"]);
+        assert_eq!(j.refusals(Gate::Enforce)[0].code, "internal_error");
+        let warned: Vec<&str> = j.warned(Gate::Enforce).iter().map(|f| f.rule).collect();
+        assert_eq!(warned, ["BX-002"]);
+        assert_eq!(j.panics.len(), 2);
+        assert!(j.panics[1].log_line().contains("shadow: warned"));
+    });
 }
