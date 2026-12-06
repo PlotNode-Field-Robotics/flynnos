@@ -233,7 +233,8 @@ mod tests {
                 .starts_with("/run")
         );
         c.ssh.run_dir = Some(secret_paths(&d).root.join("run"));
-        assert!(build(&c, &d).unwrap().is_some());
+        // (a long temp dir, as on macOS, then fails later for its own reason)
+        assert!(ssh_run_dir(&c, &d).is_ok());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
