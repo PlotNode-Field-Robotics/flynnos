@@ -37,12 +37,20 @@ pub struct Job {
 
 /// The jobs, in load-screen order. Each panel adds its own.
 pub fn jobs() -> Vec<Job> {
-    vec![Job {
-        id: "recognizer",
-        label: "recognizer · system",
-        every: Duration::from_secs(2),
-        run: crate::system::poll,
-    }]
+    vec![
+        Job {
+            id: "recognizer",
+            label: "recognizer · system",
+            every: Duration::from_secs(2),
+            run: crate::system::poll,
+        },
+        Job {
+            id: "tickets",
+            label: "tickets",
+            every: Duration::from_secs(10),
+            run: crate::tickets::poll,
+        },
+    ]
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -136,9 +144,14 @@ impl Live {
 
     /// The lenses for the main view, reading this worker's data.
     pub fn lenses(&self) -> Vec<Box<dyn flynnos_ui_core::Lens>> {
-        vec![Box::new(crate::system::SystemLens {
-            shared: self.shared(),
-        })]
+        vec![
+            Box::new(crate::system::SystemLens {
+                shared: self.shared(),
+            }),
+            Box::new(crate::tickets::TicketsLens {
+                shared: self.shared(),
+            }),
+        ]
     }
 }
 

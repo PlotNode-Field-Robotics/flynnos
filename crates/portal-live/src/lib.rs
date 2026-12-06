@@ -22,6 +22,7 @@ pub mod config;
 pub mod fixtures;
 pub mod state;
 pub mod system;
+pub mod tickets;
 pub mod worker;
 
 pub use client::{LinkError, McpClient};

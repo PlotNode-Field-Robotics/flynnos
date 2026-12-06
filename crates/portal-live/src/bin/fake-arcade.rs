@@ -31,6 +31,8 @@ fn call(name: &str, args: &Value, fail_system: bool) -> Value {
             "@system",
             fixtures::system_fields(),
         )),
+        ("brief", _) => tool_ok(fixtures::brief_reply()),
+        ("find", _) => tool_ok(fixtures::find_reply()),
         _ => tool_err("not_found", "the fake ARCADE does not serve that"),
     }
 }
