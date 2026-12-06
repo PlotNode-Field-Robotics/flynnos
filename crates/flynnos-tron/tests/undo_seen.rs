@@ -1210,3 +1210,77 @@ mod answers {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[test]
+fn a_link_an_undo_makes_again_is_still_the_owners() {
+    let (t, _) = boot();
+    seed(&t);
+    let o = owner(&t);
+    run(
+        &t,
+        &o,
+        json!([{"op": "link", "from": "FT-1", "type": "relates", "to": "FT-2"}]),
+    );
+    let lk = t.reader().read(|v, _| v.links.live().next().unwrap().no);
+    // removing the owner's link needs a reason
+    let r = t
+        .plan(
+            &agent(),
+            &json!([{"op": "unlink", "link": format!("LK-{lk}")}]),
+            None,
+        )
+        .unwrap_err();
+    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "unlink", "link": format!("LK-{lk}"), "reason": "wrong item"}]),
+    );
+    let un = undo(&t, &agent(), rc);
+    let again = t.reader().read(|v, _| v.links.live().next().unwrap().no);
+    assert!(again > lk, "a new record");
+    let blob = t.reader().read(|v, _| v.journal[&un].blob.clone());
+    assert_eq!(
+        blob["restored"],
+        json!([["link", "FT-1", "relates", "FT-2", rc]])
+    );
+    // the new record stands for the owner's link: another agent needs a reason
+    let r = t
+        .plan(
+            &other(),
+            &json!([{"op": "unlink", "link": format!("LK-{again}")}]),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
+    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    run(
+        &t,
+        &other(),
+        json!([{"op": "unlink", "link": format!("LK-{again}"), "reason": "really gone"}]),
+    );
+    // an agent's own link made again by its undo stays the agent's
+    let mine = run(
+        &t,
+        &agent(),
+        json!([{"op": "link", "from": "FT-2", "type": "blocks", "to": "FT-1"}]),
+    );
+    let _ = mine;
+    let lk2 = t
+        .reader()
+        .read(|v, _| v.links.live().find(|r| r.ty == "blocks").unwrap().no);
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "unlink", "link": format!("LK-{lk2}")}]),
+    );
+    undo(&t, &agent(), rc);
+    let lk3 = t
+        .reader()
+        .read(|v, _| v.links.live().find(|r| r.ty == "blocks").unwrap().no);
+    run(
+        &t,
+        &other(),
+        json!([{"op": "unlink", "link": format!("LK-{lk3}")}]),
+    );
+}

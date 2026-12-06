@@ -57,6 +57,8 @@ pub(crate) struct PlanRec {
     /// what the undos put back (item, history pointer, receipt undone),
     /// for its engine record (`restored`, read by KR-001)
     restored: Vec<(u64, String, u64)>,
+    /// the links the undos make again (from, type, to, receipt undone)
+    relinked: Vec<(String, String, String, u64)>,
     expires_ms: i64,
 }
 
@@ -764,6 +766,14 @@ where
                     .iter()
                     .flat_map(|u| u.restored.iter().map(|(i, p)| (*i, p.clone(), u.rc)))
                     .collect(),
+                relinked: undos
+                    .iter()
+                    .flat_map(|u| {
+                        u.relinked
+                            .iter()
+                            .map(|(f, t, to)| (f.clone(), t.clone(), to.clone(), u.rc))
+                    })
+                    .collect(),
                 expires_ms: now + PLAN_TTL_MS,
             },
         );
@@ -834,10 +844,17 @@ where
                     .map(|n| format!("rc-{n}"))
                     .collect::<Vec<_>>()
             );
+            // fields as [item, pointer, rc]; links made again as
+            // ["link", from, type, to, rc]
             blob["restored"] = json!(
                 rec.restored
                     .iter()
                     .map(|(i, p, rc)| json!([flynnos_items::ids::display(*i), p, rc]))
+                    .chain(
+                        rec.relinked
+                            .iter()
+                            .map(|(f, t, to, rc)| json!(["link", f, t, to, rc]))
+                    )
                     .collect::<Vec<_>>()
             );
         }

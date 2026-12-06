@@ -344,18 +344,65 @@ pub fn set_by_owner(view: &View, item: ItemId, field: &str) -> bool {
 
 /// Whether the owner made link record `no` (`LK-n`): the write whose batch
 /// holds the record names the role `owner` in its engine record.
+///
+/// A link an undo made again (its engine record lists it under `restored`
+/// as `["link", from, type, to, rc]`) stands for the link the undone write
+/// removed, so it was made by whoever made that one.
 pub fn link_made_by_owner(view: &View, no: u64) -> bool {
-    let Some(r) = view.links.get(no) else {
-        return false;
-    };
-    view.journal
-        .values()
-        .rev()
-        .take_while(|j| j.first_seq + u64::from(j.count) > r.seq)
-        .find(|j| j.first_seq <= r.seq)
-        .and_then(|j| j.blob.get("role"))
-        .and_then(|x| x.as_str())
-        == Some(Role::Owner.as_str())
+    let mut no = no;
+    // each step goes to an older record, so this ends; the bound is a guard
+    for _ in 0..1024 {
+        let Some(r) = view.links.get(no) else {
+            return false;
+        };
+        let Some(j) = view
+            .journal
+            .values()
+            .rev()
+            .take_while(|j| j.first_seq + u64::from(j.count) > r.seq)
+            .find(|j| j.first_seq <= r.seq)
+        else {
+            return false;
+        };
+        let (from, to) = (r.from.to_string(), r.to.to_string());
+        let undone = j
+            .blob
+            .get("restored")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .find(|e| {
+                e.get(0).and_then(|x| x.as_str()) == Some("link")
+                    && e.get(1).and_then(|x| x.as_str()) == Some(from.as_str())
+                    && e.get(2).and_then(|x| x.as_str()) == Some(r.ty.as_str())
+                    && e.get(3).and_then(|x| x.as_str()) == Some(to.as_str())
+            })
+            .and_then(|e| e.get(4))
+            .and_then(|x| x.as_u64())
+            .and_then(|rc| view.journal.get(&rc));
+        let was = undone.and_then(|u| {
+            let end = u.first_seq + u64::from(u.count);
+            view.links
+                .records()
+                .find(|x| {
+                    x.no < r.no
+                        && x.ty == r.ty
+                        && x.from == r.from
+                        && x.to == r.to
+                        && x.removed
+                            .as_ref()
+                            .is_some_and(|rm| rm.seq >= u.first_seq && rm.seq < end)
+                })
+                .map(|x| x.no)
+        });
+        match was {
+            Some(older) => no = older,
+            None => {
+                return j.blob.get("role").and_then(|x| x.as_str()) == Some(Role::Owner.as_str());
+            }
+        }
+    }
+    false
 }
 
 /// The active rules: the union of every pack, sorted by id.

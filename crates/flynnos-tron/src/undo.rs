@@ -64,6 +64,10 @@ pub(crate) struct Expansion {
     /// value's setter, not the undo's writer (KR-001 reads this from the
     /// undo's engine record, `restored`).
     pub restored: Vec<(u64, String)>,
+    /// The links the undo makes again, as `(from, type, to)`: each new
+    /// `LK-n` stands for the link the receipt removed, so it was made by
+    /// whoever made that one (KR-001 reads this from `restored` too).
+    pub relinked: Vec<(String, String, String)>,
 }
 
 /// A receipt id `rc-N`.
@@ -388,6 +392,7 @@ pub(crate) fn expand(
     let (mut reopen, mut update, mut tags, mut links, mut close) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut restored: Vec<(u64, String)> = Vec::new();
+    let mut relinked: Vec<(String, String, String)> = Vec::new();
     for (id, net) in &nets {
         let Some(it) = view.items.get(id) else {
             continue;
@@ -605,6 +610,7 @@ pub(crate) fn expand(
                 });
                 continue;
             }
+            relinked.push((r.from.to_string(), r.ty.clone(), r.to.to_string()));
             let mut l = json!({"op": "link", "from": r.from.to_string(), "type": r.ty, "to": r.to.to_string()});
             if let Some(n) = &r.note {
                 l["note"] = json!(n);
@@ -663,6 +669,7 @@ pub(crate) fn expand(
         preview,
         deadline: j.meta.t + UNDO_WINDOW_MS,
         restored,
+        relinked,
     })
 }
 
