@@ -286,3 +286,27 @@ fn approve_needs_a_remote_section_and_a_data_dir() {
             .contains("no data dir")
     );
 }
+
+#[test]
+fn request_strings_are_shown_escaped() {
+    assert_eq!(shown("a\x1b[31mb\n"), "a\\u{1b}[31mb\\n");
+    assert_eq!(shown(&"x".repeat(300)).chars().count(), 201);
+    let c = ctx("grants-escape");
+    open(&c, 1000);
+    dir(&c)
+        .update(|s| s.consents[0].source = "evil\x1b]0;title\x07".into())
+        .unwrap();
+    let (_, out) = run(&c, Grants::Pending, "", 2000);
+    assert!(!out.contains('\x1b') && !out.contains('\x07'), "{out:?}");
+    assert!(out.contains("\\u{1b}"), "{out}");
+    std::fs::remove_dir_all(c.dirs.data.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn the_data_dir_must_be_ours() {
+    // our own temp dir passes; another user's is refused (needs root to
+    // build, so only the check on our own is run here)
+    let c = ctx("grants-owner");
+    assert!(flynnos_auth::store::check_owner(&c.dirs.data).is_ok());
+    std::fs::remove_dir_all(c.dirs.data.parent().unwrap()).unwrap();
+}

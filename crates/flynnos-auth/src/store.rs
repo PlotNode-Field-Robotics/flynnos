@@ -88,6 +88,44 @@ fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+/// The uid this process creates files as (no libc: the owner of a file made
+/// in the temp dir).
+#[cfg(unix)]
+pub fn current_uid() -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let mut b = [0u8; 8];
+    crate::Rng::fill(&crate::OsRng, &mut b);
+    let probe = std::env::temp_dir().join(format!(".flynnos-uid-{}", crate::secret::hex(&b)));
+    let f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    let uid = f.metadata()?.uid();
+    drop(f);
+    fs::remove_file(&probe)?;
+    Ok(uid)
+}
+
+/// Refuse a directory (the data dir) that belongs to someone else: run as
+/// the service's user, never as root over another user's data.
+#[cfg(unix)]
+pub fn check_owner(dir: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(dir)?;
+    if m.uid() != current_uid()? {
+        return Err(StoreError::Unsafe(format!(
+            "{} belongs to another user; run this as the service's user (for example `sudo -u <service user> flynnosd ...`)",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn check_owner(_: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
 /// Refuse an auth dir that is a symlink, not ours, or open to others.
 #[cfg(unix)]
 fn check_dir(dir: &Path) -> Result<(), StoreError> {
@@ -99,20 +137,7 @@ fn check_dir(dir: &Path) -> Result<(), StoreError> {
             dir.display()
         )));
     }
-    // who we are: the owner of a file we create now
-    let probe = dir.join(format!(".probe-{}", std::process::id()));
-    let _ = fs::remove_file(&probe);
-    let me = {
-        let f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)?;
-        let uid = f.metadata()?.uid();
-        drop(f);
-        fs::remove_file(&probe)?;
-        uid
-    };
-    if m.uid() != me {
+    if m.uid() != current_uid()? {
         return Err(StoreError::Unsafe(format!(
             "{} belongs to another user; run as the service's user",
             dir.display()
@@ -138,6 +163,10 @@ impl AuthDir {
     /// is open to others is refused, never repaired.
     pub fn open(dir: impl Into<PathBuf>) -> Result<AuthDir, StoreError> {
         let dir = dir.into();
+        // never create auth/ inside someone else's data dir (e.g. as root)
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            check_owner(parent)?;
+        }
         if fs::symlink_metadata(&dir).is_err() {
             let mut b = fs::DirBuilder::new();
             #[cfg(unix)]

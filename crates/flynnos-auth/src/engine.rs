@@ -325,6 +325,31 @@ fn source_blocked(st: &State, addr: &str) -> bool {
     st.sources.iter().any(|s| s.addr == addr && s.blocked)
 }
 
+/// Revoke one live grant (no config needed: `flynnosd grants revoke`).
+pub fn revoke_grant(st: &mut State, id: &str, reason: &str, now: i64) -> bool {
+    match st.grants.iter().position(|g| g.id == id && g.live()) {
+        Some(i) => {
+            Engine::revoke_idx(st, i, reason, now);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Revoke every live grant; their ids.
+pub fn revoke_all(st: &mut State, reason: &str, now: i64) -> Vec<String> {
+    let ids: Vec<String> = st
+        .grants
+        .iter()
+        .filter(|g| g.live())
+        .map(|g| g.id.clone())
+        .collect();
+    for id in &ids {
+        revoke_grant(st, id, reason, now);
+    }
+    ids
+}
+
 impl Engine {
     /// `public_url` must be `https://HOST` with no path.
     pub fn new(
@@ -821,11 +846,31 @@ impl Engine {
     ) -> Result<(ScopeSet, String), String> {
         self.prune(st, now);
         let want = display.trim().to_ascii_uppercase();
+        let id = st
+            .consents
+            .iter()
+            .find(|c| c.display == want)
+            .map(|c| c.id.clone())
+            .ok_or_else(|| format!("no waiting request {want} (they expire after 5 minutes)"))?;
+        self.approve_local_id(st, &id, scopes, label, now)
+    }
+
+    /// The same, by the consent request's internal id (what `grants approve`
+    /// uses after showing the owner that exact request).
+    pub fn approve_local_id(
+        &self,
+        st: &mut State,
+        id: &str,
+        scopes: Option<ScopeSet>,
+        label: Option<String>,
+        now: i64,
+    ) -> Result<(ScopeSet, String), String> {
+        self.prune(st, now);
         let c = st
             .consents
             .iter_mut()
-            .find(|c| c.display == want)
-            .ok_or_else(|| format!("no waiting request {want} (they expire after 5 minutes)"))?;
+            .find(|c| c.id == id)
+            .ok_or("that request is gone (they expire after 5 minutes)")?;
         let client =
             client::find(&self.clients, &c.client_id).ok_or("that app is no longer allowed")?;
         let scopes = scopes.unwrap_or_else(|| client.preselect.clone());
@@ -1171,13 +1216,7 @@ impl Engine {
 
     /// `flynnosd grants revoke <id>`.
     pub fn revoke_grant(&self, st: &mut State, id: &str, reason: &str, now: i64) -> bool {
-        match st.grants.iter().position(|g| g.id == id && g.live()) {
-            Some(i) => {
-                Self::revoke_idx(st, i, reason, now);
-                true
-            }
-            None => false,
-        }
+        revoke_grant(st, id, reason, now)
     }
 
     /// Who an access token belongs to, if it is live, for this resource, and

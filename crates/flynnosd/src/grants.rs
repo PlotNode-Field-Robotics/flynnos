@@ -7,7 +7,7 @@ use crate::cli::Grants;
 use crate::commands::Ctx;
 use crate::store::AUTH_DIR;
 use flynnos_auth::state::State;
-use flynnos_auth::{AuthDir, OsRng, ScopeSet, pin};
+use flynnos_auth::{AuthDir, OsRng, ScopeSet, engine, pin};
 use flynnos_platform::HomeZone;
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -59,22 +59,64 @@ fn read_line(io: &mut Io<'_>) -> Result<String, String> {
     Ok(s.trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// On a terminal, read one line with echo off. A small `sh` does the
+/// terminal work so that echo comes back on every way out (end, error,
+/// Ctrl-C, kill) through its trap; if echo cannot be turned off, refuse
+/// rather than show the PIN.
+fn read_hidden() -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("trap 'stty echo' EXIT HUP INT TERM; stty -echo || exit 3; IFS= read -r p || exit 4; printf '%s' \"$p\"")
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .output()
+        .map_err(|e| format!("cannot read the PIN: {e}"))?;
+    match out.status.code() {
+        Some(0) => String::from_utf8(out.stdout).map_err(|_| "the PIN is not UTF-8".to_string()),
+        Some(3) => Err("cannot turn off echo on this terminal; refusing to read the PIN".into()),
+        _ => Err("no PIN was read".into()),
+    }
+}
+
 /// Read a secret line; on a terminal, typing is not echoed.
 fn read_secret(io: &mut Io<'_>, prompt: &str) -> Result<String, String> {
     let _ = write!(io.out, "{prompt}");
     let _ = io.out.flush();
-    let stty = |arg: &str| {
-        let _ = std::process::Command::new("stty").arg(arg).status();
-    };
     if io.tty {
-        stty("-echo");
-    }
-    let r = read_line(io);
-    if io.tty {
-        stty("echo");
+        let r = read_hidden();
         let _ = writeln!(io.out);
+        return r;
     }
-    r
+    read_line(io)
+}
+
+/// Overwrite a secret's bytes before it is dropped (best effort).
+fn wipe(s: String) {
+    let mut b = s.into_bytes();
+    b.fill(0);
+    std::hint::black_box(&b);
+}
+
+/// A string from a request (source, client id, redirect, label) as safe
+/// terminal text: control characters escaped, at most 200 characters.
+fn shown(s: &str) -> String {
+    let mut o: String = s
+        .chars()
+        .take(200)
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect();
+    if s.chars().count() > 200 {
+        o.push('…');
+    }
+    o
 }
 
 fn when(zone: &HomeZone, ms: i64) -> String {
@@ -95,15 +137,26 @@ pub fn run_with(ctx: &Ctx, g: &Grants, io: &mut Io<'_>, now: i64) -> Result<u8, 
     match g {
         Grants::SetPin => {
             let a = read_secret(io, "new owner PIN: ")?;
-            let warning = pin::policy(&a)?;
+            let warning = match pin::policy(&a) {
+                Ok(x) => x,
+                Err(e) => {
+                    wipe(a);
+                    return Err(e);
+                }
+            };
             let b = read_secret(io, "the same PIN again: ")?;
-            if a != b {
+            let same = a == b;
+            wipe(b);
+            if !same {
+                wipe(a);
                 return Err("the two PINs differ; nothing changed".into());
             }
             if let Some(m) = warning {
                 w(io, format!("note: {m}"));
             }
-            let h = pin::hash(&a, &OsRng, pin::DEFAULT_COST)?;
+            let h = pin::hash(&a, &OsRng, pin::DEFAULT_COST);
+            wipe(a);
+            let h = h?;
             dir.set_pin(&h, |s| {
                 s.pin_lock = Default::default();
                 s.sources.clear();
@@ -140,10 +193,10 @@ pub fn run_with(ctx: &Ctx, g: &Grants, io: &mut Io<'_>, now: i64) -> Result<u8, 
                     io,
                     format!(
                         "{}  opened {}  from {}  client {}  asks {}{}",
-                        c.display,
+                        shown(&c.display),
                         zone.format(c.created),
-                        c.source,
-                        client_name(ctx, &c.client_id),
+                        shown(&c.source),
+                        shown(&client_name(ctx, &c.client_id)),
                         c.requested,
                         if c.local_approval.is_some() {
                             "  (approved here)"
@@ -180,15 +233,16 @@ pub fn run_with(ctx: &Ctx, g: &Grants, io: &mut Io<'_>, now: i64) -> Result<u8, 
                 io,
                 format!(
                     "request {}: opened {} from {}\n  client: {} ({})\n  redirect: {}\n  asks: {}",
-                    c.display,
+                    shown(&c.display),
                     zone.format(c.created),
-                    c.source,
-                    client_name(ctx, &c.client_id),
-                    c.client_id,
-                    c.redirect_uri,
+                    shown(&c.source),
+                    shown(&client_name(ctx, &c.client_id)),
+                    shown(&c.client_id),
+                    shown(&c.redirect_uri),
                     c.requested
                 ),
             );
+            let consent_id = c.id.clone();
             w(io, "Approve only a page you opened yourself just now, whose id matches. Approve? [y/N]".into());
             let a = read_line(io)?;
             if !matches!(a.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
@@ -196,7 +250,7 @@ pub fn run_with(ctx: &Ctx, g: &Grants, io: &mut Io<'_>, now: i64) -> Result<u8, 
                 return Ok(1);
             }
             let (r, _) = dir
-                .update(|s| engine.approve_local(s, display, scopes, label.clone(), now))
+                .update(|s| engine.approve_local_id(s, &consent_id, scopes, label.clone(), now))
                 .map_err(err)?;
             let (sc, lb) = r?;
             w(
@@ -209,27 +263,22 @@ pub fn run_with(ctx: &Ctx, g: &Grants, io: &mut Io<'_>, now: i64) -> Result<u8, 
         }
         Grants::Revoke { id } => {
             let (n, _) = dir
-                .update(|s| {
-                    let ids: Vec<String> = s
-                        .grants
-                        .iter()
-                        .filter(|g| g.live() && id.as_ref().is_none_or(|i| &g.id == i))
-                        .map(|g| g.id.clone())
-                        .collect();
-                    for g in &mut s.grants {
-                        if ids.contains(&g.id) {
-                            g.revoked = Some(flynnos_auth::state::Revoked {
-                                at: now,
-                                reason: "revoked by the owner".into(),
-                            });
-                            g.access.clear();
+                .update(|s| match id {
+                    Some(i) => {
+                        if engine::revoke_grant(s, i, "revoked by the owner", now) {
+                            vec![i.clone()]
+                        } else {
+                            vec![]
                         }
                     }
-                    ids
+                    None => engine::revoke_all(s, "revoked by the owner", now),
                 })
                 .map_err(err)?;
             match (id, n.len()) {
-                (Some(i), 0) => Err(format!("no live grant {i} (see `flynnosd grants list`)")),
+                (Some(i), 0) => Err(format!(
+                    "no live grant {} (see `flynnosd grants list`)",
+                    shown(i)
+                )),
                 _ => {
                     w(io, format!("revoked {} grant(s): {}", n.len(), n.join(" ")));
                     Ok(0)
@@ -255,7 +304,7 @@ fn list(io: &mut Io<'_>, ctx: &Ctx, st: &State, now: i64) {
     }
     for g in &st.grants {
         let status = match &g.revoked {
-            Some(r) => format!("revoked {} ({})", zone.format(r.at), r.reason),
+            Some(r) => format!("revoked {} ({})", zone.format(r.at), shown(&r.reason)),
             None if g.refresh.expires <= now || g.ends <= now => "expired".into(),
             None => "live".into(),
         };
@@ -264,9 +313,9 @@ fn list(io: &mut Io<'_>, ctx: &Ctx, st: &State, now: i64) {
             "{}  {}  client {}  label {}  agent {}  scopes {}\n    approved {} by {}  last used {}  idle end {}  end {}",
             g.id,
             status,
-            client_name(ctx, &g.client_id),
-            g.label,
-            g.agent,
+            shown(&client_name(ctx, &g.client_id)),
+            shown(&g.label),
+            shown(&g.agent),
             g.scopes,
             zone.format(g.created),
             g.approved_by,
@@ -282,7 +331,7 @@ fn list(io: &mut Io<'_>, ctx: &Ctx, st: &State, now: i64) {
         );
     }
     for s in st.sources.iter().filter(|s| s.blocked) {
-        let _ = writeln!(io.out, "source {} is blocked", s.addr);
+        let _ = writeln!(io.out, "source {} is blocked", shown(&s.addr));
     }
 }
 
