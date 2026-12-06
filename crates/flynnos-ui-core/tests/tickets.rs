@@ -1306,3 +1306,170 @@ fn moving_a_question_out_of_needs_flynn_opens_the_panel() {
     keys(&mut m, "<");
     assert_eq!(modal(&m).unwrap().title, "QUESTION · FT-97");
 }
+
+// ---- T-4: search, saved views, bulk ----------------------------------------
+
+#[test]
+fn hash_jumps_to_a_ticket_by_number_even_when_the_filter_hides_it() {
+    let (mut m, fake) = setup();
+    let closed = fake
+        .borrow()
+        .ticket("FT-62")
+        .map(|t| t.row.id.clone())
+        .unwrap();
+    keys(&mut m, "#");
+    assert_eq!(modal(&m).unwrap().title, "JUMP TO TICKET");
+    typed(&mut m, "62");
+    keys(&mut m, "enter");
+    assert!(modal(&m).is_none());
+    assert_eq!(current(&m), closed);
+}
+
+#[test]
+fn a_bad_jump_keeps_the_dialog_with_a_reason() {
+    let (mut m, _) = setup();
+    keys(&mut m, "#");
+    typed(&mut m, "banana");
+    keys(&mut m, "enter");
+    let v = modal(&m).expect("still open");
+    assert!(v.note.unwrap().text.contains("ticket number"));
+    keys(&mut m, "ctrl-d");
+    typed(&mut m, "9999");
+    keys(&mut m, "enter");
+    assert!(modal(&m).is_some(), "an unknown ticket keeps it open");
+}
+
+#[test]
+fn a_bare_number_in_the_filter_jumps_too() {
+    let (mut m, _) = setup();
+    keys(&mut m, "/");
+    typed(&mut m, "FT-91");
+    keys(&mut m, "enter");
+    assert_eq!(current(&m), "FT-91");
+}
+
+#[test]
+fn a_saved_view_applies_to_the_list_and_the_lanes() {
+    let (mut m, _) = setup();
+    let all = list(&m).count;
+    keys(&mut m, "V");
+    assert_eq!(modal(&m).unwrap().title, "SAVED VIEWS");
+    keys(&mut m, "enter");
+    let v = list(&m);
+    assert!(v.filter.contains("view: inbox"), "{}", v.filter);
+    assert!(v.count < all);
+    keys(&mut m, "v");
+    assert!(list(&m).filter.contains("view: inbox"));
+    keys(&mut m, "C");
+    assert!(!list(&m).filter.contains("view:"));
+}
+
+#[test]
+fn saving_the_filter_creates_a_view_that_can_be_deleted() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "/");
+    typed(&mut m, "kind:task");
+    keys(&mut m, "enter");
+    keys(&mut m, "Z");
+    typed(&mut m, "my-tasks");
+    keys(&mut m, "enter");
+    assert!(matches!(
+        fake.borrow().applied.last().unwrap().first(),
+        Some(Op::SaveView { name, .. }) if name == "my-tasks"
+    ));
+    assert!(list(&m).filter.contains("view: my-tasks"));
+    keys(&mut m, "V");
+    let lines = modal(&m).unwrap().lines.len();
+    assert_eq!(lines, 5);
+    keys(&mut m, "d");
+    assert_eq!(modal(&m).unwrap().lines.len(), 4);
+    assert!(!list(&m).filter.contains("view:"));
+}
+
+#[test]
+fn a_bad_view_name_keeps_the_dialog_and_a_built_in_cannot_be_deleted() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "Z");
+    typed(&mut m, "My Tasks");
+    keys(&mut m, "enter");
+    let v = modal(&m).expect("still open");
+    assert!(v.note.unwrap().text.contains("not a view name"));
+    assert!(fake.borrow().applied.is_empty());
+    keys(&mut m, "esc V d");
+    assert_eq!(modal(&m).unwrap().lines.len(), 4);
+    assert!(fake.borrow().applied.is_empty());
+}
+
+#[test]
+fn marks_select_tickets_and_x_toggles() {
+    let (mut m, _) = setup();
+    keys(&mut m, "x j x");
+    let v = list(&m);
+    assert_eq!(v.rows.iter().filter(|r| r.marked).count(), 2);
+    assert!(v.filter.contains("2 selected"));
+    keys(&mut m, "x");
+    assert_eq!(list(&m).rows.iter().filter(|r| r.marked).count(), 1);
+    keys(&mut m, "X");
+    assert_eq!(
+        list(&m).rows.iter().filter(|r| r.marked).count(),
+        list(&m).count
+    );
+    keys(&mut m, "ctrl-x");
+    assert!(!list(&m).filter.contains("selected"));
+}
+
+#[test]
+fn a_bulk_edit_sets_one_field_on_every_selected_ticket_in_one_change() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "g g x j x e");
+    let v = modal(&m).unwrap();
+    assert!(v.title.contains("2 SELECTED"), "{}", v.title);
+    let names: Vec<String> = v.lines.iter().map(|l| l[0].text.clone()).collect();
+    let at = names
+        .iter()
+        .position(|n| n.contains("riority"))
+        .expect("priority");
+    for _ in 0..at {
+        keys(&mut m, "j");
+    }
+    keys(&mut m, "enter");
+    assert!(modal(&m).unwrap().title.contains("2 SELECTED"));
+    keys(&mut m, "j enter");
+    let pv = modal(&m).expect("a bulk edit that ends a claim previews first");
+    assert!(pv.title.starts_with("PREVIEW"));
+    assert!(fake.borrow().applied.is_empty());
+    keys(&mut m, "enter");
+    let last = fake.borrow().applied.last().cloned();
+    let ops = last.unwrap_or_default();
+    assert_eq!(ops.len(), 2, "{ops:?}");
+    assert!(ops.iter().all(|o| matches!(o, Op::Update { .. })));
+}
+
+#[test]
+fn a_bulk_close_asks_for_one_resolution_and_closes_them_all() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "g g x j x D");
+    let v = modal(&m).unwrap();
+    assert!(v.note.is_some() || !v.prompt.is_empty());
+    // A bulk close always previews: it ends claims or has knock-ons, or not.
+    keys(&mut m, "enter");
+    if modal(&m).is_some() {
+        keys(&mut m, "enter");
+    }
+    let ops = fake.borrow().applied.last().cloned().unwrap_or_default();
+    assert_eq!(ops.len(), 2, "{ops:?}");
+    assert!(ops.iter().all(|o| matches!(o, Op::Close { .. })));
+}
+
+#[test]
+fn more_than_two_hundred_selected_is_refused_with_the_count() {
+    let (mut m, _) = setup();
+    for round in 0..2 {
+        let text: String = (0..150).map(|i| format!("idea {round}-{i}\n")).collect();
+        m.update(Event::Paste(text));
+        keys(&mut m, "enter");
+    }
+    keys(&mut m, "ctrl-r X e");
+    assert!(modal(&m).is_none());
+    assert!(list(&m).status.unwrap().text.contains("too_many"));
+}

@@ -213,7 +213,13 @@ fn render_lanes(vm: &TicketsVm, lanes: &LanesVm, a: Rect, theme: &Theme, buf: &m
             } else {
                 (Role::TextDim, Role::Text)
             };
-            let mark = if c.current { "▌" } else { " " };
+            let mark = if c.current {
+                "▌"
+            } else if c.marked {
+                "●"
+            } else {
+                " "
+            };
             let note_w = c.note.text.chars().count() as u16;
             put(
                 buf,
@@ -435,7 +441,11 @@ fn render_list(vm: &TicketsVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
             row.due.clone(),
         ];
         if !row.current {
-            spans[0] = Span::new(" ", Role::Pane);
+            spans[0] = if row.marked {
+                Span::new("●", Role::Accent)
+            } else {
+                Span::new(" ", Role::Pane)
+            };
         }
         put(buf, a.x, y, a.right(), &spans, theme, Role::Pane);
     }

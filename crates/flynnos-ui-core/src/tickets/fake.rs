@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use super::backend::{
-    BackendError, Cmp, Op, PickItem, PickKind, Plan, Query, Receipt, Result, StateFilter,
-    TicketsBackend,
+    BackendError, Cmp, Op, PickItem, PickKind, Plan, Query, Receipt, Result, SavedView,
+    StateFilter, Term, TicketsBackend,
 };
 use super::data::{
     Comment, Group, Holder, Lane, LinkVm, Row, Ticket, Value, kind_info, parse_date,
@@ -54,6 +54,8 @@ pub struct FakeBackend {
     receipts: BTreeMap<String, Applied>,
     /// The status a ticket had before it began waiting on the owner.
     pre_wait: BTreeMap<String, String>,
+    saved: Vec<SavedView>,
+    next_vw: u32,
     /// Whether this connection is the verified owner (F-025). The sample is
     /// an agent connection, like PORTAL over MCP.
     pub owner: bool,
@@ -119,6 +121,8 @@ impl FakeBackend {
             plans: BTreeMap::new(),
             receipts: BTreeMap::new(),
             pre_wait: BTreeMap::new(),
+            saved: Vec::new(),
+            next_vw: 1,
             owner: false,
             calls: Vec::new(),
             applied: Vec::new(),
@@ -475,6 +479,33 @@ impl FakeBackend {
             t.row.updated = NOW.into();
         }
         self.refresh_all();
+    }
+
+    /// Built-ins first (spec 8.5), then the saved ones.
+    fn view_list(&self) -> Vec<SavedView> {
+        let term = |f: &str, v: &str| Term {
+            field: f.into(),
+            cmp: Cmp::Eq,
+            value: v.into(),
+        };
+        let builtin = |name: &str, terms: Vec<Term>| SavedView {
+            id: name.into(),
+            name: name.into(),
+            query: Query {
+                terms,
+                ..Query::default()
+            },
+            builtin: true,
+            shared: true,
+        };
+        let mut v = vec![
+            builtin("inbox", vec![term("kind", "idea"), term("status", "new")]),
+            builtin("ready", vec![term("ready", "true")]),
+            builtin("overdue", vec![term("overdue", "true")]),
+            builtin("waiting-on-owner", vec![term("waiting_on", "owner")]),
+        ];
+        v.extend(self.saved.iter().cloned());
+        v
     }
 
     fn open(group: Group) -> bool {
@@ -1005,6 +1036,38 @@ impl FakeBackend {
                         plan.knock_ons.push(format!("{} unblocked", l.to));
                     }
                 }
+                Op::SaveView { name, .. } => {
+                    let slug = !name.is_empty()
+                        && name.len() <= 40
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+                    if !slug {
+                        return Err(BackendError::new(
+                            "invalid_argument",
+                            format!("{name:?} is not a view name: use a-z, 0-9 and -"),
+                        ));
+                    }
+                    if self.view_list().iter().any(|v| v.name == *name) {
+                        return Err(BackendError::new(
+                            "conflict",
+                            format!("a view named {name} exists"),
+                        ));
+                    }
+                    plan.rows.push(format!("save view {name}"));
+                }
+                Op::DeleteView { id } => match self.view_list().iter().find(|v| v.id == *id) {
+                    None => {
+                        return Err(BackendError::new("not_found", format!("no view {id}")));
+                    }
+                    Some(v) if v.builtin => {
+                        return Err(BackendError::new(
+                            "not_permitted",
+                            format!("{} is built in", v.name),
+                        ));
+                    }
+                    Some(v) => plan.rows.push(format!("delete view {}", v.name)),
+                },
                 Op::Undo { receipt } => return self.build_undo(receipt),
             }
         }
@@ -1397,6 +1460,11 @@ impl TicketsBackend for FakeBackend {
         self.owner
     }
 
+    fn views(&mut self) -> Result<Vec<SavedView>> {
+        self.calls.push("views".into());
+        Ok(self.view_list())
+    }
+
     fn capture(&mut self, subjects: &[String]) -> Result<Receipt> {
         self.calls.push(format!("capture {}", subjects.len()));
         if subjects.is_empty() {
@@ -1582,6 +1650,27 @@ impl TicketsBackend for FakeBackend {
                 && a.row.waiting_on.as_deref() == Some("owner")
             {
                 self.pre_wait.insert(ch.id.clone(), b.row.status.clone());
+            }
+        }
+        for op in &ops {
+            match op {
+                Op::SaveView {
+                    name,
+                    query,
+                    shared,
+                } => {
+                    let id = format!("VW-{}", self.next_vw);
+                    self.next_vw += 1;
+                    self.saved.push(SavedView {
+                        id,
+                        name: name.clone(),
+                        query: query.clone(),
+                        builtin: false,
+                        shared: *shared,
+                    });
+                }
+                Op::DeleteView { id } => self.saved.retain(|v| v.id != *id),
+                _ => {}
             }
         }
         // A claim ends when the owner edits (spec §8.2.2, F-020 #3).

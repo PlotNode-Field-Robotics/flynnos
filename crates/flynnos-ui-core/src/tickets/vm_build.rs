@@ -59,6 +59,7 @@ impl State {
             status: r.status.clone(),
             due: due_span(r, &self.today),
             current: i == self.selected,
+            marked: self.marked.contains(&r.id),
             dim: r.group == Group::Canceled,
         }
     }
@@ -118,6 +119,12 @@ impl State {
             s.push_str(&format!(" · \"{}\"", q.text));
         }
         s.push_str(&format!(" · sort: {sort}"));
+        if let Some(v) = &self.view_name {
+            s.push_str(&format!(" · view: {v}"));
+        }
+        if !self.marked.is_empty() {
+            s.push_str(&format!(" · {} selected", self.marked.len()));
+        }
         s
     }
 
@@ -410,6 +417,7 @@ impl State {
             subject: r.subject.clone(),
             foot,
             current,
+            marked: self.marked.contains(&r.id),
             dim: r.group == Group::Canceled,
         }
     }
@@ -500,6 +508,71 @@ impl State {
                 selected: None,
                 note: error.as_ref().map(|e| Span::new(e.clone(), Role::Danger)),
                 footer: "enter send · esc cancel".into(),
+            }),
+            Modal::Jump { input, error } => Some(ModalVm {
+                title: "JUMP TO TICKET".into(),
+                prompt: vec![plain("Type a ticket number: 88 or FT-88.")],
+                input: Some(("ticket".into(), input.clone())),
+                lines: Vec::new(),
+                selected: None,
+                note: error.as_ref().map(|e| Span::new(e.clone(), Role::Danger)),
+                footer: "enter jump · esc cancel".into(),
+            }),
+            Modal::SaveView { input, error } => Some(ModalVm {
+                title: "SAVE VIEW".into(),
+                prompt: vec![
+                    plain("Save the current filter, sort and grouping under a name."),
+                    vec![Span::new(
+                        format!("filter: {}", super::state::filter_to_text(&self.query)),
+                        Role::TextDim,
+                    )],
+                ],
+                input: Some(("name".into(), input.clone())),
+                lines: Vec::new(),
+                selected: None,
+                note: error.as_ref().map(|e| Span::new(e.clone(), Role::Danger)),
+                footer: "enter save · esc cancel".into(),
+            }),
+            Modal::Views { sel } => Some(ModalVm {
+                title: "SAVED VIEWS".into(),
+                prompt: vec![plain("Pick a view to apply it to the list and the lanes.")],
+                input: None,
+                lines: self
+                    .views
+                    .iter()
+                    .map(|v| {
+                        let tag = if v.builtin {
+                            "built in"
+                        } else if v.shared {
+                            "shared"
+                        } else {
+                            "yours"
+                        };
+                        vec![
+                            Span::new(format!("{:<22}", v.name), Role::Text),
+                            Span::new(tag, Role::TextMuted),
+                        ]
+                    })
+                    .collect(),
+                selected: (!self.views.is_empty()).then_some(*sel),
+                note: self
+                    .views
+                    .is_empty()
+                    .then(|| Span::new("no saved views yet", Role::TextDim)),
+                footer: "j/k move · enter apply · d delete · esc cancel".into(),
+            }),
+            Modal::Fields { sel } if !self.marked.is_empty() => Some(ModalVm {
+                title: format!("EDIT · {} SELECTED", self.marked.len()),
+                prompt: vec![plain("Which field to set on every selected ticket?")],
+                input: None,
+                lines: self
+                    .bulk_field_list()
+                    .iter()
+                    .map(|d| vec![Span::new(d.label.to_string(), Role::Text)])
+                    .collect(),
+                selected: Some(*sel),
+                note: None,
+                footer: "j/k move · enter edit · esc cancel".into(),
             }),
             Modal::Fields { sel } => {
                 let list = self.field_list();
@@ -753,7 +826,10 @@ impl State {
                 })
             }
             Modal::Close(c) => Some(ModalVm {
-                title: format!("CLOSE · {}", c.id),
+                title: match &c.bulk {
+                    Some(b) => format!("CLOSE · {} SELECTED", b.len()),
+                    None => format!("CLOSE · {}", c.id),
+                },
                 prompt: vec![plain("How does it end? A preview follows.")],
                 input: None,
                 lines: c
@@ -776,7 +852,11 @@ impl State {
     fn edit_vm(&self, e: &super::state::FieldEdit) -> ModalVm {
         let plain = |s: &str| vec![Span::new(s.to_string(), Role::Text)];
         let note = e.error.as_ref().map(|m| Span::new(m.clone(), Role::Danger));
-        let title = format!("EDIT · {} · {}", e.id, e.def.label.to_uppercase());
+        let who = match &e.bulk {
+            Some(b) => format!("{} SELECTED", b.len()),
+            None => e.id.clone(),
+        };
+        let title = format!("EDIT · {who} · {}", e.def.label.to_uppercase());
         match &e.editor {
             Editor::Choose { items, sel } => ModalVm {
                 title,

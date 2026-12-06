@@ -21,6 +21,8 @@ pub struct RowVm {
     pub status: String,
     pub due: Span,
     pub current: bool,
+    /// Selected for a bulk edit.
+    pub marked: bool,
     /// Dimmed (canceled).
     pub dim: bool,
 }
@@ -65,6 +67,7 @@ pub struct CardVm {
     /// The line under it (category, kind and status, canceled and why).
     pub foot: String,
     pub current: bool,
+    pub marked: bool,
     pub dim: bool,
 }
 

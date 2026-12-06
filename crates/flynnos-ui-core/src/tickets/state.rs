@@ -100,6 +100,30 @@ pub(super) struct FieldEdit {
     /// `waiting_on`).
     pub pending: Vec<(String, Value)>,
     pub error: Option<String>,
+    /// Bulk edit: every selected ticket with its version (always previewed).
+    pub bulk: Option<Vec<(String, u32)>>,
+}
+
+impl FieldEdit {
+    /// The ops for this edit: one update, or one per selected ticket (bulk,
+    /// which is always previewed).
+    pub(super) fn update_ops(
+        &self,
+        set: Vec<(String, Value)>,
+        unset: Vec<String>,
+    ) -> (Vec<Op>, bool) {
+        let one = |id: &str, version: u32| Op::Update {
+            id: id.to_string(),
+            version,
+            set: set.clone(),
+            unset: unset.clone(),
+            reason: None,
+        };
+        match &self.bulk {
+            Some(t) => (t.iter().map(|(id, v)| one(id, *v)).collect(), true),
+            None => (vec![one(&self.id, self.version)], false),
+        }
+    }
 }
 
 pub(super) enum NewStep {
@@ -153,6 +177,8 @@ pub(super) struct CloseState {
     pub options: Vec<(String, String)>,
     pub sel: usize,
     pub note: Option<String>,
+    /// Bulk close: every selected ticket with its version.
+    pub bulk: Option<Vec<(String, u32)>>,
 }
 
 pub(super) enum Modal {
@@ -180,6 +206,17 @@ pub(super) enum Modal {
     Choose(Box<super::lanes::ChooseState>),
     Reason(Box<super::lanes::ReasonState>),
     Capture(super::capture::CaptureState),
+    Jump {
+        input: String,
+        error: Option<String>,
+    },
+    Views {
+        sel: usize,
+    },
+    SaveView {
+        input: String,
+        error: Option<String>,
+    },
     Question(Box<super::capture::QuestionState>),
 }
 
@@ -212,6 +249,11 @@ pub struct State {
     pub(super) card: usize,
     /// How far back the Done lane reaches, in days (0 = today).
     pub(super) done_window: i64,
+    /// Bulk selection (`x`).
+    pub(super) marked: std::collections::BTreeSet<String>,
+    pub(super) views: Vec<super::backend::SavedView>,
+    /// The saved view in force, by name.
+    pub(super) view_name: Option<String>,
 }
 
 /// Which of the two views is up (`v` switches).
@@ -386,6 +428,9 @@ impl State {
             lane: 0,
             card: 0,
             done_window: 7,
+            marked: std::collections::BTreeSet::new(),
+            views: Vec::new(),
+            view_name: None,
         };
         s.reload(None);
         s
@@ -414,6 +459,9 @@ impl State {
         match found {
             Ok(rows) => {
                 self.rows = rows;
+                let listed: std::collections::BTreeSet<&str> =
+                    self.rows.iter().map(|r| r.id.as_str()).collect();
+                self.marked.retain(|id| listed.contains(id.as_str()));
                 self.today = self.backend.today();
             }
             Err(e) => {
@@ -552,6 +600,7 @@ impl State {
     }
 
     pub(super) fn clear_filters(&mut self) {
+        self.view_name = None;
         self.query = Query::default();
         self.filter_text.clear();
         self.reload(None);
@@ -570,6 +619,21 @@ impl State {
             return LensOutcome::None;
         };
         let input = input.clone();
+        if super::bulk::parse_ticket_ref(&input).is_some() {
+            return match self.jump_to(&input) {
+                Ok(()) => {
+                    self.modal = Modal::None;
+                    close()
+                }
+                Err(e) => {
+                    self.modal = Modal::Filter {
+                        input,
+                        error: Some(e),
+                    };
+                    LensOutcome::None
+                }
+            };
+        }
         match parse_filter(&input, &self.query) {
             Ok(q) => {
                 self.query = q;
@@ -592,11 +656,16 @@ impl State {
 
     /// Plans, and applies at once when nothing needs a look.
     pub(super) fn commit(&mut self, ops: Vec<Op>, title: &str) -> Committed {
+        self.commit_with(ops, title, false)
+    }
+
+    /// Like [`State::commit`]; `force` always shows the preview (bulk).
+    pub(super) fn commit_with(&mut self, ops: Vec<Op>, title: &str, force: bool) -> Committed {
         let plan = match self.backend.plan(&ops) {
             Ok(p) => p,
             Err(e) => return Committed::Failed(e.to_string()),
         };
-        if plan.needs_preview() {
+        if force || plan.needs_preview() {
             return Committed::Preview(plan);
         }
         match self.finish(&plan) {
@@ -751,6 +820,9 @@ impl State {
     // ---- field editing -----------------------------------------------------
 
     pub(super) fn open_fields(&mut self) -> LensOutcome {
+        if !self.marked.is_empty() {
+            return self.open_bulk_fields();
+        }
         if self.ticket.is_none() {
             return msg("no ticket");
         }
@@ -760,6 +832,13 @@ impl State {
 
     /// The editable fields of the open ticket, with why one is locked.
     pub(super) fn field_list(&self) -> Vec<(FieldDef, Option<&'static str>)> {
+        if !self.marked.is_empty() {
+            return self
+                .bulk_field_list()
+                .into_iter()
+                .map(|d| (d, None))
+                .collect();
+        }
         let Some(t) = &self.ticket else {
             return Vec::new();
         };
@@ -789,6 +868,9 @@ impl State {
                 "{} is {why}: answering needs the owner path, not this client",
                 def.name
             ));
+        }
+        if !self.marked.is_empty() {
+            return self.open_bulk_editor(def);
         }
         self.open_editor(def)
     }
@@ -873,6 +955,7 @@ impl State {
                     },
                     pending: Vec::new(),
                     error: None,
+                    bulk: None,
                 });
                 return self.open_pick(
                     PickFor::Field { edit },
@@ -893,6 +976,7 @@ impl State {
             editor,
             pending: Vec::new(),
             error: None,
+            bulk: None,
         }));
         if was_list {
             seq(vec![close(), open(OV_EDIT)])
@@ -964,17 +1048,9 @@ impl State {
             e.error = Some("a subject is required".into());
             return LensOutcome::None;
         }
-        let (id, version, name) = (e.id.clone(), e.version, e.def.name.to_string());
-        self.submit_edit(
-            Op::Update {
-                id,
-                version,
-                set: Vec::new(),
-                unset: vec![name],
-                reason: None,
-            },
-            "edit",
-        )
+        let name = e.def.name.to_string();
+        let (ops, force) = e.update_ops(Vec::new(), vec![name]);
+        self.submit_edit(ops, "edit", force)
     }
 
     pub(super) fn edit_text_key(&mut self, key: KeyPress) -> Option<LensOutcome> {
@@ -1036,8 +1112,10 @@ impl State {
                 if name == "waiting_on" && pick == "(none)" {
                     Ok(None)
                 } else if name == "status" {
-                    let info = kind_info(&e.kind).expect("kind");
-                    if info.group_of(&pick) == Some(Group::Waiting) {
+                    let group = kind_info(&e.kind)
+                        .and_then(|k| k.group_of(&pick))
+                        .or_else(|| KINDS.iter().find_map(|k| k.group_of(&pick)));
+                    if group == Some(Group::Waiting) {
                         // A waiting status needs to say what it waits on.
                         e.pending.push(("status".into(), Value::Text(pick)));
                         e.def = editable_fields(&e.kind)
@@ -1086,28 +1164,30 @@ impl State {
             e.error = Some("a subject is required".into());
             return LensOutcome::None;
         }
-        let (id, version) = (e.id.clone(), e.version);
         let mut set = std::mem::take(&mut e.pending);
         let mut unset = Vec::new();
         match value {
             Some(v) => set.push((name.to_string(), v)),
             None => unset.push(name.to_string()),
         }
-        self.submit_edit(
-            Op::Update {
-                id,
-                version,
-                set,
-                unset,
-                reason: None,
-            },
-            "edit",
-        )
+        let (ops, force) = e.update_ops(set, unset);
+        self.submit_edit(ops, "edit", force)
     }
 
     /// Sends an edit; on a refusal the editor stays up with the reason.
-    fn submit_edit(&mut self, op: Op, title: &str) -> LensOutcome {
-        match self.commit(vec![op], title) {
+    fn submit_edit(&mut self, ops: Vec<Op>, title: &str, force: bool) -> LensOutcome {
+        if ops.len() > super::capture::CAPTURE_MAX {
+            let m = format!(
+                "too_many: {} tickets selected, the limit is {}",
+                ops.len(),
+                super::capture::CAPTURE_MAX
+            );
+            if let Some(e) = self.edit_mut() {
+                e.error = Some(m);
+            }
+            return LensOutcome::None;
+        }
+        match self.commit_with(ops, title, force) {
             Committed::Applied => {
                 self.modal = Modal::None;
                 seq(vec![close(), msg(self.status_text())])
@@ -1291,6 +1371,9 @@ impl State {
     // ---- close -------------------------------------------------------------
 
     pub(super) fn open_close(&mut self) -> LensOutcome {
+        if !self.marked.is_empty() {
+            return self.open_bulk_close();
+        }
         let Some(t) = &self.ticket else {
             return msg("no ticket");
         };
@@ -1326,6 +1409,7 @@ impl State {
             options,
             sel: 0,
             note,
+            bulk: None,
         });
         open(OV_CLOSE)
     }
@@ -1341,13 +1425,38 @@ impl State {
             return LensOutcome::None;
         };
         let (resolution, status) = c.options[c.sel].clone();
-        let op = Op::Close {
-            id: c.id,
-            version: c.version,
-            status: Some(status),
-            resolution,
+        let (ops, force) = match &c.bulk {
+            Some(t) => (
+                t.iter()
+                    .map(|(id, v)| Op::Close {
+                        id: id.clone(),
+                        version: *v,
+                        status: None,
+                        resolution: resolution.clone(),
+                    })
+                    .collect::<Vec<_>>(),
+                true,
+            ),
+            None => (
+                vec![Op::Close {
+                    id: c.id,
+                    version: c.version,
+                    status: Some(status),
+                    resolution,
+                }],
+                false,
+            ),
         };
-        match self.commit(vec![op], "close") {
+        if ops.len() > super::capture::CAPTURE_MAX {
+            let m = format!(
+                "too_many: {} tickets selected, the limit is {}",
+                ops.len(),
+                super::capture::CAPTURE_MAX
+            );
+            self.last = Last::Failed(m.clone());
+            return seq(vec![close(), msg(m)]);
+        }
+        match self.commit_with(ops, "close", force) {
             Committed::Applied => seq(vec![close(), msg(self.status_text())]),
             Committed::Preview(plan) => {
                 self.modal = Modal::Preview {

@@ -178,9 +178,30 @@ pub enum Op {
         version: u32,
         answer: String,
     },
+    /// Saves the current query as a view (`VW-n`, spec 8.5).
+    SaveView {
+        name: String,
+        query: Query,
+        shared: bool,
+    },
+    DeleteView {
+        id: String,
+    },
     Undo {
         receipt: String,
     },
+}
+
+/// A saved view: the built-ins (`inbox`, `ready`, `overdue`,
+/// `waiting-on-owner`) and the owner's own `VW-n`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedView {
+    /// `VW-n`, or the built-in's name.
+    pub id: String,
+    pub name: String,
+    pub query: Query,
+    pub builtin: bool,
+    pub shared: bool,
 }
 
 /// What `plan` returns: a preview and the knock-on effects.
@@ -239,6 +260,8 @@ pub trait TicketsBackend {
     fn is_owner(&self) -> bool {
         false
     }
+    /// The saved views, built-ins first.
+    fn views(&mut self) -> Result<Vec<SavedView>>;
     /// Captures ideas, one per subject, in one call (at most 200). Written
     /// at once with a receipt (spec 8.1 `capture`).
     fn capture(&mut self, subjects: &[String]) -> Result<Receipt>;

@@ -267,3 +267,47 @@ fn question_panel_for_the_owner_then_its_preview() {
     keys(&mut m, "enter");
     snapshot("tickets_question_owner_preview", &m);
 }
+
+#[test]
+fn jump_dialog() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "#");
+    typed(&mut m, "FT-9");
+    snapshot("tickets_jump", &m);
+}
+
+#[test]
+fn saved_views_dialog() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "/");
+    typed(&mut m, "kind:task");
+    keys(&mut m, "enter Z");
+    typed(&mut m, "my-tasks");
+    keys(&mut m, "enter V");
+    snapshot("tickets_views", &m);
+}
+
+#[test]
+fn a_view_in_force_and_selection_marks() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "V enter");
+    snapshot("tickets_view_applied", &m);
+    keys(&mut m, "C g g x j j x");
+    snapshot("tickets_marked", &m);
+}
+
+#[test]
+fn bulk_field_list_and_editor() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "g g x j x e");
+    snapshot("tickets_bulk_fields", &m);
+    keys(&mut m, "j enter");
+    snapshot("tickets_bulk_priority", &m);
+}
+
+#[test]
+fn bulk_close_dialog() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "g g x j x D");
+    snapshot("tickets_bulk_close", &m);
+}

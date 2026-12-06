@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │ tags       firmware · solar                                                           ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.pick   enter choose   / filter   s sort   v lanes / list   < move card   n new   e edit              ? keys    14pt
+ NORMAL  main › tickets › tickets.pick   enter choose   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump     ? keys    14pt

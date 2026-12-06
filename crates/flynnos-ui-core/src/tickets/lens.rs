@@ -2,6 +2,7 @@
 //! registry) and routes them to the state.
 
 use super::backend::TicketsBackend;
+use super::bulk::{OV_JUMP, OV_SAVEVIEW, OV_VIEWS};
 use super::capture::{OV_CAPTURE, OV_QUESTION};
 use super::state::{
     Modal, OV_CHOOSE, OV_CLOSE, OV_COMMENT, OV_EDIT, OV_FIELDS, OV_FILTER, OV_NEW, OV_PICK,
@@ -119,6 +120,21 @@ impl Lens for TicketsLens {
             panel("tickets.release", "Release Claude's claim (owner)").key("R"),
             panel("tickets.undo", "Undo the last change (15 min)").key("u"),
             panel("tickets.refresh", "Reload the list").key("ctrl-r"),
+            panel("tickets.jump", "Jump to a ticket by number")
+                .key("#")
+                .footer("jump"),
+            panel("tickets.views", "Saved views")
+                .key("V")
+                .footer("views"),
+            panel("tickets.view.save", "Save the filter as a view").key("Z"),
+            panel(
+                "tickets.mark",
+                "Select / unselect the ticket for a bulk edit",
+            )
+            .key("x")
+            .footer("select"),
+            panel("tickets.mark.all", "Select every listed ticket").key("X"),
+            panel("tickets.mark.clear", "Clear the selection").key("ctrl-x"),
             // Dialogs.
             overlay("tickets.filter.apply", "Apply the filter", OV_FILTER).key("enter"),
             overlay("tickets.comment.send", "Send the comment", OV_COMMENT).key("enter"),
@@ -177,6 +193,16 @@ impl Lens for TicketsLens {
                 .key("up"),
             overlay("tickets.choose.go", "Choose this", OV_CHOOSE).key("enter"),
             overlay("tickets.reason.send", "Send", OV_REASON).key("enter"),
+            overlay("tickets.jump.go", "Jump to the ticket", OV_JUMP).key("enter"),
+            overlay("tickets.saveview.go", "Save the view", OV_SAVEVIEW).key("enter"),
+            overlay("tickets.views.next", "Next view", OV_VIEWS)
+                .key("j")
+                .key("down"),
+            overlay("tickets.views.prev", "Previous view", OV_VIEWS)
+                .key("k")
+                .key("up"),
+            overlay("tickets.views.go", "Apply the view", OV_VIEWS).key("enter"),
+            overlay("tickets.views.delete", "Delete the view", OV_VIEWS).key("d"),
             overlay("tickets.question.pick1", "Pick choice 1", OV_QUESTION).key("1"),
             overlay("tickets.question.pick2", "Pick choice 2", OV_QUESTION).key("2"),
             overlay("tickets.question.pick3", "Pick choice 3", OV_QUESTION).key("3"),
@@ -252,6 +278,8 @@ impl Lens for TicketsLens {
 
     fn wants_text(&self, overlay: &str) -> bool {
         match overlay {
+            OV_JUMP => matches!(self.s.modal, Modal::Jump { .. }),
+            OV_SAVEVIEW => matches!(self.s.modal, Modal::SaveView { .. }),
             OV_FILTER | OV_COMMENT | OV_PICK => matches!(
                 (&self.s.modal, overlay),
                 (Modal::Filter { .. }, OV_FILTER)
@@ -282,6 +310,8 @@ impl Lens for TicketsLens {
                     LensOutcome::None
                 })
             }
+            (Modal::Jump { .. }, OV_JUMP) => self.s.jump_text_key(key),
+            (Modal::SaveView { .. }, OV_SAVEVIEW) => self.s.save_view_text_key(key),
             (Modal::Edit(_), OV_EDIT) => self.s.edit_text_key(key),
             (Modal::New(_), OV_NEW) => self.s.new_text_key(key),
             (Modal::Pick(_), OV_PICK) => self.s.pick_text_key(key),
@@ -352,23 +382,29 @@ impl Lens for TicketsLens {
             "tickets.release" => return s.release(),
             "tickets.undo" => return s.undo(),
             "tickets.refresh" => s.reload(None),
+            "tickets.jump" => return s.open_jump(),
+            "tickets.views" => return s.open_views(),
+            "tickets.view.save" => return s.open_save_view(),
+            "tickets.mark" => s.toggle_mark(),
+            "tickets.mark.all" => s.mark_all(),
+            "tickets.mark.clear" => s.clear_marks(),
+            "tickets.jump.go" => return s.jump_go(),
+            "tickets.saveview.go" => return s.save_view_go(),
+            "tickets.views.next" => s.views_move(1),
+            "tickets.views.prev" => s.views_move(-1),
+            "tickets.views.go" => return s.views_go(),
+            "tickets.views.delete" => return s.views_delete(),
             "tickets.filter.apply" => return s.apply_filter(),
             "tickets.comment.send" => return s.send_comment(),
             "tickets.fields.next" => {
+                let n = s.field_list().len();
                 if let Modal::Fields { sel } = &mut s.modal {
-                    let n = s
-                        .ticket
-                        .as_ref()
-                        .map_or(0, |t| super::data::editable_fields(&t.row.kind).len());
                     *sel = (*sel + 1) % n.max(1);
                 }
             }
             "tickets.fields.prev" => {
+                let n = s.field_list().len();
                 if let Modal::Fields { sel } = &mut s.modal {
-                    let n = s
-                        .ticket
-                        .as_ref()
-                        .map_or(0, |t| super::data::editable_fields(&t.row.kind).len());
                     *sel = (*sel + n.max(1) - 1) % n.max(1);
                 }
             }

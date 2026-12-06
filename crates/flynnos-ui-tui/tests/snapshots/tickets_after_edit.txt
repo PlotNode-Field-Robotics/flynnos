@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │                                                                                       ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
                                                                                                        FT-74 priority: normal → high · rc-1 · u undo
- NORMAL  main › tickets   enter open   / filter   s sort   v lanes / list   < move card   n new   e edit   ⌘K command   f hints        ? keys    14pt
+ NORMAL  main › tickets   enter open   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump   V views            ? keys    14pt

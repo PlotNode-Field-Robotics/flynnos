@@ -11,6 +11,7 @@
 //! - [`TicketsLens`]: the lens itself (install it with `Model::install`).
 
 pub mod backend;
+mod bulk;
 mod capture;
 pub mod data;
 pub mod fake;
@@ -21,9 +22,10 @@ pub mod vm;
 mod vm_build;
 
 pub use backend::{
-    BackendError, Cmp, Op, PickItem, PickKind, Plan, Query, Receipt, SortKey, StateFilter, Term,
-    TicketsBackend,
+    BackendError, Cmp, Op, PickItem, PickKind, Plan, Query, Receipt, SavedView, SortKey,
+    StateFilter, Term, TicketsBackend,
 };
+pub use bulk::parse_ticket_ref;
 pub use capture::{CAPTURE_MAX, recommended_index, split_lines};
 pub use fake::FakeBackend;
 pub use lens::TicketsLens;
@@ -36,6 +38,9 @@ use std::rc::Rc;
 impl<T: TicketsBackend> TicketsBackend for Rc<RefCell<T>> {
     fn is_owner(&self) -> bool {
         self.borrow().is_owner()
+    }
+    fn views(&mut self) -> backend::Result<Vec<SavedView>> {
+        self.borrow_mut().views()
     }
     fn capture(&mut self, subjects: &[String]) -> backend::Result<Receipt> {
         self.borrow_mut().capture(subjects)
