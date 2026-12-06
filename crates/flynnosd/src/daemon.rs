@@ -29,6 +29,8 @@ pub struct Runtime {
     pub logs: Arc<iotower::LogBus>,
     /// The config file, re-read for `[[remote.client]]` changes.
     pub config_file: PathBuf,
+    /// The device hub, if any `[[device]]` is configured.
+    pub devices: Option<Arc<flynnos_devices::Hub>>,
 }
 
 /// How often the remote listener checks the config file for client changes.
@@ -104,18 +106,21 @@ fn serve_mcp_socket(
             )
         })?
     };
-    let core = Arc::new(
-        flynnos_mcp::Core::new(
-            Arc::clone(&rt.tron),
-            flynnos_mcp::Config {
-                read_only: false,
-                default_actor: None,
-                time_zone: rt.config.time_zone.clone(),
-            },
-        )
-        .with_logs(Arc::clone(&rt.logs))
-        .with_system(system, true),
-    );
+    let core = flynnos_mcp::Core::new(
+        Arc::clone(&rt.tron),
+        flynnos_mcp::Config {
+            read_only: false,
+            default_actor: None,
+            time_zone: rt.config.time_zone.clone(),
+        },
+    )
+    .with_logs(Arc::clone(&rt.logs))
+    .with_system(system, true);
+    let core = Arc::new(match &rt.devices {
+        Some(h) => core.with_devices(Arc::clone(h)),
+        None => core,
+    });
+
     logging::info(
         "mcp socket up",
         &[("socket", &hub::socket_path(&ledger).display().to_string())],
@@ -183,18 +188,21 @@ fn serve_remote(
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind(cfg.listen))
         .map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
-    let core = Arc::new(
-        flynnos_mcp::Core::new(
-            Arc::clone(&rt.tron),
-            flynnos_mcp::Config {
-                read_only: false,
-                default_actor: None,
-                time_zone: rt.config.time_zone.clone(),
-            },
-        )
-        .with_logs(Arc::clone(&rt.logs))
-        .with_system(system, true),
-    );
+    let core = flynnos_mcp::Core::new(
+        Arc::clone(&rt.tron),
+        flynnos_mcp::Config {
+            read_only: false,
+            default_actor: None,
+            time_zone: rt.config.time_zone.clone(),
+        },
+    )
+    .with_logs(Arc::clone(&rt.logs))
+    .with_system(system, true);
+    let core = Arc::new(match &rt.devices {
+        Some(h) => core.with_devices(Arc::clone(h)),
+        None => core,
+    });
+
     let state = Arc::new(remote::Remote::new(
         engine,
         dir,
@@ -419,12 +427,14 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     // by default, with today's date in the home zone (F-013).
     let zone = ctx.config.time_zone.clone();
     let plugins = flynnos_tickets::default_plugins(Arc::new(move |ms| zone.date(ms)))?;
+    let devices = crate::devices::build(&ctx.config, data)?;
     let tron = Tron::boot(
         opened.store,
         plugins,
         TronConfig {
             owner_verifier: None,
             exporter: Some(Arc::new(DirExporter(data.clone()))),
+            devices: devices.clone(),
         },
         Arc::new(SystemClock),
         Arc::new(OsRng),
@@ -448,6 +458,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         dirs: ctx.dirs.clone(),
         logs,
         config_file: ctx.config_file.clone(),
+        devices,
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);

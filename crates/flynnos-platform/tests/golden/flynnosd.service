@@ -16,6 +16,9 @@ RestartSec=2s
 TimeoutStartSec=infinity
 TimeoutStopSec=30s
 UMask=0077
+# A private /run/flynnos for ssh connection sockets (devices.md: device access).
+RuntimeDirectory=flynnos
+RuntimeDirectoryMode=0700
 
 # Hardening: the service can write its data dir and nothing else.
 NoNewPrivileges=yes
@@ -39,8 +42,9 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
-# Loopback only for now (health endpoint). Widen this when the phone/MCP
-# listener arrives and is meant to be reached from the LAN.
+# Loopback, plus the managed devices' addresses (written from the config at
+# install). Widen this when the phone/MCP listener arrives and is meant to
+# be reached from the LAN.
 IPAddressDeny=any
 IPAddressAllow=localhost
 

@@ -229,6 +229,7 @@ where
         TronConfig {
             owner_verifier: Some(Arc::new(TestVerifier)),
             exporter: None,
+            devices: None,
         },
         Arc::new(ManualClock::new(1_000)),
         Arc::new(CounterRng::default()),

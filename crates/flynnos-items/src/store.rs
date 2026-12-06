@@ -23,7 +23,8 @@
 
 use crate::canon::{hex, sha256_hex};
 use crate::model::{
-    Actor, CLAIM_BASE, COMMENT_BASE, Event, ItemsProjection, Meta, Payload, View, kinds,
+    Actor, CLAIM_BASE, COMMENT_BASE, DEVICE_BASE, DeviceActionRec, Event, ItemsProjection, Meta,
+    Payload, View, kinds,
 };
 use crate::plan::{self, Conflict, Planned, Presented, Refused, Replanned};
 use crate::rec::{WriteRec, events_for};
@@ -571,6 +572,19 @@ where
         journal: Value,
     ) -> Result<Committed, Failure> {
         self.s.journal_only(actor, stamp, journal)
+    }
+
+    /// Append one device-action record (docs/design/devices.md §5.2) with the
+    /// engine's journal note, as one DISC batch. Returns its number (`DA-n`)
+    /// with the commit.
+    pub fn device_action(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        rec: DeviceActionRec,
+        journal: impl FnOnce(u64) -> Value,
+    ) -> Result<(u64, Committed), Failure> {
+        self.s.device_action(actor, stamp, rec, journal)
     }
 
     /// The shared engine's commit: under the store lock, run `check` against
@@ -1344,6 +1358,36 @@ where
         let mut g = self.lock();
         let now = self.clock.now_ms();
         self.write_streams(&mut g, actor, stamp, now, vec![], journal)
+    }
+
+    /// Append one device-action record and the journal note (see
+    /// [`ItemWriter::device_action`]). `journal` gets the record's number.
+    pub fn device_action(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        rec: DeviceActionRec,
+        journal: impl FnOnce(u64) -> Value,
+    ) -> Result<(u64, Committed), Failure> {
+        let mut g = self.lock();
+        let now = self.clock.now_ms();
+        let no = g.view.next_da;
+        let blob = journal(no);
+        let c = self.write_streams(
+            &mut g,
+            actor,
+            stamp,
+            now,
+            vec![(
+                DEVICE_BASE + no,
+                Event::DeviceAction {
+                    no,
+                    rec: Box::new(rec),
+                },
+            )],
+            blob,
+        )?;
+        Ok((no, c))
     }
 
     /// The shared engine's commit: under the store lock, run `check` against

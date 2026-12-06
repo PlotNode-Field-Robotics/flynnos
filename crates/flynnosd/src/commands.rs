@@ -109,6 +109,8 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
         Command::Export { file } => export(&context(cli)?, file),
         Command::Import { file, sha256 } => import(&context(cli)?, file, sha256.as_deref()),
         Command::Grants(g) => crate::grants::run(&context(cli)?, g),
+        Command::Secrets(s) => crate::secrets::run(&context(cli)?, s),
+        Command::Ca(c) => crate::secrets::run_ca(&context(cli)?, c),
     }
 }
 
@@ -149,6 +151,7 @@ fn install(ctx: &Ctx, user: Option<&str>, start: bool) -> Result<u8, String> {
         data_dir: ctx.dirs.data.clone(),
         log_dir: ctx.dirs.log.clone(),
         user: user.unwrap_or(DEFAULT_SERVICE_USER).to_string(),
+        allow_addresses: crate::devices::allowed_addresses(&ctx.config),
     };
     let msg = service::install(&spec, start).map_err(|e| e.to_string())?;
     println!("{msg}");

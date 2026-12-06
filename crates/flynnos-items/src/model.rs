@@ -30,7 +30,12 @@ pub mod kinds {
     pub const JOURNAL: u16 = 28;
     pub const TAGGED: u16 = 29;
     pub const KIND_CHANGED: u16 = 30;
-    pub const ALL: [u16; 15] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30];
+    /// A device action (docs/design/devices.md §5.2): the intent to run an op
+    /// on a device, or what came of it.
+    pub const DEVICE_ACTION: u16 = 31;
+    pub const ALL: [u16; 16] = [
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    ];
 
     /// The payload version events of `kind` are written at now. `Created`
     /// is at 2 (it carries its id prefix); the link records are at 2 (they
@@ -104,6 +109,8 @@ fn is_false(b: &bool) -> bool {
 pub const CLAIM_BASE: u64 = 1 << 60;
 pub const COMMENT_BASE: u64 = 2 << 60;
 pub const JOURNAL_BASE: u64 = 3 << 60;
+/// The device-action records (`DA-n`), one stream each.
+pub const DEVICE_BASE: u64 = 4 << 60;
 
 /// Who wrote. Self-asserted for now (from config or transport).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -216,6 +223,64 @@ pub enum Event {
         first_seq: u64,
         count: u32,
     },
+    /// A device action: written before an op runs on a device (`intent`) and
+    /// after (`outcome`). The ledger is the log of everything done to a
+    /// device (devices.md §5.2).
+    DeviceAction {
+        no: u64,
+        rec: Box<DeviceActionRec>,
+    },
+}
+
+/// What a device-action record says. Secrets are never in it: an R3 op
+/// records only `args_hash`, and plugins' text passes the masker before it
+/// gets here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeviceActionRec {
+    /// `intent` (before the op runs) or `outcome` (after).
+    pub phase: String,
+    pub device: String,
+    pub action: String,
+    pub version: u32,
+    /// `R0` ... `R3`, `SH`, `EG4`.
+    pub risk: String,
+    /// The plan the op came from (`pl-4`).
+    pub plan: String,
+    /// The arguments as sent; absent for R3 ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+    /// SHA-256 of the canonical arguments.
+    pub args_hash: String,
+    pub why: String,
+    /// The device hold this run held, and its fence (never repeats, even
+    /// across a restart).
+    pub hold: String,
+    pub fence: u64,
+    /// For an `outcome`: the number of its `intent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// The refusal or failure code, when `ok` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// The state before a write, for undo (left out when large: then
+    /// `snapshot_hash` says it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_hash: Option<String>,
+}
+
+/// A device action as the read model keeps it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceActionState {
+    pub no: u64,
+    pub seq: u64,
+    pub meta: Meta,
+    pub rec: DeviceActionRec,
 }
 
 impl Event {
@@ -237,6 +302,7 @@ impl Event {
             Event::ClaimReleased { .. } => CLAIM_RELEASED,
             Event::Commented { .. } => COMMENTED,
             Event::Journal { .. } => JOURNAL,
+            Event::DeviceAction { .. } => DEVICE_ACTION,
         }
     }
 
@@ -304,6 +370,7 @@ impl Event {
             Event::ClaimReleased { .. } => "release",
             Event::Commented { .. } => "comment",
             Event::Journal { .. } => "journal",
+            Event::DeviceAction { .. } => "device",
         }
     }
 }
@@ -411,6 +478,9 @@ pub struct View {
     /// item id -> current generation (rises on every acquire)
     pub item_gen: BTreeMap<u64, u32>,
     pub journal: BTreeMap<u64, JournalRec>,
+    /// Device actions by number (`DA-n`).
+    pub device_actions: BTreeMap<u64, DeviceActionState>,
+    pub next_da: u64,
     /// prefix code -> the next number to hand out (never lowered)
     pub next_num: BTreeMap<u64, u64>,
     pub next_claim: u64,
@@ -593,6 +663,7 @@ impl Projection for ItemsProjection {
             next_claim: 1,
             next_comment: 1,
             next_jn: 1,
+            next_da: 1,
             ..View::default()
         }
     }
@@ -995,6 +1066,18 @@ impl Projection for ItemsProjection {
                 );
                 v.next_jn = v.next_jn.max(no + 1);
             }
+            Event::DeviceAction { no, rec } => {
+                v.device_actions.insert(
+                    *no,
+                    DeviceActionState {
+                        no: *no,
+                        seq: e.seq,
+                        meta: m,
+                        rec: (**rec).clone(),
+                    },
+                );
+                v.next_da = v.next_da.max(no + 1);
+            }
         }
     }
 }
@@ -1114,5 +1197,56 @@ mod tests {
             .name(),
             "tag"
         );
+    }
+
+    #[test]
+    fn a_device_action_is_its_own_record_kind_and_the_view_folds_it() {
+        let rec = DeviceActionRec {
+            phase: "intent".into(),
+            device: "lab".into(),
+            action: "fake.config.set".into(),
+            version: 1,
+            risk: "R1".into(),
+            plan: "pl-1".into(),
+            args: None,
+            args_hash: "00".repeat(32),
+            why: "test".into(),
+            hold: "dh-lab-3".into(),
+            fence: 3,
+            intent: None,
+            ok: None,
+            code: None,
+            summary: None,
+            snapshot: None,
+            snapshot_hash: None,
+        };
+        let ev = Event::DeviceAction {
+            no: 1,
+            rec: Box::new(rec),
+        };
+        assert_eq!(ev.kind_no(), kinds::DEVICE_ACTION);
+        assert!(kinds::ALL.contains(&kinds::DEVICE_ACTION));
+        assert_eq!(ev.name(), "device");
+        let p = Payload {
+            m: Meta {
+                rc: 1,
+                t: 5,
+                agent: "a".into(),
+                session: "s".into(),
+            },
+            ev,
+        };
+        // encode, decode, fold
+        let back: Payload = serde_json::from_slice(&p.encode()).unwrap();
+        assert_eq!(back, p);
+        let mut v = ItemsProjection::empty();
+        let mut e = entry(1, DEVICE_BASE + 1, json!(null));
+        e.kind = kinds::DEVICE_ACTION;
+        e.sv = 1;
+        e.payload = p.encode();
+        ItemsProjection::apply(&mut v, &e);
+        assert_eq!(v.device_actions[&1].rec.fence, 3);
+        assert_eq!(v.next_da, 2);
+        assert!(v.bad.is_empty());
     }
 }

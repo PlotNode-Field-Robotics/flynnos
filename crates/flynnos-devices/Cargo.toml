@@ -1,0 +1,15 @@
+[package]
+name = "flynnos-devices"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The FlynnOS device hub (docs/design/devices.md): a registry of devices from [[device]] TOML (F-017), the plugin trait (two doors, typed ops, risk classes), per-op scope checks and a fake device for tests. No network code lives here."
+license.workspace = true
+
+[dependencies]
+# The control-socket name is a hash of device and principal (std only).
+disc-sha256 = { path = "../disc-sha256" }
+serde_json = "1"
+# Config parser, as in flynnosd: a generic table, no derive macros.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
