@@ -16,8 +16,9 @@ commands:
   list               every registered thing and its page path
   seed               write a stub page for every thing that has none
   --stamp KEY        after editing the page for KEY (`kind/id`, or a unique id),
-                     rewrite its spec_hash. [--allow-same-text] skips the check that
-                     the text differs from --base.";
+                     rewrite its spec_hash. Refuses a stub and text equal to --base's;
+                     [--text-unchanged \"reason\"] records a one-time exception in the
+                     page (`pr` prints it for the reviewer).";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,20 +46,24 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     match cmd {
         "pr" => {
             let b = read_base(&root, &base)?;
-            let (problems, looked) = check_pr(&root, &items, &b);
-            let mode = if b.is_empty() {
-                " (no pages on base yet: existence and hashes only)"
-            } else {
+            let r = check_pr(&root, &items, &b);
+            let mode = if b.initialized {
                 ""
+            } else {
+                " (GEM not on base yet: existence and hashes only)"
             };
             println!(
-                "gem-check pr: {looked} of {} things added or changed since {base}{mode}",
+                "gem-check pr: {} of {} things added or changed since {base}{mode}",
+                r.touched,
                 items.len()
             );
-            for p in &problems {
+            for n in &r.notes {
+                println!("  NOTE {n}");
+            }
+            for p in &r.problems {
                 println!("  FAIL {}: {}", p.key, p.text);
             }
-            Ok(if problems.is_empty() {
+            Ok(if r.problems.is_empty() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -111,7 +116,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 &root,
                 it,
                 basepage.as_deref(),
-                args.iter().any(|a| a == "--allow-same-text"),
+                opt(args, "--text-unchanged").as_deref(),
             )?;
             println!("stamped {rel}");
             Ok(ExitCode::SUCCESS)

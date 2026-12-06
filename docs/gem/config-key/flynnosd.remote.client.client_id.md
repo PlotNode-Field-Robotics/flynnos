@@ -2,7 +2,7 @@
 id: flynnosd.remote.client[].client_id
 kind: config-key
 summary: flynnosd config key `remote.client[].client_id`
-spec_hash: fee4f94272c42c4b
+spec_hash: eef3c9be351634a0
 ---
 
 # flynnosd.remote.client[].client_id

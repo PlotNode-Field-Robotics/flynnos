@@ -2,7 +2,7 @@
 id: flynnos.connectors.arcade.identity
 kind: config-key
 summary: flynnos config key `connectors.arcade.identity`
-spec_hash: de3a3ee14c40944c
+spec_hash: ea445b3dc1a51f82
 ---
 
 # flynnos.connectors.arcade.identity

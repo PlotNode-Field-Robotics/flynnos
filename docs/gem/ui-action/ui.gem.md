@@ -2,7 +2,7 @@
 id: ui.gem
 kind: ui-action
 summary: GEM page for what is focused (action ui.gem)
-spec_hash: b66d0d66dc80be14
+spec_hash: a42a931c5ace253f
 ---
 
 # ui.gem

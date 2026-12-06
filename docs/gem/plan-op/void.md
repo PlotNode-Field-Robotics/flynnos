@@ -2,7 +2,7 @@
 id: void
 kind: plan-op
 summary: plan/apply op `void`
-spec_hash: 0427a101cbf55dbe
+spec_hash: 445463d45553c01c
 ---
 
 # void

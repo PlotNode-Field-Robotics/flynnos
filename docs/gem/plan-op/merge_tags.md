@@ -2,7 +2,7 @@
 id: merge_tags
 kind: plan-op
 summary: plan/apply op `merge_tags` (tickets plugin)
-spec_hash: 6700897fca218994
+spec_hash: eb40891d88ab080d
 ---
 
 # merge_tags

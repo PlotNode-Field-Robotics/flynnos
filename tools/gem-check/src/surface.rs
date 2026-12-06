@@ -74,7 +74,8 @@ pub fn slug(id: &str) -> String {
 }
 
 /// Every registered thing, sorted by key. Panics on a clash of two items on
-/// one page path (an id scheme bug, found the first time it runs).
+/// one page path, compared case-insensitively (an id scheme bug, found the
+/// first time it runs; macOS and Windows file systems fold case).
 pub fn collect() -> Vec<Item> {
     let mut v = Vec::new();
     mcp_tools(&mut v);
@@ -86,11 +87,12 @@ pub fn collect() -> Vec<Item> {
     ui(&mut v);
     config(&mut v);
     v.sort_by_key(Item::key);
-    for w in v.windows(2) {
+    let mut seen = std::collections::BTreeSet::new();
+    for i in &v {
         assert!(
-            w[0].path() != w[1].path(),
-            "two items on one page path: {}",
-            w[0].path()
+            seen.insert(i.path().to_lowercase()),
+            "two items on one page path (ignoring case): {}",
+            i.path()
         );
     }
     v
@@ -115,19 +117,21 @@ fn mcp_tools(v: &mut Vec<Item>) {
 }
 
 fn plan_ops(v: &mut Vec<Item>) {
-    for op in flynnos_items::plan::OPS {
-        // The core ops have no per-op machine-readable spec yet: the name is it.
+    for (op, version) in flynnos_items::plan::OPS {
         v.push(Item::new(
             "plan-op",
             *op,
             format!("plan/apply op `{op}`"),
-            format!("core op {op}"),
+            format!("core op {op} spec_version={version}"),
         ));
     }
     for op in flynnos_tickets::ops::specs() {
+        let roles: Vec<String> = op.roles.iter().map(|r| format!("{r:?}")).collect();
         let spec = format!(
-            "plugin op {} kinds={:?} roles={:?}",
-            op.op, op.kinds, op.roles
+            "plugin op {} kinds={} roles={}",
+            op.op,
+            op.kinds.join(","),
+            roles.join(",")
         );
         v.push(Item::new(
             "plan-op",
@@ -139,28 +143,50 @@ fn plan_ops(v: &mut Vec<Item>) {
 }
 
 fn registries(v: &mut Vec<Item>, schema: &dyn Schema) {
-    let mut names = vec![
-        flynnos_mcp::core::SYSTEM_REGISTRY.to_string(),
-        flynnos_mcp::logs::REGISTRY.to_string(),
-    ];
-    names.extend(schema.registries());
-    for n in names {
+    let plugin_names: Vec<&str> = flynnos_tickets::REGISTRIES
+        .iter()
+        .map(|(n, _)| *n)
+        .collect();
+    assert_eq!(
+        schema.registries(),
+        plugin_names,
+        "the tickets REGISTRIES list differs from Schema::registries"
+    );
+    let all = flynnos_mcp::core::REGISTRIES
+        .iter()
+        .chain(flynnos_tickets::REGISTRIES);
+    for (n, version) in all {
         v.push(Item::new(
             "registry",
-            n.clone(),
+            *n,
             format!("`get` registry {n}"),
-            format!("registry {n}"),
+            format!("registry {n} spec_version={version}"),
         ));
     }
 }
 
 fn kinds(v: &mut Vec<Item>, schema: &dyn Schema) {
     for k in schema.kinds() {
+        let mut spec = format!(
+            "kind={} prefix={} parents={}",
+            k.name,
+            k.prefix,
+            k.parent_kinds.join(",")
+        );
+        for f in &k.fields {
+            spec += &format!(
+                "\nfield {} {} required={} {}",
+                f.name,
+                flynnos_items::schema::type_name(&f.ty),
+                f.required,
+                f.description
+            );
+        }
         v.push(Item::new(
             "item-kind",
             k.name.clone(),
             format!("item kind `{}`", k.name),
-            format!("{k:?}"),
+            spec,
         ));
     }
     for k in flynnos_tickets::kinds::KINDS {
@@ -178,56 +204,66 @@ fn kinds(v: &mut Vec<Item>, schema: &dyn Schema) {
             "link-type",
             l.name.clone(),
             format!("link type `{}`", l.name),
-            format!("{l:?}"),
+            format!(
+                "name={} acyclic={} description={}",
+                l.name, l.acyclic, l.description
+            ),
         ));
     }
 }
 
 fn cli(v: &mut Vec<Item>) {
-    for (name, synopsis) in flynnosd::cli::COMMANDS {
+    for (name, synopsis, help) in flynnosd::cli::COMMANDS {
         v.push(Item::new(
             "cli",
             format!("flynnosd {name}"),
             format!("flynnosd {synopsis}"),
-            format!("flynnosd command {synopsis}"),
+            format!("flynnosd command: {synopsis} | {help}"),
         ));
     }
-    for f in flynnosd::cli::FLAGS {
+    for (f, what) in flynnosd::cli::FLAGS {
         v.push(Item::new(
             "cli",
             format!("flynnosd {f}"),
             format!("flynnosd flag {f}"),
-            format!("flynnosd flag {f}"),
+            format!("flynnosd flag {f} {what}"),
         ));
     }
-    for (f, value) in flynnos_mcp::cli::FLAGS {
+    for (f, value, help) in flynnos_mcp::cli::FLAGS {
         v.push(Item::new(
             "cli",
             format!("flynnos-mcp {f}"),
             format!("flynnos-mcp flag {f} {value}"),
-            format!("flynnos-mcp flag {f} {value}"),
+            format!("flynnos-mcp flag {f} {value} | {help}"),
         ));
     }
 }
 
 fn ui(v: &mut Vec<Item>) {
     let mut m = Model::new();
+    let mut lenses: Vec<String> = Vec::new();
     for l in portal_live::registry_lenses() {
         let id = l.id();
+        lenses.push(id.to_string());
         m.install(l).unwrap_or_else(|e| panic!("lens {id}: {e}"));
-        v.push(Item::new(
-            "ui-lens",
-            id,
-            format!("UI lens `{id}`"),
-            format!("lens {id}"),
-        ));
     }
     for a in m.registry().iter() {
+        let keys: Vec<String> = a.keys.iter().map(ToString::to_string).collect();
+        let over: Vec<String> = a.overrides.iter().map(ToString::to_string).collect();
+        let spec = format!(
+            "action {} title={} scope={} keys={} overrides={} gem={}",
+            a.id,
+            a.title,
+            a.scope,
+            keys.join(","),
+            over.join(","),
+            a.gem
+        );
         v.push(Item::new(
             "ui-action",
             a.id.as_str(),
             format!("{} (action {})", a.title, a.id),
-            format!("{a:?}"),
+            spec,
         ));
     }
     for s in m.screens() {
@@ -235,27 +271,50 @@ fn ui(v: &mut Vec<Item>) {
             "ui-screen",
             s.id.clone(),
             format!("{} (screen {})", s.title, s.id),
-            format!("{s:?}"),
+            format!("screen {} title={} lens={}", s.id, s.title, s.lens),
+        ));
+    }
+    // a lens: its id with the ids of everything it registers
+    lenses.sort();
+    for id in lenses {
+        let mut parts: Vec<String> = m
+            .registry()
+            .iter()
+            .filter(|a| a.id.owner() == id)
+            .map(|a| format!("action:{}", a.id))
+            .collect();
+        parts.extend(
+            m.screens()
+                .iter()
+                .filter(|s| s.lens == id)
+                .map(|s| format!("screen:{}", s.id)),
+        );
+        parts.sort();
+        v.push(Item::new(
+            "ui-lens",
+            id.clone(),
+            format!("UI lens `{id}`"),
+            format!("lens {id} registers {}", parts.join(",")),
         ));
     }
 }
 
 fn config(v: &mut Vec<Item>) {
-    let mut add = |file: &str, key: String| {
+    let mut add = |file: &str, key: String, what: &str| {
         v.push(Item::new(
             "config-key",
             format!("{file}.{key}"),
             format!("{file} config key `{key}`"),
-            format!("config {file} {key}"),
+            format!("config {file} {key}: {what}"),
         ));
     };
-    for k in flynnosd::config::KEYS {
-        add("flynnosd", (*k).to_string());
+    for (k, what) in flynnosd::config::KEYS {
+        add("flynnosd", (*k).to_string(), what);
     }
-    for k in portal_live::config::CONNECTOR_KEYS {
-        add("flynnos", format!("connectors.arcade.{k}"));
+    for (k, what) in portal_live::config::CONNECTOR_KEYS {
+        add("flynnos", format!("connectors.arcade.{k}"), what);
     }
-    for k in portal_live::config::TERMINAL_KEYS {
-        add("flynnos", format!("portal.terminal.{k}"));
+    for (k, what) in portal_live::config::TERMINAL_KEYS {
+        add("flynnos", format!("portal.terminal.{k}"), what);
     }
 }

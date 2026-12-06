@@ -2,7 +2,7 @@
 id: close
 kind: plan-op
 summary: plan/apply op `close`
-spec_hash: 2e412925f38ebd99
+spec_hash: d738276009d112b3
 ---
 
 # close

@@ -2,7 +2,7 @@
 id: flynnos.connectors.arcade.transport
 kind: config-key
 summary: flynnos config key `connectors.arcade.transport`
-spec_hash: 028ffeb750ce384b
+spec_hash: f84eb5ad7719dcbd
 ---
 
 # flynnos.connectors.arcade.transport

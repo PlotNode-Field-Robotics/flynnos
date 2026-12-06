@@ -2,7 +2,7 @@
 id: category
 kind: item-kind
 summary: item kind `category`
-spec_hash: 1780d260ca54a94e
+spec_hash: 0d8465f88bd871e8
 ---
 
 # category

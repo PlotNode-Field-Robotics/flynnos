@@ -2,7 +2,7 @@
 id: flynnosd.remote.client[].enabled
 kind: config-key
 summary: flynnosd config key `remote.client[].enabled`
-spec_hash: 3317a47dec6687a7
+spec_hash: 42eec473dbe2f0d4
 ---
 
 # flynnosd.remote.client[].enabled

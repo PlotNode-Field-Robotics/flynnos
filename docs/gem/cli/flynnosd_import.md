@@ -2,7 +2,7 @@
 id: flynnosd import
 kind: cli
 summary: flynnosd import FILE [--sha256 HEX]
-spec_hash: 51a0e2f12821a467
+spec_hash: f4a5267529b6c3fc
 ---
 
 # flynnosd import

@@ -2,7 +2,7 @@
 id: flynnosd grants pending
 kind: cli
 summary: flynnosd grants pending
-spec_hash: 9aa374d7d8905a06
+spec_hash: bd7355adf554a1c4
 ---
 
 # flynnosd grants pending

@@ -2,7 +2,7 @@
 id: system
 kind: ui-lens
 summary: UI lens `system`
-spec_hash: 985d2a50b6bc6a56
+spec_hash: 7c0fe2ac1b25ff9d
 ---
 
 # system

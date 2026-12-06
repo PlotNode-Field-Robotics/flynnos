@@ -2,7 +2,7 @@
 id: chore
 kind: item-kind
 summary: item kind `chore`
-spec_hash: 7fa64292b4f21974
+spec_hash: 93a94549243962d6
 ---
 
 # chore

@@ -2,7 +2,7 @@
 id: system.arcade
 kind: ui-screen
 summary: System · ARCADE (screen system.arcade)
-spec_hash: 4f1fa613453c9262
+spec_hash: d0a507d010c9d893
 ---
 
 # system.arcade

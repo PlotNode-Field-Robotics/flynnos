@@ -2,7 +2,7 @@
 id: epic
 kind: item-kind
 summary: item kind `epic`
-spec_hash: c137049748d69c9f
+spec_hash: 617fa2612758e2b3
 ---
 
 # epic

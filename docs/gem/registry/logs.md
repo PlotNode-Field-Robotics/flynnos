@@ -2,7 +2,7 @@
 id: @logs
 kind: registry
 summary: `get` registry @logs
-spec_hash: e17073be21f0ab1f
+spec_hash: 50700048a191fcea
 ---
 
 # @logs

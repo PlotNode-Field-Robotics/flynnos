@@ -2,7 +2,7 @@
 id: ui.text.bigger
 kind: ui-action
 summary: Bigger text (action ui.text.bigger)
-spec_hash: 3cfa773f67669711
+spec_hash: 575c6eba08186c2a
 ---
 
 # ui.text.bigger

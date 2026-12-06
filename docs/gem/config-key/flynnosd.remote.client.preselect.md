@@ -2,7 +2,7 @@
 id: flynnosd.remote.client[].preselect
 kind: config-key
 summary: flynnosd config key `remote.client[].preselect`
-spec_hash: b758f1705be16fd2
+spec_hash: 08139ce910bfce3f
 ---
 
 # flynnosd.remote.client[].preselect

@@ -21,6 +21,7 @@ pub mod claude;
 pub mod client;
 pub mod config;
 pub mod fixtures;
+pub mod gem;
 pub mod logs;
 pub mod state;
 pub mod system;
@@ -37,7 +38,5 @@ pub use worker::{Live, UiEvent};
 /// The lenses the main view installs, over an unconnected state: for tools
 /// that list what the lenses register (GEM, `gem-check`). Not for the shells.
 pub fn registry_lenses() -> Vec<Box<dyn flynnos_ui_core::Lens>> {
-    vec![Box::new(system::SystemLens {
-        shared: std::sync::Arc::new(Shared::new(Link::Connecting)),
-    })]
+    gem::lenses_over(std::sync::Arc::new(Shared::new(Link::Connecting)))
 }

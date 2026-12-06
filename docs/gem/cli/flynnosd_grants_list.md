@@ -2,7 +2,7 @@
 id: flynnosd grants list
 kind: cli
 summary: flynnosd grants list
-spec_hash: 8abee2ed05de5a90
+spec_hash: 5401d95b6e1b02ff
 ---
 
 # flynnosd grants list

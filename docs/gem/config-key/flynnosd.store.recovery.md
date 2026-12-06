@@ -2,7 +2,7 @@
 id: flynnosd.store.recovery
 kind: config-key
 summary: flynnosd config key `store.recovery`
-spec_hash: aeec18c48b16e107
+spec_hash: c34c08194124bcbb
 ---
 
 # flynnosd.store.recovery

@@ -2,7 +2,7 @@
 id: decision
 kind: item-kind
 summary: item kind `decision`
-spec_hash: 264a0b09ab7bae72
+spec_hash: b8de64d22fe5f5ca
 ---
 
 # decision

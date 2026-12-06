@@ -2,7 +2,7 @@
 id: build
 kind: item-kind
 summary: item kind `build`
-spec_hash: 3005b819a93bb609
+spec_hash: 32b0c1d99152bb76
 ---
 
 # build

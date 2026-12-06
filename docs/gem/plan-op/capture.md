@@ -2,7 +2,7 @@
 id: capture
 kind: plan-op
 summary: plan/apply op `capture`
-spec_hash: 93fcde7a4cbd45cb
+spec_hash: d2ac1d55271c14cc
 ---
 
 # capture

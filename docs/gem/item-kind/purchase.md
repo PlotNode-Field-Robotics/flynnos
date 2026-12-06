@@ -2,7 +2,7 @@
 id: purchase
 kind: item-kind
 summary: item kind `purchase`
-spec_hash: 2cea80849342fb31
+spec_hash: db5ce2defac1bba3
 ---
 
 # purchase

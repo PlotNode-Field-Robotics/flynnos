@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod computed;
+pub mod gem;
 pub mod kinds;
 pub mod ops;
 pub mod rules;
@@ -30,6 +31,8 @@ use kinds::{CATEGORY_KIND, CATEGORY_PREFIX, Group, IDEA, UNSORTED};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+pub use gem::REGISTRIES;
 
 /// The tickets model as the item store sees it.
 pub struct TicketSchema {
@@ -385,7 +388,7 @@ impl Schema for TicketSchema {
         kind != CATEGORY_KIND
     }
     fn registries(&self) -> Vec<String> {
-        vec!["@kinds".into(), "@categories".into(), "@tags".into()]
+        REGISTRIES.iter().map(|(n, _)| (*n).to_string()).collect()
     }
     fn registry(&self, view: &View, _now: i64, name: &str) -> Option<Value> {
         match name {

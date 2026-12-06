@@ -2,7 +2,7 @@
 id: flynnosd.log.level
 kind: config-key
 summary: flynnosd config key `log.level`
-spec_hash: 3c02267c418194e8
+spec_hash: 3233d8d0e84045d5
 ---
 
 # flynnosd.log.level

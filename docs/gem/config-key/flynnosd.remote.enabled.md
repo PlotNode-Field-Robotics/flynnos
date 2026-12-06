@@ -2,7 +2,7 @@
 id: flynnosd.remote.enabled
 kind: config-key
 summary: flynnosd config key `remote.enabled`
-spec_hash: 4c4b6c81e6e9dca8
+spec_hash: 2216b33bd36f030e
 ---
 
 # flynnosd.remote.enabled

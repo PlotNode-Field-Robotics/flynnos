@@ -2,7 +2,7 @@
 id: flynnosd --log-dir
 kind: cli
 summary: flynnosd flag --log-dir
-spec_hash: b2673fad02ec11a7
+spec_hash: 7bffe77d0e801f25
 ---
 
 # flynnosd --log-dir

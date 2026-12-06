@@ -2,7 +2,7 @@
 id: ui.claude.full
 kind: ui-action
 summary: Claude · Live full screen (action ui.claude.full)
-spec_hash: afcbbdfc8741d1e6
+spec_hash: 28b0d51ff72ac01c
 ---
 
 # ui.claude.full

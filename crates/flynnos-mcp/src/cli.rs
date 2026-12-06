@@ -40,21 +40,7 @@ pub enum Parsed {
 /// One-line usage, printed for `--help`.
 pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS]";
 
-/// Every flag of the binary and its value, for GEM (`gem-check`). A test keeps
-/// it in step with [`parse_args`] and [`USAGE`].
-pub const FLAGS: &[(&str, &str)] = &[
-    ("--data", "FILE"),
-    ("--http", "ADDR"),
-    ("--agent", "NAME"),
-    ("--session", "LABEL"),
-    ("--read-only", "true|false"),
-    ("--http-token-env", "VAR"),
-    ("--allowed-host", "HOST"),
-    ("--allowed-origin", "ORIGIN"),
-    ("--time-zone", "IANA_NAME"),
-    ("--hub", ""),
-    ("--hub-idle", "SECS"),
-];
+pub use crate::gem::FLAGS;
 
 /// The environment values that seed the options (`FLYNNOS_AGENT`,
 /// `FLYNNOS_SESSION`, `FLYNNOS_READ_ONLY`, `FLYNNOS_TIME_ZONE`).
@@ -352,7 +338,7 @@ mod tests {
 
     #[test]
     fn flags_list_matches_usage_and_parser() {
-        for (flag, _) in FLAGS {
+        for (flag, _, _) in FLAGS {
             assert!(USAGE.contains(flag), "{flag} missing from USAGE");
             let e = parse_args(vec![(*flag).to_string()], EnvSeed::default()).err();
             assert!(

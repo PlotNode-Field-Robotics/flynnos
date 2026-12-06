@@ -2,7 +2,7 @@
 id: flynnosd.remote.listen
 kind: config-key
 summary: flynnosd config key `remote.listen`
-spec_hash: b085ff04a14a6bae
+spec_hash: d7f9e4a618a5ad8a
 ---
 
 # flynnosd.remote.listen

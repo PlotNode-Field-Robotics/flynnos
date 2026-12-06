@@ -2,7 +2,7 @@
 id: @system
 kind: registry
 summary: `get` registry @system
-spec_hash: 0ab46d62a5ebbc6d
+spec_hash: 4c966c7c0d66e93d
 ---
 
 # @system

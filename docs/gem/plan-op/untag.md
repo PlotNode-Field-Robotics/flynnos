@@ -2,7 +2,7 @@
 id: untag
 kind: plan-op
 summary: plan/apply op `untag`
-spec_hash: 5068b2db98880609
+spec_hash: b3ec11625a6be478
 ---
 
 # untag

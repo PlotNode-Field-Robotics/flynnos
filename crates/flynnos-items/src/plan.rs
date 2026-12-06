@@ -475,13 +475,8 @@ struct Parser<'a> {
     problems: Vec<Problem>,
 }
 
+pub use crate::gem::OPS;
 const OP_NAMES: &str = "create, capture, update, move, link, unlink, close, reopen, void, tag, untag, ask, answer, for_each";
-/// The core plan/apply op types, for GEM (`gem-check`). `OP_NAMES` is the same
-/// list as the text of the "one of" fix; a test keeps the two equal.
-pub const OPS: &[&str] = &[
-    "create", "capture", "update", "move", "link", "unlink", "close", "reopen", "void", "tag",
-    "untag", "ask", "answer", "for_each",
-];
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [
     "update", "move", "unlink", "close", "reopen", "void", "tag", "untag",
@@ -4440,8 +4435,21 @@ fn plan_inner(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn ops_list_matches_the_fix_text() {
-        assert_eq!(super::OPS.join(", "), super::OP_NAMES);
+    fn ops_list_matches_the_fix_text_and_the_parser() {
+        let names: Vec<&str> = super::OPS.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names.join(", "), super::OP_NAMES);
+        let s = TestSchema::default();
+        for n in names {
+            let e = parse_ops(&s, &json!([{ "op": n }]))
+                .err()
+                .unwrap_or_default();
+            assert!(
+                !e.iter().any(|p| p.message.contains("unknown op")),
+                "{n} is not an op the parser knows"
+            );
+        }
+        let e = parse_ops(&s, &json!([{ "op": "no_such_op" }])).unwrap_err();
+        assert!(e.iter().any(|p| p.message.contains("unknown op")));
     }
 
     use super::*;

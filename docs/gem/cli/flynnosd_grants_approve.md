@@ -2,7 +2,7 @@
 id: flynnosd grants approve
 kind: cli
 summary: flynnosd grants approve ID [--scopes S] [--label NAME]
-spec_hash: 8f02a10f68231464
+spec_hash: 39993f4b7892ef06
 ---
 
 # flynnosd grants approve

@@ -18,19 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// The keys of `[connectors.arcade]` (also what GEM documents; the parser
-/// refuses any other).
-pub const CONNECTOR_KEYS: &[&str] = &[
-    "transport",
-    "host",
-    "identity",
-    "ssh_args",
-    "program",
-    "args",
-];
-
-/// The keys of `[portal.terminal]`.
-pub const TERMINAL_KEYS: &[&str] = &["host"];
+pub use crate::gem::{CONNECTOR_KEYS, TERMINAL_KEYS};
 
 /// How the MCP child process is started.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,11 +106,15 @@ fn table<'a>(v: &'a toml::Value, name: &str) -> Result<&'a toml::Table, String> 
         .ok_or_else(|| format!("flynnos.toml: [{name}] must be a table"))
 }
 
-fn keys(t: &toml::Table, allowed: &[&str], name: &str) -> Result<(), String> {
-    match t.keys().find(|k| !allowed.contains(&k.as_str())) {
+fn keys(t: &toml::Table, allowed: &[(&str, &str)], name: &str) -> Result<(), String> {
+    match t.keys().find(|k| !allowed.iter().any(|(a, _)| a == k)) {
         Some(k) => Err(format!(
             "flynnos.toml: unknown key `{k}` in [{name}] (known: {})",
-            allowed.join(", ")
+            allowed
+                .iter()
+                .map(|(a, _)| *a)
+                .collect::<Vec<_>>()
+                .join(", ")
         )),
         None => Ok(()),
     }

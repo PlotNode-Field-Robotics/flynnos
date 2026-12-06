@@ -1,8 +1,9 @@
-//! The pull-request rules, on a scratch repo-less tree (the base is passed in).
+//! The check's rules, on scratch trees (the base is passed in, no git).
 
 use gem_check::pages::{Page, TODO_MARK};
 use gem_check::surface::Item;
-use gem_check::{Base, audit, check_pr, seed, stamp, surface};
+use gem_check::{Base, Report, audit, check_pr, seed, stamp, surface};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn scratch(tag: &str) -> PathBuf {
@@ -20,7 +21,7 @@ fn items() -> Vec<Item> {
 }
 
 fn base_of(root: &Path, items: &[Item]) -> Base {
-    items
+    let pages: BTreeMap<String, String> = items
         .iter()
         .map(|i| {
             (
@@ -28,19 +29,44 @@ fn base_of(root: &Path, items: &[Item]) -> Base {
                 std::fs::read_to_string(root.join(i.path())).unwrap(),
             )
         })
-        .collect()
+        .collect();
+    Base {
+        pages,
+        initialized: true,
+    }
 }
 
-fn written(root: &Path, it: &Item) {
+fn write_text(root: &Path, it: &Item, from: &str, to: &str) {
     let p = root.join(it.path());
-    let t = std::fs::read_to_string(&p)
-        .unwrap()
-        .replace(TODO_MARK, "Written");
+    let t = std::fs::read_to_string(&p).unwrap().replace(from, to);
     std::fs::write(p, t).unwrap();
 }
 
+fn written(root: &Path, it: &Item) {
+    write_text(root, it, TODO_MARK, "Written");
+}
+
+fn texts(r: &Report) -> String {
+    r.problems
+        .iter()
+        .map(|p| p.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A base whose page for `it` has an old hash (so `it` counts as changed),
+/// optionally with the page rewritten by `edit`.
+fn changed_base(root: &Path, its: &[Item], it: &Item) -> Base {
+    let mut b = base_of(root, its);
+    let old = Page::parse(&b.pages[&it.path()])
+        .unwrap()
+        .with_hash("0000000000000000");
+    b.pages.insert(it.path(), old);
+    b
+}
+
 #[test]
-fn every_registered_thing_has_a_unique_page_path_and_the_surface_is_not_empty() {
+fn the_surface_covers_every_kind_with_unique_paths() {
     let all = surface::collect();
     assert!(all.len() > 100);
     for kind in [
@@ -51,6 +77,7 @@ fn every_registered_thing_has_a_unique_page_path_and_the_surface_is_not_empty() 
         "status",
         "cli",
         "ui-action",
+        "ui-lens",
         "config-key",
     ] {
         assert!(all.iter().any(|i| i.kind == kind), "no {kind} items");
@@ -72,55 +99,167 @@ fn seed_then_audit_finds_only_stubs_and_orphans_are_caught() {
     std::fs::create_dir_all(root.join("docs/gem/cli")).unwrap();
     std::fs::write(root.join("docs/gem/cli/gone.md"), "x").unwrap();
     assert_eq!(audit(&root, &its).orphans.len(), 1);
+    assert!(!audit(&root, &its).markdown().contains("@system\n"));
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn pr_ignores_old_debt_but_fails_new_and_changed_things() {
+fn pr_ignores_old_debt_but_fails_new_things_without_a_written_page() {
     let root = scratch("pr");
     let its = items();
     seed(&root, &its).unwrap();
     let base = base_of(&root, &its);
-    // nothing changed: old stubs are debt, not failures
-    let (p, looked) = check_pr(&root, &its, &base);
-    assert!(p.is_empty() && looked == 0, "{p:?}");
+    let r = check_pr(&root, &its, &base);
+    assert!(r.problems.is_empty() && r.touched == 0, "{r:?}");
 
-    // a new thing (no page on base) with no page
-    let mut base2 = base.clone();
-    base2.remove(&its[0].path());
+    // new thing (no page on base), no page
+    let mut b2 = base_of(&root, &its);
+    b2.pages.remove(&its[0].path());
     std::fs::remove_file(root.join(its[0].path())).unwrap();
-    let (p, _) = check_pr(&root, &its, &base2);
+    let r = check_pr(&root, &its, &b2);
     assert!(
-        p.len() == 1 && p[0].text.contains("no GEM page") && p[0].text.contains(&its[0].path())
+        r.problems.len() == 1 && texts(&r).contains(&its[0].path()),
+        "{r:?}"
     );
-
-    // ... with only a stub
+    // only a stub
     seed(&root, &its[..1]).unwrap();
-    let (p, _) = check_pr(&root, &its, &base2);
-    assert!(p.len() == 1 && p[0].text.contains("still a stub"), "{p:?}");
-
-    // ... written: passes
+    assert!(texts(&check_pr(&root, &its, &b2)).contains("still a stub"));
+    // written
     written(&root, &its[0]);
-    let (p, _) = check_pr(&root, &its, &base2);
-    assert!(p.is_empty(), "{p:?}");
-
-    // a changed thing: the base page carries an old hash
-    let mut base3 = base.clone();
-    let old = Page::parse(&base3[&its[1].path()])
-        .unwrap()
-        .with_hash("0000000000000000");
-    base3.insert(its[1].path(), old);
-    let (p, _) = check_pr(&root, &its, &base3);
-    assert!(
-        p.iter().any(|x| x.text.contains("page text did not")),
-        "{p:?}"
-    );
-    assert!(p.iter().any(|x| x.text.contains("still a stub")), "{p:?}");
+    assert!(check_pr(&root, &its, &b2).problems.is_empty());
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn a_stale_hash_says_to_update_the_page_and_stamp_fixes_it_after_an_edit() {
+fn every_item_needs_a_present_matching_page_with_the_current_hash() {
+    let root = scratch("every");
+    let its = items();
+    seed(&root, &its).unwrap();
+    let base = base_of(&root, &its);
+    // delete an untouched thing's page
+    let p = root.join(its[3].path());
+    let text = std::fs::read_to_string(&p).unwrap();
+    std::fs::remove_file(&p).unwrap();
+    assert!(texts(&check_pr(&root, &its, &base)).contains("no GEM page"));
+    // a page that parses but names another thing
+    std::fs::write(&p, text.replace(&format!("id: {}", its[3].id), "id: other")).unwrap();
+    assert!(texts(&check_pr(&root, &its, &base)).contains("front matter says"));
+    // an unparseable page
+    std::fs::write(&p, "not a page").unwrap();
+    assert!(texts(&check_pr(&root, &its, &base)).contains("front-matter"));
+    // a hand-edited hash on an untouched thing
+    std::fs::write(
+        &p,
+        Page::parse(&text).unwrap().with_hash("2222222222222222"),
+    )
+    .unwrap();
+    assert!(texts(&check_pr(&root, &its, &base)).contains("update the GEM page for"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_changed_thing_needs_new_text_unless_it_says_why_once() {
+    let root = scratch("changed");
+    let its = items();
+    seed(&root, &its).unwrap();
+    let it = &its[1];
+    written(&root, it);
+    let base = changed_base(&root, &its, it);
+    // base page is a written page with the same text: text unchanged -> fail
+    let mut b = base;
+    let t = b.pages[&it.path()].clone();
+    b.pages.insert(it.path(), t);
+    let r = check_pr(&root, &its, &b);
+    assert!(texts(&r).contains("page text did not"), "{r:?}");
+
+    // stamping with a reason records it and `pr` passes, printing it
+    let mut base_text = Page::parse(&b.pages[&it.path()]).unwrap();
+    base_text.spec_hash = "0000000000000000".into();
+    let base_page = base_text.with_hash("0000000000000000");
+    assert!(
+        stamp(&root, it, Some(&base_page), None)
+            .unwrap_err()
+            .contains("equals the base")
+    );
+    assert!(stamp(&root, it, Some(&base_page), Some("  ")).is_err());
+    stamp(&root, it, Some(&base_page), Some("a typo fix in code only")).unwrap();
+    let r = check_pr(&root, &its, &b);
+    assert!(r.problems.is_empty(), "{r:?}");
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.contains("a typo fix in code only"))
+    );
+
+    // the same reason already on the base does not excuse a second change
+    let mut b2 = b.clone();
+    let on_base = std::fs::read_to_string(root.join(it.path()))
+        .unwrap()
+        .replace(&it.spec_hash(), "0000000000000000");
+    b2.pages.insert(it.path(), on_base);
+    assert!(texts(&check_pr(&root, &its, &b2)).contains("page text did not"));
+
+    // real text change: passes, and a later stamp drops the reason
+    write_text(&root, it, "Written", "Written, and now it says more");
+    assert!(check_pr(&root, &its, &b).problems.is_empty());
+    stamp(&root, it, Some(&base_page), None).unwrap();
+    assert!(
+        Page::parse(&std::fs::read_to_string(root.join(it.path())).unwrap())
+            .unwrap()
+            .text_unchanged
+            .is_none()
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_changed_thing_with_a_stub_page_fails() {
+    let root = scratch("stubchg");
+    let its = items();
+    seed(&root, &its).unwrap();
+    let base = changed_base(&root, &its, &its[1]);
+    let r = check_pr(&root, &its, &base);
+    assert!(texts(&r).contains("still a stub"), "{r:?}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_empty_or_unreadable_base_is_an_error_once_gem_is_on_main() {
+    let root = scratch("base");
+    let its = items();
+    seed(&root, &its).unwrap();
+    let empty = Base {
+        pages: BTreeMap::new(),
+        initialized: true,
+    };
+    assert!(texts(&check_pr(&root, &its, &empty)).contains("reading it failed"));
+    let mut bad = base_of(&root, &its);
+    bad.pages.insert(its[0].path(), "garbage".into());
+    assert!(texts(&check_pr(&root, &its, &bad)).contains("does not parse"));
+    // before GEM is on the base: first run, existence and hashes only
+    let r = check_pr(&root, &its, &Base::default());
+    assert!(r.problems.is_empty() && r.touched == its.len());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn crlf_pages_parse_like_lf_pages() {
+    let root = scratch("crlf");
+    let its = items();
+    seed(&root, &its).unwrap();
+    let p = root.join(its[0].path());
+    let t = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(&p, t.replace('\n', "\r\n")).unwrap();
+    assert!(!audit(&root, &its).failed());
+    assert_eq!(
+        Page::parse(&t).unwrap(),
+        Page::parse(&t.replace('\n', "\r\n")).unwrap()
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn stamp_fixes_a_stale_hash_after_an_edit_and_refuses_a_stub() {
     let root = scratch("stamp");
     let its = items();
     seed(&root, &its).unwrap();
@@ -130,27 +269,9 @@ fn a_stale_hash_says_to_update_the_page_and_stamp_fixes_it_after_an_edit() {
     std::fs::write(&p, page.with_hash("1111111111111111")).unwrap();
     let a = audit(&root, &its);
     assert!(a.stale.len() == 1 && a.stale[0].text.contains("update the GEM page for"));
-    // a stub cannot be stamped
-    assert!(stamp(&root, it, None, false).unwrap_err().contains("stub"));
+    assert!(stamp(&root, it, None, None).unwrap_err().contains("stub"));
     written(&root, it);
-    let base = std::fs::read_to_string(&p).unwrap();
-    // same text as base: refused unless allowed
-    assert!(
-        stamp(&root, it, Some(&base), false)
-            .unwrap_err()
-            .contains("equals the base")
-    );
-    stamp(&root, it, Some(&base), true).unwrap();
+    stamp(&root, it, None, None).unwrap();
     assert!(!audit(&root, &its).failed());
-    std::fs::remove_dir_all(&root).unwrap();
-}
-
-#[test]
-fn the_first_change_that_adds_pages_checks_existence_and_hashes_only() {
-    let root = scratch("boot");
-    let its = items();
-    seed(&root, &its).unwrap();
-    let (p, looked) = check_pr(&root, &its, &Base::new());
-    assert!(p.is_empty() && looked == its.len());
     std::fs::remove_dir_all(&root).unwrap();
 }

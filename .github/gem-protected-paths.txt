@@ -1,0 +1,11 @@
+# Paths that need the `flynn-approved` label on a pull request (the gem-guard step
+# of ci). One path or directory prefix per line (a trailing / is a directory).
+# These are the GEM checker and the lists it reads; see docs/gem/README.md.
+.github/gem-protected-paths.txt
+tools/gem-check/
+docs/gem/README.md
+crates/flynnos-items/src/gem.rs
+crates/flynnos-mcp/src/gem.rs
+crates/flynnos-tickets/src/gem.rs
+crates/flynnosd/src/gem.rs
+crates/portal-live/src/gem.rs

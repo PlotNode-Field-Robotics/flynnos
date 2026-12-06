@@ -2,7 +2,7 @@
 id: create
 kind: plan-op
 summary: plan/apply op `create`
-spec_hash: 3927801a5814e1c3
+spec_hash: 86371c4884c8a727
 ---
 
 # create

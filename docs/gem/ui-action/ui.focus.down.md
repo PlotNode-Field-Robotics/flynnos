@@ -2,7 +2,7 @@
 id: ui.focus.down
 kind: ui-action
 summary: Focus the pane below (action ui.focus.down)
-spec_hash: b5c436a31b9aee6f
+spec_hash: 3cac08ec4097cd31
 ---
 
 # ui.focus.down

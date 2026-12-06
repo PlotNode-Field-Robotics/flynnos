@@ -2,7 +2,7 @@
 id: flynnosd --config
 kind: cli
 summary: flynnosd flag --config
-spec_hash: 9226633a1f492b4c
+spec_hash: 96f8922e2da804cd
 ---
 
 # flynnosd --config

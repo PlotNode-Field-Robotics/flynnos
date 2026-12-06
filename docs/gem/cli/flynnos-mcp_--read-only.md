@@ -2,7 +2,7 @@
 id: flynnos-mcp --read-only
 kind: cli
 summary: flynnos-mcp flag --read-only true|false
-spec_hash: 3e6462d00b9b3e34
+spec_hash: bb1d7cdcd9afe9aa
 ---
 
 # flynnos-mcp --read-only

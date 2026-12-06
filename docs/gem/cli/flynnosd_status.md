@@ -2,7 +2,7 @@
 id: flynnosd status
 kind: cli
 summary: flynnosd status
-spec_hash: 09d8ab42a81504b2
+spec_hash: f0c5c4a0a5b56e04
 ---
 
 # flynnosd status

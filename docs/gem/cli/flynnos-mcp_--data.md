@@ -2,7 +2,7 @@
 id: flynnos-mcp --data
 kind: cli
 summary: flynnos-mcp flag --data FILE
-spec_hash: 5cefbe42a8722eba
+spec_hash: 65c0b95237792ff8
 ---
 
 # flynnos-mcp --data

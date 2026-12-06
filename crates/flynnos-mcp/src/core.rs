@@ -73,6 +73,7 @@ pub struct RemoteIdentity {
 /// The built-in `get` registry for this machine's status (RECOGNIZER). The
 /// others: [`crate::logs::REGISTRY`] and each plugin's `Schema::registries`.
 pub const SYSTEM_REGISTRY: &str = "@system";
+pub use crate::gem::REGISTRIES;
 
 pub struct Core<S: disc::Store> {
     /// Reads only.

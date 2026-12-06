@@ -2,7 +2,7 @@
 id: ui.text.reset
 kind: ui-action
 summary: Default text size (action ui.text.reset)
-spec_hash: 4b3fbed7901b63ca
+spec_hash: 1db115951e40f62a
 ---
 
 # ui.text.reset

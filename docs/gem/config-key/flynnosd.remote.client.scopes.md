@@ -2,7 +2,7 @@
 id: flynnosd.remote.client[].scopes
 kind: config-key
 summary: flynnosd config key `remote.client[].scopes`
-spec_hash: 8159610306d87591
+spec_hash: 2a6df12abb785100
 ---
 
 # flynnosd.remote.client[].scopes

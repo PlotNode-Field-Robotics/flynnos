@@ -2,7 +2,7 @@
 id: idea
 kind: item-kind
 summary: item kind `idea`
-spec_hash: a4f4d864324c1f50
+spec_hash: d7eed6ab4e10e612
 ---
 
 # idea

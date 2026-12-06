@@ -2,7 +2,7 @@
 id: flynnosd.store.sync
 kind: config-key
 summary: flynnosd config key `store.sync`
-spec_hash: 4656059035b865ef
+spec_hash: bb6fb9d863924008
 ---
 
 # flynnosd.store.sync

@@ -2,7 +2,7 @@
 id: flynnos-mcp --allowed-origin
 kind: cli
 summary: flynnos-mcp flag --allowed-origin ORIGIN
-spec_hash: 5293bdeda330cca9
+spec_hash: 4061ed026a5ef986
 ---
 
 # flynnos-mcp --allowed-origin

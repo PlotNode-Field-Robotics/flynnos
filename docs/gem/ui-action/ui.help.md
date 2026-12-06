@@ -2,7 +2,7 @@
 id: ui.help
 kind: ui-action
 summary: Keys you can press now (action ui.help)
-spec_hash: 56117f367f7496e5
+spec_hash: 80172f2ac3dfe57e
 ---
 
 # ui.help

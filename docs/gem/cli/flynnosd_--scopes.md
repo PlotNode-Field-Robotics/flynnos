@@ -2,7 +2,7 @@
 id: flynnosd --scopes
 kind: cli
 summary: flynnosd flag --scopes
-spec_hash: e91a88eff49bf9d5
+spec_hash: 152286db4b3fa0e1
 ---
 
 # flynnosd --scopes

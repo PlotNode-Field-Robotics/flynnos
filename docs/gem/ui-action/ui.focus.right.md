@@ -2,7 +2,7 @@
 id: ui.focus.right
 kind: ui-action
 summary: Focus the pane to the right (action ui.focus.right)
-spec_hash: 9b98b2d9fdfdaa01
+spec_hash: a9ee2381207f2bd5
 ---
 
 # ui.focus.right

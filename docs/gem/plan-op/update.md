@@ -2,7 +2,7 @@
 id: update
 kind: plan-op
 summary: plan/apply op `update`
-spec_hash: 0072b03af37c6328
+spec_hash: a3e25bdbc29efb70
 ---
 
 # update

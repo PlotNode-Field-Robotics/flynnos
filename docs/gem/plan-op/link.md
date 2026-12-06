@@ -2,7 +2,7 @@
 id: link
 kind: plan-op
 summary: plan/apply op `link`
-spec_hash: aafe50ad9e17281e
+spec_hash: 309cd4af28d9dbf1
 ---
 
 # link

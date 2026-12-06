@@ -2,7 +2,7 @@
 id: flynnosd install
 kind: cli
 summary: flynnosd install [--user NAME] [--no-start]
-spec_hash: 7b2cbf0b651523f1
+spec_hash: 07e8d29e69d3e145
 ---
 
 # flynnosd install

@@ -2,7 +2,7 @@
 id: task
 kind: item-kind
 summary: item kind `task`
-spec_hash: c9f9538f1fe8f8c8
+spec_hash: 1874dd5999e8314f
 ---
 
 # task

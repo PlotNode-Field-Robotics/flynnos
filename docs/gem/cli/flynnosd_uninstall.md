@@ -2,7 +2,7 @@
 id: flynnosd uninstall
 kind: cli
 summary: flynnosd uninstall
-spec_hash: e4edf4f90ae7f783
+spec_hash: f9f6950c85305d16
 ---
 
 # flynnosd uninstall

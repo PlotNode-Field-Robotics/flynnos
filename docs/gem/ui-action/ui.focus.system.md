@@ -2,7 +2,7 @@
 id: ui.focus.system
 kind: ui-action
 summary: Focus System · ARCADE (action ui.focus.system)
-spec_hash: 77280396fb1e205f
+spec_hash: 8a48cc1f3eb69888
 ---
 
 # ui.focus.system

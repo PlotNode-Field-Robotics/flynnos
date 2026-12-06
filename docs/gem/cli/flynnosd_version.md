@@ -2,7 +2,7 @@
 id: flynnosd version
 kind: cli
 summary: flynnosd version
-spec_hash: 50d87e8fe0244148
+spec_hash: daff7ad822dc972f
 ---
 
 # flynnosd version

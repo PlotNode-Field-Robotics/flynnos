@@ -2,7 +2,7 @@
 id: add_category
 kind: plan-op
 summary: plan/apply op `add_category` (tickets plugin)
-spec_hash: fb1166741ebbb878
+spec_hash: 75db2b81c89973ae
 ---
 
 # add_category

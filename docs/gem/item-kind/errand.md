@@ -2,7 +2,7 @@
 id: errand
 kind: item-kind
 summary: item kind `errand`
-spec_hash: dfd7d2ce322e2f7d
+spec_hash: b4550450aa0c7b87
 ---
 
 # errand

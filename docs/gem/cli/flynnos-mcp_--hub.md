@@ -2,7 +2,7 @@
 id: flynnos-mcp --hub
 kind: cli
 summary: flynnos-mcp flag --hub
-spec_hash: 4b7c32c93115aae5
+spec_hash: 0d34f556c869f45f
 ---
 
 # flynnos-mcp --hub

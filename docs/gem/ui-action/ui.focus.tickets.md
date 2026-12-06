@@ -2,7 +2,7 @@
 id: ui.focus.tickets
 kind: ui-action
 summary: Focus Tickets (action ui.focus.tickets)
-spec_hash: c6770d9b0f7e070b
+spec_hash: bf988f303aecb746
 ---
 
 # ui.focus.tickets

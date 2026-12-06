@@ -2,7 +2,7 @@
 id: move
 kind: plan-op
 summary: plan/apply op `move`
-spec_hash: 21c1d53cb2276c4a
+spec_hash: 7a79bcabf894ca42
 ---
 
 # move

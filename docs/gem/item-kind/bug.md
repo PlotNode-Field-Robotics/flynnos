@@ -2,7 +2,7 @@
 id: bug
 kind: item-kind
 summary: item kind `bug`
-spec_hash: d8e9e43b5a8d2296
+spec_hash: 296ce5a9c597bcbb
 ---
 
 # bug

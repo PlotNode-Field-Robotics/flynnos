@@ -2,7 +2,7 @@
 id: @tags
 kind: registry
 summary: `get` registry @tags
-spec_hash: 1df7d51d1a24cf51
+spec_hash: 387617f0020c0f7e
 ---
 
 # @tags

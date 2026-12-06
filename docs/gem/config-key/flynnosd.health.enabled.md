@@ -2,7 +2,7 @@
 id: flynnosd.health.enabled
 kind: config-key
 summary: flynnosd config key `health.enabled`
-spec_hash: f0fade838f90e890
+spec_hash: 71dbf46468f3270f
 ---
 
 # flynnosd.health.enabled

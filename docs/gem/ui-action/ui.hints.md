@@ -2,7 +2,7 @@
 id: ui.hints
 kind: ui-action
 summary: Link hints: label every pane and link (action ui.hints)
-spec_hash: c0a9379d331e7be0
+spec_hash: 4dc46d6fb9fe5df4
 ---
 
 # ui.hints

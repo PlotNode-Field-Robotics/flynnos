@@ -2,7 +2,7 @@
 id: flynnosd.remote.public_url
 kind: config-key
 summary: flynnosd config key `remote.public_url`
-spec_hash: 58a0498a9ae878ee
+spec_hash: c35cb8d5a892fade
 ---
 
 # flynnosd.remote.public_url

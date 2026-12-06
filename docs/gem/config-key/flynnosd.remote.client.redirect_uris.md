@@ -2,7 +2,7 @@
 id: flynnosd.remote.client[].redirect_uris
 kind: config-key
 summary: flynnosd config key `remote.client[].redirect_uris`
-spec_hash: 36f8c19b73801606
+spec_hash: 9c28a27bc9c568e4
 ---
 
 # flynnosd.remote.client[].redirect_uris

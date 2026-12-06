@@ -2,7 +2,7 @@
 id: ui.focus.logs
 kind: ui-action
 summary: Focus Logs (action ui.focus.logs)
-spec_hash: a67dad71fab3ff1f
+spec_hash: 3337f96b9c390b47
 ---
 
 # ui.focus.logs

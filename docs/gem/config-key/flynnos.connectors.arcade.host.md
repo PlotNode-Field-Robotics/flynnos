@@ -2,7 +2,7 @@
 id: flynnos.connectors.arcade.host
 kind: config-key
 summary: flynnos config key `connectors.arcade.host`
-spec_hash: a630994eff169014
+spec_hash: 666707b3b817ea18
 ---
 
 # flynnos.connectors.arcade.host

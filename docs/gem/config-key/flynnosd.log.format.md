@@ -2,7 +2,7 @@
 id: flynnosd.log.format
 kind: config-key
 summary: flynnosd config key `log.format`
-spec_hash: 6fb442684824a3ae
+spec_hash: 7cfdd45c6afb63f8
 ---
 
 # flynnosd.log.format

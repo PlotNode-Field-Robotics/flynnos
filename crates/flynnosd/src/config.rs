@@ -64,31 +64,7 @@ impl Remote {
     }
 }
 
-/// Every key the file reads (`section.key`; top-level keys have no section;
-/// `remote.client[].key` is one `[[remote.client]]` table), for GEM
-/// (`gem-check`). A test keeps it in step with [`Config::parse`].
-pub const KEYS: &[&str] = &[
-    "data_dir",
-    "time_zone",
-    "log.level",
-    "log.format",
-    "health.enabled",
-    "health.listen",
-    "store.sync",
-    "store.recovery",
-    "store.verify_on_start",
-    "remote.enabled",
-    "remote.listen",
-    "remote.public_url",
-    "remote.grant_max_days",
-    "remote.client[].client_id",
-    "remote.client[].name",
-    "remote.client[].agent",
-    "remote.client[].redirect_uris",
-    "remote.client[].scopes",
-    "remote.client[].preselect",
-    "remote.client[].enabled",
-];
+pub use crate::gem::KEYS;
 
 /// The commented template written by `flynnosd install` when no config exists.
 pub const TEMPLATE: &str = "\
@@ -415,7 +391,7 @@ mod tests {
         // "invalid"; only an unknown key fails as "unknown".
         let unknown = |text: &str| matches!(Config::parse(text), Err(ConfigError::Unknown(_)));
         let client = "[[remote.client]]\nclient_id = \"https://c.example/id\"\nname = \"n\"\nagent = \"a\"\nredirect_uris = [\"https://c.example/cb\"]\nscopes = [\"flynnos:read\"]\n";
-        for k in KEYS {
+        for (k, _) in KEYS {
             let text = if let Some(key) = k.strip_prefix("remote.client[].") {
                 // everything else valid, so an unread key reaches the leftovers check
                 client
@@ -433,6 +409,25 @@ mod tests {
                 }
             };
             assert!(!unknown(&text), "{k} is not read by Config::parse");
+        }
+        // the other way: every key the template sets is listed
+        let t: toml::Table = TEMPLATE.parse().unwrap();
+        for (sec, v) in &t {
+            match v {
+                toml::Value::Table(inner) => {
+                    for key in inner.keys() {
+                        let full = format!("{sec}.{key}");
+                        assert!(
+                            KEYS.iter().any(|(k, _)| *k == full),
+                            "{full} is in TEMPLATE but not KEYS"
+                        );
+                    }
+                }
+                _ => assert!(
+                    KEYS.iter().any(|(k, _)| k == sec),
+                    "{sec} is in TEMPLATE but not KEYS"
+                ),
+            }
         }
         assert!(unknown("no_such_key = 1"));
         assert!(unknown("[log]\nno_such_key = 1"));

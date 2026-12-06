@@ -2,7 +2,7 @@
 id: flynnosd run
 kind: cli
 summary: flynnosd run
-spec_hash: ce6384d32874a021
+spec_hash: a7204ab716c148f1
 ---
 
 # flynnosd run

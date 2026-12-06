@@ -2,7 +2,7 @@
 id: ui.focus.claude
 kind: ui-action
 summary: Focus Claude · Live (action ui.focus.claude)
-spec_hash: b1c2ebc48aa10391
+spec_hash: 2c164e1e150bfddc
 ---
 
 # ui.focus.claude

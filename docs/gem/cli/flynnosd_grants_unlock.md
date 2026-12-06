@@ -2,7 +2,7 @@
 id: flynnosd grants unlock
 kind: cli
 summary: flynnosd grants unlock
-spec_hash: 5921f9a0b15b539e
+spec_hash: 918adb2c92481cda
 ---
 
 # flynnosd grants unlock

@@ -2,7 +2,7 @@
 id: @kinds
 kind: registry
 summary: `get` registry @kinds
-spec_hash: 000123764b2ac9b1
+spec_hash: ea4b787fb4e3b547
 ---
 
 # @kinds

@@ -2,7 +2,7 @@
 id: flynnosd --sha256
 kind: cli
 summary: flynnosd flag --sha256
-spec_hash: 45ef8655626d6869
+spec_hash: c99e354a3dd1cfc6
 ---
 
 # flynnosd --sha256

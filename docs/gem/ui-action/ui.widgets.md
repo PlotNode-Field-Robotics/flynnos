@@ -2,7 +2,7 @@
 id: ui.widgets
 kind: ui-action
 summary: Widgets (action ui.widgets)
-spec_hash: 63742d5d4a28e8d8
+spec_hash: edc7f365c4f8c96a
 ---
 
 # ui.widgets

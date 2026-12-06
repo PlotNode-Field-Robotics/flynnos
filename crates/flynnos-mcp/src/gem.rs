@@ -1,0 +1,53 @@
+//! Lists `gem-check` reads (docs/gem/README.md). Changing this file needs the
+//! `flynn-approved` label on the PR (.github/gem-protected-paths.txt).
+
+/// The built-in `get` registries and each one's spec version, for GEM
+/// (`gem-check`): bump a number when what the registry returns changes.
+pub const REGISTRIES: &[(&str, u32)] = &[
+    (crate::core::SYSTEM_REGISTRY, 1),
+    (crate::logs::REGISTRY, 1),
+];
+
+/// Every flag of the binary and its value, for GEM (`gem-check`). A test keeps
+/// it in step with [`parse_args`] and [`USAGE`].
+pub const FLAGS: &[(&str, &str, &str)] = &[
+    (
+        "--data",
+        "FILE",
+        "the ledger file; with --hub it is the shared service's",
+    ),
+    (
+        "--http",
+        "ADDR",
+        "serve Streamable HTTP on a loopback address instead of stdio",
+    ),
+    ("--agent", "NAME", "the agent name writes are stamped with"),
+    ("--session", "LABEL", "the session label of this connection"),
+    ("--read-only", "true|false", "refuse every write tool"),
+    (
+        "--http-token-env",
+        "VAR",
+        "the environment variable holding the HTTP bearer token",
+    ),
+    (
+        "--allowed-host",
+        "HOST",
+        "an extra Host header accepted over HTTP (repeatable)",
+    ),
+    (
+        "--allowed-origin",
+        "ORIGIN",
+        "an extra Origin accepted over HTTP (repeatable)",
+    ),
+    (
+        "--time-zone",
+        "IANA_NAME",
+        "the home time zone dates are shown in",
+    ),
+    ("--hub", "", "run as the shared ledger service for --data"),
+    (
+        "--hub-idle",
+        "SECS",
+        "seconds the shared service stays up with no client",
+    ),
+];

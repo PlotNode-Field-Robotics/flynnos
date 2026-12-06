@@ -2,7 +2,7 @@
 id: @categories
 kind: registry
 summary: `get` registry @categories
-spec_hash: 59ec872f77999908
+spec_hash: f954f1081f4a88fd
 ---
 
 # @categories

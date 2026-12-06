@@ -2,7 +2,7 @@
 id: ui.palette.open
 kind: ui-action
 summary: Command palette (action ui.palette.open)
-spec_hash: 8cbc61e111012d0b
+spec_hash: fabda57513855101
 ---
 
 # ui.palette.open

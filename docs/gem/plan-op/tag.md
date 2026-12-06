@@ -2,7 +2,7 @@
 id: tag
 kind: plan-op
 summary: plan/apply op `tag`
-spec_hash: 1e6901fea25ad5e0
+spec_hash: 4012ab6567e00e04
 ---
 
 # tag

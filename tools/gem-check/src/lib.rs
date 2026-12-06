@@ -11,8 +11,15 @@ use surface::Item;
 /// The page folder, relative to the repo root.
 pub const DIR: &str = "docs/gem";
 
-/// What the base branch holds: page path -> page text.
-pub type Base = BTreeMap<String, String>;
+/// What the base branch holds.
+#[derive(Debug, Default, Clone)]
+pub struct Base {
+    /// page path -> page text
+    pub pages: BTreeMap<String, String>,
+    /// `docs/gem/README.md` exists on the base: GEM is set up there, so a
+    /// base with no pages is an error (a failed read), not a first run.
+    pub initialized: bool,
+}
 
 /// A failure, ready to print.
 #[derive(Debug, PartialEq, Eq)]
@@ -25,9 +32,9 @@ fn read(root: &Path, rel: &str) -> Option<String> {
     std::fs::read_to_string(root.join(rel)).ok()
 }
 
-/// The checks of one item against its page. `base` is the page on the base
-/// branch (None for a new item), `todo` whether a stub page fails.
-fn check_item(root: &Path, it: &Item, base: Option<&str>, todo: bool, out: &mut Vec<Problem>) {
+/// The checks every item gets: the page exists, parses, names this item and
+/// carries the current hash. Returns the page when it parsed.
+fn load(root: &Path, it: &Item, out: &mut Vec<Problem>) -> Option<Page> {
     let path = it.path();
     let key = it.key();
     let mut bad = |text: String| {
@@ -40,11 +47,14 @@ fn check_item(root: &Path, it: &Item, base: Option<&str>, todo: bool, out: &mut 
         bad(format!(
             "no GEM page. Create {path} (`cargo run -p gem-check -- seed` writes a stub; then write it)"
         ));
-        return;
+        return None;
     };
     let page = match Page::parse(&text) {
         Ok(p) => p,
-        Err(e) => return bad(format!("{path}: {e}")),
+        Err(e) => {
+            bad(format!("{path}: {e}"));
+            return None;
+        }
     };
     if page.id != it.id || page.kind != it.kind {
         bad(format!(
@@ -59,44 +69,84 @@ fn check_item(root: &Path, it: &Item, base: Option<&str>, todo: bool, out: &mut 
             it.spec_hash()
         ));
     }
-    if let Some(b) = base.and_then(|b| Page::parse(b).ok())
-        && b.spec_hash != it.spec_hash()
-        && b.body == page.body
-    {
-        bad(format!(
-            "{path}: {key} changed but the page text did not. Update the text, then stamp it"
-        ));
-    }
-    if todo && page.body.contains(TODO_MARK) {
-        bad(format!(
-            "{path}: still a stub ({TODO_MARK}). New or changed things ship with a written page"
-        ));
-    }
+    Some(page)
 }
 
-/// The pull-request check: only items added or changed against `base`.
-/// Returns the problems and how many items were looked at.
-pub fn check_pr(root: &Path, items: &[Item], base: &Base) -> (Vec<Problem>, usize) {
-    let mut out = Vec::new();
-    // No pages on the base branch yet: the change that adds them. Nothing
-    // is "changed", so only existence and hashes are checked.
-    let bootstrap = base.is_empty();
-    let mut touched = 0;
-    for it in items {
-        let b = base.get(&it.path()).map(String::as_str);
-        let changed = match b.and_then(|t| Page::parse(t).ok()) {
-            None => true,
-            Some(p) => p.spec_hash != it.spec_hash(),
-        };
-        if bootstrap {
-            check_item(root, it, None, false, &mut out);
-            touched += 1;
-        } else if changed {
-            check_item(root, it, b, true, &mut out);
-            touched += 1;
+/// The result of the pull-request check.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub problems: Vec<Problem>,
+    /// accepted exceptions, printed so a reviewer sees them
+    pub notes: Vec<String>,
+    /// things added or changed since the base
+    pub touched: usize,
+}
+
+/// The pull-request check. Every item: page exists, parses, names the item,
+/// current hash (cheap). Items added or changed against `base` also: the page
+/// text differs from the base page's (or carries a new `text_unchanged`
+/// reason) and no stub is left.
+pub fn check_pr(root: &Path, items: &[Item], base: &Base) -> Report {
+    let mut r = Report::default();
+    let bootstrap = !base.initialized;
+    if base.initialized && base.pages.is_empty() {
+        r.problems.push(Problem {
+            key: "base".into(),
+            text: "the base has docs/gem/README.md but no pages: reading it failed, so nothing can be compared".into(),
+        });
+        return r;
+    }
+    let mut parsed = BTreeMap::new();
+    for (path, text) in &base.pages {
+        match Page::parse(text) {
+            Ok(p) => {
+                parsed.insert(path.clone(), p);
+            }
+            Err(e) => r.problems.push(Problem {
+                key: path.clone(),
+                text: format!("the page on the base branch does not parse: {e}"),
+            }),
         }
     }
-    (out, touched)
+    for it in items {
+        let page = load(root, it, &mut r.problems);
+        if bootstrap {
+            r.touched += 1;
+            continue;
+        }
+        let bp = parsed.get(&it.path());
+        let changed = bp.is_some_and(|b| b.spec_hash != it.spec_hash());
+        if bp.is_some() && !changed {
+            continue;
+        }
+        r.touched += 1;
+        let Some(page) = page else { continue };
+        let (key, path) = (it.key(), it.path());
+        if let Some(b) = bp
+            && b.body == page.body
+        {
+            match &page.text_unchanged {
+                Some(reason) if b.text_unchanged.as_ref() != Some(reason) => {
+                    r.notes.push(format!("{key}: page text left unchanged on purpose: {reason}"));
+                }
+                _ => r.problems.push(Problem {
+                    key: key.clone(),
+                    text: format!(
+                        "{path}: {key} changed but the page text did not. Update the text, then stamp it (or, if the change needs no doc change, `--stamp {key} --text-unchanged \"why\"`)"
+                    ),
+                }),
+            }
+        }
+        if page.body.contains(TODO_MARK) {
+            r.problems.push(Problem {
+                key,
+                text: format!(
+                    "{path}: still a stub ({TODO_MARK}). New or changed things ship with a written page"
+                ),
+            });
+        }
+    }
+    r
 }
 
 /// The audit's findings.
@@ -120,7 +170,7 @@ pub fn audit(root: &Path, items: &[Item]) -> Audit {
     for it in items {
         known.insert(it.path());
         let mut p = Vec::new();
-        check_item(root, it, None, false, &mut p);
+        load(root, it, &mut p);
         for x in p {
             if x.text.starts_with("no GEM page") {
                 a.missing.push(x);
@@ -178,12 +228,13 @@ impl Audit {
             if !list.is_empty() {
                 s += &format!("### {title}\n");
                 for p in list {
-                    s += &format!("- {}: {}\n", p.key, p.text);
+                    s += &format!("- `{}`: {}\n", p.key, p.text);
                 }
                 s += "\n";
             }
         }
-        s
+        // a zero-width space after each @ keeps ids like @system from mentioning anyone
+        s.replace('@', "@\u{200B}")
     }
 }
 
@@ -206,13 +257,14 @@ pub fn seed(root: &Path, items: &[Item]) -> std::io::Result<Vec<String>> {
 }
 
 /// Rewrites a page's `spec_hash` to the code's. Refuses a page that is still
-/// a stub, and (unless `allow_same_text`) a page whose text equals `base`'s:
-/// stamping is for after the text was updated.
+/// a stub, and a page whose text equals `base`'s unless `text_unchanged` gives
+/// a reason (written into the page as `text_unchanged: <reason>`, honoured by
+/// `pr` once): stamping is for after the text was updated.
 pub fn stamp(
     root: &Path,
     it: &Item,
     base: Option<&str>,
-    allow_same_text: bool,
+    text_unchanged: Option<&str>,
 ) -> Result<String, String> {
     let rel = it.path();
     let text = read(root, &rel).ok_or_else(|| format!("no page at {rel}; run `seed` first"))?;
@@ -220,20 +272,29 @@ pub fn stamp(
     if page.body.contains(TODO_MARK) {
         return Err(format!("{rel} is still a stub: write the page first"));
     }
-    if !allow_same_text
-        && let Some(b) = base.and_then(|b| Page::parse(b).ok())
-        && b.body == page.body
+    let reason = text_unchanged.map(str::trim);
+    if let Some(r) = reason
+        && (r.is_empty() || r.contains('\n'))
     {
+        return Err("--text-unchanged needs a one-line reason".into());
+    }
+    let same = base
+        .and_then(|b| Page::parse(b).ok())
+        .is_some_and(|b| b.body == page.body);
+    if same && reason.is_none() {
         return Err(format!(
-            "{rel}: the text equals the base branch's. Update it for the change, or pass --allow-same-text if the change needs no doc change (say why in the PR)"
+            "{rel}: the text equals the base branch's. Update it for the change, or pass --text-unchanged \"reason\" if the change needs no doc change"
         ));
     }
-    std::fs::write(root.join(&rel), page.with_hash(&it.spec_hash())).map_err(|e| e.to_string())?;
+    let reason = if same { reason } else { None };
+    std::fs::write(root.join(&rel), page.stamped(&it.spec_hash(), reason))
+        .map_err(|e| e.to_string())?;
     Ok(rel)
 }
 
 /// The pages on `base` (a git ref), read with one `git cat-file --batch`.
 pub fn read_base(root: &Path, base: &str) -> Result<Base, String> {
+    let readme = format!("{DIR}/README.md");
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Command, Stdio};
     let ls = Command::new("git")
@@ -247,12 +308,16 @@ pub fn read_base(root: &Path, base: &str) -> Result<Base, String> {
             String::from_utf8_lossy(&ls.stderr).trim()
         ));
     }
-    let paths: Vec<String> = String::from_utf8_lossy(&ls.stdout)
+    let listing = String::from_utf8_lossy(&ls.stdout).into_owned();
+    let mut out = Base {
+        initialized: listing.lines().any(|l| l == readme),
+        ..Base::default()
+    };
+    let paths: Vec<String> = listing
         .lines()
         .filter(|l| l.ends_with(".md") && !l.ends_with("README.md"))
         .map(str::to_owned)
         .collect();
-    let mut out = Base::new();
     if paths.is_empty() {
         return Ok(out);
     }
@@ -285,7 +350,8 @@ pub fn read_base(root: &Path, base: &str) -> Result<Base, String> {
         let mut buf = vec![0u8; size + 1];
         r.read_exact(&mut buf).map_err(|e| e.to_string())?;
         buf.truncate(size);
-        out.insert(p.clone(), String::from_utf8_lossy(&buf).into_owned());
+        out.pages
+            .insert(p.clone(), String::from_utf8_lossy(&buf).into_owned());
     }
     let _ = writer.join();
     let _ = child.wait();

@@ -2,7 +2,7 @@
 id: flynnos.connectors.arcade.args
 kind: config-key
 summary: flynnos config key `connectors.arcade.args`
-spec_hash: 1371da27138769c3
+spec_hash: e31cf579954d6d8a
 ---
 
 # flynnos.connectors.arcade.args

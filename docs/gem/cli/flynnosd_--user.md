@@ -2,7 +2,7 @@
 id: flynnosd --user
 kind: cli
 summary: flynnosd flag --user
-spec_hash: 633a5a5cfb5821e0
+spec_hash: 29404b11f22614bc
 ---
 
 # flynnosd --user

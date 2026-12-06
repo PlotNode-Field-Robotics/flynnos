@@ -2,7 +2,7 @@
 id: ask
 kind: plan-op
 summary: plan/apply op `ask`
-spec_hash: e3c9c165d734d0b9
+spec_hash: c5efbe7c38b06f9e
 ---
 
 # ask

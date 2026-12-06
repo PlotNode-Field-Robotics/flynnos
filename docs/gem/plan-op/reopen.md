@@ -2,7 +2,7 @@
 id: reopen
 kind: plan-op
 summary: plan/apply op `reopen`
-spec_hash: eb737379c6caffa2
+spec_hash: 641339054b6e3fc2
 ---
 
 # reopen

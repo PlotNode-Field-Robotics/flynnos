@@ -2,7 +2,7 @@
 id: flynnos.connectors.arcade.ssh_args
 kind: config-key
 summary: flynnos config key `connectors.arcade.ssh_args`
-spec_hash: 3021e28ba85af168
+spec_hash: ba32721e8558a5fb
 ---
 
 # flynnos.connectors.arcade.ssh_args

@@ -2,7 +2,7 @@
 id: flynnosd.data_dir
 kind: config-key
 summary: flynnosd config key `data_dir`
-spec_hash: 1c4f1ba9bc876b8d
+spec_hash: 137c1a78181cbd11
 ---
 
 # flynnosd.data_dir
