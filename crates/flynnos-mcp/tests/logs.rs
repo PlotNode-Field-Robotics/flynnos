@@ -79,6 +79,7 @@ fn who() -> Ident {
             agent: "a".into(),
             session: "s".into(),
         }),
+        scopes: None,
     }
 }
 

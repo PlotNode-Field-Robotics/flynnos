@@ -73,6 +73,7 @@ fn call(c: &Core<MemStore>, name: &str, args: Value) -> (Value, bool, String) {
             agent: "a".into(),
             session: "s".into(),
         }),
+        scopes: None,
     };
     // find takes only queries: one question is a one-item list, and that
     // query's result (or refusal) is what these tests look at

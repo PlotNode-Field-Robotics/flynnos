@@ -48,6 +48,7 @@ fn who(n: &str) -> Ident {
             agent: n.into(),
             session: format!("{n}-s"),
         }),
+        scopes: None,
     }
 }
 
@@ -1637,7 +1638,10 @@ fn seen_markers_through_get_find_and_mark_seen() {
     let (sc, _, _) = t.call(
         "get",
         json!({"ids": ["FT-1"], "seen": true}),
-        &Ident { actor: None },
+        &Ident {
+            actor: None,
+            scopes: None,
+        },
     );
     assert!(sc.get("seen_note").is_some(), "{sc}");
 }
