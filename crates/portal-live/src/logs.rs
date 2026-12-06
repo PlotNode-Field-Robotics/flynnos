@@ -8,6 +8,7 @@
 
 use crate::client::{LinkError, McpClient};
 use crate::state::{Link, Shared};
+use crate::text::clean;
 use flynnos_ui_core::actions::Scope;
 use flynnos_ui_core::view::Line;
 use flynnos_ui_core::{Action, ActionId, Body, Lens, LensOutcome, PanelId, Role, Span};
@@ -15,6 +16,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How often `@logs` (the lane list) is read.
+const REGISTRY_EVERY: Duration = Duration::from_secs(10);
 /// Lines asked for per poll.
 const WINDOW: usize = 150;
 
@@ -84,11 +87,14 @@ pub struct LogsView {
     pub entries: Vec<Entry>,
     /// Top-level source names known to the feed, sorted.
     pub lanes: Vec<String>,
+    /// When `lanes` last came from `@logs` (it is read less often than the tail).
+    pub lanes_at: Option<std::time::Instant>,
 }
 
 impl LogsView {
-    /// From the `find` result row set (`results[0]`) and the `@logs` fields.
-    pub fn parse(find: &Value, registry: &Value) -> LogsView {
+    /// From the `find` reply and, when it was read this time, the `@logs`
+    /// fields; `known` are the lanes of the previous reading.
+    pub fn parse(find: &Value, registry: Option<&Value>, known: &[String]) -> LogsView {
         let mut entries: Vec<Entry> = find["results"][0]["entries"]
             .as_array()
             .map(|a| {
@@ -97,10 +103,10 @@ impl LogsView {
                         let t = e["t_local"].as_str().unwrap_or("");
                         Some(Entry {
                             seq: e["seq"].as_u64()?,
-                            time: t.get(11..19).unwrap_or("--:--:--").to_string(),
-                            source: e["source"].as_str()?.to_string(),
+                            time: clean(t.get(11..19).unwrap_or("--:--:--")),
+                            source: clean(e["source"].as_str()?),
                             level: Level::parse(e["level"].as_str().unwrap_or("")),
-                            message: e["message"].as_str().unwrap_or("").to_string(),
+                            message: clean(e["message"].as_str().unwrap_or("")),
                             count: e["count"].as_u64().unwrap_or(1),
                             dropped: e["dropped"].as_u64(),
                         })
@@ -109,19 +115,26 @@ impl LogsView {
             })
             .unwrap_or_default();
         entries.sort_by_key(|e| std::cmp::Reverse(e.seq));
-        let mut lanes: Vec<String> = registry["sources"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s["source"].as_str())
-                    .map(|s| s.split('.').next().unwrap_or(s).to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut lanes: Vec<String> = match registry {
+            Some(r) => r["sources"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s["source"].as_str())
+                        .map(|s| clean(s.split('.').next().unwrap_or(s)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => known.to_vec(),
+        };
         lanes.extend(entries.iter().map(|e| e.lane().to_string()));
         lanes.sort();
         lanes.dedup();
-        LogsView { entries, lanes }
+        LogsView {
+            entries,
+            lanes,
+            lanes_at: registry.map(|_| std::time::Instant::now()),
+        }
     }
 }
 
@@ -134,8 +147,26 @@ pub fn poll(client: &mut McpClient, shared: &Shared) -> Result<String, LinkError
             json!({"queries": [{"view": "logs", "limit": WINDOW}], "max_bytes": 120_000}),
             t,
         )?;
-        let reg = client.call("get", json!({"ids": ["@logs"]}), t)?;
-        Ok::<_, LinkError>(LogsView::parse(&find, &reg["items"][0]["fields"]))
+        // The lane list changes rarely: the registry is read every 10 s, the
+        // tail every poll.
+        let (known, at) = shared.read(|s| match &s.logs.value {
+            Some(v) => (v.lanes.clone(), v.lanes_at),
+            None => (Vec::new(), None),
+        });
+        let reg = if at.is_some_and(|t| t.elapsed() < REGISTRY_EVERY) {
+            None
+        } else {
+            Some(client.call("get", json!({"ids": ["@logs"]}), t)?)
+        };
+        let mut v = LogsView::parse(
+            &find,
+            reg.as_ref().map(|r| &r["items"][0]["fields"]),
+            &known,
+        );
+        if reg.is_none() {
+            v.lanes_at = at; // the lanes are the old ones, and as old as they were
+        }
+        Ok::<_, LinkError>(v)
     })();
     match r {
         Ok(v) => {
@@ -364,7 +395,8 @@ mod tests {
     fn view() -> LogsView {
         LogsView::parse(
             &fixtures::logs_find_reply(),
-            &fixtures::logs_registry_fields(),
+            Some(&fixtures::logs_registry_fields()),
+            &[],
         )
     }
 
@@ -384,6 +416,23 @@ mod tests {
             ["arcade", "backup", "mcp", "plugin", "radio", "usb"]
         );
         assert_eq!(v.entries.last().unwrap().dropped, Some(120));
+    }
+
+    #[test]
+    fn lanes_are_kept_when_the_registry_is_not_read() {
+        let first = view();
+        assert!(first.lanes_at.is_some());
+        let again = LogsView::parse(&fixtures::logs_find_reply(), None, &first.lanes);
+        assert_eq!(again.lanes, first.lanes);
+        assert_eq!(again.lanes_at, None, "the registry was not read this time");
+    }
+
+    #[test]
+    fn server_text_is_cleaned() {
+        let mut f = fixtures::logs_find_reply();
+        f["results"][0]["entries"][5]["message"] = json!("hi\u{1b}[31m \u{202e}there");
+        let v = LogsView::parse(&f, None, &[]);
+        assert_eq!(v.entries[0].message, "hi[31m there");
     }
 
     #[test]
