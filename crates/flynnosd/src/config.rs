@@ -89,6 +89,20 @@ listen = \"127.0.0.1:7870\"
 sync = \"always\"            # always | manual
 recovery = \"truncate\"      # truncate | refuse (what to do with a torn last write at start)
 verify_on_start = true     # replay the whole hash chain at start
+
+# Remote MCP with OAuth (off while this section is absent). See
+# docs/design/remote-mcp.md; set the PIN first with `flynnosd grants set-pin`.
+# [remote]
+# listen = \"127.0.0.1:8790\"          # loopback only; the tunnel connects here
+# public_url = \"https://mcp.example\"
+# grant_max_days = 365
+#
+# [[remote.client]]
+# client_id = \"https://...\"          # the app's exact client id URL
+# name = \"Claude\"
+# agent = \"claude\"                   # grants write as remote-claude[-label]
+# redirect_uris = [\"https://...\"]
+# scopes = [\"flynnos:read\", \"flynnos:write\"]
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]

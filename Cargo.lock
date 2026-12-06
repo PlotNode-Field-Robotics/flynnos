@@ -879,6 +879,8 @@ dependencies = [
  "flynnos-tickets",
  "flynnos-tron",
  "http",
+ "hyper",
+ "hyper-util",
  "iotower",
  "libc",
  "lightcycle",

@@ -32,7 +32,7 @@ use flynnos_auth::{AuthDir, Engine, OsRng, ScopeSet, pin, secret};
 use iotower::Level;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The largest `/mcp` body accepted (checked before parsing).
 pub const MAX_MCP_BODY: usize = 1024 * 1024;
@@ -86,7 +86,8 @@ struct Limits {
 
 /// The remote endpoints' shared state.
 pub struct Remote {
-    pub engine: Engine,
+    /// Swapped whole when the config is reloaded ([`Remote::set_engine`]).
+    engine: std::sync::RwLock<Arc<Engine>>,
     pub dir: AuthDir,
     host: String,
     logs: Arc<iotower::LogBus>,
@@ -113,7 +114,7 @@ impl Remote {
             .map_or(engine.issuer.as_str(), |(_, h)| h)
             .to_string();
         Remote {
-            engine,
+            engine: std::sync::RwLock::new(Arc::new(engine)),
             dir,
             host,
             logs,
@@ -128,6 +129,23 @@ impl Remote {
             wall,
             zone,
         }
+    }
+
+    /// The engine as configured now.
+    pub fn engine(&self) -> Arc<Engine> {
+        Arc::clone(&self.engine.read().expect("engine lock"))
+    }
+
+    /// Use a new client allowlist and grant lifetime at once (a config
+    /// reload): narrowing a client narrows its live grants on their next
+    /// request. The public URL cannot change without a restart.
+    pub fn set_engine(&self, e: Engine) -> Result<(), String> {
+        if e.issuer != self.engine().issuer {
+            return Err("public_url changed; restart the service to use it".into());
+        }
+        *self.engine.write().expect("engine lock") = Arc::new(e);
+        self.audit(Level::Warn, "clients.reloaded", &[]);
+        Ok(())
     }
 
     fn now(&self) -> i64 {
@@ -193,7 +211,7 @@ impl Remote {
     fn resource_metadata_url(&self) -> String {
         format!(
             "{}/.well-known/oauth-protected-resource/mcp",
-            self.engine.issuer
+            self.engine().issuer
         )
     }
 }
@@ -294,8 +312,12 @@ fn one(f: &[(String, String)], k: &str) -> Result<Option<String>, String> {
 /// cloudflared reaches the loopback listener), else `direct`. Used for
 /// limits and logs, never to grant anything.
 pub fn source_of(h: &HeaderMap, peer: Option<std::net::IpAddr>) -> String {
+    // the header is believed only from a loopback peer (cloudflared on this
+    // machine), or with no peer at all (in-process callers and tests)
+    let trusted = peer.is_none_or(|p| p.is_loopback());
     let ip = h
         .get("cf-connecting-ip")
+        .filter(|_| trusted)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
         .or(peer);
@@ -378,7 +400,7 @@ where
     let cfg = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_allowed_hosts(vec![remote.host.clone()])
-        .with_allowed_origins(vec![remote.engine.issuer.clone()])
+        .with_allowed_origins(vec![remote.engine().issuer.clone()])
         .enforce_origin_validation();
     let svc: StreamableHttpService<FlynnServer<S>, LocalSessionManager> =
         StreamableHttpService::new(move || Ok(server.clone()), Default::default(), cfg);
@@ -405,6 +427,94 @@ where
         .layer(axum::middleware::from_fn_with_state(remote, host_guard))
 }
 
+/// The time a client has to send a request's headers (also between
+/// requests on a kept-alive connection).
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// The time a request has to get its response started.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest a connection may live; then it is closed gracefully.
+pub const CONNECTION_MAX: Duration = Duration::from_secs(10 * 60);
+/// At most this many connections at once; more wait in the backlog.
+pub const MAX_CONNECTIONS: usize = 256;
+
+/// Serve `app` on `listener` until `stop` is cancelled: HTTP/1.1 with a
+/// header-read timeout, a per-request timeout, a connection lifetime cap, a
+/// connection cap, and the peer address ([`PeerAddr`]) on every request.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    stop: tokio_util::sync::CancellationToken,
+) -> std::io::Result<()> {
+    use hyper::server::conn::http1;
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    use tower::ServiceExt;
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        let permit = tokio::select! {
+            _ = stop.cancelled() => break,
+            p = slots.clone().acquire_owned() => p.expect("never closed"),
+        };
+        let (stream, peer) = tokio::select! {
+            _ = stop.cancelled() => break,
+            r = listener.accept() => match r {
+                Ok(x) => x,
+                // out of file descriptors and the like: back off, keep going
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+        };
+        let app = app.clone();
+        let stop = stop.clone();
+        conns.spawn(async move {
+            let _permit = permit;
+            let svc = hyper::service::service_fn(
+                move |mut req: hyper::Request<hyper::body::Incoming>| {
+                    req.extensions_mut().insert(PeerAddr(peer));
+                    let app = app.clone();
+                    async move {
+                        let req = req.map(Body::new);
+                        let resp =
+                            match tokio::time::timeout(REQUEST_TIMEOUT, app.oneshot(req)).await {
+                                Ok(r) => r.unwrap_or_else(|never| match never {}),
+                                Err(_) => {
+                                    plain(StatusCode::REQUEST_TIMEOUT, "the request took too long")
+                                }
+                            };
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                },
+            );
+            let conn = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), svc);
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                _ = stop.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.as_mut()).await;
+                }
+                _ = tokio::time::sleep(CONNECTION_MAX) => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.as_mut()).await;
+                }
+            }
+        });
+        // reap finished connections so the set stays small
+        while conns.try_join_next().is_some() {}
+    }
+    // let open connections finish (each has its own 5 s cap)
+    let _ = tokio::time::timeout(Duration::from_secs(6), async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
+}
+
 /// Every route answers only for the issuer's host (DNS-rebinding guard).
 async fn host_guard(State(r): State<Arc<Remote>>, req: Request, next: Next) -> Response {
     let ok = req
@@ -422,8 +532,8 @@ async fn resource_meta(State(r): State<Arc<Remote>>) -> Response {
     json_resp(
         StatusCode::OK,
         json!({
-            "resource": r.engine.resource,
-            "authorization_servers": [r.engine.issuer],
+            "resource": r.engine().resource,
+            "authorization_servers": [r.engine().issuer],
             "scopes_supported": [flynnos_auth::scope::READ, flynnos_auth::scope::WRITE],
             "bearer_methods_supported": ["header"],
             "resource_name": "FlynnOS",
@@ -432,7 +542,7 @@ async fn resource_meta(State(r): State<Arc<Remote>>) -> Response {
 }
 
 async fn as_meta(State(r): State<Arc<Remote>>) -> Response {
-    let i = &r.engine.issuer;
+    let i = &r.engine().issuer;
     json_resp(
         StatusCode::OK,
         json!({
@@ -473,14 +583,16 @@ async fn authorize(State(r): State<Arc<Remote>>, req: Request) -> Response {
         Ok(p) => p,
         Err(m) => return page::error(StatusCode::BAD_REQUEST, &m),
     };
-    let checked = match r.engine.check_authorize(&p) {
+    let checked = match r.engine().check_authorize(&p) {
         Ok(c) => c,
         Err(e) => return authorize_error(&r, e, &source, p.client_id.as_deref()),
     };
     let now = r.now();
     let opened = match r.update(|st| {
-        let o = r.engine.open_consent(st, &checked, &source, now, &OsRng)?;
-        let view = r.engine.consent_view(st, &o.id, &o.cookie, now);
+        let o = r
+            .engine()
+            .open_consent(st, &checked, &source, now, &OsRng)?;
+        let view = r.engine().consent_view(st, &o.id, &o.cookie, now);
         Ok::<_, AuthorizeError>((o, view))
     }) {
         Ok(Ok(x)) => x,
@@ -549,7 +661,10 @@ async fn confirm(State(r): State<Arc<Remote>>, req: Request) -> Response {
         .headers()
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|o| o == r.engine.issuer || o == format!("{}:443", r.engine.issuer));
+        .is_some_and(|o| {
+            let iss = r.engine().issuer.clone();
+            o == iss || o == format!("{iss}:443")
+        });
     if !origin_ok {
         return page::error(
             StatusCode::FORBIDDEN,
@@ -624,7 +739,7 @@ async fn confirm(State(r): State<Arc<Remote>>, req: Request) -> Response {
     };
     let now = r.now();
     let begun = match r.update(|st| {
-        r.engine.begin_confirm(
+        r.engine().begin_confirm(
             st,
             pin_hash.is_some(),
             &id,
@@ -651,7 +766,7 @@ async fn confirm(State(r): State<Arc<Remote>>, req: Request) -> Response {
                 .unwrap_or(false);
             let now = r.now();
             match r.update(|st| {
-                r.engine
+                r.engine()
                     .finish_confirm(st, &id, scopes, label, ok, &source, now, &OsRng)
             }) {
                 Ok(c) => {
@@ -685,7 +800,7 @@ fn confirm_response(r: &Remote, c: Confirmed, id: &str, cookie: &str, source: &s
             let now = r.now();
             match r
                 .read()
-                .map(|st| r.engine.consent_view(&st, id, cookie, now))
+                .map(|st| r.engine().consent_view(&st, id, cookie, now))
             {
                 Ok(Some(v)) => page::consent(&v, Some(&message), &r.zone),
                 Ok(None) => page::error(
@@ -808,7 +923,7 @@ async fn token(State(r): State<Arc<Remote>>, req: Request) -> Response {
         return resp;
     }
     let now = r.now();
-    let out = match r.update(|st| r.engine.token(st, &tr, now, &OsRng)) {
+    let out = match r.update(|st| r.engine().token(st, &tr, now, &OsRng)) {
         Ok(o) => o,
         Err(resp) => return resp,
     };
@@ -907,7 +1022,7 @@ async fn revoke(State(r): State<Arc<Remote>>, req: Request) -> Response {
             .unwrap_or_else(|| oauth_error("invalid_request", "token is missing"));
     };
     let now = r.now();
-    match r.update(|st| r.engine.revoke_token(st, &tok, now)) {
+    match r.update(|st| r.engine().revoke_token(st, &tok, now)) {
         Ok(Some(g)) => {
             r.audit(
                 Level::Warn,
@@ -958,7 +1073,7 @@ async fn mcp_guard(State(r): State<Arc<Remote>>, req: Request, next: Next) -> Re
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let Some(who) = r.engine.check_access(&st, &tok, r.now()) else {
+    let Some(who) = r.engine().check_access(&st, &tok, r.now()) else {
         // only failures count against a source: Claude's traffic shares
         // Anthropic's egress addresses, so a valid token is never refused
         // for what others sent from the same address

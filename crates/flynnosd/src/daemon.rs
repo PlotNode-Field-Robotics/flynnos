@@ -27,7 +27,12 @@ pub struct Runtime {
     /// I/O TOWER, the one log feed every component writes to and the Logs
     /// lens and MCP (`logs.tail`, `logs.summary`) read.
     pub logs: Arc<iotower::LogBus>,
+    /// The config file, re-read for `[[remote.client]]` changes.
+    pub config_file: PathBuf,
 }
+
+/// How often the remote listener checks the config file for client changes.
+const CONFIG_POLL: Duration = Duration::from_secs(5);
 
 /// Start every component. This is the one place components are added.
 ///
@@ -42,10 +47,17 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     let system = Arc::new(recognizer::SystemStatus::platform());
     rt.status.attach_system(Arc::clone(&system));
     handles.push(poll_system(Arc::clone(&system), rt.shutdown.clone()));
-    match serve_mcp_socket(rt, system) {
+    match serve_mcp_socket(rt, Arc::clone(&system)) {
         Ok(h) => handles.push(h),
         // the service runs on without it; stdio clients then say why
         Err(e) => logging::warn("mcp socket off", &[("error", &e)]),
+    }
+    if let Some(remote) = rt.config.remote.as_ref().filter(|r| r.enabled) {
+        match serve_remote(rt, remote, system) {
+            Ok(h) => handles.push(h),
+            // the rest of the service runs on; the reason is in the log
+            Err(e) => logging::error("remote MCP off", &[("error", &e)]),
+        }
     }
     if rt.config.health_enabled {
         let addr = rt.config.health_listen;
@@ -138,6 +150,129 @@ fn serve_mcp_socket(
             runtime.shutdown_timeout(Duration::from_secs(2));
         })
         .map_err(|e| format!("cannot start the MCP socket thread: {e}"))
+}
+
+/// Remote MCP with OAuth (`[remote]`, docs/design/remote-mcp.md): the
+/// `flynnos_mcp::remote` router on a loopback address for the tunnel, over
+/// the same kernel, log feed and system monitor as the local socket. Every
+/// remote caller is an agent with its grant's scopes, never the owner.
+fn serve_remote(
+    rt: &Runtime,
+    cfg: &crate::config::Remote,
+    system: Arc<recognizer::SystemStatus>,
+) -> Result<JoinHandle<()>, String> {
+    use flynnos_mcp::remote;
+    if !cfg.listen.ip().is_loopback() {
+        return Err("remote.listen must be a loopback address".into());
+    }
+    let engine = cfg.engine()?;
+    let dir = flynnos_auth::AuthDir::open(rt.dirs.data.join(crate::store::AUTH_DIR))
+        .map_err(|e| e.to_string())?;
+    if dir.pin().map_err(|e| e.to_string())?.is_none() {
+        logging::warn(
+            "no owner PIN is set; consent pages will refuse until `flynnosd grants set-pin`",
+            &[],
+        );
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("remote")
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the remote runtime: {e}"))?;
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind(cfg.listen))
+        .map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
+    let core = Arc::new(
+        flynnos_mcp::Core::new(
+            Arc::clone(&rt.tron),
+            flynnos_mcp::Config {
+                read_only: false,
+                default_actor: None,
+                time_zone: rt.config.time_zone.clone(),
+            },
+        )
+        .with_logs(Arc::clone(&rt.logs))
+        .with_system(system, true),
+    );
+    let state = Arc::new(remote::Remote::new(
+        engine,
+        dir,
+        Arc::clone(&rt.logs),
+        remote::system_wall(),
+        rt.config.time_zone.clone(),
+    ));
+    // [[remote.client]] changes (and grant_max_days) apply without a restart:
+    // the config file is checked every few seconds; a bad edit is logged and
+    // the running allowlist stays
+    let reloader = {
+        let state = Arc::clone(&state);
+        let path = rt.config_file.clone();
+        let stop = rt.shutdown.clone();
+        let mut seen = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        move || {
+            while !stop.sleep(CONFIG_POLL) {
+                let now = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if now == seen {
+                    continue;
+                }
+                seen = now;
+                let fresh = crate::config::Config::load(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|c| {
+                        c.remote
+                            .ok_or_else(|| "[remote] is gone; restart to turn it off".to_string())
+                    })
+                    .and_then(|r| r.engine());
+                match fresh.and_then(|e| state.set_engine(e)) {
+                    Ok(()) => logging::info("remote clients reloaded", &[]),
+                    Err(e) => logging::error("remote clients not reloaded", &[("error", &e)]),
+                }
+            }
+        }
+    };
+    let app = remote::router(
+        flynnos_mcp::FlynnServer {
+            core: Arc::clone(&core),
+        },
+        state,
+    );
+    logging::info(
+        "remote mcp up",
+        &[
+            ("listen", &cfg.listen.to_string()),
+            ("public_url", &cfg.public_url),
+            (
+                "clients",
+                &cfg.clients.iter().filter(|c| c.enabled).count().to_string(),
+            ),
+        ],
+    );
+    let shutdown = rt.shutdown.clone();
+    std::thread::Builder::new()
+        .name("remote-mcp".into())
+        .spawn(move || {
+            let stop = tokio_util::sync::CancellationToken::new();
+            let watcher = {
+                let stop = stop.clone();
+                runtime.spawn_blocking(move || {
+                    while !shutdown.sleep(Duration::from_secs(3600)) {}
+                    stop.cancel();
+                })
+            };
+            let reload = runtime.spawn_blocking(reloader);
+            if let Err(e) = runtime.block_on(remote::serve(listener, app, stop.clone())) {
+                logging::error("remote mcp stopped", &[("error", &e.to_string())]);
+            }
+            stop.cancel();
+            if !runtime.block_on(flynnos_mcp::hub::drain(&core, flynnos_mcp::hub::DRAIN_CAP)) {
+                logging::warn("remote mcp calls still running after the drain time", &[]);
+            }
+            drop(watcher);
+            drop(reload);
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        })
+        .map_err(|e| format!("cannot start the remote MCP thread: {e}"))
 }
 
 /// The machine's own log sources for I/O TOWER, each only where the machine
@@ -312,6 +447,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         config: Arc::new(ctx.config.clone()),
         dirs: ctx.dirs.clone(),
         logs,
+        config_file: ctx.config_file.clone(),
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);
