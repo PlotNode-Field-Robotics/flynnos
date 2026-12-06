@@ -1,6 +1,6 @@
 //! The rmcp handler: lists the catalog and hands calls to [`Core`].
 
-use crate::core::{Core, Ident};
+use crate::core::{Core, Ident, RemoteIdentity};
 use flynnos_items::model::Actor;
 use rmcp::{
     ServerHandler,
@@ -32,10 +32,20 @@ fn clean(s: &str) -> Option<String> {
     ok.then(|| s.to_owned())
 }
 
-/// Identity: HTTP headers when the request came over HTTP, else the
-/// configured default. Self-asserted; not authenticated.
+/// Identity: the grant's, when the remote auth layer put one on the
+/// request (headers are then ignored); else HTTP headers (self-asserted,
+/// never a reserved `remote-` name); else the configured default.
 pub fn ident_of(default: &Option<Actor>, ext: &rmcp::model::Extensions) -> Ident {
     if let Some(parts) = ext.get::<http::request::Parts>() {
+        if let Some(r) = parts.extensions.get::<RemoteIdentity>() {
+            return Ident {
+                actor: Some(Actor {
+                    agent: r.agent.clone(),
+                    session: r.session.clone(),
+                }),
+                scopes: Some(r.scopes.clone()),
+            };
+        }
         let h = |n: &str| {
             parts
                 .headers
@@ -43,19 +53,18 @@ pub fn ident_of(default: &Option<Actor>, ext: &rmcp::model::Extensions) -> Ident
                 .and_then(|v| v.to_str().ok())
                 .and_then(clean)
         };
-        return match h("x-flynnos-agent") {
+        return match h("x-flynnos-agent").filter(|a| !flynnos_auth::client::is_remote_name(a)) {
             Some(agent) => Ident {
                 actor: Some(Actor {
                     agent,
                     session: h("x-flynnos-session").unwrap_or_else(|| "http".into()),
                 }),
+                scopes: None,
             },
-            None => Ident { actor: None },
+            None => Ident::local(None),
         };
     }
-    Ident {
-        actor: default.clone(),
-    }
+    Ident::local(default.clone())
 }
 
 impl<S> ServerHandler for FlynnServer<S>
@@ -74,9 +83,18 @@ where
     fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + MaybeSendFuture + '_ {
-        let tools = self.core.catalog.iter().map(|t| t.to_tool()).collect();
+        // a remote caller sees only the tools its scopes allow, so it never
+        // tries one it cannot use (no step-up loop)
+        let who = ident_of(&self.core.cfg.default_actor, &context.extensions);
+        let tools = self
+            .core
+            .catalog
+            .iter()
+            .filter(|t| who.may_use(t))
+            .map(|t| t.to_tool())
+            .collect();
         std::future::ready(Ok(ListToolsResult {
             tools,
             ..Default::default()
@@ -107,11 +125,18 @@ where
                 core.call_with(&request.name, request.arguments, &who, &meta)
             })
             .await
-            .map_err(|e| ErrorData::internal_error(format!("tool task failed: {e}"), None))?;
+            .map_err(|_| {
+                ErrorData::internal_error("the tool call failed inside the server", None)
+            })?;
             Ok(CallToolResponse::Complete(r))
         }
     }
 
+    /// rmcp calls this only to check `Mcp-Param-*` headers against a tool's
+    /// input schema (SEP-2243), with no request and so no caller identity:
+    /// it cannot follow a remote caller's scopes. It gives away nothing the
+    /// public catalog does not, and every call is still checked against the
+    /// scopes in the core (`tools/list` is filtered per caller).
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
         self.core
             .catalog

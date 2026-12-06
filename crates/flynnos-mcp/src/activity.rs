@@ -573,6 +573,7 @@ mod tests {
                 agent: a.into(),
                 session: s.into(),
             }),
+            scopes: None,
         };
         let none = CallMeta::default();
         assert_ne!(
@@ -580,7 +581,13 @@ mod tests {
             session_key(&w("a", "b/c"), &none)
         );
         assert_ne!(
-            session_key(&Ident { actor: None }, &none),
+            session_key(
+                &Ident {
+                    actor: None,
+                    scopes: None
+                },
+                &none
+            ),
             session_key(&w("anonymous", ""), &none)
         );
         let m = CallMeta {

@@ -226,7 +226,7 @@ where
 async fn main() {
     let o = opts();
     if let Some(a) = &o.agent
-        && !ok_name(a)
+        && !cli::ok_local_agent(a)
     {
         die("--agent must be 1-48 characters of letters, digits, . _ -");
     }

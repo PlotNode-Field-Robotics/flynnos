@@ -27,6 +27,19 @@ where
 {
     /// Identity and read-only checks shared by the write tools.
     fn writer(&self, op: &str, who: &Ident, needs_write: bool) -> Result<Actor, CallToolResult> {
+        if let Some(need) = who.missing_scope(needs_write) {
+            return Err(write_refused(
+                op,
+                if need == flynnos_auth::scope::WRITE {
+                    "read_only"
+                } else {
+                    "not_permitted"
+                },
+                format!("this connection's grant does not include {need}; nothing was written"),
+                json!({}),
+                json!({}),
+            ));
+        }
         if needs_write && self.cfg.read_only {
             return Err(write_refused(
                 op,
@@ -1105,5 +1118,74 @@ mod tests {
     fn pointer_segments_are_escaped() {
         let p = pointer(&["ops".into(), "0".into(), "set".into(), "a/b~c".into()]);
         assert_eq!(p, "/ops/0/set/a~1b~0c");
+    }
+}
+
+#[cfg(test)]
+mod scope_gate {
+    //! The second layer: every write handler refuses a caller whose scopes
+    //! lack flynnos:write even when called past the dispatch check.
+    use crate::core::{Config, Core, Ident};
+    use disc_store_file::MemStore;
+    use flynnos_auth::ScopeSet;
+    use flynnos_items::TestSchema;
+    use flynnos_items::model::Actor;
+    use flynnos_items::store::{CounterRng, ManualClock};
+    use flynnos_platform::HomeZone;
+    use flynnos_tron::{Plugins, Tron, TronConfig};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    #[test]
+    fn every_write_handler_checks_the_scopes() {
+        let tron = Tron::boot(
+            MemStore::new(),
+            Plugins::schema_only(Arc::new(TestSchema::default())),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(10_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap();
+        let core = Core::new(
+            Arc::new(tron),
+            Config {
+                read_only: false,
+                default_actor: None,
+                time_zone: HomeZone::default(),
+            },
+        );
+        let ro = Ident {
+            actor: Some(Actor {
+                agent: "remote-claude".into(),
+                session: "g1.s1".into(),
+            }),
+            scopes: Some(ScopeSet::read_only()),
+        };
+        let none = Ident {
+            scopes: Some(ScopeSet::new()),
+            ..ro.clone()
+        };
+        let args = json!({"plan_id": "pl-1", "idempotency_key": "key-gate-0001", "ids": ["FT-1"], "id": "FT-1", "text": "x"});
+        let code = |r: rmcp::model::CallToolResult| -> Value {
+            r.structured_content.unwrap()["error"]["code"].clone()
+        };
+        let inline =
+            json!({"ops": [{"op":"mark_seen","ids":["FT-1"]}], "idempotency_key": "key-gate-0002"});
+        let claims =
+            json!({"claims": [{"id":"FT-1","claim_key":"c"}], "idempotency_key": "key-gate-0003"});
+        let comments =
+            json!({"comments": [{"id":"FT-1","text":"x"}], "idempotency_key": "key-gate-0004"});
+        for (name, r) in [
+            ("apply", core.apply(&args, &ro)),
+            ("apply inline mark_seen", core.apply(&inline, &ro)),
+            ("claim", core.claim(&args, &ro)),
+            ("release", core.release(&args, &ro)),
+            ("release batch", core.release(&claims, &ro)),
+            ("comment", core.comment(&args, &ro)),
+            ("comment batch", core.comment(&comments, &ro)),
+        ] {
+            assert_eq!(code(r), "read_only", "{name}");
+        }
+        assert_eq!(code(core.plan(&json!({"ops": []}), &none)), "not_permitted");
     }
 }

@@ -137,6 +137,12 @@ pub fn ok_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// An agent name a local client may use: [`ok_name`] and not the reserved
+/// `remote-` prefix, which only remote grants write as.
+pub fn ok_local_agent(s: &str) -> bool {
+    ok_name(s) && !flynnos_auth::client::is_remote_name(s)
+}
+
 /// Equal bytes, in time that does not depend on where they first differ.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     let mut d = a.len() ^ b.len();
@@ -262,6 +268,14 @@ mod tests {
         // the scheme matters: the bare token is not enough
         assert!(!bearer_ok(Some("tok"), "tok"));
         assert!(!bearer_ok(Some("bearer tok"), "tok"));
+    }
+
+    #[test]
+    fn remote_prefix_is_reserved_for_local_agents() {
+        assert!(ok_local_agent("claude"));
+        assert!(ok_local_agent("remotely"));
+        assert!(!ok_local_agent("remote-claude"));
+        assert!(ok_name("remote-claude"), "still a well-formed name");
     }
 
     // ---- ok_name ----

@@ -34,6 +34,40 @@ pub struct Config {
 #[derive(Clone, Debug, Default)]
 pub struct Ident {
     pub actor: Option<Actor>,
+    /// A remote caller's effective scopes (its grant ∩ its client's config),
+    /// checked on every call. `None` for a local client (stdio, the hub
+    /// socket, loopback HTTP), which only the server's `read_only` limits.
+    pub scopes: Option<flynnos_auth::ScopeSet>,
+}
+
+impl Ident {
+    /// A local caller with this actor.
+    pub fn local(actor: Option<Actor>) -> Ident {
+        Ident {
+            actor,
+            scopes: None,
+        }
+    }
+
+    /// The scope a call to a tool (`write` = the tool's write flag) needs
+    /// that this caller lacks, if any.
+    pub fn missing_scope(&self, write: bool) -> Option<&'static str> {
+        self.scopes.as_ref().and_then(|s| s.missing_for_tool(write))
+    }
+
+    /// May this caller see (and call) this tool?
+    pub fn may_use(&self, t: &ToolDef) -> bool {
+        self.missing_scope(t.write).is_none()
+    }
+}
+
+/// What the remote auth layer puts on an HTTP request: the only identity a
+/// remote request has (headers are ignored when it is present).
+#[derive(Clone, Debug)]
+pub struct RemoteIdentity {
+    pub agent: String,
+    pub session: String,
+    pub scopes: flynnos_auth::ScopeSet,
 }
 
 pub struct Core<S: disc::Store> {
@@ -221,6 +255,14 @@ where
                 &[],
             );
         };
+        if let Some(need) = who.missing_scope(def.write) {
+            return error(
+                "not_permitted",
+                format!("this connection's grant does not include {need}; nothing was done"),
+                json!({"needs_scope": need}),
+                &[],
+            );
+        }
         let args = Value::Object(args.unwrap_or_default());
         let mut errs = Vec::new();
         validate::check(&def.schema, &args, "", &mut errs);

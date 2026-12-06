@@ -213,8 +213,13 @@ impl Hello {
         }
         let agent = match v.get("agent") {
             None | Some(Value::Null) => None,
-            Some(Value::String(a)) if ok_name(a) => Some(a.clone()),
-            Some(_) => return Err("agent must be 1-48 characters of letters, digits, . _ -".into()),
+            Some(Value::String(a)) if crate::cli::ok_local_agent(a) => Some(a.clone()),
+            Some(_) => {
+                return Err(
+                    "agent must be 1-48 characters of letters, digits, . _ - and not start with remote-"
+                        .into(),
+                );
+            }
         };
         let session = match v.get("session").and_then(Value::as_str) {
             Some(s) if ok_name(s) => s.to_owned(),
