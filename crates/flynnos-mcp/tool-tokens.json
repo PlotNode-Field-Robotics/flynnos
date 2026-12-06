@@ -1,0 +1,44 @@
+{
+  "estimated": true,
+  "hash": "444683ad08dfbed94ace5919ba6ce8fd305d74fa27640c60e4c28bb22dcfbb61",
+  "instructions_tokens": 117,
+  "method": "estimate: characters / 3.0, rounded up (conservative); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
+  "tools": [
+    {
+      "name": "brief",
+      "tokens": 247
+    },
+    {
+      "name": "find",
+      "tokens": 584
+    },
+    {
+      "name": "get",
+      "tokens": 381
+    },
+    {
+      "name": "history",
+      "tokens": 403
+    },
+    {
+      "name": "plan",
+      "tokens": 515
+    },
+    {
+      "name": "apply",
+      "tokens": 276
+    },
+    {
+      "name": "claim",
+      "tokens": 467
+    },
+    {
+      "name": "release",
+      "tokens": 468
+    },
+    {
+      "name": "comment",
+      "tokens": 419
+    }
+  ]
+}

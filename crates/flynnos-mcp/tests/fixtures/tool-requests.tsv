@@ -1,0 +1,82 @@
+# tool<TAB>sample request. Plain wording an agent or person might use; the
+# retrieval test checks the tool lands in the BM25 top 5 (F-023).
+brief	what changed since I last looked
+brief	give me an overview of what is in progress and what is blocked
+brief	where do I start on this project
+brief	who is working on what right now
+brief	what should I work on next
+brief	show me the suggested next work
+brief	catch me up on the latest changes since my marker
+brief	which items are blocked and who holds the claims
+find	search for tickets about login
+find	list all open tasks with priority 1
+find	how many epics are there
+find	show every item with status doing
+find	look for items that mention the schema
+find	which tasks are blocked
+find	list closed items
+find	query items by kind and filter
+find	count the tasks that nobody has claimed
+find	get a page of rows with a cursor
+get	read ticket FT-12
+get	show me the full details of these three items
+get	fetch the work view of an item with its links and blockers
+get	open several items by id at once
+get	what is the current version of FT-5
+get	read the last comment and live claim on an item
+get	return only the title and status fields of an item
+get	view the history of changes for one item id
+history	who changed this item and when
+history	show the change feed after marker m:120
+history	list recent changes to FT-12 newest first
+history	follow the feed of every change
+history	what did people edit on these items
+history	audit trail for an item
+plan	preview what happens if I close these tickets
+plan	create an epic with child tasks in one batch
+plan	what would change if I update the status of FT-5
+plan	tag many items at once without writing anything
+plan	move a task under another parent as a dry run
+plan	link two items and check the batch for problems
+plan	prepare a batch of edits to review before committing
+apply	commit the plan I just previewed
+apply	write the changes of plan pl-4101
+apply	execute my plan all or nothing
+apply	retry the commit safely with the same idempotency key
+apply	make the batch real in the ledger
+claim	take a lease on FT-12 before I start work
+claim	lock these items so nobody else changes them
+claim	renew my lease for another ten minutes
+claim	reserve a ticket for myself
+claim	get a claim token for long work
+claim	extend the ttl of my claim
+release	give back my lease on FT-12
+release	let go of the claims I hold
+release	release several claims at once
+release	I lost the token, release the claim anyway
+release	free the items I locked
+comment	leave a note on FT-12
+comment	add a comment saying it is blocked on the schema
+comment	append notes to many items in one call
+comment	write a status update on the ticket
+comment	post a message without editing the item
+brief	orient me before I start
+brief	status overview of the board
+brief	what is going on in the project today
+find	search the backlog for anything about invoices
+find	list the tasks that are still open
+find	how many tickets are closed
+find	look up tickets by tag
+get	show me ticket FT-40
+get	read these two items in detail
+get	load the details of an epic
+history	what happened to this ticket over time
+history	changelog of recent edits
+plan	dry run of a bulk change
+plan	check what a rename would do before doing it
+apply	execute the prepared plan
+apply	confirm and write the batch
+claim	I am starting on this, mark it as mine
+release	I am done working on this, hand it back
+comment	note a decision on the ticket
+comment	reply to a ticket with an update
