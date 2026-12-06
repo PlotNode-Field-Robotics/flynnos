@@ -279,3 +279,27 @@ fn a_hundred_op_device_reads_stay_small() {
     assert_eq!(hub.read("@device/lab/ops").unwrap()["count"], 109);
     assert!(ops.len() < 16_000, "{}", ops.len());
 }
+
+#[test]
+fn rate_limits_survive_a_restart() {
+    let dir = std::env::temp_dir().join(format!("flynnos-rates-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("rates.json");
+    let g = Grant::all();
+    let none = json!({});
+    let c = call("lab", "fake.service.restart", &none);
+    {
+        let fake = Arc::new(FakeDevice::new());
+        let hub = hub_with(fake, CFG).persist_rates(file.clone());
+        hub.run(&g, &c, 5_000).unwrap();
+    }
+    let fake = Arc::new(FakeDevice::new());
+    let hub = hub_with(fake.clone(), CFG).persist_rates(file.clone());
+    assert_eq!(hub.run(&g, &c, 6_000).unwrap_err().code, "too_many");
+    hub.run(&g, &c, 5_000 + 600_000).unwrap();
+    // a damaged file means empty limits, not a refusal to start
+    std::fs::write(&file, "{{{").unwrap();
+    let hub = hub_with(fake, CFG).persist_rates(file);
+    hub.run(&g, &c, 1).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
