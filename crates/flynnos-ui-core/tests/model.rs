@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use flynnos_ui_core::view::OverlayVm;
 use flynnos_ui_core::{
     ActionId, BootCheck, CheckState, Effect, Event, GriddStatus, Key, KeyMatch, KeyPress, KeySeq,
-    Mode, Model, PanelId, Rect, ScreenVm, StubLens,
+    Mode, Model, PanelId, Rect, Role, ScreenVm, Span, StubLens, TerminalVm,
 };
 
 fn key(s: &str) -> Event {
@@ -89,7 +89,7 @@ fn footer_hints_match_the_key_map_and_the_keymap() {
         [
             "⌘K command",
             "f hints",
-            "⌘` terminal",
+            "⌘T terminal",
             "l logs",
             "t tickets",
             "m claude live",
@@ -388,9 +388,9 @@ fn help_lists_root_keys_and_terminal_is_a_placeholder() {
         "prefixes show as groups"
     );
     keys(&mut m, "esc");
-    keys(&mut m, "cmd-`");
+    keys(&mut m, "cmd-t");
     assert!(matches!(m.view().overlay, Some(OverlayVm::Terminal { .. })));
-    keys(&mut m, "cmd-`");
+    keys(&mut m, "cmd-t");
     assert!(m.view().overlay.is_none());
 }
 
@@ -1030,4 +1030,67 @@ fn hints_follow_a_resize() {
         let r = rects.iter().find(|(q, _)| *q == p).unwrap().1;
         assert_eq!((h.x, h.y), (r.x + 1, r.y));
     }
+}
+
+fn live_terminal() -> TerminalVm {
+    TerminalVm {
+        title: "arcade".into(),
+        lines: vec![vec![Span::new("arcade> ", Role::Accent)]],
+        cursor: Some((8, 0)),
+        live: true,
+        status: "ssh".into(),
+    }
+}
+
+#[test]
+fn the_terminal_asks_the_shell_for_a_session_and_owns_the_keys_while_it_lives() {
+    let mut m = main_at(120, 40);
+    // open: the shell is asked to start a session
+    assert_eq!(keys(&mut m, "cmd-t"), vec![Effect::TerminalOpen]);
+    let Some(OverlayVm::Terminal { screen: None, .. }) = m.view().overlay else {
+        panic!("a pop-up without a screen yet")
+    };
+    // no live session yet: keys are the UI's (esc closes and tells the shell)
+    assert_eq!(keys(&mut m, "esc"), vec![Effect::TerminalClose]);
+    assert!(m.view().overlay.is_none());
+
+    keys(&mut m, "cmd-t");
+    m.update(Event::Terminal(Some(live_terminal())));
+    let Some(OverlayVm::Terminal {
+        screen: Some(t), ..
+    }) = m.view().overlay
+    else {
+        panic!("the session's screen")
+    };
+    assert!(t.live && t.cursor == Some((8, 0)));
+    // live: everything goes to the shell, the leader, esc, `l`, `?` and `:` included
+    for k in ["l", "esc", "space", "?", ":", "ctrl-c", "tab", "f"] {
+        let kp = KeyPress::parse(k).unwrap();
+        assert_eq!(keys(&mut m, k), vec![Effect::TerminalKey(kp)], "{k}");
+    }
+    assert!(matches!(m.view().overlay, Some(OverlayVm::Terminal { .. })));
+    assert_eq!(m.mode(), Mode::Normal);
+    // PORTAL's own keys still work
+    assert_eq!(keys(&mut m, "cmd-q"), vec![Effect::Quit]);
+    assert_eq!(keys(&mut m, "cmd-t"), vec![Effect::TerminalClose]);
+    assert!(m.view().overlay.is_none());
+
+    // a session that ended gives the keyboard back
+    keys(&mut m, "cmd-t");
+    let mut ended = live_terminal();
+    ended.live = false;
+    ended.status = "session ended".into();
+    m.update(Event::Terminal(Some(ended)));
+    assert_eq!(keys(&mut m, "esc"), vec![Effect::TerminalClose]);
+}
+
+#[test]
+fn the_terminal_grid_is_what_the_popup_draws() {
+    let (c, r) = flynnos_ui_core::terminal_grid(120, 40);
+    let rect = flynnos_ui_core::terminal_rect(120, 40);
+    assert_eq!((c, r), (rect.width - 4, rect.height - 2));
+    assert!(rect.x + rect.width <= 120 && rect.y + rect.height <= 40);
+    // tiny windows still give a usable, in-bounds box
+    let rect = flynnos_ui_core::terminal_rect(30, 6);
+    assert!(rect.x + rect.width <= 30 && rect.y + rect.height <= 6);
 }
