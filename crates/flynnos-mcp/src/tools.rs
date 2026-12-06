@@ -56,6 +56,7 @@ fn max_bytes() -> Value {
 /// one of `queries`).
 fn find_query_props() -> Value {
     json!({
+        "view":{"enum":["logs"]},
         "kinds":{"type":"array","items":{"type":"string"},"maxItems":10},
         "state":{"type":"string","enum":["open","closed","any"]},
         "filter":{"type":"object","description":"field -> value, or field -> {op: value}."},
@@ -84,7 +85,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search (look up, locate), list and count items (tasks, epics, tickets) by kind, status, tag, text or filter. Takes queries (1 to 10; even one is a list). Returns results[] of compact rows and a cursor; rows carry v for expected_version. Examples: {\"queries\":[{\"text\":\"login\"}]}; {\"queries\":[{\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"}},{\"count_only\":true}]}. Filter keys: item fields, kind, parent, closed, claimed, blocked, has_children; operators: eq, ne, in, lt, lte, gt, gte, exists, contains. Queries share max_bytes; a cut one reports next_cursor, an unaffordable one skipped_queries. Read-only.".into(),
+            description: "Search (look up, locate), list and count items (tasks, epics, tickets) by kind, status, tag, text or filter. Takes queries (1 to 10; even one is a list). Returns results[] of compact rows and a cursor; rows carry v for expected_version. Examples: {\"queries\":[{\"text\":\"login\"}]}; {\"queries\":[{\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"}},{\"count_only\":true}]}. Filter keys: item fields, kind, parent, closed, claimed, blocked, has_children; operators: eq, ne, in, lt, lte, gt, gte, exists, contains. Queries share max_bytes; a cut one reports next_cursor, an unaffordable one skipped_queries. view:logs = log feed. Read-only.".into(),
             schema: {
                 // Everything is a batch: one query is a one-item list. The
                 // Query schema is inline (it is used once; no $ref needed).
@@ -107,7 +108,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "get",
             title: "Get items by id (several at once)",
-            description: "Get (read, open, load) up to 50 items by id at once: details, current version. views: summary (default, small), work (what you need to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. Registry @system: this machine's CPU, memory, disk, temperature, power and links ({\"ids\":[\"@system\"]}; view full adds sparklines). Read-only.".into(),
+            description: "Get (read, open, load) up to 50 items by id at once: details, current version. views: summary (default, small), work (what you need to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. Registry @system: this machine's CPU, memory, disk, temperature, power and links ({\"ids\":[\"@system\"]}; view full adds sparklines). @logs: log counts. Read-only.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "view":{"type":"string","enum":["summary","work","full","history"]},

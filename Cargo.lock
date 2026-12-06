@@ -825,6 +825,7 @@ dependencies = [
  "flynnos-platform",
  "flynnos-tron",
  "http",
+ "iotower",
  "lightcycle",
  "recognizer",
  "rmcp",
@@ -891,6 +892,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-platform",
  "flynnos-tron",
+ "iotower",
  "recognizer",
  "serde_json",
  "toml",
@@ -1306,6 +1308,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "iotower"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
