@@ -287,6 +287,11 @@ where
     /// caller can make progress; the batch skips the query if even that does
     /// not fit what is left.
     fn find_one(&self, args: &Value, max_bytes: usize, reserve: usize) -> Result<Value, FindErr> {
+        if args.get("view").and_then(Value::as_str) == Some(crate::logs::VIEW) {
+            return self
+                .logs_find(args, max_bytes.saturating_sub(reserve))
+                .map_err(|(code, msg, errs)| FindErr::new(code, msg, errs));
+        }
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
         let state = args.get("state").and_then(Value::as_str).unwrap_or("open");
         let kinds = strs(args.get("kinds"));

@@ -56,6 +56,10 @@ pub struct Core<S: disc::Store> {
     /// The names the server defines, for LIGHTCYCLE's argument pointers
     /// (built on first use).
     pub(crate) known_names: std::sync::OnceLock<std::collections::BTreeSet<String>>,
+    /// I/O TOWER, read with `find {view:"logs"}` and `get @logs`. Its own bus
+    /// until the server runs inside GRID (gridd, currently flynnosd) and
+    /// shares that one ([`Core::with_logs`]).
+    pub logs: Arc<iotower::LogBus>,
 }
 
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
@@ -104,7 +108,14 @@ where
             system_shared: false,
             activity: Arc::new(lightcycle::Feed::new(activity)),
             known_names: std::sync::OnceLock::new(),
+            logs: Arc::new(iotower::LogBus::system()),
         }
+    }
+
+    /// Read (and report refused calls to) a shared log bus.
+    pub fn with_logs(mut self, bus: Arc<iotower::LogBus>) -> Self {
+        self.logs = bus;
+        self
     }
 
     /// Use another system status: GRID's shared collector, or the fake
@@ -137,7 +148,21 @@ where
         self.call_with(name, args, who, &crate::activity::CallMeta::default())
     }
 
+    /// One call, and one `mcp` line on the log feed when it is refused
+    /// (unknown tool, arguments refused by the schema, or refused by the
+    /// handler).
     pub(crate) fn dispatch(
+        &self,
+        name: &str,
+        args: Option<Map<String, Value>>,
+        who: &Ident,
+    ) -> CallToolResult {
+        let r = self.dispatch_inner(name, args, who);
+        self.log_refused(name, who, &r);
+        r
+    }
+
+    fn dispatch_inner(
         &self,
         name: &str,
         args: Option<Map<String, Value>>,
@@ -172,6 +197,40 @@ where
         }
     }
 
+    /// A refused call goes to the log feed as one `mcp` line: tool, agent and
+    /// error code only, never the arguments.
+    fn log_refused(&self, name: &str, who: &Ident, r: &CallToolResult) {
+        if r.is_error != Some(true) {
+            return;
+        }
+        let code = r
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        self.note_refused(name, who, code);
+    }
+
+    /// Record a refused call on the log feed: tool, agent and code only.
+    /// The transport calls this for a tool name it does not know.
+    pub fn note_refused(&self, name: &str, who: &Ident, code: &str) {
+        // a made-up tool name is shown short and cleaned, never in full
+        let shown: String = name
+            .chars()
+            .take(64)
+            .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+            .collect();
+        let name = shown.as_str();
+        let agent = who.actor.as_ref().map_or("-", |a| a.agent.as_str());
+        self.logs.log(
+            "mcp",
+            iotower::Level::Warn,
+            "tool call refused",
+            &[("tool", name), ("agent", agent), ("code", code)],
+        );
+    }
+
     /// The registry `id` (`@system`, ...) as a `get` item, or None when
     /// there is no such registry (F-023: plugins add registries to `get`,
     /// not new tools).
@@ -200,6 +259,7 @@ where
                 }
                 Some(json!({"id": id, "kind": "registry", "fields": snap}))
             }
+            crate::logs::REGISTRY => Some(self.logs_registry()),
             _ => None,
         }
     }
