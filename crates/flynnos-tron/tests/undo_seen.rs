@@ -857,7 +857,7 @@ fn mark_seen_applies_inline_with_a_key_that_survives_a_restart() {
     let o = owner(&t);
     let f1 = id(&t, "FT-1");
     let ops = json!([{"op": "mark_seen", "ids": ["FT-1"]}, {"op": "mark_seen", "items": {"FT-2": "v:1"}}]);
-    let rc = match t.apply_inline(&o, &ops, "k-inline-1").unwrap() {
+    let rc = match t.mark_seen_inline(&o, &ops, "k-inline-1").unwrap() {
         Done::Applied(out) => {
             assert_eq!(out.moved, 2);
             out.receipt.unwrap()
@@ -865,12 +865,12 @@ fn mark_seen_applies_inline_with_a_key_that_survives_a_restart() {
         other => panic!("{other:?}"),
     };
     assert_eq!(t.seen("flynn")[&f1], 1);
-    match t.apply_inline(&o, &ops, "k-inline-1").unwrap() {
+    match t.mark_seen_inline(&o, &ops, "k-inline-1").unwrap() {
         Done::Replay { rc: r, .. } => assert_eq!(r, rc),
         other => panic!("{other:?}"),
     }
     assert!(matches!(
-        t.apply_inline(&o, &json!([{"op": "mark_seen", "all": true}]), "k-inline-1")
+        t.mark_seen_inline(&o, &json!([{"op": "mark_seen", "all": true}]), "k-inline-1")
             .unwrap(),
         Done::Reused { .. }
     ));
@@ -878,11 +878,11 @@ fn mark_seen_applies_inline_with_a_key_that_survives_a_restart() {
     assert!(t.key_known_after_restart("flynn", "k-inline-1"));
     // only merge-safe ops go inline
     let e = t
-        .apply_inline(&o, &json!([{"op": "update", "id": "FT-1"}]), "k-inline-2")
+        .mark_seen_inline(&o, &json!([{"op": "update", "id": "FT-1"}]), "k-inline-2")
         .unwrap_err();
     assert_eq!(e.code, "not_supported");
     let e = t
-        .apply_inline(
+        .mark_seen_inline(
             &o,
             &json!([{"op": "mark_seen", "ids": ["FT-1"], "all": true}]),
             "k-inline-3",

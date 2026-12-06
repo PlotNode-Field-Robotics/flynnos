@@ -646,9 +646,12 @@ where
     /// never stored, so it is not repeated.
     /// `apply` with `ops`: merge-safe ops that need no plan (today
     /// `mark_seen`, the per-user seen marker; spec §11.4).
-    fn apply_inline(&self, actor: &Actor, ops: &Value, key: &str) -> CallToolResult {
+    fn apply_seen_inline(&self, actor: &Actor, ops: &Value, key: &str) -> CallToolResult {
         let op = "apply";
-        let o = match self.tron.apply_inline(&Self::principal(actor), ops, key) {
+        let o = match self
+            .tron
+            .mark_seen_inline(&Self::principal(actor), ops, key)
+        {
             Ok(Done::Replay { rc, token }) => return self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => return self.reused(op, key, rc),
             Ok(Done::Applied(o)) => o,
@@ -848,7 +851,7 @@ where
         };
         let key = Self::key_of(args);
         match (args.get("plan_id"), args.get("ops")) {
-            (None, Some(ops)) => return self.apply_inline(&actor, ops, &key),
+            (None, Some(ops)) => return self.apply_seen_inline(&actor, ops, &key),
             (Some(_), Some(_)) | (None, None) => {
                 return arg_refused(
                     self.def(op),

@@ -504,7 +504,7 @@ where
     /// `{"op":"mark_seen","all":true}` every item. One batch, one key; a
     /// call that moves no marker writes nothing (and binds no key: marks
     /// are idempotent by themselves).
-    pub fn apply_inline(
+    pub fn mark_seen_inline(
         &self,
         who: &Principal,
         ops: &Value,
