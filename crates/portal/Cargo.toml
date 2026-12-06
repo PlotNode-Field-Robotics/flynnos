@@ -10,6 +10,7 @@ license.workspace = true
 [dependencies]
 flynnos-ui-core = { path = "../flynnos-ui-core" }
 flynnos-ui-tui = { path = "../flynnos-ui-tui" }
+portal-live = { path = "../portal-live" }
 ratatui-core = "0.1"
 wgpu = "31"
 swash = { version = "0.2", default-features = false, features = ["scale", "render", "std"] }

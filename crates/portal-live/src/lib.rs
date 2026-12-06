@@ -1,0 +1,34 @@
+//! PORTAL's live side: the connection to FlynnOS on ARCADE and the lenses
+//! that turn what comes back into main-view panels. No window code.
+//!
+//! ```text
+//!   PORTAL (Mac)                              ARCADE
+//!   worker thread --ssh (forced command)--> flynnos-mcp --> the ledger service
+//!        |  MCP on stdio: initialize, tools/call get/find/brief
+//!        v
+//!   Shared state --> lenses (flynnos-ui-core Lens) --> panels
+//! ```
+//!
+//! PORTAL is a read-mostly MCP client with its own agent name `portal`. The
+//! name is fixed on ARCADE by the key's forced command (see
+//! `docs/portal-live.md`), not chosen by the client. Owner actions (approvals,
+//! settings) are not MCP (F-015); when PORTAL needs them it will use the
+//! owner path, not this link.
+
+#![forbid(unsafe_code)]
+
+pub mod claude;
+pub mod client;
+pub mod config;
+pub mod fixtures;
+pub mod logs;
+pub mod state;
+pub mod system;
+pub mod text;
+pub mod tickets;
+pub mod worker;
+
+pub use client::{LinkError, McpClient};
+pub use config::{LiveConfig, load as load_config};
+pub use state::{Link, Shared};
+pub use worker::{Live, UiEvent};
