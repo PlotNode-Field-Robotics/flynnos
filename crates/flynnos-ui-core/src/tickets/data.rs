@@ -508,6 +508,16 @@ pub struct FieldChange {
     pub to: Option<String>,
 }
 
+/// How the owner's own writes through the Mac app are shown (ledger name
+/// `flynn`, role `human`). Views that style Flynn's lines accept this label
+/// as well as the raw name.
+pub const HUMAN_LABEL: &str = "Flynn (via Mac app)";
+
+/// Whether a shown author is Flynn (raw ledger name or [`HUMAN_LABEL`]).
+pub fn is_flynn(by: &str) -> bool {
+    by == "flynn" || by == HUMAN_LABEL
+}
+
 /// One write by someone else since Flynn last looked: a row of
 /// `get {id, seen:true}.changed_since_seen` (spec 11.4: `{version, rc,
 /// agent, role, op, fields, reasons, mine}`), joined with `history`.

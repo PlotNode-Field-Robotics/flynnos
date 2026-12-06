@@ -21,9 +21,9 @@ What you get:
 
 Why it is safe:
 
-- Only the command line sets it. An agent's key has its own forced command with `--agent NAME`, so the agent cannot add `--human`.
+- Only the command line sets it. An agent reaching ARCADE over an ssh key has its own forced command with `--agent NAME`, so it cannot add `--human`.
 - The name `flynn` is reserved: `--agent flynn`, an HTTP `x-flynnos-agent: flynn` header, a hub hello with that agent name and a remote client named `flynn` are all refused.
 - `--human` takes only the value `flynn`, cannot be combined with `--agent`, `--http` or `--hub`, and the `FLYNNOS_AGENT` environment variable cannot make a human.
 - Behind the flag, a human is gated exactly like an agent (TRON role `human` counts as `agent` for ops and rules, never as `owner`).
 
-Limit: the shared ledger service trusts its local socket (same user, mode 0600) to say who a client is, as it does for agent names. Anyone who can already run code as the service user can say "human", but can never become the owner.
+Limit: the shared ledger service trusts its local socket (same user, mode 0600) to say who a client is, as it does for agent names. Anyone who can already run code as the service user can say "human" (a local agent that starts `flynnos-mcp` from its own MCP config can pass `--human flynn`), and could then undo Flynn's human writes, but can never become the owner.

@@ -318,7 +318,18 @@ fn updated_of(v: &Value) -> String {
 /// as the ledger has it. Display only: claims are released by id.
 pub fn display_agent(agent: &str) -> String {
     if agent == "flynn" {
-        "Flynn (via Mac app)".to_string()
+        data::HUMAN_LABEL.to_string()
+    } else {
+        agent.to_string()
+    }
+}
+
+/// The same for an entry that carries its role (history, changes): the label
+/// only where the role is `human`, so an agent that was somehow called `flynn`
+/// is never shown as Flynn.
+fn display_by_role(agent: &str, role: &str) -> String {
+    if role == "human" {
+        display_agent(agent)
     } else {
         agent.to_string()
     }
@@ -837,7 +848,10 @@ fn ticket_of(item: &Value, hist: &Value) -> Ticket {
                     Change {
                         version,
                         receipt: c["receipt"].as_str().unwrap_or("").to_string(),
-                        agent: display_agent(c["by"].as_str().unwrap_or("")),
+                        agent: display_by_role(
+                            c["by"].as_str().unwrap_or(""),
+                            c["role"].as_str().unwrap_or("agent"),
+                        ),
                         role: c["role"].as_str().unwrap_or("agent").to_string(),
                         op: c["op"].as_str().unwrap_or("").to_string(),
                         fields: strs(&c["changed"])

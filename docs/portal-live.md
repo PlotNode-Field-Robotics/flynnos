@@ -141,14 +141,18 @@ its own, separate from the polling worker, and writes through `plan`/`apply`,
   and releasing someone else's claim stay disabled. (Unlocking them takes one
   owner proof per PORTAL session; that is a later step.) An older key that
   still says `--agent portal` keeps writing as that agent.
-- **Only the forced command sets it.** An agent's key has its own forced
+- **Only the forced command sets it.** An agent's ssh key has its own forced
   command with `--agent NAME` and cannot add flags. The name `flynn` is
   reserved: `--agent flynn`, an HTTP `x-flynnos-agent: flynn` header, a hub
   hello naming `flynn` without `human`, and a remote client called `flynn` are
   all refused, and `--human` cannot be combined with `--agent`, `--http` or
   `--hub`. One limit: the shared ledger service trusts its socket (same user,
   mode 0600) for who a client is, as it does for agent names; code already
-  running as that user could claim `human`, but never owner.
+  running as that user could claim `human`, but never owner. The same holds
+  for a local agent that starts `flynnos-mcp` from its own MCP config: it can
+  pass `--human flynn` (same user, never owner), and could then undo Flynn's
+  human writes (`undo.rs`). That is the known limit; the protection is for
+  forced-command ssh keys.
 - **Read-only key.** If the key's forced command says `--read-only true`, the
   server refuses every write as `read_only`. The view then shows a
   `READ-ONLY` banner in its status line instead of failing silently, and stops
