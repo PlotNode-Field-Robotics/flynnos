@@ -7,6 +7,13 @@
 //!   the kernel does not enforce them yet, so [`AREA_SCOPES_ENFORCED`] is false
 //!   and the client config check refuses them.
 //!
+//! - `devices:read` / `devices:write` / `devices:shell` (docs/design/devices.md
+//!   §4.4): device registry and read ops; device writes (R1 to R3 and EG4
+//!   requests); the shell tool. The device hub checks them per op type.
+//!   They are separate from `flynnos:*` and are not part of
+//!   [`ScopeSet::full_agent`]: a client gets them only when its config lists
+//!   them (F-030 #4 may preselect them for Claude later, devices.md Q10).
+//!
 //! Full agent = `flynnos:read flynnos:write`. Owner-only actions are in no
 //! scope: there is no scope string that grants them.
 
@@ -15,6 +22,9 @@ use std::fmt;
 
 pub const READ: &str = "flynnos:read";
 pub const WRITE: &str = "flynnos:write";
+pub const DEVICES_READ: &str = "devices:read";
+pub const DEVICES_WRITE: &str = "devices:write";
+pub const DEVICES_SHELL: &str = "devices:shell";
 
 /// The areas an area scope may name.
 pub const AREAS: &[&str] = &["tickets", "assets", "projects", "links", "logs", "system"];
@@ -24,7 +34,12 @@ pub const AREA_SCOPES_ENFORCED: bool = false;
 
 /// Is `s` a scope the registry knows?
 pub fn known(s: &str) -> bool {
-    s == READ || s == WRITE || area_of(s).is_some()
+    s == READ
+        || s == WRITE
+        || s == DEVICES_READ
+        || s == DEVICES_WRITE
+        || s == DEVICES_SHELL
+        || area_of(s).is_some()
 }
 
 /// `Some((area, write))` for an area scope.
@@ -114,6 +129,11 @@ impl ScopeSet {
     pub fn check_consistent(&self) -> Result<(), String> {
         if self.contains(WRITE) && !self.contains(READ) {
             return Err("flynnos:write needs flynnos:read".into());
+        }
+        if (self.contains(DEVICES_WRITE) || self.contains(DEVICES_SHELL))
+            && !self.contains(DEVICES_READ)
+        {
+            return Err("devices:write and devices:shell need devices:read".into());
         }
         for s in self.iter() {
             if let Some((area, true)) = area_of(s)
@@ -210,6 +230,20 @@ mod tests {
                 .check_consistent()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn device_scopes_are_known_apart_from_full_agent() {
+        let d = ScopeSet::parse("devices:read devices:write devices:shell").unwrap();
+        assert!(d.check_consistent().is_ok());
+        assert!(!ScopeSet::full_agent().contains(DEVICES_READ));
+        for s in ["devices:write", "devices:shell"] {
+            assert!(
+                ScopeSet::parse(s).unwrap().check_consistent().is_err(),
+                "{s}"
+            );
+        }
+        assert!(ScopeSet::parse("devices:admin").is_err());
     }
 
     #[test]

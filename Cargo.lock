@@ -835,6 +835,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-devices"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "flynnos-items"
 version = "0.1.0"
 dependencies = [
@@ -874,6 +882,7 @@ dependencies = [
  "disc-sha256",
  "disc-store-file",
  "flynnos-auth",
+ "flynnos-devices",
  "flynnos-items",
  "flynnos-platform",
  "flynnos-tickets",
@@ -959,6 +968,7 @@ dependencies = [
  "disc-sha256",
  "disc-store-file",
  "flynnos-auth",
+ "flynnos-devices",
  "flynnos-items",
  "flynnos-mcp",
  "flynnos-platform",

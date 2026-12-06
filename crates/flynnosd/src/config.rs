@@ -118,6 +118,8 @@ pub struct Config {
     pub recovery: Recovery,
     pub verify_on_start: bool,
     pub remote: Option<Remote>,
+    /// `[[device]]`: the devices the hub serves (docs/design/devices.md).
+    pub devices: Vec<flynnos_devices::DeviceConfig>,
 }
 
 impl Default for Config {
@@ -133,6 +135,7 @@ impl Default for Config {
             recovery: Recovery::TruncateTornTail,
             verify_on_start: true,
             remote: None,
+            devices: Vec::new(),
         }
     }
 }
@@ -363,6 +366,12 @@ impl Config {
 
         if root.contains_key("remote") {
             c.remote = Some(remote(section(&mut root, "remote")?)?);
+        }
+
+        // [[device]] is the device hub's own section; it checks its own keys
+        if root.remove("device").is_some() {
+            c.devices =
+                flynnos_devices::parse_devices(text).map_err(|e| invalid(&e.at, &e.message))?;
         }
 
         no_leftovers(&root, "")?;

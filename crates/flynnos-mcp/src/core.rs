@@ -59,6 +59,15 @@ impl Ident {
     pub fn may_use(&self, t: &ToolDef) -> bool {
         self.missing_scope(t.write).is_none()
     }
+
+    /// The device scopes this caller holds: all of them for a local client,
+    /// a remote caller's grant otherwise (devices.md §4.4).
+    pub fn devices_grant(&self) -> flynnos_devices::Grant {
+        match &self.scopes {
+            None => flynnos_devices::Grant::all(),
+            Some(s) => flynnos_devices::Grant::from_scopes(s.iter()),
+        }
+    }
 }
 
 /// What the remote auth layer puts on an HTTP request: the only identity a
@@ -98,6 +107,9 @@ pub struct Core<S: disc::Store> {
     /// service that stops waits for them (see `hub::drain`), so it never
     /// exits in the middle of a write.
     pub calls_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    /// The device hub (devices.md): `get @devices` and `get @device/<id>`,
+    /// and `device` ops in `plan`/`apply`. `None`: this box has no devices.
+    pub devices: Option<Arc<flynnos_devices::Hub>>,
 }
 
 /// Counts one call in flight until dropped.
@@ -169,6 +181,7 @@ where
             known_names: std::sync::OnceLock::new(),
             logs: Arc::new(iotower::LogBus::system()),
             calls_in_flight: Default::default(),
+            devices: None,
         }
     }
 
@@ -187,6 +200,7 @@ where
             known_names: std::sync::OnceLock::new(),
             logs: Arc::clone(&self.logs),
             calls_in_flight: Arc::clone(&self.calls_in_flight),
+            devices: self.devices.clone(),
         }
     }
 
@@ -201,6 +215,12 @@ where
     pub fn with_system(mut self, system: Arc<recognizer::SystemStatus>, shared: bool) -> Self {
         self.system = system;
         self.system_shared = shared;
+        self
+    }
+
+    /// Serve this device hub (`get @devices`, `get @device/<id>`).
+    pub fn with_devices(mut self, hub: Arc<flynnos_devices::Hub>) -> Self {
+        self.devices = Some(hub);
         self
     }
 
@@ -268,6 +288,22 @@ where
         validate::check(&def.schema, &args, "", &mut errs);
         if !errs.is_empty() {
             return arg_refused(def, &errs);
+        }
+        // the device registries need devices:read on top of flynnos:read
+        if name == "get"
+            && !who.devices_grant().read
+            && args["ids"].as_array().is_some_and(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .any(|i| i == "@devices" || i.starts_with("@device/"))
+            })
+        {
+            return error(
+                "not_permitted",
+                "this connection's grant does not include devices:read; nothing was done",
+                json!({"needs_scope": flynnos_auth::scope::DEVICES_READ}),
+                &[],
+            );
         }
         match name {
             "brief" => self.brief(&args),
@@ -346,6 +382,14 @@ where
                 Some(json!({"id": id, "kind": "registry", "fields": snap}))
             }
             crate::logs::REGISTRY => Some(self.logs_registry()),
+            // the device hub's registries (devices.md §5.1)
+            _ if id == "@devices" || id.starts_with("@device/") => {
+                let mut f = self.devices.as_ref()?.read(id)?;
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             // the plugins' registries (`@kinds`, `@categories`, `@tags`)
             _ => self
                 .store
