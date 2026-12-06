@@ -93,7 +93,7 @@ Claude (Anthropic cloud) ──HTTPS──▶ Cloudflare edge ──tunnel──
   [[remote.client]]                    # one entry per client app
   client_id = "https://claude.ai/…"    # the exact CIMD URL (pinned, §4)
   name = "Claude"
-  agent = "claude"                     # grants write as remote-claude[-label]
+  agent = "claude"                     # grants write as remote-claude[.label]
   redirect_uris = ["https://claude.ai/api/mcp/auth_callback"]
   scopes = ["flynnos:read", "flynnos:write"]    # the most it can ever get
   preselect = ["flynnos:read", "flynnos:write"] # ticked on the consent page
@@ -193,9 +193,11 @@ Threats and answers:
 8. **Stolen refresh token.** Rotation on every use; reuse beyond the grace
    (§6) kills the grant. Idle limit 30 days, absolute limit
    `grant_max_days`.
-9. **Session hijack.** MCP session ids are random; a session is bound to the
-   grant that created it, and the binding is checked on every POST, GET and
-   DELETE. A revoked or replaced grant's sessions are closed.
+9. **Session hijack.** The server runs stateless (MCP 2026-07-28 has no
+   sessions; rmcp's legacy session mode is off), so there is no
+   `Mcp-Session-Id` to steal: every request is authenticated by its own
+   token, and a revoked or replaced grant's next request gets 401. If
+   session mode ever comes back, sessions must be bound to their grant.
 10. **Scope escalation.** A token's effective scopes are its grant's scopes
     **intersected with the client's current config**: narrowing a client in
     config narrows its live grants at once; a disabled or removed client's
@@ -203,7 +205,7 @@ Threats and answers:
     effective scopes do not cover are left out of `tools/list` and refused in
     the MCP core per request (§6.1).
 11. **Identity collision.** Undo, claims and plan binding are keyed by agent
-    name. Remote grants write as `remote-<agent>[-<label>]`, a prefix that the
+    name. Remote grants write as `remote-<agent>[.<label>]`, a prefix that the
     stdio `--agent` flag, the `x-flynnos-agent` header and the hub hello
     refuse, so no self-asserted local client can act as a remote grant or the
     reverse.
@@ -292,7 +294,7 @@ refuses every request (the local path in §5.3 still works).
    failure count resets, an auth code is issued (60 s, single use) and the
    browser gets `302` to `redirect_uri?code=…&state=…&iss=<issuer>`.
 5. The client calls `/token` (§6). The grant is made at the code exchange.
-   A grant with the same client and label is replaced (its sessions closed);
+   A grant with the same client and label is replaced (its tokens die);
    other labels stay. From then on everything behind that connector (Claude
    and all its subagents, on every surface) uses the grant; refresh renews it
    silently until it is revoked, idle for 30 days, or `grant_max_days` old.
@@ -380,13 +382,15 @@ scope idea from IsoKron):
 ### 6.2 Identity
 
 - Agent: `remote-<client agent>` for the label `main`, else
-  `remote-<client agent>-<label>` (at most 48 characters; labels are 1 to 16
+  `remote-<client agent>.<label>` (at most 48 characters; labels are 1 to 16
   of `a-z0-9-`). The prefix `remote-` is reserved: `--agent`, the
   `x-flynnos-agent` header and the hub hello refuse it.
-- Session: `<grant id>.<MCP session id>`; every write in the ledger records
+- Session: `<grant id>`; every write in the ledger records
   it, so "who changed what" names the grant.
 - Subagents of the same Claude share the grant's agent name, as the owner
-  asked; they are told apart, where needed, by MCP session.
+  asked. LIGHTCYCLE records their calls at grant level; calls are told
+  apart only when the client sends a turn key (`x-flynnos-turn` or the
+  `_meta` key), so there is no per-chat separation otherwise.
 
 ### 6.3 The grant store
 
@@ -424,7 +428,7 @@ out; an imported data dir starts with no grants and no PIN.
 - RFC 7009 `POST /revoke` (form-urlencoded, `token`, optional
   `token_type_hint`, `client_id`): revoking a refresh token revokes the grant;
   revoking an access token revokes that token. Always `200` for unknown tokens.
-- A revoked grant's MCP sessions are closed at its next request.
+- A revoked grant's next `/mcp` request gets 401.
 
 ## 7. RS behaviour on `/mcp` and audit
 
@@ -433,8 +437,7 @@ out; an imported data dir starts with no grants and no PIN.
 - No or bad `Authorization` → `401` with
   `WWW-Authenticate: Bearer resource_metadata="<issuer>/.well-known/oauth-protected-resource/mcp", scope="flynnos:read"`;
   expired or revoked adds `error="invalid_token"`.
-- Session: a request with an `Mcp-Session-Id` that belongs to another grant
-  → 404 (as for an unknown session); the session map is per grant.
+- No sessions: each request stands on its own token (threat 9).
 - Metadata (RFC 9728) at `/.well-known/oauth-protected-resource/mcp` and the
   root form: `resource`, `authorization_servers: [<issuer>]`,
   `scopes_supported`, `bearer_methods_supported: ["header"]`.

@@ -5,11 +5,11 @@
 //! call to the kernel (`flynnos-tron`), which owns the store's one writer;
 //! `writes` renders its answers.
 //!
-//! Identity: the agent name comes from `--agent` (stdio) or the
-//! `x-flynnos-agent` header (HTTP) and is self-asserted. Binding a plan, an
-//! idempotency key or a claim to an agent is therefore nominal until there is
-//! per-agent authentication; the optional bearer token only gates the server
-//! as a whole.
+//! Identity: for local clients the agent name comes from `--agent` (stdio) or
+//! the `x-flynnos-agent` header (HTTP) and is self-asserted; the optional
+//! bearer token only gates the server as a whole. Remote clients
+//! (`remote`, OAuth) get their identity and scopes from their grant, under
+//! the reserved `remote-` agent prefix.
 
 pub mod activity;
 pub mod budget;
@@ -18,6 +18,7 @@ pub mod core;
 pub mod hub;
 pub mod logs;
 pub mod reads;
+pub mod remote;
 pub mod result;
 pub mod seen;
 pub mod server;

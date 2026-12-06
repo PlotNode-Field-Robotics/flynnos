@@ -27,7 +27,7 @@
 //! [[remote.client]]                 # one per client app
 //! client_id = "https://…"           # the exact CIMD URL
 //! name = "Claude"
-//! agent = "claude"                  # grants write as remote-claude[-label]
+//! agent = "claude"                  # grants write as remote-claude[.label]
 //! redirect_uris = ["https://…"]     # exact; http on localhost/127.0.0.1 may vary the port
 //! scopes = ["flynnos:read", "flynnos:write"]
 //! preselect = ["flynnos:read"]      # default: scopes
