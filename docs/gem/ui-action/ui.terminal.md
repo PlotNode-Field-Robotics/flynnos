@@ -2,7 +2,7 @@
 id: ui.terminal
 kind: ui-action
 summary: Pop-up terminal on ARCADE (action ui.terminal)
-spec_hash: 7248ea23fc5bd9a1
+spec_hash: 423cadb2a18d28c5
 ---
 
 # ui.terminal
