@@ -1,0 +1,21 @@
+[package]
+name = "flynnos-auth"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Remote MCP authorization for FlynnOS: scopes, client allowlist, PKCE, opaque hashed tokens, the owner PIN, the grant store and the OAuth state machine. No HTTP here."
+license.workspace = true
+
+[features]
+# CounterRng, Engine::for_tests and pin::TEST_COST, for other crates' tests.
+test-util = []
+
+[dependencies]
+# SHA-256 for token and code hashes and PKCE S256 (std only).
+disc-sha256 = { path = "../disc-sha256" }
+# The grant store file format.
+serde_json = "1"
+# The owner PIN hash (Argon2id). RustCrypto, pure Rust, MIT OR Apache-2.0.
+# Only the raw `hash_password_into` API is used; the PHC string is written here.
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
