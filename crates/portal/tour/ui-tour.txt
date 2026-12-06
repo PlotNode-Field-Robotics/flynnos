@@ -1,0 +1,37 @@
+# The PORTAL UI tour: one frame per step (see .github/workflows/portal-ui-tour.yml).
+# Format: `name: item item ...`. An item is a key (t, enter, esc, cmd-k, space ...),
+# "text" typed one character at a time, or wait=MS to let the server settle.
+# A step whose keys do nothing still gives a frame, so the tour never stops.
+01-main: wait=800
+02-help: ?
+03-help-closed: esc
+04-command-bar: cmd-k
+05-command-bar-typed: "tick"
+06-command-bar-closed: esc esc
+07-leader-menu: space
+08-leader-closed: esc
+09-logs: l
+10-claude-live: m
+11-claude-live-closed: esc
+12-system: s
+13-tickets: t
+14-list-down: j j
+15-ticket-open: enter
+16-edit-fields: e
+17-edit-field: j enter
+18-edit-cancelled: esc esc
+19-lanes: v
+20-lane-next: l
+21-move-lane: >
+22-list: v
+23-comment-typed: c "Looks good, shipping it on Friday."
+24-comment-sent: enter wait=900
+25-capture-typed: i "buy a spare fuse kit"
+26-capture-sent: enter wait=900
+27-search-typed: / "shed"
+28-search-applied: enter
+29-search-cleared: C
+30-bulk-selected: x j x
+31-bulk-edit: e
+32-bulk-closed: esc esc ctrl-x
+33-end: esc

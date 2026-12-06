@@ -1,0 +1,97 @@
+# PORTAL UI tour: builds PORTAL and a real flynnos-mcp on the free macOS
+# runner, seeds a temporary ledger with realistic tickets, points PORTAL at it
+# (connector transport = "command": no ssh, no new code path) and plays a
+# scripted key tour (crates/portal/tour/ui-tour.txt), one screenshot per step.
+#
+# Look at it: Actions > portal-ui-tour > the run > Artifacts > portal-ui-tour
+# (a zip of numbered PNGs, one per step), or the job summary for the list.
+# Not a required check, and it compares nothing: the screenshots are for eyes.
+name: portal-ui-tour
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/portal/**"
+      - "crates/portal-live/**"
+      - "crates/flynnos-ui-core/**"
+      - "crates/flynnos-ui-tui/**"
+      - ".github/workflows/portal-ui-tour.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portal-ui-tour-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  tour:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build PORTAL, flynnos-mcp and the seeder
+        run: |
+          cargo build --release --locked -p portal -p flynnos-mcp
+          cargo build --release --locked -p portal-live --example tour_seed
+      - name: Seed a temporary ledger
+        run: |
+          # a short path: the ledger's socket path has a small length limit
+          work=$(mktemp -d "${RUNNER_TEMP}/tour.XXXXXX")
+          echo "TOUR_DIR=$work" >> "$GITHUB_ENV"
+          target/release/examples/tour_seed target/release/flynnos-mcp "$work/disc.seg"
+          cat > "$work/flynnos.toml" <<TOML
+          [connectors.arcade]
+          transport = "command"
+          program = "$PWD/target/release/flynnos-mcp"
+          args = ["--data", "$work/disc.seg", "--agent", "portal", "--read-only", "false", "--time-zone", "America/Phoenix", "--hub-idle", "900"]
+          TOML
+      - name: Run the tour
+        run: |
+          mkdir -p "$TOUR_DIR/ppm"
+          FLYNNOS_TIME_ZONE=America/Phoenix target/release/portal \
+            --config "$TOUR_DIR/flynnos.toml" \
+            --tour crates/portal/tour/ui-tour.txt --out "$TOUR_DIR/ppm" \
+            --size 1440x900 --scale 1.5 2>&1 | tee "$TOUR_DIR/tour.log"
+      - name: Convert the frames to PNG and write the summary
+        if: always()
+        run: |
+          mkdir -p ui-tour
+          for f in "$TOUR_DIR"/ppm/*.ppm; do
+            [ -e "$f" ] || continue
+            sips -s format png "$f" --out "ui-tour/$(basename "${f%.ppm}").png" > /dev/null
+          done
+          cp "$TOUR_DIR/tour.log" ui-tour/ 2>/dev/null || true
+          {
+            echo "### PORTAL UI tour"
+            echo
+            echo "Real \`flynnos-mcp\` on a temporary ledger, PORTAL on the macOS runner, one frame per step. Download the \`portal-ui-tour\` artifact."
+            echo
+            echo "| # | step | keys |"
+            echo "|---|---|---|"
+            grep -vE '^\s*(#|$)' crates/portal/tour/ui-tour.txt | while IFS= read -r line; do
+              name=${line%%:*}; keys=${line#*:}
+              png="ui-tour/${name}.png"
+              mark="missing"; [ -e "$png" ] && mark="ok"
+              echo "| ${name%%-*} | ${name#*-} ($mark) | \`${keys# }\` |"
+            done
+            echo
+            echo "$(ls ui-tour/*.png 2>/dev/null | wc -l | tr -d ' ') frames."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: portal-ui-tour
+          path: ui-tour/
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,126 @@
+//! Seeds a temporary ledger with realistic tickets for the PORTAL UI tour
+//! (`.github/workflows/portal-ui-tour.yml`). It talks to the real
+//! `flynnos-mcp` over stdio, as two agents, so the tickets view has tasks,
+//! a question, a blocking bug, an idea, a chore, comments and a change made
+//! by a second agent.
+//!
+//! ```text
+//! cargo run -p portal-live --example tour_seed -- <flynnos-mcp binary> <ledger file>
+//! ```
+
+use portal_live::client::McpClient;
+use portal_live::config::CommandSpec;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const T: Duration = Duration::from_secs(30);
+
+struct Seeder {
+    bin: String,
+    ledger: String,
+    n: u32,
+}
+
+impl Seeder {
+    fn spec(&self, agent: &str) -> CommandSpec {
+        CommandSpec {
+            program: self.bin.clone(),
+            args: [
+                "--data",
+                &self.ledger,
+                "--agent",
+                agent,
+                "--session",
+                "tour",
+                "--read-only",
+                "false",
+                "--time-zone",
+                "America/Phoenix",
+                // keep the shared ledger service up until PORTAL connects
+                "--hub-idle",
+                "900",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+
+    fn key(&mut self) -> String {
+        self.n += 1;
+        format!("k-tour-{:04}", self.n)
+    }
+
+    /// One plan and its apply, as `agent`.
+    fn apply(&mut self, agent: &str, ops: Value) {
+        let mut c = McpClient::connect(&self.spec(agent), T).expect("flynnos-mcp starts");
+        let plan = c
+            .call("plan", json!({ "ops": ops }), T)
+            .expect("the plan is accepted");
+        let key = self.key();
+        c.call(
+            "apply",
+            json!({"plan_id": plan["plan_id"], "idempotency_key": key}),
+            T,
+        )
+        .expect("the plan applies");
+    }
+
+    fn comment(&mut self, agent: &str, id: &str, body: &str) {
+        let mut c = McpClient::connect(&self.spec(agent), T).expect("flynnos-mcp starts");
+        let key = self.key();
+        c.call(
+            "comment",
+            json!({"id": id, "body": body, "idempotency_key": key}),
+            T,
+        )
+        .expect("the comment is accepted");
+    }
+}
+
+fn main() {
+    let mut a = std::env::args().skip(1);
+    let (Some(bin), Some(ledger)) = (a.next(), a.next()) else {
+        eprintln!("usage: tour_seed <flynnos-mcp binary> <ledger file>");
+        std::process::exit(2);
+    };
+    let mut s = Seeder { bin, ledger, n: 0 };
+    s.apply(
+        "claude",
+        json!([
+            {"op":"create","kind":"task","as":"$a","fields":{"subject":"wire the shed","status":"todo","priority":"high","due":"2026-12-20","tags":["solar"],"body":"run the conduit from the panel to the shed and pull the 6 AWG"}},
+            {"op":"ask","fields":{"subject":"which breaker for the shed?","choices":["20A","30A"],"recommendation":"30A"}},
+            {"op":"create","kind":"bug","as":"$b","fields":{"subject":"battery gauge reads zero","status":"confirmed","priority":"urgent"}},
+            {"op":"link","from":"$b","type":"blocks","to":"$a"},
+            {"op":"create","kind":"idea","fields":{"subject":"weather station on the mast","status":"new"}},
+            {"op":"create","kind":"chore","fields":{"subject":"clean the filters","status":"todo"}},
+            {"op":"create","kind":"task","fields":{"subject":"label the shed breakers","status":"doing","priority":"normal","tags":["solar","home"]}},
+            {"op":"create","kind":"task","fields":{"subject":"order the inverter cable","status":"todo","priority":"low","due":"2026-12-28"}},
+            {"op":"create","kind":"chore","fields":{"subject":"rotate the tires on the truck","status":"todo","tags":["vehicles"]}},
+            {"op":"create","kind":"idea","fields":{"subject":"log the generator hours automatically","status":"new","tags":["home"]}}
+        ]),
+    );
+    s.comment(
+        "claude",
+        "FT-1",
+        "Conduit is on order; I will start once the bug is fixed.",
+    );
+    // a second agent changes a ticket with a reason: the "since you looked" view
+    s.apply(
+        "codex",
+        json!([{"op":"update","id":"FT-3","expected_version":"v:1","set":{"priority":"high"},"reason":"less urgent now, the workaround holds"}]),
+    );
+    s.comment(
+        "claude",
+        "FT-3",
+        "Seen on two readings in a row, so it is the sensor and not the bus.",
+    );
+    s.comment(
+        "codex",
+        "FT-3",
+        "Workaround in place: read the gauge from the inverter instead.",
+    );
+    eprintln!(
+        "tour_seed: seeded {}",
+        std::env::args().nth(2).unwrap_or_default()
+    );
+}

@@ -152,3 +152,14 @@ its own, separate from the polling worker, and writes through `plan`/`apply`,
   server's `find` filters by equality and orders by `id`, `updated` or
   `urgency` only, `group_by` is not sent, and `get` carries the last comment
   only, so the detail shows the newest comment.
+
+## The UI tour (CI)
+
+`.github/workflows/portal-ui-tour.yml` builds PORTAL and a real `flynnos-mcp`
+on the free macOS runner, seeds a temporary ledger
+(`cargo run -p portal-live --example tour_seed`), points PORTAL at it with a
+`transport = "command"` connector and plays `crates/portal/tour/ui-tour.txt`
+(`portal --tour steps.txt --out DIR`): one frame per step, uploaded as the
+`portal-ui-tour` artifact. It runs on pull requests that touch PORTAL or the
+UI core, and by hand. Edit the tour file to add steps; a step whose keys do
+nothing still gives a frame.
