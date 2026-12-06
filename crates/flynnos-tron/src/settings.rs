@@ -35,6 +35,11 @@ pub const SEEN_NS: &str = "seen";
 /// The most items one `mark_seen` call may name.
 pub const MAX_SEEN_MARKS: usize = 1000;
 
+/// The most marks one batch may carry when every item is marked at once
+/// (`mark_all_seen`, an inline `all:true`): one journal record, so the
+/// batch is all or nothing.
+pub const MAX_SEEN_BATCH: usize = 100_000;
+
 /// The settings TRON keeps, folded from the ledger.
 #[derive(Default)]
 pub(crate) struct Settings {
@@ -224,7 +229,7 @@ where
         who: &Principal,
         marks: &[(u64, Option<u32>)],
     ) -> Result<SeenOut, Failure> {
-        self.mark_seen_with(who, marks, serde_json::Map::new())
+        self.mark_seen_with(who, marks, MAX_SEEN_MARKS, serde_json::Map::new())
     }
 
     /// [`Tron::mark_seen`] with more members for the batch's engine record
@@ -233,16 +238,17 @@ where
         &self,
         who: &Principal,
         marks: &[(u64, Option<u32>)],
+        cap: usize,
         extra: serde_json::Map<String, Value>,
     ) -> Result<SeenOut, Failure> {
-        if marks.is_empty() || marks.len() > MAX_SEEN_MARKS {
+        if marks.is_empty() || marks.len() > cap {
             return Err(Failure {
                 code: if marks.is_empty() {
                     "invalid_argument"
                 } else {
                     "too_many"
                 },
-                message: format!("mark 1 to {MAX_SEEN_MARKS} items at a time"),
+                message: format!("mark 1 to {cap} items at a time"),
                 ..Default::default()
             });
         }
@@ -337,7 +343,7 @@ where
     }
 
     /// "Mark all seen": every item that is not voided, at its current
-    /// version, in one batch.
+    /// version, in one batch (at most [`MAX_SEEN_BATCH`] items).
     pub fn mark_all_seen(&self, who: &Principal) -> Result<SeenOut, Failure> {
         let ids = self.all_items();
         if ids.is_empty() {
@@ -347,18 +353,8 @@ where
                 receipt: None,
             });
         }
-        let mut out = SeenOut {
-            marks: BTreeMap::new(),
-            moved: 0,
-            receipt: None,
-        };
-        for chunk in ids.chunks(MAX_SEEN_MARKS) {
-            let o = self.mark_seen(who, chunk)?;
-            out.marks.extend(o.marks);
-            out.moved += o.moved;
-            out.receipt = o.receipt.or(out.receipt);
-        }
-        Ok(out)
+        // one batch, all or nothing
+        self.mark_seen_with(who, &ids, MAX_SEEN_BATCH, serde_json::Map::new())
     }
 
     /// `user`'s seen markers (item -> version).

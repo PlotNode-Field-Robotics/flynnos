@@ -517,10 +517,11 @@ where
     ///
     /// `{"op":"mark_seen","ids":["FT-3"]}` marks at the current version,
     /// `{"op":"mark_seen","items":{"FT-3":"v:4"}}` at the version shown,
-    /// `{"op":"mark_seen","all":true}` every item. One key; up to
-    /// [`crate::settings::MAX_SEEN_MARKS`] marks a batch. A call that moves
-    /// no marker writes nothing (and binds no key: marks are idempotent by
-    /// themselves).
+    /// `{"op":"mark_seen","all":true}` every item that is not voided. One
+    /// batch and one key for the whole request (at most
+    /// [`crate::settings::MAX_SEEN_BATCH`] marks), all or nothing. A call
+    /// that moves no marker writes nothing (and binds no key: marks are
+    /// idempotent by themselves).
     pub fn mark_seen_inline(
         &self,
         who: &Principal,
@@ -539,22 +540,11 @@ where
         extra.insert("op".into(), json!("apply"));
         extra.insert("key".into(), json!(key));
         extra.insert("hash".into(), json!(hash));
-        // in batches of at most MAX_SEEN_MARKS, like mark_all_seen; each
-        // batch carries the key, so a retry after a partial run replays the
-        // last one and the marks (which only move forward) stay right
-        let mut out = crate::settings::SeenOut {
-            marks: Default::default(),
-            moved: 0,
-            receipt: None,
-        };
-        for chunk in marks.chunks(crate::settings::MAX_SEEN_MARKS) {
-            let o = self.mark_seen_with(who, chunk, extra.clone())?;
-            if let Some(rc) = o.receipt {
-                im.bind(&actor.agent, key, &hash, rc);
-            }
-            out.marks.extend(o.marks);
-            out.moved += o.moved;
-            out.receipt = o.receipt.or(out.receipt);
+        // One batch for the whole request, so it is all or nothing and the
+        // key binds to the one receipt that holds every mark.
+        let out = self.mark_seen_with(who, &marks, crate::settings::MAX_SEEN_BATCH, extra)?;
+        if let Some(rc) = out.receipt {
+            im.bind(&actor.agent, key, &hash, rc);
         }
         Ok(Done::Applied(out))
     }

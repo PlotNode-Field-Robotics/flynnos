@@ -429,6 +429,7 @@ pub(crate) fn expand(
                     ),
                 );
             } else {
+                restored.push((*id, "/closed".to_owned()));
                 match before {
                     None => {
                         reopen.push(json!({"op": "reopen", "id": name, "expected_version": ver}))
@@ -531,6 +532,11 @@ pub(crate) fn expand(
             } else {
                 retag.push(json!(t));
             }
+        }
+        if !untag.is_empty() || !retag.is_empty() {
+            // the tags field as it was before the receipt is back: its
+            // setter is that value's setter (KR-001 judges tags whole)
+            restored.push((*id, "/fields/tags".to_owned()));
         }
         if !untag.is_empty() {
             tags.push(json!({"op": "untag", "id": name, "expected_version": ver, "tags": untag}));

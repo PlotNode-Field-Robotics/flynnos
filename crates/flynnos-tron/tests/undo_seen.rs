@@ -1030,7 +1030,7 @@ fn the_same_receipt_twice_in_one_batch_is_refused() {
 }
 
 #[test]
-fn inline_mark_seen_of_more_than_one_batch_is_chunked_under_one_key() {
+fn inline_mark_seen_of_many_items_is_one_batch_under_one_key() {
     let (t, _) = boot();
     for b in 0..21 {
         let ops: Vec<Value> = (0..50)
@@ -1283,4 +1283,94 @@ fn a_link_an_undo_makes_again_is_still_the_owners() {
         &other(),
         json!([{"op": "unlink", "link": format!("LK-{lk3}")}]),
     );
+}
+
+#[test]
+fn an_undo_restores_the_closer_of_open_or_closed() {
+    let (t, _) = boot();
+    seed(&t);
+    let o = owner(&t);
+    run(
+        &t,
+        &o,
+        json!([{"op": "close", "id": "FT-1", "expected_version": ver(&t, "FT-1"), "resolution": "done"}]),
+    );
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "reopen", "id": "FT-1", "expected_version": ver(&t, "FT-1"), "reason": "not done"}]),
+    );
+    let un = undo(&t, &agent(), rc);
+    assert_eq!(closed(&t, "FT-1"), Some(Some("done".into())));
+    let blob = t.reader().read(|v, _| v.journal[&un].blob.clone());
+    assert_eq!(blob["restored"], json!([["FT-1", "/closed", rc]]));
+    // closed by the owner again, as far as KR-001 is concerned
+    let r = t
+        .plan(
+            &other(),
+            &json!([{"op": "reopen", "id": "FT-1", "expected_version": ver(&t, "FT-1")}]),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
+    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+}
+
+#[test]
+fn an_undo_restores_the_setter_of_the_tags() {
+    let (t, _) = boot();
+    seed(&t);
+    let o = owner(&t);
+    run(
+        &t,
+        &o,
+        json!([{"op": "tag", "id": "FT-2", "tags": ["solar"]}]),
+    );
+    let r = t
+        .plan(
+            &agent(),
+            &json!([{"op": "untag", "id": "FT-2", "tags": ["solar"]}]),
+            None,
+        )
+        .unwrap_err();
+    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "untag", "id": "FT-2", "tags": ["solar"], "reason": "not solar"}]),
+    );
+    let un = undo(&t, &agent(), rc);
+    assert_eq!(field(&t, "FT-2", "tags"), Some(json!(["solar"])));
+    let blob = t.reader().read(|v, _| v.journal[&un].blob.clone());
+    assert_eq!(blob["restored"], json!([["FT-2", "/fields/tags", rc]]));
+    let r = t
+        .plan(
+            &other(),
+            &json!([{"op": "untag", "id": "FT-2", "tags": ["solar"]}]),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
+    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+}
+
+#[test]
+fn inline_mark_all_seen_skips_voided_items() {
+    let (t, _) = boot();
+    seed(&t);
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "void", "id": "FT-2", "expected_version": ver(&t, "FT-2")}]),
+    );
+    let o = owner(&t);
+    let out = match t
+        .mark_seen_inline(&o, &json!([{"op": "mark_seen", "all": true}]), "k-all-void")
+        .unwrap()
+    {
+        Done::Applied(out) => out,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(out.moved, 1);
+    assert!(!t.seen("flynn").contains_key(&id(&t, "FT-2")));
 }
