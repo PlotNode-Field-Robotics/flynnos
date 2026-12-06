@@ -1,12 +1,18 @@
 //! The health endpoint: `GET /health` on a loopback port, one JSON object.
 //! Plain `std::net`, one connection at a time, short timeouts. `flynnosd
 //! status` is its client.
+//!
+//! `GET /system` on the same port is RECOGNIZER's read-only system status
+//! (the System panel's data, with sparkline history) once it is attached.
+//! It is served to loopback peers on a loopback listener only (404
+//! otherwise), and it only reads the last published snapshot.
 
 use flynnos_platform::Shutdown;
+use recognizer::SystemStatus;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -19,6 +25,7 @@ pub struct Status {
     ready: AtomicBool,
     records: AtomicU64,
     head_seq: AtomicU64,
+    system: OnceLock<Arc<SystemStatus>>,
 }
 
 impl Status {
@@ -28,6 +35,7 @@ impl Status {
             ready: AtomicBool::new(false),
             records: AtomicU64::new(0),
             head_seq: AtomicU64::new(NONE),
+            system: OnceLock::new(),
         })
     }
 
@@ -35,6 +43,16 @@ impl Status {
         self.records.store(records, Ordering::SeqCst);
         self.head_seq
             .store(head_seq.unwrap_or(NONE), Ordering::SeqCst);
+    }
+
+    /// Serve RECOGNIZER's status at `/system`. The first call wins.
+    pub fn attach_system(&self, system: Arc<SystemStatus>) {
+        let _ = self.system.set(system);
+    }
+
+    /// The JSON body of `/system`, or None when RECOGNIZER is not attached.
+    pub fn system_json(&self) -> Option<String> {
+        self.system.get().map(|s| s.json(true).to_string())
     }
 
     pub fn set_ready(&self, ready: bool) {
@@ -95,15 +113,9 @@ fn handle(mut conn: TcpStream, status: &Status) -> std::io::Result<()> {
     let n = conn.read(&mut buf)?;
     let head = String::from_utf8_lossy(&buf[..n]);
     let line = head.lines().next().unwrap_or("");
-    let (code, reason, body) = match route(line) {
-        Route::Health => (200, "OK", status.json()),
-        Route::NotFound => (404, "Not Found", "{\"error\":\"not found\"}".to_string()),
-        Route::BadMethod => (
-            405,
-            "Method Not Allowed",
-            "{\"error\":\"use GET\"}".to_string(),
-        ),
-    };
+    let local = conn.local_addr()?.ip();
+    let peer = conn.peer_addr()?.ip();
+    let (code, reason, body) = respond(line, status, local, peer);
     write!(
         conn,
         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
@@ -111,9 +123,41 @@ fn handle(mut conn: TcpStream, status: &Status) -> std::io::Result<()> {
     )
 }
 
+/// `/system` is served only over loopback: both the listener and the peer
+/// must be loopback addresses, whatever `health_listen` says.
+fn system_allowed(local: IpAddr, peer: IpAddr) -> bool {
+    local.is_loopback() && peer.is_loopback()
+}
+
+/// The response to one request line from `peer` on `local`. `/system` only
+/// clones RECOGNIZER's last published snapshot, so it never waits on a
+/// collector and cannot stall `/health`.
+fn respond(
+    line: &str,
+    status: &Status,
+    local: IpAddr,
+    peer: IpAddr,
+) -> (u16, &'static str, String) {
+    let not_found = || (404, "Not Found", "{\"error\":\"not found\"}".to_string());
+    match route(line) {
+        Route::Health => (200, "OK", status.json()),
+        Route::System if system_allowed(local, peer) => match status.system_json() {
+            Some(body) => (200, "OK", body),
+            None => not_found(),
+        },
+        Route::System | Route::NotFound => not_found(),
+        Route::BadMethod => (
+            405,
+            "Method Not Allowed",
+            "{\"error\":\"use GET\"}".to_string(),
+        ),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     Health,
+    System,
     NotFound,
     BadMethod,
 }
@@ -123,6 +167,7 @@ fn route(request_line: &str) -> Route {
     let (method, target) = (parts.next(), parts.next());
     match (method, target) {
         (Some("GET"), Some("/health" | "/healthz")) => Route::Health,
+        (Some("GET"), Some("/system")) => Route::System,
         (Some("GET"), _) => Route::NotFound,
         (Some(_), _) => Route::BadMethod,
         (None, _) => Route::NotFound,
@@ -131,14 +176,21 @@ fn route(request_line: &str) -> Route {
 
 /// Ask a running daemon for its health: the JSON body, or why not.
 pub fn query(addr: SocketAddr) -> Result<String, String> {
+    get(addr, "/health")
+}
+
+/// GET one path from the endpoint: the JSON body of a 200, or why not.
+pub fn get(addr: SocketAddr, path: &str) -> Result<String, String> {
     let timeout = Duration::from_secs(2);
     let mut s = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
     s.set_write_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
-    s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .map_err(|e| e.to_string())?;
+    s.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
     let mut resp = String::new();
     s.read_to_string(&mut resp).map_err(|e| e.to_string())?;
     let (head, body) = resp.split_once("\r\n\r\n").ok_or("malformed response")?;
@@ -156,6 +208,7 @@ mod tests {
     fn routes() {
         assert_eq!(route("GET /health HTTP/1.1"), Route::Health);
         assert_eq!(route("GET /healthz HTTP/1.1"), Route::Health);
+        assert_eq!(route("GET /system HTTP/1.1"), Route::System);
         assert_eq!(route("GET /other HTTP/1.1"), Route::NotFound);
         assert_eq!(route("POST /health HTTP/1.1"), Route::BadMethod);
         assert_eq!(route(""), Route::NotFound);
@@ -195,5 +248,97 @@ mod tests {
         sd.request();
         h.join().unwrap();
         assert!(query(addr).is_err());
+    }
+
+    #[test]
+    fn serves_the_system_status() {
+        use recognizer::schedule::Schedule;
+        let l = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = l.local_addr().unwrap();
+        let status = Status::new();
+        let sd = Shutdown::new();
+        let h = serve(l, status.clone(), sd.clone());
+        // Not attached yet: 404.
+        assert!(get(addr, "/system").unwrap_err().contains("404"));
+        let sys = Arc::new(SystemStatus::new(
+            Box::new(recognizer::FakeSource::arcade()),
+            Schedule::default(),
+            Arc::new(|| 1_800_000_000_000),
+        ));
+        sys.refresh();
+        status.attach_system(sys);
+        let body = get(addr, "/system").unwrap();
+        assert!(body.contains("\"component\":\"recognizer\""), "{body}");
+        assert!(body.contains("\"source\":\"fake\""), "{body}");
+        assert!(body.contains("\"history\""), "{body}");
+        sd.request();
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn system_is_loopback_only() {
+        use recognizer::schedule::Schedule;
+        let status = Status::new();
+        let sys = Arc::new(SystemStatus::new(
+            Box::new(recognizer::FakeSource::arcade()),
+            Schedule::default(),
+            Arc::new(|| 1_800_000_000_000),
+        ));
+        sys.refresh();
+        status.attach_system(sys);
+        let lo4: IpAddr = "127.0.0.1".parse().unwrap();
+        let lo6: IpAddr = "::1".parse().unwrap();
+        // Documentation ranges (RFC 5737, RFC 3849), never real hosts.
+        let lan: IpAddr = "192.0.2.10".parse().unwrap();
+        let lan6: IpAddr = "2001:db8::10".parse().unwrap();
+        let get = "GET /system HTTP/1.1";
+        assert_eq!(respond(get, &status, lo4, lo4).0, 200);
+        assert_eq!(respond(get, &status, lo6, lo6).0, 200);
+        assert_eq!(respond(get, &status, lan, lan).0, 404, "non-loopback peer");
+        assert_eq!(respond(get, &status, lo4, lan).0, 404);
+        assert_eq!(
+            respond(get, &status, lan, lo4).0,
+            404,
+            "non-loopback listener"
+        );
+        assert_eq!(respond(get, &status, lan6, lan6).0, 404);
+        // /health is unchanged for anyone.
+        assert_eq!(respond("GET /health HTTP/1.1", &status, lan, lan).0, 200);
+    }
+
+    #[test]
+    fn health_answers_while_a_collector_is_stuck() {
+        use recognizer::schedule::Schedule;
+        use std::sync::atomic::AtomicU64;
+        // A clock that blocks the collector for 3 s on its second tick.
+        let calls = Arc::new(AtomicU64::new(0));
+        let c = calls.clone();
+        let sys = Arc::new(SystemStatus::new(
+            Box::new(recognizer::FakeSource::arcade()),
+            Schedule::default(),
+            Arc::new(move || {
+                if c.fetch_add(1, Ordering::SeqCst) == 1 {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                1_800_000_000_000
+            }),
+        ));
+        sys.refresh();
+        let l = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = l.local_addr().unwrap();
+        let status = Status::new();
+        status.set_ready(true);
+        status.attach_system(Arc::clone(&sys));
+        let sd = Shutdown::new();
+        let h = serve(l, status, sd.clone());
+        let stuck = std::thread::spawn(move || sys.refresh());
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        assert!(query(addr).unwrap().contains("\"status\":\"ok\""));
+        assert!(get(addr, "/system").unwrap().contains("recognizer"));
+        assert!(t.elapsed() < Duration::from_secs(2));
+        sd.request();
+        h.join().unwrap();
+        stuck.join().unwrap();
     }
 }

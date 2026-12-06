@@ -15,6 +15,8 @@ flynnos-platform = { path = "../flynnos-platform" }
 # The kernel: flynnosd opens the store through it and never writes itself.
 flynnos-items = { path = "../flynnos-items" }
 flynnos-tron = { path = "../flynnos-tron" }
+# RECOGNIZER, the system monitor: read-only telemetry served at /system.
+recognizer = { path = "../recognizer" }
 # Config file parser. Parsed into a generic table (no serde derive, no proc macros).
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
