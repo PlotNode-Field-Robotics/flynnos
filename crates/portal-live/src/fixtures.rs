@@ -74,7 +74,12 @@ pub fn find_reply() -> Value {
 /// One `find {view:"logs"}` reply (oldest first, as the server sends it).
 pub fn logs_find_reply() -> Value {
     let e = |seq: u64, t: &str, source: &str, level: &str, message: &str| {
-        json!({"seq": seq, "t": 1_800_000_000_000u64 + seq, "t_local": format!("2026-12-06T{t}.000-07:00"),
+        // 2026-12-06T14:00:00-07:00 is 21:00:00Z
+        let secs: u64 = t
+            .split(':')
+            .map(|x| x.parse::<u64>().unwrap_or(0))
+            .fold(0, |a, x| a * 60 + x);
+        json!({"seq": seq, "t": 1_796_590_800_000u64 + (secs - 14 * 3600) * 1000, "t_local": format!("2026-12-06T{t}.000-07:00"),
                "source": source, "level": level, "message": message})
     };
     let mut dedup = e(
@@ -85,7 +90,8 @@ pub fn logs_find_reply() -> Value {
         "undervoltage seen since boot (not now)",
     );
     dedup["count"] = json!(3);
-    dedup["last_t"] = json!(1_800_000_004_000u64);
+    // the same line again two minutes later: 14:22:12
+    dedup["last_t"] = json!(dedup["t"].as_u64().unwrap_or(0) + 120_000);
     let mut dropped = e(
         1,
         "14:12:00",

@@ -394,6 +394,33 @@ fn render_body(body: &Body, area: Rect, theme: &Theme, buf: &mut Buffer) {
                 );
             }
         }
+        Body::Tail { head, lines } => {
+            let h = usize::from(area.height);
+            for (i, line) in head.iter().take(h).enumerate() {
+                put(
+                    buf,
+                    area.x,
+                    area.y + i as u16,
+                    area.right(),
+                    line,
+                    theme,
+                    Role::Pane,
+                );
+            }
+            let rows = h.saturating_sub(head.len());
+            let from = lines.len().saturating_sub(rows);
+            for (i, line) in lines[from..].iter().enumerate() {
+                put(
+                    buf,
+                    area.x,
+                    area.y + (head.len() + i) as u16,
+                    area.right(),
+                    line,
+                    theme,
+                    Role::Pane,
+                );
+            }
+        }
         Body::Tickets(vm) => render_tickets(vm, area, theme, buf),
         Body::Modal(m) => render_modal(m, area, theme, buf),
         Body::List { items, selected } => {

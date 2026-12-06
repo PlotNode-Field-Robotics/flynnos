@@ -47,6 +47,12 @@ fn text(body: Body) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         Body::Empty(m) => m,
+        Body::Tail { head, lines } => head
+            .iter()
+            .chain(lines.iter())
+            .map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n"),
         Body::List { .. } | Body::Tickets(_) | Body::Modal(_) => unreachable!(),
     }
 }

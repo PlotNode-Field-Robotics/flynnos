@@ -262,3 +262,47 @@ fn terminal_popup_draws_the_session_grid_and_cursor() {
     assert_eq!(cursor.bg, color(&Theme::field_kit(), Role::Accent));
     snapshot("terminal_120x36", &buf);
 }
+
+/// A lens whose Logs panel is a `Body::Tail` of 100 numbered lines.
+struct TailLens;
+
+impl flynnos_ui_core::Lens for TailLens {
+    fn id(&self) -> &'static str {
+        "tailtest"
+    }
+    fn register(
+        &self,
+        _r: &mut flynnos_ui_core::Registrar<'_>,
+    ) -> Result<(), flynnos_ui_core::RegistryError> {
+        Ok(())
+    }
+    fn panel_body(&self, p: flynnos_ui_core::PanelId) -> Option<flynnos_ui_core::Body> {
+        if p != flynnos_ui_core::PanelId::LOGS {
+            return None;
+        }
+        let l = |t: String| vec![flynnos_ui_core::Span::new(t, Role::Text)];
+        Some(flynnos_ui_core::Body::Tail {
+            head: vec![l("HEAD".into())],
+            lines: (1..=100).map(|n| l(format!("line {n:03}"))).collect(),
+        })
+    }
+}
+
+#[test]
+fn a_tail_body_keeps_its_head_and_shows_the_newest_lines_at_the_bottom() {
+    let mut m = main_model(120, 36);
+    m.install(Box::new(TailLens)).unwrap();
+    let (buf, _) = draw(&m);
+    let text = buffer_text(&buf).join("\n");
+    assert!(text.contains("HEAD"), "{text}");
+    assert!(
+        text.contains("line 100"),
+        "the newest line is shown\n{text}"
+    );
+    assert!(
+        !text.contains("line 001"),
+        "the oldest scrolled off\n{text}"
+    );
+    let pos = |s: &str| text.find(s).unwrap();
+    assert!(pos("HEAD") < pos("line 099") && pos("line 099") < pos("line 100"));
+}
