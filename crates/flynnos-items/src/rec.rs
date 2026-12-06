@@ -108,6 +108,361 @@ impl WriteRec {
     }
 }
 
+/// A planned batch with every id real: its write records, the items it
+/// creates (in creation order, with their kinds) and its handles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resolved {
+    /// One record per effect, in the same order (so `planned.effect_op[i]`
+    /// is the op of `recs[i]`).
+    pub recs: Vec<WriteRec>,
+    pub created: Vec<(u64, String)>,
+    pub handles: BTreeMap<String, u64>,
+}
+
+/// Resolve `planned` over `view`: hand out the ids of created items (per
+/// prefix, one more than the highest ever held) and turn every effect into a
+/// [`WriteRec`]. The commit does this under the writer lock; the kernel also
+/// does it at plan time to judge the batch's rules before anything is
+/// written.
+pub fn resolve(
+    schema: &dyn crate::schema::Schema,
+    view: &View,
+    planned: &crate::plan::Planned,
+) -> Result<Resolved, String> {
+    use crate::plan::{Effect, Tgt};
+    let mut new_ids: Vec<u64> = Vec::new();
+    let mut next: BTreeMap<String, u64> = BTreeMap::new();
+    for e in &planned.effects {
+        if let Effect::Create { kind, .. } = e {
+            let prefix = schema
+                .kind(kind)
+                .map(|k| k.prefix.clone())
+                .ok_or_else(|| format!("kind {kind} vanished"))?;
+            let n = next
+                .entry(prefix.clone())
+                .or_insert_with(|| view.next_number(&prefix));
+            let id = crate::ids::make_id(&prefix, *n).ok_or_else(|| {
+                format!("prefix {prefix} has run out of numbers; nothing was written")
+            })?;
+            *n += 1;
+            new_ids.push(id);
+        }
+    }
+    let new_id = |n: usize| {
+        new_ids
+            .get(n)
+            .copied()
+            .ok_or_else(|| format!("the plan names created item {n}, which it does not create"))
+    };
+    let id_of = |t: Tgt| match t {
+        Tgt::Item(i) => Ok(i),
+        Tgt::New(n) => new_id(n),
+    };
+    let mut created = Vec::new();
+    let mut recs: Vec<WriteRec> = Vec::with_capacity(planned.effects.len());
+    for e in &planned.effects {
+        recs.push(match e {
+            Effect::Create {
+                idx,
+                kind,
+                fields: f,
+                parent,
+                links,
+            } => {
+                let id = new_id(*idx)?;
+                created.push((id, kind.clone()));
+                WriteRec::Create {
+                    id,
+                    kind: kind.clone(),
+                    fields: f.clone(),
+                    parent: parent.map(id_of).transpose()?,
+                    links: links
+                        .iter()
+                        .map(|(t, to)| id_of(*to).map(|to| (t.clone(), to)))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+            Effect::Patch { id, set, unset } => WriteRec::Patch {
+                id: *id,
+                set: set.clone(),
+                unset: unset.clone(),
+            },
+            Effect::Move { id, to } => WriteRec::Move {
+                id: *id,
+                to: to.map(id_of).transpose()?,
+            },
+            Effect::Link {
+                from,
+                ty,
+                to,
+                extra,
+            } => WriteRec::Link {
+                lk: None,
+                from: id_of(*from)?,
+                ty: ty.clone(),
+                to: id_of(*to)?,
+                extra: extra.clone(),
+            },
+            Effect::Unlink { id, ty, to, lk } => WriteRec::Unlink {
+                id: *id,
+                ty: ty.clone(),
+                to: *to,
+                lk: *lk,
+            },
+            Effect::Close { id, resolution } => WriteRec::Close {
+                id: *id,
+                resolution: resolution.clone(),
+            },
+            Effect::Reopen { id } => WriteRec::Reopen { id: *id },
+            Effect::KindChange { id, to, set, unset } => WriteRec::KindChange {
+                id: *id,
+                to: to.clone(),
+                set: set.clone(),
+                unset: unset.clone(),
+            },
+            Effect::Tag { id, add, remove } => WriteRec::Tag {
+                id: *id,
+                add: add.clone(),
+                remove: remove.clone(),
+            },
+            Effect::Void { id } => WriteRec::Void { id: *id },
+        });
+    }
+    let handles = planned
+        .handles
+        .iter()
+        .map(|(h, i)| new_id(*i).map(|id| (h.clone(), id)))
+        .collect::<Result<_, _>>()?;
+    Ok(Resolved {
+        recs,
+        created,
+        handles,
+    })
+}
+
+/// The read model as it would stand after `recs`: a copy of `view` with the
+/// batch's events folded in by the same projection the store uses, so the
+/// rules layer judges exactly the state the commit would leave. `meta` is
+/// stamped on the folded events (the write number, time and actor the batch
+/// would get). Writes nothing.
+pub fn after_view(
+    view: &View,
+    table: &LinkTable,
+    recs: &[WriteRec],
+    meta: &crate::model::Meta,
+) -> Result<View, String> {
+    use trail::Projection;
+    let evs = events_for(view, table, recs)?;
+    let mut after = view.clone();
+    for (seq, (stream, ev)) in (view.last_seq + 1..).zip(evs) {
+        let kind = ev.kind_no();
+        let payload = crate::model::Payload {
+            m: meta.clone(),
+            ev,
+        }
+        .encode();
+        let entry = trail::Entry {
+            seq,
+            kind,
+            sv: crate::model::kinds::current_sv(kind),
+            stream,
+            payload,
+        };
+        crate::model::ItemsProjection::apply(&mut after, &entry);
+    }
+    if after.bad.len() != view.bad.len() {
+        return Err("the batch does not fold into the read model".into());
+    }
+    Ok(after)
+}
+
+/// What a batch changes in the read model, without copying it: the items it
+/// creates or changes (as they would stand after it; their `history` is left
+/// empty), and the `children` and `inbound` entries it changes (whole, as
+/// they would stand). Everything else reads as in the view. The rules layer
+/// judges the after state through this, so its cost grows with the batch,
+/// not with the ledger.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Delta {
+    pub items: BTreeMap<u64, crate::model::ItemState>,
+    pub children: BTreeMap<u64, std::collections::BTreeSet<u64>>,
+    pub inbound: BTreeMap<u64, std::collections::BTreeSet<(String, u64)>>,
+}
+
+/// The [`Delta`] of `recs` over `view`: the batch's events (from
+/// [`events_for`]) folded as the projection folds them, into copies of only
+/// the entries they touch. `meta` is stamped on what the events stamp.
+pub fn after_delta(
+    view: &View,
+    table: &LinkTable,
+    recs: &[WriteRec],
+    meta: &crate::model::Meta,
+) -> Result<Delta, String> {
+    use crate::model::{Closed, ItemState, Link, id_of_ref};
+    let evs = events_for(view, table, recs)?;
+    let mut d = Delta::default();
+    fn item<'d>(d: &'d mut Delta, view: &View, id: u64) -> Result<&'d mut ItemState, String> {
+        match d.items.entry(id) {
+            std::collections::btree_map::Entry::Occupied(o) => Ok(o.into_mut()),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let it = view
+                    .items
+                    .get(&id)
+                    .ok_or_else(|| format!("item {id} does not exist"))?;
+                Ok(slot.insert(ItemState {
+                    id: it.id,
+                    kind: it.kind.clone(),
+                    fields: it.fields.clone(),
+                    parent: it.parent,
+                    links: it.links.clone(),
+                    closed: it.closed.clone(),
+                    voided: it.voided,
+                    version: it.version,
+                    created: it.created.clone(),
+                    updated: it.updated.clone(),
+                    history: Vec::new(),
+                }))
+            }
+        }
+    }
+    fn children<'d>(
+        d: &'d mut Delta,
+        view: &View,
+        id: u64,
+    ) -> &'d mut std::collections::BTreeSet<u64> {
+        d.children
+            .entry(id)
+            .or_insert_with(|| view.children.get(&id).cloned().unwrap_or_default())
+    }
+    fn inbound<'d>(
+        d: &'d mut Delta,
+        view: &View,
+        id: u64,
+    ) -> &'d mut std::collections::BTreeSet<(String, u64)> {
+        d.inbound
+            .entry(id)
+            .or_insert_with(|| view.inbound.get(&id).cloned().unwrap_or_default())
+    }
+    let ends = |l: &LinkBody| -> Result<(u64, Option<u64>), String> {
+        let from = l
+            .from
+            .as_deref()
+            .map(Ref::parse)
+            .ok_or("a link record names its source")?
+            .map_err(|e| e.to_string())?;
+        let to = Ref::parse(&l.to).map_err(|e| e.to_string())?;
+        let fid = id_of_ref(&from).ok_or("a link starts at an item")?;
+        Ok((fid, id_of_ref(&to)))
+    };
+    for (stream, ev) in evs {
+        match ev {
+            Event::Created {
+                kind,
+                fields,
+                parent,
+                ..
+            } => {
+                if let Some(p) = parent {
+                    children(&mut d, view, p).insert(stream);
+                }
+                d.items.insert(
+                    stream,
+                    ItemState {
+                        id: stream,
+                        kind,
+                        fields,
+                        parent,
+                        links: Vec::new(),
+                        closed: None,
+                        voided: false,
+                        version: 1,
+                        created: meta.clone(),
+                        updated: meta.clone(),
+                        history: Vec::new(),
+                    },
+                );
+            }
+            Event::LinkAdded { link } => {
+                let (fid, tid) = ends(&link)?;
+                if let Some(tid) = tid {
+                    inbound(&mut d, view, tid).insert((link.ty.clone(), fid));
+                    item(&mut d, view, fid)?.links.push(Link {
+                        ty: link.ty.clone(),
+                        to: tid,
+                    });
+                }
+            }
+            Event::LinkRemoved { link } => {
+                let (fid, tid) = ends(&link)?;
+                if let Some(tid) = tid {
+                    inbound(&mut d, view, tid).remove(&(link.ty.clone(), fid));
+                    item(&mut d, view, fid)?
+                        .links
+                        .retain(|l| !(l.ty == link.ty && l.to == tid));
+                }
+            }
+            Event::Patched { set, unset, .. } => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                for (k, x) in set {
+                    it.fields.insert(k, x);
+                }
+                for k in unset {
+                    it.fields.remove(&k);
+                }
+            }
+            Event::KindChanged { to, set, unset, .. } => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                it.kind = to;
+                for (k, x) in set {
+                    it.fields.insert(k, x);
+                }
+                for k in unset {
+                    it.fields.remove(&k);
+                }
+            }
+            Event::Tagged { add, remove } => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                crate::model::apply_tags(&mut it.fields, &add, &remove);
+            }
+            Event::Moved { from, to } => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                it.parent = to;
+                if let Some(f) = from {
+                    children(&mut d, view, f).remove(&stream);
+                }
+                if let Some(t) = to {
+                    children(&mut d, view, t).insert(stream);
+                }
+            }
+            Event::Closed { resolution } => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                it.closed = Some(Closed {
+                    resolution,
+                    t: meta.t,
+                    agent: meta.agent.clone(),
+                });
+            }
+            Event::Reopened { .. } => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                it.closed = None;
+            }
+            Event::Voided {} => {
+                let it = item(&mut d, view, stream)?;
+                it.version += 1;
+                it.voided = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(d)
+}
+
 /// The ledger events for `recs`, in order, with `before` values taken from
 /// `view` and from the records before them. Errors when a record names an
 /// item that neither exists nor is created earlier in `recs`.

@@ -423,3 +423,35 @@ fn the_read_mask_is_refused_in_sensitive_fields_only_and_nested() {
         assert!(sc.to_string().contains("/ops/0/set/keys"), "{sc}");
     }
 }
+
+#[test]
+fn history_shows_the_writers_role_and_reason() {
+    let c = core();
+    let (p, err, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"create","kind":"asset","fields":{"name":"gen"}}]}),
+    );
+    assert!(!err, "{p}");
+    call(
+        &c,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-hist-0001"}),
+    );
+    let (p, err, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:1","set":{"name":"genset"},"reason":"the label says genset"}]}),
+    );
+    assert!(!err, "{p}");
+    call(
+        &c,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-hist-0002"}),
+    );
+    let (h, err, _) = call(&c, "history", json!({"id":"AS-1"}));
+    assert!(!err, "{h}");
+    let s = h.to_string();
+    assert!(s.contains("\"role\":\"agent\""), "{h}");
+    assert!(s.contains("\"reason\":\"the label says genset\""), "{h}");
+}

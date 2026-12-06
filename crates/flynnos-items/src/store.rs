@@ -25,7 +25,7 @@ use crate::canon::{hex, sha256_hex};
 use crate::model::{
     Actor, CLAIM_BASE, COMMENT_BASE, Event, ItemsProjection, Meta, Payload, View, kinds,
 };
-use crate::plan::{self, Conflict, Effect, Planned, Presented, Refused, Tgt};
+use crate::plan::{self, Conflict, Planned, Presented, Refused};
 use crate::rec::{WriteRec, events_for};
 use crate::schema::{Problem, Schema};
 use disc::{Ctx, Draft, LABEL_AI_GUESS, State, Store};
@@ -441,7 +441,26 @@ where
         planned: &Planned,
         journal: Value,
     ) -> Result<Committed, Failure> {
-        self.s.commit(actor, stamp, presented, planned, journal)
+        self.s
+            .commit(actor, stamp, presented, planned, journal, |_, _, _| Ok(()))
+    }
+
+    /// [`ItemWriter::commit`] with one more check under the lock, after the
+    /// version check: `check` gets the live state (before the batch), the
+    /// batch as planned again against it, and its resolved records. An error
+    /// from `check` is returned as is and nothing is written. The kernel runs
+    /// its rules here.
+    pub fn commit_with(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        presented: Option<&Presented>,
+        planned: &Planned,
+        journal: Value,
+        check: impl FnOnce(&View, &Planned, &[WriteRec]) -> Result<(), Failure>,
+    ) -> Result<Committed, Failure> {
+        self.s
+            .commit(actor, stamp, presented, planned, journal, check)
     }
 
     /// Append a comment. Never locked, never versioned.
@@ -713,7 +732,9 @@ where
 
     /// Commit a planned batch. The batch is checked again against the live
     /// state under the lock: if anything the plan read has changed, nothing
-    /// is written and the conflict comes back as data.
+    /// is written and the conflict comes back as data. Then `check` sees the
+    /// live state, the batch as planned again under the lock and its resolved
+    /// records; an error from it appends nothing.
     pub fn commit(
         &self,
         actor: &Actor,
@@ -721,6 +742,7 @@ where
         presented: Option<&Presented>,
         planned: &Planned,
         journal: Value,
+        check: impl FnOnce(&View, &Planned, &[WriteRec]) -> Result<(), Failure>,
     ) -> Result<Committed, Failure> {
         let mut g = self.lock();
         let now = self.clock.now_ms();
@@ -777,114 +799,15 @@ where
                 ..Default::default()
             });
         }
-        // Hand out numbers: per prefix, one more than the highest ever held.
-        let mut new_ids: Vec<u64> = Vec::new();
-        {
-            let mut next: BTreeMap<String, u64> = BTreeMap::new();
-            for e in &live.effects {
-                if let Effect::Create { kind, .. } = e {
-                    let prefix = self
-                        .schema
-                        .kind(kind)
-                        .map(|k| k.prefix.clone())
-                        .ok_or_else(|| {
-                            Failure::new("internal_error", format!("kind {kind} vanished"))
-                        })?;
-                    let n = next
-                        .entry(prefix.clone())
-                        .or_insert_with(|| g.view.next_number(&prefix));
-                    let id = crate::ids::make_id(&prefix, *n).ok_or_else(|| {
-                        Failure::new(
-                            "internal_error",
-                            format!("prefix {prefix} has run out of numbers; nothing was written"),
-                        )
-                    })?;
-                    *n += 1;
-                    new_ids.push(id);
-                }
-            }
-        }
-        let id_of = |t: Tgt| match t {
-            Tgt::Item(i) => i,
-            Tgt::New(n) => new_ids[n],
-        };
-        let mut created = Vec::new();
-        let mut recs: Vec<WriteRec> = Vec::new();
-        for e in &live.effects {
-            recs.push(match e {
-                Effect::Create {
-                    idx,
-                    kind,
-                    fields: f,
-                    parent,
-                    links,
-                } => {
-                    let id = new_ids[*idx];
-                    created.push((id, kind.clone()));
-                    WriteRec::Create {
-                        id,
-                        kind: kind.clone(),
-                        fields: f.clone(),
-                        parent: parent.map(id_of),
-                        links: links
-                            .iter()
-                            .map(|(t, to)| (t.clone(), id_of(*to)))
-                            .collect(),
-                    }
-                }
-                Effect::Patch { id, set, unset } => WriteRec::Patch {
-                    id: *id,
-                    set: set.clone(),
-                    unset: unset.clone(),
-                },
-                Effect::Move { id, to } => WriteRec::Move {
-                    id: *id,
-                    to: to.map(id_of),
-                },
-                Effect::Link {
-                    from,
-                    ty,
-                    to,
-                    extra,
-                } => WriteRec::Link {
-                    lk: None,
-                    from: id_of(*from),
-                    ty: ty.clone(),
-                    to: id_of(*to),
-                    extra: extra.clone(),
-                },
-                Effect::Unlink { id, ty, to, lk } => WriteRec::Unlink {
-                    id: *id,
-                    ty: ty.clone(),
-                    to: *to,
-                    lk: *lk,
-                },
-                Effect::Close { id, resolution } => WriteRec::Close {
-                    id: *id,
-                    resolution: resolution.clone(),
-                },
-                Effect::Reopen { id } => WriteRec::Reopen { id: *id },
-                Effect::KindChange { id, to, set, unset } => WriteRec::KindChange {
-                    id: *id,
-                    to: to.clone(),
-                    set: set.clone(),
-                    unset: unset.clone(),
-                },
-                Effect::Tag { id, add, remove } => WriteRec::Tag {
-                    id: *id,
-                    add: add.clone(),
-                    remove: remove.clone(),
-                },
-                Effect::Void { id } => WriteRec::Void { id: *id },
-            });
-        }
+        let crate::rec::Resolved {
+            recs,
+            created,
+            handles,
+        } = crate::rec::resolve(&*self.schema, &g.view, &live)
+            .map_err(|m| Failure::new("internal_error", m))?;
+        check(&g.view, &live, &recs)?;
         let evs = events_for(&g.view, &self.schema.link_table(), &recs)
             .map_err(|m| Failure::new("internal_error", m))?;
-        let handles = live
-            .handles
-            .iter()
-            .map(|(h, i)| (h.clone(), new_ids[*i]))
-            .collect();
         let mut c = self.write(&mut g, actor, stamp, now, evs, journal)?;
         c.created = created;
         c.handles = handles;
