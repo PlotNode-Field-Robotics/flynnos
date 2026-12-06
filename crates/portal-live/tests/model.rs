@@ -22,7 +22,7 @@ fn panel_text(m: &Model, p: PanelId) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         Body::Empty(s) => s.clone(),
-        Body::List { .. } => unreachable!(),
+        Body::List { .. } | Body::Tickets(_) | Body::Modal(_) => unreachable!(),
     }
 }
 

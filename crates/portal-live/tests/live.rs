@@ -47,7 +47,7 @@ fn text(body: Body) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         Body::Empty(m) => m,
-        Body::List { .. } => unreachable!(),
+        Body::List { .. } | Body::Tickets(_) | Body::Modal(_) => unreachable!(),
     }
 }
 
