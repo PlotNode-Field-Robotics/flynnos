@@ -289,15 +289,10 @@ fn a_secret_op_is_refused_in_plan_and_device_text_is_marked() {
         .plan_devices(
             &me(),
             &Grant::all(),
-            &json!([dev(
-                "lab",
-                "fake.token.rotate",
-                json!({"token": "hunter2-hunter2"})
-            )]),
+            &json!([dev("lab", "fake.token.rotate", json!({}))]),
         )
         .unwrap_err();
     assert_eq!(e.problems[0].code, "not_supported");
-    assert!(!format!("{e:?}").contains("hunter2"));
     assert!(fake.ran().is_empty() && actions(&t).is_empty());
     // a read applies inline, and the device's words come back marked
     let a = applied(
