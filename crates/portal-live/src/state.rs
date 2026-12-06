@@ -71,6 +71,9 @@ pub struct State {
     pub logs: Fetched<LogsView>,
     /// `None` inside: the feed has nothing from other agents yet.
     pub claude: Fetched<Option<ClaudeView>>,
+    /// When the server's activity feed started (wall-clock ms), from its
+    /// boot epoch. The feed lives in the hub process, so a restart empties it.
+    pub claude_feed_started_ms: Option<u64>,
 }
 
 pub struct Shared {
@@ -87,6 +90,7 @@ impl Shared {
                 tickets: Fetched::default(),
                 logs: Fetched::default(),
                 claude: Fetched::default(),
+                claude_feed_started_ms: None,
             }),
             generation: AtomicU64::new(0),
         }
