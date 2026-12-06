@@ -395,6 +395,23 @@ fn remote_mcp_end_to_end_on_localhost() {
     );
     assert_eq!(r.status, 401, "revocation from the shell is instant");
 
+    // a client that never finishes its headers is cut off (slowloris)
+    let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    slow.write_all(
+        b"GET /.well-known/oauth-authorization-server HTTP/1.1\r\nHost: mcp.example\r\n",
+    )
+    .unwrap();
+    let started = Instant::now();
+    let mut buf = [0u8; 256];
+    let n = slow.read(&mut buf).unwrap_or(0);
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_secs(25) && waited >= Duration::from_secs(5),
+        "closed after {waited:?} with {n} bytes"
+    );
+
     // stop
     assert!(
         Command::new("kill")

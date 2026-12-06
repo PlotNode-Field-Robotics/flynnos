@@ -55,12 +55,16 @@ libc = "0.2"
 tokio-util = "0.7"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 http = "1"
+# The remote listener's own accept loop: per-connection header-read, request
+# and lifetime limits, and the peer address on each request (already in the
+# tree through axum).
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 
 [dev-dependencies]
 # The restart hooks of the kernel's interim engine, for the restart tests.
 flynnos-tron = { path = "../flynnos-tron", features = ["conformance"] }
-# The remote router tests: drive the axum router in process (already in the
-# tree through axum) and a cheap PIN cost.
-tower = { version = "0.5", default-features = false, features = ["util"] }
+# The remote router tests: a cheap PIN cost.
 flynnos-auth = { path = "../flynnos-auth", features = ["test-util"] }

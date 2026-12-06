@@ -32,7 +32,7 @@ use flynnos_auth::{AuthDir, Engine, OsRng, ScopeSet, pin, secret};
 use iotower::Level;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The largest `/mcp` body accepted (checked before parsing).
 pub const MAX_MCP_BODY: usize = 1024 * 1024;
@@ -405,15 +405,92 @@ where
         .layer(axum::middleware::from_fn_with_state(remote, host_guard))
 }
 
-/// Serve `app` on `listener` until `stop` is cancelled.
+/// The time a client has to send a request's headers (also between
+/// requests on a kept-alive connection).
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// The time a request has to get its response started.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest a connection may live; then it is closed gracefully.
+pub const CONNECTION_MAX: Duration = Duration::from_secs(10 * 60);
+/// At most this many connections at once; more wait in the backlog.
+pub const MAX_CONNECTIONS: usize = 256;
+
+/// Serve `app` on `listener` until `stop` is cancelled: HTTP/1.1 with a
+/// header-read timeout, a per-request timeout, a connection lifetime cap, a
+/// connection cap, and the peer address ([`PeerAddr`]) on every request.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     app: axum::Router,
     stop: tokio_util::sync::CancellationToken,
 ) -> std::io::Result<()> {
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move { stop.cancelled().await })
-        .await
+    use hyper::server::conn::http1;
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    use tower::ServiceExt;
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        let permit = tokio::select! {
+            _ = stop.cancelled() => break,
+            p = slots.clone().acquire_owned() => p.expect("never closed"),
+        };
+        let (stream, peer) = tokio::select! {
+            _ = stop.cancelled() => break,
+            r = listener.accept() => match r {
+                Ok(x) => x,
+                // out of file descriptors and the like: back off, keep going
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+        };
+        let app = app.clone();
+        let stop = stop.clone();
+        conns.spawn(async move {
+            let _permit = permit;
+            let svc = hyper::service::service_fn(
+                move |mut req: hyper::Request<hyper::body::Incoming>| {
+                    req.extensions_mut().insert(PeerAddr(peer));
+                    let app = app.clone();
+                    async move {
+                        let req = req.map(Body::new);
+                        let resp =
+                            match tokio::time::timeout(REQUEST_TIMEOUT, app.oneshot(req)).await {
+                                Ok(r) => r.unwrap_or_else(|never| match never {}),
+                                Err(_) => {
+                                    plain(StatusCode::REQUEST_TIMEOUT, "the request took too long")
+                                }
+                            };
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                },
+            );
+            let conn = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), svc);
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                _ = stop.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.as_mut()).await;
+                }
+                _ = tokio::time::sleep(CONNECTION_MAX) => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.as_mut()).await;
+                }
+            }
+        });
+        // reap finished connections so the set stays small
+        while conns.try_join_next().is_some() {}
+    }
+    // let open connections finish (each has its own 5 s cap)
+    let _ = tokio::time::timeout(Duration::from_secs(6), async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
 }
 
 /// Every route answers only for the issuer's host (DNS-rebinding guard).
