@@ -272,7 +272,7 @@ where
         match name {
             "brief" => self.brief(&args),
             "find" => self.with_seen(self.find(&args), &args, who, false),
-            "get" => self.with_seen(self.get(&args), &args, who, true),
+            "get" => self.with_seen(self.get(&args, who), &args, who, true),
             "history" => self.history(&args),
             "plan" => self.plan(&args, who),
             "apply" => self.apply(&args, who),
@@ -330,6 +330,8 @@ where
         id: &str,
         view: &str,
         sel: &Option<Vec<String>>,
+        who: &Ident,
+        max_bytes: usize,
     ) -> Option<Value> {
         match id {
             "@system" => {
@@ -347,7 +349,7 @@ where
             }
             crate::logs::REGISTRY => Some(self.logs_registry()),
             "@activity" => {
-                let mut f = self.activity_registry();
+                let mut f = self.activity_registry(who, max_bytes);
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }

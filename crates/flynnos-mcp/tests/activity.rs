@@ -82,6 +82,33 @@ fn call(c: &Core<MemStore>, name: &str, args: Value) -> (Value, bool) {
     )
 }
 
+fn call_as(c: &Core<MemStore>, w: &Ident, name: &str, args: Value) -> (Value, bool) {
+    let r = c.call(name, args.as_object().cloned(), w);
+    (
+        r.structured_content.clone().unwrap_or(Value::Null),
+        r.is_error.unwrap_or(false),
+    )
+}
+
+/// A remote caller: its scopes are set (the server checks them on every
+/// call), so `get @activity` shows it only its own agent's events.
+fn remote(agent: &str) -> Ident {
+    Ident {
+        scopes: Some(flynnos_auth::ScopeSet::full_agent()),
+        ..who(agent)
+    }
+}
+
+fn read_feed(c: &Core<MemStore>, w: &Ident, extra: Value) -> Value {
+    let mut a = json!({"ids": ["@activity"]});
+    a.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().cloned().unwrap_or_default());
+    let (r, err) = call_as(c, w, "get", a);
+    assert!(!err, "{r}");
+    r["items"][0]["fields"].clone()
+}
+
 fn terminal(evs: &[Event]) -> Vec<&Event> {
     evs.iter().filter(|e| e.is_terminal()).collect()
 }
@@ -398,31 +425,37 @@ fn get_activity_serves_the_feed_as_shapes_with_the_agent() {
         "apply",
         json!({"plan_id": p["plan_id"], "idempotency_key": "key-lc-0002"}),
     );
-    let (r, err) = call(&c, "get", json!({"ids": ["@activity"]}));
+    // another agent reads the feed (a caller's own events are left out)
+    let (r, err) = call_as(&c, &who("p"), "get", json!({"ids": ["@activity"]}));
     assert!(!err, "{r}");
     let f = &r["items"][0]["fields"];
     assert_eq!(r["items"][0]["id"], "@activity");
     assert_eq!(f["feed"], "LIGHTCYCLE");
     let evs = f["events"].as_array().unwrap();
-    // the get itself has started (its start is the last event) but not finished
+    // the reader's own get is left out
     let kinds: Vec<&str> = evs.iter().map(|e| e["k"].as_str().unwrap()).collect();
     assert_eq!(
         kinds,
         [
-            "start", "done", "start", "plan", "done", "start", "apply", "done", "start"
+            "start", "done", "start", "plan", "done", "start", "apply", "done"
         ]
     );
     assert_eq!(evs[0]["agent"], "a");
     assert_eq!(evs[0]["tool"], "brief");
     assert_eq!(evs[3]["ops"][0]["o"], "create");
+    assert!(
+        evs.iter()
+            .all(|e| e["agent"].is_null() || e["agent"] == "a")
+    );
     assert!(evs[6]["receipt"].is_string());
-    assert_eq!(f["cursor"], evs.last().unwrap()["seq"]);
+    assert!(f["cursor"].as_u64() >= evs.last().unwrap()["seq"].as_u64());
     // shape only: no field value, in particular no Sensitive one
     assert!(!r.to_string().contains("SN-SECRET-77"), "{r}");
     assert!(!r.to_string().contains("pump"), "{r}");
     // fields selects, like the other registries
-    let (r, _) = call(
+    let (r, _) = call_as(
         &c,
+        &who("p"),
         "get",
         json!({"ids": ["@activity"], "fields": ["cursor"]}),
     );
@@ -440,11 +473,134 @@ fn get_activity_is_bounded_to_the_window() {
     for _ in 0..(flynnos_mcp::activity::ACTIVITY_WINDOW + 20) {
         call(&c, "brief", json!({}));
     }
-    let (r, _) = call(
-        &c,
-        "get",
-        json!({"ids": ["@activity"], "max_bytes": 200_000}),
-    );
-    let n = r["items"][0]["fields"]["events"].as_array().unwrap().len();
+    let f = read_feed(&c, &who("p"), json!({"max_bytes": 200_000}));
+    let n = f["events"].as_array().unwrap().len();
     assert_eq!(n, flynnos_mcp::activity::ACTIVITY_WINDOW);
+    assert_eq!(f["truncated"], true);
+}
+
+#[test]
+fn get_activity_stays_inside_max_bytes_and_keeps_the_newest() {
+    let c = core();
+    for _ in 0..60 {
+        call(&c, "brief", json!({}));
+    }
+    let p = who("p");
+    let full = read_feed(&c, &p, json!({"max_bytes": 200_000}));
+    assert_eq!(full["truncated"], false);
+    let all = full["events"].as_array().unwrap();
+    let want = all.last().unwrap()["seq"].clone();
+    // a small budget gives a small reply, cut from the old end
+    let (r, err) = call_as(
+        &c,
+        &p,
+        "get",
+        json!({"ids": ["@activity"], "max_bytes": 4000}),
+    );
+    assert!(!err, "{r}");
+    assert!(r.to_string().len() < 8000, "{}", r.to_string().len());
+    let f = &r["items"][0]["fields"];
+    let evs = f["events"].as_array().unwrap();
+    assert!(!evs.is_empty() && evs.len() < all.len());
+    assert_eq!(f["truncated"], true);
+    assert_eq!(evs.last().unwrap()["seq"], want);
+}
+
+#[test]
+fn get_activity_shows_failures_and_a_second_agents_shapes() {
+    let c = core();
+    // agent "a": a failing call (an unknown id), then a plan
+    let (_, err) = call(&c, "get", json!({"ids": ["ZZ-999999"]}));
+    let _ = err;
+    call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"create","kind":"asset","fields":{"name":"x"}}]}),
+    );
+    // agent "b": a brief and a bad plan
+    let b = who("b");
+    call_as(&c, &b, "brief", json!({}));
+    let (_, berr) = call_as(&c, &b, "plan", json!({"ops":"nope"}));
+    assert!(berr);
+    // a local reader "p" sees both agents, with failures as shapes
+    let f = read_feed(&c, &who("p"), json!({}));
+    let evs = f["events"].as_array().unwrap();
+    let agents: std::collections::BTreeSet<&str> =
+        evs.iter().filter_map(|e| e["agent"].as_str()).collect();
+    assert_eq!(agents, ["a", "b"].into_iter().collect());
+    let fail = evs.iter().find(|e| e["k"] == "fail").expect("a fail event");
+    assert!(fail["code"].is_string() && fail["message"].is_string());
+    assert!(evs.iter().any(|e| e["k"] == "plan"));
+    // a local reader does not see its own events
+    let again = read_feed(&c, &who("b"), json!({}));
+    assert!(
+        again["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["agent"] != "b" && e["agent"].is_string() || e["k"] != "start")
+    );
+}
+
+#[test]
+fn a_remote_caller_sees_only_its_own_agents_events() {
+    let c = core();
+    call(&c, "brief", json!({})); // agent a
+    call_as(&c, &who("b"), "brief", json!({}));
+    let r = remote("b");
+    call_as(&c, &r, "brief", json!({}));
+    let f = read_feed(&c, &r, json!({}));
+    let evs = f["events"].as_array().unwrap();
+    assert!(!evs.is_empty());
+    // every start is agent b's; nothing of agent a's is there
+    let calls: std::collections::BTreeSet<&str> =
+        evs.iter().map(|e| e["call"].as_str().unwrap()).collect();
+    let a_calls: std::collections::BTreeSet<String> = read_feed(&c, &who("p"), json!({}))["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["agent"] == "a")
+        .map(|e| e["call"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!a_calls.is_empty());
+    assert!(calls.iter().all(|c| !a_calls.contains(*c)));
+    assert!(
+        evs.iter()
+            .filter_map(|e| e["agent"].as_str())
+            .all(|a| a == "b")
+    );
+    // a remote caller with no name sees nothing
+    let anon = Ident {
+        actor: None,
+        scopes: Some(flynnos_auth::ScopeSet::full_agent()),
+    };
+    let f = read_feed(&c, &anon, json!({}));
+    assert!(f["events"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn apply_rejects_another_principals_plan() {
+    let c = core();
+    let (p, _) = call_as(
+        &c,
+        &who("a"),
+        "plan",
+        json!({"ops":[{"op":"create","kind":"asset","fields":{"name":"x"}}]}),
+    );
+    let (r, err) = call_as(
+        &c,
+        &who("b"),
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-lc-0099"}),
+    );
+    assert!(err, "{r}");
+    assert_eq!(r["error"]["code"], "plan_not_found", "{r}");
+    // the owner can still apply it
+    let (_, err) = call_as(
+        &c,
+        &who("a"),
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-lc-0100"}),
+    );
+    assert!(!err);
 }
