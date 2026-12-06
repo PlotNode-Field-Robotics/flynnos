@@ -4,7 +4,8 @@
 //! is shown first.
 
 use super::backend::{
-    Cmp, Op, PickItem, PickKind, Plan, Query, Result, SortKey, StateFilter, Term, TicketsBackend,
+    ClaimRef, Cmp, Op, PickItem, PickKind, Plan, Query, Result, SortKey, StateFilter, Term,
+    TicketsBackend,
 };
 use super::data::{
     CheckItem, FieldDef, FieldType, Group, KINDS, RESOLUTIONS, Row, Ticket, Value, editable_fields,
@@ -210,6 +211,18 @@ pub struct State {
     pub(super) card: usize,
     /// How far back the Done lane reaches, in days (0 = today).
     pub(super) done_window: i64,
+    /// All matches of the query, and where the next page starts (`find`).
+    pub(super) count: usize,
+    pub(super) next_cursor: Option<String>,
+    pub(super) truncated: bool,
+    /// The idempotency key made for each plan (a retry reuses it).
+    keys: std::collections::BTreeMap<String, String>,
+    key_seed: u64,
+    key_n: u64,
+    /// The ops behind each plan shown, to plan again when it expires.
+    plan_ops: std::collections::BTreeMap<String, Vec<Op>>,
+    /// Whether the last write can be undone (spec 8.2.3).
+    pub(super) receipt_undoable: bool,
 }
 
 /// Which of the two views is up (`v` switches).
@@ -355,6 +368,13 @@ fn seq(v: Vec<LensOutcome>) -> LensOutcome {
     LensOutcome::Sequence(v)
 }
 
+/// A per-session seed for idempotency keys.
+fn seed_from_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+}
+
 fn step(i: usize, len: usize, delta: i32) -> usize {
     if len == 0 {
         return 0;
@@ -384,6 +404,14 @@ impl State {
             lane: 0,
             card: 0,
             done_window: 7,
+            count: 0,
+            next_cursor: None,
+            truncated: false,
+            keys: std::collections::BTreeMap::new(),
+            key_seed: seed_from_clock(),
+            key_n: 0,
+            plan_ops: std::collections::BTreeMap::new(),
+            receipt_undoable: false,
         };
         s.reload(None);
         s
@@ -406,12 +434,26 @@ impl State {
             .map(String::from)
             .or_else(|| self.current_id().map(String::from));
         let found = match self.mode {
-            ViewMode::List => self.backend.find(&self.query),
-            ViewMode::Lanes => self.find_lanes(),
+            ViewMode::List => {
+                let first = Query {
+                    cursor: None,
+                    ..self.query.clone()
+                };
+                self.backend.find(&first)
+            }
+            ViewMode::Lanes => self.find_lanes().map(|rows| super::backend::Page {
+                count: rows.len(),
+                rows,
+                next_cursor: None,
+                truncated: false,
+            }),
         };
         match found {
-            Ok(rows) => {
-                self.rows = rows;
+            Ok(page) => {
+                self.rows = page.rows;
+                self.count = page.count;
+                self.next_cursor = page.next_cursor;
+                self.truncated = page.truncated;
                 self.today = self.backend.today();
             }
             Err(e) => {
@@ -428,6 +470,30 @@ impl State {
             ViewMode::Lanes => self.place_card(want.as_deref()),
         }
         self.load_detail();
+    }
+
+    /// Loads the next page of the list (`find` with the cursor) and adds it.
+    pub(super) fn load_more(&mut self) -> LensOutcome {
+        let Some(cursor) = self.next_cursor.clone() else {
+            return msg("that is the whole list");
+        };
+        let q = Query {
+            cursor: Some(cursor),
+            ..self.query.clone()
+        };
+        match self.backend.find(&q) {
+            Ok(page) => {
+                self.rows.extend(page.rows);
+                self.count = page.count;
+                self.next_cursor = page.next_cursor;
+                self.truncated = page.truncated;
+                msg(format!("{} of {} tickets", self.rows.len(), self.count))
+            }
+            Err(e) => {
+                self.last = Last::Failed(e.to_string());
+                msg(e.to_string())
+            }
+        }
     }
 
     pub(super) fn load_detail(&mut self) {
@@ -588,12 +654,38 @@ impl State {
 
     // ---- writes ------------------------------------------------------------
 
+    /// A fresh idempotency key (`k-1a2b3c4d`).
+    fn new_key(&mut self) -> String {
+        self.key_n += 1;
+        let mut x = self.key_seed ^ self.key_n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x ^= x >> 31;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 29;
+        format!("k-{:08x}", x as u32)
+    }
+
+    /// The key of a plan: made once, so a retry replays the first receipt.
+    fn key_for(&mut self, plan_id: &str) -> String {
+        if let Some(k) = self.keys.get(plan_id) {
+            return k.clone();
+        }
+        let k = self.new_key();
+        self.keys.insert(plan_id.to_string(), k.clone());
+        k
+    }
+
     /// Plans, and applies at once when nothing needs a look.
     pub(super) fn commit(&mut self, ops: Vec<Op>, title: &str) -> Committed {
+        let why = format!("Flynn, in the tickets view: {title}");
+        let ops: Vec<Op> = ops
+            .into_iter()
+            .map(|o| o.with_default_reason(&why))
+            .collect();
         let plan = match self.backend.plan(&ops) {
             Ok(p) => p,
             Err(e) => return Committed::Failed(e.to_string()),
         };
+        self.plan_ops.insert(plan.plan_id.clone(), ops);
         if plan.needs_preview() {
             return Committed::Preview(plan);
         }
@@ -605,20 +697,42 @@ impl State {
 
     /// Applies a plan and records the receipt.
     pub(super) fn finish(&mut self, plan: &Plan) -> Result<()> {
-        let rc = self.backend.apply(&plan.plan_id)?;
+        let key = self.key_for(&plan.plan_id);
+        let rc = self.backend.apply(&plan.plan_id, &key)?;
+        self.plan_ops.remove(&plan.plan_id);
         let what = plan
-            .rows
+            .preview
             .first()
             .cloned()
             .unwrap_or_else(|| rc.summary.clone());
-        let more = plan.rows.len().saturating_sub(1);
+        let more = plan.preview.len().saturating_sub(1);
+        let undo = if rc.undoable { " · u undo" } else { "" };
         let text = if more > 0 {
-            format!("{what} (+{more}) · {} · u undo", rc.id)
+            format!("{what} (+{more}) · {}{undo}", rc.id)
         } else {
-            format!("{what} · {} · u undo", rc.id)
+            format!("{what} · {}{undo}", rc.id)
+        };
+        let text = if plan.replanned.is_empty() {
+            text
+        } else {
+            let r: Vec<String> = plan
+                .replanned
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{} v{} → v{} ({} changed meanwhile)",
+                        r.id,
+                        r.from,
+                        r.to,
+                        r.others_changed.join(", ")
+                    )
+                })
+                .collect();
+            format!("{text} · re-planned: {}", r.join("; "))
         };
         self.last = Last::Done(text);
         self.receipt = Some(rc.id.clone());
+        self.receipt_undoable = rc.undoable;
         let keep = rc.created.first().filter(|c| c.starts_with("FT-")).cloned();
         self.reload(keep.as_deref());
         Ok(())
@@ -664,6 +778,34 @@ impl State {
         match self.finish(&plan) {
             Ok(()) => seq(vec![close(), msg(self.status_text())]),
             Err(e) => {
+                // A plan that timed out, or whose effects changed, is planned
+                // again and shown again: nobody applies a preview unseen.
+                let stale = matches!(
+                    e.code.as_str(),
+                    "plan_expired" | "plan_not_found" | "conflict"
+                );
+                if let (true, Some(ops)) = (stale, self.plan_ops.remove(&plan.plan_id)) {
+                    self.keys.remove(&plan.plan_id);
+                    match self.backend.plan(&ops) {
+                        Ok(fresh) => {
+                            self.plan_ops.insert(fresh.plan_id.clone(), ops);
+                            let why = if e.code == "conflict" {
+                                "it changed since you looked"
+                            } else {
+                                "the preview timed out"
+                            };
+                            self.last =
+                                Last::Done(format!("{title}: {why}; here is a fresh preview"));
+                            self.modal = Modal::Preview { plan: fresh, title };
+                            return seq(vec![close(), open(OV_PREVIEW), msg(self.status_text())]);
+                        }
+                        Err(e2) => {
+                            let text = format!("{title}: {e2}");
+                            self.last = Last::Failed(text.clone());
+                            return seq(vec![close(), msg(text)]);
+                        }
+                    }
+                }
                 let text = format!("{title}: {e}");
                 self.last = Last::Failed(text.clone());
                 seq(vec![close(), msg(text)])
@@ -681,6 +823,7 @@ impl State {
         let op = Op::Reopen {
             id: t.row.id.clone(),
             version: t.row.v,
+            reason: None,
         };
         self.commit_top(vec![op], "reopen")
     }
@@ -692,10 +835,12 @@ impl State {
         let Some(h) = &t.holder else {
             return msg(format!("{} has no claim", t.row.id));
         };
-        let (id, agent) = (t.row.id.clone(), h.agent.clone());
+        let (id, agent, claim) = (t.row.id.clone(), h.agent.clone(), h.claim.clone());
+        let key = self.new_key();
+        let claims = [ClaimRef { claim, token: None }];
         match self
             .backend
-            .release(&id, "released by the owner from the tickets view")
+            .release(&claims, "released by the owner from the tickets view", &key)
         {
             Ok(rc) => {
                 self.last = Last::Done(format!("released {agent}'s claim on {id} · {}", rc.id));
@@ -728,7 +873,8 @@ impl State {
             return LensOutcome::None;
         };
         let (id, input) = (id.clone(), input.clone());
-        match self.backend.comment(&id, input.trim()) {
+        let key = self.new_key();
+        match self.backend.comment(&id, input.trim(), &key) {
             Ok(rc) => {
                 self.modal = Modal::None;
                 self.last = Last::Done(format!("comment added to {id} · {}", rc.id));
@@ -1212,6 +1358,7 @@ impl State {
                     from,
                     ty: ty.to_string(),
                     to,
+                    reason: None,
                 };
                 match self.commit(vec![op], "link") {
                     Committed::Applied => seq(vec![close(), msg(self.status_text())]),
@@ -1233,6 +1380,7 @@ impl State {
                     from: item.id.clone(),
                     ty: "blocks".to_string(),
                     to: id,
+                    reason: None,
                 };
                 match self.commit(vec![op], "blocked") {
                     Committed::Applied => seq(vec![close(), msg(self.status_text())]),
@@ -1344,6 +1492,7 @@ impl State {
             version: c.version,
             status: Some(status),
             resolution,
+            reason: None,
         };
         match self.commit(vec![op], "close") {
             Committed::Applied => seq(vec![close(), msg(self.status_text())]),

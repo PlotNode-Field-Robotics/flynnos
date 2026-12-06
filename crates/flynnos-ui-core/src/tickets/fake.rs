@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use super::backend::{
-    BackendError, Cmp, Op, PickItem, PickKind, Plan, Query, Receipt, Result, StateFilter,
-    TicketsBackend,
+    BackendError, ClaimRef, Cmp, Op, Page, PickItem, PickKind, Plan, Query, Receipt, Result,
+    StateFilter, TicketsBackend,
 };
 use super::data::{
     Comment, Group, Holder, Lane, LinkVm, Row, Ticket, Value, kind_info, parse_date,
@@ -51,7 +51,16 @@ pub struct FakeBackend {
     next_plan: u32,
     next_rc: u32,
     plans: BTreeMap<String, (Vec<Op>, Plan)>,
+    /// Plans that timed out (`plan_expired`).
+    expired: Vec<String>,
+    /// Idempotency keys already used: key -> (plan, receipt).
+    keys: BTreeMap<String, (String, Receipt)>,
     receipts: BTreeMap<String, Applied>,
+    /// Whether this connection is the verified owner (F-025). The sample is
+    /// an agent connection, like PORTAL over MCP.
+    pub owner: bool,
+    /// Rows per `find` page (the real service cuts by bytes).
+    pub page_size: usize,
     /// Every call, for tests (`find`, `get`, `plan`, `apply`...).
     pub calls: Vec<String>,
     /// The ops of every applied plan, in order.
@@ -112,6 +121,10 @@ impl FakeBackend {
             next_plan: 1,
             next_rc: 1,
             plans: BTreeMap::new(),
+            expired: Vec::new(),
+            keys: BTreeMap::new(),
+            owner: false,
+            page_size: 500,
             receipts: BTreeMap::new(),
             calls: Vec::new(),
             applied: Vec::new(),
@@ -304,6 +317,7 @@ impl FakeBackend {
         b.set_field_raw("FT-88", "start", "2026-12-01");
         b.set_field_raw("FT-88", "planned", "2026-12-03");
         b.tickets.get_mut("FT-88").unwrap().holder = Some(Holder {
+            claim: "cl-3".into(),
             agent: "claude".into(),
             expires_in_s: 720,
         });
@@ -450,6 +464,13 @@ impl FakeBackend {
             label: label.into(),
         });
         id
+    }
+
+    /// Times out every plan not yet applied (`plan_expired`).
+    pub fn expire_plans(&mut self) {
+        let ids: Vec<String> = self.plans.keys().cloned().collect();
+        self.plans.clear();
+        self.expired.extend(ids);
     }
 
     /// Direct access for tests that play "an agent wrote it".
@@ -670,7 +691,7 @@ impl FakeBackend {
                     for name in set.iter().map(|(n, _)| n).chain(unset.iter()) {
                         let (a, b) = (cur.show_field(name), t.show_field(name));
                         if a != b {
-                            plan.rows
+                            plan.preview
                                 .push(format!("{id} {name}: {} → {}", dash(&a), dash(&b)));
                         }
                     }
@@ -683,6 +704,7 @@ impl FakeBackend {
                     version,
                     status,
                     resolution,
+                    ..
                 } => {
                     let cur = scratch
                         .get(id)
@@ -736,9 +758,10 @@ impl FakeBackend {
                     t.row.group = want;
                     t.row.resolution = Some(resolution.clone());
                     t.row.waiting_on = None;
-                    plan.rows
+                    plan.preview
                         .push(format!("{id} status: {} → {st}", cur.row.status));
-                    plan.rows.push(format!("{id} resolution: — → {resolution}"));
+                    plan.preview
+                        .push(format!("{id} resolution: — → {resolution}"));
                     plan.knock_ons.push(format!("{id} closed ({resolution})"));
                     if let Some(h) = &cur.holder {
                         plan.ends_claim = Some(h.agent.clone());
@@ -778,7 +801,7 @@ impl FakeBackend {
                     changed(&mut applied, id, &cur, &t);
                     scratch.insert(id.clone(), t);
                 }
-                Op::Reopen { id, version } => {
+                Op::Reopen { id, version, .. } => {
                     let cur = scratch
                         .get(id)
                         .ok_or_else(|| BackendError::new("not_found", format!("{id} not found")))?
@@ -795,7 +818,7 @@ impl FakeBackend {
                     let mut t = cur.clone();
                     t.row.status = st.into();
                     t.row.resolution = None;
-                    plan.rows
+                    plan.preview
                         .push(format!("{id} status: {} → {st}", cur.row.status));
                     bump(&mut t);
                     changed(&mut applied, id, &cur, &t);
@@ -825,7 +848,7 @@ impl FakeBackend {
                             ));
                         }
                     }
-                    plan.rows
+                    plan.preview
                         .push(format!("create {id} {kind}: {}", t.row.subject));
                     applied.changes.push(Change {
                         id: id.clone(),
@@ -834,7 +857,7 @@ impl FakeBackend {
                     });
                     scratch.insert(id, t);
                 }
-                Op::Link { from, ty, to } => {
+                Op::Link { from, ty, to, .. } => {
                     for end in [from, to] {
                         if end.starts_with("FT-") && !scratch.contains_key(end) {
                             return Err(BackendError::new("not_found", format!("{end} not found")));
@@ -848,16 +871,16 @@ impl FakeBackend {
                         label: String::new(),
                     };
                     next_lk += 1;
-                    plan.rows.push(format!("link {from} {ty} {to}"));
+                    plan.preview.push(format!("link {from} {ty} {to}"));
                     links.push(rec.clone());
                     applied.links_added.push(rec);
                 }
-                Op::Unlink { link } => {
+                Op::Unlink { link, .. } => {
                     let Some(pos) = links.iter().position(|l| l.id == *link) else {
                         return Err(BackendError::new("not_found", format!("{link} not found")));
                     };
                     let rec = links.remove(pos);
-                    plan.rows
+                    plan.preview
                         .push(format!("unlink {} {} {}", rec.from, rec.ty, rec.to));
                     applied.links_removed.push(rec);
                 }
@@ -866,6 +889,7 @@ impl FakeBackend {
                     subject,
                     choices,
                     recommendation,
+                    ..
                 } => {
                     let target = scratch
                         .get(on)
@@ -887,7 +911,8 @@ impl FakeBackend {
                             .insert("recommendation".into(), Value::Text(r.clone()));
                     }
                     let _ = info;
-                    plan.rows.push(format!("create {id} question: {subject}"));
+                    plan.preview
+                        .push(format!("create {id} question: {subject}"));
                     plan.knock_ons.push(format!("{on} blocked by {id}"));
                     let mut t = target.clone();
                     let tinfo = kind_info(&t.row.kind).expect("kind");
@@ -955,7 +980,7 @@ impl FakeBackend {
                     ));
                 }
                 copy_field(before, &mut restored, name);
-                plan.rows.push(format!(
+                plan.preview.push(format!(
                     "{} {name}: {} → {}",
                     ch.id,
                     dash(&cur.show_field(name)),
@@ -970,13 +995,14 @@ impl FakeBackend {
             });
         }
         for l in &rc.links_added {
-            plan.rows
+            plan.preview
                 .push(format!("unlink {} {} {}", l.from, l.ty, l.to));
         }
         for l in &rc.links_removed {
-            plan.rows.push(format!("link {} {} {}", l.from, l.ty, l.to));
+            plan.preview
+                .push(format!("link {} {} {}", l.from, l.ty, l.to));
         }
-        if plan.rows.is_empty() {
+        if plan.preview.is_empty() {
             return Err(BackendError::new("not_supported", "nothing to undo"));
         }
         Ok((plan, applied))
@@ -1305,11 +1331,15 @@ pub fn field_text(t: &Ticket, field: &str) -> String {
 }
 
 impl TicketsBackend for FakeBackend {
+    fn is_owner(&self) -> bool {
+        self.owner
+    }
+
     fn today(&self) -> String {
         self.today.clone()
     }
 
-    fn find(&mut self, q: &Query) -> Result<Vec<Row>> {
+    fn find(&mut self, q: &Query) -> Result<Page> {
         self.calls.push("find".into());
         let mut rows: Vec<&Ticket> = self
             .tickets
@@ -1342,11 +1372,28 @@ impl TicketsBackend for FakeBackend {
             }
             a.row.id.cmp(&b.row.id)
         });
-        Ok(rows
+        let count = rows.len();
+        let start: usize = match &q.cursor {
+            None => 0,
+            Some(c) => c
+                .strip_prefix("c")
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| BackendError::new("cursor_invalid", format!("bad cursor {c}")))?,
+        };
+        let take = q.limit.min(self.page_size).max(1);
+        let end = (start + take).min(count);
+        let page: Vec<Row> = rows
             .into_iter()
-            .take(q.limit)
+            .skip(start)
+            .take(end.saturating_sub(start))
             .map(|t| t.row.clone())
-            .collect())
+            .collect();
+        Ok(Page {
+            rows: page,
+            count,
+            next_cursor: (end < count).then(|| format!("c{end}")),
+            truncated: false,
+        })
     }
 
     fn get(&mut self, id: &str) -> Result<Ticket> {
@@ -1394,6 +1441,16 @@ impl TicketsBackend for FakeBackend {
     fn plan(&mut self, ops: &[Op]) -> Result<Plan> {
         self.calls.push("plan".into());
         let (mut plan, _) = self.build(ops)?;
+        plan.expires_in_s = 300;
+        for op in ops {
+            match op {
+                Op::Update { .. } | Op::Reopen { .. } => plan.effects.updated += 1,
+                Op::Close { .. } => plan.effects.closed += 1,
+                Op::Create { .. } | Op::Ask { .. } => plan.effects.created += 1,
+                Op::Link { .. } | Op::Unlink { .. } => plan.effects.linked += 1,
+                Op::Undo { .. } => {}
+            }
+        }
         plan.plan_id = format!("pl-{}", self.next_plan);
         self.next_plan += 1;
         self.plans
@@ -1401,8 +1458,23 @@ impl TicketsBackend for FakeBackend {
         Ok(plan)
     }
 
-    fn apply(&mut self, plan_id: &str) -> Result<Receipt> {
-        self.calls.push("apply".into());
+    fn apply(&mut self, plan_id: &str, key: &str) -> Result<Receipt> {
+        self.calls.push(format!("apply {key}"));
+        if let Some((used_for, rc)) = self.keys.get(key) {
+            return if used_for == plan_id {
+                Ok(rc.clone())
+            } else {
+                Err(BackendError::new(
+                    "idempotency_key_reused",
+                    format!("{key} was used for {used_for}"),
+                ))
+            };
+        }
+        if self.expired.iter().any(|p| p == plan_id) {
+            return Err(
+                BackendError::new("plan_expired", format!("{plan_id} timed out")).fix("plan again"),
+            );
+        }
         let (ops, _) = self
             .plans
             .remove(plan_id)
@@ -1453,15 +1525,21 @@ impl TicketsBackend for FakeBackend {
         }
         self.receipts.insert(id.clone(), applied);
         self.applied.push(ops);
-        Ok(Receipt {
+        let rc = Receipt {
             id,
             summary: format!("{} change(s)", self.receipts.len()),
             created,
-        })
+            undoable: true,
+        };
+        self.keys.insert(key.into(), (plan_id.into(), rc.clone()));
+        Ok(rc)
     }
 
-    fn comment(&mut self, id: &str, body: &str) -> Result<Receipt> {
-        self.calls.push("comment".into());
+    fn comment(&mut self, id: &str, body: &str, key: &str) -> Result<Receipt> {
+        self.calls.push(format!("comment {key}"));
+        if let Some((_, rc)) = self.keys.get(key) {
+            return Ok(rc.clone());
+        }
         let t = self
             .tickets
             .get_mut(id)
@@ -1481,32 +1559,68 @@ impl TicketsBackend for FakeBackend {
         });
         let rc = format!("rc-{}", self.next_rc);
         self.next_rc += 1;
-        Ok(Receipt {
+        let r = Receipt {
             id: rc,
             summary: format!("{id}#c{no}"),
             created: vec![format!("{id}#c{no}")],
-        })
+            undoable: false,
+        };
+        self.keys.insert(key.into(), (id.into(), r.clone()));
+        Ok(r)
     }
 
-    fn release(&mut self, id: &str, reason: &str) -> Result<Receipt> {
-        self.calls.push(format!("release {id} {reason}"));
-        let t = self
-            .tickets
-            .get_mut(id)
-            .ok_or_else(|| BackendError::new("not_found", format!("{id} not found")))?;
-        if t.holder.take().is_none() {
-            return Err(BackendError::new(
-                "claim_not_found",
-                format!("{id} has no claim"),
-            ));
+    fn release(&mut self, claims: &[ClaimRef], reason: &str, key: &str) -> Result<Receipt> {
+        self.calls
+            .push(format!("release {} {reason}", claims.len()));
+        if let Some((_, rc)) = self.keys.get(key) {
+            return Ok(rc.clone());
+        }
+        // All or nothing: check every claim first (spec 8.2.2).
+        let mut ids = Vec::new();
+        for c in claims {
+            let Some(t) = self
+                .tickets
+                .values()
+                .find(|t| t.holder.as_ref().is_some_and(|h| h.claim == c.claim))
+            else {
+                return Err(BackendError::new(
+                    "claim_not_found",
+                    format!("no claim {}", c.claim),
+                ));
+            };
+            match &c.token {
+                None if !self.owner => {
+                    return Err(BackendError::new(
+                        "not_permitted",
+                        "releasing a claim without its token is for the owner",
+                    )
+                    .fix("give the claim token, or ask the owner"));
+                }
+                Some(tok) if *tok != format!("tok-{}", c.claim) && !self.owner => {
+                    return Err(BackendError::new(
+                        "not_permitted",
+                        "that is not the claim's token",
+                    ));
+                }
+                _ => {}
+            }
+            ids.push(t.row.id.clone());
+        }
+        for id in &ids {
+            if let Some(t) = self.tickets.get_mut(id) {
+                t.holder = None;
+            }
         }
         self.refresh_all();
         let rc = format!("rc-{}", self.next_rc);
         self.next_rc += 1;
-        Ok(Receipt {
+        let r = Receipt {
             id: rc,
-            summary: format!("released {id}"),
+            summary: format!("released {}", ids.join(", ")),
             created: Vec::new(),
-        })
+            undoable: false,
+        };
+        self.keys.insert(key.into(), (ids.join(","), r.clone()));
+        Ok(r)
     }
 }

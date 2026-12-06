@@ -95,7 +95,7 @@ fn put(
 fn text_width(spans: &[Span]) -> u16 {
     spans
         .iter()
-        .map(|s| s.text.chars().count())
+        .map(|s| unicode_width::UnicodeWidthStr::width(s.text.as_str()))
         .sum::<usize>()
         .min(usize::from(u16::MAX)) as u16
 }
