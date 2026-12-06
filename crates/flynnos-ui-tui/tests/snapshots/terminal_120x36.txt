@@ -1,7 +1,7 @@
  ⌜FLYNNOS⌟  INDEX  • arcade  gridd not connected                                                      Flynn   14:22 MST
 
  ┌──────────────────────────┐ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝ ┌────────────────────────────┐
- │ SYSTEM · ARCADE      [s] │ ┃ CLAUDE · LIVE  LIGHTCYCLE                     [m] full ┃ │ TICKETS                [t] │
+ │ SYSTEM · ARCADE      [s] │ ┃ CLAUDE · LIVE  LIGHTCYCLE                     [m] full ┃ │ TICKETS           [t] full │
  │    ┏━ TERMINAL · arcade ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ssh · ⌘T hide ━┓    │
  │    ┃ arcade> arcade status                                                                                    ┃    │
  │    ┃ backup  3h ago  ok                                                                                       ┃    │

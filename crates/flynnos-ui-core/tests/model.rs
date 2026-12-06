@@ -366,7 +366,7 @@ fn which_key_shows_after_a_prefix() {
     };
     assert_eq!(prefix, "space");
     let labels: Vec<String> = entries.iter().map(|e| e.key.to_string()).collect();
-    assert_eq!(labels, ["c", "p", "z"]);
+    assert_eq!(labels, ["c", "p", "t", "z"]);
     keys(&mut m, "p");
     assert_eq!(m.mode(), Mode::Palette);
     // An unbound continuation is reported, not silently eaten.
@@ -1004,8 +1004,15 @@ fn zoom_follows_focus() {
     assert_eq!(m.zoomed(), Some(PanelId::CLAUDE));
     keys(&mut m, "m");
     assert_eq!(m.zoomed(), None);
+    // `t` is `m` for Tickets: full screen, and esc comes back.
     keys(&mut m, "t");
-    assert_eq!(m.zoomed(), None, "no zoom, focus alone moves");
+    assert_eq!(m.zoomed(), Some(PanelId::TICKETS));
+    assert_eq!(m.focus(), PanelId::TICKETS);
+    keys(&mut m, "esc");
+    assert_eq!(m.zoomed(), None, "esc leaves the full-screen tickets view");
+    keys(&mut m, "space t");
+    assert_eq!(m.zoomed(), None, "space t focuses without zooming");
+    assert_eq!(m.focus(), PanelId::TICKETS);
 }
 
 #[test]

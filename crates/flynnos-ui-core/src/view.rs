@@ -188,7 +188,13 @@ pub enum OverlayVm {
     },
     /// A lens overlay (viewer, editor, question panel). `body` is what the
     /// lens fills it with; `None` while the lens has nothing to draw yet.
-    Lens { name: String, body: Option<Body> },
+    /// `anchor` is the pane that opened it: the pop-up is drawn over that
+    /// pane, not the whole screen.
+    Lens {
+        name: String,
+        body: Option<Body>,
+        anchor: Rect,
+    },
 }
 
 /// Everything a shell needs for one frame.

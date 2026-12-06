@@ -1,7 +1,7 @@
  ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                            Flynn
 
  ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
- ┃ TICKETS                                                                                                                                      [t] ┃
+ ┃ TICKETS                                                                                                                                 [t] full ┃
  ┃                                                                                                                            LIST  LANES  v switch ┃
  ┃ / filter: open · kind=task · sort: -urgency · view: …  1 │ FT-81  task · home.security · v1                                                      ┃
  ┃ [state: open ×] [kind: task ×] [sort ▾ -urgency]         │ Gate opener replacement                                                               ┃
