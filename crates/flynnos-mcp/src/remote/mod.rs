@@ -845,10 +845,6 @@ fn note_failure(r: &Remote, source: &str) -> Option<Response> {
 
 async fn token(State(r): State<Arc<Remote>>, req: Request) -> Response {
     let source = source_of_req(&req);
-    // a source over its failure limit gets no work done at all
-    if let Some(resp) = r.over(|l| &mut l.token_fail, &source) {
-        return resp;
-    }
     if !is_form(req.headers()) {
         return oauth_error(
             "invalid_request",
@@ -877,6 +873,28 @@ async fn token(State(r): State<Arc<Remote>>, req: Request) -> Response {
             return note_failure(&r, &source).unwrap_or_else(|| oauth_error("invalid_request", &m));
         }
     };
+    // Claude's traffic shares Anthropic's egress addresses, so a source limit
+    // must never stop a real client: a code or refresh token the store knows
+    // (live, used, or retired, so reuse is still caught) is always
+    // processed; only unknown ones count against the source.
+    let known = tr
+        .code
+        .as_deref()
+        .or(tr.refresh_token.as_deref())
+        .map(secret::hash)
+        .is_some_and(|h| {
+            r.read().is_ok_and(|st| {
+                st.codes.iter().any(|c| c.hash == h)
+                    || st.grants.iter().any(|g| {
+                        g.refresh.hash == h
+                            || g.refresh.prev_hash.as_deref() == Some(h.as_str())
+                            || g.refresh.retired.contains(&h)
+                    })
+            })
+        });
+    if !known && let Some(resp) = r.over(|l| &mut l.token_fail, &source) {
+        return resp;
+    }
     let now = r.now();
     let out = match r.update(|st| r.engine.token(st, &tr, now, &OsRng)) {
         Ok(o) => o,
@@ -945,7 +963,12 @@ async fn token(State(r): State<Arc<Remote>>, req: Request) -> Response {
                     &[("error", e.error), ("source", &source)],
                 );
             }
-            note_failure(&r, &source).unwrap_or_else(|| oauth_error(e.error, &e.description))
+            let counted = if known {
+                None
+            } else {
+                note_failure(&r, &source)
+            };
+            counted.unwrap_or_else(|| oauth_error(e.error, &e.description))
         }
     }
 }
@@ -1014,10 +1037,6 @@ fn bearer(h: &HeaderMap) -> Option<&str> {
 
 async fn mcp_guard(State(r): State<Arc<Remote>>, req: Request, next: Next) -> Response {
     let source = source_of_req(&req);
-    // a source that keeps sending bad tokens gets no work done
-    if let Some(resp) = r.over(|l| &mut l.mcp_fail, &source) {
-        return resp;
-    }
     // who is calling
     let Some(tok) = bearer(req.headers()).map(str::to_owned) else {
         r.audit(Level::Info, "rs.unauthorized", &[("why", "no token")]);
@@ -1028,6 +1047,12 @@ async fn mcp_guard(State(r): State<Arc<Remote>>, req: Request, next: Next) -> Re
         Err(resp) => return resp,
     };
     let Some(who) = r.engine.check_access(&st, &tok, r.now()) else {
+        // only failures count against a source: Claude's traffic shares
+        // Anthropic's egress addresses, so a valid token is never refused
+        // for what others sent from the same address
+        if let Some(resp) = r.over(|l| &mut l.mcp_fail, &source) {
+            return resp;
+        }
         r.audit(
             Level::Info,
             "rs.unauthorized",
