@@ -406,6 +406,8 @@ impl Value {
 /// Who holds a live claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Holder {
+    /// `cl-N`, what `release` takes.
+    pub claim: String,
     pub agent: String,
     pub expires_in_s: u32,
 }
@@ -496,29 +498,44 @@ pub struct Ticket {
     pub changes: Vec<Change>,
 }
 
-/// One field of one change: `priority normal → high`.
+/// One field of one change: `priority normal → high`. The service names the
+/// fields (`changed_since_seen[].fields`); the values come from joining
+/// `history`, and are `None` when it does not carry them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldChange {
     pub field: String,
-    pub from: String,
-    pub to: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
 }
 
-/// One write to a ticket, as `history` shows it.
+/// One write by someone else since Flynn last looked: a row of
+/// `get {id, seen:true}.changed_since_seen` (spec 11.4: `{version, rc,
+/// agent, role, op, fields, reasons, mine}`), joined with `history`.
+///
+/// The join, which the real client does: for each `changed_since_seen` row,
+/// read `history {targets:[id]}` and take the entry with the same version
+/// `v` for `at` and, where the history carries them, each field's before and
+/// after value. Without a before value the view shows only the new value
+/// (taken from the ticket itself), never a guess.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
-    /// The version it produced.
+    /// The version it produced (`v`).
     pub version: u32,
-    /// When (`14:02`).
-    pub at: String,
+    /// `rc-N`, the receipt of the write.
+    pub receipt: String,
     /// Who (`claude`).
     pub agent: String,
+    /// `owner` or `agent`.
+    pub role: String,
+    /// `update`, `close`, `comment`, `link`...
+    pub op: String,
     pub fields: Vec<FieldChange>,
-    pub reason: Option<String>,
-    /// What else it did when it changed no field (`comment added`).
-    pub note: String,
+    /// The reasons given with the write (`reasons`).
+    pub reasons: Vec<String>,
     /// Flynn's own write: it never counts as unseen.
     pub mine: bool,
+    /// When (`14:02`), from `history`.
+    pub at: Option<String>,
 }
 
 impl Ticket {

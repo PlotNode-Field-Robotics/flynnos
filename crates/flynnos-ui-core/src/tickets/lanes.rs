@@ -99,7 +99,7 @@ impl State {
             state: StateFilter::Open,
             ..self.query.clone()
         };
-        let mut rows = self.backend.find(&open)?;
+        let mut rows = self.find_all(&open)?;
         let today = parse_date(&self.backend.today()).unwrap_or(0);
         let mut closed = self.query.clone();
         closed.state = StateFilter::Closed;
@@ -112,7 +112,28 @@ impl State {
             field: "updated".into(),
             desc: true,
         }];
-        rows.extend(self.backend.find(&closed)?);
+        rows.extend(self.find_all(&closed)?);
+        Ok(rows)
+    }
+
+    /// Every page of a query (the lanes need all of it); a cut result is
+    /// remembered so the view can say so.
+    fn find_all(&mut self, q: &Query) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        let mut q = Query {
+            cursor: None,
+            ..q.clone()
+        };
+        for _ in 0..50 {
+            let page = self.backend.find(&q)?;
+            rows.extend(page.rows);
+            self.truncated |= page.truncated;
+            match page.next_cursor {
+                Some(c) => q.cursor = Some(c),
+                None => return Ok(rows),
+            }
+        }
+        self.truncated = true;
         Ok(rows)
     }
 
@@ -478,7 +499,13 @@ impl State {
                 ));
                 items.push((
                     format!("remove the link from {} ({})", l.other, l.id),
-                    Act::Ops(vec![Op::Unlink { link: l.id.clone() }], "unblock".into()),
+                    Act::Ops(
+                        vec![Op::Unlink {
+                            link: l.id.clone(),
+                            reason: None,
+                        }],
+                        "unblock".into(),
+                    ),
                 ));
             }
         }
@@ -582,6 +609,7 @@ impl State {
                         version: b.row.v,
                         status: None,
                         resolution: "done".into(),
+                        reason: None,
                     }];
                     self.commit_top(ops, "close")
                 }
@@ -638,6 +666,7 @@ impl State {
                 subject: text,
                 choices: Vec::new(),
                 recommendation: None,
+                reason: None,
             }],
         };
         let out = self.commit_top(ops, "move");

@@ -97,6 +97,25 @@ impl State {
         }
     }
 
+    /// The "more…" row under a list that `find` did not return whole.
+    fn more_line(&self) -> Option<String> {
+        if self.next_cursor.is_some() {
+            Some(format!(
+                "more… {} of {} · + loads the next page",
+                self.rows.len(),
+                self.count
+            ))
+        } else if self.truncated {
+            Some(format!(
+                "cut short at {} of {} · narrow the filter",
+                self.rows.len(),
+                self.count
+            ))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn chips(&self) -> Vec<Chip> {
         let q = &self.query;
         let mut chips = vec![Chip {
@@ -190,6 +209,7 @@ impl State {
             detail_open: self.detail_open,
             status,
             empty: "no tickets match · C clears the filter".into(),
+            more: self.more_line(),
         }
     }
 
@@ -439,10 +459,15 @@ impl State {
                 if v.is_empty() { "—".to_string() } else { v }
             };
             f.changed = true;
-            f.value = vec![
-                Span::new(show(&last.to), Role::Warn),
-                Span::new(format!(" ← {}", show(&first.from)), Role::TextDim),
-            ];
+            let now = match &last.to {
+                Some(v) => show(v),
+                None => f.value.iter().map(|s| s.text.as_str()).collect(),
+            };
+            f.value = vec![Span::new(now, Role::Warn)];
+            if let Some(old) = &first.from {
+                f.value
+                    .push(Span::new(format!(" ← {}", show(old)), Role::TextDim));
+            }
         }
     }
 
@@ -466,21 +491,36 @@ impl State {
                 .map(|f| {
                     vec![
                         Span::new(format!("{} ", f.field.replace('_', " ")), Role::TextDim),
-                        Span::new(format!("{} → {}", dash(&f.from), dash(&f.to)), Role::Text),
+                        Span::new(
+                            match (&f.from, &f.to) {
+                                (Some(a), Some(b)) => format!("{} → {}", dash(a), dash(b)),
+                                (None, Some(b)) => format!("→ {}", dash(b)),
+                                _ => "changed".to_string(),
+                            },
+                            Role::Text,
+                        ),
                     ]
                 })
                 .collect();
-            if !c.note.is_empty() {
-                parts.push(vec![Span::new(c.note.clone(), Role::Text)]);
+            if c.fields.is_empty() {
+                parts.push(vec![Span::new(c.op.clone(), Role::Text)]);
             }
             if parts.is_empty() {
                 parts.push(vec![Span::new("changed", Role::TextDim)]);
             }
             for (i, text) in parts.into_iter().enumerate() {
                 lines.push(SinceLineVm {
-                    time: if i == 0 { c.at.clone() } else { String::new() },
+                    time: if i == 0 {
+                        c.at.clone().unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
                     text,
-                    why: if i == 0 { c.reason.clone() } else { None },
+                    why: if i == 0 {
+                        c.reasons.first().cloned()
+                    } else {
+                        None
+                    },
                 });
             }
         }
@@ -870,7 +910,10 @@ impl State {
                 Some(ModalVm {
                     title: format!("QUESTION · {}", q.id),
                     prompt,
-                    input: q.free.as_ref().map(|t| ("answer".to_string(), t.clone())),
+                    input: q
+                        .free
+                        .as_ref()
+                        .map(|t| ("answer".to_string(), t.replace('\n', " ⏎ "))),
                     lines,
                     selected: if q.free.is_some() { None } else { q.sel },
                     note,
@@ -892,7 +935,7 @@ impl State {
             }),
             Modal::Preview { plan, title } => {
                 let mut lines: Vec<Line> = plan
-                    .rows
+                    .preview
                     .iter()
                     .map(|r| vec![Span::new(r.clone(), Role::Text)])
                     .collect();
@@ -904,6 +947,12 @@ impl State {
                 }
                 for w in &plan.warnings {
                     lines.push(vec![Span::new(format!("warning: {w}"), Role::TextDim)]);
+                }
+                if plan.expires_in_s > 0 && plan.expires_in_s < 60 {
+                    lines.push(vec![Span::new(
+                        format!("this preview expires in {}s", plan.expires_in_s),
+                        Role::TextDim,
+                    )]);
                 }
                 Some(ModalVm {
                     title: format!("PREVIEW · {}", title.to_uppercase()),

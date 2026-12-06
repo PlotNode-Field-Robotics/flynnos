@@ -17,14 +17,15 @@ pub mod data;
 pub mod fake;
 mod lanes;
 mod lens;
+pub mod sanitise;
 mod seen;
 mod state;
 pub mod vm;
 mod vm_build;
 
 pub use backend::{
-    BackendError, Cmp, Op, Overlap, PickItem, PickKind, Plan, Query, Receipt, SavedView, SortKey,
-    StateFilter, Term, TicketsBackend,
+    BackendError, ClaimRef, Cmp, Effects, Op, Overlap, Page, PickItem, PickKind, Plan, Query,
+    Receipt, Replanned, SavedView, SortKey, StateFilter, Term, TicketsBackend,
 };
 pub use bulk::parse_ticket_ref;
 pub use capture::{CAPTURE_MAX, recommended_index, split_lines};
@@ -43,13 +44,13 @@ impl<T: TicketsBackend> TicketsBackend for Rc<RefCell<T>> {
     fn views(&mut self) -> backend::Result<Vec<SavedView>> {
         self.borrow_mut().views()
     }
-    fn capture(&mut self, subjects: &[String]) -> backend::Result<Receipt> {
-        self.borrow_mut().capture(subjects)
+    fn capture(&mut self, subjects: &[String], key: &str) -> backend::Result<Receipt> {
+        self.borrow_mut().capture(subjects, key)
     }
     fn today(&self) -> String {
         self.borrow().today()
     }
-    fn find(&mut self, query: &Query) -> backend::Result<Vec<data::Row>> {
+    fn find(&mut self, query: &Query) -> backend::Result<Page> {
         self.borrow_mut().find(query)
     }
     fn get(&mut self, id: &str) -> backend::Result<data::Ticket> {
@@ -64,16 +65,21 @@ impl<T: TicketsBackend> TicketsBackend for Rc<RefCell<T>> {
     fn plan(&mut self, ops: &[Op]) -> backend::Result<Plan> {
         self.borrow_mut().plan(ops)
     }
-    fn apply(&mut self, plan_id: &str) -> backend::Result<Receipt> {
-        self.borrow_mut().apply(plan_id)
+    fn apply(&mut self, plan_id: &str, key: &str) -> backend::Result<Receipt> {
+        self.borrow_mut().apply(plan_id, key)
     }
-    fn comment(&mut self, id: &str, body: &str) -> backend::Result<Receipt> {
-        self.borrow_mut().comment(id, body)
+    fn comment(&mut self, id: &str, body: &str, key: &str) -> backend::Result<Receipt> {
+        self.borrow_mut().comment(id, body, key)
     }
-    fn release(&mut self, id: &str, reason: &str) -> backend::Result<Receipt> {
-        self.borrow_mut().release(id, reason)
+    fn release(
+        &mut self,
+        claims: &[ClaimRef],
+        reason: &str,
+        key: &str,
+    ) -> backend::Result<Receipt> {
+        self.borrow_mut().release(claims, reason, key)
     }
-    fn mark_seen(&mut self, ids: Option<&[String]>) -> backend::Result<usize> {
-        self.borrow_mut().mark_seen(ids)
+    fn mark_seen(&mut self, items: Option<&[(String, u32)]>, key: &str) -> backend::Result<usize> {
+        self.borrow_mut().mark_seen(items, key)
     }
 }

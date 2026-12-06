@@ -10,7 +10,7 @@
  ┃ ▌▲ FT-88   Solar charger firmware 1.4 ● 2     doing      -1d    │ SINCE YOU LOOKED · 2 CHANGES BY CLAUDE                                                 seen v1 → now v3 · . mark seen  ┃
  ┃  ▲ FT-103  Kia oil change                     todo       -2d    │ 14:02  priority high → urgent  "cable shipping delayed"                                                                ┃
  ┃  ◆ FT-70   Solar upgrade                      active     —      │        planned 2026-12-03 → 2026-12-06                                                                                 ┃
- ┃  · FT-55   Truck registration                 todo       dec 14 │ 14:02  comment added  "cable arrives dec 5"                                                                            ┃
+ ┃  · FT-55   Truck registration                 todo       dec 14 │ 14:02  comment  "cable arrives dec 5"                                                                                  ┃
  ┃  · FT-62   Water filter swap                  todo       thu    │                                                                                                                        ┃
  ┃  · FT-74   Replace Ring cam battery           todo       tue    │ Update the charge controller to firmware 1.4 for the new lithium profile.              │status     doing ▾             ┃
  ┃  · FT-91   Generator run test                 scheduled  today  │ Back up the current settings first; the update resets absorb voltage.                  │kind       maintenance ▾       ┃

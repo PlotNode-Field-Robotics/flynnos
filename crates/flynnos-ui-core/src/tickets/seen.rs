@@ -67,7 +67,9 @@ impl State {
         let Some(id) = self.current_id().map(String::from) else {
             return msg("no ticket");
         };
-        match self.backend.mark_seen(Some(std::slice::from_ref(&id))) {
+        let v = self.rows.iter().find(|r| r.id == id).map_or(0, |r| r.v);
+        let key = self.new_key();
+        match self.backend.mark_seen(Some(&[(id.clone(), v)]), &key) {
             Ok(_) => {
                 self.reload(Some(&id));
                 msg(format!("{id} marked seen"))
@@ -84,11 +86,19 @@ impl State {
         let Some(id) = self.current_id().map(String::from) else {
             return;
         };
-        if self.rows.iter().any(|r| r.id == id && r.unseen > 0)
-            && self
-                .backend
-                .mark_seen(Some(std::slice::from_ref(&id)))
-                .is_ok()
+        let Some(v) = self
+            .rows
+            .iter()
+            .find(|r| r.id == id && r.unseen > 0)
+            .map(|r| r.v)
+        else {
+            return;
+        };
+        let key = self.new_key();
+        if self
+            .backend
+            .mark_seen(Some(&[(id.clone(), v)]), &key)
+            .is_ok()
         {
             self.reload(Some(&id));
         }
@@ -100,8 +110,16 @@ impl State {
         if news == 0 {
             return msg("nothing new since you looked");
         }
-        let ids: Vec<String> = self.rows.iter().map(|r| r.id.clone()).collect();
-        match self.backend.mark_seen(Some(&ids)) {
+        // Only what is unseen, each at the version that was loaded: a change
+        // made after the load stays unseen.
+        let items: Vec<(String, u32)> = self
+            .rows
+            .iter()
+            .filter(|r| r.unseen > 0)
+            .map(|r| (r.id.clone(), r.v))
+            .collect();
+        let key = self.new_key();
+        match self.backend.mark_seen(Some(&items), &key) {
             Ok(_) => {
                 self.reload(None);
                 let m = format!(
@@ -158,10 +176,10 @@ impl State {
             } else {
                 by.join(" and ")
             },
-            at: later.last().map(|c| c.at.clone()).unwrap_or_default(),
+            at: later.last().and_then(|c| c.at.clone()).unwrap_or_default(),
             version: t.row.v,
             same_field: fields.iter().any(|f| wanted.contains(f)),
-            reason: later.iter().rev().find_map(|c| c.reason.clone()),
+            reason: later.iter().rev().find_map(|c| c.reasons.first().cloned()),
             fields,
         };
         if let Modal::Edit(e) = &mut self.modal {
