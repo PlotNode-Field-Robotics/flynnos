@@ -525,3 +525,40 @@ fn the_daemon_serves_mcp_clients_on_the_ledger_socket() {
     assert!(wait_exit(&mut d).success());
     assert!(!sock.exists(), "a clean stop removes the socket");
 }
+
+#[test]
+fn the_daemon_runs_on_when_the_mcp_socket_cannot_be_made() {
+    let b = Box_::new("longsock");
+    let port = free_port();
+    b.write_config(port);
+    // a data dir whose socket path is longer than the OS allows
+    let long = b.root.join("d".repeat(110));
+    let mut d = b
+        .cmd(&["run"])
+        .env("FLYNNOS_DATA_DIR", &long)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(
+        || {
+            let o = b
+                .cmd(&["status"])
+                .env("FLYNNOS_DATA_DIR", &long)
+                .output()
+                .unwrap();
+            o.status.success() && text(&o).contains("\"status\":\"ok\"")
+        },
+        "healthy status without the socket",
+    );
+    assert!(!long.join("disc.seg.mcp/sock").exists());
+    let kill = Command::new("kill")
+        .args(["-TERM", &d.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    assert!(wait_exit(&mut d).success());
+    let mut log = String::new();
+    use std::io::Read;
+    d.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+    assert!(log.contains("mcp socket off"), "{log}");
+}

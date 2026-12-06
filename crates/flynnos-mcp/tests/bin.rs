@@ -21,7 +21,11 @@ fn cmd(args: &[&str]) -> Command {
 /// Run to completion and return the output. A server that should have been
 /// refused would keep listening, so it is killed after a few seconds and its
 /// exit code is then `None`, which no assertion here accepts.
-fn finish(mut c: Command) -> std::process::Output {
+fn finish(c: Command) -> std::process::Output {
+    finish_within(c, std::time::Duration::from_secs(5))
+}
+
+fn finish_within(mut c: Command, limit: std::time::Duration) -> std::process::Output {
     let mut child = c
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -29,7 +33,7 @@ fn finish(mut c: Command) -> std::process::Output {
         .unwrap();
     let start = std::time::Instant::now();
     while child.try_wait().unwrap().is_none() {
-        if start.elapsed() > std::time::Duration::from_secs(5) {
+        if start.elapsed() > limit {
             let _ = child.kill();
             break;
         }
@@ -199,8 +203,14 @@ fn a_ledger_in_a_running_flynnosd_data_dir_is_refused() {
     // flynnosd holds its data-dir lock
     let held = flynnos_platform::DataLock::acquire(&dir).unwrap();
     let ledger = dir.join("disc.seg");
-    let (code, err) = refused(&["--data", ledger.to_str().unwrap(), "--agent", "a"]);
-    assert_eq!(code, Some(2), "{err}");
+    // the client waits a few seconds for flynnosd's socket (it may be
+    // starting), then says why it gave up
+    let o = finish_within(
+        cmd(&["--data", ledger.to_str().unwrap(), "--agent", "a"]),
+        std::time::Duration::from_secs(30),
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "{err}");
     assert!(err.contains("flynnosd data dir"), "{err}");
     drop(held);
     let _ = std::fs::remove_dir_all(&dir);

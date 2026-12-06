@@ -280,12 +280,22 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
         o.time_zone.name().to_string(),
         "--hub-idle".to_string(),
         idle.to_string(),
+        // explicit: the hub is shared, so it is never read-only because one
+        // client is (each client's read-only flag travels in its hello)
+        "--read-only".to_string(),
+        "false".to_string(),
     ];
+    // one window, one session: the same --agent in many windows stays apart
+    let session = if o.session_set {
+        o.session.clone()
+    } else {
+        format!("stdio-{}", std::process::id())
+    };
     let opts = ClientOptions {
         ledger,
         hello: Hello {
             agent: o.agent.clone(),
-            session: o.session.clone(),
+            session,
             read_only: o.read_only,
             time_zone: o.time_zone.clone(),
         },
@@ -317,7 +327,21 @@ async fn run_hub(o: &Opts) -> ! {
         eprintln!("flynnos-mcp: hub: the ledger is already held by another process");
         std::process::exit(hub::EXIT_BUSY);
     };
-    let _data_lock = lock_data_dir(&path);
+    // flynnosd owns this data dir (it may be starting): its socket will
+    // answer, so the client waits as for any held ledger
+    let _data_lock = match flynnosd_dir(&path) {
+        None => None,
+        Some(dir) => match flynnos_platform::DataLock::acquire(dir) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!(
+                    "flynnos-mcp: hub: {} is a flynnosd data dir in use ({e})",
+                    dir.display()
+                );
+                std::process::exit(hub::EXIT_BUSY);
+            }
+        },
+    };
     let listener = hub::bind(&path).unwrap_or_else(|e| {
         die(&format!(
             "cannot serve {}: {e}",
@@ -379,6 +403,10 @@ async fn run_hub(o: &Opts) -> ! {
     let _ = tx.send(Some(Arc::clone(&core)));
     let why = served.await.unwrap_or("failed");
     stop.cancel();
+    // no new calls start now; let the running ones (a write) finish
+    if !hub::drain(&core, hub::DRAIN_CAP).await {
+        eprintln!("flynnos-mcp: hub: calls still running after the drain time");
+    }
     hub::unbind(&path);
     if let Err(e) = core.tron.sync() {
         eprintln!("flynnos-mcp: hub: final sync failed: {e}");

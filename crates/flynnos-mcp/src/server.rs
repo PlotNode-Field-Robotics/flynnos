@@ -100,7 +100,10 @@ where
                     None,
                 ));
             }
+            // counted until the call itself is done, even if this future is dropped
+            let flight = crate::core::InFlight::new(&core.calls_in_flight);
             let r = tokio::task::spawn_blocking(move || {
+                let _flight = flight;
                 core.call_with(&request.name, request.arguments, &who, &meta)
             })
             .await

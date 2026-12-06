@@ -36,25 +36,33 @@ impl Drop for Client {
 
 impl Client {
     fn start(ledger: &Path, agent: &str, idle: u64) -> Client {
-        let mut child = Command::new(BIN)
-            .args([
-                "--data",
-                ledger.to_str().unwrap(),
-                "--agent",
-                agent,
-                "--session",
-                &format!("s-{agent}"),
-                "--hub-idle",
-                &idle.to_string(),
-            ])
+        let session = format!("s-{agent}");
+        Client::spawn(
+            ledger,
+            &["--agent", agent, "--session", &session],
+            idle,
+            &[],
+        )
+    }
+
+    /// Any extra arguments and environment (the FLYNNOS_* ones are cleared
+    /// first, then `env` is set).
+    fn spawn(ledger: &Path, extra: &[&str], idle: u64, env: &[(&str, &str)]) -> Client {
+        let idle = idle.to_string();
+        let mut cmd = Command::new(BIN);
+        cmd.args(["--data", ledger.to_str().unwrap(), "--hub-idle", &idle])
+            .args(extra)
             .env_remove("FLYNNOS_AGENT")
             .env_remove("FLYNNOS_SESSION")
             .env_remove("FLYNNOS_READ_ONLY")
+            .env_remove("FLYNNOS_TIME_ZONE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let mut c = Client {
@@ -154,6 +162,18 @@ fn hub_pids(ledger: &Path) -> Vec<i32> {
         .collect()
 }
 
+/// Stops every hub of a ledger when a test ends, pass or fail.
+struct Hubs(PathBuf);
+
+impl Drop for Hubs {
+    fn drop(&mut self) {
+        for pid in hub_pids(&self.0) {
+            // SAFETY: kill(2) on a pid this test's clients started.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+}
+
 fn wait_until(what: &str, f: impl Fn() -> bool) {
     let start = Instant::now();
     while !f() {
@@ -169,6 +189,7 @@ fn wait_until(what: &str, f: impl Fn() -> bool) {
 fn many_clients_at_once_write_through_one_ledger_owner() {
     let d = dir("many");
     let ledger = d.join("l.seg");
+    let _hubs = Hubs(ledger.clone());
     const N: usize = 6;
     // all start at the same instant, with no service running yet
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(N));
@@ -224,6 +245,7 @@ fn many_clients_at_once_write_through_one_ledger_owner() {
 fn clients_reconnect_when_the_owner_dies_and_a_dead_socket_is_replaced() {
     let d = dir("crash");
     let ledger = d.join("l.seg");
+    let _hubs = Hubs(ledger.clone());
     let mut a = Client::start(&ledger, "alpha", 30);
     let mut b = Client::start(&ledger, "beta", 30);
     a.create("before", "key-alpha-0001");
@@ -263,6 +285,7 @@ fn clients_reconnect_when_the_owner_dies_and_a_dead_socket_is_replaced() {
 fn the_owner_outlives_its_first_client_and_leaves_when_idle() {
     let d = dir("idle");
     let ledger = d.join("l.seg");
+    let _hubs = Hubs(ledger.clone());
     let mut a = Client::start(&ledger, "alpha", 2);
     a.create("one", "key-alpha-0001");
     a.close();
@@ -289,6 +312,7 @@ fn the_owner_outlives_its_first_client_and_leaves_when_idle() {
 fn a_ledger_held_by_a_non_sharing_process_is_a_clear_error() {
     let d = dir("held");
     let ledger = d.join("l.seg");
+    let _hubs = Hubs(ledger.clone());
     // an --http server owns the ledger directly and does not share it
     let mut http = Command::new(BIN)
         .args(["--data", ledger.to_str().unwrap(), "--http", "127.0.0.1:0"])
@@ -327,6 +351,7 @@ fn a_ledger_held_by_a_non_sharing_process_is_a_clear_error() {
 fn an_app_starting_one_then_four_then_killing_the_first_still_writes_everywhere() {
     let d = dir("app");
     let ledger = d.join("l.seg");
+    let _hubs = Hubs(ledger.clone());
     let mut main = Client::start(&ledger, "main", 30);
     let pool: Vec<_> = (0..4)
         .map(|i| {
@@ -360,5 +385,58 @@ fn an_app_starting_one_then_four_then_killing_the_first_still_writes_everywhere(
     for c in pool {
         c.close();
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The shared service is configured by its own arguments only: a read-only
+/// client that happens to start it does not make it read-only for the rest.
+#[test]
+fn a_read_only_client_that_starts_the_service_does_not_make_it_read_only() {
+    let d = dir("ro");
+    let ledger = d.join("l.seg");
+    let _hubs = Hubs(ledger.clone());
+    let mut ro = Client::spawn(
+        &ledger,
+        &["--agent", "reader"],
+        30,
+        &[("FLYNNOS_READ_ONLY", "true"), ("FLYNNOS_SESSION", "x")],
+    );
+    // planning is a read; applying is refused for this client
+    let p = ro.tool(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"epic","fields":{"subject":"no"}}]}),
+    );
+    let r = ro.request(
+        "tools/call",
+        json!({"name":"apply","arguments":{"plan_id": p["plan_id"], "idempotency_key": "key-reader-0001"}}),
+    );
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert!(r.to_string().contains("read_only"), "{r}");
+    let mut rw = Client::start(&ledger, "writer", 30);
+    let a = rw.create("yes", "key-writer-0001");
+    assert!(a.get("error").is_none(), "{a}");
+    assert_eq!(ro.total(), 1);
+    assert_eq!(hub_pids(&ledger).len(), 1);
+    ro.close();
+    rw.close();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Two windows with the same --agent and no --session are two sessions.
+#[test]
+fn the_same_agent_in_two_windows_gets_two_sessions() {
+    let d = dir("sess");
+    let ledger = d.join("l.seg");
+    let _hubs = Hubs(ledger.clone());
+    let mut a = Client::spawn(&ledger, &["--agent", "claude"], 30, &[]);
+    let mut b = Client::spawn(&ledger, &["--agent", "claude"], 30, &[]);
+    a.create("from a", "key-claude-0001");
+    b.create("from b", "key-claude-0002");
+    let h = a.tool("history", json!({})).to_string();
+    let pa = format!("stdio-{}", a.child.id());
+    let pb = format!("stdio-{}", b.child.id());
+    assert!(h.contains(&pa) && h.contains(&pb), "{h}");
+    a.close();
+    b.close();
     let _ = std::fs::remove_dir_all(&d);
 }

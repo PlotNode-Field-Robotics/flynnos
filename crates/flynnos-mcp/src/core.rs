@@ -60,6 +60,26 @@ pub struct Core<S: disc::Store> {
     /// until the server runs inside GRID (gridd, currently flynnosd) and
     /// shares that one ([`Core::with_logs`]).
     pub logs: Arc<iotower::LogBus>,
+    /// Tool calls running now, across every client of this kernel: a
+    /// service that stops waits for them (see `hub::drain`), so it never
+    /// exits in the middle of a write.
+    pub calls_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Counts one call in flight until dropped.
+pub struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
+
+impl InFlight {
+    pub fn new(n: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InFlight(Arc::clone(n))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
@@ -114,6 +134,7 @@ where
             activity: Arc::new(lightcycle::Feed::new(activity)),
             known_names: std::sync::OnceLock::new(),
             logs: Arc::new(iotower::LogBus::system()),
+            calls_in_flight: Default::default(),
         }
     }
 
@@ -131,6 +152,7 @@ where
             activity: Arc::clone(&self.activity),
             known_names: std::sync::OnceLock::new(),
             logs: Arc::clone(&self.logs),
+            calls_in_flight: Arc::clone(&self.calls_in_flight),
         }
     }
 

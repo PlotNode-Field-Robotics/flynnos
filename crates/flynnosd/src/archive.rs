@@ -123,8 +123,9 @@ fn list_files(root: &Path) -> Result<Vec<String>, ArchiveError> {
                 format!("{prefix}/{name}")
             };
             let ft = entry.file_type()?;
-            if rel == crate::store::MCP_RUN_DIR {
-                // the MCP socket and its log: runtime state, not data
+            if rel == crate::store::MCP_RUN_DIR || rel == crate::store::LEDGER_LOCK {
+                // the MCP socket and its log, and the ledger's lock: runtime
+                // state, not data
                 continue;
             }
             if ft.is_dir() {
@@ -520,6 +521,7 @@ mod tests {
         let run = src.join(crate::store::MCP_RUN_DIR);
         fs::create_dir_all(&run).unwrap();
         fs::write(run.join("hub.log"), b"log").unwrap();
+        fs::write(src.join(crate::store::LEDGER_LOCK), b"").unwrap();
         // a live socket is not a regular file: it would refuse the export
         let _sock = std::os::unix::net::UnixListener::bind(run.join("sock")).unwrap();
         let s = export(&src, &file).unwrap();

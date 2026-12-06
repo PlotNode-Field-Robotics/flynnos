@@ -13,6 +13,9 @@ pub struct Opts {
     pub http: Option<SocketAddr>,
     pub agent: Option<String>,
     pub session: String,
+    /// Whether the session came from `--session` or `FLYNNOS_SESSION`
+    /// (otherwise a stdio client of the shared service makes its own).
+    pub session_set: bool,
     pub read_only: bool,
     pub token_env: Option<String>,
     pub allowed_hosts: Vec<String>,
@@ -70,6 +73,7 @@ where
         data: None,
         http: None,
         agent: env.agent,
+        session_set: env.session.is_some(),
         session: env.session.unwrap_or_else(|| "stdio".into()),
         read_only: false,
         token_env: None,
@@ -98,7 +102,10 @@ where
                 )
             }
             "--agent" => o.agent = Some(val("--agent")?),
-            "--session" => o.session = val("--session")?,
+            "--session" => {
+                o.session = val("--session")?;
+                o.session_set = true;
+            }
             "--read-only" => o.read_only = parse_bool("--read-only", &val("--read-only")?)?,
             "--http-token-env" => o.token_env = Some(val("--http-token-env")?),
             "--allowed-host" => o.allowed_hosts.push(val("--allowed-host")?),
@@ -305,6 +312,8 @@ mod tests {
         assert_eq!(o.http, None);
         assert_eq!(o.agent, None);
         assert_eq!(o.session, "stdio");
+        assert!(!o.session_set);
+        assert!(run(&["--session", "x"]).unwrap().session_set);
         assert!(!o.read_only);
         assert_eq!(o.token_env, None);
         assert!(o.allowed_hosts.is_empty());
