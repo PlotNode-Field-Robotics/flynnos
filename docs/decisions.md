@@ -283,3 +283,19 @@ Flynn's words: same source (10:03, 10:18). Issue #142.
 Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 11:00, 11:09).
 1. FlynnOS's ledger service runs on ARCADE. The Claude app on the Mac starts `flynnos-mcp` on ARCADE through SSH (keys only, home network). Claude still uses FlynnOS through MCP; SSH is only the transport. Claude also keeps SSH to the Mac and ARCADE for maintenance.
 2. No final decision on a remote connector. Research is running on a free, open-source OAuth design (remote MCP over the internet) for the phone and Claude on the web; revisit as needs arise.
+
+## F-030 (2026-12-06): build remote MCP access at mcp.plotnode.io
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 11:28, 11:42, 11:51). Design: `docs/design/remote-mcp.md`.
+1. Build design A: Cloudflare Tunnel to ARCADE, OAuth authorization server inside FlynnOS, host `mcp.plotnode.io` (Flynn sets up Cloudflare).
+2. Approval is once per client connection, with an owner PIN on the consent page; everything behind that connector (Claude and its subagents) then works without prompts until revoked.
+3. Access level is chosen per client on the consent page: Claude preselected to full agent access (never owner), other clients to read-only; scopes allow limited access for Grok and Grok bots later.
+4. Grants live on ARCADE in a locked auth folder, outside the ledger and exports.
+5. Refresh reuse grace: up to 3 within 30 seconds.
+6. Claude Code's localhost login is built and tested, then shipped switched off.
+7. An approval lasts at most 1 year (renewing silently inside that), then needs the PIN again.
+
+## F-031 (2026-12-06): Claude has its own admin account on ARCADE
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 12:03).
+1. Claude logs in to ARCADE as its own user `claude` (sudo), not as `flynn`.
+2. Claude keeps full sudo. The remote-access PIN protects against outsiders, not against Claude; Claude's admin actions are audited (sudo logs, I/O TOWER).
+3. The Claude app's MCP connection uses its own key on `flynn`'s account, locked to running `flynnos-mcp` only (no shell).
