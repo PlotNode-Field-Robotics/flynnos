@@ -97,16 +97,7 @@ fn catalog_is_strict_honest_and_deterministic() {
     assert_eq!(
         names,
         [
-            "brief",
-            "find",
-            "get",
-            "history",
-            "plan",
-            "apply",
-            "claim",
-            "release",
-            "comment",
-            "system.status"
+            "brief", "find", "get", "history", "plan", "apply", "claim", "release", "comment"
         ]
     );
     for d in &t.core.catalog {
@@ -149,10 +140,8 @@ fn catalog_is_strict_honest_and_deterministic() {
         .core
         .catalog
         .iter()
-        .filter(|d| !d.deferred())
         .map(|d| serde_json::to_string(&d.to_tool()).unwrap().len())
         .sum();
-    // The always-loaded tools only; deferred ones are found by tool search.
     assert!(size < 16_000, "tools/list is {size} bytes");
 }
 

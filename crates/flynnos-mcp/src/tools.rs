@@ -17,21 +17,7 @@ pub struct ToolDef {
     pub write: bool,
 }
 
-/// Deferred tools (tickets-spec §8.1): listed by `tools/list` and callable
-/// like any other, but marked with [`DEFERRED_META_KEY`] so a client with
-/// tool search loads them on demand instead of up front. They do not count
-/// toward the always-loaded tool budget.
-pub const DEFERRED: &[&str] = &["system.status"];
-
-/// The `_meta` key on a deferred tool's listing (value `true`).
-pub const DEFERRED_META_KEY: &str = "io.flynnos/deferred";
-
 impl ToolDef {
-    /// Loaded on demand through tool search rather than always.
-    pub fn deferred(&self) -> bool {
-        DEFERRED.contains(&self.name)
-    }
-
     pub fn to_tool(&self) -> Tool {
         let schema = match &self.schema {
             Value::Object(m) => Arc::new(m.clone()),
@@ -42,32 +28,10 @@ impl ToolDef {
             .destructive(self.destructive)
             .idempotent(self.idempotent)
             .open_world(false);
-        let tool = Tool::new(self.name, self.description.clone(), schema)
+        Tool::new(self.name, self.description.clone(), schema)
             .with_title(self.title)
-            .with_annotations(ann);
-        if self.deferred() {
-            let mut meta = serde_json::Map::new();
-            meta.insert(DEFERRED_META_KEY.into(), Value::Bool(true));
-            tool.with_meta(meta.into())
-        } else {
-            tool
-        }
+            .with_annotations(ann)
     }
-}
-
-/// Tool search: the tools whose name, title or description contains every
-/// word of `query` (case-insensitive; dots and underscores count as spaces),
-/// in catalog order. How a deferred tool is found.
-pub fn search<'a>(catalog: &'a [ToolDef], query: &str) -> Vec<&'a ToolDef> {
-    let norm = |s: &str| s.to_lowercase().replace(['.', '_'], " ");
-    let words: Vec<String> = norm(query).split_whitespace().map(str::to_owned).collect();
-    catalog
-        .iter()
-        .filter(|d| {
-            let hay = norm(&format!("{} {} {}", d.name, d.title, d.description));
-            words.iter().all(|w| hay.contains(w.as_str()))
-        })
-        .collect()
 }
 
 fn key_prop() -> Value {
@@ -129,7 +93,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "get",
             title: "Get items by id (several at once)",
-            description: "Read up to 50 items. views: summary (default, small), work (what you need to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. Read-only.".into(),
+            description: "Read up to 50 items. views: summary (default, small), work (what you need to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. Registry @system: this machine's CPU, memory, disk, temperature, power and links ({\"ids\":[\"@system\"]}; view full adds sparklines). Read-only.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "view":{"type":"string","enum":["summary","work","full","history"]},
@@ -201,17 +165,6 @@ pub fn catalog() -> Vec<ToolDef> {
                 "comments":{"type":"array","minItems":1,"maxItems":50,"description":"Many comments at once; instead of id and body.","items":{"type":"object","additionalProperties":false,"required":["id","body"],"properties":{"id":{"type":"string"},"body":{"type":"string","minLength":1,"maxLength":4000}}}},
                 "idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true,
-        },
-        ToolDef {
-            name: "system.status",
-            title: "System status of this machine (RECOGNIZER)",
-            description: "Deferred (tool search). The System panel's data for the machine the server runs on: CPU percent and load, memory, disk, SoC temperature, Raspberry Pi power flags (under-voltage, throttling; now and since boot), uptime, OS, network links (names and up/down only), failed systemd units and clock sync, plus sparkline history (oldest first). A value is null where the platform does not provide it or it has not been read yet; not_collected lists what this tool does not cover; collected_ms says when each value was read; history.window gives each series' sample interval and span. collector is own (this server's collector, ticked by these calls) until the server runs inside GRID, then gridd. Examples: {}; {\"history\":false} for the current values only; {\"max_bytes\":2000,\"cost_hint\":true}. Read-only; touches no items.".into(),
-            schema: obj(json!({
-                "history":{"type":"boolean","description":"Include the sparkline history (default true)."},
-                "max_bytes": max_bytes(),
-                "cost_hint":{"type":"boolean","description":"Add what this result cost and cheaper ways to ask."}
-            }), vec![]),
-            read_only: true, destructive: false, idempotent: true, write: false,
         },
     ]
 }

@@ -43,7 +43,7 @@ pub struct Core<S: disc::Store> {
     pub tron: Arc<flynnos_tron::Tron<S>>,
     pub cfg: Config,
     pub catalog: Vec<ToolDef>,
-    /// RECOGNIZER, read by `system.status`. Read-only telemetry: it never
+    /// RECOGNIZER, read by `get {"ids":["@system"]}`. Read-only telemetry: it never
     /// touches the store and does not go through TRON. Until the MCP server
     /// runs inside GRID (gridd, currently flynnosd) it has its own collector
     /// here, ticked by the calls themselves; inside GRID it will share the
@@ -51,6 +51,11 @@ pub struct Core<S: disc::Store> {
     pub system: Arc<recognizer::SystemStatus>,
     /// Whether `system` is GRID's shared collector (reported as `collector`).
     pub system_shared: bool,
+    /// LIGHTCYCLE: every call is recorded here (see `activity`).
+    pub activity: Arc<lightcycle::Feed>,
+    /// The names the server defines, for LIGHTCYCLE's argument pointers
+    /// (built on first use).
+    pub(crate) known_names: std::sync::OnceLock<std::collections::BTreeSet<String>>,
 }
 
 pub(crate) fn id_str<S: disc::Store>(core: &Core<S>, v: &View, id: u64) -> String
@@ -81,6 +86,15 @@ where
     S::Error: std::fmt::Debug,
 {
     pub fn new(tron: Arc<flynnos_tron::Tron<S>>, cfg: Config) -> Self {
+        Self::with_activity(tron, cfg, lightcycle::FeedConfig::default())
+    }
+
+    /// [`Core::new`] with LIGHTCYCLE settings (ring size, idle gap, ...).
+    pub fn with_activity(
+        tron: Arc<flynnos_tron::Tron<S>>,
+        cfg: Config,
+        activity: lightcycle::FeedConfig,
+    ) -> Self {
         Core {
             store: tron.reader(),
             tron,
@@ -88,6 +102,8 @@ where
             catalog: tools::catalog(),
             system: Arc::new(recognizer::SystemStatus::platform()),
             system_shared: false,
+            activity: Arc::new(lightcycle::Feed::new(activity)),
+            known_names: std::sync::OnceLock::new(),
         }
     }
 
@@ -110,7 +126,18 @@ where
         self.catalog.iter().any(|t| t.name == name)
     }
 
+    /// Every call is recorded on [`Core::activity`]; the transport passes
+    /// its turn key and session through [`Core::call_with`].
     pub fn call(
+        &self,
+        name: &str,
+        args: Option<Map<String, Value>>,
+        who: &Ident,
+    ) -> CallToolResult {
+        self.call_with(name, args, who, &crate::activity::CallMeta::default())
+    }
+
+    pub(crate) fn dispatch(
         &self,
         name: &str,
         args: Option<Map<String, Value>>,
@@ -141,64 +168,40 @@ where
             "claim" => self.claim(&args, who),
             "release" => self.release(&args, who),
             "comment" => self.comment(&args, who),
-            "system.status" => self.system_status(&args),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         }
     }
 
-    /// `system.status`: collect whatever RECOGNIZER's schedule says is due
-    /// (without waiting for a tick already running), then return the last
-    /// published snapshot within `max_bytes`. Over budget, the history goes
-    /// first (`truncated`, `narrow`); a budget too small for the values
-    /// alone is refused with the minimum.
-    fn system_status(&self, args: &Value) -> CallToolResult {
-        let history = args.get("history").and_then(Value::as_bool).unwrap_or(true);
-        let cost = args
-            .get("cost_hint")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let max_bytes = Self::max_bytes(args);
-        self.system.try_refresh();
-        let mut o = self.system.json(history);
-        o["collector"] = json!(if self.system_shared { "gridd" } else { "own" });
-        // Room kept back for the truncation note and the cost block.
-        let reserve = 400;
-        let full = bytes(&o);
-        if full + reserve > max_bytes && o.get("history").is_some() {
-            if let Some(m) = o.as_object_mut() {
-                m.remove("history");
-            }
-            o["truncated"] = json!(true);
-            o["narrow"] = json!({"argument": "history", "hint": format!("the byte budget ({max_bytes}) cut the sparkline history; send history:false, or raise max_bytes")});
-        }
-        let min = bytes(&o) + reserve;
-        if min > max_bytes {
-            return error(
-                "invalid_argument",
-                format!(
-                    "max_bytes {max_bytes} is too small for system.status; the minimum is {min}"
-                ),
-                json!({"minimum_max_bytes": min}),
-                &[ArgError {
-                    argument: "/max_bytes".into(),
-                    code: "invalid_argument",
-                    message: format!("use at least {min}"),
-                }],
-            );
-        }
-        if cost {
-            let without = {
-                let mut v = o.clone();
-                if let Some(m) = v.as_object_mut() {
-                    m.remove("history");
+    /// The registry `id` (`@system`, ...) as a `get` item, or None when
+    /// there is no such registry (F-023: plugins add registries to `get`,
+    /// not new tools).
+    ///
+    /// `@system` is RECOGNIZER's last published snapshot, refreshed first if
+    /// no other tick is running (never waiting on one). `view` full or
+    /// history, or `history` in `fields`, adds the sparkline history; other
+    /// `fields` pick top-level keys.
+    pub(crate) fn registry_item(
+        &self,
+        id: &str,
+        view: &str,
+        sel: &Option<Vec<String>>,
+    ) -> Option<Value> {
+        match id {
+            "@system" => {
+                self.system.try_refresh();
+                let history = matches!(view, "full" | "history")
+                    || sel
+                        .as_ref()
+                        .is_some_and(|l| l.iter().any(|f| f == "history"));
+                let mut snap = self.system.json(history);
+                snap["collector"] = json!(if self.system_shared { "gridd" } else { "own" });
+                if let (Some(l), Some(m)) = (sel, snap.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|f| f == k));
                 }
-                bytes(&v)
-            };
-            let b = bytes(&o) + 48;
-            o["cost"] = json!({"bytes": b, "approx_tokens": b / 4,
-                "cheaper": [{"argument": "history", "value": false, "approx_tokens": without / 4}]});
+                Some(json!({"id": id, "kind": "registry", "fields": snap}))
+            }
+            _ => None,
         }
-        read_ok(o)
     }
 
     /// Parse an id argument, reporting its pointer.

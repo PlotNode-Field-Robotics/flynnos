@@ -151,8 +151,8 @@ impl Collector {
         }
     }
 
-    /// The status as JSON, the shape GRID's (gridd, currently flynnosd) `/system` and the MCP tool
-    /// `system.status` return. Every value is null until collected or where
+    /// The status as JSON, the shape GRID's (gridd, currently flynnosd)
+    /// `/system` and the MCP registry read `get {"ids":["@system"]}` return. Every value is null until collected or where
     /// the platform does not provide it. `history` adds the sparkline rings
     /// (oldest first).
     pub fn json(&self, history: bool) -> Value {
@@ -233,7 +233,7 @@ pub fn system_clock() -> Clock {
 
 /// The shared, thread-safe handle. GRID (gridd, currently flynnosd) ticks
 /// it from its poll thread; each tick that collects something publishes a
-/// new JSON snapshot. Readers (the `/system` route, the MCP tool) only clone
+/// new JSON snapshot. Readers (the `/system` route, the MCP `@system` registry) only clone
 /// the published snapshot: they never take the collector's lock, so a slow
 /// command in a source can never stall them.
 pub struct SystemStatus {

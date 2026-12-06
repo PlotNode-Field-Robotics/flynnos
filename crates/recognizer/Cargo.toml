@@ -8,7 +8,7 @@ description = "RECOGNIZER, the FlynnOS system monitor (M-1): a pure snapshot mod
 license.workspace = true
 
 [dependencies]
-# The status is handed to flynnosd and the MCP tool as a JSON value; the same
+# The status is handed to flynnosd and the MCP server as a JSON value; the same
 # serde_json the core crates use (no derive, no proc macros).
 serde_json = "1"
 # statvfs(3) for disk usage. std has no binding; libc is already in the

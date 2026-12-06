@@ -1,10 +1,12 @@
 # FlynnOS kernel: build spec (v1)
 
-Status: **buildable spec** for issue #61 (K-0, epic #60), under decision F-014 (PR #59). It defines TRON (the single writer), the rules layer, USER RIGHTS, provenance stamps and the proofs, and splits the work into K-1 to K-4 (#62 to #65). Points that need the owner are in §8.
+Status: **buildable spec** for issue #61 (K-0, epic #60), under decision F-014 (PR #59). It defines TRON (the single writer), the rules layer, SENTRY, provenance stamps and the proofs, and splits the work into K-1 to K-4 (#62 to #65). Points that need the owner are in §8.
 
-Inputs: F-001 to F-014; `tickets-spec.md` (WP-1 to WP-12); the code on `main` (`disc`, `trail`, `flynnos-items`, `flynnos-mws`, `flynnos-mcp`, `flynnosd`) and PR #45 (`wp1-registry-numbering`); the shared `mws-engine` (S.A.W. #545 on main, #564 pending: `Problem.message`, `prepare(.., earlier, ..)`, `JournalError::{Unknown, Invalid, IdTaken}`); and the pre-reset design (TRON, DISC K0, SARK K1, LASER v2, USER RIGHTS, the provenance order), which is history: its OS ideas are kept, its ceremony (GIBBS, blind twins, rule cards, a SQL second engine) is not.
+Inputs: F-001 to F-014; `tickets-spec.md` (WP-1 to WP-12); the code on `main` (`disc`, `trail`, `flynnos-items`, `flynnos-mws`, `flynnos-mcp`, `flynnosd`, now GRID, `gridd`) and PR #45 (`wp1-registry-numbering`); the shared `mws-engine` (S.A.W. #545 on main, #564 pending: `Problem.message`, `prepare(.., earlier, ..)`, `JournalError::{Unknown, Invalid, IdTaken}`); and the pre-reset design (TRON, DISC K0, CLU (then SARK K1 and LASER v2), SENTRY (then USER RIGHTS), the provenance order), which is history: its OS ideas are kept, its ceremony (GIBBS, blind twins, rule cards, a SQL second engine) is not.
 
-Words: **kernel** = DISC + TRON. **TRON** = the crate `flynnos-tron`: the one commit path, the rules layer runner, USER RIGHTS and provenance stamping. **Plugin** = a crate that registers kinds, ops, link rules and a rule pack (tickets, assets, links, projects, blobs, later lists, calendar, notes).
+Words: **kernel** = DISC + TRON. **TRON** = the crate `flynnos-tron`: the one commit path, the rules layer runner, SENTRY and provenance stamping. **Plugin** = a crate that registers kinds, ops, link rules and a rule pack (tickets, assets, links, projects, blobs, later lists, calendar, notes).
+
+Names (F-019): the service is GRID (`gridd`, was `flynnosd`); the rules layer is CLU (was SARK/LASER); the rights and provenance layer is SENTRY (was USER RIGHTS). Code on `main` still uses the old crate and binary names until the one rename PR lands, so paths and test names below may show them.
 
 ---
 
@@ -22,7 +24,7 @@ flynnos-tron   ┌────────────────────�
                │ validate_batch) → apply (engine commit → Journal::     │
                │ commit_atomic: versions, fences, rules re-check,       │
                │ provenance stamp, rule fingerprint) → one DISC batch   │
-               │ USER RIGHTS: cancel, export (own paths, no rule hook)  │
+               │ SENTRY: cancel, export (own paths, no rule hook)  │
                └───────┬──────────────────────────────┬────────────────┘
                        │ owns the only ItemWriter      │ hands out ItemReader
 flynnos-items   planner + projection + ItemWriter     reads (find, get, brief)
@@ -46,14 +48,14 @@ Rules (hard):
 | `flynnos-tron` (new, K-1) | — | Owns the `ItemWriter`; contains the code of `flynnos-mws` (moved: `domain.rs`, `journal.rs`, `holds.rs`, `principal.rs`) and of `flynnos-mcp/src/interim.rs` (moved, deleted at WP-12); caps, rules runner, rights, stamping. Deps: `flynnos-items`, `flynnos-rules`, `mws-engine`, `serde`, `serde_json`. |
 | `flynnos-mws` | the bridge | removed (its tests move to `flynnos-tron/tests/conformance.rs`) |
 | `flynnos-mcp` | calls `store.plan`, `comment_many`, `claim`, `renew`, `release*` and the interim engine | holds `Arc<Tron>` and an `ItemReader`; no write calls, no engine code. Tool shapes do not change. |
-| `flynnosd` | opens the DISC file store | takes the data-dir lock, opens the store, builds the `Registry` and rule packs, builds `Tron`, serves MCP, CLI socket and later the web view; `export` calls `Tron::export` (works with the service running). |
+| `gridd` | opens the DISC file store | takes the data-dir lock, opens the store, builds the `Registry` and rule packs, builds `Tron`, serves MCP, CLI socket and later the web view; `export` calls `Tron::export` (works with the service running). |
 
 `import` stays outside TRON: it restores a whole ledger into an empty data dir (refuses a non-empty one), verifies the archive checksums and replays the chain. It never appends to a live ledger, so it is not a second writer.
 
 **Enforcement of "one writer":**
 - type level: `ItemWriter` has no public constructor except the one `open` returns, and `Tron::open` consumes it;
-- process level: the single-instance lock on the data dir (`flynnos-platform`), taken by `flynnosd` before it opens the store;
-- CI: a test in `flynnos-tron/tests/one_writer.rs` greps the workspace sources and fails if `ItemWriter` or `disc::append` is named outside `flynnos-items`, `flynnos-tron`, `disc*`, `flynnosd/src/archive.rs` (import) and tests.
+- process level: the single-instance lock on the data dir (`flynnos-platform`), taken by `gridd` before it opens the store;
+- CI: a test in `flynnos-tron/tests/one_writer.rs` greps the workspace sources and fails if `ItemWriter` or `disc::append` is named outside `flynnos-items`, `flynnos-tron`, `disc*`, `gridd/src/archive.rs` (import) and tests.
 
 ### 2.2 Principals and channels
 
@@ -83,7 +85,7 @@ impl Tron {
     pub fn claim(&self, who: &Principal, req: ClaimReq, key: &str) -> Result<Vec<ClaimGrant>, Refusal>;
     pub fn release(&self, who: &Principal, req: ReleaseReq, key: &str) -> Result<Receipt, Refusal>;
 
-    // USER RIGHTS (§4): no plan, no rule hook
+    // SENTRY (§4): no plan, no rule hook
     pub fn cancel(&self, owner: &OwnerSession, targets: &[ItemRef], key: &str) -> Receipt;
     pub fn export(&self, out: &mut dyn std::io::Write) -> Result<ExportSummary, ExportErr>;
 
@@ -95,7 +97,7 @@ impl Tron {
 
 ### 2.4 Plugin registration and write capabilities
 
-A plugin registers once at startup, in `flynnosd`, through the WP-1 `Registry` extended by K-1:
+A plugin registers once at startup, in `gridd`, through the WP-1 `Registry` extended by K-1:
 
 ```rust
 pub struct Plugin {
@@ -113,7 +115,7 @@ pub struct OpSpec {
 
 - A plugin never gets a writer. Its op handlers are pure: they read a `Look` and return `WriteRec`s; TRON stages them, runs rules and commits.
 - TRON refuses an op on a kind no plugin owns (`not_supported`) and a role not listed (`not_permitted`), at the step, before any rule runs. Owner-only ops from the tickets spec map here: `answer`, top-level `add_category`.
-- Registration refuses (and `flynnosd` will not start): duplicate kind, prefix or link type (WP-1 checks); a duplicate rule id; a kind with no **cancel target** (§4.1). Registration happens only at start; nothing is added or removed while running.
+- Registration refuses (and `gridd` will not start): duplicate kind, prefix or link type (WP-1 checks); a duplicate rule id; a kind with no **cancel target** (§4.1). Registration happens only at start; nothing is added or removed while running.
 - **Caps are advisory for core ops until K-2.** K-1 checks caps on plugin ops only: a plugin op is replaced by the core op it stands for, and the batch's journal record names it (`plugin_ops: {"<op index>": "<op>"}`). A caller can still reach the same end state with the core op directly (an agent's `update` that sets `answer` instead of the owner-only `answer`). K-2 closes this with principal-aware rules on the net effect (a rule reads `principal()` and refuses the state, whatever op produced it); until then the owner-only ops are a guide, not a guarantee.
 - How the planned plugins plug in: **links** (WP-2) registers the `LK` namespace, the link types table, and the cycle and cardinality checks as rules (`Acyclic`, `≤1 in_project`); **tickets** (WP-4) registers `FT` kinds, ops (`close`, `ask`, `answer`, `merge_tags`, `add_category`) and its pack; **assets** (WP-5) registers `AS`, `PL`, `RD`, the reading-is-immutable rule and the 0.9 confirm rule; **projects** (WP-6) registers `PJ`; **blobs** (WP-3/8a) registers `attach`/`detach` and the blob namespace. Their field-shape checks stay in `Schema::validate` (single-record shape); anything that looks at status, links, other records or the principal moves to the rule pack.
 
@@ -131,7 +133,7 @@ pub struct OpSpec {
 
 Until the engine ships `plan` and `invoke_safe` (WP-12, #56), steps 4 and 5 run on the moved interim engine inside TRON, calling the same `validate`, `validate_batch` and `commit_atomic` code. WP-12 then becomes a change inside TRON only; MCP does not change.
 
-## 3. The rules layer (SARK / LASER, plain Rust)
+## 3. The rules layer (CLU, formerly SARK / LASER; plain Rust)
 
 ### 3.1 One shape
 
@@ -228,7 +230,7 @@ fn maintenance_has_asset(l: &Look, id: ItemId) -> Option<Witness> {
 
 Other rules already named in `tickets-spec.md` land as packs the same way: idea can't have children, `done` group ⇒ `resolution=done`, `≤1 in_project`, `blocks` acyclic (primitive), a reading never changes, non-owner confirm needs confidence ≥ 0.9, top-level category is owner-only.
 
-## 4. USER RIGHTS
+## 4. SENTRY
 
 F-014: cancel and export always work, and no rule may block them. The rights are **kernel code** in `flynnos-tron/src/rights.rs`, not rules and not data; no plugin can add, remove or hook them.
 
@@ -245,7 +247,7 @@ F-014: cancel and export always work, and no rule may block them. The rights are
 ### 4.2 Export
 
 - `Tron::export` writes the `flynnosx` archive (today's `archive.rs` format) from the **last sealed batch** of the ledger: raw DISC records plus blobs, not projections, so a broken projection, plugin or rule pack cannot break it.
-- It reads through `ItemReader`/the file, never takes the writer lock, and does not check the store's `poisoned` flag; it works with the service running (today `flynnosd export` needs it stopped), while a long batch is in progress, and when rules failed to load.
+- It reads through `ItemReader`/the file, never takes the writer lock, and does not check the store's `poisoned` flag; it works with the service running (today `gridd export` needs it stopped), while a long batch is in progress, and when rules failed to load.
 - There is no export hook in any plugin or rule API, so nothing can veto it. Its only failures are the destination's I/O errors.
 
 ### 4.3 Tests (K-3)
@@ -254,8 +256,8 @@ F-014: cancel and export always work, and no rule may block them. The rights are
 - Proptest: random worlds and random rule packs; for every existing item, owner cancel commits, the item ends in its cancel target, and the ledger verifies.
 - Cancel while another agent holds a claim: succeeds; the holder's next apply is refused `locked`.
 - Disk full (a `Store` with a quota): cancel succeeds through the ballast; export to a full destination fails with the destination's error and leaves the ledger untouched.
-- Export with the store poisoned and with a projection that panics on replay: the archive is complete and `flynnosd import` verifies it.
-- A kind registered without a cancel target: `flynnosd` refuses to start.
+- Export with the store poisoned and with a projection that panics on replay: the archive is complete and `gridd import` verifies it.
+- A kind registered without a cancel target: `gridd` refuses to start.
 
 ## 5. Provenance stamps
 
@@ -299,11 +301,11 @@ Kani and the long proptest run join `nightly.yml`; failures open or update a `ni
 
 Each is one PR with its own tests. WP-1 (#45/#46) must merge first, since TRON builds on its registry and numbering.
 
-**K-1 `flynnos-tron`, the single writer (#62).** After WP-1; runs **∥ WP-2** (#47). Absorbs #42 (repin to S.A.W. #564; drop the per-writer `Batches` state now that `prepare` gets `earlier`). Split `ItemStore` into `ItemReader`/`ItemWriter` with `Stamp`; move `flynnos-mws` and `interim.rs` into TRON; `Principal` with roles and channels; plugin `OpSpec` caps; commit path of §2.5 with the rules hooks wired to an empty `RuleSet`; `flynnos-mcp` and `flynnosd` switched over; online `export` path stubbed to the existing archive writer; `tron::core::decide` factored out. *Accept:* the whole `flynnos-mcp` and moved conformance test suites pass unchanged; the `one_writer` test fails if a write call is added in `flynnos-mcp`; a plan by an agent of an owner-only op is `not_permitted`; an op on an unregistered kind is `not_supported`; idempotency survives a restart; `flynnos-mws` is gone.
+**K-1 `flynnos-tron`, the single writer (#62).** After WP-1; runs **∥ WP-2** (#47). Absorbs #42 (repin to S.A.W. #564; drop the per-writer `Batches` state now that `prepare` gets `earlier`). Split `ItemStore` into `ItemReader`/`ItemWriter` with `Stamp`; move `flynnos-mws` and `interim.rs` into TRON; `Principal` with roles and channels; plugin `OpSpec` caps; commit path of §2.5 with the rules hooks wired to an empty `RuleSet`; `flynnos-mcp` and `gridd` switched over; online `export` path stubbed to the existing archive writer; `tron::core::decide` factored out. *Accept:* the whole `flynnos-mcp` and moved conformance test suites pass unchanged; the `one_writer` test fails if a write call is added in `flynnos-mcp`; a plan by an agent of an owner-only op is `not_permitted`; an op on an unregistered kind is `not_supported`; idempotency survives a restart; `flynnos-mws` is gone.
 
 **K-2 rules layer (#63).** After K-1's types land (the `flynnos-rules` crate can start ∥ K-1 and wire in once K-1 merges). `Rule`, `Watch`, `Look`, evaluator with seeding and new-violations-only, primitives `Acyclic`/`AtMostOne`/`Unique`, fingerprint into the seal, `Shadow` mode, refusal rendering (§3.4), rules listed in `@rules` for the MCP. *Accept:* with a test pack holding TK-001, TK-002 and AS-001 over `TestSchema` kinds: closing an epic with an open child is refused `illegal_state` at the close step, and closing both in one plan passes; setting `waiting` and `waiting_on` in two ops of one plan passes, `waiting` alone is refused at `/ops/0/set/waiting_on`; the concurrent unlink case of §3.3 is refused under the lock, not as `conflict`; a pre-existing violation does not block a subject edit; the seal's `rules` equals the set's fingerprint; the proptest properties of §6 pass at 64 cases; an agent's plain `update` that sets a field only an owner-only op may set (the `update set answer` case of §2.4) is refused `not_permitted`, so caps on core ops stop being advisory.
 
-**K-3 USER RIGHTS and provenance stamps (#64).** After K-1; ∥ K-2 (rights tests use the `DenyAll` pack, so they need K-2's types: start on K-1, finish after K-2). Cancel and export per §4 with ballast; cancel targets at registration; `OwnerSession` and the `owner_session` record; ceilings per principal; per-field labels in the projection; the guard with `FieldSpec.guard`. *Accept:* the tests of §4.3; an agent update of an owner-set `due` is refused `not_permitted` with `legal_next ["ask"]`, an agent status change on the same ticket passes; an MCP request asking for `owner` is stamped `research` or lower; replay of the ledger gives the same per-field labels.
+**K-3 SENTRY and provenance stamps (#64).** After K-1; ∥ K-2 (rights tests use the `DenyAll` pack, so they need K-2's types: start on K-1, finish after K-2). Cancel and export per §4 with ballast; cancel targets at registration; `OwnerSession` and the `owner_session` record; ceilings per principal; per-field labels in the projection; the guard with `FieldSpec.guard`. *Accept:* the tests of §4.3; an agent update of an owner-set `due` is refused `not_permitted` with `legal_next ["ask"]`, an agent status change on the same ticket passes; an MCP request asking for `owner` is stamped `research` or lower; replay of the ledger gives the same per-field labels.
 
 **K-4 kernel proofs (#65).** After K-1 and K-2 (the K-3 rights harness after K-3). The Kani harnesses of §6 for DISC additions and `tron::core::decide`; the nightly proptest run; mutants on the new crates. *Accept:* the harnesses run in `nightly.yml` with pinned Kani and report into a `nightly` issue; each harness has a planted-bug branch run once (a skipped seal, a dropped version check, a rule allowed to pass a rights cancel) that Kani catches.
 
@@ -323,7 +325,7 @@ Wave C starts when WP-2 **and** K-1, K-2 are merged, so tickets and assets regis
 
 No external AI has been asked about these yet (each needs that round before the owner decides); where the pre-reset LASER review covered the same point, its position is given.
 
-1. **Only you hold the rights.** Cancel-that-always-works is yours (CLI now, the web view after sign-in); an agent's cancel is an ordinary close that rules can refuse. **Claude: yes.** It is what "USER RIGHTS" means, and it stops an agent from using cancel to get around a rule.
+1. **Only you hold the rights.** Cancel-that-always-works is yours (CLI now, the web view after sign-in); an agent's cancel is an ordinary close that rules can refuse. **Claude: yes.** It is what "SENTRY" means, and it stops an agent from using cancel to get around a rule.
 2. **Your cancel beats an agent's claim and needs no version.** It ends the agent's claim; the agent finds out on its next write. **Claude: yes.** Otherwise a stuck agent could block your cancel.
 3. **Canceling an epic leaves its open children alone** and lists them, rather than canceling them too. **Claude: yes.** A cancel that quietly changes twelve other tickets is a surprise; a "cancel children too" option can come later.
 4. **Add "add a comment" as a third right.** Comments only append and can't make data inconsistent. **Claude: yes.** The pre-reset rights list had "can always add a note" too.
