@@ -1004,3 +1004,53 @@ async fn bad_tokens_at_mcp_are_limited_per_source() {
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn others_on_a_shared_address_cannot_lock_the_owner_out() {
+    // Claude's requests all come from Anthropic's shared egress addresses:
+    // someone else's connector sending junk from there must not stop ours
+    let h = h();
+    let shared = [("cf-connecting-ip", "198.51.100.50")];
+    let t = h.connect("scope=flynnos%3Aread", "main").await;
+    let at = t["access_token"].as_str().unwrap();
+    let rt = t["refresh_token"].as_str().unwrap();
+    for i in 0..100 {
+        let _ = h
+            .mcp(&format!("fos_at_junk{i}"), None, json!({}), &shared)
+            .await;
+        let _ = h
+            .form(
+                "/token",
+                &format!(
+                    "grant_type=refresh_token&refresh_token=fos_rt_junk{i}&client_id={}",
+                    pct(CLAUDE)
+                ),
+                &shared,
+            )
+            .await;
+    }
+    // the junk is limited by now
+    let r = h.mcp("fos_at_more", None, json!({}), &shared).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    // a valid token from the same address still works on /mcp and /token
+    let r = h
+        .mcp(
+            at,
+            None,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            &shared,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let n = h
+        .form(
+            "/token",
+            &format!(
+                "grant_type=refresh_token&refresh_token={rt}&client_id={}",
+                pct(CLAUDE)
+            ),
+            &shared,
+        )
+        .await;
+    assert_eq!(n.status, StatusCode::OK, "{}", n.body);
+}
