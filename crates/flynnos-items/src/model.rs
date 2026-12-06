@@ -96,6 +96,10 @@ pub fn upcast_link_removed_v1(payload: &[u8]) -> Result<Vec<u8>, trail::TrailErr
     upcast_link(kinds::LINK_REMOVED, payload)
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Stream number spaces, so an item's version counts only its own events.
 pub const CLAIM_BASE: u64 = 1 << 60;
 pub const COMMENT_BASE: u64 = 2 << 60;
@@ -187,8 +191,15 @@ pub enum Event {
         claim: u64,
         expires_ms: i64,
     },
+    /// A claim given back. `owner` marks the owner ending someone else's
+    /// claim without its token (tickets spec §8.2.2): the generation of each
+    /// item it held moves on, and the record shows in each item's history.
     ClaimReleased {
         claim: u64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        owner: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     Commented {
         item: u64,
@@ -927,11 +938,31 @@ impl Projection for ItemsProjection {
                     v.bad.push(e.seq);
                 }
             }
-            Event::ClaimReleased { claim } => {
-                if let Some(c) = v.claims.get_mut(claim) {
-                    c.released = true;
-                } else {
+            Event::ClaimReleased { claim, owner, .. } => {
+                let Some(c) = v.claims.get_mut(claim) else {
                     v.bad.push(e.seq);
+                    return;
+                };
+                c.released = true;
+                if *owner {
+                    // the owner ended it: every item it still held moves to
+                    // a new generation, so the holder's next write with
+                    // this claim is stale_generation, and the release shows
+                    // in each item's history (without a version of its own)
+                    let held: Vec<(u64, u32)> = c.items.iter().map(|(i, g)| (*i, *g)).collect();
+                    for (item, g) in held {
+                        if v.item_gen.get(&item) == Some(&g) {
+                            v.item_gen.insert(item, g + 1);
+                        }
+                        if let Some(it) = v.items.get_mut(&item) {
+                            it.history.push(HistEntry {
+                                version: it.version,
+                                seq: e.seq,
+                                meta: m.clone(),
+                                ev: ev.clone(),
+                            });
+                        }
+                    }
                 }
             }
             Event::Commented { item, no, body } => {

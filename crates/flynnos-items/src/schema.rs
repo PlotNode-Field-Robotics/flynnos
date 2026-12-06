@@ -157,6 +157,20 @@ impl Warning {
     }
 }
 
+/// How questions to the owner work in a model (tickets spec §8.2.1). The
+/// field names are the spec's: a question has `status` and `answer`; a
+/// ticket waits on the owner with `waiting_on = "owner"`; a question
+/// `blocks` each ticket it was asked on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Questions {
+    /// The question kind (`question`).
+    pub kind: String,
+    /// Its status once asked (`asked`).
+    pub asked: String,
+    /// Its status once answered (`answered`).
+    pub answered: String,
+}
+
 /// The ticket model, as the generic layers see it.
 pub trait Schema: Send + Sync {
     /// A short name and version, e.g. `test/1`.
@@ -235,6 +249,31 @@ pub trait Schema: Send + Sync {
     fn map_status(&self, _from: &KindSpec, to: &KindSpec, status: &str) -> Option<String> {
         match &to.field("status")?.ty {
             FieldType::Enum(v) if v.iter().any(|x| x == status) => Some(status.to_owned()),
+            FieldType::Enum(v) => v.first().cloned(),
+            _ => None,
+        }
+    }
+    /// Questions to the owner (tickets spec §8.2, ops `ask` and `answer`):
+    /// the kind that is a question and its statuses. `None` (the default):
+    /// this model has no questions, and both ops are `not_supported`.
+    fn questions(&self) -> Option<Questions> {
+        None
+    }
+    /// The status a ticket of `kind` takes while it waits (the first status
+    /// of its waiting group); `None` when the kind cannot wait. Default: the
+    /// first `status` value that starts with `waiting`.
+    fn waiting_status(&self, kind: &KindSpec) -> Option<String> {
+        match &kind.field("status")?.ty {
+            FieldType::Enum(v) => v.iter().find(|s| s.starts_with("waiting")).cloned(),
+            _ => None,
+        }
+    }
+    /// The kind's first todo status: where a ticket goes back to when its
+    /// wait ends and history has no status from before it. Default: `todo`
+    /// when the kind has it, else its first status.
+    fn todo_status(&self, kind: &KindSpec) -> Option<String> {
+        match &kind.field("status")?.ty {
+            FieldType::Enum(v) if v.iter().any(|s| s == "todo") => Some("todo".into()),
             FieldType::Enum(v) => v.first().cloned(),
             _ => None,
         }

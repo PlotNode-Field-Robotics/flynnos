@@ -310,7 +310,7 @@ fn idempotent_replay_and_key_reuse() {
 }
 
 #[test]
-fn concurrent_agents_conflict_with_state_who_and_a_safe_replan() {
+fn concurrent_agents_on_other_fields_both_apply_and_on_the_same_field_conflict() {
     let t = t();
     let (a, b) = (who("claude-a"), who("claude-b"));
     t.apply_ops(
@@ -335,34 +335,17 @@ fn concurrent_agents_conflict_with_state_who_and_a_safe_replan() {
         json!({"plan_id": pa["plan_id"], "idempotency_key": "key-a-apply1"}),
         &a,
     );
-    let (sc, err, text) = t.call(
+    // different fields: B's stale plan is planned again on v:2 under the
+    // lock and applies; the result says so (F-021 #3)
+    let r = t.ok(
         "apply",
         json!({"plan_id": pb["plan_id"], "idempotency_key": "key-b-apply1"}),
         &b,
     );
-    assert!(err);
-    assert_eq!(sc["mws"]["outcome"], "not_applied");
-    assert_eq!(sc["mws"]["code"], "conflict");
-    let c = &sc["error"]["conflicts"][0];
-    assert_eq!(c["id"], "FT-1");
-    assert_eq!(c["changed_by"]["agent"], "claude-a");
-    assert_eq!(c["changed"], json!(["/fields/status"]));
     assert_eq!(
-        c["current_state"]["fields"]["status"], "doing",
-        "state is JSON, not prose"
-    );
-    assert_eq!(sc["mws"]["conflict"]["current_version"], "v:2");
-    assert_eq!(sc["mws"]["read_with"]["tool"], "get");
-    assert!(text.contains("nothing was written"));
-    // different fields: a ready re-plan with the new version, not a blind retry of the old body
-    let replan = &sc["error"]["replan"];
-    assert_eq!(replan["tool"], "plan");
-    assert_eq!(replan["arguments"]["ops"][0]["expected_version"], "v:2");
-    let p = t.ok("plan", replan["arguments"].clone(), &b);
-    t.ok(
-        "apply",
-        json!({"plan_id": p["plan_id"], "idempotency_key": "key-b-apply2"}),
-        &b,
+        r["data"]["replanned"],
+        json!([{"id": "FT-1", "from": "v:1", "to": "v:2", "others_changed": ["status"]}]),
+        "{r}"
     );
     let it = &t.ok("get", json!({"ids": ["FT-1"], "view": "full"}), &b)["items"][0];
     assert_eq!(
@@ -372,6 +355,17 @@ fn concurrent_agents_conflict_with_state_who_and_a_safe_replan() {
         ),
         (Some("doing"), Some(1)),
         "both writers' changes survive"
+    );
+    // a stale version at plan time is planned again too, and the preview says so
+    let p = t.ok(
+        "plan",
+        json!({"ops": [{"op":"update","id":"FT-1","expected_version":v1,"set":{"description":"e"}}]}),
+        &a,
+    );
+    assert_eq!(p["replanned"][0]["to"], "v:3", "{p}");
+    assert_eq!(
+        p["replanned"][0]["others_changed"],
+        json!(["priority", "status"])
     );
     // same field: no re-plan is offered
     let v = t.ok("get", json!({"ids": ["FT-1"]}), &a)["items"][0]["v"].clone();
@@ -390,11 +384,28 @@ fn concurrent_agents_conflict_with_state_who_and_a_safe_replan() {
         json!({"plan_id": pa["plan_id"], "idempotency_key": "key-a-apply3"}),
         &a,
     );
-    let (sc, _, _) = t.call(
+    let (sc, err, text) = t.call(
         "apply",
         json!({"plan_id": pb["plan_id"], "idempotency_key": "key-b-apply3"}),
         &b,
     );
+    assert!(err);
+    assert_eq!(sc["mws"]["outcome"], "not_applied");
+    assert_eq!(sc["mws"]["code"], "conflict");
+    let c = &sc["error"]["conflicts"][0];
+    assert_eq!(c["id"], "FT-1");
+    assert_eq!(c["changed_by"]["agent"], "claude-a");
+    assert_eq!(c["changed"], json!(["/fields/status"]));
+    // the field both changed, its value now and who wrote it
+    assert_eq!(c["overlap"][0]["field"], "status");
+    assert_eq!(c["overlap"][0]["value"], "done");
+    assert_eq!(c["overlap"][0]["by"]["agent"], "claude-a");
+    assert_eq!(
+        c["current_state"]["fields"]["status"], "done",
+        "state is JSON, not prose"
+    );
+    assert_eq!(sc["mws"]["read_with"]["tool"], "get");
+    assert!(text.contains("nothing was written"));
     assert!(sc["error"]["replan"].is_null());
     assert!(
         sc["error"]["replan_note"]
@@ -734,7 +745,7 @@ fn closed_error_codes_only() {
 }
 
 #[test]
-fn claim_replay_token_and_tokenless_release() {
+fn claim_replay_token_and_no_tokenless_release_over_mcp() {
     let t = t();
     let (a, b) = (who("a"), who("b"));
     t.apply_ops(
@@ -768,9 +779,18 @@ fn claim_replay_token_and_tokenless_release() {
         &b,
     );
     assert_eq!(sc["mws"]["code"], "not_permitted");
-    t.ok(
+    // without the token only the owner may release, and an MCP caller is
+    // never the owner: the holder is refused too (tickets spec §8.2.2)
+    let (sc, _, _) = t.call(
         "release",
         json!({"claim": "cl-1", "idempotency_key": "key-rel-nt-02"}),
+        &a,
+    );
+    assert_eq!(sc["mws"]["code"], "not_permitted");
+    // with the token it goes, with a reason kept in history
+    t.ok(
+        "release",
+        json!({"claim": "cl-1", "token": token, "reason": "done for now", "idempotency_key": "key-rel-nt-03"}),
         &a,
     );
     assert_eq!(
@@ -1037,7 +1057,7 @@ fn release_batch_releases_all_and_replays() {
     let (t, a) = seeded();
     let cl = claim_three(&t, &a);
     let args = json!({"claims": [
-        {"claim": cl[0].0, "token": cl[0].1}, {"claim": cl[1].0}, {"claim": cl[2].0, "token": cl[2].1}],
+        {"claim": cl[0].0, "token": cl[0].1}, {"claim": cl[1].0, "token": cl[1].1}, {"claim": cl[2].0, "token": cl[2].1}],
         "idempotency_key": "key-rbatch-003"});
     let r = t.ok("release", args.clone(), &a);
     assert_eq!(r["data"]["released"].as_array().unwrap().len(), 3);

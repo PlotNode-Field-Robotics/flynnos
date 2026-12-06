@@ -86,7 +86,15 @@ where
             );
         }
         if !f.conflicts.is_empty() {
-            return self.conflict_result(op, &f.message, &f.conflicts, &problems, ops, presented);
+            let mut r =
+                self.conflict_result(op, &f.message, &f.conflicts, &problems, ops, presented);
+            // what the plan would do now, when it differs from the preview
+            if let Some(fresh) = f.details.get("fresh_plan")
+                && let Some(sc) = r.structured_content.as_mut()
+            {
+                sc["fresh_plan"] = fresh.clone();
+            }
+            return r;
         }
         let mut extra = json!({"problems": problems});
         if !f.details.is_null() {
@@ -176,7 +184,7 @@ where
                     ids.push(id_str(self, v, c.id));
                     json!({
                         "id": id_str(self, v, c.id), "at": c.path, "expected_version": vtok(c.expected), "current_version": vtok(c.current),
-                        "changed_by": c.changed_by, "changed": c.changed, "wanted": c.wanted,
+                        "changed_by": c.changed_by, "changed": c.changed, "wanted": c.wanted, "overlap": c.overlap,
                         "current_state": it.map(|i| self.item_json(v, i, "full", &None, now)).unwrap_or(Value::Null)
                     })
                 })
@@ -545,10 +553,13 @@ where
             );
         };
         let key = Self::key_of(args);
-        match self
-            .tron
-            .release(&Self::principal(&actor), n, args["token"].as_str(), &key)
-        {
+        match self.tron.release(
+            &Self::principal(&actor),
+            n,
+            args["token"].as_str(),
+            args["reason"].as_str(),
+            &key,
+        ) {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(c)) => {
@@ -602,7 +613,12 @@ where
         }
         let key = Self::key_of(args);
         let ids: Vec<u64> = list.iter().map(|(c, _)| *c).collect();
-        match self.tron.release_many(&Self::principal(actor), &list, &key) {
+        match self.tron.release_many(
+            &Self::principal(actor),
+            &list,
+            args["reason"].as_str(),
+            &key,
+        ) {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(c)) => {
@@ -744,6 +760,7 @@ where
                     "plan_id": format!("pl-{n}"), "expires_in_s": out.ttl_ms / 1000, "digest": p.digest, "guarantee": "all_or_nothing",
                     "interim": "plan ids are held in memory and void at restart; replaced when the shared write engine lands",
                     "counts": counts, "preview": p.preview, "warnings": p.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(), "reads": reads,
+                    "replanned": p.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
                     "next_call": {"tool": "apply", "arguments": {"plan_id": format!("pl-{n}"), "idempotency_key": format!("k-pl{n}-{}", &p.digest[..8])}}
                 });
                 crate::result::read_ok(out)
@@ -856,7 +873,8 @@ where
                 }
                 write_done(
                     mws,
-                    json!({"created": created, "created_ids": ids_created, "touched": items, "ledger": Self::ledger(&c), "undo": null, "warnings": done.warnings}),
+                    json!({"created": created, "created_ids": ids_created, "touched": items, "ledger": Self::ledger(&c), "undo": null, "warnings": done.warnings,
+                        "replanned": c.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>()}),
                     &format!(
                         "Applied: {} operation(s), {} item(s) written{}.\nSend the call again only with the same idempotency_key {key:?}.",
                         done.ops,

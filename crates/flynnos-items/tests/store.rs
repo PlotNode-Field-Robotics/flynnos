@@ -1,6 +1,6 @@
 use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
 use flynnos_items::engine::{Committer, ItemsDomain, PlanSource};
-use flynnos_items::store::CounterRng;
+use flynnos_items::store::{CounterRng, ReleaseAs};
 use flynnos_items::{
     Actor, ItemStore, ItemWriter, ManualClock, Presented, Schema, Stamp, TestSchema,
 };
@@ -129,25 +129,47 @@ fn concurrent_agents_second_writer_gets_a_conflict_as_data() {
 }
 
 #[test]
-fn a_dependency_changing_invalidates_the_plan() {
+fn a_dependency_change_that_leaves_the_plan_alone_is_planned_over() {
     let (s, _) = mem();
     let a = actor("a");
     commit(&s, &a, &epic_ops());
     // plan a new child under FT-1 (reads FT-1 at v:1)
     let p = s.plan(&a, None, &json!([{"op":"create","kind":"task","parent":"FT-1","fields":{"title":"late","description":"d"}}])).unwrap();
     assert_eq!(p.reads.len(), 1);
-    // someone edits FT-1
+    // someone edits FT-1: the plan made again under the lock does the same
     let c = commit(
         &s,
         &a,
         &json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"priority":1}}]),
     );
     assert_eq!(c.touched[&1], 2);
+    let c = s
+        .commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
+        .unwrap();
+    assert_eq!(c.created.len(), 1);
+    assert_eq!(c.replanned.len(), 1);
+    let r = &c.replanned[0];
+    assert_eq!((r.id, r.from, r.to), (1, 1, 2));
+    assert_eq!(r.others_changed, vec!["priority".to_string()]);
+}
+
+#[test]
+fn a_dependency_change_that_changes_the_plan_refuses_it() {
+    let (s, _) = mem();
+    let a = actor("a");
+    commit(&s, &a, &epic_ops());
+    let p = s.plan(&a, None, &json!([{"op":"create","kind":"task","parent":"FT-1","fields":{"title":"late","description":"d"}}])).unwrap();
+    // the parent is voided: the plan cannot be made again
+    commit(
+        &s,
+        &a,
+        &json!([{"op":"void","id":"FT-1","expected_version":"v:1"}]),
+    );
     let f = s
         .commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
         .unwrap_err();
-    assert_eq!(f.code, "conflict");
-    assert!(f.conflicts[0].wanted.is_empty());
+    assert_eq!(f.code, "not_found");
+    s.read(|v, _| assert_eq!(v.items.len(), 4));
 }
 
 #[test]
@@ -215,8 +237,15 @@ fn claims_fence_writes_lease_expiry_and_generation() {
         .unwrap_err();
     assert_eq!(f.code, "stale_generation");
     // B releases; the item is free again
-    s.release(&b, &Stamp::AI_GUESS, g2.claim, Some(&g2.token), Value::Null)
-        .unwrap();
+    s.release(
+        &b,
+        &Stamp::AI_GUESS,
+        g2.claim,
+        Some(&g2.token),
+        &ReleaseAs::default(),
+        Value::Null,
+    )
+    .unwrap();
     let p = s.plan(&a, None, &upd(2)).unwrap();
     s.commit(&a, &Stamp::AI_GUESS, None, &p, Value::Null)
         .unwrap();

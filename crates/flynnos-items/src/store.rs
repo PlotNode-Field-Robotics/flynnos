@@ -25,7 +25,7 @@ use crate::canon::{hex, sha256_hex};
 use crate::model::{
     Actor, CLAIM_BASE, COMMENT_BASE, Event, ItemsProjection, Meta, Payload, View, kinds,
 };
-use crate::plan::{self, Conflict, Planned, Presented, Refused};
+use crate::plan::{self, Conflict, Planned, Presented, Refused, Replanned};
 use crate::rec::{WriteRec, events_for};
 use crate::schema::{Problem, Schema};
 use disc::{Ctx, Draft, LABEL_AI_GUESS, State, Store};
@@ -150,6 +150,16 @@ impl From<Refused> for Failure {
     }
 }
 
+/// Who releases a claim, as TRON decided it from the verified principal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReleaseAs {
+    /// The caller is the owner (a verified owner principal; never from the
+    /// request): may release any claim without its token.
+    pub owner: bool,
+    /// Why, recorded with the release and shown in history.
+    pub reason: Option<String>,
+}
+
 /// What a committed batch returns.
 #[derive(Clone, Debug)]
 pub struct Committed {
@@ -171,6 +181,9 @@ pub struct Committed {
     /// chain hash of the seal, hex
     pub head: String,
     pub t: i64,
+    /// stale ops planned again on the current version, at plan time or
+    /// under the writer lock (tickets spec §2, F-021 #3)
+    pub replanned: Vec<Replanned>,
 }
 
 #[derive(Clone, Debug)]
@@ -396,7 +409,19 @@ where
         presented: Option<&Presented>,
         ops: &Value,
     ) -> Result<Planned, Refused> {
-        self.s.plan(actor, presented, ops)
+        self.s.plan(actor, false, presented, ops)
+    }
+
+    /// [`ItemReader::plan`] for a caller TRON verified as the owner
+    /// (`owner`), or not; the planner refuses owner-only ops otherwise.
+    pub fn plan_as(
+        &self,
+        actor: &Actor,
+        owner: bool,
+        presented: Option<&Presented>,
+        ops: &Value,
+    ) -> Result<Planned, Refused> {
+        self.s.plan(actor, owner, presented, ops)
     }
 
     /// Whether `other` reads the same store as this reader.
@@ -512,15 +537,18 @@ where
         self.s.renew(actor, stamp, claim, token, ttl_ms, journal)
     }
 
+    /// Give a claim back. Without a token only the owner may (`how.owner`,
+    /// which only TRON sets, from a verified principal).
     pub fn release(
         &self,
         actor: &Actor,
         stamp: &Stamp,
         claim: u64,
         token: Option<&str>,
+        how: &ReleaseAs,
         journal: Value,
     ) -> Result<Committed, Failure> {
-        self.s.release(actor, stamp, claim, token, journal)
+        self.s.release(actor, stamp, claim, token, how, journal)
     }
 
     /// Release many claims in one ledger batch: all or nothing.
@@ -529,9 +557,10 @@ where
         actor: &Actor,
         stamp: &Stamp,
         claims: &[(u64, Option<String>)],
+        how: &ReleaseAs,
         journal: Value,
     ) -> Result<Committed, Failure> {
-        self.s.release_many(actor, stamp, claims, journal)
+        self.s.release_many(actor, stamp, claims, how, journal)
     }
 
     /// Append a journal-only record with no item writes.
@@ -700,6 +729,7 @@ where
     pub fn plan(
         &self,
         actor: &Actor,
+        owner: bool,
         presented: Option<&Presented>,
         ops: &Value,
     ) -> Result<Planned, Refused> {
@@ -720,11 +750,12 @@ where
             None => plan::parse_ops_in(&*self.schema, &g.view, self.clock.now_ms(), ops)
                 .map_err(refused)?,
         };
-        plan::plan_parsed(
+        plan::plan_parsed_as(
             &*self.schema,
             &g.view,
             self.clock.now_ms(),
             actor,
+            owner,
             presented,
             parsed,
         )
@@ -749,55 +780,116 @@ where
         // a `where` picks its items when planned; if the live state would
         // pick others now, the plan is stale
         plan::recheck_bound(&g.view, now, &planned.ops)?;
-        let live = plan::plan_parsed(
+        let live = plan::plan_parsed_as(
             &*self.schema,
             &g.view,
             now,
             actor,
+            planned.owner,
             presented,
             planned.ops.clone(),
         )?;
-        if live.reads != planned.reads {
-            let mut conflicts = Vec::new();
-            for (id, v0) in &planned.reads {
-                let cur = live
-                    .reads
-                    .get(id)
-                    .copied()
-                    .or_else(|| g.view.items.get(id).map(|i| i.version))
-                    .unwrap_or(0);
-                if cur != *v0 {
-                    conflicts.push(drift_conflict(&g.view, *id, *v0, cur));
-                }
-            }
-            if conflicts.is_empty() {
-                // the read sets differ but no item moved: that is our bug, not
-                // the caller's conflict
-                return Err(Failure::new(
-                    "internal_error",
-                    "the plan and the live check disagree about what was read, but no item changed; nothing was written",
-                ));
-            }
-            let problems: Vec<Problem> = conflicts
-                .iter()
-                .map(|c| {
-                    Problem::new(
-                        c.path.clone(),
-                        "conflict",
-                        format!("{} changed since the plan read it (v:{} then, v:{} now); nothing was written", plan::fmt_id(&*self.schema, &g.view, c.id), c.expected, c.current),
-                    )
+        // The same per-field rule as at plan time (tickets spec §2): the
+        // live plan above already re-planned every stale op whose fields
+        // nobody touched, and refused a real overlap. What is left to check
+        // is that what moved since the plan changes nothing the caller was
+        // shown: if the live plan's effects (the knock-ons included) differ
+        // from the previewed ones, nothing is written and the fresh plan
+        // comes back, so nobody applies a preview they did not see.
+        let mut replanned = live.replanned.clone();
+        {
+            let moved: Vec<(u64, u32, u32)> = planned
+                .reads
+                .keys()
+                .chain(live.reads.keys())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|id| {
+                    let (a, b) = (planned.reads.get(id), live.reads.get(id));
+                    (a != b).then(|| {
+                        let cur = b
+                            .copied()
+                            .or_else(|| g.view.items.get(id).map(|i| i.version))
+                            .unwrap_or(0);
+                        (*id, a.copied().unwrap_or(0), cur)
+                    })
                 })
                 .collect();
-            return Err(Failure {
-                code: "conflict",
-                message: format!(
-                    "{} item(s) changed since the plan was made; nothing was written",
-                    conflicts.len()
-                ),
-                problems,
-                conflicts,
-                ..Default::default()
-            });
+            if live.effects != planned.effects {
+                let conflicts: Vec<Conflict> = moved
+                    .iter()
+                    .map(|(id, v0, cur)| drift_conflict(&g.view, *id, *v0, *cur))
+                    .collect();
+                let problems: Vec<Problem> = conflicts
+                    .iter()
+                    .map(|c| {
+                        Problem::new(
+                            c.path.clone(),
+                            "conflict",
+                            if c.expected == 0 {
+                                format!("{} was not read by the plan, but the plan made again now depends on it (v:{} now) and would do something else than the preview showed; nothing was written", plan::fmt_id(&*self.schema, &g.view, c.id), c.current)
+                            } else {
+                                format!("{} changed since the plan read it (v:{} then, v:{} now), and the plan made again now would do something else than the preview showed; nothing was written", plan::fmt_id(&*self.schema, &g.view, c.id), c.expected, c.current)
+                            },
+                        )
+                        .fix("look at fresh_plan (what it would do now) and plan again")
+                    })
+                    .collect();
+                let mut problems = problems;
+                if problems.is_empty() {
+                    // nothing the plan read moved, but something it looked
+                    // at (another question, a blocker) did
+                    problems.push(
+                        Problem::new(
+                            "",
+                            "conflict",
+                            "the plan made again now would do something else than the preview showed; nothing was written",
+                        )
+                        .fix("look at fresh_plan (what it would do now) and plan again"),
+                    );
+                }
+                return Err(Failure {
+                    code: "conflict",
+                    message: "the state changed since the plan was made and the plan would now do something else; nothing was written".to_owned(),
+                    problems,
+                    conflicts,
+                    details: serde_json::json!({"fresh_plan": {
+                        "preview": live.preview,
+                        "replanned": live.replanned.iter().map(Replanned::to_json).collect::<Vec<_>>(),
+                        "warnings": live.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(),
+                    }}),
+                    ..Default::default()
+                });
+            }
+            // the same effects: what moved is only re-planned over
+            for (id, v0, cur) in moved {
+                if v0 == 0 || replanned.iter().any(|r| r.id == id) {
+                    continue;
+                }
+                let others: Vec<String> = g
+                    .view
+                    .items
+                    .get(&id)
+                    .map(|it| {
+                        let mut ch: Vec<String> = it
+                            .history
+                            .iter()
+                            .filter(|h| h.version > v0 && plan::is_change(h))
+                            .flat_map(|h| plan::changes_of(&h.ev))
+                            .map(|c| plan::field_name(&c))
+                            .collect();
+                        ch.sort();
+                        ch.dedup();
+                        ch
+                    })
+                    .unwrap_or_default();
+                replanned.push(Replanned {
+                    id,
+                    from: v0,
+                    to: cur,
+                    others_changed: others,
+                });
+            }
         }
         let crate::rec::Resolved {
             recs,
@@ -811,6 +903,7 @@ where
         let mut c = self.write(&mut g, actor, stamp, now, evs, journal)?;
         c.created = created;
         c.handles = handles;
+        c.replanned = replanned;
         Ok(c)
     }
 
@@ -1125,33 +1218,37 @@ where
         Ok((expires, committed))
     }
 
-    /// Is `actor` allowed to release `claim` (with `token` if it has one)?
+    /// Is the caller allowed to release `claim`? With the token anyone
+    /// holding it may; without it only the owner (tickets spec §8.2.2:
+    /// owner beats claims). A non-owner without the token is refused
+    /// `not_permitted`, the holder included: its identity is self-asserted.
     fn release_check(
         &self,
         g: &Inner<S>,
-        actor: &Actor,
         claim: u64,
         token: Option<&str>,
+        how: &ReleaseAs,
     ) -> Result<(), Failure> {
         let c = match token {
-            Some(t) => self.own_claim(g, claim, t)?,
-            // No token (it was lost, e.g. at a restart): the holder may still
-            // give its own lease back. Identity is self-asserted until there
-            // is per-agent auth, so this is as strong as the token is not.
-            None => {
-                let c = g.view.claims.get(&claim).ok_or_else(|| {
-                    Failure::new(
+            Some(t) if !how.owner => self.own_claim(g, claim, t)?,
+            // the owner needs no token; one sent along is not checked
+            _ if how.owner => g.view.claims.get(&claim).ok_or_else(|| {
+                Failure::new(
+                    "claim_not_found",
+                    format!("claim cl-{claim} does not exist"),
+                )
+            })?,
+            _ => {
+                if !g.view.claims.contains_key(&claim) {
+                    return Err(Failure::new(
                         "claim_not_found",
                         format!("claim cl-{claim} does not exist"),
-                    )
-                })?;
-                if c.holder.agent != actor.agent {
-                    return Err(Failure::new(
-                        "not_permitted",
-                        "without the token only the agent that took the claim may release it",
                     ));
                 }
-                c
+                return Err(Failure::new(
+                    "not_permitted",
+                    "a claim is released with its token; only the owner may release one without it",
+                ));
             }
         };
         if c.released {
@@ -1163,18 +1260,29 @@ where
         Ok(())
     }
 
+    /// The ledger record of a release: an owner release is marked, so the
+    /// generation moves on and each item's history shows it.
+    fn release_event(claim: u64, how: &ReleaseAs) -> Event {
+        Event::ClaimReleased {
+            claim,
+            owner: how.owner,
+            reason: how.reason.clone(),
+        }
+    }
+
     pub fn release(
         &self,
         actor: &Actor,
         stamp: &Stamp,
         claim: u64,
         token: Option<&str>,
+        how: &ReleaseAs,
         journal: Value,
     ) -> Result<Committed, Failure> {
         let mut g = self.lock();
         let now = self.clock.now_ms();
-        self.release_check(&g, actor, claim, token)?;
-        let ev = Event::ClaimReleased { claim };
+        self.release_check(&g, claim, token, how)?;
+        let ev = Self::release_event(claim, how);
         self.write_streams(
             &mut g,
             actor,
@@ -1192,6 +1300,7 @@ where
         actor: &Actor,
         stamp: &Stamp,
         claims: &[(u64, Option<String>)],
+        how: &ReleaseAs,
         journal: Value,
     ) -> Result<Committed, Failure> {
         let mut g = self.lock();
@@ -1210,7 +1319,7 @@ where
                     "invalid_argument",
                     format!("cl-{claim} appears twice in this call"),
                 ));
-            } else if let Err(f) = self.release_check(&g, actor, *claim, token.as_deref()) {
+            } else if let Err(f) = self.release_check(&g, *claim, token.as_deref(), how) {
                 problems.push(Problem::new(format!("/claims/{i}"), f.code, f.message));
             }
         }
@@ -1219,7 +1328,7 @@ where
         }
         let evs = claims
             .iter()
-            .map(|(c, _)| (CLAIM_BASE + c, Event::ClaimReleased { claim: *c }))
+            .map(|(c, _)| (CLAIM_BASE + c, Self::release_event(*c, how)))
             .collect();
         self.write_streams(&mut g, actor, stamp, now, evs, journal)
     }
@@ -1407,7 +1516,14 @@ where
             who,
             stamp,
             now_ms,
-            vec![(CLAIM_BASE + claim, Event::ClaimReleased { claim })],
+            vec![(
+                CLAIM_BASE + claim,
+                Event::ClaimReleased {
+                    claim,
+                    owner: false,
+                    reason: None,
+                },
+            )],
             serde_json::json!({"mws": "hold.release", "claim": claim}),
         )
         .map_err(HoldErr::Failed)?;
@@ -1597,6 +1713,7 @@ where
             count,
             head,
             t: now,
+            replanned: vec![],
         })
     }
 }
@@ -1614,9 +1731,13 @@ fn entry_of(r: &disc::Record) -> Entry {
 fn drift_conflict(view: &View, id: u64, expected: u32, current: u32) -> Conflict {
     let (changed_by, changed) = match view.items.get(&id) {
         Some(it) => {
-            let newer: Vec<_> = it.history.iter().filter(|h| h.version > expected).collect();
+            let newer: Vec<_> = it
+                .history
+                .iter()
+                .filter(|h| h.version > expected && plan::is_change(h))
+                .collect();
             let last = newer.last().map(|h| &h.meta).unwrap_or(&it.updated);
-            let mut ch: Vec<String> = newer.iter().flat_map(|h| h.ev.changed()).collect();
+            let mut ch: Vec<String> = newer.iter().flat_map(|h| plan::changes_of(&h.ev)).collect();
             ch.sort();
             ch.dedup();
             (
@@ -1634,6 +1755,7 @@ fn drift_conflict(view: &View, id: u64, expected: u32, current: u32) -> Conflict
         changed_by,
         changed,
         wanted: vec![],
+        overlap: vec![],
     }
 }
 

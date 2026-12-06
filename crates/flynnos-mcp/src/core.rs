@@ -539,6 +539,25 @@ where
                 o["to"] = to.map(|p| json!(id_str(self, v, p))).unwrap_or(Value::Null);
             }
             Closed { resolution } => o["resolution"] = json!(resolution),
+            ClaimReleased {
+                claim,
+                owner,
+                reason,
+            } => {
+                // the owner ended someone's claim (tickets spec §8.2.2)
+                o["claim"] = json!(format!("cl-{claim}"));
+                o["by"] = json!(if *owner {
+                    "owner"
+                } else {
+                    h.meta.agent.as_str()
+                });
+                if let Some(c) = v.claims.get(claim) {
+                    o["holder"] = json!({"agent": c.holder.agent, "session": c.holder.session});
+                }
+                if let Some(r) = reason {
+                    o["reason"] = json!(r);
+                }
+            }
             LinkAdded { link } | LinkRemoved { link } => {
                 o["link"] = json!({"type": link.ty, "to": link.to});
                 if let Some(r) = v
