@@ -14,18 +14,30 @@ This note is the written part. The parts that need no hash are checked by Kani
 ## Lemmas (machine checked, no hash)
 
 - L1 `record_decode_is_canonical`: if `Record::decode` accepts bytes, then
-  `Record::encode` of the result gives back exactly the bytes used. So the
-  exported bytes of a ledger that decodes are its canonical bytes, and two
-  different decoded ledgers have different bytes.
+  `Record::encode` of the result gives back exactly the bytes used,
+  `encode(decode(b)) = b`. Useful direction: two byte strings that both decode
+  and differ give different records (else both would re-encode to the same
+  bytes). Lifted by hand to `decode_all`, which is a loop of `Record::decode`
+  on the rest of the input and refuses trailing junk: a ledger that decodes is
+  the concatenation of its records' canonical bytes, so two different byte
+  strings that both decode give different record lists. L1 is bounded: the
+  harness uses a 139-byte buffer (a header, with or without basis, and a short
+  payload), and the general case is the same code on longer input.
 - L2 `different_headers_encode_differently`: two headers that both encode and
   are not equal give different bytes. So the encoding of a header is a faithful
   name for it. (Also `header_roundtrip`: encode then decode returns the header.)
 - L3 `step_checks_sound` (with `step_refuses_seq`, `_prev`, `_phash`): when one
   replay step passes, the record's `seq` is its index, its `prev` is the chain
   hash of the record before (zeros for the first), its `phash` is the hash of
-  its own payload, and `plen` is the payload length. `replay` calls this very
-  function for every record, so a ledger that verifies satisfies L3 at every
-  index.
+  its own payload, and `plen` is the payload length. What Kani proves is about
+  `step_checks` and the values handed to it.
+
+Not machine checked (by code inspection of `crates/disc/src/state.rs`): that
+`replay` calls `step_checks` for every record; that the `prev` it passes is the
+chain hash of the previous record (`State::push` stores it as the head hash,
+and `prev_hash()` returns that, zeros when empty); and that the `payload_hash`
+it passes is the hash of this record's own payload. The argument below leans on
+these three facts.
 
 ## Argument
 

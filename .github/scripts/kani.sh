@@ -65,7 +65,9 @@ ok=1
 [ -z "$badstat" ] || ok=0
 [ "${nsat:-0}" -ge 1 ] || ok=0
 grep -qE 'Complete - 1 successfully verified harness(es)?, 0 failures, 1 total' "$log" || ok=0
-if [ -e "$oomflag" ]; then
+# Only a run that did not exit cleanly can be an OOM stop: a harness that finished
+# with exit 0 is judged on its log, even if the guard fired just as it ended.
+if [ -e "$oomflag" ] && [ "$rc" -ne 0 ]; then
   echo "| $h | out of memory (known limit: stopped by the memory guard below ${min_mb} MB free) | $((e - s)) |"
   exit 3
 fi

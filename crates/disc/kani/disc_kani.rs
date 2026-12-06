@@ -57,8 +57,8 @@
 #[cfg(kani)]
 mod proofs {
     use disc::{
-        append, step_checks, Ctx, Digest, Draft, FormatError, Header, Record, Seal, State,
-        VerifyKind, BASE_LEN, BASIS_LEN, FLAG_CLAMPED, SEAL_LEN,
+        step_checks, Ctx, Digest, Draft, FormatError, Header, Record, Seal, VerifyKind, BASE_LEN,
+        BASIS_LEN, FLAG_CLAMPED, SEAL_LEN,
     };
 
     /// A digest that changes whenever any one byte of the input changes. Each
@@ -387,7 +387,8 @@ mod proofs {
     // sealed payload hashes in `BTreeMap` / `BTreeSet`. They sit in a module
     // that is compiled only with `--cfg kani_state`, and carry the proof
     // attribute only behind `cfg_attr`, so the workflow's plain-attribute
-    // search does not find them. None of them is run. Reason (GitHub runs, Kani
+    // search does not find them. None of them is run, and nothing builds them
+    // either (no CI step compiles this module: it needs the Kani compiler). Reason (GitHub runs, Kani
     // 0.68.0, 2026-12-05): with the 32-byte `memcmp` floor on the unwind bound
     // (33), a single `append` from the empty ledger with a concrete draft
     // already runs past 25 minutes in symbolic execution, because Kani unrolls
