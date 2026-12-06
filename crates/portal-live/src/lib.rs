@@ -25,6 +25,7 @@ pub mod logs;
 pub mod state;
 pub mod system;
 pub mod text;
+pub mod terminal;
 pub mod tickets;
 pub mod worker;
 

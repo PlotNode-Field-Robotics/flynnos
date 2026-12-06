@@ -95,3 +95,25 @@ filtered on the server: a local caller (the ssh forced command is stdio) sees
 every other agent's events but not its own, so PORTAL's polling does not fill
 the 150-event window; a remote caller sees only its own agent's events. The
 hub in the Claude panel is named after the agent that made the latest turn.
+
+## The pop-up terminal (⌘`)
+
+A real shell on ARCADE inside PORTAL (M-7). It is **not** the `portal` link
+above: it logs in as **you**, through your normal ssh setup.
+
+```toml
+[portal.terminal]
+host = "arcade"        # a Host from ~/.ssh/config (or user@host)
+```
+
+- PORTAL runs `ssh -tt <host> 'stty cols C rows R; exec "$SHELL" -l'`. The
+  host is passed to `ssh` untouched, so your `~/.ssh/config` (user, key, jump
+  host) and your agent decide everything; PORTAL stores no key or password.
+- Keys need to work without a prompt (agent or an unencrypted key): PORTAL has
+  no tty for ssh to ask on.
+- While the session lives it owns the keyboard (esc, `space`, `l` and the rest
+  go to the shell). ⌘` hides it and ends the session; ⌘Q still quits PORTAL.
+- Without `[portal.terminal]` the pop-up says how to set it up.
+- Not done yet: resizing a running session, scrollback, copy and paste,
+  Home/End/PageUp/Delete/function keys (the core key set has none), true
+  colour (the 16 ANSI colours fold onto the theme's roles), tabs and tiling.

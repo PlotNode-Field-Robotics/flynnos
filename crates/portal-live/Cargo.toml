@@ -14,6 +14,8 @@ lightcycle = { path = "../lightcycle" }
 # MCP is JSON-RPC lines on stdio; the same serde_json the core crates use.
 serde_json = "1"
 # Reads the connector entry of flynnos.toml (F-017). Parse only, no derive.
+# The pop-up terminal: a VT100/xterm screen model fed by the ssh session's output.
+vt100 = "0.18"
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
 [[bin]]

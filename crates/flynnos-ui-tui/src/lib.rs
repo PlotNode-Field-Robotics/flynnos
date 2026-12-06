@@ -686,23 +686,65 @@ fn render_overlay(o: &OverlayVm, theme: &Theme, buf: &mut Buffer) {
                 );
             }
         }
-        OverlayVm::Terminal { message } => {
-            let h = (area.height * 2 / 5).max(5).min(area.height);
-            let r = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), h);
-            let inner = popup(r, "TERMINAL · ARCADE", theme, buf);
-            if inner.height > 0 {
+        OverlayVm::Terminal { message, screen } => {
+            let r = to_rect(flynnos_ui_core::terminal_rect(area.width, area.height));
+            let title = match screen {
+                Some(t) => format!("TERMINAL · {}", t.title),
+                None => "TERMINAL · ARCADE".to_string(),
+            };
+            let inner = popup(r, &title, theme, buf);
+            let Some(t) = screen else {
+                if inner.height > 0 {
+                    put(
+                        buf,
+                        inner.x,
+                        inner.y,
+                        inner.right(),
+                        &[
+                            Span::new("$ ", Role::Accent),
+                            Span::new(message.clone(), Role::TextDim),
+                        ],
+                        theme,
+                        Role::Pane,
+                    );
+                }
+                return;
+            };
+            // The border's right-hand note and the hint to close.
+            let note = format!(" {} · ⌘` hide ", t.status);
+            let w = note.chars().count() as u16;
+            if r.width > w + 4 {
                 put(
                     buf,
-                    inner.x,
-                    inner.y,
-                    inner.right(),
-                    &[
-                        Span::new("$ ", Role::Accent),
-                        Span::new(message.clone(), Role::TextDim),
-                    ],
+                    r.right() - w - 2,
+                    r.y,
+                    r.right() - 1,
+                    &[Span::new(note, Role::TextDim)],
                     theme,
                     Role::Pane,
                 );
+            }
+            for (i, line) in t.lines.iter().take(usize::from(inner.height)).enumerate() {
+                put(
+                    buf,
+                    inner.x,
+                    inner.y + i as u16,
+                    inner.right(),
+                    line,
+                    theme,
+                    Role::Pane,
+                );
+            }
+            if let (true, Some((cx, cy))) = (t.live, t.cursor)
+                && cx < inner.width
+                && cy < inner.height
+            {
+                let (x, y) = (inner.x + cx, inner.y + cy);
+                let cell = &mut buf[(x, y)];
+                if cell.symbol().is_empty() {
+                    cell.set_symbol(" ");
+                }
+                cell.set_style(style(theme, Role::Bg, Role::Accent));
             }
         }
     }

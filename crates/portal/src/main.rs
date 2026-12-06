@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 
 use flynnos_ui_core::theme::apca_lc;
 use flynnos_ui_core::{BootCheck, CheckState, Effect, Event, KeySeq, Model, Role, ScreenVm, Theme};
+use portal_live::config::TerminalConfig;
+use portal_live::terminal::{self, Session};
 use portal_live::{Live, LiveConfig, UiEvent};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
@@ -179,6 +181,11 @@ struct App {
     model: Model,
     live: Live,
     live_gen: u64,
+    /// `[portal.terminal]`: where the pop-up terminal goes.
+    terminal: Option<TerminalConfig>,
+    /// The running pop-up terminal session, if open.
+    term: Option<Session>,
+    term_ver: u64,
     theme: Theme,
     glyphs: Glyphs,
     gpu: Option<Gpu>,
@@ -192,9 +199,13 @@ struct App {
 impl App {
     fn new(cfg: LiveConfig) -> App {
         let mut model = Model::new();
+        let terminal = cfg.terminal.clone();
         let live = go_live(&mut model, cfg);
         App {
             model,
+            terminal,
+            term: None,
+            term_ver: 0,
             live_gen: live.generation(),
             live,
             theme: Theme::field_kit(),
@@ -302,12 +313,44 @@ impl App {
         for effect in self.model.update(event) {
             match effect {
                 Effect::Quit => event_loop.exit(),
+                Effect::TerminalOpen => {
+                    self.term = start_terminal(&mut self.model, &self.terminal);
+                    self.term_ver = self.term.as_ref().map_or(0, Session::version);
+                }
+                Effect::TerminalClose => {
+                    self.term = None;
+                    self.model.update(Event::Terminal(None));
+                }
+                Effect::TerminalKey(k) => {
+                    if let Some(t) = self.term.as_mut() {
+                        t.send_key(k);
+                    }
+                }
             }
         }
         if let Some(gpu) = &self.gpu {
             gpu.window.request_redraw();
         }
     }
+}
+
+/// ⌘`: starts an ssh session as the owner, sized to the pop-up, and gives
+/// the model its first screen (or why there is none).
+fn start_terminal(model: &mut Model, cfg: &Option<TerminalConfig>) -> Option<Session> {
+    let vm = model.view();
+    let (cols, rows) = flynnos_ui_core::terminal_grid(vm.cols, vm.rows);
+    let (screen, session) = match cfg {
+        None => (terminal::not_configured(), None),
+        Some(t) => {
+            let spec = terminal::command(&t.host, cols, rows);
+            match Session::start(&spec, &t.host, "ssh", cols, rows) {
+                Ok(s) => (s.screen(), Some(s)),
+                Err(e) => (terminal::failed(&e), None),
+            }
+        }
+    };
+    model.update(Event::Terminal(Some(screen)));
+    session
 }
 
 impl ApplicationHandler for App {
@@ -358,6 +401,15 @@ impl ApplicationHandler for App {
                 gpu.window.request_redraw();
             }
         }
+        if let Some(t) = &self.term
+            && t.version() != self.term_ver
+        {
+            self.term_ver = t.version();
+            self.model.update(Event::Terminal(Some(t.screen())));
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
         let elapsed = self.started.elapsed().as_millis() as u64;
         let was_main = self.model.on_main();
         self.model.update(Event::Tick {
@@ -375,8 +427,10 @@ impl ApplicationHandler for App {
         {
             gpu.window.request_redraw();
         }
+        // Typing into the terminal must feel immediate: poll fast while it runs.
+        let wait = if self.term.is_some() { 16 } else { 250 };
         event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(250),
+            Instant::now() + Duration::from_millis(wait),
         ));
     }
 }
@@ -418,7 +472,9 @@ fn screenshot(args: &[String]) -> Result<(), String> {
     let theme = Theme::field_kit();
     let mut glyphs = Glyphs::new(28.0);
     let mut model = Model::new();
-    let live = go_live(&mut model, load_live_config(args));
+    let cfg = load_live_config(args);
+    let terminal_cfg = cfg.terminal.clone();
+    let live = go_live(&mut model, cfg);
     let backend = adapter.get_info().backend.to_string();
     boot_checks(&mut model, &theme, &glyphs, &backend);
     model.update(Event::Clock("14:22 MST".into()));
@@ -447,8 +503,24 @@ fn screenshot(args: &[String]) -> Result<(), String> {
     }
     if let Some(seq) = get("--keys") {
         let seq = KeySeq::parse(&seq).map_err(|e| e.to_string())?;
+        let mut session = None;
         for k in seq.keys() {
-            model.update(Event::Key(*k));
+            for e in model.update(Event::Key(*k)) {
+                match e {
+                    Effect::TerminalOpen => session = start_terminal(&mut model, &terminal_cfg),
+                    Effect::TerminalKey(k) => {
+                        if let Some(s) = session.as_mut() {
+                            s.send_key(k);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(s) = &session {
+            // let the shell answer, then show what it drew
+            std::thread::sleep(Duration::from_secs(3));
+            model.update(Event::Terminal(Some(s.screen())));
         }
     }
 
