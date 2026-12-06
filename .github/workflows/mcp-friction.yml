@@ -79,7 +79,7 @@ jobs:
       - name: Install the pinned Claude Code
         run: |
           mkdir -p "$RUNNER_TEMP/cc"
-          cp tools/mcp-friction/package.json tools/mcp-friction/package-lock.json "$RUNNER_TEMP/cc/"
+          cp .github/mcp-friction/package.json .github/mcp-friction/package-lock.json "$RUNNER_TEMP/cc/"
           (cd "$RUNNER_TEMP/cc" && npm ci --ignore-scripts --no-audit --no-fund)
           v=$("$RUNNER_TEMP/cc/node_modules/.bin/claude" --version)
           echo "$v"
