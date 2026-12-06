@@ -1127,7 +1127,7 @@ fn labels_make_separate_grants_and_same_label_replaces() {
     assert_eq!(work.replaced, None);
     assert_eq!(
         e.check_access(&st, &work.access_token, 12).unwrap().agent,
-        "remote-claude-work"
+        "remote-claude.work"
     );
     assert!(e.check_access(&st, &main.access_token, 12).is_some());
     let url = get_code(

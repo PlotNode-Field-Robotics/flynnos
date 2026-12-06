@@ -224,11 +224,11 @@ fn pending_and_local_approve_then_list_and_revoke() {
         })
         .unwrap();
     let st = dir(&c).read().unwrap();
-    assert_eq!(st.grants[0].agent, "remote-claude-work");
+    assert_eq!(st.grants[0].agent, "remote-claude.work");
     assert_eq!(st.grants[0].approved_by, "local");
     let (_, out) = run(&c, Grants::List, "", 7000);
     assert!(
-        out.contains("remote-claude-work") && out.contains("live"),
+        out.contains("remote-claude.work") && out.contains("live"),
         "{out}"
     );
     assert!(!out.contains(&tok.access_token) && !out.contains(&tok.refresh_token));
