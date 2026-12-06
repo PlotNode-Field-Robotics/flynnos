@@ -2,6 +2,7 @@
 //! registry) and routes them to the state.
 
 use super::backend::TicketsBackend;
+use super::capture::{OV_CAPTURE, OV_QUESTION};
 use super::state::{
     Modal, OV_CHOOSE, OV_CLOSE, OV_COMMENT, OV_EDIT, OV_FIELDS, OV_FILTER, OV_NEW, OV_PICK,
     OV_PREVIEW, OV_REASON, State,
@@ -95,6 +96,10 @@ impl Lens for TicketsLens {
                 .footer("move card"),
             panel("tickets.move.next", "Move the card one lane right").key(">"),
             panel("tickets.window", "Done lane window: today, 7 days, 30 days").key("W"),
+            Action::new("tickets.capture", "Quick capture: one line = one idea")
+                .key("i")
+                .footer("capture"),
+            panel("tickets.answer", "Answer the question (owner only)").key("A"),
             panel("tickets.new", "New ticket (kind first)")
                 .key("n")
                 .footer("new"),
@@ -172,6 +177,28 @@ impl Lens for TicketsLens {
                 .key("up"),
             overlay("tickets.choose.go", "Choose this", OV_CHOOSE).key("enter"),
             overlay("tickets.reason.send", "Send", OV_REASON).key("enter"),
+            overlay("tickets.question.pick1", "Pick choice 1", OV_QUESTION).key("1"),
+            overlay("tickets.question.pick2", "Pick choice 2", OV_QUESTION).key("2"),
+            overlay("tickets.question.pick3", "Pick choice 3", OV_QUESTION).key("3"),
+            overlay("tickets.question.pick4", "Pick choice 4", OV_QUESTION).key("4"),
+            overlay("tickets.question.pick5", "Pick choice 5", OV_QUESTION).key("5"),
+            overlay("tickets.question.pick6", "Pick choice 6", OV_QUESTION).key("6"),
+            overlay("tickets.question.pick7", "Pick choice 7", OV_QUESTION).key("7"),
+            overlay("tickets.question.pick8", "Pick choice 8", OV_QUESTION).key("8"),
+            overlay("tickets.question.next", "Next choice", OV_QUESTION)
+                .key("j")
+                .key("down"),
+            overlay("tickets.question.prev", "Previous choice", OV_QUESTION)
+                .key("k")
+                .key("up"),
+            overlay("tickets.question.free", "Write a free answer", OV_QUESTION).key("a"),
+            overlay(
+                "tickets.question.send",
+                "Send the answer (owner only)",
+                OV_QUESTION,
+            )
+            .key("enter"),
+            overlay("tickets.capture.send", "Capture the idea(s)", OV_CAPTURE).key("enter"),
             overlay("tickets.close.go", "Close with this resolution", OV_CLOSE).key("enter"),
         ];
         for mut a in acts {
@@ -204,6 +231,21 @@ impl Lens for TicketsLens {
         self.s.modal = Modal::None;
     }
 
+    fn paste(&mut self, overlay: Option<&str>, text: &str) -> Option<LensOutcome> {
+        match overlay {
+            Some(OV_CAPTURE) => Some(self.s.capture_paste(text, true)),
+            // Free text into the question panel's own answer.
+            Some(OV_QUESTION) if self.s.question_wants_text() => {
+                for c in text.lines().next().unwrap_or("").chars() {
+                    let _ = self.s.question_text_key(KeyPress::ch(c));
+                }
+                Some(LensOutcome::None)
+            }
+            Some(_) => None,
+            None => Some(self.s.capture_paste(text, false)),
+        }
+    }
+
     fn tick(&mut self, elapsed_ms: u64) {
         self.s.tick(elapsed_ms);
     }
@@ -219,6 +261,8 @@ impl Lens for TicketsLens {
             OV_EDIT => self.s.edit_wants_text(),
             OV_NEW => self.s.new_wants_text(),
             OV_REASON => self.s.reason_wants_text(),
+            OV_CAPTURE => matches!(self.s.modal, Modal::Capture(_)),
+            OV_QUESTION => self.s.question_wants_text(),
             _ => false,
         }
     }
@@ -242,6 +286,8 @@ impl Lens for TicketsLens {
             (Modal::New(_), OV_NEW) => self.s.new_text_key(key),
             (Modal::Pick(_), OV_PICK) => self.s.pick_text_key(key),
             (Modal::Reason(_), OV_REASON) => self.s.reason_text_key(key),
+            (Modal::Capture(_), OV_CAPTURE) => self.s.capture_text_key(key),
+            (Modal::Question(_), OV_QUESTION) => self.s.question_text_key(key),
             _ => None,
         }
     }
@@ -253,7 +299,12 @@ impl Lens for TicketsLens {
             "tickets.up" => s.move_sel(-1),
             "tickets.top" => s.go_to(0),
             "tickets.bottom" => s.go_to(usize::MAX),
-            "tickets.open" => s.detail_open = !s.detail_open,
+            "tickets.open" => {
+                if s.enter_opens_answer() {
+                    return s.open_answer();
+                }
+                s.detail_open = !s.detail_open;
+            }
             "tickets.filter" => return s.open_filter(),
             "tickets.sort" => s.cycle_sort(),
             "tickets.sort.reverse" => s.reverse_sort(),
@@ -271,6 +322,17 @@ impl Lens for TicketsLens {
             "tickets.choose.prev" => s.choose_move(-1),
             "tickets.choose.go" => return s.choose_go(),
             "tickets.reason.send" => return s.reason_send(),
+            "tickets.capture" => return s.open_capture(),
+            "tickets.answer" => return s.open_answer(),
+            "tickets.capture.send" => return s.capture_send(),
+            "tickets.question.next" => s.question_move(1),
+            "tickets.question.prev" => s.question_move(-1),
+            "tickets.question.free" => s.question_free(),
+            "tickets.question.send" => return s.question_send(),
+            id if id.starts_with("tickets.question.pick") => {
+                let n: usize = id["tickets.question.pick".len()..].parse().unwrap_or(0);
+                s.question_pick(n.saturating_sub(1));
+            }
             "tickets.new" => return s.open_new(),
             "tickets.edit" => return s.open_fields(),
             "tickets.comment" => return s.open_comment(),

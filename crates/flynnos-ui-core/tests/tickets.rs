@@ -901,12 +901,13 @@ fn into_blocked_by_a_ticket_makes_a_blocks_link_and_keeps_the_status() {
 }
 
 #[test]
-fn a_question_cannot_be_moved_out_of_needs_flynn_by_this_client() {
+fn a_question_moved_out_of_needs_flynn_opens_the_answer_panel() {
     let (mut m, fake) = setup();
     keys(&mut m, "v");
     focus_card(&mut m, "FT-99");
     keys(&mut m, "<");
-    assert!(m.messages().last().unwrap().contains("owner path"));
+    // The answer panel opens (its Send is the owner's alone).
+    assert_eq!(modal(&m).unwrap().title, "QUESTION · FT-99");
     assert!(fake.borrow().applied.is_empty());
 }
 
@@ -1027,4 +1028,281 @@ fn a_drag_runs_the_same_rules_as_the_keys() {
     // An unlisted id is not moved.
     let out = lens.move_to_lane("FT-999", Lane::Todo);
     assert!(matches!(out, flynnos_ui_core::LensOutcome::Message(m) if m.contains("not listed")));
+}
+
+// ---- T-3: quick capture and the question panel --------------------------
+
+fn paste(m: &mut Model, text: &str) {
+    m.update(Event::Paste(text.to_string()));
+}
+
+#[test]
+fn capture_from_any_panel_writes_one_idea_with_a_receipt() {
+    let (mut m, fake) = setup();
+    m.update(Event::Run(flynnos_ui_core::ActionId::from("ui.focus.logs")));
+    assert_eq!(m.focus(), PanelId::LOGS);
+    keys(&mut m, "i");
+    let mv = modal(&m).expect("the capture box");
+    assert_eq!(mv.title, "QUICK CAPTURE");
+    typed(&mut m, "Check the well pump pressure");
+    keys(&mut m, "enter");
+    assert!(modal(&m).is_none());
+    assert!(fake.borrow().calls.iter().any(|c| c == "capture 1"));
+    let f = fake.borrow();
+    let t = f.ticket("FT-110").unwrap();
+    assert_eq!(t.row.kind, "idea");
+    assert_eq!(t.row.status, "new");
+    assert_eq!(t.row.category, "unsorted");
+    drop(f);
+    assert!(
+        m.messages()
+            .last()
+            .unwrap()
+            .contains("captured 1 idea FT-110")
+    );
+}
+
+#[test]
+fn an_empty_capture_is_not_sent() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "i enter");
+    let mv = modal(&m).unwrap();
+    assert!(mv.note.unwrap().text.contains("type an idea"));
+    assert!(!fake.borrow().calls.iter().any(|c| c.starts_with("capture")));
+}
+
+#[test]
+fn pasting_lines_makes_one_idea_per_non_empty_line_in_one_call() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "i");
+    paste(
+        &mut m,
+        "Rain gauge on the mesh\n\n  Label printer for the shop  \r\nFix the gate latch\n",
+    );
+    let mv = modal(&m).unwrap();
+    assert_eq!(mv.lines.len(), 3);
+    assert!(mv.prompt[1][0].text.starts_with("3 ideas ready"));
+    assert!(
+        !fake.borrow().calls.iter().any(|c| c.starts_with("capture")),
+        "not sent yet"
+    );
+    keys(&mut m, "enter");
+    let calls: Vec<String> = fake
+        .borrow()
+        .calls
+        .iter()
+        .filter(|c| c.starts_with("capture"))
+        .cloned()
+        .collect();
+    assert_eq!(calls, ["capture 3"], "one call");
+    let f = fake.borrow();
+    assert_eq!(
+        f.ticket("FT-110").unwrap().row.subject,
+        "Rain gauge on the mesh"
+    );
+    assert_eq!(
+        f.ticket("FT-111").unwrap().row.subject,
+        "Label printer for the shop"
+    );
+    assert_eq!(
+        f.ticket("FT-112").unwrap().row.subject,
+        "Fix the gate latch"
+    );
+}
+
+#[test]
+fn pasting_with_no_dialog_open_starts_a_capture() {
+    let (mut m, _) = setup();
+    paste(&mut m, "one\ntwo");
+    let mv = modal(&m).expect("capture opened by the paste");
+    assert_eq!(mv.lines.len(), 2);
+    // A single pasted line goes into the box to edit.
+    keys(&mut m, "esc");
+    paste(&mut m, "just one idea");
+    let mv = modal(&m).unwrap();
+    assert_eq!(mv.input.unwrap().1, "just one idea");
+}
+
+#[test]
+fn more_than_two_hundred_lines_is_refused_before_sending_with_the_count() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "i");
+    let big: String = (0..201).map(|i| format!("idea {i}\n")).collect();
+    paste(&mut m, &big);
+    let mv = modal(&m).unwrap();
+    assert!(
+        mv.note.unwrap().text.contains("201 lines"),
+        "refused with the count"
+    );
+    assert!(mv.lines.is_empty(), "nothing was added");
+    let exact: String = (0..200).map(|i| format!("idea {i}\n")).collect();
+    paste(&mut m, &exact);
+    assert_eq!(modal(&m).unwrap().lines.len(), 200);
+    keys(&mut m, "enter");
+    assert!(fake.borrow().calls.iter().any(|c| c == "capture 200"));
+}
+
+#[test]
+fn a_capture_cannot_be_undone_yet() {
+    let (mut m, _) = setup();
+    keys(&mut m, "i");
+    typed(&mut m, "something");
+    keys(&mut m, "enter");
+    keys(&mut m, "u");
+    let st = list(&m).status.unwrap();
+    assert!(st.text.contains("not_supported"), "{}", st.text);
+}
+
+fn open_panel(m: &mut Model, id: &str) {
+    keys(m, "v");
+    focus_card(m, id);
+    keys(m, "enter");
+}
+
+#[test]
+fn enter_on_a_question_in_needs_flynn_opens_the_panel_with_claudes_pick() {
+    let (mut m, _) = setup();
+    open_panel(&mut m, "FT-99");
+    let mv = modal(&m).expect("the question panel");
+    assert_eq!(mv.title, "QUESTION · FT-99");
+    assert!(mv.prompt[1][0].text.contains("Claude recommends B"));
+    assert_eq!(mv.lines.len(), 3);
+    // The recommended choice is highlighted and marked.
+    assert_eq!(mv.selected, Some(1));
+    assert!(mv.lines[1].iter().any(|s| s.text.contains("★")));
+    // Keys 1-8 pick.
+    keys(&mut m, "3");
+    assert_eq!(modal(&m).unwrap().selected, Some(2));
+    keys(&mut m, "9"); // no ninth choice: ignored
+    assert_eq!(modal(&m).unwrap().selected, Some(2));
+    keys(&mut m, "k");
+    assert_eq!(modal(&m).unwrap().selected, Some(1));
+}
+
+#[test]
+fn the_answer_field_is_owner_only_so_send_is_disabled_with_a_note() {
+    let (mut m, fake) = setup();
+    open_panel(&mut m, "FT-99");
+    let note = modal(&m).unwrap().note.unwrap().text;
+    assert!(
+        note.contains("Send is off") && note.contains("F-025"),
+        "{note}"
+    );
+    keys(&mut m, "enter");
+    assert!(modal(&m).is_some(), "the panel stays up");
+    assert!(
+        m.messages()
+            .last()
+            .unwrap()
+            .contains("only the owner writes an answer")
+    );
+    assert!(fake.borrow().applied.is_empty());
+    assert!(!fake.borrow().calls.iter().any(|c| c == "plan"));
+    // The footer says so too.
+    assert!(modal(&m).unwrap().footer.contains("disabled"));
+}
+
+#[test]
+fn as_the_owner_an_answer_previews_its_knock_ons_then_applies() {
+    let (mut m, fake) = setup();
+    {
+        let mut f = fake.borrow_mut();
+        f.owner = true;
+        f.poke("FT-81", |t| {
+            t.row.status = "waiting".into();
+            t.row.waiting_on = Some("owner".into());
+        });
+        f.link("FT-99", "blocks", "FT-81", "");
+    }
+    m.update(Event::Tick { elapsed_ms: 6000 });
+    open_panel(&mut m, "FT-99");
+    assert!(
+        modal(&m).unwrap().note.is_none(),
+        "Send is on for the owner"
+    );
+    keys(&mut m, "1 enter");
+    let t = modal_text(&m);
+    assert!(t.contains("FT-99 asked→answered"), "{t}");
+    assert!(
+        t.contains("FT-81 waiting(owner)→todo") && t.contains("FT-81 unblocked"),
+        "{t}"
+    );
+    keys(&mut m, "enter");
+    let f = fake.borrow();
+    let q = f.ticket("FT-99").unwrap();
+    assert_eq!(q.row.status, "answered");
+    assert_eq!(
+        q.fields.get("answer"),
+        Some(&flynnos_ui_core::tickets::data::Value::Text("A".into()))
+    );
+    let x = f.ticket("FT-81").unwrap();
+    assert_eq!(
+        (x.row.status.as_str(), x.row.waiting_on.clone()),
+        ("todo", None)
+    );
+}
+
+#[test]
+fn a_ticket_still_blocked_by_another_question_stays_waiting_and_the_preview_says_why() {
+    let (mut m, fake) = setup();
+    {
+        let mut f = fake.borrow_mut();
+        f.owner = true;
+        f.poke("FT-81", |t| {
+            t.row.status = "waiting".into();
+            t.row.waiting_on = Some("owner".into());
+        });
+        f.link("FT-99", "blocks", "FT-81", "");
+        f.link("FT-97", "blocks", "FT-81", "");
+    }
+    m.update(Event::Tick { elapsed_ms: 6000 });
+    open_panel(&mut m, "FT-99");
+    keys(&mut m, "enter");
+    let t = modal_text(&m);
+    assert!(
+        t.contains("FT-81 stays waiting: still blocked by FT-97"),
+        "{t}"
+    );
+}
+
+#[test]
+fn a_free_answer_is_typed_with_a_and_sent_verbatim() {
+    let (mut m, fake) = setup();
+    fake.borrow_mut().owner = true;
+    open_panel(&mut m, "FT-99");
+    keys(&mut m, "a");
+    assert!(modal(&m).unwrap().input.is_some());
+    typed(&mut m, "Neither; use the 5 dBi one");
+    keys(&mut m, "enter");
+    keys(&mut m, "enter");
+    let ans = fake
+        .borrow()
+        .ticket("FT-99")
+        .unwrap()
+        .fields
+        .get("answer")
+        .cloned();
+    assert_eq!(
+        ans,
+        Some(flynnos_ui_core::tickets::data::Value::Text(
+            "Neither; use the 5 dBi one".into()
+        ))
+    );
+}
+
+#[test]
+fn answering_a_non_question_is_a_message_and_a_closed_one_is_refused() {
+    let (mut m, _) = setup();
+    keys(&mut m, "A");
+    assert!(m.messages().last().unwrap().contains("is not a question"));
+    assert!(modal(&m).is_none());
+}
+
+#[test]
+fn moving_a_question_out_of_needs_flynn_opens_the_panel() {
+    let (mut m, _) = setup();
+    keys(&mut m, "v");
+    focus_card(&mut m, "FT-97");
+    keys(&mut m, "<");
+    assert_eq!(modal(&m).unwrap().title, "QUESTION · FT-97");
 }

@@ -499,14 +499,6 @@ impl State {
         )
     }
 
-    /// The answer panel (T-3): answering is the owner's alone (F-025).
-    pub(super) fn open_answer(&mut self) -> LensOutcome {
-        self.refuse(
-            "a question is answered in the answer panel: that is the owner path, not this client"
-                .into(),
-        )
-    }
-
     // ---- the choose dialog -------------------------------------------------
 
     fn open_choose(

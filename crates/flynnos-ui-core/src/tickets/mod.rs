@@ -11,6 +11,7 @@
 //! - [`TicketsLens`]: the lens itself (install it with `Model::install`).
 
 pub mod backend;
+mod capture;
 pub mod data;
 pub mod fake;
 mod lanes;
@@ -23,6 +24,7 @@ pub use backend::{
     BackendError, Cmp, Op, PickItem, PickKind, Plan, Query, Receipt, SortKey, StateFilter, Term,
     TicketsBackend,
 };
+pub use capture::{CAPTURE_MAX, recommended_index, split_lines};
 pub use fake::FakeBackend;
 pub use lens::TicketsLens;
 pub use state::{FILTER_FIELDS, filter_to_text, parse_filter};
@@ -32,6 +34,12 @@ use std::rc::Rc;
 
 /// Lets a test (or a shell) keep a handle on the service the lens uses.
 impl<T: TicketsBackend> TicketsBackend for Rc<RefCell<T>> {
+    fn is_owner(&self) -> bool {
+        self.borrow().is_owner()
+    }
+    fn capture(&mut self, subjects: &[String]) -> backend::Result<Receipt> {
+        self.borrow_mut().capture(subjects)
+    }
     fn today(&self) -> String {
         self.borrow().today()
     }

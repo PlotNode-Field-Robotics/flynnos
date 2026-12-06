@@ -222,3 +222,48 @@ fn the_done_window_changes_what_done_shows() {
     keys(&mut m, "W W");
     snapshot("tickets_lanes_done_today", &m);
 }
+
+// ---- T-3: quick capture and the question panel ----------------------------
+
+#[test]
+fn quick_capture_box() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "i");
+    typed(&mut m, "Check the well pump");
+    snapshot("tickets_capture_empty", &m);
+}
+
+#[test]
+fn quick_capture_with_pasted_lines() {
+    let (mut m, _) = model(150, 40);
+    m.update(Event::Paste(
+        "Rain gauge on the mesh\nLabel printer for the shop\n\nFix the gate latch\n".into(),
+    ));
+    snapshot("tickets_capture_pasted", &m);
+}
+
+#[test]
+fn question_panel_for_an_agent_connection_has_send_disabled() {
+    let (mut m, _) = lane_model(190, 44);
+    keys(&mut m, "l l l l j enter");
+    snapshot("tickets_question_agent", &m);
+}
+
+#[test]
+fn question_panel_for_the_owner_then_its_preview() {
+    let (mut m, fake) = lane_model(190, 44);
+    {
+        let mut f = fake.borrow_mut();
+        f.owner = true;
+        f.poke("FT-81", |t| {
+            t.row.status = "waiting".into();
+            t.row.waiting_on = Some("owner".into());
+        });
+        f.link("FT-99", "blocks", "FT-81", "");
+    }
+    m.update(Event::Tick { elapsed_ms: 6000 });
+    keys(&mut m, "l l l l j j enter");
+    snapshot("tickets_question_owner", &m);
+    keys(&mut m, "enter");
+    snapshot("tickets_question_owner_preview", &m);
+}

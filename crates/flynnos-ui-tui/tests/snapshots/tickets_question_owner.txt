@@ -1,0 +1,44 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                                                                    Flynn
+
+ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
+ ┃ TICKETS                                                                                                                                                                              [t] ┃
+ ┃                                                                                                                                                                    LIST  LANES  v switch ┃
+ ┃  FT-81  task · home.security · v2                                                                                                                                                        ┃
+ ┃  Gate opener replacement                                                                                                                                                                 ┃
+ ┃  e edit · c comment · a attach · L link · D close · R release claim                                                                                                                      ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                          │status     waiting ▾           ┃
+ ┃                                                                                                                                                          │kind       task ▾              ┃
+ ┃                                                                                                                                                          │priority   none ▾              ┃
+ ┃                                                                                                                                                          │category   home › security ▾   ┃
+ ┃                                                                                                                                                          │tags       —                   ┃
+ ┃                                                                                                                                                          │start      —                   ┃
+ ┃                                                                                                                                                          │planned    —                   ┃
+ ┃                                                                                                                                                          │due        —                   ┃
+ ┃                                                                                                                                                          │waiting on owner               ┃
+ ┃                                                                                                                                                          │holder     —                   ┃
+ ┃                                                                                                                                                          │epic       —                   ┃
+ ┃                                                                                                                                                          │created    nov 28 · flynn      ┃
+ ┃                                                                                                                                                          │edited     15:50 · claude      ┃
+ ┃                                                                                                                                                          │history    2 changes · who · w ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃                                                                                                                                                                                          ┃
+ ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
+
+ NORMAL  main › tickets   enter open   / filter   s sort   v lanes / list   < move card   n new   e edit   ⌘K command   f hints   ⌘` terminal   t tickets   m claude live      ? keys    14pt

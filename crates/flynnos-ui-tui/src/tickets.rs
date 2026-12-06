@@ -602,8 +602,12 @@ fn render_detail(d: &DetailVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
 /// Draws a dialog centred in `area`.
 pub fn render_modal(m: &ModalVm, area: Rect, theme: &Theme, buf: &mut Buffer) {
     let w = area.width.saturating_sub(4).clamp(20, 76);
-    let fixed =
-        m.prompt.len() + usize::from(m.input.is_some()) * 2 + usize::from(m.note.is_some()) + 2;
+    let note_lines = m
+        .note
+        .as_ref()
+        .map(|n| wrap(&n.text, usize::from(w).saturating_sub(4)))
+        .unwrap_or_default();
+    let fixed = m.prompt.len() + usize::from(m.input.is_some()) * 2 + note_lines.len() + 2;
     let room = usize::from(area.height).saturating_sub(fixed + 2).max(1);
     let shown = m.lines.len().min(room);
     let h = (fixed + shown + 2) as u16;
@@ -643,16 +647,18 @@ pub fn render_modal(m: &ModalVm, area: Rect, theme: &Theme, buf: &mut Buffer) {
         y += 1;
     }
     if let Some(n) = &m.note {
-        put(
-            buf,
-            inner.x,
-            y,
-            inner.right(),
-            std::slice::from_ref(n),
-            theme,
-            Role::Pane,
-        );
-        y += 1;
+        for l in &note_lines {
+            put(
+                buf,
+                inner.x,
+                y,
+                inner.right(),
+                &[Span::new(l.clone(), n.role)],
+                theme,
+                Role::Pane,
+            );
+            y += 1;
+        }
     }
     let foot_y = inner.bottom().saturating_sub(1).max(y);
     put(

@@ -171,6 +171,13 @@ pub enum Op {
         choices: Vec<String>,
         recommendation: Option<String>,
     },
+    /// The owner answers a question (spec 8.2.1): closes it `answered` and
+    /// clears the wait on the tickets it blocked. Owner only (F-025).
+    Answer {
+        id: String,
+        version: u32,
+        answer: String,
+    },
     Undo {
         receipt: String,
     },
@@ -225,6 +232,16 @@ pub struct PickItem {
 
 /// The tickets service as the view sees it.
 pub trait TicketsBackend {
+    /// Whether this connection is the verified owner. Only the owner may
+    /// write an `answer` (F-025), so the question panel's Send is disabled
+    /// when this is false (an agent connection such as PORTAL's `portal`
+    /// over MCP, until the owner path exists).
+    fn is_owner(&self) -> bool {
+        false
+    }
+    /// Captures ideas, one per subject, in one call (at most 200). Written
+    /// at once with a receipt (spec 8.1 `capture`).
+    fn capture(&mut self, subjects: &[String]) -> Result<Receipt>;
     /// Today's date in the home zone (`2026-12-06`).
     fn today(&self) -> String;
     /// The list: `find` with the columns of [`Row`].

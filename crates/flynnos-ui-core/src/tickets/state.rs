@@ -179,6 +179,8 @@ pub(super) enum Modal {
     Close(CloseState),
     Choose(Box<super::lanes::ChooseState>),
     Reason(Box<super::lanes::ReasonState>),
+    Capture(super::capture::CaptureState),
+    Question(Box<super::capture::QuestionState>),
 }
 
 /// What the view last did, for its status line.

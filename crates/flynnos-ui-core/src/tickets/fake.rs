@@ -52,6 +52,11 @@ pub struct FakeBackend {
     next_rc: u32,
     plans: BTreeMap<String, (Vec<Op>, Plan)>,
     receipts: BTreeMap<String, Applied>,
+    /// The status a ticket had before it began waiting on the owner.
+    pre_wait: BTreeMap<String, String>,
+    /// Whether this connection is the verified owner (F-025). The sample is
+    /// an agent connection, like PORTAL over MCP.
+    pub owner: bool,
     /// Every call, for tests (`find`, `get`, `plan`, `apply`...).
     pub calls: Vec<String>,
     /// The ops of every applied plan, in order.
@@ -113,6 +118,8 @@ impl FakeBackend {
             next_rc: 1,
             plans: BTreeMap::new(),
             receipts: BTreeMap::new(),
+            pre_wait: BTreeMap::new(),
+            owner: false,
             calls: Vec::new(),
             applied: Vec::new(),
         }
@@ -917,6 +924,87 @@ impl FakeBackend {
                     });
                     scratch.insert(id, q);
                 }
+                Op::Answer {
+                    id,
+                    version,
+                    answer,
+                } => {
+                    if !self.owner {
+                        return Err(BackendError::new(
+                            "not_permitted",
+                            "only the owner writes an answer (F-025)",
+                        ));
+                    }
+                    let cur = scratch
+                        .get(id)
+                        .ok_or_else(|| BackendError::new("not_found", format!("{id} not found")))?
+                        .clone();
+                    if cur.row.kind != "question" || cur.row.group.finished() {
+                        return Err(BackendError::new(
+                            "illegal_state",
+                            format!("{id} is not an open question"),
+                        ));
+                    }
+                    if cur.row.v != *version {
+                        return Err(BackendError::new("conflict", format!("{id} changed")));
+                    }
+                    let mut q = cur.clone();
+                    q.row.status = "answered".into();
+                    q.row.group = Group::Done;
+                    q.row.resolution = Some("done".into());
+                    q.row.waiting_on = None;
+                    q.fields
+                        .insert("answer".into(), Value::Text(answer.clone()));
+                    plan.rows.push(format!("{id} answer: — → {answer}"));
+                    plan.knock_ons
+                        .push(format!("{id} {}→answered", cur.row.status));
+                    bump(&mut q);
+                    changed(&mut applied, id, &cur, &q);
+                    scratch.insert(id.clone(), q);
+                    // What the question blocked (spec 8.2.1).
+                    for l in links.iter().filter(|l| l.ty == "blocks" && l.from == *id) {
+                        let Some(x) = scratch.get(&l.to).cloned() else {
+                            continue;
+                        };
+                        let other: Vec<&str> = links
+                            .iter()
+                            .filter(|o| o.ty == "blocks" && o.to == l.to && o.from != *id)
+                            .filter(|o| {
+                                scratch
+                                    .get(&o.from)
+                                    .is_some_and(|b| Self::open(b.row.group))
+                            })
+                            .map(|o| o.from.as_str())
+                            .collect();
+                        if !other.is_empty() {
+                            plan.knock_ons.push(format!(
+                                "{} stays waiting: still blocked by {}",
+                                l.to,
+                                other.join(", ")
+                            ));
+                            continue;
+                        }
+                        if x.row.waiting_on.as_deref() == Some("owner") {
+                            let xi = kind_info(&x.row.kind).expect("kind");
+                            let back = self
+                                .pre_wait
+                                .get(&l.to)
+                                .cloned()
+                                .or_else(|| xi.first_in(Group::Todo).map(String::from))
+                                .or_else(|| xi.first_in(Group::Backlog).map(String::from))
+                                .unwrap_or_else(|| x.row.status.clone());
+                            plan.knock_ons
+                                .push(format!("{} waiting(owner)→{back}", l.to));
+                            let mut nx = x.clone();
+                            nx.row.status = back;
+                            nx.row.waiting_on = None;
+                            bump(&mut nx);
+                            changed(&mut applied, &l.to, &x, &nx);
+                            scratch.insert(l.to.clone(), nx);
+                        }
+                        plan.knock_ons.push(format!("{} unblocked", l.to));
+                    }
+                }
                 Op::Undo { receipt } => return self.build_undo(receipt),
             }
         }
@@ -1305,6 +1393,61 @@ pub fn field_text(t: &Ticket, field: &str) -> String {
 }
 
 impl TicketsBackend for FakeBackend {
+    fn is_owner(&self) -> bool {
+        self.owner
+    }
+
+    fn capture(&mut self, subjects: &[String]) -> Result<Receipt> {
+        self.calls.push(format!("capture {}", subjects.len()));
+        if subjects.is_empty() {
+            return Err(BackendError::new("invalid_argument", "nothing to capture"));
+        }
+        if subjects.len() > 200 {
+            return Err(BackendError::new(
+                "too_many",
+                format!("{} ideas: the limit is 200 per capture", subjects.len()),
+            )
+            .fix("capture in pieces"));
+        }
+        let mut applied = Applied {
+            changes: Vec::new(),
+            links_added: Vec::new(),
+            links_removed: Vec::new(),
+        };
+        let mut created = Vec::new();
+        for subject in subjects {
+            if subject.trim().is_empty() || subject.chars().count() > 200 {
+                return Err(BackendError::new(
+                    "invalid_argument",
+                    format!("{subject:?} is not a subject (1 to 200 characters)"),
+                ));
+            }
+        }
+        for subject in subjects {
+            let id = format!("FT-{}", self.next_ft);
+            self.next_ft += 1;
+            let info = kind_info("idea").expect("idea");
+            let mut t = blank(&id, "idea", info.statuses[0].0, info.statuses[0].1);
+            t.row.subject = subject.trim().into();
+            applied.changes.push(Change {
+                id: id.clone(),
+                before: None,
+                after: Some(t.clone()),
+            });
+            self.tickets.insert(id.clone(), t);
+            created.push(id);
+        }
+        self.refresh_all();
+        let id = format!("rc-{}", self.next_rc);
+        self.next_rc += 1;
+        self.receipts.insert(id.clone(), applied);
+        Ok(Receipt {
+            id,
+            summary: format!("captured {} idea(s)", created.len()),
+            created,
+        })
+    }
+
     fn today(&self) -> String {
         self.today.clone()
     }
@@ -1432,6 +1575,14 @@ impl TicketsBackend for FakeBackend {
             let n: u32 = l.id.trim_start_matches("LK-").parse().unwrap_or(0);
             self.next_lk = self.next_lk.max(n + 1);
             self.links.push(l.clone());
+        }
+        for ch in &applied.changes {
+            if let (Some(b), Some(a)) = (&ch.before, &ch.after)
+                && b.row.status != a.row.status
+                && a.row.waiting_on.as_deref() == Some("owner")
+            {
+                self.pre_wait.insert(ch.id.clone(), b.row.status.clone());
+            }
         }
         // A claim ends when the owner edits (spec §8.2.2, F-020 #3).
         for ch in &applied.changes {

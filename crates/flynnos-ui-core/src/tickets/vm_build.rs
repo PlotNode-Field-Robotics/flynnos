@@ -545,6 +545,94 @@ impl State {
                 note: None,
                 footer: "j/k move · enter choose · esc cancel".into(),
             }),
+            Modal::Capture(c) => {
+                let n = c.lines.len() + usize::from(!c.input.trim().is_empty());
+                Some(ModalVm {
+                    title: "QUICK CAPTURE".into(),
+                    prompt: vec![
+                        plain("One line = one idea. Paste many lines to make many ideas."),
+                        vec![Span::new(
+                            format!(
+                                "{n} idea{} ready (at most {} per capture)",
+                                if n == 1 { "" } else { "s" },
+                                super::capture::CAPTURE_MAX
+                            ),
+                            Role::TextDim,
+                        )],
+                    ],
+                    input: Some(("idea".into(), c.input.clone())),
+                    lines: c
+                        .lines
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| {
+                            vec![
+                                Span::new(format!("{:>3}  ", i + 1), Role::TextMuted),
+                                Span::new(l.clone(), Role::Text),
+                            ]
+                        })
+                        .collect(),
+                    selected: None,
+                    note: c.error.as_ref().map(|e| Span::new(e.clone(), Role::Danger)),
+                    footer: "enter capture · esc cancel".into(),
+                })
+            }
+            Modal::Question(q) => {
+                let owner = self.backend.is_owner();
+                let pick = q
+                    .recommendation
+                    .as_deref()
+                    .and_then(|r| super::capture::recommended_index(&q.choices, r));
+                let mut prompt = vec![vec![Span::bold(q.subject.clone(), Role::Text)]];
+                if let Some(r) = &q.recommendation {
+                    prompt.push(vec![Span::new(
+                        format!("Claude recommends {r}"),
+                        Role::Warn,
+                    )]);
+                }
+                let mut lines: Vec<Line> = q
+                    .choices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let mut l = vec![
+                            Span::new(format!("{}  ", i + 1), Role::Accent),
+                            Span::new(c.clone(), Role::Text),
+                        ];
+                        if pick == Some(i) {
+                            l.push(Span::new("  ★ Claude's pick", Role::Warn));
+                        }
+                        l
+                    })
+                    .collect();
+                if q.choices.is_empty() {
+                    lines.push(vec![Span::new(
+                        "no choices: press a to write an answer",
+                        Role::TextDim,
+                    )]);
+                }
+                let note = match (&q.error, owner) {
+                    (Some(e), _) => Some(Span::new(e.clone(), Role::Danger)),
+                    (None, false) => Some(Span::new(
+                        "Send is off: only the owner writes an answer (F-025). This connection is an agent; the owner path comes later.",
+                        Role::Warn,
+                    )),
+                    (None, true) => None,
+                };
+                Some(ModalVm {
+                    title: format!("QUESTION · {}", q.id),
+                    prompt,
+                    input: q.free.as_ref().map(|t| ("answer".to_string(), t.clone())),
+                    lines,
+                    selected: if q.free.is_some() { None } else { q.sel },
+                    note,
+                    footer: if owner {
+                        "1-8 pick · a write your own · enter preview · esc cancel".into()
+                    } else {
+                        "1-8 pick · a write your own · enter (disabled) · esc cancel".into()
+                    },
+                })
+            }
             Modal::Reason(r) => Some(ModalVm {
                 title: r.title.clone(),
                 prompt: vec![plain(&r.prompt)],
