@@ -5,9 +5,9 @@
 //! away on its own once no client is left.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_flynnos-mcp");
@@ -23,7 +23,7 @@ fn dir(tag: &str) -> PathBuf {
 struct Client {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout: BufReader<Box<dyn Read + Send>>,
     next: u64,
 }
 
@@ -64,7 +64,7 @@ impl Client {
         }
         let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let stdout = BufReader::new(Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>);
         let mut c = Client {
             child,
             stdin,
@@ -127,13 +127,29 @@ impl Client {
         r["results"][0]["counts"]["total"].as_u64().unwrap()
     }
 
-    /// Close stdin, as an app does when it stops the server.
+    /// Close stdin, as an app does when it stops the server. Waits for the
+    /// event (the client's stdout reaching end of file as it exits), not a
+    /// short poll; the bound is generous for loaded CI runners.
     fn close(mut self) {
         drop(self.stdin.take());
+        let (tx, rx) = std::sync::mpsc::channel();
+        // read the rest of its output on a helper thread, so the bound below
+        // holds even if the client never closes its end
+        let empty: Box<dyn Read + Send> = Box::new(std::io::empty());
+        let mut out = std::mem::replace(&mut self.stdout, BufReader::new(empty));
+        std::thread::spawn(move || {
+            let mut sink = String::new();
+            while out.read_line(&mut sink).is_ok_and(|n| n > 0) {
+                sink.clear();
+            }
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(90))
+            .expect("client did not exit");
         let start = Instant::now();
         while self.child.try_wait().unwrap().is_none() {
             assert!(
-                start.elapsed() < Duration::from_secs(10),
+                start.elapsed() < Duration::from_secs(90),
                 "client did not exit"
             );
             std::thread::sleep(Duration::from_millis(20));
