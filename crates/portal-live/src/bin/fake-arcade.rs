@@ -1,0 +1,86 @@
+//! A stand-in for `ssh arcade` (forced command `flynnos-mcp`) for tests and
+//! for trying PORTAL without ARCADE: speaks MCP on stdio and answers the
+//! reads PORTAL makes with fixed sample data.
+//!
+//! ```text
+//! fake-arcade [--exit-after N]     exit after N tool calls (link-loss tests)
+//!             [--fail-system]      answer @system with a tool error
+//! ```
+
+use portal_live::fixtures;
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+
+fn tool_ok(body: Value) -> Value {
+    json!({"content": [{"type": "text", "text": body.to_string()}], "structuredContent": body, "isError": false})
+}
+
+fn tool_err(code: &str, message: &str) -> Value {
+    let body = json!({"error": {"code": code, "message": message}});
+    json!({"content": [{"type": "text", "text": body.to_string()}], "structuredContent": body, "isError": true})
+}
+
+fn call(name: &str, args: &Value, fail_system: bool) -> Value {
+    let ids: Vec<&str> = args["ids"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    match (name, ids.as_slice()) {
+        ("get", ["@system"]) if fail_system => tool_err("unavailable", "system status is off"),
+        ("get", ["@system"]) => tool_ok(fixtures::registry_reply(
+            "@system",
+            fixtures::system_fields(),
+        )),
+        _ => tool_err("not_found", "the fake ARCADE does not serve that"),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let exit_after: Option<u64> = args
+        .iter()
+        .position(|a| a == "--exit-after")
+        .and_then(|i| args.get(i + 1)?.parse().ok());
+    let fail_system = args.iter().any(|a| a == "--fail-system");
+    let mut calls = 0u64;
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(id) = msg.get("id").cloned() else {
+            continue; // a notification
+        };
+        let result = match msg["method"].as_str() {
+            Some("initialize") => json!({
+                "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                "serverInfo": {"name": "flynnos-mcp", "version": "0.0.0-fake"}
+            }),
+            Some("tools/call") => {
+                if exit_after.is_some_and(|n| calls >= n) {
+                    eprintln!("fake-arcade: closing as asked");
+                    std::process::exit(0);
+                }
+                calls += 1;
+                call(
+                    msg["params"]["name"].as_str().unwrap_or(""),
+                    &msg["params"]["arguments"],
+                    fail_system,
+                )
+            }
+            _ => {
+                let e = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "no such method"}});
+                let _ = writeln!(out, "{e}");
+                continue;
+            }
+        };
+        let _ = writeln!(
+            out,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": id, "result": result})
+        );
+        let _ = out.flush();
+    }
+}
