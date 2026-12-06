@@ -290,8 +290,8 @@ jobs:
             echo "the gem job did not succeed ($gem_ok): the GEM issue is left alone"
           elif [ -f "$RUNNER_TEMP/gem/failed" ] && [ -s "$RUNNER_TEMP/gem/audit.md" ]; then
             title="nightly: GEM audit"
-            # a GitHub issue body holds 65536 characters
-            { head -c 60000 "$RUNNER_TEMP/gem/audit.md"; echo; echo "Run: $run_url. How to fix: docs/gem/README.md. Rewritten each night; this never blocks a pull request."; } > "$RUNNER_TEMP/gembody.md"
+            # a GitHub issue body holds 65536 characters; cut on a line (LC_ALL=C: bytes), never mid-character
+            { awk '{ n += length($0) + 1; if (n > 60000) exit; print }' "$RUNNER_TEMP/gem/audit.md"; echo; echo "Run: $run_url. How to fix: docs/gem/README.md. Rewritten each night; this never blocks a pull request."; } > "$RUNNER_TEMP/gembody.md"
             num=$(find_issue "$title" all)
             if [ -n "$num" ]; then
               gh issue edit "$num" --repo "$repo" --body-file "$RUNNER_TEMP/gembody.md"
@@ -299,7 +299,8 @@ jobs:
             else
               gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/gembody.md"
             fi
-          else
+          elif [ -s "$RUNNER_TEMP/gem/audit.md" ]; then
+            # clean: only when the audit report was downloaded (that step may fail quietly)
             num=$(find_issue "nightly: GEM audit" open)
             [ -z "$num" ] || gh issue close "$num" --repo "$repo" --comment "The GEM audit is clean as of $run_url"
           fi
