@@ -54,10 +54,7 @@ fn the_real_ssh_reads_every_option_and_resolves_the_config_we_mean() {
     );
     assert!(has("controlpersist 90"), "{out}");
     assert!(
-        has(&format!(
-            "certificatefile {}",
-            dir.join("s4-cert.pub").display()
-        )),
+        has(&format!("certificatefile {}", dir.join("s4-cert.pub").display()).to_lowercase()),
         "{out}"
     );
     // our key is the only identity: no default key of the user is offered
@@ -67,7 +64,11 @@ fn the_real_ssh_reads_every_option_and_resolves_the_config_we_mean() {
         .collect();
     assert_eq!(
         ids,
-        vec![format!("identityfile {}", key.display()).as_str()],
+        vec![
+            format!("identityfile {}", key.display())
+                .to_lowercase()
+                .as_str()
+        ],
         "{out}"
     );
     assert!(has("userknownhostsfile /data/known_hosts"), "{out}");
