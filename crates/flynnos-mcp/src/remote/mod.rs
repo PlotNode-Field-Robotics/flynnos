@@ -229,7 +229,7 @@ fn one(f: &[(String, String)], k: &str) -> Result<Option<String>, String> {
 /// The source address: `CF-Connecting-IP` when it parses as an address (only
 /// cloudflared reaches the loopback listener), else `direct`. Used for
 /// limits and logs, never to grant anything.
-fn source_of(h: &HeaderMap) -> String {
+pub fn source_of(h: &HeaderMap) -> String {
     h.get("cf-connecting-ip")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
@@ -886,6 +886,3 @@ async fn mcp_guard(State(r): State<Arc<Remote>>, req: Request, next: Next) -> Re
     let req = Request::from_parts(parts, Body::from(bytes));
     next.run(req).await
 }
-
-#[cfg(test)]
-mod tests;

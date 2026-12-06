@@ -1,16 +1,23 @@
-//! The remote router, driven in process (no network, no Cloudflare): the
+//! The remote router (`flynnos_mcp::remote`), driven in process (no network, no Cloudflare): the
 //! whole OAuth flow, the consent gate, tokens, `/mcp` with grant identity
 //! and scopes, and the HTTP-side guards.
 
-use super::*;
-use crate::core::{Config, Core};
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use disc_store_file::MemStore;
 use flynnos_auth::ClientConfig;
+use flynnos_auth::{AuthDir, Engine, OsRng, ScopeSet, pin, secret};
 use flynnos_items::TestSchema;
 use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::remote::{
+    COOKIE, MAX_MCP_BODY, Remote, TOKEN_FAIL_PER_MIN, parse_form, router, source_of,
+};
+use flynnos_mcp::{Config, Core, FlynnServer};
 use flynnos_platform::HomeZone;
 use flynnos_tron::{Plugins, Tron, TronConfig};
 use serde_json::Value;
+use serde_json::json;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use tower::ServiceExt;
 
