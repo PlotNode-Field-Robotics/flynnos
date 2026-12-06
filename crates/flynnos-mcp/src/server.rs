@@ -125,11 +125,18 @@ where
                 core.call_with(&request.name, request.arguments, &who, &meta)
             })
             .await
-            .map_err(|e| ErrorData::internal_error(format!("tool task failed: {e}"), None))?;
+            .map_err(|_| {
+                ErrorData::internal_error("the tool call failed inside the server", None)
+            })?;
             Ok(CallToolResponse::Complete(r))
         }
     }
 
+    /// rmcp calls this only to check `Mcp-Param-*` headers against a tool's
+    /// input schema (SEP-2243), with no request and so no caller identity:
+    /// it cannot follow a remote caller's scopes. It gives away nothing the
+    /// public catalog does not, and every call is still checked against the
+    /// scopes in the core (`tools/list` is filtered per caller).
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
         self.core
             .catalog
