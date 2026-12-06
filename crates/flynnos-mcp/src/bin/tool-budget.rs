@@ -48,6 +48,7 @@ fn count(key: &str, model: &str, system: Option<&str>, tools: &[Value]) -> Resul
     // visible in the process list.
     let mut child = Command::new("curl")
         .args([
+            "-q",
             "-sS",
             "--fail-with-body",
             "-K",

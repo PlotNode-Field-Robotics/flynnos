@@ -39,20 +39,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Build with no secret in the environment (build scripts and proc macros run here).
+      - name: Build tool-budget
+        run: cargo build -p flynnos-mcp --features dev-tools --bin tool-budget --locked
+
       # The only step that sees the key (read from the environment by the tool).
       - name: Refresh tool-tokens.json (count_tokens)
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: cargo run -p flynnos-mcp --features dev-tools --bin tool-budget --locked -- refresh
+        run: target/debug/tool-budget refresh
 
       - name: Check the snapshot
-        run: cargo run -p flynnos-mcp --features dev-tools --bin tool-budget --locked -- check
+        run: target/debug/tool-budget check
 
       - name: Push a branch if the snapshot changed
         env:
@@ -74,8 +78,10 @@ jobs:
           git commit -q -m "mcp: refresh tool-tokens.json (count_tokens)" \
             -m "Refreshed by the tool-budget-refresh workflow, run $RUN_ID."
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
-            push origin "$branch"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          git push origin "$branch"
           {
             echo "### tool-tokens.json changed"
             echo
