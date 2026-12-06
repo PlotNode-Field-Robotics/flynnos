@@ -81,7 +81,7 @@ fn read_hidden() -> Result<String, String> {
 }
 
 /// Read a secret line; on a terminal, typing is not echoed.
-fn read_secret(io: &mut Io<'_>, prompt: &str) -> Result<String, String> {
+pub(crate) fn read_secret(io: &mut Io<'_>, prompt: &str) -> Result<String, String> {
     let _ = write!(io.out, "{prompt}");
     let _ = io.out.flush();
     if io.tty {
@@ -93,7 +93,7 @@ fn read_secret(io: &mut Io<'_>, prompt: &str) -> Result<String, String> {
 }
 
 /// Overwrite a secret's bytes before it is dropped (best effort).
-fn wipe(s: String) {
+pub(crate) fn wipe(s: String) {
     let mut b = s.into_bytes();
     b.fill(0);
     std::hint::black_box(&b);

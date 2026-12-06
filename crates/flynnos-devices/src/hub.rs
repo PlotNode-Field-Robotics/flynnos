@@ -5,6 +5,7 @@
 
 use crate::config::DeviceConfig;
 use crate::holds::DeviceHolds;
+use crate::mask::Masker;
 use crate::plugin::{
     Credentials, Ctx, DevicePlugin, Door, Grant, OpSpec, Outcome, Preview, Problem, Risk,
 };
@@ -148,6 +149,18 @@ impl Hub {
             holds: DeviceHolds::new(),
             last: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// A masker for what the secrets store holds right now (built per call:
+    /// the store can change under a running service).
+    pub fn masker(&self) -> Masker {
+        Masker::new(self.creds.secret_values())
+    }
+
+    fn mask_problem(m: &Masker, mut p: Problem) -> Problem {
+        p.message = m.text(&p.message);
+        p.fix = p.fix.map(|f| m.text(&f));
+        p
     }
 
     /// The holds on the devices: one write at a time on each.
@@ -384,7 +397,13 @@ impl Hub {
             creds: &*self.creds,
             now_ms,
         };
-        let preview = d.plugin.preview(&cx, o, call.args)?;
+        let m = self.masker();
+        let mut preview = d
+            .plugin
+            .preview(&cx, o, call.args)
+            .map_err(|p| Self::mask_problem(&m, p))?;
+        preview.summary = m.text(&preview.summary);
+        preview.details = m.json(&preview.details);
         Ok(Checked {
             device: d.cfg.id.clone(),
             op: o.clone(),
@@ -422,14 +441,33 @@ impl Hub {
             creds: &*self.creds,
             now_ms,
         };
+        let m = self.masker();
         let snap = if o.risk.writes() {
-            d.plugin.snapshot(&cx, o, call.args)?
+            d.plugin
+                .snapshot(&cx, o, call.args)
+                .map_err(|p| Self::mask_problem(&m, p))?
         } else {
             None
         };
-        let mut out = d.plugin.run(&cx, o, call.args)?;
+        let mut out = d
+            .plugin
+            .run(&cx, o, call.args)
+            .map_err(|p| Self::mask_problem(&m, p))?;
         if out.snapshot.is_none() {
             out.snapshot = snap;
+        }
+        // Everything that leaves the hub passes the masker, before any cut
+        // to size. A snapshot is raw (undo needs the exact bytes), so one
+        // that holds a secret is dropped instead of masked.
+        out.summary = m.text(&out.summary);
+        out.data = m.json(&out.data);
+        if out
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| m.hits(&s.to_string()))
+        {
+            out.snapshot = None;
+            out.summary.push_str(" (no snapshot: it held a secret)");
         }
         Ok(out)
     }

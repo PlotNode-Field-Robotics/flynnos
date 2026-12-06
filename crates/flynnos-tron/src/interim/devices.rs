@@ -228,6 +228,7 @@ where
         }
         let hub = self.hub("/ops/0")?;
         let now = self.reader.now_ms();
+        let masker = hub.masker();
         let mut steps = Vec::new();
         let mut shown = Vec::new();
         let mut flags: Vec<String> = Vec::new();
@@ -307,7 +308,7 @@ where
                     let mut entry = json!({
                         "n": i, "device": device, "action": action, "risk": class,
                         "scope": c.op.scope().as_str(), "summary": c.preview.summary,
-                        "details": c.preview.details, "undoable": c.op.undoable, "why": why,
+                        "details": c.preview.details, "undoable": c.op.undoable, "why": masker.text(why),
                     });
                     if let Some(n) = note {
                         entry["flag"] = json!(n);
@@ -535,6 +536,8 @@ where
         res.fence = Some(held.fence);
         let actor = who.actor();
         let stamp = self.stamp(who);
+        // what is written down passes the masker; the hash is of the raw
+        let masker = hub.masker();
         let args_hash = hash_value(&st.args);
         let base = DeviceActionRec {
             phase: "intent".into(),
@@ -544,9 +547,9 @@ where
             risk: st.risk.as_str().into(),
             plan: format!("pl-{plan}"),
             // a secret op's arguments are never written down
-            args: (st.risk != Risk::R3Secret).then(|| st.args.clone()),
+            args: (st.risk != Risk::R3Secret).then(|| masker.json(&st.args)),
             args_hash,
-            why: st.why.clone(),
+            why: masker.text(&st.why),
             hold: held.id.clone(),
             fence: held.fence,
             intent: None,

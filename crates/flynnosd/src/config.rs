@@ -120,6 +120,22 @@ pub struct Config {
     pub remote: Option<Remote>,
     /// `[[device]]`: the devices the hub serves (docs/design/devices.md).
     pub devices: Vec<flynnos_devices::DeviceConfig>,
+    /// `[ssh]`: how this box reaches devices over ssh (the CA's certs).
+    pub ssh: SshSettings,
+}
+
+/// `[ssh]`. Paths default under `<data dir>/secrets/`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SshSettings {
+    /// This box's address(es) as the devices see it, comma separated: put in
+    /// every cert as `source-address`, so a stolen cert works from nowhere else.
+    pub source_address: Option<String>,
+    pub known_hosts: Option<PathBuf>,
+    /// A private directory for connection sockets (keep the path short).
+    pub run_dir: Option<PathBuf>,
+    /// What a device runs for `-ops` and `-logs` certs.
+    pub ops_command: Option<String>,
+    pub logs_command: Option<String>,
 }
 
 impl Default for Config {
@@ -136,6 +152,7 @@ impl Default for Config {
             verify_on_start: true,
             remote: None,
             devices: Vec::new(),
+            ssh: SshSettings::default(),
         }
     }
 }
@@ -368,6 +385,31 @@ impl Config {
             c.remote = Some(remote(section(&mut root, "remote")?)?);
         }
 
+        let mut ssh = section(&mut root, "ssh")?;
+        for (key, slot) in [
+            ("source_address", &mut c.ssh.source_address),
+            ("ops_command", &mut c.ssh.ops_command),
+            ("logs_command", &mut c.ssh.logs_command),
+        ] {
+            *slot = string(&mut ssh, key, &format!("ssh.{key}"))?;
+            if slot.as_deref().is_some_and(str::is_empty) {
+                return Err(invalid(&format!("ssh.{key}"), "not empty"));
+            }
+        }
+        for (key, slot) in [
+            ("known_hosts", &mut c.ssh.known_hosts),
+            ("run_dir", &mut c.ssh.run_dir),
+        ] {
+            if let Some(d) = string(&mut ssh, key, &format!("ssh.{key}"))? {
+                let p = PathBuf::from(d);
+                if !p.is_absolute() {
+                    return Err(invalid(&format!("ssh.{key}"), "an absolute path"));
+                }
+                *slot = Some(p);
+            }
+        }
+        no_leftovers(&ssh, "ssh.")?;
+
         // [[device]] is the device hub's own section; it checks its own keys
         if root.remove("device").is_some() {
             c.devices =
@@ -431,6 +473,35 @@ verify_on_start = false
         assert_eq!(c.sync, SyncPolicy::Manual);
         assert_eq!(c.recovery, Recovery::Refuse);
         assert!(!c.verify_on_start);
+    }
+
+    #[test]
+    fn the_ssh_table() {
+        let c = Config::parse(
+            "[ssh]\nsource_address = \"192.0.2.10,2001:db8::/64\"\nrun_dir = \"/var/lib/flynnos/ssh-run\"\nknown_hosts = \"/etc/flynnos/known_hosts\"",
+        )
+        .unwrap();
+        assert_eq!(
+            c.ssh.source_address.as_deref(),
+            Some("192.0.2.10,2001:db8::/64")
+        );
+        assert_eq!(
+            c.ssh.run_dir,
+            Some(PathBuf::from("/var/lib/flynnos/ssh-run"))
+        );
+        let err = |t: &str| Config::parse(t).unwrap_err();
+        assert_eq!(
+            err("[ssh]\nrun_dir = \"x\""),
+            invalid("ssh.run_dir", "an absolute path")
+        );
+        assert_eq!(
+            err("[ssh]\nsource_address = \"\""),
+            invalid("ssh.source_address", "not empty")
+        );
+        assert_eq!(
+            err("[ssh]\nkey = 1"),
+            ConfigError::Unknown("ssh.key".into())
+        );
     }
 
     #[test]

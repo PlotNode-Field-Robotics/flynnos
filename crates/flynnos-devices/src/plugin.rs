@@ -273,6 +273,11 @@ impl std::fmt::Debug for Secret {
 pub trait Credentials: Send + Sync {
     fn has(&self, name: &str) -> bool;
     fn get(&self, name: &str) -> Option<Secret>;
+    /// Every value the masker must hide: the live ones and the ones rotated
+    /// out lately. Only the masker reads this.
+    fn secret_values(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// No credentials at all.

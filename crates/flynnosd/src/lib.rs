@@ -20,4 +20,5 @@ pub mod devices;
 pub mod grants;
 pub mod health;
 pub mod logging;
+pub mod secrets;
 pub mod store;

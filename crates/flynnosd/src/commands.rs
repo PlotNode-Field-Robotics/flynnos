@@ -109,6 +109,8 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
         Command::Export { file } => export(&context(cli)?, file),
         Command::Import { file, sha256 } => import(&context(cli)?, file, sha256.as_deref()),
         Command::Grants(g) => crate::grants::run(&context(cli)?, g),
+        Command::Secrets(s) => crate::secrets::run(&context(cli)?, s),
+        Command::Ca(c) => crate::secrets::run_ca(&context(cli)?, c),
     }
 }
 

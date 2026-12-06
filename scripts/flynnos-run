@@ -1,0 +1,107 @@
+#!/bin/sh
+# flynnos-run: the forced command of the `<device>-ops` and `<device>-logs`
+# SSH principals (docs/design/devices.md §9.1). Install it on a Linux host
+# as /usr/local/bin/flynnos-run (mode 0755, owned by root) and point the
+# cert-authority line or the AuthorizedPrincipalsFile of the `flynnos`
+# account at the principals.
+#
+#   force-command="/usr/local/bin/flynnos-run ops"    (the -ops cert)
+#   force-command="/usr/local/bin/flynnos-run logs"   (the -logs cert)
+#
+# The client's request arrives in SSH_ORIGINAL_COMMAND: a verb and its
+# arguments. Only the verbs below run; anything else is refused with exit 64.
+# Arguments are checked word by word, so nothing a client sends reaches a
+# shell: the request is split on spaces with globbing off, and each verb
+# builds its own command line.
+#
+# The verbs that change the machine run through `sudo -n`; allow exactly
+# these in /etc/sudoers.d/flynnos for the `flynnos` account:
+#   systemctl restart *, apt-get -y -o Dpkg::Options::=--force-confold upgrade,
+#   systemd-run --on-active=3 systemctl reboot
+#
+# Verbs (mode ops):  status | disk.usage | service.restart <unit>
+#                    os.update.check | os.update.apply | reboot
+# Verbs (mode logs): logs.tail <unit|-> <lines 1-500>
+set -eu
+set -f
+
+refuse() {
+    echo "flynnos-run: $1" >&2
+    exit 64
+}
+
+mode=${1:-}
+req=${SSH_ORIGINAL_COMMAND:-}
+[ -n "$req" ] || refuse "no request"
+# only these characters, so no quote, $, `, ;, | or newline gets in
+case $req in
+    *[!A-Za-z0-9._@:=/\ -]*) refuse "the request has a character that is not allowed" ;;
+esac
+# shellcheck disable=SC2086 # splitting on spaces is the point; globbing is off
+set -- $req
+verb=$1
+shift
+
+# a systemd unit name
+unit_ok() {
+    printf '%s' "$1" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9@._-]{0,63}$'
+}
+count_ok() {
+    printf '%s' "$1" | grep -Eq '^[0-9]{1,3}$' && [ "$1" -ge 1 ] && [ "$1" -le 500 ]
+}
+no_args() {
+    [ "$#" -eq 0 ] || refuse "$verb takes no arguments"
+}
+
+case "$mode:$verb" in
+    ops:status)
+        no_args "$@"
+        if [ -r /proc/uptime ]; then
+            read -r up _ </proc/uptime
+            echo "uptime_s=${up%%.*}"
+        fi
+        if [ -r /proc/loadavg ]; then
+            read -r l1 l5 l15 _ </proc/loadavg
+            echo "load1=$l1"
+            echo "load5=$l5"
+            echo "load15=$l15"
+        fi
+        state=$(systemctl is-system-running 2>/dev/null || true)
+        echo "state=${state:-unknown}"
+        ;;
+    ops:disk.usage)
+        no_args "$@"
+        exec df -Pk
+        ;;
+    ops:service.restart)
+        [ "$#" -eq 1 ] || refuse "service.restart takes one unit"
+        unit_ok "$1" || refuse "not a unit name"
+        exec sudo -n systemctl restart -- "$1"
+        ;;
+    ops:os.update.check)
+        no_args "$@"
+        exec apt list --upgradable
+        ;;
+    ops:os.update.apply)
+        no_args "$@"
+        DEBIAN_FRONTEND=noninteractive
+        export DEBIAN_FRONTEND
+        exec sudo -n apt-get -y -o Dpkg::Options::=--force-confold upgrade
+        ;;
+    ops:reboot)
+        no_args "$@"
+        # detached, so ssh returns before the machine goes down
+        exec sudo -n systemd-run --on-active=3 systemctl reboot
+        ;;
+    logs:logs.tail)
+        [ "$#" -eq 2 ] || refuse "logs.tail takes a unit (or -) and a line count"
+        count_ok "$2" || refuse "the line count is 1 to 500"
+        if [ "$1" = "-" ]; then
+            exec journalctl --no-pager -o short-iso -n "$2"
+        fi
+        unit_ok "$1" || refuse "not a unit name"
+        exec journalctl --no-pager -o short-iso -n "$2" -u "$1"
+        ;;
+    ops:* | logs:*) refuse "unknown verb $verb for mode $mode" ;;
+    *) refuse "mode is ops or logs" ;;
+esac

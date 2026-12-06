@@ -24,6 +24,19 @@ commands:
     pending             consent pages waiting now (display id, time, source)
     approve <ID>        approve a waiting consent page from here (no PIN)
     revoke <grant>      revoke one grant now (or --all)
+  secrets <what>      device secrets, kept on this box only (run as the service's user;
+                      values are read from stdin, never from the command line):
+    list                names, kinds, ages and lengths (never values)
+    show-meta <name>    one secret's details (never the value)
+    add <name>          store a new secret (--kind token|password|key|other)
+    edit <name>         replace a value
+    rotate <name>       replace a value and keep the old one masked for 7 days
+                        (--generate makes a random one and prints it once)
+    remove <name>       delete it
+  ca <what>           the SSH certificate authority for device access:
+    init                make the CA key (once)
+    status              fingerprint and the settings in force
+    trust-bundle        the line a device puts in TrustedUserCAKeys
   version | help
 
 flags:
@@ -34,6 +47,7 @@ flags:
 
 install flags:   --user <name> (Linux service account, default flynnos), --no-start
 import flags:    --sha256 <hex> (refuse unless the archive digest matches)
+secrets flags:   add: --kind <kind>; rotate: --generate
 grants flags:    approve: --scopes \"flynnos:read flynnos:write\", --label <name>; revoke: --all
 
 Moving Mac to ARCADE: `flynnosd export f.flynnosx` on the Mac, copy f.flynnosx
@@ -58,6 +72,8 @@ pub enum Command {
     },
     Paths,
     Grants(Grants),
+    Secrets(Secrets),
+    Ca(CaCmd),
     Version,
     Help,
 }
@@ -78,6 +94,23 @@ pub enum Grants {
     },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Secrets {
+    List,
+    ShowMeta { name: String },
+    Add { name: String, kind: String },
+    Edit { name: String },
+    Rotate { name: String, generate: bool },
+    Remove { name: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CaCmd {
+    Init,
+    Status,
+    TrustBundle,
+}
+
 #[derive(Debug)]
 pub struct Cli {
     pub command: Command,
@@ -96,6 +129,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut scopes = None;
     let mut label = None;
     let mut all = false;
+    let mut kind = None;
+    let mut generate = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut it = args.iter();
@@ -116,6 +151,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--scopes" => scopes = Some(value("--scopes")?),
             "--label" => label = Some(value("--label")?),
             "--all" => all = true,
+            "--kind" => kind = Some(value("--kind")?),
+            "--generate" => generate = true,
             "-h" | "--help" => positional.push("help".into()),
             "-V" | "--version" => positional.push("version".into()),
             s if s.starts_with("--") => return Err(format!("unknown flag {s}")),
@@ -141,6 +178,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             ("--scopes", scopes.is_some()),
             ("--label", label.is_some()),
             ("--all", all),
+            ("--kind", kind.is_some()),
+            ("--generate", generate),
         ] {
             if set && !allowed.contains(&flag) {
                 return Err(format!("{flag} does not apply to `{name}`"));
@@ -241,6 +280,71 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 other => return Err(format!("unknown `grants {other}` (try `flynnosd help`)")),
             }
         }
+        "secrets" => {
+            let sub = rest
+                .first()
+                .ok_or("`secrets` needs one of: list, show-meta, add, edit, rotate, remove")?;
+            let args = &rest[1..];
+            let one = |what: &str| -> Result<String, String> {
+                match args {
+                    [n] => Ok(n.clone()),
+                    _ => Err(format!(
+                        "`secrets {what}` takes one argument: the secret's name"
+                    )),
+                }
+            };
+            match sub.as_str() {
+                "list" => {
+                    if !args.is_empty() {
+                        return Err("`secrets list` takes no arguments".into());
+                    }
+                    flags_ok(&[])?;
+                    Command::Secrets(Secrets::List)
+                }
+                "show-meta" => {
+                    flags_ok(&[])?;
+                    Command::Secrets(Secrets::ShowMeta { name: one(sub)? })
+                }
+                "add" => {
+                    flags_ok(&["--kind"])?;
+                    Command::Secrets(Secrets::Add {
+                        name: one(sub)?,
+                        kind: kind.clone().unwrap_or_else(|| "token".into()),
+                    })
+                }
+                "edit" => {
+                    flags_ok(&[])?;
+                    Command::Secrets(Secrets::Edit { name: one(sub)? })
+                }
+                "rotate" => {
+                    flags_ok(&["--generate"])?;
+                    Command::Secrets(Secrets::Rotate {
+                        name: one(sub)?,
+                        generate,
+                    })
+                }
+                "remove" => {
+                    flags_ok(&[])?;
+                    Command::Secrets(Secrets::Remove { name: one(sub)? })
+                }
+                other => return Err(format!("unknown `secrets {other}` (try `flynnosd help`)")),
+            }
+        }
+        "ca" => {
+            let sub = rest
+                .first()
+                .ok_or("`ca` needs one of: init, status, trust-bundle")?;
+            if rest.len() > 1 {
+                return Err(format!("`ca {sub}` takes no arguments"));
+            }
+            flags_ok(&[])?;
+            Command::Ca(match sub.as_str() {
+                "init" => CaCmd::Init,
+                "status" => CaCmd::Status,
+                "trust-bundle" => CaCmd::TrustBundle,
+                other => return Err(format!("unknown `ca {other}` (try `flynnosd help`)")),
+            })
+        }
         "version" => Command::Version,
         "help" => Command::Help,
         other => return Err(format!("unknown command `{other}` (try `flynnosd help`)")),
@@ -298,6 +402,65 @@ mod tests {
                 .unwrap_err()
                 .contains("does not apply")
         );
+    }
+
+    #[test]
+    fn secrets_and_ca() {
+        let s = |a: &[&str]| match p(a).unwrap().command {
+            Command::Secrets(s) => s,
+            c => panic!("{c:?}"),
+        };
+        assert_eq!(s(&["secrets", "list"]), Secrets::List);
+        assert_eq!(
+            s(&["secrets", "add", "nuc.token", "--kind", "password"]),
+            Secrets::Add {
+                name: "nuc.token".into(),
+                kind: "password".into()
+            }
+        );
+        assert_eq!(
+            s(&["secrets", "add", "x"]),
+            Secrets::Add {
+                name: "x".into(),
+                kind: "token".into()
+            }
+        );
+        assert_eq!(
+            s(&["secrets", "rotate", "x", "--generate"]),
+            Secrets::Rotate {
+                name: "x".into(),
+                generate: true
+            }
+        );
+        assert_eq!(
+            s(&["secrets", "remove", "x"]),
+            Secrets::Remove { name: "x".into() }
+        );
+        assert_eq!(
+            p(&["ca", "init"]).unwrap().command,
+            Command::Ca(CaCmd::Init)
+        );
+        assert_eq!(
+            p(&["ca", "trust-bundle"]).unwrap().command,
+            Command::Ca(CaCmd::TrustBundle)
+        );
+        for bad in [
+            &["secrets"][..],
+            &["secrets", "nope"],
+            &["secrets", "list", "x"],
+            &["secrets", "add"],
+            &["secrets", "add", "a", "b"],
+            &["secrets", "edit", "a", "--generate"],
+            &["secrets", "rotate", "a", "--kind", "key"],
+            &["secrets", "show-meta"],
+            &["ca"],
+            &["ca", "nope"],
+            &["ca", "init", "x"],
+            &["ca", "init", "--generate"],
+            &["grants", "list", "--kind", "x"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -838,6 +838,7 @@ dependencies = [
 name = "flynnos-devices"
 version = "0.1.0"
 dependencies = [
+ "disc-sha256",
  "serde_json",
  "toml",
 ]

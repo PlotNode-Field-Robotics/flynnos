@@ -20,6 +20,10 @@ pub const LEDGER_LOCK: &str = "disc.seg.lock";
 /// The remote MCP grant store and owner PIN hash (`flynnos-auth`). Secrets'
 /// hashes: never exported, never imported, left out of backups.
 pub const AUTH_DIR: &str = "auth";
+/// Device secrets, the SSH CA key and the connection sockets
+/// (docs/design/devices.md). Never exported, never imported, left out of
+/// backups: a secret that leaves ARCADE is rotated, not restored.
+pub const SECRETS_DIR: &str = "secrets";
 
 /// The most bytes a torn tail may have for start-up to cut it by itself. One
 /// partial batch is the only thing a crash can leave; a bigger "tail" means a

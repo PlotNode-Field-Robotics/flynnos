@@ -17,12 +17,17 @@
 //! credentials and a [`Credentials`] source hands them to plugins.
 #![forbid(unsafe_code)]
 
+pub mod ca;
 pub mod config;
 pub mod fake;
 pub mod holds;
 pub mod hub;
+pub mod linux_host;
+pub mod mask;
 pub mod plugin;
 pub mod schema;
+pub mod secrets;
+pub mod ssh;
 pub mod untrusted;
 
 pub use config::{ConfigError, DeviceConfig, NativeDoor, SshDoor, parse_devices};

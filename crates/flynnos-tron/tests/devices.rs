@@ -377,3 +377,45 @@ fn keys_and_fences_survive_a_restart() {
     assert!(rc > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_stored_secret_in_arguments_or_why_never_reaches_disc_or_the_plan() {
+    use flynnos_devices::secrets::SecretStore;
+    let dir = std::env::temp_dir().join(format!("flynnos-tron-mask-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = SecretStore::open(dir.join("v")).unwrap();
+    store
+        .add("lab.token", "token", "swordfish-0123456789")
+        .unwrap();
+    let fake = Arc::new(FakeDevice::new());
+    let hub = Arc::new(
+        Hub::new(
+            vec![fake.clone()],
+            parse_devices(CFG).unwrap(),
+            Arc::new(store),
+        )
+        .unwrap(),
+    );
+    let t = boot(MemStore::new(), Some(hub));
+    let mut op = set("k", "pw=swordfish-0123456789");
+    op["why"] = json!("because swordfish-0123456789 said so");
+    let p = t.plan_devices(&me(), &Grant::all(), &json!([op])).unwrap();
+    assert!(!format!("{:?}", p.steps).contains("swordfish"));
+    applied(t.apply_devices(&me(), &Grant::all(), p.n, "k1").unwrap());
+    t.reader().read(|v, _| {
+        assert!(!v.device_actions.is_empty());
+        for a in v.device_actions.values() {
+            let all = format!("{:?}", a.rec);
+            assert!(!all.contains("swordfish"), "{all}");
+        }
+        let masked = v
+            .device_actions
+            .values()
+            .any(|a| format!("{:?}", a.rec).contains("[masked]"));
+        assert!(
+            masked,
+            "the masked text is recorded, so the record is not empty of it"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

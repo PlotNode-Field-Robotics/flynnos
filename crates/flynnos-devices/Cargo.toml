@@ -8,6 +8,8 @@ description = "The FlynnOS device hub (docs/design/devices.md): a registry of de
 license.workspace = true
 
 [dependencies]
+# The control-socket name is a hash of device and principal (std only).
+disc-sha256 = { path = "../disc-sha256" }
 serde_json = "1"
 # Config parser, as in flynnosd: a generic table, no derive macros.
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
