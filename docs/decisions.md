@@ -292,3 +292,9 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 4. Grants live on ARCADE in a locked auth folder, outside the ledger and exports.
 5. Refresh reuse grace: up to 3 within 30 seconds.
 6. Claude Code's localhost login is built and tested, then shipped switched off.
+
+## F-031 (2026-12-06): Claude has its own admin account on ARCADE
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 12:03).
+1. Claude logs in to ARCADE as its own user `claude` (sudo), not as `flynn`.
+2. Claude keeps full sudo. The remote-access PIN protects against outsiders, not against Claude; Claude's admin actions are audited (sudo logs, I/O TOWER).
+3. The Claude app's MCP connection uses its own key on `flynn`'s account, locked to running `flynnos-mcp` only (no shell).
