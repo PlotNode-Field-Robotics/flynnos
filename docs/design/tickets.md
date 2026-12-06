@@ -200,8 +200,8 @@ FlynnOS and S.A.W. use one write-safety MCP engine, not two. The engine covers:
 
 S.A.W. Phase B already has most of it (`sawbones-mvp-host` plan and journal, `sawbones-mcp`). The ask to the S.A.W. team: split the generic parts into a crate that doesn't depend on the bench. FlynnOS depends on it as a git dependency pinned to a commit. FlynnOS's own code is the item store over DISC and the ticket model.
 
-## Human view (note)
+## Human view (approved)
+Designed and approved in F-020 to F-022. Screens: `docs/design/mockups/tickets-view-r1/`. Rules: `tickets-spec.md` §11 (lanes, moves per kind, the seen marker, capture, bulk). Every edit goes through TRON (preview when there are knock-on effects, receipt, undo). Attachments open in the shared viewer (`viewer.md`).
 
-The tickets view for Flynn is being designed now (F-018 lifts the UI hold for the main view only; the tickets view is next). His wants are in everything-app `docs/source/2026-12-05-ui-3.md`; see "Next designs" in `ui.md`.
-- It edits through TRON like any other client: preview, apply, receipt. It has no side door.
-- It opens attachments in the shared media viewer (one system-wide viewer, still to be designed; see `ui.md`).
+## MCP tool surface (F-023)
+Few general tools. Always loaded: `brief`, `find`, `get`, `plan`, `apply`. Plugins add operation types and registries (`get @system`, `find` over logs), never new tools. Budget measured in tokens and checked in CI. Research: `docs/research/tool-budget/`.
