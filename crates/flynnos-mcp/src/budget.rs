@@ -75,14 +75,24 @@ pub fn surface_hash(catalog: &[ToolDef], instructions: &str) -> String {
         .collect()
 }
 
-/// The conservative offline estimate: characters / 3.0, rounded up.
+/// Characters per real token, times 100 (integer math: the same estimate on
+/// every platform). Calibrated on the first real `count_tokens` refresh
+/// (2026-12-06): rendered characters per counted token were 2.70 brief, 2.20
+/// find, 2.22 get, 2.43 history, 2.29 plan, 2.31 apply, 2.33 claim, 2.30
+/// release, 2.23 comment. This is the minimum (find, 2.197) rounded down, so
+/// the estimate does not undercount any tool measured so far. The old chars/3
+/// undercounted by about 35%. Re-derive it with `tool-budget chars` and the
+/// counts after any refresh.
+pub const CHARS_PER_TOKEN_X100: u64 = 219;
+
+/// The conservative offline estimate: characters / 2.19, rounded up.
 pub fn estimate_tokens(s: &str) -> u64 {
-    (s.chars().count() as u64).div_ceil(3)
+    (s.chars().count() as u64 * 100).div_ceil(CHARS_PER_TOKEN_X100)
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
-    /// true: counts are chars/3.0 estimates, not `count_tokens` results.
+    /// true: counts are chars/2.19 estimates, not `count_tokens` results.
     pub estimated: bool,
     /// Free text: how the counts were made.
     pub method: String,
@@ -142,7 +152,7 @@ impl Snapshot {
     pub fn estimate(catalog: &[ToolDef], instructions: &str) -> Snapshot {
         Snapshot {
             estimated: true,
-            method: "estimate: characters / 3.0, rounded up (conservative); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`".into(),
+            method: "estimate: characters / 2.19, rounded up (minimum chars per token seen in the 2026-12-06 count_tokens refresh; conservative); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`".into(),
             hash: surface_hash(catalog, instructions),
             instructions_tokens: estimate_tokens(instructions),
             tools: catalog
@@ -236,7 +246,7 @@ pub fn check(catalog: &[ToolDef], instructions: &str, snap: &Snapshot) -> Report
         ));
     }
     if snap.estimated {
-        r.warnings.push("snapshot is an estimate (chars/3.0), not count_tokens output; refresh it with an API key".into());
+        r.warnings.push("snapshot is an estimate (chars/2.19), not count_tokens output; refresh it with an API key".into());
     }
     r
 }
