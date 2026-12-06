@@ -12,11 +12,6 @@ pub const ALWAYS_WARN: u64 = 5_000;
 pub const ALWAYS_FAIL: u64 = 10_000;
 /// One tool, rendered as Claude sees it.
 pub const TOOL_MAX: u64 = 600;
-/// Tools allowed above [`TOOL_MAX`], with their own cap. F-023 says 600 for
-/// every tool; `find` is over it because one tool carries both the single
-/// query and the batch form. DECISION NEEDED: split the batch form out, or
-/// accept this cap. Keep this list empty if you can.
-pub const TOOL_MAX_OVERRIDES: &[(&str, u64)] = &[("find", 900)];
 /// The whole catalogue.
 pub const CATALOGUE_WARN: u64 = 15_000;
 pub const CATALOGUE_FAIL: u64 = 25_000;
@@ -196,18 +191,9 @@ pub fn check(catalog: &[ToolDef], instructions: &str, snap: &Snapshot) -> Report
         if d.always_load {
             r.always_loaded += t;
         }
-        let max = TOOL_MAX_OVERRIDES
-            .iter()
-            .find(|(n, _)| *n == d.name)
-            .map_or(TOOL_MAX, |(_, m)| *m);
-        if t > max {
+        if t > TOOL_MAX {
             r.errors
-                .push(format!("tool {} is {t} tokens (max {max})", d.name));
-        } else if t > TOOL_MAX {
-            r.warnings.push(format!(
-                "tool {} is {t} tokens, over {TOOL_MAX} (allowed up to {max}, see TOOL_MAX_OVERRIDES)",
-                d.name
-            ));
+                .push(format!("tool {} is {t} tokens (max {TOOL_MAX})", d.name));
         }
         let first = first_sentence(&d.description);
         if first.trim().is_empty() {

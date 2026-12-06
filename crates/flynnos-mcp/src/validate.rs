@@ -37,6 +37,18 @@ fn type_ok(t: &str, v: &Value) -> bool {
 }
 
 pub fn check(schema: &Value, v: &Value, path: &str, out: &mut Vec<ArgError>) {
+    check_in(schema, schema, v, path, out);
+}
+
+/// `root` resolves local `$ref`s ("#/$defs/...", a JSON Pointer).
+fn check_in(root: &Value, schema: &Value, v: &Value, path: &str, out: &mut Vec<ArgError>) {
+    if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
+        match r.strip_prefix('#').and_then(|p| root.pointer(p)) {
+            Some(target) => check_in(root, target, v, path, out),
+            None => out.push(e(path, format!("schema $ref {r} does not resolve"))),
+        }
+        return;
+    }
     let shown = if path.is_empty() { "arguments" } else { path };
     if let Some(t) = schema.get("type") {
         let ok = match t {
@@ -103,12 +115,35 @@ pub fn check(schema: &Value, v: &Value, path: &str, out: &mut Vec<ArgError>) {
         }
         if let Some(items) = schema.get("items") {
             for (i, x) in a.iter().enumerate() {
-                check(items, x, &format!("{path}/{i}"), out);
+                check_in(root, items, x, &format!("{path}/{i}"), out);
             }
         }
     }
     if let Some(o) = v.as_object() {
-        let props = schema.get("properties").and_then(Value::as_object);
+        // properties of this schema plus those of its `allOf` branches
+        let mut merged = serde_json::Map::new();
+        let mut branches = vec![schema];
+        for b in schema
+            .get("allOf")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let t = match b.get("$ref").and_then(Value::as_str) {
+                Some(r) => r
+                    .strip_prefix('#')
+                    .and_then(|p| root.pointer(p))
+                    .unwrap_or(b),
+                None => b,
+            };
+            branches.push(t);
+        }
+        for b in &branches {
+            if let Some(p) = b.get("properties").and_then(Value::as_object) {
+                merged.extend(p.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        let props = (!merged.is_empty()).then_some(&merged);
         if let Some(req) = schema.get("required").and_then(Value::as_array) {
             for r in req.iter().filter_map(Value::as_str) {
                 if !o.contains_key(r) {
@@ -116,10 +151,11 @@ pub fn check(schema: &Value, v: &Value, path: &str, out: &mut Vec<ArgError>) {
                 }
             }
         }
-        let closed = schema.get("additionalProperties") == Some(&Value::Bool(false));
+        let closed = schema.get("additionalProperties") == Some(&Value::Bool(false))
+            || schema.get("unevaluatedProperties") == Some(&Value::Bool(false));
         for (k, x) in o {
             match props.and_then(|p| p.get(k)) {
-                Some(s) => check(s, x, &format!("{path}/{k}"), out),
+                Some(s) => check_in(root, s, x, &format!("{path}/{k}"), out),
                 None if closed => {
                     let known: Vec<&str> = props
                         .map(|p| p.keys().map(String::as_str).collect())
@@ -131,7 +167,7 @@ pub fn check(schema: &Value, v: &Value, path: &str, out: &mut Vec<ArgError>) {
                 }
                 None => {
                     if let Some(ap) = schema.get("additionalProperties").filter(|a| a.is_object()) {
-                        check(ap, x, &format!("{path}/{k}"), out);
+                        check_in(root, ap, x, &format!("{path}/{k}"), out);
                     }
                 }
             }

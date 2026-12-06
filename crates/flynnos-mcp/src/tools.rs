@@ -49,7 +49,7 @@ fn key_prop() -> Value {
         "description":"Your own unique key for this call, 8-128 characters (a uuid is fine). Send the same key to retry safely."})
 }
 fn max_bytes() -> Value {
-    json!({"type":"integer","minimum":500,"maximum":200000,"description":"Response budget in bytes (default 24000). A cut result says truncated and names the argument that narrows it."})
+    json!({"type":"integer","minimum":500,"maximum":200000,"description":"Response byte budget (default 24000); queries share it."})
 }
 
 /// The properties of one find query (the same whether it stands alone or is
@@ -57,13 +57,13 @@ fn max_bytes() -> Value {
 fn find_query_props() -> Value {
     json!({
         "kinds":{"type":"array","items":{"type":"string"},"maxItems":10},
-        "state":{"type":"string","enum":["open","closed","any"],"description":"Default open."},
+        "state":{"type":"string","enum":["open","closed","any"]},
         "filter":{"type":"object","description":"field -> value, or field -> {op: value}."},
-        "text":{"type":"string","maxLength":200,"description":"Every word must appear in the id or a text field."},
-        "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Fields per row (default: summary)."},
+        "text":{"type":"string","maxLength":200,"description":"All words must match."},
+        "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Fields per row."},
         "order":{"type":"string","enum":["id","-id","updated","-updated"]},
-        "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Rows per page (default 25)."},
-        "cursor":{"type":"string","description":"next_cursor of the previous page."},
+        "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Rows per page."},
+        "cursor":{"type":"string","description":"next_cursor from the last page."},
         "count_only":{"type":"boolean"}
     })
 }
@@ -84,28 +84,27 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search, list and count items (tasks, epics, tickets) by kind, status, text or filter; one query or up to 10 in one call. Returns compact rows, counts and a cursor; each row carries v, the version to send back as expected_version. Examples: {\"text\":\"login\"}; {\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"},\"fields\":[\"title\"]}; {\"queries\":[{\"label\":\"mine\",\"filter\":{\"claimed\":true}},{\"count_only\":true}]}. Filter keys: item fields, kind, parent, closed, claimed, blocked, has_children; operators: eq, ne, in, lt, lte, gt, gte, exists, contains. Batch queries share one max_bytes budget; a cut query reports next_cursor, an unaffordable one is in skipped_queries. Read-only.".into(),
+            description: "Search, list and count items (tasks, epics) by kind, status, text or filter; one query or up to 10. Returns compact rows and a cursor; rows carry v (send back as expected_version). Examples: {\"text\":\"login\"}; {\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"},\"fields\":[\"title\"]}; {\"queries\":[{\"count_only\":true},{\"text\":\"login\"}]}. Filter keys: item fields, kind, parent, closed, claimed, blocked, has_children; operators: eq, ne, in, lt, lte, gt, gte, exists, contains. Read-only.".into(),
             schema: {
-                let single = find_query_props();
-                // inside `queries` the properties repeat without their prose
-                // (the top-level copy explains them); this keeps find small
-                let mut q = single.clone();
+                // One Query definition (with its prose). The single form is
+                // that definition plus the batch fields; each entry of
+                // `queries` is that definition, closed.
+                let mut q = find_query_props();
                 if let Some(m) = q.as_object_mut() {
-                    for v in m.values_mut() {
-                        if let Some(o) = v.as_object_mut() {
-                            o.remove("description");
-                        }
-                    }
+                    m.insert("label".into(), json!({"type":"string","maxLength":80,"description":"Echoed back."}));
                 }
-                q.as_object_mut().map(|m| m.insert("label".into(), json!({"type":"string","maxLength":80,"description":"Echoed on this query's result."})));
-                let mut props = single;
-                if let Some(m) = props.as_object_mut() {
-                    m.insert("queries".into(), json!({"type":"array","minItems":1,"maxItems":10,"description":"Up to 10 queries; put kinds, filter and the rest inside each, not beside this list.",
-                        "items":{"type":"object","additionalProperties":false,"properties":q}}));
-                    m.insert("max_bytes".into(), max_bytes());
-                    m.insert("cost_hint".into(), json!({"type":"boolean","description":"Add what this result cost and cheaper ways to ask."}));
-                }
-                obj(props, vec![])
+                json!({
+                    "type":"object",
+                    "$defs":{"Query":{"type":"object","properties":q}},
+                    "allOf":[{"$ref":"#/$defs/Query"}],
+                    "properties":{
+                        "queries":{"type":"array","minItems":1,"maxItems":10,"description":"Up to 10 queries.",
+                            "items":{"allOf":[{"$ref":"#/$defs/Query"}],"unevaluatedProperties":false}},
+                        "max_bytes": max_bytes(),
+                        "cost_hint":{"type":"boolean","description":"Add the cost."}
+                    },
+                    "unevaluatedProperties":false
+                })
             },
             read_only: true, destructive: false, idempotent: true, write: false, always_load: true,
         },

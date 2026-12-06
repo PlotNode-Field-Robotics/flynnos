@@ -101,9 +101,9 @@ fn catalog_is_strict_honest_and_deterministic() {
         ]
     );
     for d in &t.core.catalog {
-        assert_eq!(
-            d.schema["additionalProperties"],
-            json!(false),
+        assert!(
+            d.schema["additionalProperties"] == json!(false)
+                || d.schema["unevaluatedProperties"] == json!(false),
             "{} schema must be closed",
             d.name
         );
