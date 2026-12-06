@@ -566,7 +566,7 @@ fn screenshot(args: &[String]) -> Result<(), String> {
             feed(&mut model, &live);
             tick += 1_000;
             model.update(Event::Tick { elapsed_ms: tick });
-            let path = format!("{dir}/{:02}-{}.ppm", i + 1, step.name);
+            let path = format!("{dir}/{}.ppm", step.name);
             shoot(&mut model, &mut glyphs, &path)?;
             eprintln!("portal: tour step {} {}", i + 1, step.name);
         }
