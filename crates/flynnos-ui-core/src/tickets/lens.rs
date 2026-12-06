@@ -23,7 +23,7 @@ impl TicketsLens {
     /// A lens over a service. It loads the list at once.
     pub fn new(backend: Box<dyn TicketsBackend>) -> Self {
         TicketsLens {
-            s: State::new(backend),
+            s: State::new(Box::new(super::sanitise::Sanitised::new(backend))),
         }
     }
 }
@@ -88,6 +88,12 @@ impl Lens for TicketsLens {
             panel("tickets.lane.prev", "Focus the lane to the left")
                 .key("h")
                 .key("left"),
+            // `l` is the global "focus Logs" (ui.focus.logs). On the Tickets
+            // panel, `l` means "the lane to the right" so that h and l move
+            // between lanes like in vim. This is a deliberate, panel-scoped
+            // override: with focus elsewhere `l` still focuses Logs, and the
+            // Logs panel stays reachable here by its panel key or the
+            // command palette.
             panel("tickets.lane.next", "Focus the lane to the right")
                 .override_key("l")
                 .key("right"),
@@ -119,6 +125,7 @@ impl Lens for TicketsLens {
             panel("tickets.release", "Release Claude's claim (owner)").key("R"),
             panel("tickets.undo", "Undo the last change (15 min)").key("u"),
             panel("tickets.refresh", "Reload the list").key("ctrl-r"),
+            panel("tickets.more", "Load the next page of the list").key("+"),
             // Dialogs.
             overlay("tickets.filter.apply", "Apply the filter", OV_FILTER).key("enter"),
             overlay("tickets.comment.send", "Send the comment", OV_COMMENT).key("enter"),
@@ -235,12 +242,7 @@ impl Lens for TicketsLens {
         match overlay {
             Some(OV_CAPTURE) => Some(self.s.capture_paste(text, true)),
             // Free text into the question panel's own answer.
-            Some(OV_QUESTION) if self.s.question_wants_text() => {
-                for c in text.lines().next().unwrap_or("").chars() {
-                    let _ = self.s.question_text_key(KeyPress::ch(c));
-                }
-                Some(LensOutcome::None)
-            }
+            Some(OV_QUESTION) if self.s.question_wants_text() => Some(self.s.question_paste(text)),
             Some(_) => None,
             None => Some(self.s.capture_paste(text, false)),
         }
@@ -352,6 +354,7 @@ impl Lens for TicketsLens {
             "tickets.release" => return s.release(),
             "tickets.undo" => return s.undo(),
             "tickets.refresh" => s.reload(None),
+            "tickets.more" => return s.load_more(),
             "tickets.filter.apply" => return s.apply_filter(),
             "tickets.comment.send" => return s.send_comment(),
             "tickets.fields.next" => {

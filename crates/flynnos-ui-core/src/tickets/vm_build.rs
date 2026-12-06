@@ -63,6 +63,25 @@ impl State {
         }
     }
 
+    /// The "more…" row under a list that `find` did not return whole.
+    fn more_line(&self) -> Option<String> {
+        if self.next_cursor.is_some() {
+            Some(format!(
+                "more… {} of {} · + loads the next page",
+                self.rows.len(),
+                self.count
+            ))
+        } else if self.truncated {
+            Some(format!(
+                "cut short at {} of {} · narrow the filter",
+                self.rows.len(),
+                self.count
+            ))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn chips(&self) -> Vec<Chip> {
         let q = &self.query;
         let mut chips = vec![Chip {
@@ -150,6 +169,7 @@ impl State {
             detail_open: self.detail_open,
             status,
             empty: "no tickets match · C clears the filter".into(),
+            more: self.more_line(),
         }
     }
 
@@ -622,7 +642,10 @@ impl State {
                 Some(ModalVm {
                     title: format!("QUESTION · {}", q.id),
                     prompt,
-                    input: q.free.as_ref().map(|t| ("answer".to_string(), t.clone())),
+                    input: q
+                        .free
+                        .as_ref()
+                        .map(|t| ("answer".to_string(), t.replace('\n', " ⏎ "))),
                     lines,
                     selected: if q.free.is_some() { None } else { q.sel },
                     note,
@@ -644,7 +667,7 @@ impl State {
             }),
             Modal::Preview { plan, title } => {
                 let mut lines: Vec<Line> = plan
-                    .rows
+                    .preview
                     .iter()
                     .map(|r| vec![Span::new(r.clone(), Role::Text)])
                     .collect();
@@ -656,6 +679,12 @@ impl State {
                 }
                 for w in &plan.warnings {
                     lines.push(vec![Span::new(format!("warning: {w}"), Role::TextDim)]);
+                }
+                if plan.expires_in_s > 0 && plan.expires_in_s < 60 {
+                    lines.push(vec![Span::new(
+                        format!("this preview expires in {}s", plan.expires_in_s),
+                        Role::TextDim,
+                    )]);
                 }
                 Some(ModalVm {
                     title: format!("PREVIEW · {}", title.to_uppercase()),

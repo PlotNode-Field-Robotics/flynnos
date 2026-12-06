@@ -16,13 +16,14 @@ pub mod data;
 pub mod fake;
 mod lanes;
 mod lens;
+pub mod sanitise;
 mod state;
 pub mod vm;
 mod vm_build;
 
 pub use backend::{
-    BackendError, Cmp, Op, PickItem, PickKind, Plan, Query, Receipt, SortKey, StateFilter, Term,
-    TicketsBackend,
+    BackendError, ClaimRef, Cmp, Effects, Op, Page, PickItem, PickKind, Plan, Query, Receipt,
+    Replanned, SortKey, StateFilter, Term, TicketsBackend,
 };
 pub use capture::{CAPTURE_MAX, recommended_index, split_lines};
 pub use fake::FakeBackend;
@@ -37,13 +38,13 @@ impl<T: TicketsBackend> TicketsBackend for Rc<RefCell<T>> {
     fn is_owner(&self) -> bool {
         self.borrow().is_owner()
     }
-    fn capture(&mut self, subjects: &[String]) -> backend::Result<Receipt> {
-        self.borrow_mut().capture(subjects)
+    fn capture(&mut self, subjects: &[String], key: &str) -> backend::Result<Receipt> {
+        self.borrow_mut().capture(subjects, key)
     }
     fn today(&self) -> String {
         self.borrow().today()
     }
-    fn find(&mut self, query: &Query) -> backend::Result<Vec<data::Row>> {
+    fn find(&mut self, query: &Query) -> backend::Result<Page> {
         self.borrow_mut().find(query)
     }
     fn get(&mut self, id: &str) -> backend::Result<data::Ticket> {
@@ -58,13 +59,18 @@ impl<T: TicketsBackend> TicketsBackend for Rc<RefCell<T>> {
     fn plan(&mut self, ops: &[Op]) -> backend::Result<Plan> {
         self.borrow_mut().plan(ops)
     }
-    fn apply(&mut self, plan_id: &str) -> backend::Result<Receipt> {
-        self.borrow_mut().apply(plan_id)
+    fn apply(&mut self, plan_id: &str, key: &str) -> backend::Result<Receipt> {
+        self.borrow_mut().apply(plan_id, key)
     }
-    fn comment(&mut self, id: &str, body: &str) -> backend::Result<Receipt> {
-        self.borrow_mut().comment(id, body)
+    fn comment(&mut self, id: &str, body: &str, key: &str) -> backend::Result<Receipt> {
+        self.borrow_mut().comment(id, body, key)
     }
-    fn release(&mut self, id: &str, reason: &str) -> backend::Result<Receipt> {
-        self.borrow_mut().release(id, reason)
+    fn release(
+        &mut self,
+        claims: &[ClaimRef],
+        reason: &str,
+        key: &str,
+    ) -> backend::Result<Receipt> {
+        self.borrow_mut().release(claims, reason, key)
     }
 }

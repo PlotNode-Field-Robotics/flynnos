@@ -10,6 +10,13 @@ pub(super) const OV_CAPTURE: &str = "tickets.capture";
 pub(super) const OV_QUESTION: &str = "tickets.question";
 /// The most ideas one capture call takes (spec section 8.1).
 pub const CAPTURE_MAX: usize = 200;
+/// The longest idea (spec section 8.1: a subject is 1 to 200 characters).
+pub const IDEA_MAX: usize = 200;
+/// The most text one paste into the capture box may carry. A bigger paste is
+/// refused whole, so a stray clipboard cannot flood the view.
+pub const PASTE_MAX: usize = 64 * 1024;
+/// The longest free answer, in characters.
+pub const ANSWER_MAX: usize = 4000;
 
 pub(super) struct CaptureState {
     /// Lines pasted (or typed and accepted) so far, one idea each.
@@ -83,8 +90,12 @@ impl State {
     // ---- quick capture -----------------------------------------------------
 
     pub(super) fn open_capture(&mut self) -> LensOutcome {
-        if matches!(self.modal, Modal::Capture(_)) {
-            return LensOutcome::None;
+        match self.modal {
+            Modal::Capture(_) => return LensOutcome::None,
+            // `i` is a global key: it must not replace a dialog that is open
+            // (an editor half filled in, a preview waiting to be applied).
+            Modal::None => {}
+            _ => return msg("finish or cancel this dialog first (esc), then press i"),
         }
         self.modal = Modal::Capture(CaptureState {
             lines: Vec::new(),
@@ -113,10 +124,38 @@ impl State {
         let Modal::Capture(c) = &mut self.modal else {
             return LensOutcome::None;
         };
+        if text.len() > PASTE_MAX {
+            c.error = Some(format!(
+                "that paste is {} KiB: the limit is {} KiB. Nothing was added.",
+                text.len().div_ceil(1024),
+                PASTE_MAX / 1024
+            ));
+            return out;
+        }
         let lines = split_lines(text);
+        if let Some((i, l)) = lines
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.chars().count() > IDEA_MAX)
+        {
+            c.error = Some(format!(
+                "line {} is {} characters: an idea is at most {IDEA_MAX}. Nothing was added.",
+                i + 1,
+                l.chars().count()
+            ));
+            return out;
+        }
         let single_line = !text.trim_end().contains('\n');
         if single_line {
-            c.input.push_str(text.trim());
+            let joined = format!("{}{}", c.input, text.trim());
+            if joined.chars().count() > IDEA_MAX {
+                c.error = Some(format!(
+                    "that makes {} characters: an idea is at most {IDEA_MAX}. Nothing was added.",
+                    joined.chars().count()
+                ));
+                return out;
+            }
+            c.input = joined;
         } else {
             let mut all = c.lines.clone();
             if !c.input.trim().is_empty() {
@@ -157,7 +196,8 @@ impl State {
             ));
             return LensOutcome::None;
         }
-        match self.backend.capture(&subjects) {
+        let key = self.new_key();
+        match self.backend.capture(&subjects, &key) {
             Ok(rc) => {
                 self.modal = Modal::None;
                 let n = rc.created.len();
@@ -172,6 +212,7 @@ impl State {
                     rc.id
                 ));
                 self.receipt = Some(rc.id);
+                self.receipt_undoable = rc.undoable;
                 self.reload(None);
                 seq(vec![close(), msg(self.status_text())])
             }
@@ -263,6 +304,28 @@ impl State {
         })
     }
 
+    /// Pasted text into the free answer: kept verbatim, line breaks and all
+    /// (an answer is the owner's own words). Over the cap it is refused whole.
+    pub(super) fn question_paste(&mut self, text: &str) -> LensOutcome {
+        let Modal::Question(q) = &mut self.modal else {
+            return LensOutcome::None;
+        };
+        let Some(buf) = q.free.as_mut() else {
+            return LensOutcome::None;
+        };
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let total = buf.chars().count() + text.chars().count();
+        if total > ANSWER_MAX {
+            q.error = Some(format!(
+                "that makes {total} characters: an answer is at most {ANSWER_MAX}. Nothing was added."
+            ));
+            return LensOutcome::None;
+        }
+        buf.push_str(&text);
+        q.error = None;
+        LensOutcome::None
+    }
+
     /// Send: plans the `answer` (always previewed, with its knock-ons).
     /// Disabled when this connection is not the verified owner (F-025).
     pub(super) fn question_send(&mut self) -> LensOutcome {
@@ -278,7 +341,8 @@ impl State {
             return msg(why);
         }
         let answer = match (&q.free, q.sel) {
-            (Some(text), _) if !text.trim().is_empty() => text.trim().to_string(),
+            // Verbatim: not trimmed, not reflowed.
+            (Some(text), _) if !text.trim().is_empty() => text.clone(),
             (Some(_), _) => {
                 q.error = Some("write an answer, or pick a choice".into());
                 return LensOutcome::None;
@@ -293,6 +357,7 @@ impl State {
             id: q.id.clone(),
             version: q.version,
             answer,
+            reason: None,
         };
         match self.commit(vec![op], "answer") {
             super::state::Committed::Applied => {

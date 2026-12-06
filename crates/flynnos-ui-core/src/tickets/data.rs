@@ -406,6 +406,8 @@ impl Value {
 /// Who holds a live claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Holder {
+    /// `cl-N`, what `release` takes.
+    pub claim: String,
     pub agent: String,
     pub expires_in_s: u32,
 }
