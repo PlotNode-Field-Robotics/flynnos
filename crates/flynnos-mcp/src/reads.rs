@@ -51,11 +51,9 @@ impl FindErr {
             errs,
         }
     }
-    fn into_result(self) -> CallToolResult {
-        error(self.code, self.message, json!({}), &self.errs)
-    }
     fn to_value(&self) -> Value {
         json!({"error": {"code": self.code, "message": self.message,
+            "legal_next": crate::result::legal_next(self.code),
             "argument_errors": self.errs.iter().map(|a| json!({"argument": a.argument, "code": a.code, "message": a.message})).collect::<Vec<_>>()}})
     }
 }
@@ -158,21 +156,10 @@ where
         k
     }
 
+    /// Every find is a batch: the schema requires `queries` (one query is a
+    /// one-item list).
     pub(crate) fn find(&self, args: &Value) -> CallToolResult {
-        if args.get("queries").is_some() {
-            return self.find_many(args);
-        }
-        match self.find_one(
-            args,
-            Self::max_bytes(args),
-            args.get("cost_hint")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            None,
-        ) {
-            Ok(o) => read_ok(o),
-            Err(e) => e.into_result(),
-        }
+        self.find_many(args)
     }
 
     /// Many queries in one call and one byte budget. The budget is shared:

@@ -1,6 +1,6 @@
 {
   "estimated": true,
-  "hash": "0b985d5fcc4ea8193885c93083426a0af1674ec7c8311acdf8ef7ca0a8812c7c",
+  "hash": "bf4c218726261548b66af956e30a3b901eeaf04977a6c53710bf6cbc65b5ce33",
   "instructions_tokens": 117,
   "method": "estimate: characters / 3.0, rounded up (conservative); refresh with `cargo run -p flynnos-mcp --bin tool-budget -- refresh`",
   "tools": [
@@ -10,7 +10,7 @@
     },
     {
       "name": "find",
-      "tokens": 590
+      "tokens": 591
     },
     {
       "name": "get",

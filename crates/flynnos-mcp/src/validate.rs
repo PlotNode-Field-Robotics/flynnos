@@ -120,30 +120,7 @@ fn check_in(root: &Value, schema: &Value, v: &Value, path: &str, out: &mut Vec<A
         }
     }
     if let Some(o) = v.as_object() {
-        // properties of this schema plus those of its `allOf` branches
-        let mut merged = serde_json::Map::new();
-        let mut branches = vec![schema];
-        for b in schema
-            .get("allOf")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let t = match b.get("$ref").and_then(Value::as_str) {
-                Some(r) => r
-                    .strip_prefix('#')
-                    .and_then(|p| root.pointer(p))
-                    .unwrap_or(b),
-                None => b,
-            };
-            branches.push(t);
-        }
-        for b in &branches {
-            if let Some(p) = b.get("properties").and_then(Value::as_object) {
-                merged.extend(p.iter().map(|(k, v)| (k.clone(), v.clone())));
-            }
-        }
-        let props = (!merged.is_empty()).then_some(&merged);
+        let props = schema.get("properties").and_then(Value::as_object);
         if let Some(req) = schema.get("required").and_then(Value::as_array) {
             for r in req.iter().filter_map(Value::as_str) {
                 if !o.contains_key(r) {
@@ -151,8 +128,7 @@ fn check_in(root: &Value, schema: &Value, v: &Value, path: &str, out: &mut Vec<A
                 }
             }
         }
-        let closed = schema.get("additionalProperties") == Some(&Value::Bool(false))
-            || schema.get("unevaluatedProperties") == Some(&Value::Bool(false));
+        let closed = schema.get("additionalProperties") == Some(&Value::Bool(false));
         for (k, x) in o {
             match props.and_then(|p| p.get(k)) {
                 Some(s) => check_in(root, s, x, &format!("{path}/{k}"), out),

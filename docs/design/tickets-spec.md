@@ -237,7 +237,7 @@ Core (always loaded): `brief`, `find`, `get`, `history`, `plan`, `apply`, `captu
 | Tool | Input (sketch) | Output (sketch) | Batch form |
 |---|---|---|---|
 | `brief` | `{since?:"m:120", limit?:1..50, sections?:[]}` | §8.4 | sections chosen in one call |
-| `find` | `{queries:[Query]≤10}` or one `Query`; `Query = {view?, kinds?, state?:open\|closed\|unconfirmed\|any, filter?, text?, fields?, order?, group_by?, limit?, cursor?, count_only?}` | `{results:[{q:0, cols:[…], rows:[[…]], count, next_cursor?, truncated?, narrow?}]}` | many queries, one budget split evenly; an unused share passes on |
+| `find` | `{queries:[Query]≤10, max_bytes?, cost_hint?}` (always a list; one query is a one-item list; `Query` is defined once under `$defs` and referenced by `$ref`); `Query = {view?, kinds?, state?:open\|closed\|unconfirmed\|any, filter?, text?, fields?, order?, group_by?, limit?, cursor?, count_only?}` | `{results:[{q:0, cols:[…], rows:[[…]], count, next_cursor?, truncated?, narrow?}]}` | many queries, one budget split evenly; an unused share passes on |
 | `get` | `{ids:[…]≤100, view?:summary\|work\|full\|history, fields?, include?:["links","backlinks","comments","attachments","meters","readings","location","log","instances"]}` | `{items:[{id, v, …}], missing:[]}` | ids may mix namespaces and `@registries` |
 | `history` | `{targets?:[…]≤50, since?:"m:N", limit?}` | `{entries:[{id, v, seq, by, at, op, changed, reason?, receipt}]}`; with `since` a feed and `next` marker | many targets |
 | `plan` | `{ops:[Op]≤200, claim?}` | `{plan_id, expires_in_s, preview:[…], effects:{created, updated, linked, closed, spawned}, warnings:[], apply:{…}}` or `{problems:[…], conflicts:[…]}` | the batch |

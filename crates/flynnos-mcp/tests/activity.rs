@@ -102,7 +102,7 @@ fn a_plan_and_apply_become_one_turn_with_ghost_ops_and_a_receipt() {
         json!({"plan_id": p["plan_id"], "idempotency_key": "key-lc-0001"}),
     );
     assert!(!err, "{a}");
-    call(&c, "find", json!({}));
+    call(&c, "find", json!({"queries":[{}]}));
 
     let evs = c.activity.snapshot();
     let got: Vec<Event> = sub.drain().iter().map(|e| Event::clone(e)).collect();
@@ -130,7 +130,7 @@ fn a_plan_and_apply_become_one_turn_with_ghost_ops_and_a_receipt() {
     let next = reconstruct(&evs, turns[1]);
     assert_eq!(next.calls[0].tool.as_deref(), Some("find"));
     assert!(
-        next.calls[0].text.contains("rows"),
+        next.calls[0].text.contains("results"),
         "{}",
         next.calls[0].text
     );
@@ -200,8 +200,12 @@ fn no_sensitive_value_reaches_any_event() {
         json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:9","set":{"serial":"SECRET-3"}}]}),
     );
     // a filter on a sensitive field is refused
-    call(&c, "find", json!({"filter":{"serial":"SECRET-1"}}));
-    call(&c, "find", json!({"text":"SECRET"}));
+    call(
+        &c,
+        "find",
+        json!({"queries":[{"filter":{"serial":"SECRET-1"}}]}),
+    );
+    call(&c, "find", json!({"queries":[{"text":"SECRET"}]}));
     call(&c, "get", json!({"ids":["AS-1"],"view":"full"}));
     call(&c, "get", json!({"ids":["AS-1"],"view":"history"}));
     call(&c, "history", json!({"id":"AS-1"}));
@@ -328,7 +332,11 @@ fn concurrent_calls_from_two_agents_stay_apart() {
             let c = c.clone();
             std::thread::spawn(move || {
                 for _ in 0..20 {
-                    c.call("find", json!({}).as_object().cloned(), &who(agent));
+                    c.call(
+                        "find",
+                        json!({"queries":[{}]}).as_object().cloned(),
+                        &who(agent),
+                    );
                 }
             })
         })
@@ -355,7 +363,12 @@ fn an_explicit_turn_key_from_the_transport_is_used() {
         mcp_session_hash: None,
     };
     let args = || json!({}).as_object().cloned();
-    c.call_with("find", args(), &who("a"), &m("turn-1"));
+    c.call_with(
+        "find",
+        json!({"queries":[{}]}).as_object().cloned(),
+        &who("a"),
+        &m("turn-1"),
+    );
     c.call_with("brief", args(), &who("a"), &m("turn-2"));
     c.call_with(
         "get",

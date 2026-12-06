@@ -74,16 +74,26 @@ fn call(c: &Core<MemStore>, name: &str, args: Value) -> (Value, bool, String) {
             session: "s".into(),
         }),
     };
+    // find takes only queries: one question is a one-item list, and that
+    // query's result (or refusal) is what these tests look at
+    let one = name == "find";
+    let args = if one {
+        json!({"queries": [args]})
+    } else {
+        args
+    };
     let r = c.call(name, args.as_object().cloned(), &who);
     let text = serde_json::to_value(&r.content).unwrap()[0]["text"]
         .as_str()
         .unwrap_or("")
         .to_owned();
-    (
-        r.structured_content.clone().unwrap_or(Value::Null),
-        r.is_error.unwrap_or(false),
-        text,
-    )
+    let sc = r.structured_content.clone().unwrap_or(Value::Null);
+    if one && !r.is_error.unwrap_or(false) {
+        let q = sc["results"][0].clone();
+        let refused = q.get("error").is_some();
+        return (q, refused, text);
+    }
+    (sc, r.is_error.unwrap_or(false), text)
 }
 
 #[test]

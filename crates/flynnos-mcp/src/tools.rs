@@ -60,7 +60,7 @@ fn find_query_props() -> Value {
         "state":{"type":"string","enum":["open","closed","any"]},
         "filter":{"type":"object","description":"field -> value, or field -> {op: value}."},
         "text":{"type":"string","maxLength":200,"description":"All words must match."},
-        "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Fields per row."},
+        "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Row fields."},
         "order":{"type":"string","enum":["id","-id","updated","-updated"]},
         "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Rows per page."},
         "cursor":{"type":"string","description":"next_cursor from the last page."},
@@ -84,26 +84,23 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search, list and count items (tasks, epics) by kind, status, text or filter; one query or up to 10. Returns compact rows and a cursor; rows carry v (send back as expected_version). Examples: {\"text\":\"login\"}; {\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"},\"fields\":[\"title\"]}; {\"queries\":[{\"count_only\":true},{\"text\":\"login\"}]}. Filter keys: item fields, kind, parent, closed, claimed, blocked, has_children; operators: eq, ne, in, lt, lte, gt, gte, exists, contains. Read-only.".into(),
+            description: "Search, list and count items (tasks, epics, tickets) by kind, status, text or filter. Takes queries (1 to 10; even one is a list). Returns results[] of compact rows and a cursor; rows carry v for expected_version. Examples: {\"queries\":[{\"text\":\"login\"}]}; {\"queries\":[{\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"}},{\"count_only\":true}]}. Filter keys: item fields, kind, parent, closed, claimed, blocked, has_children; operators: eq, ne, in, lt, lte, gt, gte, exists, contains. Queries share max_bytes; a cut one reports next_cursor, an unaffordable one skipped_queries. Read-only.".into(),
             schema: {
-                // One Query definition (with its prose). The single form is
-                // that definition plus the batch fields; each entry of
-                // `queries` is that definition, closed.
+                // Everything is a batch: one query is a one-item list. Query
+                // is defined once and referenced once.
                 let mut q = find_query_props();
                 if let Some(m) = q.as_object_mut() {
-                    m.insert("label".into(), json!({"type":"string","maxLength":80,"description":"Echoed back."}));
+                    m.insert("label".into(), json!({"type":"string","maxLength":80}));
                 }
                 json!({
-                    "type":"object",
-                    "$defs":{"Query":{"type":"object","properties":q}},
-                    "allOf":[{"$ref":"#/$defs/Query"}],
+                    "type":"object","additionalProperties":false,
+                    "$defs":{"Query":{"type":"object","additionalProperties":false,"properties":q}},
                     "properties":{
-                        "queries":{"type":"array","minItems":1,"maxItems":10,"description":"Up to 10 queries.",
-                            "items":{"allOf":[{"$ref":"#/$defs/Query"}],"unevaluatedProperties":false}},
+                        "queries":{"type":"array","minItems":1,"maxItems":10,"items":{"$ref":"#/$defs/Query"}},
                         "max_bytes": max_bytes(),
                         "cost_hint":{"type":"boolean","description":"Add the cost."}
                     },
-                    "unevaluatedProperties":false
+                    "required":["queries"]
                 })
             },
             read_only: true, destructive: false, idempotent: true, write: false, always_load: true,
