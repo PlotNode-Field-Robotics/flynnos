@@ -1,0 +1,91 @@
+# Refreshes crates/flynnos-mcp/tool-tokens.json with real Anthropic
+# count_tokens numbers and pushes a branch when they changed. Manual only.
+#
+# - `workflow_dispatch` is the only trigger: it never runs on a push, a
+#   schedule, a pull request or a fork. The job also refuses any ref but main,
+#   so a dispatch from another branch cannot run that branch's code with the
+#   key.
+# - The key lives in the Environment `tool-budget` (restricted to main) and is
+#   in the env of the one step that calls count_tokens. It is never printed.
+# - Never opens a PR (the repo setting that lets Actions create PRs is off) and
+#   never merges. It pushes `tool-budget/refresh-<run id>` and prints the branch
+#   name in the step summary; a person opens the PR, so CI runs on it normally.
+name: tool-budget-refresh
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: tool-budget-refresh
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: tool-budget
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash # -eo pipefail
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Build with no secret in the environment (build scripts and proc macros run here).
+      - name: Build tool-budget
+        run: cargo build -p flynnos-mcp --features dev-tools --bin tool-budget --locked
+
+      # The only step that sees the key (read from the environment by the tool).
+      - name: Refresh tool-tokens.json (count_tokens)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: target/debug/tool-budget refresh
+
+      - name: Check the snapshot
+        run: target/debug/tool-budget check
+
+      - name: Push a branch if the snapshot changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          TZ: UTC
+        run: |
+          file=crates/flynnos-mcp/tool-tokens.json
+          if git diff --quiet -- "$file"; then
+            echo "snapshot already exact"
+            exit 0
+          fi
+          branch="tool-budget/refresh-${RUN_ID}"
+          export GIT_AUTHOR_NAME="Joshua Bryan" GIT_COMMITTER_NAME="Joshua Bryan"
+          export GIT_AUTHOR_EMAIL="45343084+rafe-walker@users.noreply.github.com"
+          export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+          git checkout -b "$branch"
+          git add -- "$file"
+          git commit -q -m "mcp: refresh tool-tokens.json (count_tokens)" \
+            -m "Refreshed by the tool-budget-refresh workflow, run $RUN_ID."
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          git push origin "$branch"
+          {
+            echo "### tool-tokens.json changed"
+            echo
+            echo "Pushed branch \`$branch\`. Open the PR yourself (this workflow does not):"
+            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/new/$branch"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "pushed branch $branch"
