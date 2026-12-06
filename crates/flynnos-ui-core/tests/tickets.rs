@@ -482,7 +482,8 @@ fn the_link_picker_makes_links_in_either_direction() {
         Op::Link {
             from: "FT-74".into(),
             ty: "blocks".into(),
-            to: "FT-81".into()
+            to: "FT-81".into(),
+            reason: Some("Flynn, in the tickets view: link".into()),
         }
     );
     let d = list(&m).detail.unwrap();
@@ -538,8 +539,9 @@ fn a_question_cannot_be_closed_done_here() {
 }
 
 #[test]
-fn comment_and_release() {
+fn comment_and_the_owners_release() {
     let (mut m, fake) = setup();
+    fake.borrow_mut().owner = true;
     keys(&mut m, "c");
     typed(&mut m, "Cable is in the truck");
     keys(&mut m, "enter");
@@ -550,9 +552,133 @@ fn comment_and_release() {
         fake.borrow()
             .calls
             .iter()
-            .any(|c| c.starts_with("release FT-88"))
+            .any(|c| c.starts_with("release 1 "))
     );
     assert_eq!(field(&m, "holder"), "—");
+}
+
+#[test]
+fn a_connection_that_is_not_the_owner_cannot_release_without_the_token() {
+    let (mut m, _) = setup();
+    keys(&mut m, "R");
+    let st = list(&m).status.unwrap().text;
+    assert!(st.contains("not_permitted"), "{st}");
+    assert_eq!(field(&m, "holder"), "claude");
+}
+
+#[test]
+fn every_write_op_carries_a_reason_and_every_apply_a_key() {
+    let (mut m, fake) = setup();
+    select(&mut m, "FT-74");
+    edit_field(&mut m, "priority");
+    keys(&mut m, "j enter");
+    keys(&mut m, "D enter");
+    for ops in &fake.borrow().applied {
+        for op in ops {
+            assert!(op.reason().is_some(), "{op:?}");
+        }
+    }
+    let calls = fake.borrow().calls.clone();
+    let applies: Vec<&String> = calls.iter().filter(|c| c.starts_with("apply ")).collect();
+    assert!(!applies.is_empty());
+    assert!(
+        applies.iter().all(|c| c.starts_with("apply k-")),
+        "{applies:?}"
+    );
+}
+
+#[test]
+fn the_same_key_replays_and_a_reused_key_is_refused() {
+    use flynnos_ui_core::tickets::TicketsBackend;
+    let mut f = FakeBackend::sample();
+    let op = |v| Op::Update {
+        id: "FT-74".into(),
+        version: v,
+        set: vec![(
+            "priority".into(),
+            flynnos_ui_core::tickets::data::Value::Text("high".into()),
+        )],
+        unset: Vec::new(),
+        reason: Some("test".into()),
+    };
+    let p1 = f.plan(&[op(1)]).unwrap();
+    let a = f.apply(&p1.plan_id, "k-00000001").unwrap();
+    let again = f.apply(&p1.plan_id, "k-00000001").unwrap();
+    assert_eq!(a, again);
+    assert_eq!(f.applied.len(), 1);
+    let p2 = f.plan(&[op(2)]).unwrap();
+    let e = f.apply(&p2.plan_id, "k-00000001").unwrap_err();
+    assert_eq!(e.code, "idempotency_key_reused");
+}
+
+#[test]
+fn a_preview_that_timed_out_is_planned_again_and_shown_again() {
+    let (mut m, fake) = setup();
+    edit_field(&mut m, "priority");
+    keys(&mut m, "j enter");
+    assert!(modal(&m).unwrap().title.starts_with("PREVIEW"));
+    fake.borrow_mut().expire_plans();
+    keys(&mut m, "enter");
+    let again = modal(&m).expect("a fresh preview, not an applied change");
+    assert!(again.title.starts_with("PREVIEW"));
+    assert!(fake.borrow().applied.is_empty());
+    assert!(list(&m).status.unwrap().text.contains("fresh preview"));
+    keys(&mut m, "enter");
+    assert!(modal(&m).is_none());
+    assert_eq!(fake.borrow().applied.len(), 1);
+}
+
+#[test]
+fn a_long_list_says_more_and_m_loads_the_next_page() {
+    let (mut m, fake) = setup();
+    fake.borrow_mut().page_size = 5;
+    keys(&mut m, "ctrl-r");
+    let v = list(&m);
+    assert_eq!(v.rows.len(), 5);
+    let more = v.more.expect("more row");
+    assert!(more.starts_with("more… 5 of "), "{more}");
+    keys(&mut m, "+");
+    assert_eq!(list(&m).rows.len(), 10);
+    keys(&mut m, "+ + +");
+    let v = list(&m);
+    assert!(v.more.is_none(), "{:?}", v.more);
+    assert!(v.rows.len() > 10);
+}
+
+#[test]
+fn hostile_server_text_never_reaches_the_view() {
+    let (mut m, fake) = setup();
+    let evil = "Pay\u{202e}drawer\u{200b} \u{1b}[31mred\u{7}\r\tend\u{85}";
+    fake.borrow_mut().poke("FT-74", |t| {
+        t.row.subject = evil.into();
+        t.body = format!("{evil}\r\nnext\u{2028}line");
+        t.comments.push(flynnos_ui_core::tickets::data::Comment {
+            no: 9,
+            by: "claude\u{202e}".into(),
+            at: "14:02".into(),
+            body: evil.into(),
+        });
+    });
+    keys(&mut m, "ctrl-r");
+    select(&mut m, "FT-74");
+    let v = list(&m);
+    let d = v.detail.unwrap();
+    let mut all = vec![d.subject.clone()];
+    all.extend(d.body.clone());
+    all.extend(v.rows.iter().map(|r| r.subject.clone()));
+    for sec in &d.sections {
+        for l in &sec.lines {
+            all.push(l.iter().map(|s| s.text.as_str()).collect());
+        }
+    }
+    let bad = |c: char| {
+        c.is_control() && c != '\n'
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}' | '\u{2028}' | '\u{2029}')
+    };
+    for t in &all {
+        assert!(!t.chars().any(bad), "{t:?}");
+    }
+    assert!(d.subject.contains("Paydrawer [31mred"), "{}", d.subject);
 }
 
 #[test]

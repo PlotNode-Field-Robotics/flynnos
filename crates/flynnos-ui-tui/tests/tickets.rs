@@ -165,3 +165,14 @@ fn status_line_after_an_edit() {
     keys(&mut m, "e j j j enter j enter");
     snapshot("tickets_after_edit", &m);
 }
+
+#[test]
+fn wide_characters_and_more_row_keep_the_columns() {
+    let (mut m, fake) = model(150, 40);
+    fake.borrow_mut().page_size = 8;
+    fake.borrow_mut().poke("FT-74", |t| {
+        t.row.subject = "日本語のチケット🔋 with \u{202e}hostile\u{200b} text".into();
+    });
+    keys(&mut m, "ctrl-r");
+    snapshot("tickets_wide_chars_more", &m);
+}

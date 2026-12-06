@@ -76,6 +76,8 @@ pub struct TicketsVm {
     pub status: Option<Span>,
     /// Shown when there is nothing to list.
     pub empty: String,
+    /// `more… 500 of 812 · m loads the next page`, when `find` has more.
+    pub more: Option<String>,
 }
 
 /// What a dialog draws: a title, an optional text input, lines (one may be

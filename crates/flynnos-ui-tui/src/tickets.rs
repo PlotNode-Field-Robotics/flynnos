@@ -4,6 +4,7 @@ use flynnos_ui_core::tickets::vm::{DetailVm, ModalVm, TicketsVm};
 use flynnos_ui_core::{Role, Span, Theme};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{centered, fill, popup, put, text_width};
 
@@ -17,14 +18,38 @@ fn dim(s: impl Into<String>) -> Span {
     Span::new(s, Role::TextDim)
 }
 
+/// Columns a string takes on screen (wide characters take two).
+fn width(s: &str) -> usize {
+    UnicodeWidthStr::width(s)
+}
+
+/// `s` cut to at most `w` columns, with `…` when it was cut.
 fn clip(s: &str, w: usize) -> String {
-    if s.chars().count() <= w {
-        s.to_string()
-    } else {
-        let mut t: String = s.chars().take(w.saturating_sub(1)).collect();
-        t.push('…');
-        t
+    if width(s) <= w {
+        return s.to_string();
     }
+    let mut t = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let cw = UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + cw + 1 > w {
+            break;
+        }
+        t.push(c);
+        used += cw;
+    }
+    if w > 0 {
+        t.push('…');
+    }
+    t
+}
+
+/// `s` clipped to `w` columns and padded with spaces to exactly `w`.
+fn pad(s: &str, w: usize) -> String {
+    let mut t = clip(s, w);
+    let used = width(&t);
+    t.push_str(&" ".repeat(w.saturating_sub(used)));
+    t
 }
 
 /// Draws the tickets view into `area` (a panel's body).
@@ -100,7 +125,7 @@ fn render_list(vm: &TicketsVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
     let mut x = a.x;
     for chip in &vm.chips {
         let label = format!("[{}] ", chip.label);
-        let lw = label.chars().count() as u16;
+        let lw = width(&label) as u16;
         if x + lw > a.right() {
             break;
         }
@@ -146,7 +171,8 @@ fn render_list(vm: &TicketsVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
     );
     let foot = 3; // status line + two legend lines
     let rows_top = head_y + 1;
-    let rows_h = a.bottom().saturating_sub(rows_top + foot);
+    let more_h = u16::from(vm.more.is_some());
+    let rows_h = a.bottom().saturating_sub(rows_top + foot + more_h);
     if vm.rows.is_empty() {
         put(
             buf,
@@ -177,7 +203,7 @@ fn render_list(vm: &TicketsVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
             Span::new(if row.current { "▌" } else { " " }, Role::Accent),
             row.marker.clone(),
             Span::new(
-                format!(" {:<id$} ", row.id, id = usize::from(id_w)),
+                format!(" {} ", pad(&row.id, usize::from(id_w))),
                 if row.current {
                     Role::Accent
                 } else {
@@ -185,20 +211,12 @@ fn render_list(vm: &TicketsVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
                 },
             ),
             Span {
-                text: format!(
-                    "{:<sj$} ",
-                    clip(&row.subject, usize::from(subj_w)),
-                    sj = usize::from(subj_w)
-                ),
+                text: format!("{} ", pad(&row.subject, usize::from(subj_w))),
                 role: text_role,
                 bold: row.current,
             },
             Span::new(
-                format!(
-                    "{:<st$}",
-                    clip(&row.status, usize::from(st_w) - 1),
-                    st = usize::from(st_w)
-                ),
+                pad(&row.status, usize::from(st_w)),
                 if row.dim { Role::TextMuted } else { Role::Warn },
             ),
             row.due.clone(),
@@ -207,6 +225,17 @@ fn render_list(vm: &TicketsVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
             spans[0] = Span::new(" ", Role::Pane);
         }
         put(buf, a.x, y, a.right(), &spans, theme, Role::Pane);
+    }
+    if let Some(more) = &vm.more {
+        put(
+            buf,
+            a.x + 2,
+            rows_top + rows_h,
+            a.right(),
+            &[Span::new(clip(more, usize::from(a.width) - 3), Role::Warn)],
+            theme,
+            Role::Pane,
+        );
     }
     let status_y = a.bottom() - 3;
     if let Some(st) = &vm.status {
@@ -242,7 +271,7 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
     for word in s.split(' ') {
-        if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > w {
+        if !cur.is_empty() && width(&cur) + 1 + width(word) > w {
             lines.push(std::mem::take(&mut cur));
         }
         if !cur.is_empty() {
