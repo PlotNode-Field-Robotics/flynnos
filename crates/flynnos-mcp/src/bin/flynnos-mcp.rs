@@ -324,7 +324,12 @@ async fn run_hub(o: &Opts) -> ! {
     let path = std::path::absolute(p).unwrap_or_else(|e| die(&format!("--data {p}: {e}")));
     hub::ensure_run_dir(&hub::run_dir(&path)).unwrap_or_else(|e| die(&e.to_string()));
     let Some(_lock) = try_lock_ledger(&path) else {
-        eprintln!("flynnos-mcp: hub: the ledger is already held by another process");
+        {
+            use std::io::Write;
+            let _ = std::io::stderr()
+                .lock()
+                .write_all(b"flynnos-mcp: hub: the ledger is already held by another process\n");
+        }
         std::process::exit(hub::EXIT_BUSY);
     };
     // flynnosd owns this data dir (it may be starting): its socket will
@@ -348,11 +353,18 @@ async fn run_hub(o: &Opts) -> ! {
             hub::socket_path(&path).display()
         ))
     });
-    eprintln!(
-        "flynnos-mcp: hub: pid {} serving {}",
-        std::process::id(),
-        hub::socket_path(&path).display()
-    );
+    // One write, so the line stays whole in the log that every start attempt
+    // shares (eprintln! writes in pieces, and a losing start's words would
+    // land in the middle of this one).
+    {
+        use std::io::Write;
+        let line = format!(
+            "flynnos-mcp: hub: pid {} serving {}\n",
+            std::process::id(),
+            hub::socket_path(&path).display()
+        );
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }
     let stop = tokio_util::sync::CancellationToken::new();
     {
         let stop = stop.clone();
