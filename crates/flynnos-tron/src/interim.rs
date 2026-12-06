@@ -805,12 +805,13 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
+        // only the same agent, session, role and channel that planned it may
+        // touch it: anyone else gets NotFound and the plan stays (#133)
+        if im.plans.get(&n).is_none_or(|p| p.who != *who) {
+            return Err(ApplyErr::NotFound);
+        }
         // single use: gone after this call, whatever happens
-        let rec = match im.plans.remove(&n) {
-            // the same agent, session, role and channel that planned it
-            Some(p) if p.who == *who => p,
-            _ => return Err(ApplyErr::NotFound),
-        };
+        let rec = im.plans.remove(&n).expect("checked just above");
         if rec.expires_ms <= now {
             return Err(ApplyErr::Expired);
         }
