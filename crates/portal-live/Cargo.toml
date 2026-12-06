@@ -18,6 +18,8 @@ serde_json = "1"
 # no `std`: vte then keeps its OSC buffer fixed-size, so an unterminated
 # ESC ] cannot grow without bound
 vt100 = { version = "0.18", default-features = false }
+# HH:MM in the home zone for "feed restarted at".
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
 [[bin]]
