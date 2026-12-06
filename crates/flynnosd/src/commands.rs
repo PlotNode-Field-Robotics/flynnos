@@ -128,7 +128,10 @@ fn install(ctx: &Ctx, user: Option<&str>, start: bool) -> Result<u8, String> {
         println!("wrote a default config to {}", ctx.config_file.display());
     }
     let empty = fs::read_dir(&ctx.dirs.data)
-        .map(|rd| rd.flatten().all(|e| e.file_name() == LOCK_FILE))
+        .map(|rd| {
+            rd.flatten()
+                .all(|e| e.file_name() == LOCK_FILE || e.file_name() == crate::store::MCP_RUN_DIR)
+        })
         .unwrap_or(true);
     if empty {
         eprintln!(
@@ -346,7 +349,7 @@ fn import(ctx: &Ctx, file: &Path, expect: Option<&str>) -> Result<u8, String> {
     let others: Vec<_> = fs::read_dir(data)
         .map_err(|e| e.to_string())?
         .flatten()
-        .filter(|e| e.file_name() != LOCK_FILE)
+        .filter(|e| e.file_name() != LOCK_FILE && e.file_name() != crate::store::MCP_RUN_DIR)
         .collect();
     if !others.is_empty() {
         return Err(format!(

@@ -41,7 +41,12 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     // does not go through TRON.
     let system = Arc::new(recognizer::SystemStatus::platform());
     rt.status.attach_system(Arc::clone(&system));
-    handles.push(poll_system(system, rt.shutdown.clone()));
+    handles.push(poll_system(Arc::clone(&system), rt.shutdown.clone()));
+    match serve_mcp_socket(rt, system) {
+        Ok(h) => handles.push(h),
+        // the service runs on without it; stdio clients then say why
+        Err(e) => logging::warn("mcp socket off", &[("error", &e)]),
+    }
     if rt.config.health_enabled {
         let addr = rt.config.health_listen;
         let listener = health::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
@@ -60,6 +65,79 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     }
     handles.extend(start_log_sources(rt));
     Ok(handles)
+}
+
+/// MCP for local clients: the ledger's Unix socket (`flynnos_mcp::hub`),
+/// mode 0600 in a 0700 directory beside the store, peers checked to be this
+/// user. Every `flynnos-mcp --data <data dir>/disc.seg` an app starts is a
+/// client of it, with its own identity; all are MCP agents (never the owner).
+fn serve_mcp_socket(
+    rt: &Runtime,
+    system: Arc<recognizer::SystemStatus>,
+) -> Result<JoinHandle<()>, String> {
+    use flynnos_mcp::hub::{self, HubOptions};
+    let ledger = rt.dirs.data.join(crate::store::STORE_FILE);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("mcp")
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the MCP runtime: {e}"))?;
+    let listener = {
+        let _in = runtime.enter();
+        hub::bind(&ledger).map_err(|e| {
+            format!(
+                "cannot serve MCP on {}: {e}",
+                hub::socket_path(&ledger).display()
+            )
+        })?
+    };
+    let core = Arc::new(
+        flynnos_mcp::Core::new(
+            Arc::clone(&rt.tron),
+            flynnos_mcp::Config {
+                read_only: false,
+                default_actor: None,
+                time_zone: rt.config.time_zone.clone(),
+            },
+        )
+        .with_logs(Arc::clone(&rt.logs))
+        .with_system(system, true),
+    );
+    logging::info(
+        "mcp socket up",
+        &[("socket", &hub::socket_path(&ledger).display().to_string())],
+    );
+    let shutdown = rt.shutdown.clone();
+    std::thread::Builder::new()
+        .name("mcp-socket".into())
+        .spawn(move || {
+            let stop = tokio_util::sync::CancellationToken::new();
+            let drained = Arc::clone(&core);
+            let (_tx, rx) = tokio::sync::watch::channel(Some(core));
+            let watcher = {
+                let stop = stop.clone();
+                let shutdown = shutdown.clone();
+                runtime.spawn_blocking(move || {
+                    while !shutdown.sleep(Duration::from_secs(3600)) {}
+                    stop.cancel();
+                })
+            };
+            let opts = HubOptions {
+                idle: None,
+                read_only: false,
+            };
+            runtime.block_on(hub::serve(listener, rx, opts, stop.clone()));
+            stop.cancel();
+            // calls in flight (a write) finish before the final sync
+            if !runtime.block_on(hub::drain(&drained, hub::DRAIN_CAP)) {
+                logging::warn("mcp calls still running after the drain time", &[]);
+            }
+            hub::unbind(&ledger);
+            drop(watcher);
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        })
+        .map_err(|e| format!("cannot start the MCP socket thread: {e}"))
 }
 
 /// The machine's own log sources for I/O TOWER, each only where the machine
@@ -186,7 +264,15 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
             ("config", &ctx.config_file.display().to_string()),
         ],
     );
-    let lock = DataLock::acquire(data).map_err(|e| e.to_string())?;
+    let lock = DataLock::acquire(data).map_err(|e| {
+        format!(
+            "{e} (a flynnos-mcp ledger service also holds it while it serves clients; it exits after 60 s with none)"
+        )
+    })?;
+    // The ledger's own lock, the one flynnos-mcp takes: while this service
+    // starts, a client's `flynnos-mcp --hub` finds it held and waits for
+    // the socket instead of failing.
+    let _ledger_lock = lock_ledger(data)?;
     if crate::archive::import_unfinished(data) {
         return Err(format!(
             "{} holds an unfinished import (IMPORT-INCOMPLETE); empty the directory and import again",
@@ -246,6 +332,26 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     drop(lock);
     logging::info("stopped", &[]);
     Ok(())
+}
+
+/// Hold `<data>/disc.seg.lock` (flynnos-mcp's lock for this ledger).
+fn lock_ledger(data: &std::path::Path) -> Result<std::fs::File, String> {
+    let path = data.join(crate::store::LEDGER_LOCK);
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "{} is held by a flynnos-mcp that owns this ledger; stop it first",
+            path.display()
+        )),
+        Err(e) => Err(format!("cannot lock {}: {e}", path.display())),
+    }
 }
 
 /// The online export path (K-1 stub): the existing archive writer over the

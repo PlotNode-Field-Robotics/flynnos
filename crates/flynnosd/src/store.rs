@@ -11,6 +11,12 @@ use std::path::{Path, PathBuf};
 
 /// The DISC segment file inside the data dir.
 pub const STORE_FILE: &str = "disc.seg";
+/// The MCP socket's directory beside the store (`flynnos_mcp::hub::run_dir`):
+/// runtime state, never archived.
+pub const MCP_RUN_DIR: &str = "disc.seg.mcp";
+/// The ledger's own lock file (taken by this service and by flynnos-mcp):
+/// lock state, never archived.
+pub const LEDGER_LOCK: &str = "disc.seg.lock";
 
 /// The most bytes a torn tail may have for start-up to cut it by itself. One
 /// partial batch is the only thing a crash can leave; a bigger "tail" means a

@@ -827,6 +827,7 @@ dependencies = [
  "flynnos-tron",
  "http",
  "iotower",
+ "libc",
  "lightcycle",
  "recognizer",
  "rmcp",
@@ -902,12 +903,15 @@ dependencies = [
  "disc-sha256",
  "disc-store-file",
  "flynnos-items",
+ "flynnos-mcp",
  "flynnos-platform",
  "flynnos-tickets",
  "flynnos-tron",
  "iotower",
  "recognizer",
  "serde_json",
+ "tokio",
+ "tokio-util",
  "toml",
 ]
 

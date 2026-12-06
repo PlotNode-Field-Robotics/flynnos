@@ -1,0 +1,938 @@
+//! The shared ledger service: one process owns a ledger's writer and serves
+//! any number of local MCP clients on a Unix socket beside the ledger.
+//!
+//! An app may start `flynnos-mcp --data FILE` several times at once (one per
+//! window or session), but TRON is the single writer and a ledger has exactly
+//! one owner process. So a stdio `flynnos-mcp --data FILE` does not open the
+//! ledger itself: it is a thin client ([`proxy`]) that connects to the hub
+//! that owns the ledger, and starts one (detached, so it outlives the app
+//! session that started it) when none is running. The hub is either
+//! `flynnos-mcp --hub --data FILE` or GRID (`gridd`, currently `flynnosd`),
+//! which serves the same socket for its own ledger.
+//!
+//! Layout, for a ledger `L`:
+//!
+//! ```text
+//! L.mcp/        directory, mode 0700, owned by the user
+//! L.mcp/sock    the Unix socket, mode 0600
+//! L.mcp/hub.log the started hub's stderr
+//! ```
+//!
+//! The socket is never on the network. The hub refuses a peer whose uid is
+//! not its own; the client checks the directory's owner and mode and the
+//! hub's uid before it sends anything.
+//!
+//! Protocol: the client sends one JSON line, the hello, with its identity
+//! (`agent`, `session`, `read_only`, `time_zone`); the hub answers one JSON
+//! line (`{"ok":true,..}` or `{"ok":false,"error":..}`); then the connection
+//! carries plain MCP JSON-RPC, one message per line, exactly as on stdio.
+//! Identity stays per client: each connection gets its own [`Config`] over the
+//! hub's one kernel. Every connection is an MCP principal (role `Agent`); the
+//! hello has no way to ask for more, and owner proof is never over MCP.
+
+use crate::cli::ok_name;
+use crate::core::{Config, Core};
+use crate::server::FlynnServer;
+use flynnos_items::model::Actor;
+use flynnos_platform::HomeZone;
+use rmcp::ServiceExt;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio_util::sync::CancellationToken;
+
+/// Version of the hello line.
+pub const HELLO_VERSION: u64 = 1;
+/// The longest hello line the hub reads.
+const MAX_HELLO: usize = 4096;
+/// How long the hub waits for a client's hello.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest socket path the OS takes (`sun_path` is 104 bytes on macOS,
+/// 108 on Linux; one is the terminating NUL).
+const MAX_SOCKET_PATH: usize = 103;
+/// How long a client waits on a ledger that is locked with nobody serving it.
+const BUSY_PATIENCE: Duration = Duration::from_secs(5);
+/// How often a client starts another hub while the ledger is held.
+const RESPAWN: Duration = Duration::from_secs(1);
+/// How long a client waits for the hub's answer to its hello (the hub
+/// answers once its kernel has replayed the ledger).
+const REPLY_TIMEOUT: Duration = Duration::from_secs(300);
+/// The hub's exit code when another process already holds the ledger lock.
+pub const EXIT_BUSY: i32 = 3;
+
+/// The run directory of a ledger: the full file name with `.mcp` appended.
+pub fn run_dir(ledger: &Path) -> PathBuf {
+    let mut name = ledger.as_os_str().to_owned();
+    name.push(".mcp");
+    PathBuf::from(name)
+}
+
+/// The run directory's name for a ledger file name (`disc.seg` ->
+/// `disc.seg.mcp`), for callers that skip it (the archive).
+pub fn run_dir_name(ledger_file_name: &str) -> String {
+    format!("{ledger_file_name}.mcp")
+}
+
+/// The socket of a ledger's hub.
+pub fn socket_path(ledger: &Path) -> PathBuf {
+    run_dir(ledger).join("sock")
+}
+
+/// The started hub's log.
+pub fn log_path(ledger: &Path) -> PathBuf {
+    run_dir(ledger).join("hub.log")
+}
+
+/// This process's effective uid.
+pub fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Create the run directory (mode 0700) or check an existing one: a real
+/// directory (not a link), owned by this user, with no group or other access.
+/// An existing directory with looser bits is tightened, since only its owner
+/// can get here.
+pub fn ensure_run_dir(dir: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            use std::os::unix::fs::DirBuilderExt;
+            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => {}
+                // another process made it first: check it as below
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    let m = std::fs::symlink_metadata(dir)?;
+    if !m.file_type().is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    if m.uid() != euid() {
+        return Err(io::Error::other(format!(
+            "{} belongs to another user",
+            dir.display()
+        )));
+    }
+    if m.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// The client's check of a run directory it did not make: it must already be
+/// private to this user, or the socket in it could be someone else's.
+fn check_run_dir(dir: &Path) -> io::Result<()> {
+    let m = std::fs::symlink_metadata(dir)?;
+    if !m.file_type().is_dir() || m.uid() != euid() || m.mode() & 0o077 != 0 {
+        return Err(io::Error::other(format!(
+            "{} must be a directory owned by this user with mode 0700",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn path_fits(sock: &Path) -> io::Result<()> {
+    let n = sock.as_os_str().len();
+    if n > MAX_SOCKET_PATH {
+        return Err(io::Error::other(format!(
+            "the socket path {} is {n} bytes; the OS allows {MAX_SOCKET_PATH}. Use a shorter --data path",
+            sock.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Bind the hub socket for `ledger`. The caller must hold the ledger's lock:
+/// then no other hub can be serving, so a socket file left by a crash is
+/// removed. The socket is mode 0600 in a 0700 directory.
+pub fn bind(ledger: &Path) -> io::Result<UnixListener> {
+    let dir = run_dir(ledger);
+    ensure_run_dir(&dir)?;
+    let sock = socket_path(ledger);
+    path_fits(&sock)?;
+    match std::fs::remove_file(&sock) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let l = UnixListener::bind(&sock)?;
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+    Ok(l)
+}
+
+/// Remove the socket at exit, so the next client starts a hub at once
+/// instead of first meeting a dead socket.
+pub fn unbind(ledger: &Path) {
+    let _ = std::fs::remove_file(socket_path(ledger));
+}
+
+/// Who a client says it is: the hello line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hello {
+    pub agent: Option<String>,
+    pub session: String,
+    pub read_only: bool,
+    pub time_zone: HomeZone,
+}
+
+impl Hello {
+    pub fn to_line(&self) -> String {
+        let mut s = json!({
+            "flynnos_hub": HELLO_VERSION,
+            "agent": self.agent,
+            "session": self.session,
+            "read_only": self.read_only,
+            "time_zone": self.time_zone.name(),
+        })
+        .to_string();
+        s.push('\n');
+        s
+    }
+
+    /// Parse and check a hello line. Only these fields are read; anything
+    /// else in the line is ignored, so nothing in it can raise a role.
+    pub fn parse(line: &str) -> Result<Hello, String> {
+        let v: Value = serde_json::from_str(line).map_err(|_| "the hello is not JSON")?;
+        if v.get("flynnos_hub").and_then(Value::as_u64) != Some(HELLO_VERSION) {
+            return Err(format!("this hub speaks hello version {HELLO_VERSION}"));
+        }
+        let agent = match v.get("agent") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(a)) if ok_name(a) => Some(a.clone()),
+            Some(_) => return Err("agent must be 1-48 characters of letters, digits, . _ -".into()),
+        };
+        let session = match v.get("session").and_then(Value::as_str) {
+            Some(s) if ok_name(s) => s.to_owned(),
+            _ => return Err("session must be 1-48 characters of letters, digits, . _ -".into()),
+        };
+        let read_only = match v.get("read_only") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("read_only must be true or false".into()),
+        };
+        let time_zone = match v.get("time_zone").and_then(Value::as_str) {
+            None => HomeZone::default(),
+            Some(z) => HomeZone::parse(z).map_err(|e| format!("time_zone: {e}"))?,
+        };
+        Ok(Hello {
+            agent,
+            session,
+            read_only,
+            time_zone,
+        })
+    }
+
+    /// The per-client configuration: the client's identity, its read-only
+    /// flag (or the hub's, when the hub is read-only), and its zone.
+    pub fn config(&self, hub_read_only: bool) -> Config {
+        Config {
+            read_only: hub_read_only || self.read_only,
+            default_actor: self.agent.as_ref().map(|a| Actor {
+                agent: a.clone(),
+                session: self.session.clone(),
+            }),
+            time_zone: self.time_zone.clone(),
+        }
+    }
+}
+
+/// Read one line of at most `MAX_HELLO` bytes, a byte at a time, so nothing
+/// after the line is consumed before rmcp takes the stream.
+async fn read_hello_line(s: &mut UnixStream) -> io::Result<String> {
+    let mut buf = Vec::new();
+    loop {
+        let mut b = [0u8; 1];
+        if s.read(&mut b).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if b[0] == b'\n' {
+            break;
+        }
+        buf.push(b[0]);
+        if buf.len() > MAX_HELLO {
+            return Err(io::Error::other("hello too long"));
+        }
+    }
+    String::from_utf8(buf).map_err(|_| io::Error::other("hello is not UTF-8"))
+}
+
+async fn send_line<W: AsyncWrite + Unpin>(w: &mut W, v: Value) -> io::Result<()> {
+    let mut s = v.to_string();
+    s.push('\n');
+    w.write_all(s.as_bytes()).await?;
+    w.flush().await
+}
+
+/// How a hub runs.
+#[derive(Debug, Clone)]
+pub struct HubOptions {
+    /// Exit after this long with no client connected (`None`: never; GRID).
+    pub idle: Option<Duration>,
+    /// Every client is read-only.
+    pub read_only: bool,
+}
+
+/// Serve clients on `listener` until `stop` is cancelled or, with
+/// `opts.idle`, until no client has been connected for that long. Clients
+/// that connect before `core` is ready (the kernel still replaying the
+/// ledger) wait for it. Returns why it stopped.
+pub async fn serve<S>(
+    listener: UnixListener,
+    core: tokio::sync::watch::Receiver<Option<Arc<Core<S>>>>,
+    opts: HubOptions,
+    stop: CancellationToken,
+) -> &'static str
+where
+    S: disc::Store + Send + Sync + 'static,
+    S::Error: std::fmt::Debug,
+{
+    let me = euid();
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut last_busy = Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return "stopped",
+            _ = tick.tick() => {
+                if active.load(Ordering::SeqCst) > 0 {
+                    last_busy = Instant::now();
+                } else if let Some(idle) = opts.idle
+                    && last_busy.elapsed() >= idle
+                {
+                    return "idle";
+                }
+            }
+            acc = listener.accept() => {
+                let Ok((stream, _)) = acc else {
+                    // out of descriptors and the like: do not spin
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                // Only this user: the directory is 0700 and the socket 0600
+                // already, and the kernel tells us who is on the other end.
+                match stream.peer_cred() {
+                    Ok(c) if c.uid() == me => {}
+                    _ => continue,
+                }
+                active.fetch_add(1, Ordering::SeqCst);
+                last_busy = Instant::now();
+                let done = Arc::clone(&active);
+                let core = core.clone();
+                let opts = opts.clone();
+                let stop = stop.clone();
+                tokio::spawn(async move {
+                    let _ = client(stream, core, &opts, stop).await;
+                    done.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        }
+    }
+}
+
+/// One client: hello, then MCP until either side goes away.
+async fn client<S>(
+    mut stream: UnixStream,
+    mut core: tokio::sync::watch::Receiver<Option<Arc<Core<S>>>>,
+    opts: &HubOptions,
+    stop: CancellationToken,
+) -> io::Result<()>
+where
+    S: disc::Store + Send + Sync + 'static,
+    S::Error: std::fmt::Debug,
+{
+    let line = tokio::time::timeout(HELLO_TIMEOUT, read_hello_line(&mut stream))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let hello = match Hello::parse(&line) {
+        Ok(h) => h,
+        Err(e) => {
+            return send_line(&mut stream, json!({"ok": false, "error": e})).await;
+        }
+    };
+    // Wait for the kernel (it may still be replaying the ledger).
+    let base = loop {
+        if let Some(c) = core.borrow_and_update().clone() {
+            break c;
+        }
+        tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            ch = core.changed() => if ch.is_err() { return Ok(()) },
+        }
+    };
+    let mine = Arc::new(base.for_client(hello.config(opts.read_only)));
+    send_line(
+        &mut stream,
+        json!({"ok": true, "pid": std::process::id(), "read_only": mine.cfg.read_only}),
+    )
+    .await?;
+    let server = FlynnServer { core: mine };
+    let running = server
+        .serve_with_ct(stream, stop.child_token())
+        .await
+        .map_err(io::Error::other)?;
+    let _ = running.waiting().await;
+    Ok(())
+}
+
+/// Wait (up to `cap`) for the tool calls in flight to finish, so a service
+/// that is stopping never exits in the middle of a write. Call it after
+/// [`serve`] returned (no new calls start then). Whether all finished.
+pub async fn drain<S: disc::Store>(core: &Core<S>, cap: Duration) -> bool {
+    let end = Instant::now() + cap;
+    while core.calls_in_flight.load(Ordering::SeqCst) > 0 {
+        if Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
+/// How long a stopping service waits for calls in flight.
+pub const DRAIN_CAP: Duration = Duration::from_secs(10);
+
+// ---------------------------------------------------------------------------
+// The client: a stdio MCP server that forwards to the hub.
+
+/// How a client finds or starts its hub.
+#[derive(Debug, Clone)]
+pub struct ClientOptions {
+    pub ledger: PathBuf,
+    pub hello: Hello,
+    /// The program and arguments that start a hub for this ledger; `None`
+    /// never starts one (wait for GRID).
+    pub start: Option<(PathBuf, Vec<String>)>,
+    /// How long to keep trying to reach a hub before giving up.
+    pub patience: Duration,
+}
+
+/// The hub's last words, for a clear error when it would not start.
+fn hub_log_tail(ledger: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(log_path(ledger)).ok()?;
+    let last = text.rsplit(LOG_MARK).next().unwrap_or(&text);
+    last.lines()
+        .skip(1) // the rest of the marker line
+        .filter(|l| !l.trim().is_empty())
+        .last()
+        .map(|l| l.trim().trim_start_matches("flynnos-mcp: ").to_owned())
+}
+
+/// A started hub's exit, reported by the thread that waits for it (so a hub
+/// this client started never lingers as a zombie, whenever it exits).
+type Started = std::sync::mpsc::Receiver<std::process::ExitStatus>;
+
+/// The line a client writes to the hub log before it starts a hub.
+const LOG_MARK: &str = "--- hub start";
+
+/// In the forked hub, before exec: a session of its own (no controlling
+/// terminal, and no signal sent to the app's process group reaches it), and
+/// every inherited descriptor above stderr marked close-on-exec, so the hub
+/// holds none of the app's pipes or files open after the client is gone.
+/// (Close-on-exec rather than close: std's own exec-error pipe must stay
+/// open until exec.)
+fn detach() -> io::Result<()> {
+    // SAFETY: setsid, getrlimit and fcntl are async-signal-safe and touch
+    // only this process.
+    unsafe {
+        if libc::setsid() == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let max = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+            lim.rlim_cur.min(65_536) as libc::c_int
+        } else {
+            1024
+        };
+        for fd in 3..max {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags != -1 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn start_hub(opts: &ClientOptions) -> io::Result<Option<Started>> {
+    use std::os::unix::process::CommandExt;
+    let Some((prog, args)) = &opts.start else {
+        return Ok(None);
+    };
+    ensure_run_dir(&run_dir(&opts.ledger))?;
+    let log_file = log_path(&opts.ledger);
+    // keep the log small: it only needs the last start's words
+    if std::fs::metadata(&log_file).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::remove_file(&log_file);
+    }
+    let mut log = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&log_file)?
+    };
+    // a boundary, so an error is read from this start and not an old one
+    {
+        use std::io::Write;
+        writeln!(log, "{LOG_MARK} by client pid {}", std::process::id())?;
+    }
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log)
+        // nothing of this client's directory is held open
+        .current_dir("/");
+    // The hub is configured by its arguments only: none of this client's
+    // FLYNNOS_* settings (read-only, agent, session, zone) may leak into the
+    // one service every client shares.
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("FLYNNOS_") {
+            cmd.env_remove(k);
+        }
+    }
+    // SAFETY: the closure runs in the forked child before exec and calls
+    // only async-signal-safe functions (setsid, getrlimit, fcntl).
+    unsafe {
+        cmd.pre_exec(detach);
+    }
+    let child = cmd.spawn()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut child = child;
+        if let Ok(st) = child.wait() {
+            let _ = tx.send(st);
+        }
+    });
+    Ok(Some(rx))
+}
+
+/// A connected, greeted hub.
+pub struct Connected {
+    pub stream: UnixStream,
+    pub hub_pid: u64,
+}
+
+/// Connect to the ledger's hub, starting one if none answers, until
+/// `opts.patience` runs out. Errors are final and meant for people.
+pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
+    let sock = socket_path(&opts.ledger);
+    path_fits(&sock).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + opts.patience;
+    let mut child: Option<Started> = None;
+    let mut last_start: Option<Instant> = None;
+    // Since when a started hub has found the ledger held with nobody
+    // answering. A hub on its way up binds its socket at once, so a lock
+    // held for long with no answer belongs to a process that does not share
+    // the ledger (or GRID still starting).
+    let mut busy: Option<Instant> = None;
+    let mut busy_why: Option<String> = None;
+    loop {
+        // A hub this client started that has already exited: busy means
+        // another process holds the lock; a stop or an idle exit is a reason
+        // to try again; anything else is final.
+        let exited = match child.as_ref().map(|c| c.try_recv()) {
+            Some(Ok(st)) => Some(Some(st)),
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Some(None),
+            _ => None,
+        };
+        if let Some(st) = exited {
+            child = None;
+            match st.and_then(|st| st.code()) {
+                Some(EXIT_BUSY) => {
+                    busy.get_or_insert_with(Instant::now);
+                    // read now: this hub's words are complete, and a later
+                    // start may have begun a new section of the log
+                    busy_why = hub_log_tail(&opts.ledger).or(busy_why);
+                }
+                None | Some(0) => {}
+                Some(code) => {
+                    let why = hub_log_tail(&opts.ledger).unwrap_or_else(|| format!("exit {code}"));
+                    return Err(format!("the ledger service did not start: {why}"));
+                }
+            }
+        }
+        match try_connect(&sock, &opts.hello).await? {
+            Attempt::Ready(c) => return Ok(c),
+            // a hub was there and went away: progress, not a stuck lock
+            Attempt::Lost => busy = None,
+            Attempt::Nobody => {
+                // after a busy exit, start again at most once a second
+                let due = busy.is_none() || last_start.is_none_or(|t| t.elapsed() >= RESPAWN);
+                if child.is_none() && due && Instant::now() < deadline {
+                    child = start_hub(opts)
+                        .map_err(|e| format!("cannot start the ledger service: {e}"))?;
+                    last_start = Some(Instant::now());
+                }
+            }
+        }
+        let held = busy.is_some_and(|t| t.elapsed() >= BUSY_PATIENCE);
+        if held || Instant::now() >= deadline {
+            let base = format!("no ledger service answered on {}", sock.display());
+            let said = if busy.is_some() {
+                busy_why.clone()
+            } else {
+                hub_log_tail(&opts.ledger)
+            }
+            .map(|w| format!(" (the service said: {w})"))
+            .unwrap_or_default();
+            return Err(if busy.is_some() {
+                format!(
+                    "{base}; the ledger is locked by a process that does not share it (another flynnos-mcp with --http, an older flynnos-mcp, or a flynnosd without the MCP socket){said}; stop it and try again"
+                )
+            } else {
+                format!("{base}{said}")
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// One attempt to reach a hub.
+enum Attempt {
+    Ready(Connected),
+    /// No socket, or a dead one left by a crash.
+    Nobody,
+    /// A hub took the connection and then went away (it is stopping).
+    Lost,
+}
+
+async fn try_connect(sock: &Path, hello: &Hello) -> Result<Attempt, String> {
+    let dir = sock.parent().unwrap_or(Path::new("."));
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Attempt::Nobody),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+        Ok(_) => check_run_dir(dir).map_err(|e| e.to_string())?,
+    }
+    let mut stream = match UnixStream::connect(sock).await {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(Attempt::Nobody);
+        }
+        Err(e) => return Err(format!("cannot connect to {}: {e}", sock.display())),
+    };
+    match stream.peer_cred() {
+        Ok(c) if c.uid() == euid() => {}
+        _ => {
+            return Err(format!(
+                "{} is served by another user; refusing it",
+                sock.display()
+            ));
+        }
+    }
+    if stream.write_all(hello.to_line().as_bytes()).await.is_err() {
+        return Ok(Attempt::Lost);
+    }
+    // The hub answers once its kernel is up; replaying a big ledger takes a
+    // while, but not forever.
+    let line = match tokio::time::timeout(REPLY_TIMEOUT, read_hello_line(&mut stream)).await {
+        Ok(Ok(l)) => l,
+        Ok(Err(_)) => return Ok(Attempt::Lost),
+        Err(_) => {
+            return Err(format!(
+                "the ledger service on {} did not answer within {} s",
+                sock.display(),
+                REPLY_TIMEOUT.as_secs()
+            ));
+        }
+    };
+    let v: Value = serde_json::from_str(&line).map_err(|_| "the hub's answer is not JSON")?;
+    if v.get("ok") == Some(&Value::Bool(true)) {
+        let hub_pid = v.get("pid").and_then(Value::as_u64).unwrap_or(0);
+        let read_only = v.get("read_only") == Some(&Value::Bool(true));
+        eprintln!(
+            "flynnos-mcp: connected to the ledger service (pid {hub_pid}, read_only={read_only})"
+        );
+        Ok(Attempt::Ready(Connected { stream, hub_pid }))
+    } else {
+        let e = v.get("error").and_then(Value::as_str).unwrap_or("refused");
+        Err(format!("the ledger service refused this client: {e}"))
+    }
+}
+
+/// The JSON-RPC id of a request (a message with a method and an id).
+fn request_id(v: &Value) -> Option<String> {
+    v.get("method")?;
+    v.get("id").map(Value::to_string)
+}
+
+/// The JSON-RPC id of a response (an id and no method).
+fn response_id(v: &Value) -> Option<String> {
+    if v.get("method").is_some() {
+        return None;
+    }
+    v.get("id").map(Value::to_string)
+}
+
+/// The error a client gets for a call that was in flight when the hub went
+/// away: it may or may not have been applied.
+pub fn lost_call(id: &str) -> String {
+    let id: Value = serde_json::from_str(id).unwrap_or(Value::Null);
+    let mut s = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32603,
+            "message": "the FlynnOS ledger service restarted while this call was in flight; a write may or may not have been applied, so check with get or find before retrying"
+        }
+    })
+    .to_string();
+    s.push('\n');
+    s
+}
+
+/// Forward MCP between stdio and the hub until stdin closes. When the hub
+/// goes away the client reconnects (starting a new hub if needed), replays
+/// the `initialize` handshake the app already did, and answers every call
+/// that was in flight with [`lost_call`].
+pub async fn proxy(opts: ClientOptions) -> Result<(), String> {
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    proxy_io(opts, BufReader::new(stdin).lines(), &mut stdout).await
+}
+
+/// [`proxy`] over any line source and sink (tests).
+pub async fn proxy_io<R, W>(
+    opts: ClientOptions,
+    mut input: tokio::io::Lines<R>,
+    out: &mut W,
+) -> Result<(), String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut init: Option<(String, String)> = None; // (line, id)
+    let mut initialized: Option<String> = None;
+    let mut pending: HashSet<String> = HashSet::new();
+    let mut first = true;
+    loop {
+        let conn = connect(&opts).await?;
+        let (rd, mut wr) = conn.stream.into_split();
+        let mut hub_lines = BufReader::new(rd).lines();
+        if !first {
+            eprintln!(
+                "flynnos-mcp: reconnected to the ledger service (pid {})",
+                conn.hub_pid
+            );
+            if let Some((line, id)) = &init
+                && replay(&mut wr, &mut hub_lines, line, id, initialized.as_deref())
+                    .await
+                    .is_err()
+            {
+                continue;
+            }
+            for id in pending.drain() {
+                out.write_all(lost_call(&id).as_bytes())
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            out.flush().await.map_err(|e| e.to_string())?;
+        }
+        first = false;
+        loop {
+            tokio::select! {
+                l = input.next_line() => {
+                    let Ok(Some(mut l)) = l else {
+                        // the app closed stdin: done
+                        let _ = wr.shutdown().await;
+                        return Ok(());
+                    };
+                    if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                        if let Some(id) = request_id(&v) {
+                            if v.get("method").and_then(Value::as_str) == Some("initialize") {
+                                init = Some((l.clone(), id.clone()));
+                            }
+                            pending.insert(id);
+                        } else if v.get("method").and_then(Value::as_str)
+                            == Some("notifications/initialized")
+                        {
+                            initialized = Some(l.clone());
+                        }
+                    }
+                    l.push('\n');
+                    if wr.write_all(l.as_bytes()).await.is_err() {
+                        break; // reconnect; the call is pending and is answered then
+                    }
+                }
+                l = hub_lines.next_line() => {
+                    let Ok(Some(mut l)) = l else { break };
+                    if let Ok(v) = serde_json::from_str::<Value>(&l)
+                        && let Some(id) = response_id(&v)
+                    {
+                        pending.remove(&id);
+                    }
+                    l.push('\n');
+                    out.write_all(l.as_bytes()).await.map_err(|e| e.to_string())?;
+                    out.flush().await.map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        eprintln!("flynnos-mcp: the ledger service went away; reconnecting");
+    }
+}
+
+/// Replay the app's `initialize` (and `initialized`) on a new hub; the hub's
+/// answer is dropped, since the app already has one.
+async fn replay<R, W>(
+    wr: &mut W,
+    hub: &mut tokio::io::Lines<R>,
+    init: &str,
+    id: &str,
+    initialized: Option<&str>,
+) -> io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    wr.write_all(format!("{init}\n").as_bytes()).await?;
+    loop {
+        let Some(l) = hub.next_line().await? else {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        };
+        if let Ok(v) = serde_json::from_str::<Value>(&l)
+            && response_id(&v).as_deref() == Some(id)
+        {
+            break;
+        }
+    }
+    if let Some(n) = initialized {
+        wr.write_all(format!("{n}\n").as_bytes()).await?;
+    }
+    wr.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_append_to_the_full_file_name() {
+        assert_eq!(
+            run_dir(Path::new("d/disc.seg")),
+            Path::new("d/disc.seg.mcp")
+        );
+        assert_eq!(socket_path(Path::new("x")), Path::new("x.mcp/sock"));
+        assert_eq!(log_path(Path::new("x")), Path::new("x.mcp/hub.log"));
+        assert_eq!(run_dir_name("disc.seg"), "disc.seg.mcp");
+    }
+
+    #[test]
+    fn hello_round_trips_and_ignores_extra_fields() {
+        let h = Hello {
+            agent: Some("claude".into()),
+            session: "s1".into(),
+            read_only: true,
+            time_zone: HomeZone::parse("Europe/Berlin").unwrap(),
+        };
+        assert_eq!(Hello::parse(h.to_line().trim_end()).unwrap(), h);
+        // a field asking for more is never read
+        let l = r#"{"flynnos_hub":1,"agent":"a","session":"s","role":"owner","channel":"cli"}"#;
+        let p = Hello::parse(l).unwrap();
+        assert_eq!(p.agent.as_deref(), Some("a"));
+        assert!(!p.read_only);
+        assert_eq!(p.time_zone.name(), HomeZone::default().name());
+    }
+
+    #[test]
+    fn bad_hellos_are_refused() {
+        for (l, want) in [
+            ("nope", "not JSON"),
+            (r#"{"agent":"a","session":"s"}"#, "hello version"),
+            (r#"{"flynnos_hub":2,"session":"s"}"#, "hello version"),
+            (r#"{"flynnos_hub":1,"agent":"a b","session":"s"}"#, "agent"),
+            (r#"{"flynnos_hub":1,"agent":5,"session":"s"}"#, "agent"),
+            (r#"{"flynnos_hub":1,"session":""}"#, "session"),
+            (r#"{"flynnos_hub":1}"#, "session"),
+            (
+                r#"{"flynnos_hub":1,"session":"s","read_only":"yes"}"#,
+                "read_only",
+            ),
+            (
+                r#"{"flynnos_hub":1,"session":"s","time_zone":"Mars/Olympus"}"#,
+                "time_zone",
+            ),
+        ] {
+            let e = Hello::parse(l).unwrap_err();
+            assert!(e.contains(want), "{l}: {e}");
+        }
+    }
+
+    #[test]
+    fn config_is_per_client_and_the_hub_can_force_read_only() {
+        let h = Hello::parse(r#"{"flynnos_hub":1,"agent":"a","session":"s"}"#).unwrap();
+        let c = h.config(false);
+        assert!(!c.read_only);
+        let a = c.default_actor.unwrap();
+        assert_eq!((a.agent.as_str(), a.session.as_str()), ("a", "s"));
+        assert!(h.config(true).read_only);
+        let anon = Hello::parse(r#"{"flynnos_hub":1,"session":"s"}"#).unwrap();
+        assert!(anon.config(false).default_actor.is_none());
+    }
+
+    #[test]
+    fn ids_of_requests_and_responses() {
+        let req = json!({"jsonrpc":"2.0","id":7,"method":"tools/call"});
+        let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        let resp = json!({"jsonrpc":"2.0","id":"x","result":{}});
+        assert_eq!(request_id(&req).as_deref(), Some("7"));
+        assert_eq!(request_id(&note), None);
+        assert_eq!(response_id(&req), None);
+        assert_eq!(response_id(&resp).as_deref(), Some("\"x\""));
+        let lost: Value = serde_json::from_str(&lost_call("\"x\"")).unwrap();
+        assert_eq!(lost["id"], json!("x"));
+        assert_eq!(lost["error"]["code"], json!(-32603));
+    }
+
+    #[test]
+    fn long_socket_paths_are_refused_clearly() {
+        let long = PathBuf::from(format!("/{}", "a".repeat(120)));
+        let e = path_fits(&socket_path(&long)).unwrap_err().to_string();
+        assert!(e.contains("shorter --data path"), "{e}");
+        assert!(path_fits(Path::new("/tmp/x.mcp/sock")).is_ok());
+    }
+
+    #[test]
+    fn run_dir_is_made_private_and_a_file_is_refused() {
+        let base = std::env::temp_dir().join(format!("fm-rd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let d = base.join("l.mcp");
+        ensure_run_dir(&d).unwrap();
+        assert_eq!(std::fs::metadata(&d).unwrap().mode() & 0o777, 0o700);
+        check_run_dir(&d).unwrap();
+        // loosened by someone: tightened again by the hub, refused by a client
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_run_dir(&d).is_err());
+        ensure_run_dir(&d).unwrap();
+        assert_eq!(std::fs::metadata(&d).unwrap().mode() & 0o777, 0o700);
+        let f = base.join("f.mcp");
+        std::fs::write(&f, b"").unwrap();
+        assert!(ensure_run_dir(&f).is_err());
+        assert!(check_run_dir(&f).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}

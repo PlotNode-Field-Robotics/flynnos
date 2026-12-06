@@ -13,6 +13,9 @@ pub struct Opts {
     pub http: Option<SocketAddr>,
     pub agent: Option<String>,
     pub session: String,
+    /// Whether the session came from `--session` or `FLYNNOS_SESSION`
+    /// (otherwise a stdio client of the shared service makes its own).
+    pub session_set: bool,
     pub read_only: bool,
     pub token_env: Option<String>,
     pub allowed_hosts: Vec<String>,
@@ -20,6 +23,11 @@ pub struct Opts {
     /// The home time zone (F-013): how dates shown to people are rendered.
     /// Stored instants stay UTC.
     pub time_zone: HomeZone,
+    /// Run as the shared ledger service for `--data` (started by the stdio
+    /// clients themselves; see `hub`).
+    pub hub: bool,
+    /// Seconds the shared ledger service stays up with no client.
+    pub hub_idle: Option<u64>,
 }
 
 /// What the command line asked for.
@@ -30,7 +38,7 @@ pub enum Parsed {
 }
 
 /// One-line usage, printed for `--help`.
-pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME]";
+pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS]";
 
 /// The environment values that seed the options (`FLYNNOS_AGENT`,
 /// `FLYNNOS_SESSION`, `FLYNNOS_READ_ONLY`, `FLYNNOS_TIME_ZONE`).
@@ -65,12 +73,15 @@ where
         data: None,
         http: None,
         agent: env.agent,
+        session_set: env.session.is_some(),
         session: env.session.unwrap_or_else(|| "stdio".into()),
         read_only: false,
         token_env: None,
         allowed_hosts: Vec::new(),
         allowed_origins: Vec::new(),
         time_zone: HomeZone::default(),
+        hub: false,
+        hub_idle: None,
     };
     if let Some(v) = env.read_only {
         o.read_only = parse_bool("FLYNNOS_READ_ONLY", &v)?;
@@ -91,15 +102,29 @@ where
                 )
             }
             "--agent" => o.agent = Some(val("--agent")?),
-            "--session" => o.session = val("--session")?,
+            "--session" => {
+                o.session = val("--session")?;
+                o.session_set = true;
+            }
             "--read-only" => o.read_only = parse_bool("--read-only", &val("--read-only")?)?,
             "--http-token-env" => o.token_env = Some(val("--http-token-env")?),
             "--allowed-host" => o.allowed_hosts.push(val("--allowed-host")?),
             "--allowed-origin" => o.allowed_origins.push(val("--allowed-origin")?),
             "--time-zone" => o.time_zone = parse_zone("--time-zone", &val("--time-zone")?)?,
+            "--hub" => o.hub = true,
+            "--hub-idle" => {
+                o.hub_idle = Some(
+                    val("--hub-idle")?
+                        .parse()
+                        .map_err(|_| "--hub-idle needs a number of seconds".to_string())?,
+                )
+            }
             "-h" | "--help" => return Ok(Parsed::Help),
             other => return Err(format!("unknown argument {other}; try --help")),
         }
+    }
+    if o.hub && (o.data.is_none() || o.http.is_some()) {
+        return Err("--hub needs --data and cannot be used with --http".into());
     }
     Ok(Parsed::Run(Box::new(o)))
 }
@@ -287,6 +312,8 @@ mod tests {
         assert_eq!(o.http, None);
         assert_eq!(o.agent, None);
         assert_eq!(o.session, "stdio");
+        assert!(!o.session_set);
+        assert!(run(&["--session", "x"]).unwrap().session_set);
         assert!(!o.read_only);
         assert_eq!(o.token_env, None);
         assert!(o.allowed_hosts.is_empty());
@@ -419,6 +446,22 @@ mod tests {
         );
         assert!(run(&["--http", "127.0.0.1"]).is_err()); // no port
         assert!(run(&["--read-only", "maybe"]).is_err());
+    }
+
+    #[test]
+    fn hub_flags() {
+        let o = run(&["--data", "l", "--hub", "--hub-idle", "5"]).unwrap();
+        assert!(o.hub);
+        assert_eq!(o.hub_idle, Some(5));
+        assert!(!run(&[]).unwrap().hub);
+        assert!(run(&["--hub"]).unwrap_err().contains("--hub needs --data"));
+        assert!(
+            run(&["--hub", "--data", "l", "--http", "127.0.0.1:1"])
+                .unwrap_err()
+                .contains("--http")
+        );
+        assert!(run(&["--hub-idle", "x"]).unwrap_err().contains("seconds"));
+        assert!(run(&["--hub-idle"]).unwrap_err().contains("needs a value"));
     }
 
     // ---- http_token: the non-loopback rules ----
