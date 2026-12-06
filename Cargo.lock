@@ -813,6 +813,7 @@ dependencies = [
  "flynnos-platform",
  "flynnos-tron",
  "http",
+ "lightcycle",
  "rmcp",
  "serde_json",
  "tokio",
@@ -1496,6 +1497,10 @@ dependencies = [
  "plain",
  "redox_syscall 0.9.5",
 ]
+
+[[package]]
+name = "lightcycle"
+version = "0.1.0"
 
 [[package]]
 name = "line-clipping"
