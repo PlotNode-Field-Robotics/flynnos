@@ -27,7 +27,12 @@ pub struct Runtime {
     /// I/O TOWER, the one log feed every component writes to and the Logs
     /// lens and MCP (`logs.tail`, `logs.summary`) read.
     pub logs: Arc<iotower::LogBus>,
+    /// The config file, re-read for `[[remote.client]]` changes.
+    pub config_file: PathBuf,
 }
+
+/// How often the remote listener checks the config file for client changes.
+const CONFIG_POLL: Duration = Duration::from_secs(5);
 
 /// Start every component. This is the one place components are added.
 ///
@@ -197,6 +202,35 @@ fn serve_remote(
         remote::system_wall(),
         rt.config.time_zone.clone(),
     ));
+    // [[remote.client]] changes (and grant_max_days) apply without a restart:
+    // the config file is checked every few seconds; a bad edit is logged and
+    // the running allowlist stays
+    let reloader = {
+        let state = Arc::clone(&state);
+        let path = rt.config_file.clone();
+        let stop = rt.shutdown.clone();
+        let mut seen = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        move || {
+            while !stop.sleep(CONFIG_POLL) {
+                let now = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if now == seen {
+                    continue;
+                }
+                seen = now;
+                let fresh = crate::config::Config::load(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|c| {
+                        c.remote
+                            .ok_or_else(|| "[remote] is gone; restart to turn it off".to_string())
+                    })
+                    .and_then(|r| r.engine());
+                match fresh.and_then(|e| state.set_engine(e)) {
+                    Ok(()) => logging::info("remote clients reloaded", &[]),
+                    Err(e) => logging::error("remote clients not reloaded", &[("error", &e)]),
+                }
+            }
+        }
+    };
     let app = remote::router(
         flynnos_mcp::FlynnServer {
             core: Arc::clone(&core),
@@ -226,6 +260,7 @@ fn serve_remote(
                     stop.cancel();
                 })
             };
+            let reload = runtime.spawn_blocking(reloader);
             if let Err(e) = runtime.block_on(remote::serve(listener, app, stop.clone())) {
                 logging::error("remote mcp stopped", &[("error", &e.to_string())]);
             }
@@ -234,6 +269,7 @@ fn serve_remote(
                 logging::warn("remote mcp calls still running after the drain time", &[]);
             }
             drop(watcher);
+            drop(reload);
             runtime.shutdown_timeout(Duration::from_secs(2));
         })
         .map_err(|e| format!("cannot start the remote MCP thread: {e}"))
@@ -411,6 +447,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         config: Arc::new(ctx.config.clone()),
         dirs: ctx.dirs.clone(),
         logs,
+        config_file: ctx.config_file.clone(),
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);

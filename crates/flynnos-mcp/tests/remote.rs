@@ -749,7 +749,10 @@ async fn five_wrong_pins_lock_until_the_shell_unlocks() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     // the shell unlocks
-    h.remote.dir.update(|s| h.remote.engine.unlock(s)).unwrap();
+    h.remote
+        .dir
+        .update(|s| h.remote.engine().unlock(s))
+        .unwrap();
     let r = h
         .confirm(
             &id,
@@ -919,10 +922,16 @@ fn form_parsing() {
         "cf-connecting-ip",
         HeaderValue::from_static(" 2001:db8::1 "),
     );
+    let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
     assert_eq!(
-        source_of(&h, Some(peer)),
+        source_of(&h, Some(local)),
         "2001:db8::/64",
         "IPv6 is counted per /64"
+    );
+    assert_eq!(
+        source_of(&h, Some(peer)),
+        "192.0.2.4",
+        "the header is believed only from a loopback peer"
     );
     assert_eq!(
         bucket("2001:db8:0:1:aaaa::1".parse().unwrap()),

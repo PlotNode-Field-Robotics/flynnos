@@ -21,10 +21,17 @@ const PIN: &str = "correct horse battery";
 struct Box_ {
     root: PathBuf,
     port: u16,
+    /// The daemon, killed if the test fails before it stops it.
+    pid: std::cell::Cell<Option<u32>>,
 }
 
 impl Drop for Box_ {
     fn drop(&mut self) {
+        if let Some(pid) = self.pid.get() {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -64,7 +71,11 @@ scopes = ["flynnos:read", "flynnos:write"]
             ),
         )
         .unwrap();
-        Box_ { root, port }
+        Box_ {
+            root,
+            port,
+            pid: std::cell::Cell::new(None),
+        }
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
@@ -254,6 +265,7 @@ fn remote_mcp_end_to_end_on_localhost() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    b.pid.set(Some(d.id()));
     wait_up(b.port, &mut d);
     let port = b.port;
 
@@ -375,6 +387,103 @@ fn remote_mcp_end_to_end_on_localhost() {
     );
     assert_eq!(brief.json()["result"]["isError"], false, "{}", brief.body);
 
+    // a remote write: plan, then apply, as remote-claude
+    let call = |tok: &str, id: u32, name: &str, args: serde_json::Value| {
+        mcp(
+            port,
+            tok,
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
+        )
+        .json()["result"]
+            .clone()
+    };
+    let plan = call(
+        &at,
+        10,
+        "plan",
+        serde_json::json!({"ops":[{"op":"create","kind":"task","fields":{"subject":"From afar"}}]}),
+    );
+    let plan_id = plan["structuredContent"]["plan_id"].clone();
+    assert!(plan_id.is_string(), "{plan}");
+    let applied = call(
+        &at,
+        11,
+        "apply",
+        serde_json::json!({"plan_id": plan_id, "idempotency_key": "key-e2e-0001"}),
+    );
+    assert_eq!(applied["isError"], false, "{applied}");
+
+    // a refresh-token exchange: a new pair
+    let n = http(
+        port,
+        "POST",
+        "/token",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        &format!(
+            "grant_type=refresh_token&refresh_token={}&client_id={}",
+            t["refresh_token"].as_str().unwrap(),
+            pct(CLAUDE)
+        ),
+    );
+    assert_eq!(n.status, 200, "{}", n.body);
+    let n = n.json();
+    let at2 = n["access_token"].as_str().unwrap().to_string();
+    assert_ne!(at2, at);
+
+    // the owner narrows the client in the config: it applies without a restart
+    let cfg = b.root.join("config/flynnosd.toml");
+    let text = fs::read_to_string(&cfg).unwrap();
+    fs::write(
+        &cfg,
+        text.replace(
+            r#"scopes = ["flynnos:read", "flynnos:write"]"#,
+            r#"scopes = ["flynnos:read"]"#,
+        ),
+    )
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let list = mcp(
+            port,
+            &at2,
+            serde_json::json!({"jsonrpc":"2.0","id":12,"method":"tools/list"}),
+        );
+        if !list.json()["result"]["tools"]
+            .to_string()
+            .contains("\"apply\"")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "the narrowed config was not picked up"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let refused = call(
+        &at2,
+        13,
+        "apply",
+        serde_json::json!({"ops":[{"op":"capture","subject":"x"}], "idempotency_key": "key-e2e-0002"}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+
+    // RFC 7009: the client revokes its access token
+    let rv = http(
+        port,
+        "POST",
+        "/revoke",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        &format!("token={at2}&client_id={}", pct(CLAUDE)),
+    );
+    assert_eq!(rv.status, 200);
+    let r = mcp(
+        port,
+        &at2,
+        serde_json::json!({"jsonrpc":"2.0","id":14,"method":"tools/list"}),
+    );
+    assert_eq!(r.status, 401, "a revoked access token is refused at once");
+
     // the owner sees the grant from the shell and revokes it: instant
     let list = b.grants(&["list"], "");
     assert!(
@@ -423,6 +532,7 @@ fn remote_mcp_end_to_end_on_localhost() {
     let end = Instant::now() + Duration::from_secs(20);
     let st = loop {
         if let Some(s) = d.try_wait().unwrap() {
+            b.pid.set(None);
             break s;
         }
         assert!(Instant::now() < end, "daemon did not stop");

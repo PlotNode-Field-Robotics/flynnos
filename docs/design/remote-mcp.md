@@ -200,7 +200,9 @@ Threats and answers:
    session mode ever comes back, sessions must be bound to their grant.
 10. **Scope escalation.** A token's effective scopes are its grant's scopes
     **intersected with the client's current config**: narrowing a client in
-    config narrows its live grants at once; a disabled or removed client's
+    config narrows its live grants within seconds (GRID re-reads the
+    config file every 5 s; a bad edit is logged and the running allowlist
+    stays; a changed `public_url` needs a restart); a disabled or removed client's
     grants are refused on every `/mcp` and `/token` request. Tools the
     effective scopes do not cover are left out of `tools/list` and refused in
     the MCP core per request (§6.1).
@@ -476,8 +478,8 @@ Token buckets in memory, on the monotonic clock:
   Argon2 check at a time.
 - Over a limit → `429` with `Retry-After`, audited.
 
-The source address is `CF-Connecting-IP` when present (only cloudflared can
-reach the loopback listener), else the peer address. It is used for these
+The source address is `CF-Connecting-IP` when it parses and the peer is
+loopback (cloudflared on ARCADE), else the peer address. It is used for these
 limits and for logs, never to grant anything.
 
 ## 9. Cloudflare (owner's side, second layer)
