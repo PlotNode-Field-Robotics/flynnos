@@ -490,7 +490,7 @@ fn the_same_rule_runs_at_apply_under_the_writer_lock() {
     run(
         &t,
         &agent(),
-        json!([{"op": "update", "id": "FT-1", "expected_version": "v:3", "set": {"priority": 4}}]),
+        json!([{"op": "update", "id": "FT-1", "expected_version": "v:3", "set": {"priority": 4}, "reason": "urgent now"}]),
         "a-priority",
     );
     let f = apply_err(&t, &o, &p, "o-apply-2");
@@ -824,7 +824,7 @@ fn only_the_owner_answers() {
     let r = refused(
         &t,
         &owner(&t),
-        json!([{"op": "answer", "id": "FT-1", "expected_version": "v:1", "answer": "x"}]),
+        json!([{"op": "answer", "id": "FT-1", "expected_version": "v:2", "answer": "x"}]),
     );
     assert_eq!(r.problems[0].code, "invalid_argument");
 }
@@ -866,13 +866,13 @@ fn answer_knock_ons_are_planned_again_at_apply_and_refused_if_they_differ() {
     run(
         &t,
         &a,
-        json!([{"op": "ask", "on": ["FT-1"], "title": "Q two"}]),
+        json!([{"op": "ask", "on": ["FT-1"], "title": "Q two", "reason": "a new question since the answer"}]),
         "ask-2",
     );
     run(
         &t,
         &a,
-        json!([{"op": "ask", "on": ["FT-1"], "title": "Q three"}]),
+        json!([{"op": "ask", "on": ["FT-1"], "title": "Q three", "reason": "a new question since the answer"}]),
         "ask-3",
     );
     let p = plan(
@@ -934,11 +934,11 @@ fn an_agents_claim_does_not_stop_the_owners_answer() {
         )
         .unwrap();
     apply(&t, &a, &p, "ask");
-    // without the claim the agent's own ask would be locked out for others
+    // anyone else is locked out of the ticket
     let r = refused(
         &t,
         &Principal::mcp("other", "s"),
-        json!([{"op": "ask", "on": ["FT-1"], "title": "Q2"}]),
+        json!([{"op": "update", "id": "FT-1", "expected_version": "v:2", "set": {"priority": 4}}]),
     );
     assert_eq!(r.problems[0].code, "locked");
     run(
