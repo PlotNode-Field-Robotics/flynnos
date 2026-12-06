@@ -1169,11 +1169,20 @@ mod scope_gate {
         let code = |r: rmcp::model::CallToolResult| -> Value {
             r.structured_content.unwrap()["error"]["code"].clone()
         };
+        let inline =
+            json!({"ops": [{"op":"mark_seen","ids":["FT-1"]}], "idempotency_key": "key-gate-0002"});
+        let claims =
+            json!({"claims": [{"id":"FT-1","claim_key":"c"}], "idempotency_key": "key-gate-0003"});
+        let comments =
+            json!({"comments": [{"id":"FT-1","text":"x"}], "idempotency_key": "key-gate-0004"});
         for (name, r) in [
             ("apply", core.apply(&args, &ro)),
+            ("apply inline mark_seen", core.apply(&inline, &ro)),
             ("claim", core.claim(&args, &ro)),
             ("release", core.release(&args, &ro)),
+            ("release batch", core.release(&claims, &ro)),
             ("comment", core.comment(&args, &ro)),
+            ("comment batch", core.comment(&comments, &ro)),
         ] {
             assert_eq!(code(r), "read_only", "{name}");
         }

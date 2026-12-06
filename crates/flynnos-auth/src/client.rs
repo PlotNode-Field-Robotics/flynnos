@@ -55,7 +55,11 @@ pub fn remote_agent(agent: &str, label: &str) -> String {
 
 /// Is this a reserved remote agent name (refused for local clients)?
 pub fn is_remote_name(s: &str) -> bool {
-    s.starts_with(crate::REMOTE_PREFIX)
+    // any case, and the look-alike separators `_` and `.`
+    let l = s.to_ascii_lowercase();
+    ["remote-", "remote_", "remote."]
+        .iter()
+        .any(|p| l.starts_with(p))
 }
 
 /// Split `http://HOST[:PORT]/PATH...` for a loopback host. `None` when not
@@ -290,6 +294,16 @@ pub(crate) mod tests {
         let longest = remote_agent(&"a".repeat(MAX_CLIENT_AGENT), "abcdefghijklmnop");
         assert!(name_ok(&longest), "{longest}");
         assert!(is_remote_name("remote-claude") && !is_remote_name("claude"));
+        for look_alike in [
+            "Remote-claude",
+            "REMOTE-x",
+            "remote_claude",
+            "remote.claude",
+            "ReMoTe.x",
+        ] {
+            assert!(is_remote_name(look_alike), "{look_alike}");
+        }
+        assert!(!is_remote_name("remotely") && !is_remote_name("remote"));
         let mut c = claude();
         c.agent = "remote-x".into();
         assert!(c.check().is_err());

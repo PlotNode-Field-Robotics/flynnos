@@ -121,6 +121,50 @@ fn a_read_only_grant_is_refused_on_every_write_tool_and_writes_nothing() {
 }
 
 #[test]
+fn every_write_form_is_refused_for_a_read_only_grant() {
+    let c = core();
+    let ro = remote(ScopeSet::read_only());
+    let k = |n: u32| format!("key-form-{n:04}");
+    for (name, args) in [
+        // apply with inline ops: capture, tag, comments, mark_seen
+        (
+            "apply",
+            json!({"ops": [{"op":"capture","subject":"x"}], "idempotency_key": k(1)}),
+        ),
+        (
+            "apply",
+            json!({"ops": [{"op":"tag","id":"FT-1","tag":"x"}], "idempotency_key": k(2)}),
+        ),
+        (
+            "apply",
+            json!({"ops": [{"op":"comment","id":"FT-1","text":"x"}], "idempotency_key": k(3)}),
+        ),
+        (
+            "apply",
+            json!({"ops": [{"op":"mark_seen","ids":["FT-1"]}], "idempotency_key": k(4)}),
+        ),
+        // the batch forms
+        (
+            "claim",
+            json!({"ids": ["FT-1", "FT-2"], "idempotency_key": k(5)}),
+        ),
+        (
+            "release",
+            json!({"claims": [{"id":"FT-1","claim_key":"c"}], "idempotency_key": k(6)}),
+        ),
+        (
+            "comment",
+            json!({"comments": [{"id":"FT-1","text":"x"}], "idempotency_key": k(7)}),
+        ),
+    ] {
+        let (sc, err) = call(&c, name, args.clone(), &ro);
+        assert!(err, "{name} {args}: {sc}");
+        assert_eq!(sc["error"]["code"], "not_permitted", "{name} {args}: {sc}");
+    }
+    assert_eq!(total(&c), 0, "nothing was written");
+}
+
+#[test]
 fn a_grant_with_no_scopes_can_do_nothing() {
     let c = core();
     let none = remote(ScopeSet::new());
