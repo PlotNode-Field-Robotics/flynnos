@@ -424,8 +424,8 @@ fn registration_refuses_clashing_ops_and_rules() {
     // a duplicate rule id
     let rule = flynnos_tron::Rule {
         id: "QA-001",
-        rev: 1,
-        mode: flynnos_tron::Mode::Enforce,
+        gem: "rules/QA-001",
+        ..flynnos_tron::clu::KR_001
     };
     let mut b = Plugins::builder();
     assert!(

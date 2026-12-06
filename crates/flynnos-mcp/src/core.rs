@@ -43,6 +43,14 @@ pub struct Core<S: disc::Store> {
     pub tron: Arc<flynnos_tron::Tron<S>>,
     pub cfg: Config,
     pub catalog: Vec<ToolDef>,
+    /// RECOGNIZER, read by `get {"ids":["@system"]}`. Read-only telemetry: it never
+    /// touches the store and does not go through TRON. Until the MCP server
+    /// runs inside GRID (gridd, currently flynnosd) it has its own collector
+    /// here, ticked by the calls themselves; inside GRID it will share the
+    /// daemon's ([`Core::with_system`]).
+    pub system: Arc<recognizer::SystemStatus>,
+    /// Whether `system` is GRID's shared collector (reported as `collector`).
+    pub system_shared: bool,
     /// LIGHTCYCLE: every call is recorded here (see `activity`).
     pub activity: Arc<lightcycle::Feed>,
     /// The names the server defines, for LIGHTCYCLE's argument pointers
@@ -92,9 +100,19 @@ where
             tron,
             cfg,
             catalog: tools::catalog(),
+            system: Arc::new(recognizer::SystemStatus::platform()),
+            system_shared: false,
             activity: Arc::new(lightcycle::Feed::new(activity)),
             known_names: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Use another system status: GRID's shared collector, or the fake
+    /// ARCADE twin in tests. `shared` says whether it is GRID's.
+    pub fn with_system(mut self, system: Arc<recognizer::SystemStatus>, shared: bool) -> Self {
+        self.system = system;
+        self.system_shared = shared;
+        self
     }
 
     pub fn instructions(&self) -> String {
@@ -151,6 +169,38 @@ where
             "release" => self.release(&args, who),
             "comment" => self.comment(&args, who),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
+        }
+    }
+
+    /// The registry `id` (`@system`, ...) as a `get` item, or None when
+    /// there is no such registry (F-023: plugins add registries to `get`,
+    /// not new tools).
+    ///
+    /// `@system` is RECOGNIZER's last published snapshot, refreshed first if
+    /// no other tick is running (never waiting on one). `view` full or
+    /// history, or `history` in `fields`, adds the sparkline history; other
+    /// `fields` pick top-level keys.
+    pub(crate) fn registry_item(
+        &self,
+        id: &str,
+        view: &str,
+        sel: &Option<Vec<String>>,
+    ) -> Option<Value> {
+        match id {
+            "@system" => {
+                self.system.try_refresh();
+                let history = matches!(view, "full" | "history")
+                    || sel
+                        .as_ref()
+                        .is_some_and(|l| l.iter().any(|f| f == "history"));
+                let mut snap = self.system.json(history);
+                snap["collector"] = json!(if self.system_shared { "gridd" } else { "own" });
+                if let (Some(l), Some(m)) = (sel, snap.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|f| f == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": snap}))
+            }
+            _ => None,
         }
     }
 
@@ -440,6 +490,29 @@ where
                 }
             }
             _ => {}
+        }
+        // who wrote it and why, from the write's engine record: the role
+        // TRON gave the writer, and the reasons its ops gave (F-015 #5)
+        if let Some(j) = v.journal.get(&h.meta.rc) {
+            if let Some(r) = j.blob.get("role").and_then(Value::as_str) {
+                o["role"] = json!(r);
+            }
+            let mut reasons: Vec<&str> = Vec::new();
+            if let Some(m) = j.blob.get("reasons").and_then(Value::as_object) {
+                reasons.extend(m.values().filter_map(Value::as_str));
+            }
+            if let Some(st) = j.blob.pointer("/intent/steps").and_then(Value::as_array) {
+                reasons.extend(
+                    st.iter()
+                        .filter_map(|s| s.pointer("/args/reason")?.as_str()),
+                );
+            }
+            reasons.dedup();
+            match reasons.as_slice() {
+                [] => {}
+                [one] => o["reason"] = json!(one),
+                many => o["reasons"] = json!(many),
+            }
         }
         o
     }

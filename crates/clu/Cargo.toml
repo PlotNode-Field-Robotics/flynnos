@@ -1,0 +1,19 @@
+[package]
+name = "clu"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "CLU, the FlynnOS kernel's rules layer: rules as data (id, rev, code, GEM page, watch, check), the Look over the state before and after a batch, the evaluator (seeded, new violations only, Shadow mode, report-only for rights), refusal rendering and the rule fingerprint. std plus flynnos-items types; no engine, no writer."
+license.workspace = true
+
+[dependencies]
+flynnos-items = { path = "../flynnos-items" }
+flynnos-links = { path = "../flynnos-links" }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"
+# Property tests build real item stores in memory (test code only).
+flynnos-items = { path = "../flynnos-items", features = ["test-writer"] }
+disc-store-file = { path = "../disc-store-file" }

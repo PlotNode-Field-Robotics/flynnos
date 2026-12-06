@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Viewer: text and Markdown editing</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=IBM+Plex+Sans:wght@400;600&amp;family=Chakra+Petch:wght@500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#07090C}
+a{color:#39E6F0}a:hover{color:#8FF3F8}
+</style>
+</helmet>
+<div style="width:1440px;height:900px;box-sizing:border-box;background:#07090C;color:#E8E4D8;font-family:'IBM Plex Mono',monospace;font-size:12px;display:flex;flex-direction:column">
+<div style="height:34px;display:flex;align-items:center;gap:16px;padding:0 16px;border-bottom:1px solid #1B232B">
+<span style="font-family:'Chakra Petch',sans-serif;font-weight:700;letter-spacing:3px;color:#39E6F0;font-size:14px">⌜FLYNNOS⌟</span>
+<span style="color:#7E8A94">VIEWER ›</span><span>garage-solar.md</span><span style="color:#5E6A74">knowledge · v6</span>
+<span style="flex-grow:1"></span><span style="color:#CFCABC">17:44 MST</span>
+</div>
+<div style="flex-grow:1;display:flex;gap:10px;padding:10px;min-height:0">
+<section style="flex:1;background:#0B1015;border:1px solid #39E6F0;display:flex;flex-direction:column;min-width:0">
+<div style="display:flex;justify-content:space-between;padding:8px 12px;border-bottom:1px solid #1B232B"><span style="font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px;color:#39E6F0">EDIT · garage-solar.md</span><span style="color:#FFC247">● unsaved · 3 changes</span></div>
+<div style="padding:10px 0;display:grid;grid-template-columns:40px minmax(0,1fr);row-gap:3px;font-size:13px;line-height:1.5">
+<span style="color:#3A454F;text-align:right;padding-right:10px">1</span><span><span style="color:#39E6F0"># </span>Garage solar</span>
+<span style="color:#3A454F;text-align:right;padding-right:10px">2</span><span></span>
+<span style="color:#3A454F;text-align:right;padding-right:10px">3</span><span>Controller: <span style="color:#39E6F0">[[AS-12]]</span> on firmware 1.4.</span>
+<span style="color:#3A454F;text-align:right;padding-right:10px">4</span><span></span>
+<span style="color:#3A454F;text-align:right;padding-right:10px">5</span><span><span style="color:#39E6F0">## </span>Charge settings</span>
+<span style="color:#3A454F;text-align:right;padding-right:10px">6</span><span><span style="color:#FFC247">- </span>absorb <span style="color:#FFC247">**14.4 V**</span></span>
+<span style="color:#FFC247;text-align:right;padding-right:10px">7</span><span style="background:#13202A"><span style="color:#FFC247">- </span>float 13.5 V<span style="background:#39E6F0;color:#05080B">_</span></span>
+<span style="color:#3A454F;text-align:right;padding-right:10px">8</span><span><span style="color:#FFC247">- </span>no equalise</span>
+<span style="color:#3A454F;text-align:right;padding-right:10px">9</span><span></span>
+<span style="color:#3A454F;text-align:right;padding-right:10px">10</span><span><span style="color:#7E8A94">&gt; </span>Checked against the manual, p3.</span>
+</div>
+<div style="flex-grow:1"></div>
+<div style="display:flex;gap:16px;padding:6px 12px;border-top:1px solid #1B232B"><span style="background:#FFC247;color:#05080B;padding:0 6px;font-weight:600">INSERT</span><span style="color:#7E8A94">7:15 · markdown · utf-8</span><span style="flex-grow:1"></span><span style="color:#7E8A94">:w save · :e! revert · ⌘E open in $EDITOR</span></div>
+</section><section style="flex:1;background:#0B1015;border:1px solid #1B232B;display:flex;flex-direction:column;min-width:0">
+<div style="display:flex;justify-content:space-between;padding:8px 12px;border-bottom:1px solid #1B232B"><span style="font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px;color:#CFCABC">PREVIEW</span><span style="color:#5E6A74">live · p toggle</span></div>
+<div style="padding:18px 22px;font-family:'IBM Plex Sans',sans-serif;font-size:14px;line-height:1.6;display:flex;flex-direction:column;gap:10px">
+<div style="font-family:'Chakra Petch',sans-serif;font-size:24px;font-weight:600">Garage solar</div>
+<div>Controller: <span style="color:#39E6F0;text-decoration:underline">AS-12 charge controller</span> on firmware 1.4.</div>
+<div style="font-family:'Chakra Petch',sans-serif;font-size:17px;font-weight:600;margin-top:6px">Charge settings</div>
+<div>• absorb <b>14.4 V</b><br>• float 13.5 V<br>• no equalise</div>
+<div style="border-left:3px solid #1B232B;padding-left:10px;color:#CFCABC">Checked against the manual, p3.</div>
+</div></section></div>
+<div style="height:26px;display:flex;align-items:center;gap:16px;padding:0 16px;border-top:1px solid #1B232B;color:#7E8A94"><span><span style="color:#39E6F0">i</span> insert</span><span><span style="color:#39E6F0">esc</span> normal</span><span><span style="color:#39E6F0">:w</span> save</span><span><span style="color:#39E6F0">u</span> undo</span><span><span style="color:#39E6F0">p</span> preview</span><span><span style="color:#39E6F0">⌘E</span> $EDITOR</span><span><span style="color:#39E6F0">K</span> GEM</span><span style="flex-grow:1"></span><span style="color:#3A454F">sample data</span></div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

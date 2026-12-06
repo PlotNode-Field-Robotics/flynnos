@@ -216,3 +216,40 @@ The round-1 screens are updated with the review fixes:
 - the key map: `?` keys, `K` GEM page, `space` select, `<` and `>` move a card, `J`/`K` turn viewer pages, `R` releases a claim.
 
 The tickets view can now be built, on top of the UI core (#92).
+
+## F-023 (2026-12-05): MCP tool design (few tools, token budget)
+Flynn's words: everything-app `docs/source/2026-12-05-ui-3.md` (16:34, 17:08). Research: `docs/research/tool-budget/` (MCP spec and clients, top MCP servers, agent research).
+1. **Few general tools.** Plugins add operation types and registries to the existing tools, not new tools. System stats are read with `get @system`, and logs through `find`.
+2. **Always loaded:** `brief`, `find`, `get`, `plan`, `apply`, marked `anthropic/alwaysLoad`. Claude's own tool search loads the rest. No home-made deferral marker and no tools/list paging tricks.
+3. **The budget is measured in tokens, checked in CI:**
+   - Always-loaded tools: 5,000 tokens or less (CI fails above 10,000).
+   - Each tool: 600 tokens or less, with its search words in the first sentence.
+   - Server instructions: under 4,096 characters.
+   - The whole catalogue: a warning at 15,000 tokens, a failure at 25,000.
+   - The counts come from a committed snapshot made with Anthropic's `count_tokens`, so CI runs offline and free. This replaces the arbitrary 16,000-byte test.
+4. **Free CI checks:**
+   - tools/list comes out the same on every run;
+   - no two tool descriptions overlap;
+   - a retrieval test: sample requests find the right tool in the top 5 at least 95% of the time.
+
+   A paid test of how well real Claude picks tools comes later, run by hand or on a schedule.
+5. **Risky operations are flagged inside the `plan` preview.** There is no separate "dangerous apply" tool.
+6. **Keys** (ui-3, 16:59): `space` stays the leader; select is `x`; close/done is `D`.
+## F-024 (2026-12-05): the shared viewer and editor, round 1 approved
+Flynn's words: everything-app `docs/source/2026-12-05-viewer-1.md`. Mockups: `docs/design/mockups/viewer-r1/`. Research: `docs/research/viewer/`.
+1. **One viewer and editor for the whole system**, used by tickets, knowledge, GEM and Projects. One viewer service in GRID makes safe, cached previews; jailed workers open the files.
+2. **PDF:**
+   - highlight, underline, strike and notes, saved beside the PDF;
+   - `E` exports a copy with the marks baked in;
+   - `d` gives a dark page.
+3. **Text and Markdown:** a vim editor with a live preview, plus `$EDITOR` handoff. HTML is shown through a safe, sanitized preview.
+4. **GEM pages open in the viewer.**
+   - Flynn can highlight, underline and add notes.
+   - `b` stars a page; favourites, recent pages and marked pages sit in a side list.
+   - Marks survive when a page is regenerated.
+5. **Spreadsheets:**
+   - cell edits, vim style, in v1;
+   - only the edited parts of the file are rewritten;
+   - Word paragraph edits come later.
+6. **No approval bottleneck.** Claude's edits apply directly. A preview appears only when Flynn has the same file open. Otherwise the change shows up in "since you looked", with undo.
+7. **Every edit is a recorded change through TRON,** with undo, and is the same operation for Flynn and for Claude (`plan`/`apply`).

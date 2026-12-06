@@ -57,16 +57,18 @@ where
     S::Error: std::fmt::Debug,
 {
     store: ItemReader<S>,
+    /// CLU's rules, judged on the whole batch at plan time.
+    rules: std::sync::Arc<clu::RuleSet>,
 }
 
 impl<S: disc::Store> ItemsMws<S>
 where
     S::Error: std::fmt::Debug,
 {
-    /// The domain over `store`. It only reads: effects are written by the
-    /// journal.
-    pub fn new(store: ItemReader<S>) -> Self {
-        Self { store }
+    /// The domain over `store`, judging batches with `rules`. It only reads:
+    /// effects are written by the journal.
+    pub fn new(store: ItemReader<S>, rules: std::sync::Arc<clu::RuleSet>) -> Self {
+        Self { store, rules }
     }
 
     fn schema(&self) -> &dyn Schema {
@@ -433,6 +435,19 @@ fn step_to_op(index: usize, step: &Step) -> Result<Value, Problem> {
             }
             continue;
         }
+        // the reason for the change: CLU reads it (KR-001), the intent
+        // records it; it is not an argument of the item op
+        if k == "reason" {
+            if !x.as_str().is_some_and(|r| !r.trim().is_empty()) {
+                return Err(problem(
+                    index,
+                    "/args/reason",
+                    "invalid_argument",
+                    "reason must be a short text that is not blank",
+                ));
+            }
+            continue;
+        }
         if matches!(k.as_str(), "op" | "id" | "from" | "expected_version" | "as") {
             return Err(problem(
                 index,
@@ -507,6 +522,20 @@ fn join(base: &str, more: &str) -> String {
     } else {
         format!("{base}/{more}")
     }
+}
+
+/// The reason each step gave (`args.reason`), by step index.
+pub(crate) fn step_reasons(steps: &[Step]) -> std::collections::BTreeMap<usize, String> {
+    steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            s.args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(|r| (i, crate::interim::clean_reason(r)))
+        })
+        .collect()
 }
 
 fn problems_of(ps: Vec<ItemProblem>, only: Option<usize>) -> Vec<Problem> {
@@ -715,6 +744,8 @@ where
             Err(ps) => return refused(problems_of(ps, None)),
         };
         let actor = actor_of(ctx.principal);
+        let who = super::caller_of(ctx.principal);
+        let reasons = step_reasons(steps);
         self.store.read(|view, _| {
             match plan_overlay(
                 self.schema(),
@@ -724,7 +755,32 @@ where
                 parsed,
                 Overlay::default(),
             ) {
-                Ok(_) => BatchCheck::default(),
+                // CLU on the batch's net effect (kernel spec §2.5 step 3)
+                Ok(s) => {
+                    let judged = flynnos_items::rec::resolve(self.schema(), view, &s.planned)
+                        .and_then(|r| {
+                            let st = crate::rules::steps_of(&s.planned, &reasons);
+                            crate::rules::judge(
+                                &self.rules,
+                                self.schema(),
+                                view,
+                                &r.recs,
+                                &st,
+                                &who,
+                                ms(ctx.now_ms),
+                            )
+                        });
+                    match judged {
+                        Err(m) => refused(vec![problem(0, "", "internal_error", m)]),
+                        Ok(j) => {
+                            let gate = clu::Gate::for_batch(who.role(), false);
+                            BatchCheck {
+                                problems: problems_of(j.problems(gate), None),
+                                warnings: j.warnings(gate).iter().map(warning_text).collect(),
+                            }
+                        }
+                    }
+                }
                 Err(r) => refused(problems_of(r.problems, None)),
             }
         })

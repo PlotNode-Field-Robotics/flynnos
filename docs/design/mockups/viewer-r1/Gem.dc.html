@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Viewer: a GEM page with marks and favourites</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=IBM+Plex+Sans:wght@400;600&amp;family=Chakra+Petch:wght@500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#07090C}
+a{color:#39E6F0}a:hover{color:#8FF3F8}
+</style>
+</helmet>
+<div style="width:1440px;height:900px;box-sizing:border-box;background:#07090C;color:#E8E4D8;font-family:'IBM Plex Mono',monospace;font-size:12px;display:flex;flex-direction:column">
+<div style="height:34px;display:flex;align-items:center;gap:16px;padding:0 16px;border-bottom:1px solid #1B232B">
+<span style="font-family:'Chakra Petch',sans-serif;font-weight:700;letter-spacing:3px;color:#39E6F0;font-size:14px">⌜FLYNNOS⌟</span>
+<span style="color:#7E8A94">VIEWER ›</span><span>GEM</span><span style="color:#5E6A74">config/apply</span>
+<span style="flex-grow:1"></span><span style="color:#CFCABC">17:44 MST</span>
+</div>
+<div style="flex-grow:1;display:flex;gap:10px;padding:10px;min-height:0">
+<section style="width:260px;background:#0B1015;border:1px solid #1B232B;padding:12px 14px;display:flex;flex-direction:column;gap:8px">
+<span style="font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px;color:#FFC247">★ FAVOURITES</span>
+<div style="color:#FFC247">★ <span style="color:#E8E4D8">tickets/lanes</span></div>
+<div style="color:#FFC247">★ <span style="color:#E8E4D8">arcade/update</span></div>
+<div style="color:#FFC247">★ <span style="color:#E8E4D8">config/apply</span></div>
+<div style="border-top:1px solid #1B232B;margin-top:6px;padding-top:8px"><span style="font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px;color:#CFCABC">RECENT</span></div>
+<div style="color:#CFCABC">ui/keys</div><div style="color:#CFCABC">clu/KR-001</div><div style="color:#CFCABC">viewer/marks</div>
+<div style="border-top:1px solid #1B232B;margin-top:6px;padding-top:8px"><span style="font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px;color:#CFCABC">MARKED PAGES</span></div>
+<div style="color:#CFCABC">config/apply <span style="color:#7E8A94">· 2</span></div><div style="color:#CFCABC">tickets/lanes <span style="color:#7E8A94">· 1</span></div>
+<div style="flex-grow:1"></div><div style="color:#5E6A74;font-size:11px">g f favourites · g m marked</div>
+</section>
+<section style="flex-grow:1;background:#0B1015;border:1px solid #39E6F0;padding:22px 36px;display:flex;flex-direction:column;gap:12px;font-size:13.5px;line-height:1.6;min-width:0">
+<div style="display:flex;justify-content:space-between;align-items:center"><span style="color:#7E8A94">GEM · config/apply · written for Flynn and Claude</span><span style="color:#FFC247">★ favourite · b</span></div>
+<div style="font-family:'Chakra Petch',sans-serif;font-size:28px;font-weight:700;letter-spacing:2px;color:#39E6F0">flynnos apply</div>
+<div style="color:#CFCABC">Preview changes to <span style="color:#39E6F0">flynnos.toml</span>, then apply them as one recorded change.</div>
+<div style="font-family:'Chakra Petch',sans-serif;letter-spacing:2px;color:#CFCABC;margin-top:4px">WHAT IT DOES</div>
+<div>Reads the file, checks every option against the real types, and shows a plan. <span style="background:#3A3214;color:#FFE08A">Each line says whether it applies live, reloads the view, needs a restart, or needs your yes.</span></div>
+<div style="font-family:'Chakra Petch',sans-serif;letter-spacing:2px;color:#CFCABC;margin-top:4px">EXAMPLES</div>
+<div style="background:#05080B;border:1px solid #1B232B;padding:10px 14px;color:#E8E4D8">flynnos apply<br>flynnos apply <span style="text-decoration:underline;text-decoration-color:#39E6F0;text-decoration-thickness:2px">--try 120</span>   <span style="color:#7E8A94"># undoes itself unless you confirm</span><br>flynnos rollback 12</div>
+<div style="font-family:'Chakra Petch',sans-serif;letter-spacing:2px;color:#CFCABC;margin-top:4px">SEE ALSO</div>
+<div><span style="color:#39E6F0;text-decoration:underline">config/rollback</span> · <span style="color:#39E6F0;text-decoration:underline">config/generations</span> · <span style="color:#39E6F0;text-decoration:underline">arcade/ssh</span></div>
+</section>
+<section style="width:280px;background:#0B1015;border:1px solid #1B232B;padding:12px 14px;display:flex;flex-direction:column;gap:10px">
+<span style="font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px;color:#39E6F0">YOUR MARKS · 2</span>
+<div style="border-left:3px solid #FFE08A;padding-left:8px"><div style="color:#7E8A94">highlight</div><div>"Each line says whether it applies live…"</div></div>
+<div style="border-left:3px solid #39E6F0;padding-left:8px"><div style="color:#7E8A94">underline · ✎ note</div><div>"--try 120"</div><div style="color:#FFC247;margin-top:3px">✎ always use this over SSH</div></div>
+<div style="flex-grow:1"></div>
+<div style="color:#5E6A74;font-size:11px;line-height:1.5">Your marks stay when the page is regenerated; a mark whose text changed shows as "moved".</div>
+</section></div>
+<div style="height:26px;display:flex;align-items:center;gap:16px;padding:0 16px;border-top:1px solid #1B232B;color:#7E8A94"><span><span style="color:#39E6F0">K</span> GEM page here</span><span><span style="color:#39E6F0">b</span> favourite</span><span><span style="color:#39E6F0">h u n</span> mark</span><span><span style="color:#39E6F0">g f</span> favourites</span><span><span style="color:#39E6F0">f</span> follow link</span><span><span style="color:#39E6F0">⌫</span> back</span><span><span style="color:#39E6F0">/</span> search GEM</span><span style="flex-grow:1"></span><span style="color:#3A454F">sample data</span></div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>
