@@ -346,6 +346,13 @@ where
                 Some(json!({"id": id, "kind": "registry", "fields": snap}))
             }
             crate::logs::REGISTRY => Some(self.logs_registry()),
+            "@activity" => {
+                let mut f = self.activity_registry();
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             // the plugins' registries (`@kinds`, `@categories`, `@tags`)
             _ => self
                 .store

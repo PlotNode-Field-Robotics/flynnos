@@ -383,3 +383,68 @@ fn an_explicit_turn_key_from_the_transport_is_used() {
     let tools: Vec<&str> = t1.calls.iter().filter_map(|s| s.tool.as_deref()).collect();
     assert_eq!(tools, ["find", "get"]);
 }
+
+#[test]
+fn get_activity_serves_the_feed_as_shapes_with_the_agent() {
+    let c = core();
+    call(&c, "brief", json!({}));
+    let (p, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"create","kind":"asset","fields":{"name":"pump","serial":"SN-SECRET-77"}}]}),
+    );
+    call(
+        &c,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-lc-0002"}),
+    );
+    let (r, err) = call(&c, "get", json!({"ids": ["@activity"]}));
+    assert!(!err, "{r}");
+    let f = &r["items"][0]["fields"];
+    assert_eq!(r["items"][0]["id"], "@activity");
+    assert_eq!(f["feed"], "LIGHTCYCLE");
+    let evs = f["events"].as_array().unwrap();
+    // the get itself has started (its start is the last event) but not finished
+    let kinds: Vec<&str> = evs.iter().map(|e| e["k"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "start", "done", "start", "plan", "done", "start", "apply", "done", "start"
+        ]
+    );
+    assert_eq!(evs[0]["agent"], "a");
+    assert_eq!(evs[0]["tool"], "brief");
+    assert_eq!(evs[3]["ops"][0]["o"], "create");
+    assert!(evs[6]["receipt"].is_string());
+    assert_eq!(f["cursor"], evs.last().unwrap()["seq"]);
+    // shape only: no field value, in particular no Sensitive one
+    assert!(!r.to_string().contains("SN-SECRET-77"), "{r}");
+    assert!(!r.to_string().contains("pump"), "{r}");
+    // fields selects, like the other registries
+    let (r, _) = call(
+        &c,
+        "get",
+        json!({"ids": ["@activity"], "fields": ["cursor"]}),
+    );
+    let keys: Vec<&String> = r["items"][0]["fields"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert_eq!(keys, ["cursor"]);
+}
+
+#[test]
+fn get_activity_is_bounded_to_the_window() {
+    let c = core();
+    for _ in 0..(flynnos_mcp::activity::ACTIVITY_WINDOW + 20) {
+        call(&c, "brief", json!({}));
+    }
+    let (r, _) = call(
+        &c,
+        "get",
+        json!({"ids": ["@activity"], "max_bytes": 200_000}),
+    );
+    let n = r["items"][0]["fields"]["events"].as_array().unwrap().len();
+    assert_eq!(n, flynnos_mcp::activity::ACTIVITY_WINDOW);
+}

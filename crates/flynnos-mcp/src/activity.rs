@@ -131,6 +131,123 @@ fn session_key(who: &Ident, meta: &CallMeta) -> String {
     }
 }
 
+/// The agent name inside a session key built by [`session_key`] (the key may
+/// have been cut for length; a name that does not fit is not returned).
+pub(crate) fn agent_of_session(key: &str) -> Option<&str> {
+    let base = key.split_once('#').map_or(key, |(_, b)| b);
+    let (len, rest) = base.split_once(':')?;
+    let n: usize = len.parse().ok()?;
+    rest.get(..n)
+        .filter(|a| rest[n..].starts_with('/') && !a.is_empty())
+}
+
+/// How many events `get @activity` returns at most.
+pub const ACTIVITY_WINDOW: usize = 150;
+
+impl<S: disc::Store> Core<S> {
+    /// `get {ids:["@activity"]}`: the newest LIGHTCYCLE events (shape only,
+    /// as the feed holds them), oldest first, with the cursor of the last
+    /// one. A client that polls this renders the live view and the flight
+    /// recorder; it needs no subscription, so it works over ssh stdio too.
+    pub(crate) fn activity_registry(&self) -> Value {
+        use lightcycle::Kind;
+        let all = self.activity.snapshot();
+        let cursor = all.last().map_or(0, |e| e.seq);
+        let skip = all.len().saturating_sub(ACTIVITY_WINDOW);
+        let events: Vec<Value> = all
+            .iter()
+            .skip(skip)
+            .map(|e| {
+                let mut o = serde_json::json!({
+                    "seq": e.seq, "t": e.ts_ms,
+                    "turn": e.turn_id.to_string(), "call": e.call_id.to_string(),
+                });
+                let m = o.as_object_mut().expect("object");
+                let mut put = |k: &str, v: Value| {
+                    m.insert(k.into(), v);
+                };
+                match &e.kind {
+                    Kind::CallStarted {
+                        group,
+                        tool,
+                        session,
+                        ..
+                    } => {
+                        put("k", "start".into());
+                        put("group", group.as_str().into());
+                        put("tool", tool.as_str().into());
+                        if let Some(a) = agent_of_session(session) {
+                            put("agent", a.into());
+                        }
+                    }
+                    Kind::CallFinished {
+                        ok,
+                        duration_ms,
+                        summary,
+                        result_bytes,
+                    } => {
+                        put("k", "done".into());
+                        put("ok", (*ok).into());
+                        put("ms", (*duration_ms).into());
+                        put("summary", summary.as_str().into());
+                        put("bytes", (*result_bytes).into());
+                    }
+                    Kind::CallFailed {
+                        duration_ms,
+                        code,
+                        message,
+                    } => {
+                        put("k", "fail".into());
+                        put("ms", (*duration_ms).into());
+                        put("code", code.as_str().into());
+                        put("message", message.as_str().into());
+                    }
+                    Kind::PlanReady {
+                        plan_id,
+                        ops,
+                        more_ops,
+                    } => {
+                        put("k", "plan".into());
+                        put("plan_id", plan_id.as_str().into());
+                        put(
+                            "ops",
+                            ops.iter()
+                                .map(
+                                    |o| serde_json::json!({"g": o.group, "o": o.op, "t": o.target}),
+                                )
+                                .collect::<Vec<_>>()
+                                .into(),
+                        );
+                        put("more_ops", (*more_ops).into());
+                    }
+                    Kind::ApplyResult {
+                        plan_id,
+                        applied_ops,
+                        items_touched,
+                        receipt,
+                        replayed,
+                    } => {
+                        put("k", "apply".into());
+                        put("plan_id", plan_id.clone().into());
+                        put("applied", (*applied_ops).into());
+                        put("items", (*items_touched).into());
+                        put("receipt", receipt.clone().into());
+                        put("replayed", (*replayed).into());
+                    }
+                }
+                o
+            })
+            .collect();
+        serde_json::json!({
+            "feed": "LIGHTCYCLE",
+            "epoch": self.activity.epoch(),
+            "cursor": cursor,
+            "window": ACTIVITY_WINDOW,
+            "events": events,
+        })
+    }
+}
+
 /// Arguments and op keys that hold arrays: only right after one of these is
 /// a digit-only pointer segment an index. Anywhere else (a key of
 /// `fields`, `filter`, `targets` or the top level) it is caller text.
@@ -546,6 +663,19 @@ mod tests {
         let (ops, more) = planned_ops(args.as_object().unwrap());
         assert_eq!(ops.len(), MAX_PLANNED_OPS);
         assert_eq!(u64::from(more), 100_000 + 300 + 1 - MAX_PLANNED_OPS as u64);
+    }
+
+    #[test]
+    fn agent_names_come_out_of_session_keys() {
+        assert_eq!(agent_of_session("6:claude/4:main"), Some("claude"));
+        assert_eq!(
+            agent_of_session("00000000000000ab#6:portal/1:s"),
+            Some("portal")
+        );
+        assert_eq!(agent_of_session("~anonymous"), None);
+        assert_eq!(agent_of_session("9:short/1:s"), None);
+        // "a/b" as an agent is not confused with agent "a"
+        assert_eq!(agent_of_session("3:a/b/1:s"), Some("a/b"));
     }
 
     #[test]
