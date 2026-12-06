@@ -856,23 +856,42 @@ where
             Err(r) => return r,
         };
         let key = Self::key_of(args);
-        match (args.get("plan_id"), args.get("ops")) {
-            (None, Some(ops)) => return self.apply_seen_inline(&actor, ops, &key),
-            (Some(_), Some(_)) | (None, None) => {
-                return arg_refused(
-                    self.def(op),
-                    &[crate::validate::ArgError {
-                        argument: "/plan_id".into(),
+        let inline = args.get("ops");
+        if inline.is_some() == args.get("plan_id").is_some() {
+            return arg_refused(
+                self.def(op),
+                &[crate::validate::ArgError {
+                    argument: if inline.is_some() { "/ops" } else { "/plan_id" }.into(),
+                    code: "invalid_argument",
+                    message: "send plan_id (a plan from plan) or ops (merge-safe ops only, no plan), not both and not neither".into(),
+                }],
+            );
+        }
+        if let Some(ops) = inline {
+            let masked = placeholder_at(ops, &|k| self.is_sensitive_name(k));
+            if !masked.is_empty() {
+                let errs: Vec<crate::validate::ArgError> = masked
+                    .into_iter()
+                    .map(|argument| crate::validate::ArgError {
+                        argument,
                         code: "invalid_argument",
-                        message: "give plan_id (a plan), or ops (merge-safe ops inline), not both"
-                            .into(),
-                    }],
-                );
+                        message: "supply the real value; this is a placeholder or a read mask, not a value".into(),
+                    })
+                    .collect();
+                return arg_refused(self.def(op), &errs);
             }
-            _ => {}
+            // seen markers are a settings write, not an item batch
+            if flynnos_tron::Tron::<S>::is_seen_batch(ops) {
+                return self.apply_seen_inline(&actor, ops, &key);
+            }
         }
         let pid = args["plan_id"].as_str().unwrap_or("");
-        let Some(n) = parse_prefixed(pid, "pl-") else {
+        let n = if inline.is_some() {
+            Some(0)
+        } else {
+            parse_prefixed(pid, "pl-")
+        };
+        let Some(n) = n else {
             return arg_refused(
                 self.def(op),
                 &[crate::validate::ArgError {
@@ -882,7 +901,26 @@ where
                 }],
             );
         };
-        let done = match self.tron.apply(&Self::principal(&actor), n, &key) {
+        let result = match inline {
+            Some(ops) => self.tron.apply_inline(&Self::principal(&actor), ops, &key),
+            None => self.tron.apply(&Self::principal(&actor), n, &key),
+        };
+        let done = match result {
+            Err(ApplyErr::Refused(r)) => {
+                let problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
+                let code = code_of(
+                    r.lead
+                        .or_else(|| r.problems.first().map(|p| p.code))
+                        .unwrap_or("invalid_argument"),
+                );
+                return write_refused(
+                    op,
+                    code,
+                    format!("{} problem(s); nothing was written", problems.len()),
+                    json!({"problems": problems}),
+                    json!({}),
+                );
+            }
             Ok(Done::Replay { rc, token }) => return self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => return self.reused(op, &key, rc),
             Ok(Done::Applied(a)) => a,

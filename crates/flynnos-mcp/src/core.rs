@@ -73,8 +73,13 @@ pub(crate) fn vtok(n: u32) -> String {
     flynnos_items::engine::version_token(n)
 }
 
+/// An item's one-line name: `title`, or a ticket's `subject`.
 pub(crate) fn title_of(it: &ItemState) -> Value {
-    it.fields.get("title").cloned().unwrap_or(Value::Null)
+    it.fields
+        .get("title")
+        .or_else(|| it.fields.get("subject"))
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 pub(crate) fn parse_marker(s: &str) -> Option<u64> {
@@ -260,7 +265,16 @@ where
                 Some(json!({"id": id, "kind": "registry", "fields": snap}))
             }
             crate::logs::REGISTRY => Some(self.logs_registry()),
-            _ => None,
+            // the plugins' registries (`@kinds`, `@categories`, `@tags`)
+            _ => self
+                .store
+                .read(|v, now| self.store.schema().registry(v, now, id))
+                .map(|mut f| {
+                    if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                        m.retain(|k, _| l.iter().any(|x| x == k));
+                    }
+                    json!({"id": id, "kind": "registry", "fields": f})
+                }),
         }
     }
 
@@ -411,7 +425,17 @@ where
             }
             return Value::Object(o);
         }
-        // work and full
+        // work and full: the model's computed fields (never stored)
+        let computed = self.store.schema().computed(v, it, now);
+        if !computed.is_empty() {
+            let c: Map<String, Value> = computed
+                .into_iter()
+                .filter(|(k, _)| Self::want(sel, k) || sel.is_none())
+                .collect();
+            if !c.is_empty() {
+                o.insert("computed".into(), Value::Object(c));
+            }
+        }
         o.insert(
             "state".into(),
             json!(if it.closed.is_some() {
@@ -618,10 +642,12 @@ where
                 }
             },
         };
+        let schema = self.store.schema().clone();
         let out = self.store.read(|v, now| {
-            let open = |it: &&ItemState| it.closed.is_none() && !it.voided;
+            // registry kinds (categories) are read through their registry
+            let open = |it: &&ItemState| it.closed.is_none() && !it.voided && schema.listed(&it.kind);
             let mut by_kind: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-            for it in v.items.values().filter(|i| !i.voided) {
+            for it in v.items.values().filter(|i| !i.voided && schema.listed(&i.kind)) {
                 let e = by_kind.entry(it.kind.as_str()).or_default();
                 if it.closed.is_some() { e.1 += 1 } else { e.0 += 1 }
             }
@@ -648,10 +674,24 @@ where
                 "fix": {"op": "unlink", "link": format!("LK-{}", d.no)}
             })).collect();
             // suggested next: open, unblocked, unclaimed, no open children
-            let next: Vec<Value> = v.items.values().filter(open)
+            // most urgent first when the model computes urgency, else by id
+            let by_urgency = schema.computed_fields().iter().any(|f| f == "urgency");
+            let mut cands: Vec<(f64, &ItemState)> = v.items.values().filter(open)
                 .filter(|it| v.open_blockers(it.id).is_empty() && v.live_claim(it.id, now).is_none())
                 .filter(|it| !v.children.get(&it.id).is_some_and(|c| c.iter().any(|k| v.is_open(*k))))
-                .take(limit).map(|it| json!({"id": id_str(self, v, it.id), "v": vtok(it.version), "title": title_of(it)})).collect();
+                .map(|it| (if by_urgency { schema.computed(v, it, now).get("urgency").and_then(Value::as_f64).unwrap_or(0.0) } else { 0.0 }, it))
+                .collect();
+            if by_urgency {
+                cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
+            }
+            let next: Vec<Value> = cands.into_iter().take(limit).map(|(u, it)| {
+                let mut j = json!({"id": id_str(self, v, it.id), "v": vtok(it.version), "title": title_of(it)});
+                if by_urgency {
+                    j["urgency"] = json!(u);
+                }
+                j
+            }).collect();
+            let sections = schema.brief(v, now, limit, since);
             // changes since the marker
             let marker = v.last_seq;
             // inclusive lower bound: seq 0 is a real event, so a young ledger shows it
@@ -671,8 +711,8 @@ where
             ch.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
             let total = ch.len();
             let recent: Vec<Value> = ch.into_iter().take(limit).map(|(_, j)| j).collect();
-            // open questions for the owner come from the schema when it has any; none in the generic layer
-            json!({
+            // the model adds its own sections (tickets: needs Flynn, overdue, ...)
+            let out = json!({
                 "marker": format!("m:{marker}"),
                 "home_zone": self.cfg.time_zone.name(),
                 "now_local": self.local(now),
@@ -691,7 +731,14 @@ where
                         else { json!({"tool": "history", "arguments": {"since": format!("m:{floor}"), "limit": 50}}) }
                     } else { Value::Null }},
                 "next": next
-            })
+            });
+            let mut out = out;
+            if let Some(o) = out.as_object_mut() {
+                for (k, x) in sections {
+                    o.entry(k).or_insert(x);
+                }
+            }
+            out
         });
         read_ok(out)
     }

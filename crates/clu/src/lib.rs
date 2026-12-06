@@ -184,6 +184,8 @@ pub struct Change<'a> {
     pub role: Role,
     /// The reason the op that made the change gave, if any.
     pub reason: Option<&'a str>,
+    /// The item's kind when this batch creates it (it is not in `before`).
+    pub created_kind: Option<&'a str>,
 }
 
 impl Change<'_> {
@@ -525,10 +527,22 @@ impl RuleSet {
         let touched = touches(b);
         let mut findings = Vec::new();
         let mut panics = Vec::new();
+        // items this batch creates, with their kinds: a later record of the
+        // same batch (a close) is judged on the kind it was made with
+        let created: BTreeMap<ItemId, &str> = b
+            .recs
+            .iter()
+            .filter_map(|r| match r {
+                WriteRec::Create { id, kind, .. } => Some((*id, kind.as_str())),
+                _ => None,
+            })
+            .collect();
         // change rules: each changed field of each record
         for (i, r) in b.recs.iter().enumerate() {
             for (item, field, link) in changed_fields(b.before, r) {
-                let kinds = kinds_of(b.before, item, r);
+                let mut kinds = kinds_of(b.before, item, r);
+                let created_kind = created.get(&item).copied();
+                kinds.extend(created_kind.map(str::to_owned));
                 for rule in &self.rules {
                     let Check::Change(f) = rule.check else {
                         continue;
@@ -545,6 +559,7 @@ impl RuleSet {
                         link,
                         role: b.role,
                         reason: b.steps.get(i).and_then(|s| s.reason.as_deref()),
+                        created_kind,
                     };
                     let (witness, panicked) = guarded(|| f(&c));
                     if panicked {
@@ -1073,6 +1088,30 @@ impl<'a> Look<'a> {
     /// Whether the owner set `field` of `id` as it stood before the batch.
     pub fn set_by_owner(&self, id: ItemId, field: &str) -> bool {
         set_by_owner(self.prev, id, field)
+    }
+
+    /// Every item numbered under `prefix` (voided ones included), as it
+    /// stands, in id order. For registry rules over a small namespace (a
+    /// code must be unique among the categories); ids carry their prefix,
+    /// so this reads only that range.
+    pub fn items_with_prefix(&self, prefix: &str) -> Vec<&'a ItemState> {
+        let (Some(lo), Some(hi)) = (
+            flynnos_items::ids::make_id(prefix, 1),
+            flynnos_items::ids::make_id(prefix, flynnos_items::ids::MAX_NUM),
+        ) else {
+            return Vec::new();
+        };
+        match self.cur {
+            Src::View(v) => v.items.range(lo..=hi).map(|(_, i)| i).collect(),
+            Src::Delta(v, d) => {
+                let mut out: BTreeMap<ItemId, &'a ItemState> =
+                    v.items.range(lo..=hi).map(|(k, i)| (*k, i)).collect();
+                for (k, i) in d.items.range(lo..=hi) {
+                    out.insert(*k, i);
+                }
+                out.into_values().collect()
+            }
+        }
     }
 }
 

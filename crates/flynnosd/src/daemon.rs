@@ -6,10 +6,9 @@ use crate::health::{self, Status};
 use crate::logging;
 use crate::store;
 use disc_store_file::FileStore;
-use flynnos_items::TestSchema;
 use flynnos_items::store::{OsRng, SystemClock};
 use flynnos_platform::{DataLock, Dirs, Shutdown, signals};
-use flynnos_tron::{Exporter, Plugins, Tron, TronConfig};
+use flynnos_tron::{Exporter, Tron, TronConfig};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -195,10 +194,10 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         ));
     }
     let opened = store::open(data, &ctx.config).map_err(|e| e.to_string())?;
-    // The plugins register here, once, at start (kernel spec §2.4). Until the
-    // ticket and asset plugins land (Wave C), the test schema stands in, as
-    // in flynnos-mcp.
-    let plugins = Plugins::schema_only(Arc::new(TestSchema::default()));
+    // The plugins register here, once, at start (kernel spec §2.4): tickets
+    // by default, with today's date in the home zone (F-013).
+    let zone = ctx.config.time_zone.clone();
+    let plugins = flynnos_tickets::default_plugins(Arc::new(move |ms| zone.date(ms)))?;
     let tron = Tron::boot(
         opened.store,
         plugins,

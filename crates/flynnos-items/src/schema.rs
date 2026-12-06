@@ -6,6 +6,7 @@
 //! tiny stand-in used by the tests and by the server until the real model
 //! lands.
 
+use crate::model::{ItemState, View};
 use serde_json::{Map, Value, json};
 
 pub type FieldMap = Map<String, Value>;
@@ -243,6 +244,74 @@ pub trait Schema: Send + Sync {
     fn legacy_prefixes(&self) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// What a `close` of an item of `kind` writes besides the close itself:
+    /// `Ok(Some((status, resolution)))` sets the status field and records
+    /// that resolution; `Ok(None)` (the default) closes with the resolution
+    /// as given and leaves the fields alone. `status` is the status the op
+    /// named, if any. A refusal is located at the op by the caller (`at` is
+    /// the field of the op, `resolution` or `status`).
+    fn close_status(
+        &self,
+        _kind: &KindSpec,
+        _fields: &FieldMap,
+        _resolution: Option<&str>,
+        _status: Option<&str>,
+    ) -> Result<Option<(String, String)>, Problem> {
+        Ok(None)
+    }
+    /// Values a create of `kind` gets for fields it does not set (a
+    /// ticket's first status, the `unsorted` category). Default none.
+    fn create_defaults(&self, _kind: &KindSpec) -> FieldMap {
+        FieldMap::new()
+    }
+    /// The status a `reopen` puts back, if the kind keeps one (default none).
+    fn reopen_status(&self, _kind: &KindSpec, _fields: &FieldMap) -> Option<String> {
+        None
+    }
+    /// Warnings about tags a batch adds (`similar_tag`), judged against the
+    /// tags already in `view`. `added` are the new tags; `path` points at
+    /// the op.
+    fn tag_warnings(&self, _view: &View, _added: &[String], _path: &str) -> Vec<Warning> {
+        Vec::new()
+    }
+    /// Names of the computed fields this schema adds (never stored). They
+    /// can be filtered, shown and ordered like stored fields.
+    fn computed_fields(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// The computed fields of one item at `now` (ms since 1970 UTC).
+    fn computed(&self, _view: &View, _it: &ItemState, _now: i64) -> FieldMap {
+        FieldMap::new()
+    }
+    /// Whether items of `kind` show in reads that name no kind (`find`,
+    /// `brief`, a `where` without kinds). Registry kinds (categories) are
+    /// read through their registry instead.
+    fn listed(&self, _kind: &str) -> bool {
+        true
+    }
+    /// A registry read (`@kinds`, `@categories`, `@tags`) as a JSON value,
+    /// or `None` when this schema has no registry of that name.
+    fn registry(&self, _view: &View, _now: i64, _name: &str) -> Option<Value> {
+        None
+    }
+    /// The names of the registries [`Schema::registry`] answers.
+    fn registries(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// The kind a quick capture creates (`{"op":"capture","subject":"..."}`),
+    /// if this schema has one. A create of it that sets only its required
+    /// fields, with no parent and no links, cannot conflict: it is merge-safe
+    /// and does not count against the batch's create limit.
+    fn capture_kind(&self) -> Option<&str> {
+        None
+    }
+    /// Extra sections for `brief`, computed over `view` at `now`, at most
+    /// `limit` rows each. `since` is the brief's marker (a ledger seq), when
+    /// the caller sent one: sections about what is new count from it.
+    fn brief(&self, _view: &View, _now: i64, _limit: usize, _since: Option<u64>) -> FieldMap {
+        FieldMap::new()
+    }
+
     /// The status an item takes when its kind changes from `from` to `to`.
     /// Default: keep the value if the new kind allows it, else the new
     /// kind's first status. `None` when the new kind has no status field.

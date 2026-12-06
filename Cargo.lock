@@ -823,6 +823,7 @@ dependencies = [
  "disc-store-file",
  "flynnos-items",
  "flynnos-platform",
+ "flynnos-tickets",
  "flynnos-tron",
  "http",
  "iotower",
@@ -849,6 +850,17 @@ dependencies = [
  "jiff",
  "proptest",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "flynnos-tickets"
+version = "0.1.0"
+dependencies = [
+ "disc",
+ "disc-store-file",
+ "flynnos-items",
+ "flynnos-tron",
  "serde_json",
 ]
 
@@ -891,6 +903,7 @@ dependencies = [
  "disc-store-file",
  "flynnos-items",
  "flynnos-platform",
+ "flynnos-tickets",
  "flynnos-tron",
  "iotower",
  "recognizer",

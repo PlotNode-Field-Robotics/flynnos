@@ -1141,7 +1141,7 @@ mod answers {
         run(
             &t,
             &agent(),
-            json!([{"op": "create", "kind": "question", "fields": {"title": "Which one?", "status": "asked"}}]),
+            json!([{"op": "create", "kind": "question", "fields": {"title": "Which one?", "status": "open"}}]),
         );
         let o = owner(&t);
         let rc = run(
@@ -1184,7 +1184,7 @@ mod answers {
             run(
                 &t,
                 &agent(),
-                json!([{"op": "create", "kind": "question", "fields": {"title": "Which one?", "status": "asked"}}]),
+                json!([{"op": "create", "kind": "question", "fields": {"title": "Which one?", "status": "open"}}]),
             );
             rc = run(
                 &t,

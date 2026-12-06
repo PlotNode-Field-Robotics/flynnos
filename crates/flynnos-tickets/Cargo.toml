@@ -1,0 +1,19 @@
+[package]
+name = "flynnos-tickets"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS tickets plugin (WP-4): ticket kinds with their statuses and groups, base and per-kind fields, two-level categories, tags with similar_tag, computed fields (group, lane, ready, overdue, due_soon, urgency), CLU rules and the registry ops. Writes only through TRON."
+license.workspace = true
+
+[dependencies]
+flynnos-items = { path = "../flynnos-items" }
+# The plugin registers through the kernel (Plugin, OpSpec) and its rules are
+# CLU rules (re-exported by flynnos-tron).
+flynnos-tron = { path = "../flynnos-tron" }
+serde_json = "1"
+
+[dev-dependencies]
+disc = { path = "../disc" }
+disc-store-file = { path = "../disc-store-file" }

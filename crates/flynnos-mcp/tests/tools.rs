@@ -1575,8 +1575,8 @@ fn seen_markers_through_get_find_and_mark_seen() {
     assert_eq!(r["data"]["ledger"], m["data"]["ledger"]);
     let r = t.ok("apply", json!({"ops": [{"op": "mark_seen", "items": {"FT-1": "v:1"}}], "idempotency_key": "k-seen-00x"}), &f);
     assert_eq!(r["mws"]["outcome"], json!("no_change"));
-    // anything else inline is refused; mark_seen inside a plan is refused
-    let (sc, err, _) = t.call("apply", json!({"ops": [{"op": "tag", "id": "FT-1", "tags": ["x"]}], "idempotency_key": "k-seen-00y"}), &f);
+    // mark_seen does not mix with item ops inline; inside a plan it is refused
+    let (sc, err, _) = t.call("apply", json!({"ops": [{"op": "mark_seen", "ids": ["FT-1"]}, {"op": "tag", "id": "FT-1", "tags": ["x"]}], "idempotency_key": "k-seen-00y"}), &f);
     assert!(err && sc.to_string().contains("not_supported"), "{sc}");
     let (sc, err, _) = t.call(
         "plan",
