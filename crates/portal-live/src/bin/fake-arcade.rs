@@ -5,9 +5,13 @@
 //! ```text
 //! fake-arcade [--exit-after N]     exit after N tool calls (link-loss tests)
 //!             [--fail-system]      answer @system with a tool error
+//!             [--read-only]        refuse every write as `read_only`
+//!             [--drop-on-apply]    close the link instead of answering a write
+//!             [--unknown-outcome]  answer a write with `mws.outcome: unknown`
 //!             [--huge-reply]       answer the first tool call with one 9 MiB line
 //! ```
 
+use portal_live::fake_tickets::Fake;
 use portal_live::fixtures;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -21,7 +25,11 @@ fn tool_err(code: &str, message: &str) -> Value {
     json!({"content": [{"type": "text", "text": body.to_string()}], "structuredContent": body, "isError": true})
 }
 
-fn call(name: &str, args: &Value, fail_system: bool) -> Value {
+fn wrap((is_err, body): (bool, Value)) -> Value {
+    json!({"content": [{"type": "text", "text": body.to_string()}], "structuredContent": body, "isError": is_err})
+}
+
+fn call(name: &str, args: &Value, fail_system: bool, t: &mut Fake) -> Value {
     let ids: Vec<&str> = args["ids"]
         .as_array()
         .map(|a| a.iter().filter_map(Value::as_str).collect())
@@ -40,6 +48,23 @@ fn call(name: &str, args: &Value, fail_system: bool) -> Value {
             "@activity",
             fixtures::activity_fields(),
         )),
+        ("get", [first, ..]) if first.starts_with("FT-") => tool_ok(t.get(args)),
+        ("get", ["@categories"]) => tool_ok(
+            json!({"items": [{"id": "@categories", "kind": "registry", "fields": {"categories": [{"code": "home"}, {"code": "home.shed"}], "default": "unsorted"}}]}),
+        ),
+        ("history", _) => {
+            tool_ok(json!({"items": [{"id": args["ids"][0], "entries": [], "total": 0}]}))
+        }
+        ("plan", _) => wrap(t.plan(args)),
+        ("apply", _) => wrap(t.apply(args)),
+        ("comment", _) => wrap(t.comment(args)),
+        ("release", _) => wrap(t.release(args)),
+        ("find", _)
+            if args["queries"][0]["fields"].is_array()
+                && args["queries"][0]["count_only"] != true =>
+        {
+            tool_ok(t.find(&args["queries"][0]))
+        }
         ("brief", _) => tool_ok(fixtures::brief_reply()),
         ("find", _) if args["queries"][0]["view"] == "logs" => tool_ok(fixtures::logs_find_reply()),
         ("find", _) => tool_ok(fixtures::find_reply()),
@@ -54,6 +79,9 @@ fn main() {
         .position(|a| a == "--exit-after")
         .and_then(|i| args.get(i + 1)?.parse().ok());
     let fail_system = args.iter().any(|a| a == "--fail-system");
+    let mut tickets = Fake::new(args.iter().any(|a| a == "--read-only"));
+    let drop_on_apply = args.iter().any(|a| a == "--drop-on-apply");
+    let unknown = args.iter().any(|a| a == "--unknown-outcome");
     let huge = args.iter().any(|a| a == "--huge-reply");
     let mut calls = 0u64;
     let stdin = std::io::stdin();
@@ -86,10 +114,24 @@ fn main() {
                     let _ = out.flush();
                     continue;
                 }
+                let tool = msg["params"]["name"].as_str().unwrap_or("");
+                let is_write = matches!(tool, "apply" | "comment" | "release");
+                if drop_on_apply && is_write {
+                    std::process::exit(0);
+                }
+                if unknown && is_write {
+                    let body = json!({"error": {"code": "unavailable", "message": "the store did not answer"},
+                        "mws": {"shape": "write-result/0.1", "outcome": "unknown", "repeat": "same_key", "message": "the store did not answer"}});
+                    let r = wrap((true, body));
+                    let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": r}));
+                    let _ = out.flush();
+                    continue;
+                }
                 call(
                     msg["params"]["name"].as_str().unwrap_or(""),
                     &msg["params"]["arguments"],
                     fail_system,
+                    &mut tickets,
                 )
             }
             _ => {

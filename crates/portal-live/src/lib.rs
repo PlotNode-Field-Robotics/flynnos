@@ -20,6 +20,7 @@
 pub mod claude;
 pub mod client;
 pub mod config;
+pub mod fake_tickets;
 pub mod fixtures;
 pub mod gem;
 pub mod logs;
@@ -28,6 +29,7 @@ pub mod system;
 pub mod terminal;
 pub mod text;
 pub mod tickets;
+pub mod tickets_backend;
 pub mod worker;
 
 pub use client::{LinkError, McpClient};

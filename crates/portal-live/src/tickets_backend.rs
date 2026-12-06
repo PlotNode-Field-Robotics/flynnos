@@ -1,0 +1,1139 @@
+//! The tickets view's data over MCP: [`McpTickets`] implements
+//! [`TicketsBackend`] with `find`, `get`, `history`, `plan`, `apply`,
+//! `comment`, `release` and the inline `mark_seen` apply, on a link of its
+//! own (a second ssh connection, so the polling worker is never held up).
+//!
+//! Who writes. Over MCP every write is stamped with the connection's agent
+//! name (`portal`, fixed by the forced command of the ssh key) and the role
+//! `agent`: the server has no way to attribute an MCP write to the human
+//! owner (TRON gives the owner role only after an owner proof, which never
+//! travels over MCP, F-015). So [`TicketsBackend::is_owner`] is false and the
+//! view disables the owner-only actions (answering a question, releasing a
+//! claim without its token); everything else writes, as `portal`.
+//!
+//! Read-only. When the key's forced command says `--read-only true` the
+//! server refuses every write with `read_only`. That is remembered in a flag
+//! the lens reads to show a banner, instead of failing silently.
+//!
+//! Calls block the UI thread for one round trip. The link is made on first
+//! use, with a short timeout, and made again once if it was dropped.
+
+use crate::client::{LinkError, McpClient};
+use crate::config::CommandSpec;
+use flynnos_ui_core::tickets::data::{
+    self, Change, CheckItem, Comment, FieldChange, FieldType, Group, Holder, Lane, LinkVm, Row,
+    Ticket, Value as Val,
+};
+use flynnos_ui_core::tickets::{
+    BackendError, ClaimRef, Cmp, Effects, Op, Overlap, Page, PickItem, PickKind, Plan, Query,
+    Receipt, Replanned, SavedView, StateFilter, TicketsBackend,
+};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+type Res<T> = Result<T, BackendError>;
+
+const CONNECT: Duration = Duration::from_secs(12);
+const CALL: Duration = Duration::from_secs(15);
+
+/// The columns a list row needs.
+const ROW_FIELDS: &[&str] = &[
+    "id",
+    "v",
+    "kind",
+    "subject",
+    "status",
+    "lane",
+    "group",
+    "priority",
+    "due",
+    "urgency",
+    "tags",
+    "category",
+    "waiting_on",
+    "resolution",
+    "choices",
+    "recommendation",
+    "sparked_by",
+    "claimed",
+    "blocked",
+    "overdue",
+];
+
+/// The server's limits (`find` schema): fields per query and rows per page.
+const MAX_FIELDS: usize = 20;
+const MAX_LIMIT: usize = 200;
+const _: () = assert!(ROW_FIELDS.len() <= MAX_FIELDS);
+
+/// Tools that change the ledger: when one of these gets no answer, the
+/// write may or may not have happened.
+const WRITES: &[&str] = &["apply", "comment", "release"];
+
+fn outcome_unknown(why: &str) -> BackendError {
+    BackendError::new("outcome_unknown", format!("outcome unknown: {why}"))
+        .fix("retry the same action: it reuses the same idempotency key, so it cannot write twice")
+}
+
+pub struct McpTickets {
+    spec: CommandSpec,
+    client: Option<McpClient>,
+    /// Set when the server refused a write as `read_only`.
+    read_only: Arc<AtomicBool>,
+    today: Mutex<String>,
+}
+
+impl McpTickets {
+    pub fn new(spec: CommandSpec) -> McpTickets {
+        McpTickets {
+            spec,
+            client: None,
+            read_only: Arc::new(AtomicBool::new(false)),
+            today: Mutex::new(String::new()),
+        }
+    }
+
+    /// One raw tool call on this link (for tests and tooling).
+    #[doc(hidden)]
+    pub fn tool(&mut self, tool: &str, args: Value) -> Res<Value> {
+        self.call(tool, args)
+    }
+
+    /// The flag the lens reads for its read-only banner.
+    pub fn read_only_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.read_only)
+    }
+
+    fn link(&mut self) -> Res<&mut McpClient> {
+        if self.client.is_none() {
+            let c = McpClient::connect(&self.spec, CONNECT).map_err(link_err)?;
+            self.client = Some(c);
+        }
+        Ok(self.client.as_mut().expect("just set"))
+    }
+
+    /// One tool call. A dropped link is made again once; a refused call comes
+    /// back as its body so callers can read the details.
+    fn raw(&mut self, tool: &str, args: Value) -> Res<(bool, Value)> {
+        for attempt in 0..2 {
+            let r = self.link()?.call_full(tool, args.clone(), CALL);
+            match r {
+                Ok(x) => return Ok(x),
+                Err(LinkError::Closed(_) | LinkError::Timeout) if attempt == 0 => {
+                    self.client = None;
+                }
+                Err(e @ (LinkError::Closed(_) | LinkError::Timeout)) if WRITES.contains(&tool) => {
+                    // the request may have reached the server
+                    self.client = None;
+                    return Err(outcome_unknown(&e.to_string()));
+                }
+                Err(e) => {
+                    self.client = None;
+                    return Err(link_err(e));
+                }
+            }
+        }
+        Err(BackendError::new("unavailable", "no link to ARCADE"))
+    }
+
+    fn call(&mut self, tool: &str, args: Value) -> Res<Value> {
+        let (is_err, body) = self.raw(tool, args)?;
+        if body["mws"]["outcome"] == "unknown" {
+            return Err(outcome_unknown(
+                body["mws"]["message"]
+                    .as_str()
+                    .unwrap_or("the server could not say"),
+            ));
+        }
+        if is_err {
+            let e = refusal(&body);
+            if e.code == "read_only" {
+                self.read_only.store(true, Ordering::Release);
+            }
+            return Err(e);
+        }
+        Ok(body)
+    }
+
+    /// `find` with one query; its result.
+    fn find_one(&mut self, q: Value) -> Res<Value> {
+        let body = self.call("find", json!({"queries": [q]}))?;
+        let r = body["results"][0].clone();
+        if r.is_null()
+            || body["skipped_queries"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
+            return Err(BackendError::new(
+                "unavailable",
+                "the server skipped the query (it did not fit the reply budget)",
+            )
+            .fix("narrow the filter or look at fewer tickets"));
+        }
+        if r.get("error").is_some() {
+            return Err(refusal(&json!({"error": r["error"]})));
+        }
+        Ok(r)
+    }
+
+    fn refresh_today(&mut self) {
+        if let Ok(b) = self.call("brief", json!({"limit": 1}))
+            && let Some(t) = b["today"].as_str().filter(|t| t.len() >= 10)
+        {
+            *self.today.lock().unwrap_or_else(|e| e.into_inner()) = t[..10].to_string();
+        }
+    }
+}
+
+fn link_err(e: LinkError) -> BackendError {
+    match e {
+        LinkError::Tool(c, m) => BackendError::new(&c, m),
+        other => BackendError::new("unavailable", other.to_string())
+            .fix("check the ssh link to ARCADE (System panel)"),
+    }
+}
+
+/// A refused call's body as a [`BackendError`]: code, message, `fix`, and a
+/// conflict's per-field overlap.
+fn refusal(body: &Value) -> BackendError {
+    let e = &body["error"];
+    let code = e["code"].as_str().unwrap_or("error");
+    let msg = e["message"]
+        .as_str()
+        .or_else(|| e["argument_errors"][0]["message"].as_str())
+        .unwrap_or("refused");
+    let mut be = BackendError::new(code, msg);
+    if let Some(f) = e["fix"]
+        .as_str()
+        .or_else(|| e["legal_next"][0]["why"].as_str())
+    {
+        be = be.fix(f);
+    }
+    if code == "read_only" {
+        be = be.fix("this PORTAL key can only read; the server refused the write");
+    }
+    let overlap: Vec<Overlap> = e["conflicts"]
+        .as_array()
+        .map(|cs| {
+            cs.iter()
+                .flat_map(|c| {
+                    let by = c["changed_by"]["agent"].as_str().unwrap_or("").to_string();
+                    let at = hhmm(c["changed_by"]["t_local"].as_str());
+                    let cur = c["current_state"]["fields"].clone();
+                    c["changed"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|f| f.as_str().map(str::to_owned))
+                        .map(move |p| {
+                            let field = p.rsplit('/').next().unwrap_or(&p).to_string();
+                            Overlap {
+                                original: String::new(),
+                                current: cur[&field].as_str().unwrap_or("").to_string(),
+                                by: by.clone(),
+                                at: at.clone(),
+                                reason: None,
+                                field,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    be.overlap(overlap)
+}
+
+fn hhmm(t_local: Option<&str>) -> String {
+    t_local
+        .and_then(|t| t.get(11..16))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// `v:12` as 12.
+fn ver(v: &Value) -> u32 {
+    v.as_str()
+        .and_then(|s| s.strip_prefix("v:"))
+        .and_then(|n| n.parse().ok())
+        .or_else(|| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+        .unwrap_or(0)
+}
+
+fn vtok(v: u32) -> String {
+    format!("v:{v}")
+}
+
+fn s(v: &Value) -> Option<String> {
+    v.as_str().map(str::to_owned).filter(|x| !x.is_empty())
+}
+
+fn strs(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn group_of(g: &str) -> Group {
+    match g {
+        "backlog" => Group::Backlog,
+        "active" => Group::Active,
+        "waiting" => Group::Waiting,
+        "done" => Group::Done,
+        "canceled" => Group::Canceled,
+        _ => Group::Todo,
+    }
+}
+
+fn lane_for(lane: Option<&str>, group: Group) -> Lane {
+    lane.and_then(Lane::from_id).unwrap_or(match group {
+        Group::Backlog => Lane::Ideas,
+        Group::Todo => Lane::Todo,
+        Group::Active => Lane::InProgress,
+        Group::Waiting => Lane::BlockedWaiting,
+        Group::Done | Group::Canceled => Lane::Done,
+    })
+}
+
+/// `updated` is a time string in a row and `{agent, t_local}` in a ticket.
+fn updated_of(v: &Value) -> String {
+    match v {
+        Value::String(t) => t.clone(),
+        Value::Object(_) => hhmm(v["t_local"].as_str()),
+        _ => String::new(),
+    }
+}
+
+/// The holder of a live claim, from `claim` (null or an object).
+fn holder_of(v: &Value) -> Option<Holder> {
+    // `claim` is null or `{id, holder, session, expires_in_s, generation, note}`
+    let agent = v["holder"].as_str()?.to_string();
+    Some(Holder {
+        claim: v["id"].as_str().unwrap_or("").to_string(),
+        agent,
+        expires_in_s: v["expires_in_s"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0),
+    })
+}
+
+/// A row from a `find` row or a `get` item (`computed` and `fields` nested).
+fn row_of(j: &Value) -> Row {
+    let f = if j["fields"].is_object() {
+        &j["fields"]
+    } else {
+        j
+    };
+    let c = if j["computed"].is_object() {
+        &j["computed"]
+    } else {
+        j
+    };
+    let pick = |k: &str| {
+        if f.get(k).is_some_and(|x| !x.is_null()) {
+            &f[k]
+        } else {
+            &j[k]
+        }
+    };
+    let group = group_of(c["group"].as_str().unwrap_or("todo"));
+    Row {
+        id: j["id"].as_str().unwrap_or("").to_string(),
+        v: ver(&j["v"]),
+        kind: j["kind"].as_str().unwrap_or("").to_string(),
+        subject: s(pick("subject")).unwrap_or_default(),
+        status: s(pick("status")).unwrap_or_default(),
+        group,
+        lane: lane_for(c["lane"].as_str(), group),
+        category: s(pick("category")).unwrap_or_default(),
+        priority: s(pick("priority")).unwrap_or_else(|| "none".into()),
+        tags: strs(pick("tags")),
+        due: s(pick("due")),
+        // a list row says only whether a claim is live; the ticket names it
+        holder: holder_of(&j["claim"])
+            .map(|h| h.agent)
+            .or_else(|| (j["claimed"] == true).then(|| "claimed".to_string())),
+        overdue: c["overdue"].as_bool().unwrap_or(false),
+        repeats: j["repeats"].as_bool().unwrap_or(false),
+        urgency: c["urgency"].as_f64().unwrap_or(0.0).round() as i32,
+        blocked_by: if j["blocked_by"].is_array() {
+            strs(&j["blocked_by"])
+        } else if j["blocked"] == true {
+            vec!["?".to_string()]
+        } else {
+            Vec::new()
+        },
+        waiting_on: s(pick("waiting_on")),
+        resolution: s(pick("resolution")),
+        choices: pick("choices").as_array().map_or(0, Vec::len),
+        recommendation: s(pick("recommendation")),
+        sparked_by: s(pick("sparked_by")),
+        updated: updated_of(&j["updated"]),
+        unseen: u32::from(j["unseen"].as_bool().unwrap_or(false)),
+    }
+}
+
+// ---- values -----------------------------------------------------------------
+
+fn field_type(kind: &str, name: &str) -> Option<FieldType> {
+    data::editable_fields(kind)
+        .into_iter()
+        .find(|d| d.name == name)
+        .map(|d| d.ty)
+}
+
+fn value_of(ty: Option<FieldType>, j: &Value) -> Option<Val> {
+    Some(match (ty, j) {
+        (_, Value::Null) => return None,
+        (Some(FieldType::Money), o) if o.is_object() => Val::Money {
+            amount: o["amount"].as_str().unwrap_or("0").to_string(),
+            currency: o["currency"].as_str().unwrap_or("USD").to_string(),
+        },
+        (_, Value::Number(n)) => Val::Int(n.as_i64().unwrap_or(0)),
+        (Some(FieldType::Checklist), Value::Array(a)) => Val::Checklist(
+            a.iter()
+                .map(|i| CheckItem {
+                    text: i["text"].as_str().unwrap_or("").to_string(),
+                    done: i["done"].as_bool().unwrap_or(false),
+                })
+                .collect(),
+        ),
+        (_, Value::Array(a)) => Val::List(
+            a.iter()
+                .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_owned))
+                .collect(),
+        ),
+        (_, Value::String(t)) => Val::Text(t.clone()),
+        (_, other) => Val::Text(other.to_string()),
+    })
+}
+
+fn json_of(v: &Val) -> Value {
+    match v {
+        Val::Text(t) => json!(t),
+        Val::Int(n) => json!(n),
+        Val::Money { amount, currency } => json!({"amount": amount, "currency": currency}),
+        Val::List(l) => json!(l),
+        Val::Checklist(c) => {
+            json!(
+                c.iter()
+                    .map(|i| json!({"text": i.text, "done": i.done}))
+                    .collect::<Vec<_>>()
+            )
+        }
+    }
+}
+
+/// A filter value: `true` and `false` are booleans, the rest text.
+fn filter_value(v: &str) -> Value {
+    match v {
+        "true" => json!(true),
+        "false" => json!(false),
+        t => json!(t),
+    }
+}
+
+/// The server orders by `id`, `updated` or `urgency` only.
+fn order_of(q: &Query) -> String {
+    match q.order.first() {
+        Some(k) if matches!(k.field.as_str(), "id" | "updated" | "urgency") => {
+            format!("{}{}", if k.desc { "-" } else { "" }, k.field)
+        }
+        _ => "-urgency".into(),
+    }
+}
+
+fn query_json(q: &Query) -> Res<Value> {
+    let mut m = Map::new();
+    m.insert(
+        "state".into(),
+        json!(match q.state {
+            StateFilter::Open => "open",
+            StateFilter::Closed => "closed",
+            StateFilter::Any => "any",
+        }),
+    );
+    let mut filter = Map::new();
+    for t in &q.terms {
+        if t.field == "kind" && t.cmp == Cmp::Eq {
+            m.insert("kinds".into(), json!([t.value]));
+            continue;
+        }
+        let v = filter_value(&t.value);
+        let cond = match t.cmp {
+            Cmp::Eq => v,
+            Cmp::Not => json!({"ne": v}),
+            Cmp::Lt => json!({"lt": v}),
+            Cmp::Gt => json!({"gt": v}),
+            Cmp::Has => json!({"contains": v}),
+        };
+        filter.insert(t.field.clone(), cond);
+    }
+    if !filter.is_empty() {
+        m.insert("filter".into(), Value::Object(filter));
+    }
+    if !q.text.trim().is_empty() {
+        m.insert("text".into(), json!(q.text.trim()));
+    }
+    m.insert("order".into(), json!(order_of(q)));
+    Ok(Value::Object(m))
+}
+
+// ---- plan ops ----------------------------------------------------------------
+
+fn put_reason(o: &mut Map<String, Value>, r: &Option<String>) {
+    if let Some(r) = r {
+        o.insert("reason".into(), json!(r));
+    }
+}
+
+fn op_json(op: &Op) -> Res<Value> {
+    let mut o = Map::new();
+    let mut set = |k: &str, v: Value| {
+        o.insert(k.into(), v);
+    };
+    match op {
+        Op::Update {
+            id,
+            version,
+            set: sets,
+            unset,
+            ..
+        } => {
+            set("op", json!("update"));
+            set("id", json!(id));
+            set("expected_version", json!(vtok(*version)));
+            if !sets.is_empty() {
+                let m: Map<String, Value> =
+                    sets.iter().map(|(k, v)| (k.clone(), json_of(v))).collect();
+                set("set", Value::Object(m));
+            }
+            if !unset.is_empty() {
+                set("unset", json!(unset));
+            }
+        }
+        Op::Close {
+            id,
+            version,
+            status,
+            resolution,
+            ..
+        } => {
+            set("op", json!("close"));
+            set("id", json!(id));
+            set("expected_version", json!(vtok(*version)));
+            set("resolution", json!(resolution));
+            if let Some(s) = status {
+                set("status", json!(s));
+            }
+        }
+        Op::Reopen { id, version, .. } => {
+            set("op", json!("reopen"));
+            set("id", json!(id));
+            set("expected_version", json!(vtok(*version)));
+        }
+        Op::Create { kind, fields } => {
+            set("op", json!("create"));
+            set("kind", json!(kind));
+            let m: Map<String, Value> = fields
+                .iter()
+                .map(|(k, v)| (k.clone(), json_of(v)))
+                .collect();
+            set("fields", Value::Object(m));
+        }
+        Op::Link { from, ty, to, .. } => {
+            set("op", json!("link"));
+            set("from", json!(from));
+            set("type", json!(ty));
+            set("to", json!(to));
+        }
+        Op::Unlink { link, .. } => {
+            set("op", json!("unlink"));
+            set("link", json!(link));
+        }
+        Op::Ask {
+            on,
+            subject,
+            choices,
+            recommendation,
+            ..
+        } => {
+            set("op", json!("ask"));
+            set("on", json!([on]));
+            let mut f = Map::new();
+            f.insert("subject".into(), json!(subject));
+            f.insert("choices".into(), json!(choices));
+            if let Some(r) = recommendation {
+                f.insert("recommendation".into(), json!(r));
+            }
+            set("fields", Value::Object(f));
+        }
+        Op::Answer {
+            id,
+            version,
+            answer,
+            ..
+        } => {
+            set("op", json!("answer"));
+            set("id", json!(id));
+            set("expected_version", json!(vtok(*version)));
+            set("answer", json!(answer));
+        }
+        Op::SaveView {
+            name,
+            query,
+            shared,
+            ..
+        } => {
+            set("op", json!("save_view"));
+            set("name", json!(name));
+            set("query", query_json(query)?);
+            set("shared", json!(shared));
+        }
+        Op::DeleteView { id, version, .. } => {
+            set("op", json!("delete_view"));
+            set("id", json!(id));
+            set("expected_version", json!(vtok(*version)));
+        }
+        Op::Undo { receipt } => {
+            set("op", json!("undo"));
+            set("receipt", json!(receipt));
+        }
+    }
+    put_reason(&mut o, &op.reason().map(str::to_owned));
+    Ok(Value::Object(o))
+}
+
+/// One readable line per preview entry of a plan.
+fn preview_line(p: &Value) -> String {
+    let id = p["id"].as_str().unwrap_or("");
+    match p["op"].as_str().unwrap_or("") {
+        "update" => {
+            let ch: Vec<String> = p["changes"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|c| {
+                            let show = |v: &Value| match v {
+                                Value::Null => "-".to_string(),
+                                Value::String(t) => t.clone(),
+                                o => o.to_string(),
+                            };
+                            format!(
+                                "{}: {} → {}",
+                                c["field"].as_str().unwrap_or("?"),
+                                show(&c["from"]),
+                                show(&c["to"])
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!("{id} {}", ch.join(", "))
+        }
+        "create" => format!(
+            "new {} · {}",
+            p["kind"].as_str().unwrap_or("ticket"),
+            p["fields"]["subject"].as_str().unwrap_or("")
+        ),
+        "close" => format!(
+            "{id} close ({} → {})",
+            p["status"]["from"].as_str().unwrap_or("?"),
+            p["status"]["to"].as_str().unwrap_or("?")
+        ),
+        "link" => format!(
+            "link {} {} {}",
+            p["from"].as_str().unwrap_or(""),
+            p["type"].as_str().unwrap_or(""),
+            p["to"].as_str().unwrap_or("")
+        ),
+        other => format!("{id} {other}").trim().to_string(),
+    }
+}
+
+fn plan_of(p: &Value) -> Plan {
+    let rows = p["preview"].as_array().cloned().unwrap_or_default();
+    let mut knock = Vec::new();
+    let mut ends = None;
+    for r in &rows {
+        for u in strs(&r["unblocks"]) {
+            knock.push(format!("{u} unblocked"));
+        }
+        for c in strs(&r["open_children"]) {
+            knock.push(format!("{c} is still open under it"));
+        }
+        if let Some(a) = r["ends_claim"]["agent"]
+            .as_str()
+            .or(r["ends_claim"].as_str())
+        {
+            ends = Some(a.to_string());
+        }
+        if r["op"] == "close"
+            && let (Some(a), Some(b)) = (r["status"]["from"].as_str(), r["status"]["to"].as_str())
+        {
+            knock.push(format!("{} {a} → {b}", r["id"].as_str().unwrap_or("")));
+        }
+    }
+    let n = |k: &str| u32::try_from(p["counts"][k].as_u64().unwrap_or(0)).unwrap_or(0);
+    Plan {
+        plan_id: p["plan_id"].as_str().unwrap_or("").to_string(),
+        expires_in_s: u32::try_from(p["expires_in_s"].as_u64().unwrap_or(0)).unwrap_or(0),
+        preview: rows.iter().map(preview_line).collect(),
+        effects: Effects {
+            created: n("create"),
+            updated: n("update"),
+            linked: n("link"),
+            closed: n("close"),
+            spawned: n("spawned"),
+        },
+        knock_ons: knock,
+        warnings: p["warnings"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|w| {
+                        w["message"]
+                            .as_str()
+                            .or_else(|| w["code"].as_str())
+                            .or_else(|| w.as_str())
+                            .unwrap_or("warning")
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ends_claim: ends,
+        replanned: p["replanned"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|r| Replanned {
+                        id: r["id"].as_str().unwrap_or("").to_string(),
+                        from: ver(&r["from"]),
+                        to: ver(&r["to"]),
+                        others_changed: strs(&r["others_changed"]),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn receipt_of(body: &Value, what: &str, undoable: bool) -> Receipt {
+    let d = &body["data"];
+    let n = body["mws"]["applied_count"].as_u64().unwrap_or(0);
+    Receipt {
+        id: d["ledger"]["receipt"].as_str().unwrap_or("").to_string(),
+        summary: format!("{what} · {n} change{}", if n == 1 { "" } else { "s" }),
+        created: strs(&d["created_ids"]),
+        undoable: undoable && !d["undo"].is_null(),
+    }
+}
+
+/// A ticket from `get view=full` and its `history`.
+fn ticket_of(item: &Value, hist: &Value) -> Ticket {
+    let row = row_of(item);
+    let f = &item["fields"];
+    let mut fields: BTreeMap<String, Val> = BTreeMap::new();
+    let base: Vec<&str> = data::BASE_FIELDS.iter().map(|d| d.name).collect();
+    if let Some(m) = f.as_object() {
+        for (k, v) in m {
+            if !base.contains(&k.as_str())
+                && let Some(val) = value_of(field_type(&row.kind, k), v)
+            {
+                fields.insert(k.clone(), val);
+            }
+        }
+    }
+    let mut links: Vec<LinkVm> = item["links"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|l| LinkVm {
+                    id: l["lk"].as_str().unwrap_or("").to_string(),
+                    ty: l["type"].as_str().unwrap_or("link").to_string(),
+                    inward: false,
+                    other: l["to"].as_str().unwrap_or("").to_string(),
+                    label: format!(
+                        "{} {}",
+                        l["says"].as_str().unwrap_or(""),
+                        l["to"].as_str().unwrap_or("")
+                    ),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    links.extend(
+        item["linked_from"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| LinkVm {
+                id: l["lk"].as_str().unwrap_or("").to_string(),
+                ty: l["type"].as_str().unwrap_or("link").to_string(),
+                inward: true,
+                other: l["from"].as_str().unwrap_or("").to_string(),
+                label: format!(
+                    "{} {}",
+                    l["says"].as_str().unwrap_or(""),
+                    l["from"].as_str().unwrap_or("")
+                ),
+            }),
+    );
+    // the server's full get carries the count and the last comment
+    let last = &item["comments"]["last"];
+    let count = item["comments"]["count"].as_u64().unwrap_or(0) as u32;
+    let comments = if last.is_object() {
+        vec![Comment {
+            no: u32::try_from(last["no"].as_u64().unwrap_or(u64::from(count))).unwrap_or(count),
+            by: last["by"].as_str().unwrap_or("").to_string(),
+            at: hhmm(last["t_local"].as_str()),
+            body: last["body"].as_str().unwrap_or("").to_string(),
+        }]
+    } else {
+        Vec::new()
+    };
+    let entries = hist["items"][0]["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    // `changed_since_seen` is `{fields, by, reasons, changes:[{v, op, by, t,
+    // changed, receipt, role, reason | reasons}]}`; the writes are Flynn's
+    // to see, so none of them is his own.
+    let changes: Vec<Change> = item["changed_since_seen"]["changes"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|c| {
+                    let version = ver(&c["v"]);
+                    let at = entries
+                        .iter()
+                        .find(|e| ver(&e["v"]) == version)
+                        .map(|e| hhmm(e["t_local"].as_str()))
+                        .unwrap_or_default();
+                    let mut reasons = strs(&c["reasons"]);
+                    reasons.extend(s(&c["reason"]));
+                    Change {
+                        version,
+                        receipt: c["receipt"].as_str().unwrap_or("").to_string(),
+                        agent: c["by"].as_str().unwrap_or("").to_string(),
+                        role: c["role"].as_str().unwrap_or("agent").to_string(),
+                        op: c["op"].as_str().unwrap_or("").to_string(),
+                        fields: strs(&c["changed"])
+                            .into_iter()
+                            .map(|f| FieldChange {
+                                field: f.rsplit('/').next().unwrap_or(&f).to_string(),
+                                from: None,
+                                to: None,
+                            })
+                            .collect(),
+                        reasons,
+                        mine: false,
+                        at: Some(at).filter(|a| !a.is_empty()),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ticket {
+        body: s(&f["body"]).unwrap_or_default(),
+        origin_note: s(&f["origin_note"]).unwrap_or_default(),
+        start: s(&f["start"]),
+        planned: s(&f["planned"]),
+        fields,
+        holder: holder_of(&item["claim"]),
+        epic: None,
+        project: None,
+        links,
+        attachments: Vec::new(),
+        comments,
+        created: hhmm(item["created"]["t_local"].as_str()),
+        created_by: item["created"]["agent"].as_str().unwrap_or("").to_string(),
+        updated_by: item["updated"]["agent"].as_str().unwrap_or("").to_string(),
+        history_len: u32::try_from(hist["items"][0]["total"].as_u64().unwrap_or(0)).unwrap_or(0),
+        seen: ver(&item["seen"]),
+        changes,
+        row,
+    }
+}
+
+fn builtin(id: &str, name: &str, terms: &[(&str, &str)]) -> SavedView {
+    SavedView {
+        id: id.into(),
+        name: name.into(),
+        query: Query {
+            terms: terms
+                .iter()
+                .map(|(f, v)| flynnos_ui_core::tickets::Term {
+                    field: (*f).into(),
+                    cmp: Cmp::Eq,
+                    value: (*v).into(),
+                })
+                .collect(),
+            ..Query::default()
+        },
+        builtin: true,
+        shared: false,
+        v: 0,
+    }
+}
+
+impl TicketsBackend for McpTickets {
+    fn is_owner(&self) -> bool {
+        // MCP carries no owner proof (F-015); see the module docs.
+        false
+    }
+
+    fn views(&mut self) -> Res<Vec<SavedView>> {
+        Ok(vec![
+            builtin("inbox", "inbox", &[("lane", "ideas")]),
+            builtin("ready", "ready", &[("ready", "true")]),
+            builtin("overdue", "overdue", &[("overdue", "true")]),
+            builtin(
+                "waiting-on-owner",
+                "waiting on Flynn",
+                &[("lane", "needs_flynn")],
+            ),
+        ])
+    }
+
+    fn capture(&mut self, subjects: &[String], key: &str) -> Res<Receipt> {
+        let ops: Vec<Value> = subjects
+            .iter()
+            .map(|s| json!({"op": "capture", "subject": s}))
+            .collect();
+        let b = self.call("apply", json!({"ops": ops, "idempotency_key": key}))?;
+        Ok(receipt_of(&b, "captured", true))
+    }
+
+    fn today(&self) -> String {
+        let t = self.today.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if t.is_empty() {
+            crate::text::local_date_today()
+        } else {
+            t
+        }
+    }
+
+    fn find(&mut self, query: &Query) -> Res<Page> {
+        if self
+            .today
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            self.refresh_today();
+        }
+        let mut q = query_json(query)?;
+        q["fields"] = json!(ROW_FIELDS);
+        q["seen"] = json!(true);
+        q["limit"] = json!(query.limit.clamp(1, MAX_LIMIT));
+        if let Some(c) = &query.cursor {
+            q["cursor"] = json!(c);
+        }
+        let r = self.find_one(q)?;
+        let rows: Vec<Row> = r["rows"]
+            .as_array()
+            .map(|a| a.iter().map(row_of).collect())
+            .unwrap_or_default();
+        Ok(Page {
+            count: r["counts"]["total"]
+                .as_u64()
+                .map_or(rows.len(), |n| n as usize),
+            next_cursor: s(&r["next_cursor"]),
+            truncated: r["truncated"].as_bool().unwrap_or(false),
+            rows,
+        })
+    }
+
+    fn get(&mut self, id: &str) -> Res<Ticket> {
+        let b = self.call("get", json!({"ids": [id], "view": "full", "seen": true}))?;
+        let item = b["items"][0].clone();
+        if item.is_null() {
+            return Err(BackendError::new(
+                "not_found",
+                format!("{id} was not found"),
+            ));
+        }
+        let hist = self
+            .call("history", json!({"ids": [id], "limit": 50}))
+            .unwrap_or(Value::Null);
+        Ok(ticket_of(&item, &hist))
+    }
+
+    fn categories(&mut self) -> Res<Vec<String>> {
+        let b = self.call("get", json!({"ids": ["@categories"]}))?;
+        Ok(b["items"][0]["fields"]["categories"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| c["code"].as_str().or_else(|| c.as_str()).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn pick(&mut self, kind: PickKind, text: &str) -> Res<Vec<PickItem>> {
+        let mut q = json!({"state": "any", "limit": 20, "fields": ["id", "subject"]});
+        match kind {
+            PickKind::Ticket => {}
+            PickKind::Asset => q["kinds"] = json!(["asset"]),
+        }
+        if !text.trim().is_empty() {
+            q["text"] = json!(text.trim());
+        }
+        let r = self.find_one(q)?;
+        Ok(r["rows"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|x| PickItem {
+                        id: x["id"].as_str().unwrap_or("").to_string(),
+                        label: x["subject"]
+                            .as_str()
+                            .or_else(|| x["fields"]["subject"].as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn plan(&mut self, ops: &[Op]) -> Res<Plan> {
+        let ops: Vec<Value> = ops.iter().map(op_json).collect::<Res<_>>()?;
+        let b = self.call("plan", json!({"ops": ops}))?;
+        Ok(plan_of(&b))
+    }
+
+    fn apply(&mut self, plan_id: &str, key: &str) -> Res<Receipt> {
+        let b = self.call("apply", json!({"plan_id": plan_id, "idempotency_key": key}))?;
+        Ok(receipt_of(&b, "applied", true))
+    }
+
+    fn comment(&mut self, id: &str, body: &str, key: &str) -> Res<Receipt> {
+        let b = self.call(
+            "comment",
+            json!({"comments": [{"id": id, "body": body}], "idempotency_key": key}),
+        )?;
+        Ok(receipt_of(&b, "commented", false))
+    }
+
+    fn release(&mut self, claims: &[ClaimRef], reason: &str, key: &str) -> Res<Receipt> {
+        let cl: Vec<Value> = claims
+            .iter()
+            .map(|c| match &c.token {
+                Some(t) => json!({"claim": c.claim, "token": t}),
+                None => json!({"claim": c.claim}),
+            })
+            .collect();
+        let mut args = json!({"claims": cl, "idempotency_key": key});
+        if !reason.trim().is_empty() {
+            args["reason"] = json!(reason);
+        }
+        let b = self.call("release", args)?;
+        Ok(receipt_of(&b, "released", false))
+    }
+
+    fn mark_seen(&mut self, items: Option<&[(String, u32)]>, key: &str) -> Res<usize> {
+        if self.read_only.load(Ordering::Acquire) {
+            // nothing can be written on this key; not worth an error per ticket
+            return Ok(0);
+        }
+        let op = match items {
+            None => json!({"op": "mark_seen", "all": true}),
+            Some(list) => {
+                let m: Map<String, Value> = list
+                    .iter()
+                    .map(|(id, v)| (id.clone(), json!(vtok(*v))))
+                    .collect();
+                json!({"op": "mark_seen", "items": m})
+            }
+        };
+        let b = self.call("apply", json!({"ops": [op], "idempotency_key": key}))?;
+        Ok(b["data"]["moved"].as_u64().unwrap_or(0) as usize)
+    }
+}
+
+/// The full tickets view with PORTAL's read-only banner: when the server has
+/// refused a write as `read_only`, the status line says so and stays up.
+pub struct LiveTicketsLens {
+    inner: flynnos_ui_core::tickets::TicketsLens,
+    read_only: Arc<AtomicBool>,
+}
+
+/// What the banner says.
+pub const READ_ONLY_BANNER: &str =
+    "READ-ONLY · this PORTAL key cannot write; the server refuses edits";
+
+impl LiveTicketsLens {
+    /// The lens over a new link of its own. It loads the list at once.
+    pub fn new(spec: CommandSpec) -> LiveTicketsLens {
+        let backend = McpTickets::new(spec);
+        let read_only = backend.read_only_flag();
+        LiveTicketsLens {
+            inner: flynnos_ui_core::tickets::TicketsLens::new(Box::new(backend)),
+            read_only,
+        }
+    }
+}
+
+impl flynnos_ui_core::Lens for LiveTicketsLens {
+    fn id(&self) -> &'static str {
+        self.inner.id()
+    }
+    fn register(
+        &self,
+        r: &mut flynnos_ui_core::Registrar<'_>,
+    ) -> Result<(), flynnos_ui_core::RegistryError> {
+        self.inner.register(r)
+    }
+    fn panel_body(&self, panel: flynnos_ui_core::PanelId) -> Option<flynnos_ui_core::view::Body> {
+        let mut b = self.inner.panel_body(panel);
+        if self.read_only.load(Ordering::Acquire)
+            && let Some(flynnos_ui_core::view::Body::Tickets(vm)) = &mut b
+        {
+            vm.status = Some(flynnos_ui_core::Span::new(
+                READ_ONLY_BANNER,
+                flynnos_ui_core::Role::Warn,
+            ));
+        }
+        b
+    }
+    fn run(
+        &mut self,
+        a: &flynnos_ui_core::actions::ActionId,
+    ) -> flynnos_ui_core::lens::LensOutcome {
+        self.inner.run(a)
+    }
+    fn wants_text(&self, o: &str) -> bool {
+        self.inner.wants_text(o)
+    }
+    fn text_key(
+        &mut self,
+        o: &str,
+        k: flynnos_ui_core::KeyPress,
+    ) -> Option<flynnos_ui_core::lens::LensOutcome> {
+        self.inner.text_key(o, k)
+    }
+    fn paste(&mut self, o: Option<&str>, t: &str) -> Option<flynnos_ui_core::lens::LensOutcome> {
+        self.inner.paste(o, t)
+    }
+    fn overlay_body(&self, o: &str) -> Option<flynnos_ui_core::view::Body> {
+        self.inner.overlay_body(o)
+    }
+    fn overlay_closed(&mut self, o: &str) {
+        self.inner.overlay_closed(o);
+    }
+    fn tick(&mut self, ms: u64) {
+        self.inner.tick(ms);
+    }
+}

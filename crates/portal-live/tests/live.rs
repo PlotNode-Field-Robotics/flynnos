@@ -245,3 +245,18 @@ fn claude_feed_is_read_and_portals_own_calls_are_left_out() {
         "PORTAL's own polling shows up:\n{t}"
     );
 }
+
+#[test]
+fn the_full_tickets_view_is_handed_out_once_when_the_link_is_up() {
+    let live = Live::start(Some(conn(&[])));
+    assert!(
+        live.take_full_tickets().is_none(),
+        "not before the link is up"
+    );
+    wait(&live, |_| {
+        live.shared().read(|s| matches!(s.link, Link::Up { .. }))
+    });
+    assert!(live.take_full_tickets().is_some());
+    assert!(live.take_full_tickets().is_none(), "only once");
+    assert!(Live::start(None).take_full_tickets().is_none());
+}

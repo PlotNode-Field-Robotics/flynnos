@@ -88,6 +88,13 @@ fn boot_checks(model: &mut Model, theme: &Theme, glyphs: &Glyphs, gpu: &str) {
 
 /// Hands the worker's load-screen and service events to the UI core.
 fn feed(model: &mut Model, live: &Live) {
+    // once ARCADE answers, the summary Tickets panel gives way to the full view
+    if let Some(full) = live.take_full_tickets() {
+        model.uninstall("tickets");
+        if let Err(e) = model.install(full) {
+            eprintln!("portal: cannot install the tickets view: {e}");
+        }
+    }
     for e in live.drain() {
         model.update(match e {
             UiEvent::Boot(b) => Event::BootCheck(b),

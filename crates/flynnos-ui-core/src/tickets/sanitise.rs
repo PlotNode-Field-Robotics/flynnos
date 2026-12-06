@@ -182,6 +182,15 @@ fn error(mut e: BackendError) -> BackendError {
     e.code = clean_line(&e.code);
     e.message = clean_line(&e.message);
     e.fix = opt(&e.fix);
+    // a conflict's overlap carries what another writer put in a field
+    for o in &mut e.overlap {
+        o.field = clean_line(&o.field);
+        o.original = clean_line(&o.original);
+        o.current = clean_line(&o.current);
+        o.by = clean_line(&o.by);
+        o.at = clean_line(&o.at);
+        o.reason = opt(&o.reason);
+    }
     e
 }
 
@@ -265,12 +274,34 @@ impl TicketsBackend for Sanitised {
 
 #[cfg(test)]
 mod tests {
+    use super::super::backend::Overlap;
     use super::*;
 
     #[test]
     fn strips_controls_bidi_and_zero_width() {
         let hostile = "a\u{1b}[31m\u{7}b\u{202e}c\u{200b}d\u{feff}e\u{85}f\u{2066}g";
         assert_eq!(clean_line(hostile), "a[31mbcdefg");
+    }
+
+    #[test]
+    fn a_conflicts_overlap_is_cleaned_too() {
+        let ov = Overlap {
+            field: "pri\u{1b}ority".into(),
+            original: "a\u{202e}b".into(),
+            current: "x\u{1b}[2Jy\nz".into(),
+            by: "cla\u{7}ude".into(),
+            at: "14:\u{200b}02".into(),
+            reason: Some("why\u{1b}[0m".into()),
+        };
+        let e = error(BackendError::new("conf\u{1b}lict", "m\u{202e}sg").overlap(vec![ov]));
+        let o = &e.overlap[0];
+        assert_eq!(e.code, "conflict");
+        assert_eq!(
+            (o.field.as_str(), o.original.as_str(), o.current.as_str()),
+            ("priority", "ab", "x[2Jy z")
+        );
+        assert_eq!((o.by.as_str(), o.at.as_str()), ("claude", "14:02"));
+        assert_eq!(o.reason.as_deref(), Some("why[0m"));
     }
 
     #[test]
