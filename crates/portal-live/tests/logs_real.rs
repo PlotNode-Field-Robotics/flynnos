@@ -115,7 +115,7 @@ fn the_lens_shows_the_services_own_lines_oldest_first_with_the_newest_last() {
             .position(|x| *x == m)
             .unwrap_or_else(|| panic!("{m} in {msgs:?}"))
     };
-    // startup order is the order on screen, and "ready" is the newest
+    // startup order is the order on screen
     assert!(
         at("starting") < at("store open") && at("store open") < at("ready"),
         "{msgs:?}"
@@ -135,7 +135,10 @@ fn the_lens_shows_the_services_own_lines_oldest_first_with_the_newest_last() {
         .iter()
         .map(|s| s.text.as_str())
         .collect();
-    assert!(last.contains("ready"), "{last}");
+    // later services may still log after "ready" (usb scan): whatever is
+    // newest is what the panel ends with
+    let newest = &v.entries.last().unwrap().message;
+    assert!(last.contains(newest.as_str()), "{last} / {newest}");
     // reading again later gives a view that is at least as new
     std::thread::sleep(Duration::from_millis(300));
     let again = read(&mut c);
