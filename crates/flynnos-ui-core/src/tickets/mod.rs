@@ -11,12 +11,12 @@
 //! - [`TicketsLens`]: the lens itself (install it with `Model::install`).
 
 pub mod backend;
-mod build;
 pub mod data;
 pub mod fake;
 mod lens;
 mod state;
 pub mod vm;
+mod vm_build;
 
 pub use backend::{
     BackendError, Cmp, Op, PickItem, PickKind, Plan, Query, Receipt, SortKey, StateFilter, Term,
