@@ -75,22 +75,28 @@ jobs:
       - name: Build flynnos-mcp (release)
         run: cargo build --release -p flynnos-mcp --locked
 
+      # package.json and package-lock.json pin the version and the integrity hashes.
       - name: Install the pinned Claude Code
         run: |
-          npm install --prefix "$RUNNER_TEMP/cc" --ignore-scripts --no-audit --no-fund \
-            "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
-          "$RUNNER_TEMP/cc/node_modules/.bin/claude" --version
+          mkdir -p "$RUNNER_TEMP/cc"
+          cp tools/mcp-friction/package.json tools/mcp-friction/package-lock.json "$RUNNER_TEMP/cc/"
+          (cd "$RUNNER_TEMP/cc" && npm ci --ignore-scripts --no-audit --no-fund)
+          v=$("$RUNNER_TEMP/cc/node_modules/.bin/claude" --version)
+          echo "$v"
+          [[ "$v" == "${CLAUDE_CODE_VERSION}"* ]] || { echo "unexpected claude version"; exit 1; }
 
       - name: Seed a fresh ledger
         run: |
           work="$RUNNER_TEMP/friction"
-          mkdir -p "$work/home"
+          mkdir -p "$work/home" "$work/cwd"
           python3 -I .github/scripts/mcp_seed.py "$PWD/target/release/flynnos-mcp" "$work/ledger.seg"
           # stop the shared ledger service the seed started; the agent starts its own
-          pkill -f 'flynnos-mcp .*--hub' || true
+          pkill -f "flynnos-mcp .*--hub" -u "$(id -u)" || true
+          # the server starts without the key even though claude has it
           cat > "$work/mcp.json" <<JSON
-          {"mcpServers":{"flynnos":{"command":"$PWD/target/release/flynnos-mcp",
-            "args":["--data","$work/ledger.seg","--agent","friction-agent","--session","friction"]}}}
+          {"mcpServers":{"flynnos":{"command":"/usr/bin/env",
+            "args":["-u","ANTHROPIC_API_KEY","$PWD/target/release/flynnos-mcp",
+              "--data","$work/ledger.seg","--agent","friction-agent","--session","friction"]}}}
           JSON
           python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$work/mcp.json"
 
@@ -105,26 +111,40 @@ jobs:
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
         run: |
           work="$RUNNER_TEMP/friction"
+          prompt=$(cat "$PWD/.github/prompts/mcp-friction.md")
+          claude="$RUNNER_TEMP/cc/node_modules/.bin/claude"
+          # Run from an empty directory so no CLAUDE.md or .claude/ of this repo loads.
+          cd "$work/cwd"
           set +e
           timeout --signal=TERM --kill-after=30s 60m \
-            "$RUNNER_TEMP/cc/node_modules/.bin/claude" -p "$(cat .github/prompts/mcp-friction.md)" \
+            "$claude" -p "$prompt" \
               --mcp-config "$work/mcp.json" --strict-mcp-config \
+              --setting-sources "" --permission-mode dontAsk \
               --tools "" --allowedTools "mcp__flynnos__*" \
+              --disallowedTools "Bash,Read,Write,Edit,WebFetch,WebSearch,Task,NotebookEdit" \
               --disable-slash-commands --no-session-persistence \
               --max-turns "$MAX_TURNS" --max-budget-usd "$MAX_BUDGET_USD" \
               --model "$MODEL" \
               --output-format stream-json --verbose \
-              > "$work/transcript.jsonl" 2> "$work/stderr.log"
+              < /dev/null > "$work/transcript.jsonl" 2> "$work/stderr.log"
           echo "claude exit code: $?"
           exit 0
 
       - name: Extract the report
+        env:
+          MODEL: ${{ inputs.model }}
+          MAX_TURNS: ${{ inputs.max_turns }}
         run: |
           work="$RUNNER_TEMP/friction"
           out="$work/out"; mkdir -p "$out"
+          # The agent must have had only the FlynnOS tools. Fail before publishing.
+          jq -e -s '[.[] | select(.type=="system" and .subtype=="init")] | length >= 1
+            and all(.[]; (.tools | length) > 0 and all(.tools[]; startswith("mcp__flynnos__")))' \
+            "$work/transcript.jsonl" > /dev/null \
+            || { echo "the init message lists tools other than mcp__flynnos__*; not publishing"; exit 1; }
           # Belt and braces: the key is never in the env of the earlier steps and
           # is not echoed, but refuse to publish anything shaped like one.
-          if grep -qE 'sk-ant-[A-Za-z0-9_-]{10,}' "$work"/transcript.jsonl "$work"/stderr.log; then
+          if grep -qE 'sk-ant-[A-Za-z0-9_-]{10,}|Bearer |ANTHROPIC_API_KEY=' "$work"/transcript.jsonl "$work"/stderr.log; then
             echo "a key-shaped string is in the transcript; not publishing it"; exit 1
           fi
           cp "$work/transcript.jsonl" "$out/transcript.jsonl"
@@ -134,10 +154,10 @@ jobs:
           {
             echo "## MCP friction report"
             echo
-            echo "Model \`${{ inputs.model }}\`, max turns ${{ inputs.max_turns }}, budget cap \$${MAX_BUDGET_USD}, Claude Code ${CLAUDE_CODE_VERSION}, commit \`${GITHUB_SHA}\`."
+            echo "Model \`${MODEL}\`, max turns ${MAX_TURNS}, budget cap \$${MAX_BUDGET_USD}, Claude Code ${CLAUDE_CODE_VERSION}, commit \`${GITHUB_SHA}\`."
             echo
             if [ -s "$out/report.md" ]; then
-              head -c 900000 "$out/report.md"
+              head -c 500000 "$out/report.md"
             else
               echo "_The agent did not produce a final report (turn or budget limit, or an error). Run stats:_"
               echo
@@ -150,5 +170,5 @@ jobs:
         with:
           name: mcp-friction-${{ github.run_id }}
           path: ${{ runner.temp }}/friction/out
-          retention-days: 30
+          retention-days: 7
           if-no-files-found: error
