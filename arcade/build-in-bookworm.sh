@@ -29,6 +29,10 @@ while read -r name exe; do
   [ ! -e "$dest" ] || dest="$dest-$(basename "$exe")"
   cp "$exe" "$dest"
 done < /tmp/tests.txt
+# Tests that spawn a workspace binary (CARGO_BIN_EXE_*) use its absolute build path
+# (/tmp/target/release/NAME): keep the binaries so the twins can put them there.
+mkdir -p "$out/release"
+jq -r 'select(.reason == "compiler-artifact" and .profile.test == false and (.target.kind | index("bin")) and .executable != null) | .executable' /tmp/build.json | sort -u | while read -r exe; do cp "$exe" "$out/release/"; done
 cargo build --workspace --locked --release --example soak
 cp /tmp/target/release/examples/soak "$out/soak"
 ls -l "$out/tests" "$out/soak"
