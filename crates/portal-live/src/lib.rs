@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod claude;
 pub mod client;
 pub mod config;
 pub mod fixtures;

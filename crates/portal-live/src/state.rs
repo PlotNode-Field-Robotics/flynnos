@@ -4,6 +4,7 @@
 //! (inside the UI model) read, and the shell redraws when the generation
 //! moves. Nothing here blocks on I/O.
 
+use crate::claude::ClaudeView;
 use crate::logs::LogsView;
 use crate::system::SystemView;
 use crate::tickets::TicketsView;
@@ -68,6 +69,8 @@ pub struct State {
     pub system: Fetched<SystemView>,
     pub tickets: Fetched<TicketsView>,
     pub logs: Fetched<LogsView>,
+    /// `None` inside: the feed has nothing from other agents yet.
+    pub claude: Fetched<Option<ClaudeView>>,
 }
 
 pub struct Shared {
@@ -83,6 +86,7 @@ impl Shared {
                 system: Fetched::default(),
                 tickets: Fetched::default(),
                 logs: Fetched::default(),
+                claude: Fetched::default(),
             }),
             generation: AtomicU64::new(0),
         }

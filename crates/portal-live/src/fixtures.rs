@@ -116,3 +116,42 @@ pub fn logs_registry_fields() -> Value {
             {"source": "radio", "lines": {}, "dropped": 0, "below_floor": 0, "unacked": 0, "last_t": 1},
             {"source": "usb", "lines": {"info": 1}, "dropped": 0, "below_floor": 0, "unacked": 0, "last_t": 1}]})
 }
+
+/// `get @activity` fields: Claude's turn 41 (a find, a failed claim, a plan,
+/// an apply still running, and a second find), mixed with PORTAL's own polls.
+/// Times are the feed's own milliseconds; the newest event is at +20 s.
+pub fn activity_fields() -> Value {
+    const T0: u64 = 1_800_000_000_000;
+    let ev = |seq: u64, dt: u64, turn: &str, call: &str, rest: Value| {
+        let mut o = json!({"seq": seq, "t": T0 + dt, "turn": turn, "call": call});
+        for (k, v) in rest.as_object().unwrap() {
+            o[k] = v.clone();
+        }
+        o
+    };
+    let start = |group: &str, tool: &str, agent: &str| json!({"k": "start", "group": group, "tool": tool, "agent": agent});
+    let done = |ms: u64, summary: &str| json!({"k": "done", "ok": true, "ms": ms, "summary": summary, "bytes": 800});
+    json!({"feed": "LIGHTCYCLE", "epoch": 1, "cursor": 30, "window": 150, "events": [
+        // an older turn that used `claims`
+        ev(1, 0, "t-1.40", "c-1.90", start("claims", "claim", "claude")),
+        ev(2, 40, "t-1.40", "c-1.90", done(40, "cl-2, 1 items")),
+        // PORTAL polling (hidden)
+        ev(3, 50, "t-1.2", "c-1.91", start("system", "get", "portal")),
+        ev(4, 60, "t-1.2", "c-1.91", done(8, "@system")),
+        // turn 41
+        ev(10, 10_000, "t-1.41", "c-1.1", start("items", "find", "claude")),
+        ev(11, 10_020, "t-1.41", "c-1.1", done(20, "12 rows")),
+        ev(12, 10_500, "t-1.41", "c-1.2", start("items", "get", "claude")),
+        ev(13, 10_530, "t-1.41", "c-1.2", done(30, "FT-3")),
+        ev(14, 11_000, "t-1.41", "c-1.3", start("items", "plan", "claude")),
+        ev(15, 11_100, "t-1.41", "c-1.3", json!({"k": "plan", "plan_id": "pl-9", "more_ops": 0,
+            "ops": [{"g": "items", "o": "update", "t": "FT-3"}, {"g": "items", "o": "close", "t": "FT-4"}, {"g": "items", "o": "tag", "t": "FT-5"}]})),
+        ev(16, 11_110, "t-1.41", "c-1.3", done(110, "pl-9, 3 ops")),
+        ev(17, 11_500, "t-1.41", "c-1.4", start("system", "brief", "claude")),
+        ev(18, 11_700, "t-1.41", "c-1.4", json!({"k": "fail", "ms": 200, "code": "conflict", "message": "a version moved"})),
+        ev(19, 18_000, "t-1.41", "c-1.5", start("items", "apply", "claude")),
+        // PORTAL polling during the turn (hidden), the newest event overall
+        ev(20, 19_000, "t-1.2", "c-1.92", start("system", "get", "portal")),
+        ev(21, 20_000, "t-1.2", "c-1.92", done(9, "@activity"))
+    ]})
+}
