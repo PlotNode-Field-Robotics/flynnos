@@ -292,6 +292,50 @@ pub enum VerifyKind {
     Incomplete,
 }
 
+/// The per-record checks of `replay` that need no state beyond five plain
+/// values, as a pure function (no `State`, no maps), so a model checker can
+/// prove it (see `crates/disc/kani/disc_kani.rs`). In order: canonical header,
+/// `plen` equals the payload length, `seq`, `prev`, `phash`, `t` not backwards,
+/// b2 only when `t` equals the previous `t`, epoch not backwards.
+///
+/// `payload_hash` is the hash of the payload, `prev` the chain hash of the
+/// record before (zeros for seq 0), `t_prev` and `epoch` the ledger's current
+/// values. Returns the first failing check.
+#[doc(hidden)]
+pub fn step_checks(
+    hd: &Header,
+    payload_len: usize,
+    payload_hash: &[u8; 32],
+    seq: u64,
+    prev: &[u8; 32],
+    t_prev: Option<i64>,
+    epoch: u16,
+) -> Result<(), VerifyKind> {
+    hd.check().map_err(VerifyKind::Format)?;
+    if usize::try_from(hd.plen) != Ok(payload_len) {
+        return Err(VerifyKind::Format(FormatError::PayloadLen));
+    }
+    if hd.seq != seq {
+        return Err(VerifyKind::Seq);
+    }
+    if hd.prev != *prev {
+        return Err(VerifyKind::Prev);
+    }
+    if hd.phash != *payload_hash {
+        return Err(VerifyKind::Phash);
+    }
+    if matches!(t_prev, Some(p) if hd.t < p) {
+        return Err(VerifyKind::Time);
+    }
+    if hd.flags & FLAG_CLAMPED != 0 && t_prev != Some(hd.t) {
+        return Err(VerifyKind::Clamp);
+    }
+    if hd.epoch < epoch {
+        return Err(VerifyKind::Epoch);
+    }
+    Ok(())
+}
+
 /// Fold `records` into a state, checking every rule. Fails at the first bad
 /// record.
 pub fn replay<D: Digest>(records: &[Record], d: &D) -> Result<State, VerifyError> {
@@ -317,28 +361,17 @@ fn replay_cows<'a, D: Digest>(
         let seq = i as u64;
         let fail = |kind| VerifyError { seq, kind };
         let hd = &r.header;
-        hd.check().map_err(|e| fail(VerifyKind::Format(e)))?;
-        if usize::try_from(hd.plen) != Ok(r.payload.len()) {
-            return Err(fail(VerifyKind::Format(FormatError::PayloadLen)));
-        }
-        if hd.seq != seq {
-            return Err(fail(VerifyKind::Seq));
-        }
-        if hd.prev != st.prev_hash() {
-            return Err(fail(VerifyKind::Prev));
-        }
-        if hd.phash != payload_hash(d, &r.payload) {
-            return Err(fail(VerifyKind::Phash));
-        }
-        if matches!(st.t_prev(), Some(p) if hd.t < p) {
-            return Err(fail(VerifyKind::Time));
-        }
-        if hd.flags & FLAG_CLAMPED != 0 && st.t_prev() != Some(hd.t) {
-            return Err(fail(VerifyKind::Clamp));
-        }
-        if hd.epoch < st.epoch() {
-            return Err(fail(VerifyKind::Epoch));
-        }
+        let ph = payload_hash(d, &r.payload);
+        step_checks(
+            hd,
+            r.payload.len(),
+            &ph,
+            seq,
+            &st.prev_hash(),
+            st.t_prev(),
+            st.epoch(),
+        )
+        .map_err(fail)?;
         if i > first {
             let p = prev_hd
                 .as_ref()
