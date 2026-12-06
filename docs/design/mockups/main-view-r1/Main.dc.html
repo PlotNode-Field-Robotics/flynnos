@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FlynnOS main view</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=Chakra+Petch:wght@500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#07090C}
+a{color:#39E6F0}a:hover{color:#8FF3F8}
+</style>
+</helmet>
+<div style="width:1440px;height:900px;box-sizing:border-box;background:#07090C;color:#E8E4D8;font-family:'IBM Plex Mono',monospace;font-size:12px;display:flex;flex-direction:column;background-image:linear-gradient(#0E141A 1px,transparent 1px),linear-gradient(90deg,#0E141A 1px,transparent 1px);background-size:24px 24px">
+
+<div style="height:34px;display:flex;align-items:center;gap:20px;padding:0 16px;border-bottom:1px solid #1B232B;background:#07090C">
+<span style="font-family:'Chakra Petch',sans-serif;font-weight:700;letter-spacing:3px;color:#39E6F0;font-size:14px">⌜FLYNNOS⌟</span>
+<span style="color:#7E8A94">INDEX</span>
+<span style="color:#39E6F0">● arcade</span>
+<span style="color:#7E8A94">gridd <span style="color:#39E6F0">running</span> · v0.4.0</span>
+<span style="flex-grow:1"></span>
+<span style="color:#FFC247">▲ 2 waiting on Flynn</span>
+<span style="color:#7E8A94">claude <span style="color:#FFC247">◐ working</span></span>
+<span style="color:#CFCABC">14:22 MST</span>
+</div>
+
+<div style="flex-grow:1;display:grid;grid-template-columns:330px minmax(0,1fr) 360px;grid-template-rows:minmax(0,1fr) 300px;gap:10px;padding:10px;min-height:0">
+
+<section style="grid-row:1 / 3;background:#0B1015;border:1px solid #1B232B;padding:12px 14px;display:flex;flex-direction:column;gap:10px;overflow:hidden">
+<div style="display:flex;justify-content:space-between"><span style="font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px;color:#CFCABC">RECOGNIZER · ARCADE</span><span style="color:#5E6A74">[s]</span></div>
+<div style="display:grid;grid-template-columns:44px minmax(0,1fr) 46px;gap:6px 8px;align-items:center">
+<span style="color:#7E8A94">CPU</span><span style="color:#39E6F0;letter-spacing:-1px">▁▂▂▃▅▃▂▂▃▄▆▄▃▂▂▃</span><span style="text-align:right">23%</span>
+<span style="color:#7E8A94">RAM</span><span style="height:6px;background:#1B232B;display:block"><span style="display:block;width:41%;height:6px;background:#39E6F0"></span></span><span style="text-align:right">3.3/8G</span>
+<span style="color:#7E8A94">DISK</span><span style="height:6px;background:#1B232B;display:block"><span style="display:block;width:62%;height:6px;background:#39E6F0"></span></span><span style="text-align:right">62%</span>
+<span style="color:#7E8A94">TEMP</span><span style="height:6px;background:#1B232B;display:block"><span style="display:block;width:58%;height:6px;background:#FFC247"></span></span><span style="text-align:right;color:#FFC247">58°C</span>
+</div>
+<div style="border-top:1px solid #1B232B;padding-top:8px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px">
+<span style="color:#7E8A94">power</span><span style="color:#39E6F0">✓ ok <span style="color:#FFC247">· ▲ undervolt since boot</span></span>
+<span style="color:#7E8A94">knowledge</span><span>1.8 GB <span style="color:#39E6F0">✓ healthy</span></span>
+<span style="color:#7E8A94">last backup</span><span>3h ago <span style="color:#39E6F0">✓</span></span>
+<span style="color:#7E8A94">plugins</span><span>6/6 <span style="color:#39E6F0">✓</span></span>
+<span style="color:#7E8A94">failed units</span><span style="color:#39E6F0">0</span>
+<span style="color:#7E8A94">updates</span><span style="color:#FFC247">4 pending</span>
+<span style="color:#7E8A94">clock</span><span style="color:#39E6F0">synced</span>
+<span style="color:#7E8A94">net</span><span>eth0 up · wlan0 up</span>
+<span style="color:#7E8A94">uptime</span><span>12d 4h</span>
+<span style="color:#7E8A94">os</span><span>Pi OS 13 · arm64</span>
+</div>
+<div style="border-top:1px solid #1B232B;padding-top:8px">
+<div style="color:#7E8A94;margin-bottom:4px">DEVICES</div>
+<div>● LoRa radio <span style="color:#5E6A74">usb0</span> <span style="color:#39E6F0">-92 dBm</span></div>
+<div>● Meshtastic node <span style="color:#5E6A74">ble</span> <span style="color:#39E6F0">3 peers</span></div>
+<div>● HA Yellow <span style="color:#5E6A74">lan</span> <span style="color:#39E6F0">ok</span></div>
+<div style="color:#5E6A74">○ ESP32 truck tracker · last seen 2h</div>
+</div>
+<div style="border-top:1px solid #1B232B;padding-top:8px;display:flex;flex-direction:column;gap:2px">
+<div style="display:flex;justify-content:space-between;color:#7E8A94"><span>TOP PROCESSES</span><span>cpu  mem</span></div>
+<div style="display:flex;justify-content:space-between"><span>gridd</span><span>6.1  210M</span></div>
+<div style="display:flex;justify-content:space-between"><span>flynnos-mcp</span><span>4.0  96M</span></div>
+<div style="display:flex;justify-content:space-between"><span>knowledge-index</span><span>3.2  480M</span></div>
+<div style="display:flex;justify-content:space-between"><span>meshtasticd</span><span>1.1  38M</span></div>
+<div style="display:flex;justify-content:space-between"><span>tailscaled</span><span>0.6  44M</span></div>
+<div style="color:#5E6A74">+5 more · [p]</div>
+</div>
+</section>
+
+<section style="background:#0B1015;border:1px solid #39E6F0;padding:12px 14px;display:flex;flex-direction:column;gap:8px;position:relative;overflow:hidden">
+<div style="display:flex;justify-content:space-between;align-items:center"><span style="font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px;color:#39E6F0">LIGHTCYCLE · CLAUDE LIVE</span><span style="color:#7E8A94">turn 41 · plan <span style="color:#39E6F0">✓</span> → apply <span style="color:#FFC247">◐</span> · [m] full</span></div>
+<svg viewBox="0 0 640 330" style="width:100%;flex-grow:1;min-height:0" role="img" aria-label="Claude in the centre, tool groups around it; lit paths show the current turn">
+<g stroke="#1B232B" stroke-width="1" fill="none"><circle cx="320" cy="165" r="120"/><circle cx="320" cy="165" r="60"/></g>
+<g stroke-width="1.5" fill="none">
+<line x1="320" y1="165" x2="200" y2="70" stroke="#39E6F0"/>
+<line x1="320" y1="165" x2="445" y2="72" stroke="#39E6F0" opacity="0.5"/>
+<line x1="320" y1="165" x2="460" y2="215" stroke="#FFC247" stroke-dasharray="6 4"/>
+<line x1="320" y1="165" x2="180" y2="230" stroke="#2A343D"/>
+<line x1="320" y1="165" x2="320" y2="290" stroke="#FF4D4D" opacity="0.6"/>
+<line x1="320" y1="165" x2="320" y2="40" stroke="#2A343D"/>
+</g>
+<circle cx="262" cy="119" r="3" fill="#39E6F0"/><circle cx="398" cy="193" r="4" fill="#FFC247"/>
+<circle cx="320" cy="165" r="26" fill="#07090C" stroke="#39E6F0" stroke-width="2"/>
+<text x="320" y="169" text-anchor="middle" fill="#39E6F0" font-family="Chakra Petch" font-size="12" font-weight="700">CLAUDE</text>
+<g font-family="IBM Plex Mono" font-size="11">
+<rect x="140" y="52" width="120" height="36" fill="#0B1015" stroke="#39E6F0"/><text x="150" y="68" fill="#E8E4D8">tickets</text><text x="150" y="82" fill="#39E6F0">✓ list · read ×3</text>
+<rect x="390" y="54" width="120" height="36" fill="#0B1015" stroke="#2A343D"/><text x="400" y="70" fill="#E8E4D8">knowledge</text><text x="400" y="84" fill="#7E8A94">✓ search 4s ago</text>
+<rect x="400" y="198" width="132" height="36" fill="#0B1015" stroke="#FFC247"/><text x="410" y="214" fill="#E8E4D8">items.apply</text><text x="410" y="228" fill="#FFC247">◐ batch 3 ops</text>
+<rect x="120" y="212" width="120" height="36" fill="#0B1015" stroke="#2A343D"/><text x="130" y="228" fill="#7E8A94">arcade</text><text x="130" y="242" fill="#5E6A74">idle</text>
+<rect x="262" y="276" width="116" height="36" fill="#0B1015" stroke="#FF4D4D" stroke-dasharray="3 3"/><text x="272" y="292" fill="#E8E4D8">assets</text><text x="272" y="306" fill="#FF4D4D">✗ conflict → retry</text>
+<rect x="270" y="18" width="100" height="30" fill="#0B1015" stroke="#2A343D"/><text x="282" y="37" fill="#7E8A94">logs</text>
+</g>
+</svg>
+<div style="display:flex;gap:16px;color:#7E8A94;border-top:1px solid #1B232B;padding-top:6px"><span><span style="color:#39E6F0">━ ✓</span> done</span><span><span style="color:#FFC247">╍ ◐</span> running</span><span><span style="color:#FF4D4D">┄ ✗</span> failed</span><span style="color:#5E6A74">dim = not used this turn</span><span style="flex-grow:1"></span><span>14 calls · 2.1s</span></div>
+</section>
+
+<section style="background:#0B1015;border:1px solid #1B232B;padding:12px 14px;display:flex;flex-direction:column;gap:10px;overflow:hidden">
+<div style="display:flex;justify-content:space-between"><span style="font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px;color:#CFCABC">TICKETS</span><span style="color:#5E6A74">synced 4s ago · [t]</span></div>
+<div style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;text-align:center">
+<div style="border:1px solid #FFC247;padding:6px 0"><div style="font-size:20px;color:#FFC247;font-weight:600">2</div><div style="color:#7E8A94;font-size:10px">[1] FLYNN</div></div>
+<div style="border:1px solid #FF4D4D;padding:6px 0"><div style="font-size:20px;color:#FF4D4D;font-weight:600">3</div><div style="color:#7E8A94;font-size:10px">[2] LATE</div></div>
+<div style="border:1px solid #1B232B;padding:6px 0"><div style="font-size:20px;font-weight:600">1</div><div style="color:#7E8A94;font-size:10px">[3] BLOCK</div></div>
+<div style="border:1px solid #1B232B;padding:6px 0"><div style="font-size:20px;font-weight:600">5</div><div style="color:#7E8A94;font-size:10px">[4] DOING</div></div>
+<div style="border:1px solid #1B232B;padding:6px 0"><div style="font-size:20px;font-weight:600">23</div><div style="color:#7E8A94;font-size:10px">[5] TO DO</div></div>
+</div>
+<div style="color:#7E8A94">COMING UP · 34 open</div>
+<div style="display:flex;flex-direction:column;gap:5px">
+<div style="display:flex;gap:8px"><span style="color:#FF4D4D;width:52px">-2d</span><span style="flex-grow:1">Kia oil change</span><span style="color:#5E6A74">AS-3</span></div>
+<div style="display:flex;gap:8px"><span style="color:#FF4D4D;width:52px">-1d</span><span style="flex-grow:1">Solar charger firmware</span><span style="color:#5E6A74">FT-88</span></div>
+<div style="display:flex;gap:8px"><span style="color:#FFC247;width:52px">today</span><span style="flex-grow:1">Generator run test</span><span style="color:#5E6A74">FT-91</span></div>
+<div style="display:flex;gap:8px"><span style="color:#FFC247;width:52px">today</span><span style="flex-grow:1">Approve: freezer import</span><span style="color:#5E6A74">FT-97</span></div>
+<div style="display:flex;gap:8px"><span style="width:52px">tue</span><span style="flex-grow:1">Replace Ring cam battery</span><span style="color:#5E6A74">FT-74</span></div>
+<div style="display:flex;gap:8px"><span style="width:52px">thu</span><span style="flex-grow:1">Water filter swap</span><span style="color:#5E6A74">FT-62</span></div>
+<div style="display:flex;gap:8px"><span style="width:52px">dec 14</span><span style="flex-grow:1">Truck registration</span><span style="color:#5E6A74">FT-55</span></div>
+</div>
+<div style="border-top:1px solid #1B232B;padding-top:6px;color:#7E8A94">changed today 9 · Claude closed 4</div>
+</section>
+
+<section style="grid-column:2 / 4;background:#0B1015;border:1px solid #1B232B;display:flex;flex-direction:column;overflow:hidden">
+<div style="display:flex;align-items:center;gap:2px;border-bottom:1px solid #1B232B;padding:0 10px;height:30px">
+<span style="font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px;color:#CFCABC;margin-right:12px">I/O TOWER · LOGS</span>
+<span style="padding:4px 10px;background:#13202A;color:#39E6F0">ALL</span>
+<span style="padding:4px 10px;color:#7E8A94">ARCADE <span style="color:#FFC247">2</span></span>
+<span style="padding:4px 10px;color:#7E8A94">FLYNNOS</span>
+<span style="padding:4px 10px;color:#7E8A94">MCP <span style="color:#FF4D4D">1</span></span>
+<span style="padding:4px 10px;color:#7E8A94">PLUGINS</span>
+<span style="padding:4px 10px;color:#7E8A94">USB/RADIO</span>
+<span style="padding:4px 10px;color:#3A454F">S.A.W.</span>
+<span style="flex-grow:1"></span>
+<span style="color:#5E6A74">≥ info · / filter · [ ] tabs · ⏸ space</span>
+</div>
+<div style="padding:8px 12px;display:flex;flex-direction:column;gap:4px;font-size:12px">
+<div style="display:flex;gap:12px"><span style="color:#5E6A74">14:22:07</span><span style="color:#39E6F0;width:48px">INFO</span><span style="color:#7E8A94;width:90px">usb</span><span>LoRa radio attached on usb0 (CP2102)</span></div>
+<div style="display:flex;gap:12px"><span style="color:#5E6A74">14:21:58</span><span style="color:#FF4D4D;width:48px;font-weight:600">ERROR</span><span style="color:#7E8A94;width:90px">mcp</span><span>assets.update AS-7: conflict, version moved (re-planned)</span></div>
+<div style="display:flex;gap:12px"><span style="color:#5E6A74">14:21:40</span><span style="color:#FFC247;width:48px">WARN</span><span style="color:#7E8A94;width:90px">arcade·power</span><span>undervoltage seen since boot (not now) ×3</span></div>
+<div style="display:flex;gap:12px"><span style="color:#5E6A74">14:20:12</span><span style="color:#39E6F0;width:48px">INFO</span><span style="color:#7E8A94;width:90px">tron</span><span>applied batch 0x3f2 · 3 ops · by claude · reason "weekly recurrences"</span></div>
+<div style="display:flex;gap:12px"><span style="color:#5E6A74">14:18:03</span><span style="color:#FFC247;width:48px">WARN</span><span style="color:#7E8A94;width:90px">plugin·cal</span><span>sync slow: 4.2s (limit 3s)</span></div>
+<div style="display:flex;gap:12px"><span style="color:#5E6A74">14:15:44</span><span style="color:#39E6F0;width:48px">INFO</span><span style="color:#7E8A94;width:90px">backup</span><span>snapshot ok · 1.8 GB · 42s</span></div>
+<div style="display:flex;gap:12px"><span style="color:#5E6A74">14:12:30</span><span style="color:#39E6F0;width:48px">INFO</span><span style="color:#7E8A94;width:90px">radio</span><span>truck-2 position update · Meshtastic · SNR 6.5</span></div>
+<div style="display:flex;gap:12px;color:#5E6A74"><span>14:12:00</span><span style="width:48px">····</span><span style="width:90px">plugin·cal</span><span>120 debug lines dropped (rate limit)</span></div>
+</div>
+</section>
+
+</div>
+
+<div style="height:26px;display:flex;align-items:center;gap:18px;padding:0 16px;border-top:1px solid #1B232B;color:#7E8A94">
+<span><span style="color:#39E6F0">⌘K</span> command</span><span><span style="color:#39E6F0">f</span> hints</span><span><span style="color:#39E6F0">⌘`</span> terminal</span><span><span style="color:#39E6F0">l</span> logs</span><span><span style="color:#39E6F0">t</span> tickets</span><span><span style="color:#39E6F0">m</span> lightcycle</span><span><span style="color:#39E6F0">w</span> widgets (none on)</span><span><span style="color:#39E6F0">?</span> GEM</span>
+<span style="flex-grow:1"></span><span style="color:#3A454F">sample data</span>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

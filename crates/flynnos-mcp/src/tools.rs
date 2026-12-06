@@ -46,6 +46,7 @@ fn max_bytes() -> Value {
 /// one of `queries`).
 fn find_query_props() -> Value {
     json!({
+        "view":{"type":"string","enum":["items","logs"],"description":"logs: the log feed; filter by source, level, since (cursor), unacked, text."},
         "kinds":{"type":"array","items":{"type":"string"},"maxItems":10},
         "state":{"type":"string","enum":["open","closed","any"],"description":"Default open."},
         "filter":{"type":"object","description":"field -> value, or field -> {op: value}."},
@@ -74,7 +75,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search items, one query or up to 10 in one call. Returns compact rows with counts and a cursor. Every row carries v, the version token to send back as expected_version. Examples: {\"text\":\"login\"}; {\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"},\"fields\":[\"title\",\"priority\"]}; {\"filter\":{\"priority\":{\"lte\":1},\"blocked\":false},\"limit\":10}; {\"count_only\":true}. Filter keys are item fields or kind, parent, closed, claimed, blocked, has_children; operators are eq, ne, in, lt, lte, gt, gte, exists, contains. state defaults to open. Batch (up to 10 queries, each with its own kinds, state, filter, text, fields, order, limit, cursor, count_only and an optional label, answered per query in one response that shares one max_bytes budget): {\"queries\":[{\"label\":\"mine\",\"filter\":{\"claimed\":true},\"limit\":5},{\"kinds\":[\"epic\"],\"fields\":[\"title\"]},{\"text\":\"login\",\"count_only\":true}],\"max_bytes\":12000}; a query that is refused fails alone, the others still answer; a query cut by the budget reports truncated and its next_cursor; queries the budget cannot afford are listed in skipped_queries (send them again alone); the whole response stays within max_bytes, and a max_bytes too small for the list is refused with the minimum; cost_hint gives one total cost in batch. Read-only.".into(),
+            description: "Search items, one query or up to 10 in one call. Returns compact rows with counts and a cursor. Every row carries v, the version token to send back as expected_version. Examples: {\"text\":\"login\"}; {\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"},\"fields\":[\"title\",\"priority\"]}; {\"filter\":{\"priority\":{\"lte\":1},\"blocked\":false},\"limit\":10}; {\"count_only\":true}. Filter keys are item fields or kind, parent, closed, claimed, blocked, has_children; operators are eq, ne, in, lt, lte, gt, gte, exists, contains. state defaults to open. Batch (up to 10 queries, each with its own kinds, state, filter, text, fields, order, limit, cursor, count_only and an optional label, answered per query in one response that shares one max_bytes budget): {\"queries\":[{\"label\":\"mine\",\"filter\":{\"claimed\":true},\"limit\":5},{\"kinds\":[\"epic\"],\"fields\":[\"title\"]},{\"text\":\"login\",\"count_only\":true}],\"max_bytes\":12000}; a query that is refused fails alone, the others still answer; a query cut by the budget reports truncated and its next_cursor; queries the budget cannot afford are listed in skipped_queries (send them again alone); the whole response stays within max_bytes, and a max_bytes too small for the list is refused with the minimum; cost_hint gives one total cost in batch. The log feed: {\"view\":\"logs\",\"filter\":{\"source\":\"usb\",\"level\":\"warn\"}}. Read-only.".into(),
             schema: {
                 let mut q = find_query_props();
                 let single = q.clone();
@@ -93,7 +94,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "get",
             title: "Get items by id (several at once)",
-            description: "Read up to 50 items. views: summary (default, small), work (what you need to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. Read-only.".into(),
+            description: "Read up to 50 items. views: summary (default, small), work (what you need to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. {\"ids\":[\"@logs\"]}: log counts per source and level, unacked errors. Read-only.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "view":{"type":"string","enum":["summary","work","full","history"]},

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Main view with pop-up terminal</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=Chakra+Petch:wght@500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#07090C}
+a{color:#39E6F0}a:hover{color:#8FF3F8}
+</style>
+</helmet>
+<div style="width:1440px;height:900px;box-sizing:border-box;background:#07090C;color:#E8E4D8;font-family:'IBM Plex Mono',monospace;font-size:13px;position:relative;overflow:hidden">
+
+<div style="position:absolute;inset:0;display:grid;grid-template-columns:330px minmax(0,1fr) 360px;grid-template-rows:34px minmax(0,1fr) 300px 26px;gap:10px;padding:0 10px;opacity:0.28">
+<div style="grid-column:1 / 4;border-bottom:1px solid #1B232B;display:flex;align-items:center;gap:20px"><span style="font-family:'Chakra Petch',sans-serif;font-weight:700;letter-spacing:3px;color:#39E6F0">⌜FLYNNOS⌟</span><span>INDEX</span></div>
+<div style="grid-row:2 / 4;background:#0B1015;border:1px solid #1B232B;padding:12px">SYSTEM · ARCADE</div>
+<div style="background:#0B1015;border:1px solid #1B232B;padding:12px">CLAUDE · LIVE</div>
+<div style="background:#0B1015;border:1px solid #1B232B;padding:12px">TICKETS</div>
+<div style="grid-column:2 / 4;background:#0B1015;border:1px solid #1B232B;padding:12px">LOGS</div>
+</div>
+
+<div style="position:absolute;left:170px;top:120px;width:1100px;height:600px;background:#05080B;border:1px solid #39E6F0;box-shadow:0 0 0 1px #07090C,0 20px 60px rgba(0,0,0,0.7),0 0 24px rgba(57,230,240,0.15);display:flex;flex-direction:column">
+<div style="height:30px;display:flex;align-items:center;gap:14px;padding:0 12px;border-bottom:1px solid #1B232B">
+<span style="color:#39E6F0;font-family:'Chakra Petch',sans-serif;font-weight:600;letter-spacing:2px">TERMINAL</span>
+<span style="color:#FFC247">flynn@arcade</span><span style="color:#5E6A74">ssh · floating</span>
+<span style="flex-grow:1"></span>
+<span style="color:#7E8A94">⌘` hide · ⌘⇧` tile · ⌘T new tab</span>
+</div>
+<div style="padding:14px 16px;display:flex;flex-direction:column;gap:3px;line-height:1.45;white-space:pre">
+<div><span style="color:#39E6F0">arcade ❯</span> arcade status</div>
+<div><span style="color:#39E6F0">●</span> gridd         running   v0.4.0   up 12d 4h</div>
+<div><span style="color:#39E6F0">●</span> knowledge     healthy   1.8 GB</div>
+<div><span style="color:#FFC247">▲</span> power         ok now · undervoltage since boot</div>
+<div><span style="color:#39E6F0">●</span> backup        3h ago    ok</div>
+<div><span style="color:#FFC247">▲</span> updates       4 pending (arcade update --dry-run)</div>
+<div> </div>
+<div><span style="color:#39E6F0">arcade ❯</span> arcade update --dry-run</div>
+<div><span style="color:#7E8A94">plan  ·  4 packages  ·  needs restart: no  ·  needs your yes: no</span></div>
+<div>  linux-image-rpi-2712   6.12.47 → 6.12.51</div>
+<div>  meshtasticd            2.6.11  → 2.6.12</div>
+<div>  …2 more</div>
+<div> </div>
+<div><span style="color:#39E6F0">arcade ❯</span> arcade <span style="background:#39E6F0;color:#05080B"> </span></div>
+<div style="color:#5E6A74">  status  health  logs  update  backup  restore  service  reboot  devices  net  temp  doctor</div>
+</div>
+<div style="flex-grow:1"></div>
+<div style="height:26px;display:flex;align-items:center;gap:16px;padding:0 12px;border-top:1px solid #1B232B;color:#5E6A74">
+<span>every command: --json · --dry-run · same tools on MCP for Claude</span>
+<span style="flex-grow:1"></span><span>sample data</span>
+</div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

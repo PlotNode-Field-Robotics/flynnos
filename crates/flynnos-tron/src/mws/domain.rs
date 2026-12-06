@@ -234,6 +234,26 @@ const NO_CHANGE: &str = "no_change";
 /// The key a link step's `before` carries with the `LK-n` the step chose for
 /// the link it makes: its inverse removes that record and no other.
 const LINK_MADE: &str = "link_made";
+/// What a link step records beside `link_made`: who made the link (`by`,
+/// `session`), so its undo can tell that link from a later one between the
+/// same ends.
+const LINK_BY: &str = "link_made_by";
+/// The argument an undo's unlink carries (a caller can send it too):
+/// `{floor, by, session}`. It can only refuse: the link the unlink finds must
+/// be numbered at or above `floor` and made by that writer, or the step is a
+/// conflict. The planner checks its shape; it takes no part in the plan.
+const MADE: &str = "made";
+
+/// `made` as `(floor, by, session)`; `None` if it is not that shape.
+fn parse_made(m: &Value) -> Option<(u64, &str, &str)> {
+    let floor = m
+        .get("floor")?
+        .as_str()?
+        .strip_prefix("LK-")?
+        .parse::<u64>()
+        .ok()?;
+    Some((floor, m.get("by")?.as_str()?, m.get("session")?.as_str()?))
+}
 
 /// The key an unlink step's `before` carries with the link it removes (its
 /// `LK-n`, ends, type, note, anchor and meta), so its inverse puts it back
@@ -401,6 +421,18 @@ fn step_to_op(index: usize, step: &Step) -> Result<Value, Problem> {
     }
     let mut o = Map::new();
     for (k, x) in &step.args {
+        // `made` only ever refuses (see [`MADE`]): checked here, not sent on
+        if k == MADE && v == "unlink" {
+            if parse_made(x).is_none() {
+                return Err(problem(
+                    index,
+                    "/args/made",
+                    "invalid_argument",
+                    "made must be {floor: \"LK-n\", by, session}",
+                ));
+            }
+            continue;
+        }
         if matches!(k.as_str(), "op" | "id" | "from" | "expected_version" | "as") {
             return Err(problem(
                 index,
@@ -720,7 +752,7 @@ where
 
     fn prepare(
         &self,
-        _ctx: &Ctx<'_>,
+        ctx: &Ctx<'_>,
         step: &Resolved,
         earlier: &[Prepared],
         _staged: &dyn Staged,
@@ -728,6 +760,14 @@ where
         let i = step.index;
         let s = &step.step;
         let schema = self.schema();
+        if s.kind == "item.unlink" && s.args.get(MADE).is_some_and(|m| parse_made(m).is_none()) {
+            return Err(problem(
+                i,
+                "/args/made",
+                "invalid_argument",
+                "made must be {floor: \"LK-n\", by, session}",
+            ));
+        }
         // The records of the earlier steps of this batch, as the engine hands
         // them back. Prepare does not trust the staged view for them: ids and
         // `before` values are folded from the records themselves over the
@@ -924,12 +964,22 @@ where
                         summary =
                             format!("no change: {target_name} already has a {ty} link to {to_name}");
                     } else {
-                        // Choose the record's LK-n now, like a create's id:
-                        // under the lock it must still be the next one, so
-                        // a link another writer made since (this one too)
-                        // sends the step back to prepare, where it shows as
-                        // no change. The inverse removes this record only.
-                        let lk = next_link_id(view, &table, &earlier);
+                        // The number the record expects (the next one over
+                        // what this batch has made so far). Under the lock
+                        // only this very link being live sends the step back
+                        // to prepare, where it shows as no change; any other
+                        // link made since just takes an earlier number and
+                        // the store numbers this one itself. So the number
+                        // is a hint, never the record's identity: the undo
+                        // of an item-to-item link finds it by its ends.
+                        let lk = next_link_id(view, &table, &earlier).ok_or_else(|| {
+                            problem(
+                                i,
+                                "",
+                                "internal_error",
+                                "the earlier steps of this batch cannot be replayed over the live links, or link numbers have run out, so this link cannot be planned; nothing was written",
+                            )
+                        })?;
                         let extra = LinkExtra {
                             to_ext: (to == 0).then(|| to_ref.to_string()),
                             note: s.args.get("note").and_then(Value::as_str).map(str::to_owned),
@@ -941,16 +991,12 @@ where
                             ty: ty.clone(),
                             to,
                             extra,
-                            lk,
+                            lk: Some(lk),
                         });
-                        let lk_name = lk.map(flynnos_items::ids::display);
-                        if let Some(n) = &lk_name {
-                            b[LINK_MADE] = json!(n);
-                        }
-                        summary = format!(
-                            "linked {target_name} {ty} {to_name}{}",
-                            lk_name.map(|n| format!(" ({n})")).unwrap_or_default()
-                        );
+                        let lk_name = flynnos_items::ids::display(lk);
+                        b[LINK_MADE] = json!(lk_name);
+                        b[LINK_BY] = json!({"by": ctx.principal.agent, "session": ctx.principal.session});
+                        summary = format!("linked {target_name} {ty} {to_name} ({lk_name})");
                     }
                     before = Some(b);
                 }
@@ -1007,12 +1053,31 @@ where
                                     (ty, x)
                                 }
                                 None => {
-                                    return Err(problem(
-                                        i,
-                                        "/args/link",
-                                        "conflict",
-                                        format!("{named} is already removed or never existed; nothing was written"),
-                                    ));
+                                    // as at plan: a link that was made and is
+                                    // gone is a conflict; a number that never
+                                    // was a link is not found
+                                    let was = view
+                                        .links
+                                        .get(flynnos_items::ids::num_of(lk))
+                                        .is_some()
+                                        || earlier.iter().any(|r| {
+                                            matches!(r, WriteRec::Link { lk: Some(l), .. } if *l == lk)
+                                        });
+                                    return Err(if was {
+                                        problem(
+                                            i,
+                                            "/args/link",
+                                            "conflict",
+                                            format!("link {named} is already removed; nothing was written"),
+                                        )
+                                    } else {
+                                        problem(
+                                            i,
+                                            "/args/link",
+                                            "not_found",
+                                            format!("link {named} does not exist; nothing was written"),
+                                        )
+                                    });
                                 }
                             }
                         }
@@ -1022,7 +1087,42 @@ where
                                 problem(i, "/target", "invalid_argument", "not an item id")
                             })?;
                             match find_link(&table, view, &earlier, &from_ref, &ty, &to_ref) {
-                                Some(x) => (ty, x),
+                                Some(x) => {
+                                    // An undo names the link it made by its ends;
+                                    // a later link between the same ends, by
+                                    // another writer or numbered below what this
+                                    // batch could have got, is not that link.
+                                    if let Some(m) = s.args.get(MADE) {
+                                        let (floor, by, se) = parse_made(m).ok_or_else(|| {
+                                            problem(
+                                                i,
+                                                "/args/made",
+                                                "invalid_argument",
+                                                "made must be {floor: \"LK-n\", by, session}",
+                                            )
+                                        })?;
+                                        let live = view
+                                            .links
+                                            .get(flynnos_items::ids::num_of(x.lk))
+                                            .filter(|r| r.live());
+                                        let mine = live.is_none_or(|r| {
+                                            r.no >= floor && r.by == by && r.session == se
+                                        });
+                                        if !mine {
+                                            return Err(problem(
+                                                i,
+                                                "/args/made",
+                                                "conflict",
+                                                format!(
+                                                    "the {ty} link from {} to {} is not the one this write made (it was removed and made again since); nothing was written",
+                                                    name_of(id),
+                                                    end_name(to, &to_ref)
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    (ty, x)
+                                }
                                 None => {
                                     // Someone removed it since the plan: the
                                     // caller's picture is stale, a conflict.
@@ -1191,7 +1291,12 @@ where
                 Some(mk("item.move", args))
             }
             // Only the record this step made is removed; a link that was
-            // already there (no change) has no inverse.
+            // already there (no change) has no inverse. The number in
+            // `before` is what the step expected, not what the store gave
+            // it, so a link between two items is undone by its ends (at
+            // most one such link is live) and never by that number. A link
+            // to an end outside the store has no ends to name, so it is
+            // undone by its number, which the journal keeps exact for it.
             "item.link" => {
                 let b = before?;
                 if b.get(NO_CHANGE) == Some(&json!(true)) {
@@ -1199,9 +1304,28 @@ where
                 }
                 let lk = b.get(LINK_MADE)?.as_str()?;
                 let mut args = Map::new();
-                args.insert("link".into(), json!(lk));
+                let far = a("to").and_then(Value::as_str).filter(|s| !is_handle(s));
+                if far.is_some_and(|f| flynnos_items::plan::parse_id(self.schema(), f).is_ok()) {
+                    // between two items: by its ends, and only if the live
+                    // link is still the one this write made
+                    let by = b.get(LINK_BY)?;
+                    args.insert("type".into(), a("type")?.clone());
+                    args.insert("to".into(), json!(far?));
+                    args.insert(
+                        MADE.into(),
+                        json!({"floor": lk, "by": by.get("by")?, "session": by.get("session")?}),
+                    );
+                } else if far
+                    .is_some_and(|f| ["url:", "gh:", "blob:"].iter().any(|p| f.starts_with(p)))
+                {
+                    // an outside end has no ends to name: by its number,
+                    // which the journal keeps exact for such a link
+                    args.insert("link".into(), json!(lk));
+                } else {
+                    return None;
+                }
                 Some(Step {
-                    // a link record has no version
+                    // a link bumps no item's version, so its undo reads none
                     if_version: None,
                     ..mk("item.unlink", args)
                 })

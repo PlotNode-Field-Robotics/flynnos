@@ -22,7 +22,9 @@ disc = { path = "../disc" }
 disc-store-file = { path = "../disc-store-file" }
 # HomeZone (the home time zone, F-013): one value type, no global state.
 flynnos-platform = { path = "../flynnos-platform" }
-# I/O TOWER, the log feed behind logs.tail and logs.summary (no adapters here).
+# LIGHTCYCLE: the live activity feed of tool calls (std only).
+lightcycle = { path = "../lightcycle" }
+# I/O TOWER, the log feed read by find {view:"logs"} and get @logs (no adapters here).
 iotower = { path = "../iotower", default-features = false }
 serde_json = "1"
 # default-features = false turns off chrono (RUSTSEC-2026-0543).

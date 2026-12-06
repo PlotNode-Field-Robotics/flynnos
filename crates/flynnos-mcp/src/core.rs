@@ -42,13 +42,15 @@ pub struct Core<S: disc::Store> {
     /// The kernel: every write goes through it.
     pub tron: Arc<flynnos_tron::Tron<S>>,
     pub cfg: Config,
-    /// The core profile: always loaded (first page of tools/list).
     pub catalog: Vec<ToolDef>,
-    /// Deferred tools (tool search): the second page, callable by name.
-    pub deferred: Vec<ToolDef>,
-    /// I/O TOWER, read by logs.tail and logs.summary. Its own bus until the
-    /// server runs inside GRID (gridd, currently flynnosd) and shares that one
-    /// ([`Core::with_logs`]).
+    /// LIGHTCYCLE: every call is recorded here (see `activity`).
+    pub activity: Arc<lightcycle::Feed>,
+    /// The names the server defines, for LIGHTCYCLE's argument pointers
+    /// (built on first use).
+    pub(crate) known_names: std::sync::OnceLock<std::collections::BTreeSet<String>>,
+    /// I/O TOWER, read with `find {view:"logs"}` and `get @logs`. Its own bus
+    /// until the server runs inside GRID (gridd, currently flynnosd) and
+    /// shares that one ([`Core::with_logs`]).
     pub logs: Arc<iotower::LogBus>,
 }
 
@@ -80,12 +82,22 @@ where
     S::Error: std::fmt::Debug,
 {
     pub fn new(tron: Arc<flynnos_tron::Tron<S>>, cfg: Config) -> Self {
+        Self::with_activity(tron, cfg, lightcycle::FeedConfig::default())
+    }
+
+    /// [`Core::new`] with LIGHTCYCLE settings (ring size, idle gap, ...).
+    pub fn with_activity(
+        tron: Arc<flynnos_tron::Tron<S>>,
+        cfg: Config,
+        activity: lightcycle::FeedConfig,
+    ) -> Self {
         Core {
             store: tron.reader(),
             tron,
             cfg,
             catalog: tools::catalog(),
-            deferred: crate::deferred::defs(),
+            activity: Arc::new(lightcycle::Feed::new(activity)),
+            known_names: std::sync::OnceLock::new(),
             logs: Arc::new(iotower::LogBus::system()),
         }
     }
@@ -97,39 +109,34 @@ where
     }
 
     pub fn instructions(&self) -> String {
-        let mut s: String = "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. Errors carry legal_next. Agent identity is self-asserted (the --agent flag or x-flynnos-agent header) until per-agent auth exists, so plan and key binding to an agent is nominal.".into();
-        if !self.deferred.is_empty() {
-            let names: Vec<&str> = self.deferred.iter().map(|t| t.name).collect();
-            s.push_str(&format!(
-                " More tools load on demand (tool search; the second page of tools/list): {}.",
-                names.join(", ")
-            ));
-        }
-        s
-    }
-
-    /// A tool of this server, core or deferred.
-    pub fn tool(&self, name: &str) -> Option<&ToolDef> {
-        self.catalog
-            .iter()
-            .chain(&self.deferred)
-            .find(|t| t.name == name)
+        "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. Errors carry legal_next. Agent identity is self-asserted (the --agent flag or x-flynnos-agent header) until per-agent auth exists, so plan and key binding to an agent is nominal.".into()
     }
 
     /// Dispatch one tool call. `args` is the raw arguments object.
     /// Is `name` a tool of this server? An unknown name is a protocol error
     /// (JSON-RPC -32602) at the transport, not a tool result.
     pub fn knows(&self, name: &str) -> bool {
-        self.tool(name).is_some()
+        self.catalog.iter().any(|t| t.name == name)
     }
 
+    /// Every call is recorded on [`Core::activity`]; the transport passes
+    /// its turn key and session through [`Core::call_with`].
     pub fn call(
         &self,
         name: &str,
         args: Option<Map<String, Value>>,
         who: &Ident,
     ) -> CallToolResult {
-        let Some(def) = self.tool(name) else {
+        self.call_with(name, args, who, &crate::activity::CallMeta::default())
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+        name: &str,
+        args: Option<Map<String, Value>>,
+        who: &Ident,
+    ) -> CallToolResult {
+        let Some(def) = self.catalog.iter().find(|t| t.name == name) else {
             let names: Vec<&str> = self.catalog.iter().map(|t| t.name).collect();
             return error(
                 "invalid_argument",
@@ -154,17 +161,16 @@ where
             "claim" => self.claim(&args, who),
             "release" => self.release(&args, who),
             "comment" => self.comment(&args, who),
-            n if n.starts_with("logs.") => self.logs_call(n, &args),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         };
         self.log_refused(name, who, &r);
         r
     }
 
-    /// A refused call goes to the feed as one `mcp` line: tool, agent and
+    /// A refused call goes to the log feed as one `mcp` line: tool, agent and
     /// error code only, never the arguments.
     fn log_refused(&self, name: &str, who: &Ident, r: &CallToolResult) {
-        if r.is_error != Some(true) || name.starts_with("logs.") {
+        if r.is_error != Some(true) {
             return;
         }
         let code = r

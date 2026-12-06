@@ -1,7 +1,6 @@
 //! The rmcp handler: lists the catalog and hands calls to [`Core`].
 
 use crate::core::{Core, Ident};
-use crate::deferred;
 use flynnos_items::model::Actor;
 use rmcp::{
     ServerHandler,
@@ -59,35 +58,6 @@ pub fn ident_of(default: &Option<Actor>, ext: &rmcp::model::Extensions) -> Ident
     }
 }
 
-/// One page of tools/list: the core profile first, then (cursor
-/// [`deferred::CURSOR`]) the deferred tools (tickets-spec §8.1).
-pub fn list_page<S: disc::Store>(
-    core: &Core<S>,
-    cursor: Option<&str>,
-) -> Result<ListToolsResult, ErrorData>
-where
-    S::Error: std::fmt::Debug,
-{
-    let (defs, next) = match cursor {
-        None => (
-            &core.catalog,
-            (!core.deferred.is_empty()).then(|| deferred::CURSOR.to_owned()),
-        ),
-        Some(c) if c == deferred::CURSOR => (&core.deferred, None),
-        Some(c) => {
-            return Err(ErrorData::invalid_params(
-                format!("unknown cursor {c:?}"),
-                None,
-            ));
-        }
-    };
-    Ok(ListToolsResult {
-        tools: defs.iter().map(|t| t.to_tool()).collect(),
-        next_cursor: next,
-        ..Default::default()
-    })
-}
-
 impl<S> ServerHandler for FlynnServer<S>
 where
     S: disc::Store + Send + 'static,
@@ -103,11 +73,14 @@ where
 
     fn list_tools(
         &self,
-        request: Option<PaginatedRequestParams>,
+        _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + MaybeSendFuture + '_ {
-        let cursor = request.and_then(|r| r.cursor);
-        std::future::ready(list_page(&self.core, cursor.as_deref()))
+        let tools = self.core.catalog.iter().map(|t| t.to_tool()).collect();
+        std::future::ready(Ok(ListToolsResult {
+            tools,
+            ..Default::default()
+        }))
     }
 
     fn call_tool(
@@ -117,15 +90,17 @@ where
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + MaybeSendFuture + '_ {
         let who = ident_of(&self.core.cfg.default_actor, &context.extensions);
         let core = self.core.clone();
+        let meta = crate::activity::meta_of(&request, &context);
         async move {
             if !core.knows(&request.name) {
+                core.record_unknown_tool(&who, &meta);
                 return Err(ErrorData::invalid_params(
                     format!("unknown tool {}", request.name),
                     None,
                 ));
             }
             let r = tokio::task::spawn_blocking(move || {
-                core.call(&request.name, request.arguments, &who)
+                core.call_with(&request.name, request.arguments, &who, &meta)
             })
             .await
             .map_err(|e| ErrorData::internal_error(format!("tool task failed: {e}"), None))?;
@@ -134,6 +109,10 @@ where
     }
 
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        self.core.tool(name).map(|t| t.to_tool())
+        self.core
+            .catalog
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| t.to_tool())
     }
 }

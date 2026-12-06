@@ -1,44 +1,35 @@
-//! `logs.tail` and `logs.summary`: read tools over I/O TOWER, the unified log
-//! feed. Read-only. Messages and fields were masked when they entered the
-//! feed; they are masked again here (secret-looking keys and text, and any
-//! field named like a Sensitive item field), so no token or secret leaves.
+//! The log feed (I/O TOWER) read through the existing tools (F-023):
+//! `find {view:"logs", filter:{source, level, since, unacked, text}}` is the
+//! tail, `get {ids:["@logs"]}` the summary. Read-only. Messages and fields
+//! were masked when they entered the feed; they are masked again here
+//! (secret-looking keys and text, and any field named like a Sensitive item
+//! field), so no token or secret leaves.
 
 use crate::core::{Core, size_of};
-use crate::result::{error, read_ok};
-use crate::tools::ToolDef;
 use crate::validate::ArgError;
 use iotower::{Entry, Filter, Kind, Level, MASK, redact};
-use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 
-/// The tool definitions, appended to the catalog.
-pub fn defs() -> Vec<ToolDef> {
-    let obj = |props: Value| json!({"type":"object","additionalProperties":false,"properties":props,"required":[]});
-    let levels = json!(["trace", "debug", "info", "warn", "error"]);
-    vec![
-        ToolDef {
-            name: "logs.tail",
-            title: "Read the log feed",
-            description: "The log feed (I/O TOWER), info and up by default. Repeats show count; a rate-limited source shows one dropped line; errors stay pinned until acked. since (a cursor from an earlier answer) returns only what changed. Example: {\"sources\":[\"usb\",\"arcade\"],\"level\":\"warn\"}. Read-only.".into(),
-            schema: obj(json!({
-                "sources":{"type":"array","items":{"type":"string","maxLength":64},"maxItems":20,"description":"Source prefixes."},
-                "level":{"type":"string","enum":levels},
-                "unacked":{"type":"boolean"},
-                "text":{"type":"string","maxLength":200},
-                "since":{"type":"integer","minimum":0},
-                "limit":{"type":"integer","minimum":1,"maximum":500},
-                "max_bytes":{"type":"integer","minimum":500,"maximum":200000}
-            })),
-            read_only: true, destructive: false, idempotent: true, write: false,
-        },
-        ToolDef {
-            name: "logs.summary",
-            title: "Log feed counts",
-            description: "Log feed counts per source and level, drops, pinned errors not acked, and the cursor. Example: {}. Read-only.".into(),
-            schema: obj(json!({})),
-            read_only: true, destructive: false, idempotent: true, write: false,
-        },
-    ]
+/// The registry id `get` answers with the log summary.
+pub const REGISTRY: &str = "@logs";
+
+/// The find view name.
+pub const VIEW: &str = "logs";
+
+/// The filter keys `find {view:"logs"}` takes.
+const FILTER_KEYS: &[&str] = &["source", "level", "since", "unacked", "text"];
+/// The find arguments that mean nothing for logs.
+const ITEM_ONLY: &[&str] = &["kinds", "state", "fields", "order", "cursor"];
+
+/// A refused logs query: code, message, argument errors.
+pub(crate) type LogsErr = (&'static str, String, Vec<ArgError>);
+
+fn aerr(p: &str, m: impl Into<String>) -> ArgError {
+    ArgError {
+        argument: p.into(),
+        code: "invalid_argument",
+        message: m.into(),
+    }
 }
 
 fn levels_obj(l: &[u64; 5]) -> Value {
@@ -49,6 +40,119 @@ fn levels_obj(l: &[u64; 5]) -> Value {
         }
     }
     Value::Object(m)
+}
+
+/// The filter of a logs query, checked.
+fn filter_of(args: &Value) -> Result<(Filter, Option<u64>), Vec<ArgError>> {
+    let mut errs = Vec::new();
+    for k in ITEM_ONLY {
+        if args.get(*k).is_some() {
+            errs.push(aerr(
+                &format!("/{k}"),
+                format!("{k} is for items; view logs takes filter {{source, level, since, unacked, text}} and limit"),
+            ));
+        }
+    }
+    let empty = Map::new();
+    let f = match args.get("filter") {
+        None => &empty,
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            errs.push(aerr("/filter", "filter must be an object"));
+            &empty
+        }
+    };
+    for k in f.keys() {
+        if !FILTER_KEYS.contains(&k.as_str()) {
+            errs.push(aerr(
+                &format!("/filter/{k}"),
+                format!("view logs filters by {}", FILTER_KEYS.join(", ")),
+            ));
+        }
+    }
+    let mut sources = Vec::new();
+    match f.get("source") {
+        None => {}
+        Some(Value::String(s)) => sources.push(s.clone()),
+        Some(Value::Array(a)) if a.len() <= 20 => {
+            for (i, s) in a.iter().enumerate() {
+                match s.as_str() {
+                    Some(s) => sources.push(s.to_owned()),
+                    None => errs.push(aerr(
+                        &format!("/filter/source/{i}"),
+                        "a source name is a string",
+                    )),
+                }
+            }
+        }
+        Some(_) => errs.push(aerr(
+            "/filter/source",
+            "source is a name like arcade.power, or a list of up to 20",
+        )),
+    }
+    for (i, s) in sources.iter().enumerate() {
+        if iotower::Source::new(s).is_err() {
+            errs.push(aerr(
+                &format!("/filter/source/{i}"),
+                format!("{s:?} is not a source name; use dot-separated segments of a-z, 0-9, _ and -, like arcade.power"),
+            ));
+        }
+    }
+    let min_level = match f.get("level") {
+        None => None,
+        Some(v) => match v.as_str().and_then(Level::parse) {
+            Some(l) => Some(l),
+            None => {
+                errs.push(aerr(
+                    "/filter/level",
+                    "level is one of trace, debug, info, warn, error",
+                ));
+                None
+            }
+        },
+    };
+    let since = match f.get("since") {
+        None => None,
+        Some(v) => match v.as_u64() {
+            Some(n) => Some(n),
+            None => {
+                errs.push(aerr(
+                    "/filter/since",
+                    "since is the cursor (an integer) an earlier answer returned",
+                ));
+                None
+            }
+        },
+    };
+    let unacked_only = match f.get("unacked") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            errs.push(aerr("/filter/unacked", "unacked is true or false"));
+            false
+        }
+    };
+    let text = match (f.get("text"), args.get("text")) {
+        (Some(Value::String(s)), _) | (None, Some(Value::String(s))) => Some(s.clone()),
+        (Some(_), _) => {
+            errs.push(aerr("/filter/text", "text is a string"));
+            None
+        }
+        _ => None,
+    };
+    if errs.is_empty() {
+        Ok((
+            Filter {
+                sources,
+                min_level,
+                unacked_only,
+                text,
+            },
+            since,
+        ))
+    } else {
+        Err(errs)
+    }
 }
 
 impl<S: disc::Store> Core<S>
@@ -97,67 +201,31 @@ where
         o
     }
 
-    /// `logs.tail` and `logs.summary`.
-    pub(crate) fn logs_call(&self, name: &str, args: &Value) -> CallToolResult {
-        match name {
-            "logs.tail" => self.logs_tail(args),
-            "logs.summary" => self.logs_summary(),
-            _ => error("internal_error", "tool has no handler", json!({}), &[]),
-        }
-    }
-
-    fn logs_tail(&self, args: &Value) -> CallToolResult {
-        let sources: Vec<String> = args
-            .get("sources")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some((i, bad)) = sources
-            .iter()
-            .enumerate()
-            .find(|(_, s)| iotower::Source::new(s).is_err())
-        {
-            return error(
-                "invalid_argument",
-                format!("{bad:?} is not a source name"),
-                json!({}),
-                &[ArgError {
-                    argument: format!("/sources/{i}"),
-                    code: "invalid_argument",
-                    message: "use dot-separated segments of a-z, 0-9, _ and -, like arcade.power"
-                        .into(),
-                }],
-            );
-        }
-        let filter = Filter {
-            sources,
-            min_level: args
-                .get("level")
-                .and_then(Value::as_str)
-                .and_then(Level::parse),
-            unacked_only: args
-                .get("unacked")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            text: args.get("text").and_then(Value::as_str).map(str::to_owned),
-        };
-        let since = args.get("since").and_then(Value::as_u64);
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-        let budget = Core::<S>::max_bytes(args).max(500);
+    /// `find {view:"logs"}`: without filter.since the newest entries, oldest
+    /// first; with it, what changed after that cursor, in change order.
+    pub(crate) fn logs_find(&self, args: &Value, max_bytes: usize) -> Result<Value, LogsErr> {
+        let (filter, since) = filter_of(args).map_err(|errs| {
+            let msg = if errs.len() == 1 {
+                errs[0].message.clone()
+            } else {
+                format!("{} problems with the arguments", errs.len())
+            };
+            ("invalid_argument", msg, errs)
+        })?;
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
         let t = self.logs.tail(&filter, since, limit);
+        if args.get("count_only").and_then(Value::as_bool) == Some(true) {
+            let n = self.logs.tail(&filter, since, 1000).entries.len();
+            return Ok(json!({"view": VIEW, "count": n, "cursor": t.cursor}));
+        }
         let mut rows: Vec<Value> = t.entries.iter().map(|e| self.log_entry(e)).collect();
         let mut cursor = t.cursor;
         let mut truncated = false;
         // fit the budget: following (since) keeps the oldest changes and moves
         // the cursor back to the last one kept; a plain tail keeps the newest
-        let room = budget.saturating_sub(300);
+        let room = max_bytes.saturating_sub(300);
         let mut used: usize = rows.iter().map(|r| size_of(r) + 1).sum();
-        while used > room && !rows.is_empty() {
+        while used > room && rows.len() > 1 {
             truncated = true;
             let gone = if since.is_some() {
                 rows.pop()
@@ -167,14 +235,10 @@ where
             used -= gone.map_or(0, |r| size_of(&r) + 1);
         }
         if truncated && since.is_some() {
-            let kept = rows.len();
-            cursor = if kept == 0 {
-                since.unwrap_or(0)
-            } else {
-                t.entries[kept - 1].touched
-            };
+            cursor = t.entries[rows.len() - 1].touched;
         }
         let mut out = json!({
+            "view": VIEW,
             "feed": iotower::NAME,
             "entries": rows,
             "cursor": cursor,
@@ -183,12 +247,14 @@ where
         });
         if truncated {
             out["truncated"] = json!(true);
-            out["hint"] = json!("lower limit, narrow sources or level, or raise max_bytes");
+            out["narrow"] = json!({"argument": "filter", "hint": "lower limit, filter by source or level, or raise max_bytes"});
         }
-        read_ok(out)
+        Ok(out)
     }
 
-    fn logs_summary(&self) -> CallToolResult {
+    /// `get {ids:["@logs"]}`: counts per source and level since the service
+    /// started, unacked pinned errors, and the cursor to follow from.
+    pub(crate) fn logs_registry(&self) -> Value {
         let s = self.logs.summary();
         let sources: Vec<Value> = s
             .sources
@@ -204,7 +270,9 @@ where
                 })
             })
             .collect();
-        read_ok(json!({
+        json!({
+            "id": REGISTRY,
+            "kind": "registry",
             "feed": iotower::NAME,
             "cursor": s.cursor,
             "floor": s.floor.as_str(),
@@ -215,6 +283,6 @@ where
             "evicted": s.evicted,
             "pins_lost": s.pins_lost,
             "sources": sources,
-        }))
+        })
     }
 }

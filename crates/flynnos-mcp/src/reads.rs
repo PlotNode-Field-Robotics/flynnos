@@ -307,6 +307,12 @@ where
         // fields the batch adds (cursor, truncated, query, label)
         batch_reserve: Option<usize>,
     ) -> Result<Value, FindErr> {
+        if args.get("view").and_then(Value::as_str) == Some(crate::logs::VIEW) {
+            let budget = max_bytes.saturating_sub(batch_reserve.unwrap_or(0));
+            return self
+                .logs_find(args, budget)
+                .map_err(|(code, msg, errs)| FindErr::new(code, msg, errs));
+        }
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
         let state = args.get("state").and_then(Value::as_str).unwrap_or("open");
         let kinds = strs(args.get("kinds"));
@@ -540,7 +546,65 @@ where
         })
     }
 
+    /// `get` with registry ids: `@logs` is the log feed summary (I/O TOWER);
+    /// other ids are read as usual and the registries come first.
+    fn get_with_registries(&self, args: &Value, all: &[Value]) -> CallToolResult {
+        let mut regs = Vec::new();
+        let mut unknown = Vec::new();
+        let mut rest = Vec::new();
+        for x in all {
+            match x.as_str() {
+                Some(crate::logs::REGISTRY) => regs.push(self.logs_registry()),
+                Some(r) if r.starts_with('@') => unknown.push(json!(r)),
+                _ => rest.push(x.clone()),
+            }
+        }
+        let mut out = if rest.is_empty() {
+            json!({"items": []})
+        } else {
+            let mut a = args.clone();
+            a["ids"] = json!(rest);
+            let r = self.get(&a);
+            let sc = r.structured_content.clone().unwrap_or(Value::Null);
+            match (r.is_error == Some(true), sc.pointer("/error/code")) {
+                (false, _) => sc,
+                // none of the items exist, but a registry does: not an error
+                (true, Some(c)) if c == "not_found" && !regs.is_empty() => {
+                    json!({"items": [], "not_found": sc["error"]["not_found"]})
+                }
+                (true, _) => return r,
+            }
+        };
+        if let Some(items) = out["items"].as_array_mut() {
+            for (i, r) in regs.into_iter().enumerate() {
+                items.insert(i, r);
+            }
+        }
+        if !unknown.is_empty() {
+            let mut nf = out["not_found"].as_array().cloned().unwrap_or_default();
+            nf.extend(unknown);
+            out["not_found"] = json!(nf);
+            if out["items"].as_array().is_some_and(Vec::is_empty) {
+                return error(
+                    "not_found",
+                    format!("no such registry; registries: {}", crate::logs::REGISTRY),
+                    json!({"not_found": out["not_found"]}),
+                    &[],
+                );
+            }
+        }
+        read_ok(out)
+    }
+
     pub(crate) fn get(&self, args: &Value) -> CallToolResult {
+        // registries (`@logs`) answer beside the items
+        let all = args["ids"].as_array().cloned().unwrap_or_default();
+        if all
+            .iter()
+            .any(|x| x.as_str().is_some_and(|s| s.starts_with('@')))
+        {
+            return self.get_with_registries(args, &all);
+        }
         let view = args
             .get("view")
             .and_then(Value::as_str)

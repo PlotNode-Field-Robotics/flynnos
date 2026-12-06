@@ -21,7 +21,7 @@ Sources:
 4. **Atomic, batched, previewed.** One request can create a whole epic with children, fields, tags and links. "What happens if I do this?" is answered before anything changes.
 5. **Takes full advantage of frontier models.** Charts, graphs, images, PDFs and maps, each where it helps.
 6. **Smart, token-efficient, fast.**
-7. **Many agents at once:** several Claude agents, the Smoke bots, Grok and Joshua.
+7. **Many agents at once:** several Claude agents, the Smoke bots, Grok and Flynn.
 
 ## 2. The MCP layer (generic; does not depend on ticket fields)
 
@@ -37,12 +37,12 @@ This part can be built now. The ticket model (section 4) plugs into it.
 ### 2.2 The loop: orient, read, plan, commit, wait
 | Step | Tool (draft name) | What it does |
 |---|---|---|
-| Orient | `brief` | What changed since this agent's last marker, what is in progress and who holds it, what is blocked, what is waiting on Joshua, and the suggested next work. Returns handles, not bodies. |
+| Orient | `brief` | What changed since this agent's last marker, what is in progress and who holds it, what is blocked, what is waiting on Flynn, and the suggested next work. Returns handles, not bodies. |
 | Read | `find`, `get` | Query plus text search, with compact rows, counts and cursors; field selection; `view=work/summary/full/history`; multi-get. Every read returns version tokens. |
 | Plan | `plan` | A whole batch of operations, previewed with no change made. See 2.3. |
 | Commit | `apply` | Commits a plan id, all or nothing. |
 | Coordinate | `claim`, `release` | Leases that expire unless renewed, with a generation number so a stale worker can't write. |
-| Talk | `comment`, `ask` | Append-only notes; questions to Joshua with choices and a recommendation, his answer recorded verbatim. |
+| Talk | `comment`, `ask` | Append-only notes; questions to Flynn with choices and a recommendation, his answer recorded verbatim. |
 | Show | `show` | Visuals (section 3). |
 | Recover | `history`, `undo` | A time-boxed undo token from every write receipt. |
 
@@ -79,7 +79,7 @@ The core profile is these ~10 tools. Usage examples go in the tool definitions, 
 12. CI on free runners: MWS `writecheck` against our server, the mcp-check grade, and the official MCP conformance suite.
 
 ### 2.5 Many agents
-- Every writer has an identity (Claude main, Claude build-N, Smoke bots, Grok, Joshua) and a session label. Every change records both.
+- Every writer has an identity (Claude main, Claude build-N, Smoke bots, Grok, Flynn) and a session label. Every change records both.
 - Claims are leases with expiry, renewal and a generation fence. File-path claims are optional, as in sea-lite.
 - Safe merges succeed without conflict: different tags, different comments.
 - Change feed: the MCP Events extension (SEP-3415) or `subscriptions/listen`, so agents follow "anything under epic X" without polling.
@@ -103,7 +103,7 @@ First set:
 ## 4. The ticket model
 Source: batch 2 (everything-app `docs/source/2026-12-05-tickets-2.md`). Still being gathered.
 
-### 4.1 Scope: Joshua's whole life
+### 4.1 Scope: Flynn's whole life
 - One system for everything, from "change the oil in the Kia" to "update firmware on solar charge controller #2" to "write a new plugin for feature X on FlynnOS".
 - It must handle messy, mixed, personal and technical work in one place.
 
@@ -117,11 +117,11 @@ Source: batch 2 (everything-app `docs/source/2026-12-05-tickets-2.md`). Still be
 | Status | Closed list, checked by the server. |
 | Due date | Optional, with time and time zone. |
 | Kind | Closed list, extendable, e.g. chore, maintenance, build, bug, idea, question, decision. |
-| Category | One value from a dropdown (closed list Joshua can extend); final shape after the research. |
+| Category | One value from a dropdown (closed list Flynn can extend); final shape after the research. |
 | Project link | Link to a project. |
 | Epic link | Link to an epic. |
 | Relates to | Typed links to other tickets and to items in other plugins. |
-| What sparked it | Origin: a message, a reading or alert, a meeting, another ticket, Joshua's words. |
+| What sparked it | Origin: a message, a reading or alert, a meeting, another ticket, Flynn's words. |
 | Body | Long text (markdown). |
 | Comments | Append-only thread. |
 | Tags | Many per ticket. |
@@ -140,7 +140,7 @@ Source: batch 2 (everything-app `docs/source/2026-12-05-tickets-2.md`). Still be
 - Links work both ways and are typed, using one link model shared by every plugin. That puts the link graph in the core, not inside tickets.
 
 ### 4.6 Assets (draft for discussion)
-An asset is a first-class FlynnOS item for a physical or digital thing Joshua owns or runs. It lives in the core, not inside tickets, so every plugin can link to it.
+An asset is a first-class FlynnOS item for a physical or digital thing Flynn owns or runs. It lives in the core, not inside tickets, so every plugin can link to it.
 
 **Identity**
 - An ID that is never reused (`AS-7`), plus an optional short handle (`kia`, `cc2`, `arcade`).
@@ -181,7 +181,7 @@ An asset is a first-class FlynnOS item for a physical or digital thing Joshua ow
   4. tickets are about it more than once.
 - Everything else stays a tag or plain text.
 - Claude suggests making an asset when tickets keep naming the same thing. It never creates one silently.
-- Import from what's already known: Home Assistant's device registry, the Eero client list, Victron/Solar Assistant (stage 6). These come in as "unconfirmed"; Joshua confirms or ignores each one, in bulk.
+- Import from what's already known: Home Assistant's device registry, the Eero client list, Victron/Solar Assistant (stage 6). These come in as "unconfirmed"; Flynn confirms or ignores each one, in bulk.
 - FlynnOS's own hardware (ARCADE, the CM4s, the PiKVM, the Yellow) is tracked as assets from day one.
 
 ## 5. Standards we must build against
@@ -199,3 +199,9 @@ FlynnOS and S.A.W. use one write-safety MCP engine, not two. The engine covers:
 - the write-result shape.
 
 S.A.W. Phase B already has most of it (`sawbones-mvp-host` plan and journal, `sawbones-mcp`). The ask to the S.A.W. team: split the generic parts into a crate that doesn't depend on the bench. FlynnOS depends on it as a git dependency pinned to a commit. FlynnOS's own code is the item store over DISC and the ticket model.
+
+## Human view (note)
+
+The tickets view for Flynn is being designed now (F-018 lifts the UI hold for the main view only; the tickets view is next). His wants are in everything-app `docs/source/2026-12-05-ui-3.md`; see "Next designs" in `ui.md`.
+- It edits through TRON like any other client: preview, apply, receipt. It has no side door.
+- It opens attachments in the shared media viewer (one system-wide viewer, still to be designed; see `ui.md`).

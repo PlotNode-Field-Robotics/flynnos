@@ -37,7 +37,9 @@ use crate::core::{self, Decision, FenceCheck, KeyState, ReadCheck, Refusal, Verd
 use flynnos_items::Actor;
 use flynnos_items::model::View;
 use flynnos_items::plan::{fmt_id_kind, parse_id};
-use flynnos_items::rec::{WriteRec, check_live, first_missing_unlink, link_ids_moved};
+use flynnos_items::rec::{
+    WriteRec, check_live, first_missing_unlink, link_ids_moved, link_numbers,
+};
 use flynnos_items::store::{CommitErr, ItemWriter, is_engine_hold};
 use mws_engine::hold::Fence;
 use mws_engine::journal::{
@@ -45,6 +47,7 @@ use mws_engine::journal::{
 };
 use mws_engine::version::Version;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -328,16 +331,37 @@ where
         let names = self.names(&recs);
         let name_of = |id: u64| names.get(&id).cloned().unwrap_or_else(|| format!("?-{id}"));
         let actor: Actor = actor_of(&batch.expect.principal);
+        // The link numbers the store really gives this batch's link records,
+        // worked out under the writer lock (in the check, over the same view
+        // the append uses). A step's receipt was written at prepare with the
+        // numbers it expected; the stored copy says what was minted.
+        let minted: RefCell<BTreeMap<String, (String, u32)>> = RefCell::new(BTreeMap::new());
         let blob = |no: u64, touched: &BTreeMap<u64, u32>| {
+            let mut outcome = serde_json::to_value(&batch.outcome).unwrap_or(Value::Null);
+            let names: BTreeMap<String, String> = minted
+                .borrow()
+                .iter()
+                .map(|(p, (n, _))| (p.clone(), n.clone()))
+                .collect();
+            renumber_links(&mut outcome, &names);
+            // the same entries the commit returns: the items touched, then
+            // the link records minted, so a replay reads what the first
+            // commit returned
             let versions: Vec<Value> = touched
                 .iter()
                 .map(|(id, v)| json!([name_of(*id), version_of(*v)]))
+                .chain(
+                    minted
+                        .borrow()
+                        .values()
+                        .map(|(n, v)| json!([n, version_of(*v)])),
+                )
                 .collect();
             json!({
                 "mws": ATOMIC_TAG,
                 "seq": no,
                 "intent": batch.intent,
-                "outcome": batch.outcome,
+                "outcome": outcome,
                 "versions": versions,
             })
         };
@@ -348,7 +372,19 @@ where
                 &crate::stamp_for(&caller_of(&batch.expect.principal), self.rules),
                 ms(batch.expect.now_ms),
                 &recs,
-                |view| self.compare(view, &batch.expect, &recs, &name_of),
+                |view| {
+                    let table = self.store.schema().link_table();
+                    *minted.borrow_mut() = link_numbers(view, &table, &recs)
+                        .into_iter()
+                        .map(|(p, (n, v))| {
+                            (
+                                flynnos_items::ids::display(p),
+                                (flynnos_items::ids::display(n), v),
+                            )
+                        })
+                        .collect();
+                    self.compare(view, &batch.expect, &recs, &name_of)
+                },
                 blob,
             )
             .map_err(|e| match e {
@@ -362,13 +398,18 @@ where
                 }
                 CommitErr::Failed(f) => unavailable(f.message),
             })?;
+        // the link records this batch made are reported under their real
+        // numbers, like the items it touched
+        let made = minted.into_inner();
+        let mut versions: Vec<(String, Version)> = c
+            .touched
+            .iter()
+            .map(|(id, v)| (name_of(*id), version_of(*v)))
+            .collect();
+        versions.extend(made.values().map(|(n, v)| (n.clone(), version_of(*v))));
         Ok(AtomicResult {
             seq: c.no,
-            versions: c
-                .touched
-                .iter()
-                .map(|(id, v)| (name_of(*id), version_of(*v)))
-                .collect(),
+            versions,
         })
     }
 
@@ -402,5 +443,69 @@ where
             }
             Ok(out)
         })
+    }
+}
+
+/// Replaces the expected link numbers a step's receipt names with the ones
+/// the store minted. Only the places the domain wrote a number are touched:
+/// the `link_made` value, the `link` of `link_removed`, and a step summary's
+/// trailing ` (LK-n)`; never a caller's own text (a note, a `url:`).
+fn renumber_links(v: &mut Value, minted: &BTreeMap<String, String>) {
+    let exact = |t: &mut String| {
+        if let Some(n) = minted.get(t.as_str()) {
+            *t = n.clone();
+        }
+    };
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                match (k.as_str(), x) {
+                    ("link_made", Value::String(t)) => exact(t),
+                    ("link_removed", Value::Object(o)) => {
+                        if let Some(Value::String(t)) = o.get_mut("link") {
+                            exact(t);
+                        }
+                    }
+                    ("summary", Value::String(t)) => {
+                        if let Some(at) = t.rfind(" (LK-")
+                            && t.ends_with(')')
+                        {
+                            let mut tok = t[at + 2..t.len() - 1].to_owned();
+                            exact(&mut tok);
+                            t.truncate(at + 2);
+                            t.push_str(&tok);
+                            t.push(')');
+                        }
+                    }
+                    (_, x) => renumber_links(x, minted),
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| renumber_links(x, minted)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod renumber_tests {
+    use super::*;
+
+    #[test]
+    fn only_link_made_and_summaries_are_renumbered() {
+        let minted = BTreeMap::from([("LK-1".to_owned(), "LK-3".to_owned())]);
+        let mut v = json!({"items": [{
+            "summary": "linked FT-2 blocks FT-3 (LK-1)",
+            "before": {"link_made": "LK-1", "link_removed": {"link": "LK-1"},
+                "fields": {"note": "see LK-1"}},
+        }, {"summary": "linked FT-2 references url:https://x/LK-1 (LK-1)"}]});
+        renumber_links(&mut v, &minted);
+        assert_eq!(v["items"][0]["summary"], "linked FT-2 blocks FT-3 (LK-3)");
+        assert_eq!(v["items"][0]["before"]["link_made"], "LK-3");
+        assert_eq!(v["items"][0]["before"]["fields"]["note"], "see LK-1");
+        assert_eq!(v["items"][0]["before"]["link_removed"]["link"], "LK-3");
+        assert_eq!(
+            v["items"][1]["summary"],
+            "linked FT-2 references url:https://x/LK-1 (LK-3)"
+        );
     }
 }

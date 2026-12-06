@@ -1,5 +1,6 @@
-//! logs.tail and logs.summary over I/O TOWER: read-only, filtered, followed
-//! by cursor, within a byte budget, and never showing a secret.
+//! The log feed (I/O TOWER) through the existing tools (F-023): `find
+//! {view:"logs"}` is the tail, `get {ids:["@logs"]}` the summary. Read-only,
+//! filtered, followed by cursor, within a byte budget, never showing a secret.
 
 use disc_store_file::MemStore;
 use flynnos_items::Schema;
@@ -105,13 +106,17 @@ fn messages(sc: &Value) -> Vec<String> {
         .collect()
 }
 
+fn tail(t: &T, filter: Value) -> (Value, bool, String) {
+    t.call("find", json!({"view": "logs", "filter": filter}))
+}
+
 #[test]
 fn the_masks_agree() {
     assert_eq!(iotower::MASK, MASK);
 }
 
 #[test]
-fn tail_filters_follows_and_shows_repeats_drops_and_pins() {
+fn find_logs_filters_follows_and_shows_repeats_drops_and_pins() {
     let t = t(false);
     t.bus
         .log("usb", Level::Info, "usb device added", &[("port", "1-1")]);
@@ -120,8 +125,9 @@ fn tail_filters_follows_and_shows_repeats_drops_and_pins() {
     t.bus.log("tron", Level::Error, "batch failed", &[]);
     t.bus.log("usb", Level::Debug, "chatty", &[]);
 
-    let (sc, err, text) = t.call("logs.tail", json!({}));
+    let (sc, err, text) = tail(&t, json!({}));
     assert!(!err, "{text}");
+    assert_eq!(sc["view"], "logs");
     assert_eq!(sc["feed"], "I/O TOWER");
     assert_eq!(sc["floor"], "info");
     assert_eq!(
@@ -132,31 +138,65 @@ fn tail_filters_follows_and_shows_repeats_drops_and_pins() {
     assert_eq!(e[0]["fields"]["port"], "1-1");
     assert_eq!(e[1]["count"], 2);
     assert_eq!(e[2]["pinned"], true);
-    assert!(e[0]["t_local"].as_str().unwrap().contains("T"));
+    assert!(e[0]["t_local"].as_str().unwrap().contains('T'));
 
-    let (sc, _, _) = t.call("logs.tail", json!({"sources": ["arcade"], "level": "warn"}));
+    let (sc, _, _) = tail(&t, json!({"source": "arcade", "level": "warn"}));
     assert_eq!(messages(&sc), ["brownout"]);
-    let (sc, _, _) = t.call("logs.tail", json!({"unacked": true}));
+    let (sc, _, _) = tail(&t, json!({"source": ["usb", "tron"]}));
+    assert_eq!(messages(&sc), ["usb device added", "batch failed"]);
+    let (sc, _, _) = tail(&t, json!({"unacked": true}));
     assert_eq!(messages(&sc), ["batch failed"]);
-    let (sc, _, _) = t.call("logs.tail", json!({"text": "DEVICE"}));
+    let (sc, _, _) = tail(&t, json!({"text": "DEVICE"}));
     assert_eq!(messages(&sc), ["usb device added"]);
+    let (sc, _, _) = t.call("find", json!({"view": "logs", "text": "device"}));
+    assert_eq!(messages(&sc), ["usb device added"]);
+    let (sc, _, _) = t.call("find", json!({"view": "logs", "count_only": true}));
+    assert_eq!(sc["count"], 3);
 
     // follow with the cursor
-    let (sc, _, _) = t.call("logs.tail", json!({}));
+    let (sc, _, _) = tail(&t, json!({}));
     let cursor = sc["cursor"].as_u64().unwrap();
-    let (sc, _, _) = t.call("logs.tail", json!({"since": cursor}));
+    let (sc, _, _) = tail(&t, json!({"since": cursor}));
     assert!(messages(&sc).is_empty());
     t.clock.advance(1);
     t.bus
         .log("usb", Level::Info, "usb device removed", &[("port", "1-1")]);
-    let (sc, _, _) = t.call("logs.tail", json!({"since": cursor}));
+    let (sc, _, _) = tail(&t, json!({"since": cursor}));
     assert_eq!(messages(&sc), ["usb device removed"]);
 
-    // a bad source name or level is refused with its pointer
-    let (sc, err, _) = t.call("logs.tail", json!({"sources": ["Bad Name"]}));
-    assert!(err);
-    assert_eq!(sc["error"]["argument"], "/sources/0");
-    let (_, err, _) = t.call("logs.tail", json!({"level": "loud"}));
+    // in a batch, a logs query answers beside an items query
+    let (sc, err, text) = t.call(
+        "find",
+        json!({"queries": [{"view": "logs", "filter": {"source": "tron"}}, {"count_only": true}]}),
+    );
+    assert!(!err, "{text}");
+    assert_eq!(sc["results"][0]["entries"][0]["message"], "batch failed");
+
+    // bad arguments are refused with their pointer
+    for (args, ptr) in [
+        (
+            json!({"view": "logs", "filter": {"source": "Bad Name"}}),
+            "/filter/source/0",
+        ),
+        (
+            json!({"view": "logs", "filter": {"level": "loud"}}),
+            "/filter/level",
+        ),
+        (
+            json!({"view": "logs", "filter": {"since": "x"}}),
+            "/filter/since",
+        ),
+        (
+            json!({"view": "logs", "filter": {"status": "doing"}}),
+            "/filter/status",
+        ),
+        (json!({"view": "logs", "kinds": ["task"]}), "/kinds"),
+    ] {
+        let (sc, err, _) = t.call("find", args.clone());
+        assert!(err, "{args}");
+        assert_eq!(sc["error"]["argument"], ptr, "{args}");
+    }
+    let (_, err, _) = t.call("find", json!({"view": "pictures"}));
     assert!(err);
 }
 
@@ -174,8 +214,8 @@ fn a_flood_shows_one_dropped_line_and_the_budget_holds() {
     let s = t.bus.summary();
     assert!(s.dropped > 0);
     let (sc, err, text) = t.call(
-        "logs.tail",
-        json!({"sources": ["arcade.fan"], "limit": 500, "max_bytes": 4000}),
+        "find",
+        json!({"view": "logs", "filter": {"source": "arcade.fan"}, "limit": 200, "max_bytes": 4000}),
     );
     assert!(!err, "{text}");
     assert!(text.len() <= 2 * 4000 + 500, "{}", text.len());
@@ -186,14 +226,14 @@ fn a_flood_shows_one_dropped_line_and_the_budget_holds() {
 
     // following within a budget moves the cursor back to the last row kept
     let (p1, _, _) = t.call(
-        "logs.tail",
-        json!({"since": 0, "limit": 500, "max_bytes": 4000}),
+        "find",
+        json!({"view": "logs", "filter": {"since": 0}, "limit": 200, "max_bytes": 4000}),
     );
     assert_eq!(p1["more"], true);
     let c1 = p1["cursor"].as_u64().unwrap();
     let (p2, _, _) = t.call(
-        "logs.tail",
-        json!({"since": c1, "limit": 500, "max_bytes": 4000}),
+        "find",
+        json!({"view": "logs", "filter": {"since": c1}, "limit": 200, "max_bytes": 4000}),
     );
     let first2 = p2["entries"][0]["seq"].as_u64().unwrap();
     let last1 = p1["entries"].as_array().unwrap().last().unwrap()["seq"]
@@ -203,17 +243,19 @@ fn a_flood_shows_one_dropped_line_and_the_budget_holds() {
 }
 
 #[test]
-fn summary_counts_per_source_and_level() {
+fn get_at_logs_counts_per_source_and_level() {
     let t = t(false);
     t.bus.log("usb", Level::Info, "a", &[]);
     t.bus.log("usb", Level::Info, "a", &[]);
     t.bus.log("tron", Level::Error, "b", &[]);
     t.bus.log("tron", Level::Debug, "c", &[]);
-    let (sc, err, _) = t.call("logs.summary", json!({}));
-    assert!(!err);
-    assert_eq!(sc["unacked"], 1);
-    assert_eq!(sc["lines"], json!({"info": 2, "error": 1}));
-    let tron = sc["sources"]
+    let (sc, err, text) = t.call("get", json!({"ids": ["@logs"]}));
+    assert!(!err, "{text}");
+    let r = &sc["items"][0];
+    assert_eq!(r["id"], "@logs");
+    assert_eq!(r["unacked"], 1);
+    assert_eq!(r["lines"], json!({"info": 2, "error": 1}));
+    let tron = r["sources"]
         .as_array()
         .unwrap()
         .iter()
@@ -221,12 +263,32 @@ fn summary_counts_per_source_and_level() {
         .unwrap();
     assert_eq!(tron["below_floor"], 1);
     assert_eq!(tron["unacked"], 1);
-    let (_, err, _) = t.call("logs.summary", json!({"x": 1}));
+    // an unknown registry is not found; beside an item id it is listed
+    let (sc, err, _) = t.call("get", json!({"ids": ["@nope"]}));
     assert!(err);
+    assert_eq!(sc["error"]["code"], "not_found");
+    let (sc, err, text) = t.call("get", json!({"ids": ["@logs", "@nope", "AS-99"]}));
+    assert!(!err, "{text}");
+    assert_eq!(sc["items"][0]["id"], "@logs");
+    let nf = sc["not_found"].as_array().unwrap();
+    assert_eq!(nf.len(), 2, "{nf:?}");
+    assert!(nf.contains(&json!("@nope")));
+    // beside an item that exists, the registry comes first
+    let (sc, _, _) = t.call(
+        "plan",
+        json!({"ops": [{"op": "create", "kind": "asset", "fields": {"name": "drill"}}]}),
+    );
+    let apply = sc["next_call"]["arguments"].clone();
+    let (_, err, text) = t.call("apply", apply);
+    assert!(!err, "{text}");
+    let (sc, err, text) = t.call("get", json!({"ids": ["AS-1", "@logs"]}));
+    assert!(!err, "{text}");
+    assert_eq!(sc["items"][0]["id"], "@logs");
+    assert_eq!(sc["items"][1]["id"], "AS-1");
 }
 
 #[test]
-fn no_secret_leaves_through_the_log_tools() {
+fn no_secret_leaves_through_the_log_reads() {
     let t = t(false);
     t.bus.log(
         "plugin.sync",
@@ -238,7 +300,7 @@ fn no_secret_leaves_through_the_log_tools() {
             ("port", "1-1"),
         ],
     );
-    let (_, err, text) = t.call("logs.tail", json!({}));
+    let (_, err, text) = tail(&t, json!({}));
     assert!(!err);
     for secret in [
         "tok-SYNTHETIC-1",
@@ -250,12 +312,14 @@ fn no_secret_leaves_through_the_log_tools() {
     }
     assert!(text.contains(MASK));
     assert!(text.contains("1-1"));
+    let (_, _, text) = t.call("get", json!({"ids": ["@logs"]}));
+    assert!(!text.contains("SYNTHETIC") && !text.contains("hunter2"));
 }
 
 #[test]
-fn log_tools_work_read_only_and_refused_calls_reach_the_feed_without_arguments() {
+fn log_reads_work_read_only_and_refused_calls_reach_the_feed_without_arguments() {
     let t = t(true);
-    let (_, err, _) = t.call("logs.tail", json!({}));
+    let (_, err, _) = tail(&t, json!({}));
     assert!(!err);
     // a refused write lands as one mcp line: tool, agent, code
     let (_, err, _) = t.call(
@@ -263,54 +327,22 @@ fn log_tools_work_read_only_and_refused_calls_reach_the_feed_without_arguments()
         json!({"id": "AS-1", "body": "secret body text", "idempotency_key": "k-12345678"}),
     );
     assert!(err);
-    let (sc, _, text) = t.call("logs.tail", json!({"sources": ["mcp"]}));
+    let (sc, _, text) = tail(&t, json!({"source": "mcp"}));
     assert_eq!(messages(&sc), ["tool call refused"]);
     let f = &sc["entries"][0]["fields"];
     assert_eq!(f["tool"], "comment");
     assert_eq!(f["agent"], "a");
     assert_eq!(f["code"], "read_only");
     assert!(!text.contains("secret body text"));
-    // log tool errors are not fed back into the feed
-    let _ = t.call("logs.tail", json!({"level": "loud"}));
-    let (sc, _, _) = t.call("logs.tail", json!({"sources": ["mcp"]}));
-    assert_eq!(sc["entries"].as_array().unwrap().len(), 1);
 }
 
 #[test]
-fn log_tools_are_deferred_found_on_the_second_page_and_callable() {
-    use flynnos_mcp::deferred::CURSOR;
-    use flynnos_mcp::server::list_page;
+fn no_new_tools() {
     let t = t(false);
-    // not in the core profile, so not on the first page
-    assert!(t.core.catalog.iter().all(|d| !d.name.starts_with("logs.")));
-    let first = list_page(&t.core, None).unwrap();
-    let names: Vec<String> = first.tools.iter().map(|x| x.name.to_string()).collect();
-    assert!(!names.iter().any(|n| n.starts_with("logs.")), "{names:?}");
-    assert_eq!(first.next_cursor.as_deref(), Some(CURSOR));
-    // the deferred page has them, and it is the last page
-    let second = list_page(&t.core, Some(CURSOR)).unwrap();
-    let names: Vec<String> = second.tools.iter().map(|x| x.name.to_string()).collect();
-    assert!(names.contains(&"logs.tail".to_string()));
-    assert!(names.contains(&"logs.summary".to_string()));
-    assert!(second.next_cursor.is_none());
-    assert!(list_page(&t.core, Some("nope")).is_err());
-    // named in the instructions, known and callable by name
-    let ins = t.core.instructions();
-    assert!(
-        ins.contains("logs.tail") && ins.contains("logs.summary"),
-        "{ins}"
-    );
-    for n in ["logs.tail", "logs.summary"] {
-        assert!(t.core.knows(n));
-        let (_, err, text) = t.call(n, json!({}));
-        assert!(!err, "{n}: {text}");
-    }
-    // deferred tools meet the same bar as core ones
-    for d in &t.core.deferred {
-        assert_eq!(d.schema["additionalProperties"], json!(false), "{}", d.name);
-        assert!(d.description.contains("Example"), "{}", d.name);
-        assert!(d.read_only && !d.write, "{}", d.name);
-        let tool = serde_json::to_value(d.to_tool()).unwrap();
-        assert_eq!(tool["annotations"]["readOnlyHint"], json!(true));
-    }
+    let names: Vec<&str> = t.core.catalog.iter().map(|d| d.name).collect();
+    assert!(!names.iter().any(|n| n.starts_with("logs")), "{names:?}");
+    let find = t.core.catalog.iter().find(|d| d.name == "find").unwrap();
+    assert!(find.description.contains("\"view\":\"logs\""));
+    let get = t.core.catalog.iter().find(|d| d.name == "get").unwrap();
+    assert!(get.description.contains("@logs"));
 }
