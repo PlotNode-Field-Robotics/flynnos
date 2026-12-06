@@ -50,6 +50,12 @@ pub fn jobs() -> Vec<Job> {
             every: Duration::from_secs(10),
             run: crate::tickets::poll,
         },
+        Job {
+            id: "iotower",
+            label: "i/o tower · logs",
+            every: Duration::from_secs(2),
+            run: crate::logs::poll,
+        },
     ]
 }
 
@@ -151,6 +157,7 @@ impl Live {
             Box::new(crate::tickets::TicketsLens {
                 shared: self.shared(),
             }),
+            Box::new(crate::logs::LogsLens::new(self.shared())),
         ]
     }
 }

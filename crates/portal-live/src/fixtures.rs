@@ -70,3 +70,49 @@ pub fn find_reply() -> Value {
          "shown": 5}
     ]})
 }
+
+/// One `find {view:"logs"}` reply (oldest first, as the server sends it).
+pub fn logs_find_reply() -> Value {
+    let e = |seq: u64, t: &str, source: &str, level: &str, message: &str| {
+        json!({"seq": seq, "t": 1_800_000_000_000u64 + seq, "t_local": format!("2026-12-06T{t}.000-07:00"),
+               "source": source, "level": level, "message": message})
+    };
+    let mut dedup = e(
+        4,
+        "14:20:12",
+        "arcade.power",
+        "warn",
+        "undervoltage seen since boot (not now)",
+    );
+    dedup["count"] = json!(3);
+    dedup["last_t"] = json!(1_800_000_004_000u64);
+    let mut dropped = e(
+        1,
+        "14:12:00",
+        "plugin.cal",
+        "debug",
+        "120 debug lines dropped (rate limit)",
+    );
+    dropped["dropped"] = json!(120);
+    json!({"queries": 1, "results": [{"query": 0, "view": "logs", "feed": "I/O TOWER", "floor": "info",
+        "cursor": 6, "more": false, "entries": [
+            dropped,
+            e(2, "14:15:44", "backup", "info", "snapshot ok · 1.8 GB"),
+            e(3, "14:18:03", "plugin.cal", "warn", "sync slow: 4.2s (limit 3s)"),
+            dedup,
+            e(5, "14:21:58", "mcp", "error", "assets.update AS-7: conflict, version moved"),
+            e(6, "14:22:07", "usb", "info", "radio attached on usb0")]}]})
+}
+
+/// `get @logs` fields.
+pub fn logs_registry_fields() -> Value {
+    json!({"feed": "I/O TOWER", "cursor": 6, "floor": "info", "retained": 6, "unacked": 1,
+        "lines": {"info": 2, "warn": 2, "error": 1}, "dropped": 120, "evicted": 0, "pins_lost": 0,
+        "sources": [
+            {"source": "arcade.power", "lines": {"warn": 1}, "dropped": 0, "below_floor": 0, "unacked": 0, "last_t": 1},
+            {"source": "backup", "lines": {"info": 1}, "dropped": 0, "below_floor": 0, "unacked": 0, "last_t": 1},
+            {"source": "mcp", "lines": {"error": 1}, "dropped": 0, "below_floor": 0, "unacked": 1, "last_t": 1},
+            {"source": "plugin.cal", "lines": {"warn": 1}, "dropped": 120, "below_floor": 0, "unacked": 0, "last_t": 1},
+            {"source": "radio", "lines": {}, "dropped": 0, "below_floor": 0, "unacked": 0, "last_t": 1},
+            {"source": "usb", "lines": {"info": 1}, "dropped": 0, "below_floor": 0, "unacked": 0, "last_t": 1}]})
+}
