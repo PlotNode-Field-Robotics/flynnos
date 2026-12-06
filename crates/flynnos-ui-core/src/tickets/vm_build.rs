@@ -2,9 +2,12 @@
 
 use super::data::{Group, Lane, Row, Ticket, Value, due_label, short_date};
 use super::state::{
-    Editor, FILTER_FIELDS, LINK_TYPES, Last, Modal, NewStep, PickFor, State, required_names,
+    Editor, FILTER_FIELDS, LINK_TYPES, Last, Modal, NewStep, PickFor, State, ViewMode,
+    required_names,
 };
-use super::vm::{Chip, DetailVm, FieldRowVm, ModalVm, RowVm, SectionVm, TicketsVm};
+use super::vm::{
+    CardVm, Chip, DetailVm, FieldRowVm, LaneVm, LanesVm, ModalVm, RowVm, SectionVm, TicketsVm,
+};
 use crate::theme::Role;
 use crate::view::{Line, Span};
 
@@ -97,7 +100,17 @@ impl State {
         let sort = q.order.first().map_or("none".to_string(), |k| {
             format!("{}{}", if k.desc { "-" } else { "" }, k.field)
         });
-        let mut s = format!("filter: {}", q.state.label());
+        let mut s = if self.mode == ViewMode::Lanes {
+            format!(
+                "filter: open + done in {}",
+                match self.done_window {
+                    0 => "today".to_string(),
+                    n => format!("{n}d"),
+                }
+            )
+        } else {
+            format!("filter: {}", q.state.label())
+        };
         for t in &q.terms {
             s.push_str(&format!(" · {}={}", t.field, t.value));
         }
@@ -121,7 +134,11 @@ impl State {
             Last::Failed(s) => Some(Span::new(s.clone(), Role::Danger)),
         };
         TicketsVm {
-            tabs: vec![("LIST".into(), true)],
+            tabs: vec![
+                ("LIST".into(), self.mode == ViewMode::List),
+                ("LANES".into(), self.mode == ViewMode::Lanes),
+            ],
+            lanes: (self.mode == ViewMode::Lanes).then(|| self.lanes_vm()),
             filter: self.filter_line(),
             chips: self.chips(),
             count: self.rows.len(),
@@ -343,6 +360,114 @@ impl State {
         }
     }
 
+    // ---- lanes -------------------------------------------------------------
+
+    fn card_vm(&self, r: &Row, current: bool) -> CardVm {
+        let note = match r.lane {
+            Lane::Todo | Lane::Ideas if r.overdue => Span::new(
+                format!(
+                    "{} late",
+                    r.due
+                        .as_deref()
+                        .map_or(String::new(), |d| due_label(d, &self.today))
+                ),
+                Role::Danger,
+            ),
+            Lane::NeedsFlynn => match (&r.recommendation, r.choices) {
+                (Some(rec), _) => Span::new(format!("Claude recommends {rec}"), Role::Warn),
+                (None, n) if n > 0 => Span::new(format!("choose 1 of {n}"), Role::Warn),
+                _ => Span::new("waiting on you", Role::Warn),
+            },
+            Lane::BlockedWaiting => match (r.blocked_by.first(), &r.waiting_on) {
+                (Some(b), _) => Span::new(format!("by {b}"), Role::TextSoft),
+                (None, Some(w)) => Span::new(format!("waiting: {w}"), Role::TextSoft),
+                _ => Span::new("waiting", Role::TextSoft),
+            },
+            Lane::InProgress => match &r.holder {
+                Some(h) => Span::new(format!("◐ {h}"), Role::Warn),
+                None => Span::new(r.status.clone(), Role::TextDim),
+            },
+            Lane::Done => match (&r.resolution, r.group) {
+                (_, Group::Canceled) => Span::new("canceled", Role::TextMuted),
+                _ => Span::new(self.closed_label(&r.updated), Role::TextDim),
+            },
+            _ => match (&r.sparked_by, &r.due) {
+                (Some(s), _) => Span::new(format!("sparked by {s}"), Role::TextDim),
+                (None, Some(d)) => Span::new(due_label(d, &self.today), Role::TextDim),
+                _ => Span::new(r.status.clone(), Role::TextDim),
+            },
+        };
+        let foot = if r.group == Group::Canceled {
+            format!("canceled · {}", r.resolution.as_deref().unwrap_or("—"))
+        } else if matches!(r.kind.as_str(), "purchase" | "question") {
+            format!("{} · {}", r.kind, r.status)
+        } else {
+            r.category.clone()
+        };
+        CardVm {
+            id: r.id.clone(),
+            note,
+            subject: r.subject.clone(),
+            foot,
+            current,
+            dim: r.group == Group::Canceled,
+        }
+    }
+
+    /// When a ticket was last touched, for the Done lane.
+    fn closed_label(&self, updated: &str) -> String {
+        let (Some(d), Some(t)) = (
+            super::data::parse_date(updated),
+            super::data::parse_date(&self.today),
+        ) else {
+            return String::new();
+        };
+        match t - d {
+            0 => "today".into(),
+            1 => "yesterday".into(),
+            n => format!("{n}d ago"),
+        }
+    }
+
+    pub(super) fn lanes_vm(&self) -> LanesVm {
+        let lanes = Lane::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let rows = self.lane_rows(i);
+                let focused = i == self.lane;
+                let glyph = match l {
+                    Lane::Ideas => Span::new("✦", Role::Accent),
+                    Lane::Todo => Span::new("·", Role::TextDim),
+                    Lane::InProgress => Span::new("◆", Role::Warn),
+                    Lane::BlockedWaiting => Span::new("■", Role::TextSoft),
+                    Lane::NeedsFlynn => Span::new("?", Role::Warn),
+                    Lane::Done => Span::new("✓", Role::TextDim),
+                };
+                LaneVm {
+                    glyph,
+                    title: l.title().to_string(),
+                    count: rows.len(),
+                    cards: rows
+                        .iter()
+                        .enumerate()
+                        .map(|(c, r)| self.card_vm(r, focused && c == self.card))
+                        .collect(),
+                    focused,
+                    alert: *l == Lane::NeedsFlynn,
+                }
+            })
+            .collect();
+        let window = match self.done_window {
+            0 => "today".to_string(),
+            n => format!("{n}d"),
+        };
+        LanesVm {
+            lanes,
+            scope: format!("open + done in {window}"),
+        }
+    }
+
     // ---- dialogs -----------------------------------------------------------
 
     pub(super) fn modal_vm(&self) -> Option<ModalVm> {
@@ -411,6 +536,24 @@ impl State {
                 })
             }
             Modal::Edit(e) => Some(self.edit_vm(e)),
+            Modal::Choose(c) => Some(ModalVm {
+                title: c.title.clone(),
+                prompt: c.prompt.iter().map(|p| plain(p)).collect(),
+                input: None,
+                lines: c.items.iter().map(|(l, _)| plain(l)).collect(),
+                selected: Some(c.sel),
+                note: None,
+                footer: "j/k move · enter choose · esc cancel".into(),
+            }),
+            Modal::Reason(r) => Some(ModalVm {
+                title: r.title.clone(),
+                prompt: vec![plain(&r.prompt)],
+                input: Some((r.label.clone(), r.input.clone())),
+                lines: Vec::new(),
+                selected: None,
+                note: r.error.as_ref().map(|e| Span::new(e.clone(), Role::Danger)),
+                footer: "enter send · esc cancel".into(),
+            }),
             Modal::Preview { plan, title } => {
                 let mut lines: Vec<Line> = plan
                     .rows
@@ -491,6 +634,7 @@ impl State {
             Modal::Pick(p) => {
                 let (what, extra) = match &p.purpose {
                     PickFor::Link { .. } => ("LINK", Some(LINK_TYPES[p.link_ty].0)),
+                    PickFor::Blocker { .. } => ("BLOCKER", None),
                     PickFor::Field { edit } => (edit.def.label, None),
                     PickFor::New { .. } => ("ASSET", None),
                 };

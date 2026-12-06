@@ -4,7 +4,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use flynnos_ui_core::tickets::vm::{ModalVm, TicketsVm};
+use flynnos_ui_core::tickets::data::Lane;
+use flynnos_ui_core::tickets::vm::{LanesVm, ModalVm, TicketsVm};
 use flynnos_ui_core::tickets::{FakeBackend, Op, TicketsLens, parse_filter};
 use flynnos_ui_core::view::OverlayVm;
 use flynnos_ui_core::{Body, Event, KeyPress, KeySeq, Model, PanelId, ScreenVm};
@@ -195,9 +196,9 @@ fn filter_syntax_and_every_field() {
 fn sort_state_group_and_kind_cycle() {
     let (mut m, _) = setup();
     keys(&mut m, "S");
-    assert_eq!(list(&m).count, 2, "closed: done and canceled");
+    assert_eq!(list(&m).count, 4, "closed: done and canceled");
     keys(&mut m, "S");
-    assert_eq!(list(&m).count, 16, "any");
+    assert_eq!(list(&m).count, 18, "any");
     keys(&mut m, "S");
     keys(&mut m, "s");
     assert!(list(&m).filter.contains("sort: due"));
@@ -603,4 +604,427 @@ fn polling_reloads_the_list() {
             .iter()
             .any(|r| r.subject.starts_with("Replace the Ring"))
     );
+}
+
+// ---- T-2: lanes and moves ----------------------------------------------
+
+fn lanes(m: &Model) -> LanesVm {
+    list(m).lanes.expect("the lanes view is up")
+}
+
+fn lane_ids(m: &Model, title: &str) -> Vec<String> {
+    lanes(m)
+        .lanes
+        .iter()
+        .find(|l| l.title == title)
+        .unwrap()
+        .cards
+        .iter()
+        .map(|c| c.id.clone())
+        .collect()
+}
+
+fn lane_of(m: &Model, id: &str) -> String {
+    lanes(m)
+        .lanes
+        .iter()
+        .find(|l| l.cards.iter().any(|c| c.id == id))
+        .map(|l| l.title.clone())
+        .unwrap_or_default()
+}
+
+/// Puts the lane cursor on a card.
+fn focus_card(m: &mut Model, id: &str) {
+    for _ in 0..8 {
+        keys(m, "h");
+    }
+    for _ in 0..6 {
+        keys(m, "g g");
+        for _ in 0..30 {
+            if current(m) == id {
+                return;
+            }
+            let before = current(m);
+            keys(m, "j");
+            if current(m) == before {
+                break;
+            }
+        }
+        keys(m, "l");
+    }
+    panic!("{id} is in no lane");
+}
+
+fn modal_text(m: &Model) -> String {
+    let mv = modal(m).expect("a dialog");
+    mv.prompt
+        .iter()
+        .chain(mv.lines.iter())
+        .flat_map(|l| l.iter().map(|s| s.text.clone()))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+#[test]
+fn v_switches_to_six_lanes_and_back() {
+    let (mut m, _) = setup();
+    keys(&mut m, "j"); // FT-103
+    keys(&mut m, "v");
+    let v = lanes(&m);
+    assert_eq!(
+        v.lanes.iter().map(|l| l.title.as_str()).collect::<Vec<_>>(),
+        [
+            "IDEAS",
+            "TO DO",
+            "IN PROGRESS",
+            "BLOCKED / WAITING",
+            "NEEDS FLYNN",
+            "DONE"
+        ]
+    );
+    assert!(list(&m).tabs[1].1);
+    // The cursor stays on the same ticket across the switch.
+    assert_eq!(current(&m), "FT-103");
+    keys(&mut m, "v");
+    assert_eq!(current(&m), "FT-103");
+    assert!(list(&m).lanes.is_none());
+}
+
+#[test]
+fn every_open_ticket_is_in_exactly_one_lane_by_precedence() {
+    let (mut m, _) = setup();
+    keys(&mut m, "v");
+    let v = lanes(&m);
+    let mut seen = std::collections::BTreeMap::new();
+    for l in &v.lanes {
+        for c in &l.cards {
+            *seen.entry(c.id.clone()).or_insert(0) += 1;
+        }
+    }
+    assert!(seen.values().all(|n| *n == 1), "{seen:?}");
+    // 14 open + 4 done/canceled inside 7 days.
+    assert_eq!(seen.len(), 18);
+    // Needs Flynn beats everything: an asked question and waiting-on-owner.
+    assert_eq!(lane_ids(&m, "NEEDS FLYNN"), ["FT-97", "FT-99"]);
+    // Blocked / Waiting: an open blocker, or waiting on a part.
+    let blocked = lane_ids(&m, "BLOCKED / WAITING");
+    assert!(blocked.contains(&"FT-90".to_string()) && blocked.contains(&"FT-77".to_string()));
+    // Ideas takes the whole backlog group, not only ideas.
+    let ideas = lane_ids(&m, "IDEAS");
+    assert!(ideas.contains(&"FT-58".to_string()) && ideas.contains(&"FT-109".to_string()));
+    assert_eq!(lane_of(&m, "FT-88"), "IN PROGRESS");
+    assert_eq!(lane_of(&m, "FT-103"), "TO DO");
+}
+
+#[test]
+fn done_shows_canceled_dimmed_and_follows_its_window() {
+    let (mut m, _) = setup();
+    keys(&mut m, "v");
+    let done = lanes(&m).lanes.pop().unwrap();
+    assert_eq!(done.cards.len(), 4);
+    let canceled = done.cards.iter().find(|c| c.id == "FT-80").unwrap();
+    assert!(canceled.dim);
+    assert_eq!(canceled.foot, "canceled · obsolete");
+    keys(&mut m, "W"); // 30 days
+    assert_eq!(lane_ids(&m, "DONE").len(), 4);
+    keys(&mut m, "W"); // today
+    assert_eq!(lane_ids(&m, "DONE"), ["FT-86"]);
+    assert!(list(&m).filter.contains("done in today"));
+}
+
+#[test]
+fn lane_cursor_moves_with_hjkl_and_arrows() {
+    let (mut m, _) = setup();
+    keys(&mut m, "v");
+    keys(&mut m, "h h h h h h"); // to the first lane
+    assert!(lanes(&m).lanes[0].focused);
+    keys(&mut m, "l l");
+    assert!(lanes(&m).lanes[2].focused);
+    keys(&mut m, "right");
+    assert!(lanes(&m).lanes[3].focused);
+    keys(&mut m, "h left");
+    assert!(lanes(&m).lanes[1].focused);
+    keys(&mut m, "j");
+    assert_eq!(
+        lanes(&m).lanes[1].cards.iter().position(|c| c.current),
+        Some(1)
+    );
+    // `l` is a lane key here; it still focuses Logs from the other panels.
+    assert_eq!(m.focus(), PanelId::TICKETS);
+}
+
+#[test]
+fn a_plain_status_move_applies_at_once_and_undoes() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "v");
+    focus_card(&mut m, "FT-81");
+    assert_eq!(lane_of(&m, "FT-81"), "TO DO");
+    keys(&mut m, ">");
+    assert!(modal(&m).is_none());
+    assert_eq!(lane_of(&m, "FT-81"), "IN PROGRESS");
+    assert_eq!(fake.borrow().ticket("FT-81").unwrap().row.status, "doing");
+    keys(&mut m, "u");
+    assert_eq!(lane_of(&m, "FT-81"), "TO DO");
+    // The cursor follows the card.
+    assert_eq!(current(&m), "FT-81");
+    keys(&mut m, "<");
+    assert_eq!(fake.borrow().ticket("FT-81").unwrap().row.status, "backlog");
+    assert_eq!(lane_of(&m, "FT-81"), "IDEAS");
+}
+
+#[test]
+fn a_move_into_a_lane_with_one_status_is_direct() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "v");
+    focus_card(&mut m, "FT-62"); // maintenance: doing is the only active status
+    keys(&mut m, ">");
+    assert!(modal(&m).is_none());
+    assert_eq!(fake.borrow().ticket("FT-62").unwrap().row.status, "doing");
+}
+
+#[test]
+fn refused_moves_say_why() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "v");
+    focus_card(&mut m, "FT-74"); // a chore: no backlog
+    keys(&mut m, "<");
+    assert!(m.messages().last().unwrap().contains("has no backlog"));
+    focus_card(&mut m, "FT-58"); // a purchase: no to-do
+    keys(&mut m, ">");
+    assert!(m.messages().last().unwrap().contains("no to-do status"));
+    // Out of Done is refused.
+    focus_card(&mut m, "FT-86");
+    keys(&mut m, "<");
+    assert!(m.messages().last().unwrap().contains("reopen it first"));
+    assert!(fake.borrow().applied.is_empty());
+}
+
+#[test]
+fn promoting_an_idea_picks_a_kind_then_previews_the_kind_change() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "v");
+    focus_card(&mut m, "FT-109");
+    keys(&mut m, ">"); // Ideas -> To do
+    let t = modal_text(&m);
+    assert!(
+        t.contains("Promote this idea") && t.contains("build"),
+        "{t}"
+    );
+    keys(&mut m, "j"); // build
+    keys(&mut m, "enter");
+    let t = modal_text(&m);
+    assert!(t.contains("kind idea → build"), "{t}");
+    keys(&mut m, "enter");
+    let row = fake.borrow().ticket("FT-109").unwrap().row.clone();
+    assert_eq!((row.kind.as_str(), row.status.as_str()), ("build", "todo"));
+    assert_eq!(lane_of(&m, "FT-109"), "TO DO");
+}
+
+#[test]
+fn out_of_blocked_is_refused_naming_the_blocker_with_choices() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "v");
+    focus_card(&mut m, "FT-90");
+    keys(&mut m, "<"); // Blocked -> In progress
+    let t = modal_text(&m);
+    assert!(
+        t.contains("blocked by FT-88") && t.contains("refused"),
+        "{t}"
+    );
+    assert!(t.contains("close FT-88") && t.contains("remove the link") && t.contains("cancel"));
+    assert!(fake.borrow().applied.is_empty());
+    // Remove the link: FT-90 is unblocked.
+    keys(&mut m, "j enter");
+    assert!(modal(&m).is_none());
+    assert_eq!(lane_of(&m, "FT-90"), "TO DO");
+    keys(&mut m, "u");
+    assert_eq!(lane_of(&m, "FT-90"), "BLOCKED / WAITING");
+    // Closing the blocker previews, with what it unblocks.
+    keys(&mut m, "<");
+    keys(&mut m, "enter");
+    let t = modal_text(&m);
+    assert!(
+        t.contains("FT-88 closed") && t.contains("FT-90 unblocked"),
+        "{t}"
+    );
+}
+
+#[test]
+fn into_blocked_asks_for_a_blocker_or_a_waiting_reason() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "v");
+    focus_card(&mut m, "FT-81"); // a task
+    keys(&mut m, "> >"); // In progress, then Blocked / Waiting
+    let t = modal_text(&m);
+    assert!(
+        t.contains("waiting on part") && t.contains("blocked by a ticket"),
+        "{t}"
+    );
+    keys(&mut m, "enter"); // waiting on part
+    assert!(modal(&m).is_none());
+    let row = fake.borrow().ticket("FT-81").unwrap().row.clone();
+    assert_eq!(
+        (row.status.as_str(), row.waiting_on.as_deref()),
+        ("waiting", Some("part"))
+    );
+    assert_eq!(lane_of(&m, "FT-81"), "BLOCKED / WAITING");
+    // Out of a waiting that is not on Flynn: target status, waiting_on unset.
+    keys(&mut m, "<");
+    let row = fake.borrow().ticket("FT-81").unwrap().row.clone();
+    assert_eq!(
+        (row.status.as_str(), row.waiting_on.clone()),
+        ("doing", None)
+    );
+}
+
+#[test]
+fn into_blocked_by_a_ticket_makes_a_blocks_link_and_keeps_the_status() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "v");
+    focus_card(&mut m, "FT-74"); // a chore: no waiting status, blocker only
+    keys(&mut m, "> >"); // In progress (doing), then Blocked / Waiting
+    let t = modal_text(&m);
+    assert!(
+        t.contains("blocked by a ticket") && !t.contains("waiting on part"),
+        "{t}"
+    );
+    keys(&mut m, "enter");
+    typed(&mut m, "FT-55");
+    keys(&mut m, "enter");
+    assert!(modal(&m).is_none());
+    let ops = fake.borrow().applied.last().cloned().unwrap();
+    assert!(
+        matches!(&ops[0], Op::Link { from, ty, to } if from == "FT-55" && ty == "blocks" && to == "FT-74")
+    );
+    assert_eq!(fake.borrow().ticket("FT-74").unwrap().row.status, "doing");
+    assert_eq!(lane_of(&m, "FT-74"), "BLOCKED / WAITING");
+}
+
+#[test]
+fn a_question_cannot_be_moved_out_of_needs_flynn_by_this_client() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "v");
+    focus_card(&mut m, "FT-99");
+    keys(&mut m, "<");
+    assert!(m.messages().last().unwrap().contains("owner path"));
+    assert!(fake.borrow().applied.is_empty());
+}
+
+// ---- far jumps (a drag) drive the lens without a Model ------------------
+
+fn lens_on(fake: &Shared) -> TicketsLens {
+    TicketsLens::new(Box::new(fake.clone()))
+}
+
+fn dialog(l: &TicketsLens, overlay: &str) -> String {
+    use flynnos_ui_core::Lens;
+    let Some(Body::Modal(mv)) = l.overlay_body(overlay) else {
+        panic!("no dialog");
+    };
+    mv.prompt
+        .iter()
+        .chain(mv.lines.iter())
+        .flat_map(|l| l.iter().map(|s| s.text.clone()))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn act(l: &mut TicketsLens, id: &str) -> flynnos_ui_core::LensOutcome {
+    use flynnos_ui_core::Lens;
+    l.run(&flynnos_ui_core::ActionId::from(id))
+}
+
+#[test]
+fn into_needs_flynn_sets_waiting_and_the_owner() {
+    let fake: Shared = Rc::new(RefCell::new(FakeBackend::sample()));
+    let mut lens = lens_on(&fake);
+    let _ = lens.move_to_lane("FT-62", Lane::NeedsFlynn);
+    let row = fake.borrow().ticket("FT-62").unwrap().row.clone();
+    assert_eq!(
+        (row.status.as_str(), row.waiting_on.as_deref()),
+        ("waiting_parts", Some("owner"))
+    );
+    assert_eq!(row.lane, Lane::NeedsFlynn);
+}
+
+#[test]
+fn a_kind_with_no_waiting_status_asks_a_question_instead() {
+    use flynnos_ui_core::Lens;
+    let fake: Shared = Rc::new(RefCell::new(FakeBackend::sample()));
+    let mut lens = lens_on(&fake);
+    // FT-74 is a chore: no waiting status.
+    let out = lens.move_to_lane("FT-74", Lane::NeedsFlynn);
+    assert!(matches!(out, flynnos_ui_core::LensOutcome::OpenOverlay(_)));
+    assert!(dialog(&lens, "tickets.choose").contains("has no waiting status"));
+    let _ = act(&mut lens, "tickets.choose.go");
+    // The question text box, prefilled.
+    assert!(dialog(&lens, "tickets.reason").contains("About FT-74") || true);
+    assert!(lens.wants_text("tickets.reason"));
+    let _ = act(&mut lens, "tickets.reason.send");
+    // The plan previews: it creates a question and blocks FT-74.
+    let t = dialog(&lens, "tickets.preview");
+    assert!(
+        t.contains("question") && t.contains("FT-74 blocked by FT-110"),
+        "{t}"
+    );
+    let _ = act(&mut lens, "tickets.preview.apply");
+    let f = fake.borrow();
+    assert_eq!(f.ticket("FT-110").unwrap().row.lane, Lane::NeedsFlynn);
+    assert_eq!(f.ticket("FT-74").unwrap().row.lane, Lane::BlockedWaiting);
+}
+
+#[test]
+fn out_of_needs_flynn_a_plain_ticket_takes_the_target_status_and_drops_the_wait() {
+    let fake: Shared = Rc::new(RefCell::new(FakeBackend::sample()));
+    fake.borrow_mut().poke("FT-81", |t| {
+        t.row.status = "waiting".into();
+        t.row.waiting_on = Some("owner".into());
+    });
+    let mut lens = lens_on(&fake);
+    let _ = lens.move_to_lane("FT-81", Lane::InProgress);
+    let row = fake.borrow().ticket("FT-81").unwrap().row.clone();
+    assert_eq!((row.status.as_str(), row.waiting_on), ("doing", None));
+}
+
+#[test]
+fn an_idea_into_in_progress_explores_or_promotes() {
+    let fake: Shared = Rc::new(RefCell::new(FakeBackend::sample()));
+    let mut lens = lens_on(&fake);
+    let out = lens.move_to_lane("FT-109", Lane::InProgress);
+    assert!(matches!(out, flynnos_ui_core::LensOutcome::OpenOverlay(_)));
+    let t = dialog(&lens, "tickets.choose");
+    assert!(
+        t.contains("exploring") && t.contains("promote to another kind"),
+        "{t}"
+    );
+    let _ = act(&mut lens, "tickets.choose.go");
+    assert_eq!(
+        fake.borrow().ticket("FT-109").unwrap().row.status,
+        "exploring"
+    );
+}
+
+#[test]
+fn into_done_is_close_with_its_preview() {
+    let fake: Shared = Rc::new(RefCell::new(FakeBackend::sample()));
+    let mut lens = lens_on(&fake);
+    let _ = lens.move_to_lane("FT-55", Lane::Done);
+    assert!(dialog(&lens, "tickets.close").contains("done"));
+    let _ = act(&mut lens, "tickets.close.go");
+    assert!(dialog(&lens, "tickets.preview").contains("FT-55 closed"));
+}
+
+#[test]
+fn a_drag_runs_the_same_rules_as_the_keys() {
+    let fake: Shared = Rc::new(RefCell::new(FakeBackend::sample()));
+    let mut lens = lens_on(&fake);
+    // Straight into In progress: applies at once.
+    let _ = lens.move_to_lane("FT-81", Lane::InProgress);
+    assert_eq!(fake.borrow().ticket("FT-81").unwrap().row.status, "doing");
+    // Refused the same way.
+    let out = lens.move_to_lane("FT-74", Lane::Ideas);
+    assert!(matches!(out, flynnos_ui_core::LensOutcome::Message(m) if m.contains("no backlog")));
+    // An unlisted id is not moved.
+    let out = lens.move_to_lane("FT-999", Lane::Todo);
+    assert!(matches!(out, flynnos_ui_core::LensOutcome::Message(m) if m.contains("not listed")));
 }

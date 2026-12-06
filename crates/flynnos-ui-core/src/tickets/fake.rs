@@ -249,6 +249,24 @@ impl FakeBackend {
                 priority: "none",
             },
             Seed {
+                id: "FT-84",
+                kind: "chore",
+                subject: "Backup restore test",
+                status: "done",
+                category: "flynnos",
+                due: None,
+                priority: "none",
+            },
+            Seed {
+                id: "FT-79",
+                kind: "chore",
+                subject: "Chicken coop door",
+                status: "done",
+                category: "home.yard",
+                due: None,
+                priority: "none",
+            },
+            Seed {
                 id: "FT-80",
                 kind: "task",
                 subject: "Old gate motor repair",
@@ -323,10 +341,23 @@ impl FakeBackend {
         b.tickets.get_mut("FT-97").unwrap().row.waiting_on = Some("owner".into());
         b.tickets.get_mut("FT-77").unwrap().row.waiting_on = Some("delivery".into());
         b.tickets.get_mut("FT-80").unwrap().row.resolution = Some("obsolete".into());
-        b.tickets.get_mut("FT-86").unwrap().row.resolution = Some("done".into());
+        for (id, at) in [
+            ("FT-86", NOW),
+            ("FT-84", "2026-12-04T09:00"),
+            ("FT-79", "2026-12-02T10:00"),
+        ] {
+            let t = b.tickets.get_mut(id).unwrap();
+            t.row.resolution = Some("done".into());
+            t.row.updated = at.into();
+        }
+        b.tickets.get_mut("FT-80").unwrap().row.updated = "2026-12-03T10:00".into();
         b.fields_mut("FT-77")
             .insert("vendor".into(), Value::Text("Radio Shack".into()));
         b.fields_mut("FT-58").insert("qty".into(), Value::Int(1));
+        for (id, asset) in [("FT-103", "AS-3"), ("FT-91", "AS-8"), ("FT-62", "AS-12")] {
+            b.fields_mut(id)
+                .insert("about".into(), Value::Text(asset.into()));
+        }
         b.link("FT-88", "blocks", "FT-90", "battery bank capacity test");
         b.link("FT-88", "about", "AS-12", "charge controller · garage");
         b.link("FT-88", "in_project", "PJ-2", "solar upgrade");
@@ -715,6 +746,18 @@ impl FakeBackend {
                             .push(format!("ends {}'s claim on {id}", h.agent));
                         t.holder = None;
                     }
+                    if cur.row.kind == "epic" {
+                        let open: Vec<&str> = links
+                            .iter()
+                            .filter(|l| l.ty == "parent" && l.from == *id)
+                            .filter(|l| scratch.get(&l.to).is_some_and(|x| Self::open(x.row.group)))
+                            .map(|l| l.to.as_str())
+                            .collect();
+                        if !open.is_empty() {
+                            plan.knock_ons
+                                .push(format!("open children: {}", open.join(", ")));
+                        }
+                    }
                     for l in links.iter().filter(|l| l.ty == "blocks" && l.from == *id) {
                         let others = links
                             .iter()
@@ -818,6 +861,62 @@ impl FakeBackend {
                         .push(format!("unlink {} {} {}", rec.from, rec.ty, rec.to));
                     applied.links_removed.push(rec);
                 }
+                Op::Ask {
+                    on,
+                    subject,
+                    choices,
+                    recommendation,
+                } => {
+                    let target = scratch
+                        .get(on)
+                        .ok_or_else(|| BackendError::new("not_found", format!("{on} not found")))?
+                        .clone();
+                    let id = format!("FT-{next_ft}");
+                    next_ft += 1;
+                    let info = kind_info("question").expect("question");
+                    let mut q = blank(&id, "question", "asked", Group::Waiting);
+                    q.row.subject = subject.clone();
+                    q.row.waiting_on = Some("owner".into());
+                    q.row.category = target.row.category.clone();
+                    if !choices.is_empty() {
+                        q.fields
+                            .insert("choices".into(), Value::List(choices.clone()));
+                    }
+                    if let Some(r) = recommendation {
+                        q.fields
+                            .insert("recommendation".into(), Value::Text(r.clone()));
+                    }
+                    let _ = info;
+                    plan.rows.push(format!("create {id} question: {subject}"));
+                    plan.knock_ons.push(format!("{on} blocked by {id}"));
+                    let mut t = target.clone();
+                    let tinfo = kind_info(&t.row.kind).expect("kind");
+                    if let Some(w) = tinfo.first_in(Group::Waiting) {
+                        plan.knock_ons
+                            .push(format!("{on} {} → {w} (waiting on owner)", t.row.status));
+                        t.row.status = w.into();
+                        t.row.waiting_on = Some("owner".into());
+                        bump(&mut t);
+                        changed(&mut applied, on, &target, &t);
+                        scratch.insert(on.clone(), t);
+                    }
+                    let rec = LinkRec {
+                        id: format!("LK-{next_lk}"),
+                        from: id.clone(),
+                        ty: "blocks".into(),
+                        to: on.clone(),
+                        label: String::new(),
+                    };
+                    next_lk += 1;
+                    links.push(rec.clone());
+                    applied.links_added.push(rec);
+                    applied.changes.push(Change {
+                        id: id.clone(),
+                        before: None,
+                        after: Some(q.clone()),
+                    });
+                    scratch.insert(id, q);
+                }
                 Op::Undo { receipt } => return self.build_undo(receipt),
             }
         }
@@ -873,6 +972,9 @@ impl FakeBackend {
         for l in &rc.links_added {
             plan.rows
                 .push(format!("unlink {} {} {}", l.from, l.ty, l.to));
+        }
+        for l in &rc.links_removed {
+            plan.rows.push(format!("link {} {} {}", l.from, l.ty, l.to));
         }
         if plan.rows.is_empty() {
             return Err(BackendError::new("not_supported", "nothing to undo"));

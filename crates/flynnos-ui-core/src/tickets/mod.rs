@@ -13,6 +13,7 @@
 pub mod backend;
 pub mod data;
 pub mod fake;
+mod lanes;
 mod lens;
 mod state;
 pub mod vm;

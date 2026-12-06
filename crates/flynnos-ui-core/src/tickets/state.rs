@@ -21,6 +21,8 @@ pub(super) const OV_PREVIEW: &str = "tickets.preview";
 pub(super) const OV_NEW: &str = "tickets.new";
 pub(super) const OV_PICK: &str = "tickets.pick";
 pub(super) const OV_CLOSE: &str = "tickets.close";
+pub(super) const OV_CHOOSE: &str = "tickets.choose";
+pub(super) const OV_REASON: &str = "tickets.reason";
 
 /// How often the list reloads on its own.
 const POLL_MS: u64 = 5000;
@@ -46,6 +48,7 @@ pub const FILTER_FIELDS: &[&str] = &[
     "urgency",
     "waiting_on",
     "resolution",
+    "updated",
     "body",
 ];
 
@@ -118,9 +121,19 @@ pub(super) struct NewState {
 }
 
 pub(super) enum PickFor {
-    Link { id: String },
-    Field { edit: Box<FieldEdit> },
-    New { state: Box<NewState> },
+    Link {
+        id: String,
+    },
+    /// Pick the ticket that blocks `id` (a lane move into Blocked).
+    Blocker {
+        id: String,
+    },
+    Field {
+        edit: Box<FieldEdit>,
+    },
+    New {
+        state: Box<NewState>,
+    },
 }
 
 pub(super) struct PickState {
@@ -164,6 +177,8 @@ pub(super) enum Modal {
     New(Box<NewState>),
     Pick(Box<PickState>),
     Close(CloseState),
+    Choose(Box<super::lanes::ChooseState>),
+    Reason(Box<super::lanes::ReasonState>),
 }
 
 /// What the view last did, for its status line.
@@ -189,6 +204,19 @@ pub struct State {
     pub(super) receipt: Option<String>,
     pub(super) categories: Vec<String>,
     pub(super) polled_at: u64,
+    pub(super) mode: ViewMode,
+    /// Lanes: the focused lane (index in `Lane::ALL`) and card in it.
+    pub(super) lane: usize,
+    pub(super) card: usize,
+    /// How far back the Done lane reaches, in days (0 = today).
+    pub(super) done_window: i64,
+}
+
+/// Which of the two views is up (`v` switches).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    List,
+    Lanes,
 }
 
 /// Parses `kind:build tag:solar due:<2026-12-10 sort:-due group:lane words`.
@@ -352,13 +380,23 @@ impl State {
             receipt: None,
             categories,
             polled_at: 0,
+            mode: ViewMode::List,
+            lane: 0,
+            card: 0,
+            done_window: 7,
         };
         s.reload(None);
         s
     }
 
     pub(super) fn current_id(&self) -> Option<&str> {
-        self.rows.get(self.selected).map(|r| r.id.as_str())
+        match self.mode {
+            ViewMode::List => self.rows.get(self.selected).map(|r| r.id.as_str()),
+            ViewMode::Lanes => self
+                .lane_rows(self.lane)
+                .get(self.card)
+                .map(|r| r.id.as_str()),
+        }
     }
 
     /// Reloads the list (and the open ticket), keeping the selection on
@@ -367,7 +405,11 @@ impl State {
         let want = keep
             .map(String::from)
             .or_else(|| self.current_id().map(String::from));
-        match self.backend.find(&self.query) {
+        let found = match self.mode {
+            ViewMode::List => self.backend.find(&self.query),
+            ViewMode::Lanes => self.find_lanes(),
+        };
+        match found {
             Ok(rows) => {
                 self.rows = rows;
                 self.today = self.backend.today();
@@ -377,9 +419,14 @@ impl State {
                 return;
             }
         }
-        self.selected = want
-            .and_then(|id| self.rows.iter().position(|r| r.id == id))
-            .unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
+        match self.mode {
+            ViewMode::List => {
+                self.selected = want
+                    .and_then(|id| self.rows.iter().position(|r| r.id == id))
+                    .unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
+            }
+            ViewMode::Lanes => self.place_card(want.as_deref()),
+        }
         self.load_detail();
     }
 
@@ -408,6 +455,9 @@ impl State {
     // ---- movement and filters --------------------------------------------
 
     pub(super) fn move_sel(&mut self, delta: i64) {
+        if self.mode == ViewMode::Lanes {
+            return self.move_card_cursor(delta);
+        }
         if self.rows.is_empty() {
             return;
         }
@@ -417,6 +467,11 @@ impl State {
     }
 
     pub(super) fn go_to(&mut self, index: usize) {
+        if self.mode == ViewMode::Lanes {
+            let n = self.lane_rows(self.lane).len();
+            self.card = index.min(n.saturating_sub(1));
+            return self.load_detail();
+        }
         if self.rows.is_empty() {
             return;
         }
@@ -1164,6 +1219,27 @@ impl State {
                         self.modal = Modal::Preview {
                             plan,
                             title: "link".into(),
+                        };
+                        seq(vec![close(), open(OV_PREVIEW)])
+                    }
+                    Committed::Failed(m) => {
+                        self.last = Last::Failed(m.clone());
+                        seq(vec![close(), msg(m)])
+                    }
+                }
+            }
+            PickFor::Blocker { id } => {
+                let op = Op::Link {
+                    from: item.id.clone(),
+                    ty: "blocks".to_string(),
+                    to: id,
+                };
+                match self.commit(vec![op], "blocked") {
+                    Committed::Applied => seq(vec![close(), msg(self.status_text())]),
+                    Committed::Preview(plan) => {
+                        self.modal = Modal::Preview {
+                            plan,
+                            title: "blocked".into(),
                         };
                         seq(vec![close(), open(OV_PREVIEW)])
                     }

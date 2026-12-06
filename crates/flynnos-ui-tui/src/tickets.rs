@@ -1,11 +1,15 @@
 //! Draws the tickets view (list + full ticket) and its dialogs.
 
-use flynnos_ui_core::tickets::vm::{DetailVm, ModalVm, TicketsVm};
+use flynnos_ui_core::tickets::vm::{DetailVm, LanesVm, ModalVm, TicketsVm};
 use flynnos_ui_core::{Role, Span, Theme};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
+use ratatui_core::style::Style;
+use ratatui_core::widgets::Widget;
+use ratatui_widgets::block::Block;
+use ratatui_widgets::borders::{BorderType, Borders};
 
-use super::{centered, fill, popup, put, text_width};
+use super::{centered, color, fill, popup, put, text_width};
 
 /// Below this width the list and the ticket are shown one at a time.
 const SPLIT_MIN: u16 = 84;
@@ -30,6 +34,37 @@ fn clip(s: &str, w: usize) -> String {
 /// Draws the tickets view into `area` (a panel's body).
 pub fn render_tickets(vm: &TicketsVm, area: Rect, theme: &Theme, buf: &mut Buffer) {
     if area.width < 20 || area.height < 4 {
+        return;
+    }
+    // The two views as tabs, on the quiet row above the body.
+    if area.y > 0 {
+        let mut spans = Vec::new();
+        for (name, on) in &vm.tabs {
+            spans.push(Span::new(
+                format!(" {name} "),
+                if *on { Role::Accent } else { Role::TextDim },
+            ));
+        }
+        spans.push(dim(" v switch"));
+        let w = text_width(&spans);
+        put(
+            buf,
+            area.right().saturating_sub(w),
+            area.y - 1,
+            area.right(),
+            &spans,
+            theme,
+            Role::Pane,
+        );
+    }
+    if let Some(lanes) = &vm.lanes {
+        if vm.detail_open
+            && let Some(d) = &vm.detail
+        {
+            render_detail(d, area, theme, buf);
+        } else {
+            render_lanes(vm, lanes, area, theme, buf);
+        }
         return;
     }
     if area.width >= SPLIT_MIN {
@@ -68,6 +103,202 @@ pub fn render_tickets(vm: &TicketsVm, area: Rect, theme: &Theme, buf: &mut Buffe
         render_detail(d, area, theme, buf);
     } else {
         render_list(vm, area, theme, buf);
+    }
+}
+
+fn render_lanes(vm: &TicketsVm, lanes: &LanesVm, a: Rect, theme: &Theme, buf: &mut Buffer) {
+    put(
+        buf,
+        a.x,
+        a.y,
+        a.right(),
+        &[
+            Span::new("/ ", Role::Accent),
+            Span::new(clip(&vm.filter, usize::from(a.width) / 2), Role::TextSoft),
+            dim(format!(
+                "   lanes come from status groups · {}",
+                lanes.scope
+            )),
+        ],
+        theme,
+        Role::Pane,
+    );
+    let top = a.y + 2;
+    let h = a.bottom().saturating_sub(top + 2);
+    let n = lanes.lanes.len() as u16;
+    let gap = 1u16;
+    let w = (a.width.saturating_sub(gap * (n - 1)) / n).max(8);
+    for (i, lane) in lanes.lanes.iter().enumerate() {
+        let x = a.x + i as u16 * (w + gap);
+        if x + w > a.right() {
+            break;
+        }
+        let r = Rect::new(x, top, w, h);
+        let (border, role) = if lane.alert {
+            (BorderType::Thick, Role::Warn)
+        } else if lane.focused {
+            (BorderType::Thick, Role::LineFocus)
+        } else {
+            (BorderType::Plain, Role::Line)
+        };
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(border)
+            .border_style(
+                Style::default()
+                    .fg(color(theme, role))
+                    .bg(color(theme, Role::Pane)),
+            )
+            .render(r, buf);
+        let inner = Rect::new(
+            r.x + 1,
+            r.y + 1,
+            r.width.saturating_sub(2),
+            r.height.saturating_sub(2),
+        );
+        if inner.width < 6 || inner.height < 3 {
+            continue;
+        }
+        let title_role = if lane.alert {
+            Role::Warn
+        } else if lane.focused {
+            Role::Accent
+        } else {
+            Role::Text
+        };
+        let count = lane.count.to_string();
+        put(
+            buf,
+            inner.x,
+            inner.y,
+            inner.right(),
+            &[
+                lane.glyph.clone(),
+                Span::bold(
+                    format!(
+                        " {}",
+                        clip(
+                            &lane.title,
+                            usize::from(inner.width).saturating_sub(count.len() + 3)
+                        )
+                    ),
+                    title_role,
+                ),
+            ],
+            theme,
+            Role::Pane,
+        );
+        put(
+            buf,
+            inner.right() - count.len() as u16,
+            inner.y,
+            inner.right(),
+            &[dim(count)],
+            theme,
+            Role::Pane,
+        );
+        // Cards: id and note, subject (up to two lines), foot, a gap.
+        let mut y = inner.y + 2;
+        let card_h = 5u16;
+        // Keep the current card in view.
+        let cur = lane.cards.iter().position(|c| c.current).unwrap_or(0);
+        let fit = usize::from(inner.height.saturating_sub(2) / card_h).max(1);
+        let first = cur.saturating_sub(fit - 1);
+        for c in lane.cards.iter().skip(first) {
+            if y + card_h > inner.bottom() + 1 {
+                break;
+            }
+            let (idr, txt) = if c.dim {
+                (Role::TextMuted, Role::TextMuted)
+            } else {
+                (Role::TextDim, Role::Text)
+            };
+            let mark = if c.current { "▌" } else { " " };
+            let note_w = c.note.text.chars().count() as u16;
+            put(
+                buf,
+                inner.x,
+                y,
+                inner.right(),
+                &[
+                    Span::new(mark, Role::Accent),
+                    Span::new(c.id.clone(), if c.current { Role::Accent } else { idr }),
+                ],
+                theme,
+                Role::Pane,
+            );
+            let nx = inner.right().saturating_sub(note_w).max(inner.x + 9);
+            put(
+                buf,
+                nx,
+                y,
+                inner.right(),
+                &[Span::new(
+                    clip(&c.note.text, usize::from(inner.right() - nx)),
+                    c.note.role,
+                )],
+                theme,
+                Role::Pane,
+            );
+            for (k, l) in wrap(&c.subject, usize::from(inner.width) - 1)
+                .into_iter()
+                .take(2)
+                .enumerate()
+            {
+                put(
+                    buf,
+                    inner.x + 1,
+                    y + 1 + k as u16,
+                    inner.right(),
+                    &[Span {
+                        text: l,
+                        role: txt,
+                        bold: c.current,
+                    }],
+                    theme,
+                    Role::Pane,
+                );
+            }
+            put(
+                buf,
+                inner.x + 1,
+                y + 3,
+                inner.right(),
+                &[Span::new(
+                    clip(&c.foot, usize::from(inner.width) - 1),
+                    Role::TextMuted,
+                )],
+                theme,
+                Role::Pane,
+            );
+            y += card_h;
+        }
+    }
+    put(
+        buf,
+        a.x,
+        a.bottom() - 1,
+        a.right(),
+        &[Span::new(
+            clip(
+                "h/l lane · j/k card · < > move card · enter open · v list · W done window",
+                usize::from(a.width),
+            ),
+            Role::TextMuted,
+        )],
+        theme,
+        Role::Pane,
+    );
+    if let Some(st) = &vm.status {
+        put(
+            buf,
+            a.x,
+            a.bottom() - 2,
+            a.right(),
+            &[Span::new(clip(&st.text, usize::from(a.width)), st.role)],
+            theme,
+            Role::Pane,
+        );
     }
 }
 

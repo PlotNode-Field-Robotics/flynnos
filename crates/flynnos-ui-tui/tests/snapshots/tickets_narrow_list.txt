@@ -2,7 +2,7 @@
 
  ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
  ┃ TICKETS                                                                [t] ┃
- ┃                                                                            ┃
+ ┃                                                      LIST  LANES  v switch ┃
  ┃ / filter: open · sort: -urgency                                         14 ┃
  ┃ [state: open ×] [sort ▾ -urgency] [group ▾ none]                           ┃
  ┃                                                                            ┃

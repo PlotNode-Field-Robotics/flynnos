@@ -3,7 +3,8 @@
 
 use super::backend::TicketsBackend;
 use super::state::{
-    Modal, OV_CLOSE, OV_COMMENT, OV_EDIT, OV_FIELDS, OV_FILTER, OV_NEW, OV_PICK, OV_PREVIEW, State,
+    Modal, OV_CHOOSE, OV_CLOSE, OV_COMMENT, OV_EDIT, OV_FIELDS, OV_FILTER, OV_NEW, OV_PICK,
+    OV_PREVIEW, OV_REASON, State,
 };
 use crate::actions::{Action, ActionId, RegistryError, Scope};
 use crate::keys::KeyPress;
@@ -39,6 +40,17 @@ fn gem(a: Action) -> Action {
     a.gem(&g)
 }
 
+impl TicketsLens {
+    /// A card dropped on a lane (a drag): the same rules as `<` and `>`.
+    pub fn move_to_lane(&mut self, id: &str, lane: super::data::Lane) -> LensOutcome {
+        self.s.reload(Some(id));
+        if self.s.current_id() != Some(id) {
+            return LensOutcome::Message(format!("{id} is not listed"));
+        }
+        self.s.move_to(lane)
+    }
+}
+
 impl Lens for TicketsLens {
     fn id(&self) -> &'static str {
         "tickets"
@@ -69,6 +81,20 @@ impl Lens for TicketsLens {
             panel("tickets.state", "Show open, closed or any").key("S"),
             panel("tickets.kind", "Filter by the next kind").key("F"),
             panel("tickets.filter.clear", "Clear every filter").key("C"),
+            panel("tickets.view", "Switch between the list and the lanes")
+                .key("v")
+                .footer("lanes / list"),
+            panel("tickets.lane.prev", "Focus the lane to the left")
+                .key("h")
+                .key("left"),
+            panel("tickets.lane.next", "Focus the lane to the right")
+                .override_key("l")
+                .key("right"),
+            panel("tickets.move.prev", "Move the card one lane left")
+                .key("<")
+                .footer("move card"),
+            panel("tickets.move.next", "Move the card one lane right").key(">"),
+            panel("tickets.window", "Done lane window: today, 7 days, 30 days").key("W"),
             panel("tickets.new", "New ticket (kind first)")
                 .key("n")
                 .footer("new"),
@@ -138,6 +164,14 @@ impl Lens for TicketsLens {
             overlay("tickets.close.prev", "Previous resolution", OV_CLOSE)
                 .key("k")
                 .key("up"),
+            overlay("tickets.choose.next", "Next choice", OV_CHOOSE)
+                .key("j")
+                .key("down"),
+            overlay("tickets.choose.prev", "Previous choice", OV_CHOOSE)
+                .key("k")
+                .key("up"),
+            overlay("tickets.choose.go", "Choose this", OV_CHOOSE).key("enter"),
+            overlay("tickets.reason.send", "Send", OV_REASON).key("enter"),
             overlay("tickets.close.go", "Close with this resolution", OV_CLOSE).key("enter"),
         ];
         for mut a in acts {
@@ -184,6 +218,7 @@ impl Lens for TicketsLens {
             ),
             OV_EDIT => self.s.edit_wants_text(),
             OV_NEW => self.s.new_wants_text(),
+            OV_REASON => self.s.reason_wants_text(),
             _ => false,
         }
     }
@@ -206,6 +241,7 @@ impl Lens for TicketsLens {
             (Modal::Edit(_), OV_EDIT) => self.s.edit_text_key(key),
             (Modal::New(_), OV_NEW) => self.s.new_text_key(key),
             (Modal::Pick(_), OV_PICK) => self.s.pick_text_key(key),
+            (Modal::Reason(_), OV_REASON) => self.s.reason_text_key(key),
             _ => None,
         }
     }
@@ -225,6 +261,16 @@ impl Lens for TicketsLens {
             "tickets.state" => s.cycle_state(),
             "tickets.kind" => s.cycle_kind(),
             "tickets.filter.clear" => s.clear_filters(),
+            "tickets.view" => s.toggle_view(),
+            "tickets.lane.prev" => s.lane_step(-1),
+            "tickets.lane.next" => s.lane_step(1),
+            "tickets.move.prev" => return s.move_step(-1),
+            "tickets.move.next" => return s.move_step(1),
+            "tickets.window" => s.cycle_window(),
+            "tickets.choose.next" => s.choose_move(1),
+            "tickets.choose.prev" => s.choose_move(-1),
+            "tickets.choose.go" => return s.choose_go(),
+            "tickets.reason.send" => return s.reason_send(),
             "tickets.new" => return s.open_new(),
             "tickets.edit" => return s.open_fields(),
             "tickets.comment" => return s.open_comment(),

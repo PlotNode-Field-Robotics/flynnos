@@ -2,7 +2,7 @@
 
  ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
  ┃ TICKETS                                                                [t] ┃
- ┃                                                                            ┃
+ ┃                                                      LIST  LANES  v switch ┃
  ┃  FT-103  maintenance · vehicles · v1                                       ┃
  ┃  Kia oil change                                                            ┃
  ┃  e edit · c comment · a attach · L link · D close · R release claim        ┃

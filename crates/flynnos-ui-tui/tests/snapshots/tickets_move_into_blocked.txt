@@ -1,0 +1,44 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                                                                    Flynn
+
+ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
+ ┃ TICKETS                                                                                                                                                                              [t] ┃
+ ┃                                                                                                                                                                    LIST  LANES  v switch ┃
+ ┃ / filter: open + done in 7d · sort: -urgency   lanes come from status groups · open + done in 7d                                                                                         ┃
+ ┃                                                                                                                                                                                          ┃
+ ┃ ┌───────────────────────────┐ ┌───────────────────────────┐ ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━┓ ┌───────────────────────────┐ ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━┓ ┌───────────────────────────┐      ┃
+ ┃ │✦ IDEAS                   2│ │· TO DO                   5│ ┃◆ IN PROGRESS             3┃ │■ BLOCKED / WAITING       2│ ┃? NEEDS FLYNN             2┃ │✓ DONE                    4│      ┃
+ ┃ │                           │ │                           │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ │ FT-58               wanted│ │ FT-55               dec 14│ ┃▌FT-103               doing┃ │ FT-77    waiting: delivery│ ┃ FT-97        choose 1 of 3┃ │ FT-86                today│      ┃
+ ┃ │ Buy freezer thermometer   │ │ Truck registration        │ ┃ Kia oil change            ┃ │ LoRa antenna (ordered)    │ ┃ Approve: freezer import   ┃ │ Fridge filter             │      ┃
+ ┃ │                           │ │                           │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ │ purchase · wanted         │ │ vehicles                  │ ┃ vehicles                  ┃ │ purchase · ordered        │ ┃ question · asked          ┃ │ home.kitchen              │      ┃
+ ┃ │                           │ │                           │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ │ FT-109    sparked by FT-91│ │ FT-62                  thu│ ┃ FT-88             ◐ claude┃ │ FT-90             by FT-88│ ┃ FT-99   Claude recommends…┃ │ FT-84            yesterday│      ┃
+ ┃ │ Idea: rain gauge on the   │ │ Water filter swap         │ ┃ Solar charger firmware 1.4┃ │ Battery bank capacity test│ ┃ Which LoRa antenna?       ┃ │ Backup restore test       │      ┃
+ ┃ │ mesh                      │ │                       ┏━ BLOCKED / WAITING ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                  ┃ │                           │      ┃
+ ┃ │ flynnos.outlands          │ │ home.water            ┃ Blocked by which ticket, or waiting on what?                             ┃ · asked          ┃ │ flynnos                   │      ┃
+ ┃ │                           │ │                       ┃ ▌ waiting on part                                                        ┃                  ┃ │                           │      ┃
+ ┃ │                           │ │ FT-74                 ┃   waiting on weather                                                     ┃                  ┃ │ FT-80             canceled│      ┃
+ ┃ │                           │ │ Replace Ring cam batte┃   waiting on agent:claude                                                ┃                  ┃ │ Old gate motor repair     │      ┃
+ ┃ │                           │ │                       ┃   waiting on something else…                                             ┃                  ┃ │                           │      ┃
+ ┃ │                           │ │ home.security         ┃   blocked by a ticket…                                                   ┃                  ┃ │ canceled · obsolete       │      ┃
+ ┃ │                           │ │                       ┃                                                                          ┃                  ┃ │                           │      ┃
+ ┃ │                           │ │ FT-91                t┃ j/k move · enter choose · esc cancel                                     ┃                  ┃ │ FT-79               3d ago│      ┃
+ ┃ │                           │ │ Generator run test    ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                  ┃ │ Chicken coop door         │      ┃
+ ┃ │                           │ │                           │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ │                           │ │ home.power                │ ┃                           ┃ │                           │ ┃                           ┃ │ home.yard                 │      ┃
+ ┃ │                           │ │                           │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ │                           │ │ FT-81                 todo│ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ │                           │ │ Gate opener replacement   │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ │                           │ │                           │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ │                           │ │ home.security             │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ │                           │ │                           │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ │                           │ │                           │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ │                           │ │                           │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ │                           │ │                           │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
+ ┃ └───────────────────────────┘ └───────────────────────────┘ ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━┛ └───────────────────────────┘ ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━┛ └───────────────────────────┘      ┃
+ ┃ FT-103 status: todo → doing · rc-1 · u undo                                                                                                                                              ┃
+ ┃ h/l lane · j/k card · < > move card · enter open · v list · W done window                                                                                                                ┃
+ ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
+
+ NORMAL  main › tickets › tickets.choose   enter ok   / filter   s sort   v lanes / list   < move card   n new   e edit   ⌘K command   f hints   ⌘` terminal   t tickets       ? keys    14pt

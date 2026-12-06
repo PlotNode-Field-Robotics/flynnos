@@ -508,6 +508,7 @@ impl Ticket {
             "due" => r.due.clone().unwrap_or_default(),
             "waiting_on" => r.waiting_on.clone().unwrap_or_default(),
             "resolution" => r.resolution.clone().unwrap_or_default(),
+            "updated" => r.updated.clone(),
             "body" => self.body.clone(),
             "origin_note" => self.origin_note.clone(),
             other => self.fields.get(other).map(Value::show).unwrap_or_default(),

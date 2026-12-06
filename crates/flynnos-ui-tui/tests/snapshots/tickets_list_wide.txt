@@ -2,7 +2,7 @@
 
  ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
  ┃ TICKETS                                                                                                                                      [t] ┃
- ┃                                                                                                                                                  ┃
+ ┃                                                                                                                            LIST  LANES  v switch ┃
  ┃ / filter: open · sort: -urgency                       14 │ FT-103  maintenance · vehicles · v1                                                   ┃
  ┃ [state: open ×] [sort ▾ -urgency] [group ▾ none]         │ Kia oil change                                                                        ┃
  ┃                                                          │ e edit · c comment · a attach · L link · D close · R release claim                    ┃
@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │                                                                                       ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets   enter open   / filter   s sort   n new   e edit   ⌘K command   f hints   ⌘` terminal   l logs   t tickets    ? keys    14pt
+ NORMAL  main › tickets   enter open   / filter   s sort   v lanes / list   < move card   n new   e edit   ⌘K command   f hints        ? keys    14pt

@@ -162,6 +162,15 @@ pub enum Op {
     Unlink {
         link: String,
     },
+    /// Asks the owner a question about a ticket: creates a `question` that
+    /// blocks `on` and sets a waiting `on` ticket to waiting on the owner
+    /// (spec section 8.2 `ask`).
+    Ask {
+        on: String,
+        subject: String,
+        choices: Vec<String>,
+        recommendation: Option<String>,
+    },
     Undo {
         receipt: String,
     },

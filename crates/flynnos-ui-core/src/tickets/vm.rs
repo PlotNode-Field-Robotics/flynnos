@@ -55,6 +55,39 @@ pub struct DetailVm {
     pub fields: Vec<FieldRowVm>,
 }
 
+/// One card in a lane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardVm {
+    pub id: String,
+    /// Top right: what matters most (late, holder, blocker, choose 1 of 3).
+    pub note: Span,
+    pub subject: String,
+    /// The line under it (category, kind and status, canceled and why).
+    pub foot: String,
+    pub current: bool,
+    pub dim: bool,
+}
+
+/// One lane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaneVm {
+    pub glyph: Span,
+    pub title: String,
+    pub count: usize,
+    pub cards: Vec<CardVm>,
+    pub focused: bool,
+    /// Needs Flynn is drawn with the warning border.
+    pub alert: bool,
+}
+
+/// The lanes view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanesVm {
+    pub lanes: Vec<LaneVm>,
+    /// What the lanes show (`open + done in 7d`).
+    pub scope: String,
+}
+
 /// The whole tickets view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TicketsVm {
@@ -70,6 +103,8 @@ pub struct TicketsVm {
     /// What the glyphs mean, plus the movement keys.
     pub legend: String,
     pub detail: Option<DetailVm>,
+    /// Set in the lanes view; the list fields above are then unused.
+    pub lanes: Option<LanesVm>,
     /// Narrow shells show the detail instead of the list when this is set.
     pub detail_open: bool,
     /// The last result (`FT-88 priority → high · u undo`) or an error.

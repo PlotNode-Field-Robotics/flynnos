@@ -2,7 +2,7 @@
 
  ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
  ┃ TICKETS                                                                                                                                      [t] ┃
- ┃                                                                                                                                                  ┃
+ ┃                                                                                                                            LIST  LANES  v switch ┃
  ┃ / filter: open · sort: -urgency                       14 │ FT-88  maintenance · home.solar · v1  ◐ held by claude · 12m                          ┃
  ┃ [state: open ×] [sort ▾ -urgency] [group ▾ none]         │ Solar charger firmware 1.4                                                            ┃
  ┃                                                          │ e edit · c comment · a attach · L link · D close · R release claim                    ┃
@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │ tags       firmware · solar                                                           ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.pick   enter choose   / filter   s sort   n new   e edit   ⌘K command   f hints   ⌘` terminal        ? keys    14pt
+ NORMAL  main › tickets › tickets.pick   enter choose   / filter   s sort   v lanes / list   < move card   n new   e edit              ? keys    14pt

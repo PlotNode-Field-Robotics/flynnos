@@ -165,3 +165,60 @@ fn status_line_after_an_edit() {
     keys(&mut m, "e j j j enter j enter");
     snapshot("tickets_after_edit", &m);
 }
+
+// ---- T-2: lanes and moves ------------------------------------------------
+
+fn lane_model(cols: u16, rows: u16) -> (Model, Shared) {
+    let (mut m, f) = model(cols, rows);
+    keys(&mut m, "v h h h h h h");
+    (m, f)
+}
+
+#[test]
+fn lanes_view() {
+    let (m, _) = lane_model(190, 44);
+    snapshot("tickets_lanes_wide", &m);
+}
+
+#[test]
+fn lanes_view_with_the_cursor_in_needs_flynn() {
+    let (mut m, _) = lane_model(190, 44);
+    keys(&mut m, "l l l l");
+    snapshot("tickets_lanes_needs_flynn", &m);
+}
+
+#[test]
+fn lanes_narrow() {
+    let (m, _) = lane_model(100, 30);
+    snapshot("tickets_lanes_narrow", &m);
+}
+
+#[test]
+fn a_move_out_of_blocked_is_refused_with_choices() {
+    let (mut m, _) = lane_model(190, 44);
+    keys(&mut m, "l l l"); // Blocked / Waiting
+    keys(&mut m, "j <");
+    snapshot("tickets_move_blocked_refused", &m);
+}
+
+#[test]
+fn a_move_into_blocked_asks_what_blocks_it() {
+    let (mut m, _) = lane_model(190, 44);
+    keys(&mut m, "l"); // To do: FT-103 is first
+    keys(&mut m, "> >");
+    snapshot("tickets_move_into_blocked", &m);
+}
+
+#[test]
+fn promoting_an_idea() {
+    let (mut m, _) = lane_model(190, 44);
+    keys(&mut m, ">");
+    snapshot("tickets_move_promote", &m);
+}
+
+#[test]
+fn the_done_window_changes_what_done_shows() {
+    let (mut m, _) = lane_model(190, 44);
+    keys(&mut m, "W W");
+    snapshot("tickets_lanes_done_today", &m);
+}

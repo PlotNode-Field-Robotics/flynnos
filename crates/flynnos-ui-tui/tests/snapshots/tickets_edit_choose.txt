@@ -2,7 +2,7 @@
 
  ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
  ┃ TICKETS                                                                                                                                      [t] ┃
- ┃                                                                                                                                                  ┃
+ ┃                                                                                                                            LIST  LANES  v switch ┃
  ┃ / filter: open · sort: -urgency                       14 │ FT-74  chore · home.security · v1                                                     ┃
  ┃ [state: open ×] [sort ▾ -urgency] [group ▾ none]         │ Replace Ring cam battery                                                              ┃
  ┃                                                          │ e edit · c comment · a attach · L link · D close · R release claim                    ┃
@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │                                                                                       ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.edit   enter save   / filter   s sort   n new   e edit   ⌘K command   f hints   ⌘` terminal          ? keys    14pt
+ NORMAL  main › tickets › tickets.edit   enter save   / filter   s sort   v lanes / list   < move card   n new   e edit   ⌘K command   ? keys    14pt
