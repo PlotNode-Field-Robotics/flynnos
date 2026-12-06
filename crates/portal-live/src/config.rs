@@ -127,13 +127,19 @@ fn string(t: &toml::Table, key: &str, name: &str) -> Result<Option<String>, Stri
 fn host_of(t: &toml::Table, name: &str) -> Result<String, String> {
     let h =
         string(t, "host", name)?.ok_or_else(|| format!("flynnos.toml: [{name}] needs `host`"))?;
-    // A host that starts with `-` would be read by ssh as an option.
-    if h.starts_with('-') || h.chars().any(char::is_whitespace) {
-        return Err(format!(
-            "flynnos.toml: `host` in [{name}] must be a user@host or an ssh alias"
-        ));
-    }
+    check_host(&h).map_err(|e| format!("flynnos.toml: `host` in [{name}] {e}"))?;
     Ok(h)
+}
+
+/// Is `h` a host ssh can take as its destination? A host that starts with
+/// `-` would be read by ssh as an option. Used for every ssh command PORTAL
+/// builds, so a bad host is refused wherever it came from.
+pub fn check_host(h: &str) -> Result<(), String> {
+    if h.is_empty() || h.starts_with('-') || h.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("must be a user@host or an ssh alias".into());
+    }
+    Ok(())
 }
 
 fn list(t: &toml::Table, key: &str, name: &str) -> Result<Vec<String>, String> {

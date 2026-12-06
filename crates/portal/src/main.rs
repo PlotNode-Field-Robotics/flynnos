@@ -342,8 +342,9 @@ fn start_terminal(model: &mut Model, cfg: &Option<TerminalConfig>) -> Option<Ses
     let (screen, session) = match cfg {
         None => (terminal::not_configured(), None),
         Some(t) => {
-            let spec = terminal::command(&t.host, cols, rows);
-            match Session::start(&spec, &t.host, "ssh", cols, rows) {
+            match terminal::command(&t.host, cols, rows)
+                .and_then(|spec| Session::start(&spec, &t.host, "ssh", cols, rows))
+            {
                 Ok(s) => (s.screen(), Some(s)),
                 Err(e) => (terminal::failed(&e), None),
             }

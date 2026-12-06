@@ -106,8 +106,9 @@ above: it logs in as **you**, through your normal ssh setup.
 host = "arcade"        # a Host from ~/.ssh/config (or user@host)
 ```
 
-- PORTAL runs `ssh -tt <host> 'stty cols C rows R; exec "$SHELL" -l'`. The
-  host is passed to `ssh` untouched, so your `~/.ssh/config` (user, key, jump
+- PORTAL runs `ssh -tt -o BatchMode=yes ... -- <host> 'stty cols C rows R;
+  exec "$SHELL" -l'` (the host is checked first and follows `--`, so it can
+  never be read as an option). The host is passed to `ssh` untouched, so your `~/.ssh/config` (user, key, jump
   host) and your agent decide everything; PORTAL stores no key or password.
 - Keys need to work without a prompt (agent or an unencrypted key): PORTAL has
   no tty for ssh to ask on.
@@ -117,3 +118,7 @@ host = "arcade"        # a Host from ~/.ssh/config (or user@host)
 - Not done yet: resizing a running session, scrollback, copy and paste,
   Home/End/PageUp/Delete/function keys (the core key set has none), true
   colour (the 16 ANSI colours fold onto the theme's roles), tabs and tiling.
+
+Scope note: this terminal is a full login shell as the owner. Whether it
+should instead be limited to the toolkit is Flynn's call; it stays as built
+until he decides.

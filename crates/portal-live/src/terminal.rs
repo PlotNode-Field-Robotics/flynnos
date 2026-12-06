@@ -23,21 +23,30 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The ssh command for a terminal on `host` with a `cols` x `rows` grid.
-pub fn command(host: &str, cols: u16, rows: u16) -> CommandSpec {
-    CommandSpec {
+///
+/// `BatchMode=yes` because PORTAL has no tty for ssh to ask a password or
+/// passphrase on (a key in the agent, or an unencrypted one, must work); `--`
+/// ends the options so the host can never be read as one; and the host is
+/// checked first, whatever called this.
+pub fn command(host: &str, cols: u16, rows: u16) -> Result<CommandSpec, String> {
+    crate::config::check_host(host).map_err(|e| format!("terminal host {e}"))?;
+    Ok(CommandSpec {
         program: "ssh".into(),
         args: vec![
             "-tt".into(),
             "-o".into(),
+            "BatchMode=yes".into(),
+            "-o".into(),
             "ConnectTimeout=8".into(),
             "-o".into(),
             "ServerAliveInterval=15".into(),
+            "--".into(),
             host.into(),
             // size the remote pty, then a login shell (a command given to ssh
             // runs without one)
             format!("stty cols {cols} rows {rows} 2>/dev/null; exec \"$SHELL\" -l"),
         ],
-    }
+    })
 }
 
 /// The bytes a key sends to the shell. `app_cursor` is the screen's
@@ -152,6 +161,50 @@ pub fn lines_of(screen: &vt100::Screen) -> Vec<Line> {
         .collect()
 }
 
+/// Turns stderr bytes into text for the screen without splitting a
+/// character that arrives in two reads: an incomplete tail is held back
+/// until the next chunk. Newlines get a CR (ssh's own messages are plain
+/// lines).
+#[derive(Default)]
+struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        let mut rest: &[u8] = &self.pending;
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(t) => {
+                    out.push_str(t);
+                    rest = &[];
+                    break;
+                }
+                Err(e) => {
+                    let (good, bad) = rest.split_at(e.valid_up_to());
+                    out.push_str(std::str::from_utf8(good).unwrap_or(""));
+                    match e.error_len() {
+                        // an invalid byte: replace it and go on
+                        Some(n) => {
+                            out.push('\u{FFFD}');
+                            rest = &bad[n..];
+                        }
+                        // an incomplete character at the end: wait for more
+                        None => {
+                            rest = bad;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.pending = rest.to_vec();
+        out.replace('\n', "\r\n")
+    }
+}
+
 /// One running terminal session.
 pub struct Session {
     child: Child,
@@ -211,11 +264,12 @@ impl Session {
         let (p2, v2) = (Arc::clone(&parser), Arc::clone(&version));
         std::thread::spawn(move || {
             let mut buf = [0u8; 1024];
+            let mut utf8 = Utf8Stream::default();
             while let Ok(n) = err.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
-                let text = String::from_utf8_lossy(&buf[..n]).replace('\n', "\r\n");
+                let text = utf8.push(&buf[..n]);
                 feed(&p2, &v2, text.as_bytes());
             }
         });
@@ -361,13 +415,51 @@ mod tests {
 
     #[test]
     fn the_ssh_command_passes_the_host_untouched() {
-        let c = command("arcade", 100, 30);
+        let c = command("arcade", 100, 30).unwrap();
         assert_eq!(c.program, "ssh");
         assert_eq!(c.args[0], "-tt");
-        assert_eq!(c.args[4 + 1], "arcade");
-        assert!(c.args[6].starts_with("stty cols 100 rows 30"));
+        assert!(c.args.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+        let i = c.args.iter().position(|a| a == "--").expect("a --");
+        assert_eq!(c.args[i + 1], "arcade");
+        assert!(c.args[i + 2].starts_with("stty cols 100 rows 30"));
+        assert_eq!(c.args.len(), i + 3, "nothing after the command");
         // no key, user or port is chosen here: the owner's ssh config does it
         assert!(!c.args.iter().any(|a| a == "-i" || a == "-l" || a == "-p"));
+    }
+
+    #[test]
+    fn a_bad_host_is_refused_by_command() {
+        for h in ["", "-oProxyCommand=x", "a b", "a\nb", "-"] {
+            assert!(command(h, 80, 24).is_err(), "{h:?}");
+        }
+        assert!(command("user@arcade.example", 80, 24).is_ok());
+    }
+
+    #[test]
+    fn an_unterminated_osc_does_not_grow_without_bound() {
+        // 10 MB after ESC ] (no terminator): the parser must stay bounded
+        // and keep working afterwards.
+        let mut p =
+            vt100::Parser::new(NonZeroU16::new(3).unwrap(), NonZeroU16::new(20).unwrap(), 0);
+        p.process(b"\x1b]0;");
+        let chunk = vec![b'A'; 1 << 20];
+        for _ in 0..10 {
+            p.process(&chunk);
+        }
+        p.process(b"\x07\x1b[2J\x1b[Hok");
+        let l = lines_of(p.screen());
+        let text: String = l[0].iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(text, "ok");
+    }
+
+    #[test]
+    fn stderr_text_is_buffered_across_chunks() {
+        // "é" is 0xC3 0xA9: split across two reads it must come out as one
+        let mut d = Utf8Stream::default();
+        assert_eq!(d.push(b"caf\xC3"), "caf");
+        assert_eq!(d.push(b"\xA9\nx"), "é\r\nx");
+        // a byte that can never be valid becomes U+FFFD, and the stream goes on
+        assert_eq!(d.push(b"\xFFz"), "\u{FFFD}z");
     }
 
     #[test]
