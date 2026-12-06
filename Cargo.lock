@@ -954,6 +954,7 @@ dependencies = [
  "disc",
  "disc-sha256",
  "disc-store-file",
+ "flynnos-auth",
  "flynnos-items",
  "flynnos-mcp",
  "flynnos-platform",

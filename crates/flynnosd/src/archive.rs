@@ -128,6 +128,10 @@ fn list_files(root: &Path) -> Result<Vec<String>, ArchiveError> {
                 // state, not data
                 continue;
             }
+            if rel == crate::store::AUTH_DIR {
+                // remote MCP grants and the owner PIN hash: never leave the box
+                continue;
+            }
             if ft.is_dir() {
                 walk(&entry.path(), &rel, out)?;
             } else if ft.is_file() {
@@ -298,6 +302,7 @@ fn read_all(
             IMPORT_MARKER,
             IMPORT_STAGING,
             crate::store::MCP_RUN_DIR,
+            crate::store::AUTH_DIR,
         ]
         .contains(&top)
         {
@@ -535,6 +540,23 @@ mod tests {
     }
 
     #[test]
+    fn the_auth_dir_is_never_archived() {
+        let base = tmpdir("arch-auth");
+        let (src, file) = (base.join("src"), base.join("x.flynnosx"));
+        sample(&src);
+        let n = export(&src, &file).unwrap().files;
+        let auth = src.join(crate::store::AUTH_DIR);
+        fs::create_dir_all(&auth).unwrap();
+        fs::write(auth.join("grants.json"), b"{}").unwrap();
+        fs::write(auth.join("pin"), b"$argon2id$x").unwrap();
+        fs::write(auth.join(".lock"), b"").unwrap();
+        let file2 = base.join("y.flynnosx");
+        assert_eq!(export(&src, &file2).unwrap().files, n);
+        assert_eq!(fs::read(&file).unwrap(), fs::read(&file2).unwrap());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn every_kind_of_damage_is_caught() {
         let base = tmpdir("arch-bad");
         let (src, file) = (base.join("src"), base.join("x.flynnosx"));
@@ -612,6 +634,8 @@ mod tests {
             "IMPORT-INCOMPLETE",
             ".import-staging",
             ".import-staging/disc.seg",
+            "auth/grants.json",
+            "auth/pin",
         ] {
             write_archive_naming(&file, name);
             let err = verify(&file).unwrap_err();
