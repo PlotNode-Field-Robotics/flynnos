@@ -1,0 +1,10 @@
+[package]
+name = "flynnos-ui-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS UI core: event -> update -> view-model (Elm/Crux pattern), one actions registry driving keymaps, which-key, the palette, footer hints and f link hints, the focus model and layout tree, theme roles, text size and the lens trait. Pure Rust, std only, no I/O."
+license.workspace = true
+
+[dependencies]
