@@ -2,8 +2,9 @@
 //!
 //! ```text
 //! tool-budget check      # offline: the same checks CI makes
-//! tool-budget estimate   # rewrite tool-tokens.json with chars/3.0 estimates
+//! tool-budget estimate   # rewrite tool-tokens.json with chars/2.19 estimates
 //!                        # (refuses to replace real counts without --force)
+//! tool-budget chars      # rendered characters per tool (to recalibrate)
 //! tool-budget refresh    # rewrite it with Anthropic count_tokens numbers
 //! ```
 //!
@@ -164,12 +165,25 @@ fn main() {
             }
             Snapshot::estimate(&catalog, &instr)
         }
+        "chars" => {
+            // for recalibrating CHARS_PER_TOKEN: rendered characters per tool
+            for d in &catalog {
+                println!(
+                    "{} {} (description {}, schema {})",
+                    d.name,
+                    budget::render_tool_text(d).chars().count(),
+                    d.description.chars().count(),
+                    budget::canon(&d.schema).chars().count()
+                );
+            }
+            return;
+        }
         "refresh" => refresh().unwrap_or_else(|e| {
             eprintln!("tool-budget: {e}");
             std::process::exit(1)
         }),
         _ => {
-            eprintln!("usage: tool-budget check|estimate|refresh");
+            eprintln!("usage: tool-budget check|estimate|chars|refresh");
             std::process::exit(2);
         }
     };
