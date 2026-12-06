@@ -1,5 +1,5 @@
 # Refreshes crates/flynnos-mcp/tool-tokens.json with real Anthropic
-# count_tokens numbers and opens a PR when they changed. Manual only.
+# count_tokens numbers and pushes a branch when they changed. Manual only.
 #
 # - `workflow_dispatch` is the only trigger: it never runs on a push, a
 #   schedule, a pull request or a fork. The job also refuses any ref but main,
@@ -7,9 +7,9 @@
 #   key.
 # - The key lives in the Environment `tool-budget` (restricted to main) and is
 #   in the env of the one step that calls count_tokens. It is never printed.
-# - Never merged by this workflow. A PR opened with GITHUB_TOKEN does not start
-#   other workflows, so the required check `ci` does not run on it by itself:
-#   close and reopen the PR (or push to its branch) to start CI.
+# - Never opens a PR (the repo setting that lets Actions create PRs is off) and
+#   never merges. It pushes `tool-budget/refresh-<run id>` and prints the branch
+#   name in the step summary; a person opens the PR, so CI runs on it normally.
 name: tool-budget-refresh
 
 on:
@@ -33,7 +33,6 @@ jobs:
     environment: tool-budget
     permissions:
       contents: write
-      pull-requests: write
     defaults:
       run:
         shell: bash # -eo pipefail
@@ -55,11 +54,10 @@ jobs:
       - name: Check the snapshot
         run: cargo run -p flynnos-mcp --features dev-tools --bin tool-budget --locked -- check
 
-      - name: Open a PR if the snapshot changed
+      - name: Push a branch if the snapshot changed
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TZ: UTC
         run: |
           file=crates/flynnos-mcp/tool-tokens.json
@@ -78,6 +76,10 @@ jobs:
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             push origin "$branch"
-          gh pr create --base main --head "$branch" \
-            --title "mcp: refresh tool-tokens.json (count_tokens)" \
-            --body "Real count_tokens numbers for the tool surface, from the tool-budget-refresh workflow ($RUN_URL). The offline \`tool-budget check\` passed. CI does not start by itself on a PR opened with GITHUB_TOKEN: close and reopen this PR to run it."
+          {
+            echo "### tool-tokens.json changed"
+            echo
+            echo "Pushed branch \`$branch\`. Open the PR yourself (this workflow does not):"
+            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/new/$branch"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "pushed branch $branch"
