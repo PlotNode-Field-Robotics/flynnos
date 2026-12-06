@@ -6,6 +6,8 @@
 //! fake-arcade [--exit-after N]     exit after N tool calls (link-loss tests)
 //!             [--fail-system]      answer @system with a tool error
 //!             [--read-only]        refuse every write as `read_only`
+//!             [--drop-on-apply]    close the link instead of answering a write
+//!             [--unknown-outcome]  answer a write with `mws.outcome: unknown`
 //!             [--huge-reply]       answer the first tool call with one 9 MiB line
 //! ```
 
@@ -78,6 +80,8 @@ fn main() {
         .and_then(|i| args.get(i + 1)?.parse().ok());
     let fail_system = args.iter().any(|a| a == "--fail-system");
     let mut tickets = Fake::new(args.iter().any(|a| a == "--read-only"));
+    let drop_on_apply = args.iter().any(|a| a == "--drop-on-apply");
+    let unknown = args.iter().any(|a| a == "--unknown-outcome");
     let huge = args.iter().any(|a| a == "--huge-reply");
     let mut calls = 0u64;
     let stdin = std::io::stdin();
@@ -107,6 +111,19 @@ fn main() {
                         out,
                         "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":\"{pad}\"}}"
                     );
+                    let _ = out.flush();
+                    continue;
+                }
+                let tool = msg["params"]["name"].as_str().unwrap_or("");
+                let is_write = matches!(tool, "apply" | "comment" | "release");
+                if drop_on_apply && is_write {
+                    std::process::exit(0);
+                }
+                if unknown && is_write {
+                    let body = json!({"error": {"code": "unavailable", "message": "the store did not answer"},
+                        "mws": {"shape": "write-result/0.1", "outcome": "unknown", "repeat": "same_key", "message": "the store did not answer"}});
+                    let r = wrap((true, body));
+                    let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": r}));
                     let _ = out.flush();
                     continue;
                 }

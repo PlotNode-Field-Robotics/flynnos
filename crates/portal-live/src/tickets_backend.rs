@@ -53,18 +53,29 @@ const ROW_FIELDS: &[&str] = &[
     "urgency",
     "tags",
     "category",
-    "holder",
-    "blocked_by",
     "waiting_on",
     "resolution",
     "choices",
     "recommendation",
     "sparked_by",
-    "updated",
-    "unseen",
+    "claimed",
+    "blocked",
     "overdue",
-    "repeats",
 ];
+
+/// The server's limits (`find` schema): fields per query and rows per page.
+const MAX_FIELDS: usize = 20;
+const MAX_LIMIT: usize = 200;
+const _: () = assert!(ROW_FIELDS.len() <= MAX_FIELDS);
+
+/// Tools that change the ledger: when one of these gets no answer, the
+/// write may or may not have happened.
+const WRITES: &[&str] = &["apply", "comment", "release"];
+
+fn outcome_unknown(why: &str) -> BackendError {
+    BackendError::new("outcome_unknown", format!("outcome unknown: {why}"))
+        .fix("retry the same action: it reuses the same idempotency key, so it cannot write twice")
+}
 
 pub struct McpTickets {
     spec: CommandSpec,
@@ -82,6 +93,12 @@ impl McpTickets {
             read_only: Arc::new(AtomicBool::new(false)),
             today: Mutex::new(String::new()),
         }
+    }
+
+    /// One raw tool call on this link (for tests and tooling).
+    #[doc(hidden)]
+    pub fn tool(&mut self, tool: &str, args: Value) -> Res<Value> {
+        self.call(tool, args)
     }
 
     /// The flag the lens reads for its read-only banner.
@@ -107,6 +124,11 @@ impl McpTickets {
                 Err(LinkError::Closed(_) | LinkError::Timeout) if attempt == 0 => {
                     self.client = None;
                 }
+                Err(e @ (LinkError::Closed(_) | LinkError::Timeout)) if WRITES.contains(&tool) => {
+                    // the request may have reached the server
+                    self.client = None;
+                    return Err(outcome_unknown(&e.to_string()));
+                }
                 Err(e) => {
                     self.client = None;
                     return Err(link_err(e));
@@ -118,6 +140,13 @@ impl McpTickets {
 
     fn call(&mut self, tool: &str, args: Value) -> Res<Value> {
         let (is_err, body) = self.raw(tool, args)?;
+        if body["mws"]["outcome"] == "unknown" {
+            return Err(outcome_unknown(
+                body["mws"]["message"]
+                    .as_str()
+                    .unwrap_or("the server could not say"),
+            ));
+        }
         if is_err {
             let e = refusal(&body);
             if e.code == "read_only" {
@@ -132,6 +161,17 @@ impl McpTickets {
     fn find_one(&mut self, q: Value) -> Res<Value> {
         let body = self.call("find", json!({"queries": [q]}))?;
         let r = body["results"][0].clone();
+        if r.is_null()
+            || body["skipped_queries"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
+            return Err(BackendError::new(
+                "unavailable",
+                "the server skipped the query (it did not fit the reply budget)",
+            )
+            .fix("narrow the filter or look at fewer tickets"));
+        }
         if r.get("error").is_some() {
             return Err(refusal(&json!({"error": r["error"]})));
         }
@@ -273,20 +313,10 @@ fn updated_of(v: &Value) -> String {
 
 /// The holder of a live claim, from `claim` (null or an object).
 fn holder_of(v: &Value) -> Option<Holder> {
-    if v.is_null() {
-        return None;
-    }
-    let agent = v["agent"]
-        .as_str()
-        .or_else(|| v["holder"]["agent"].as_str())
-        .or_else(|| v.as_str())?
-        .to_string();
+    // `claim` is null or `{id, holder, session, expires_in_s, generation, note}`
+    let agent = v["holder"].as_str()?.to_string();
     Some(Holder {
-        claim: v["claim"]
-            .as_str()
-            .or_else(|| v["id"].as_str())
-            .unwrap_or("")
-            .to_string(),
+        claim: v["id"].as_str().unwrap_or("").to_string(),
         agent,
         expires_in_s: v["expires_in_s"]
             .as_u64()
@@ -327,13 +357,20 @@ fn row_of(j: &Value) -> Row {
         priority: s(pick("priority")).unwrap_or_else(|| "none".into()),
         tags: strs(pick("tags")),
         due: s(pick("due")),
+        // a list row says only whether a claim is live; the ticket names it
         holder: holder_of(&j["claim"])
-            .or_else(|| holder_of(&j["holder"]))
-            .map(|h| h.agent),
+            .map(|h| h.agent)
+            .or_else(|| (j["claimed"] == true).then(|| "claimed".to_string())),
         overdue: c["overdue"].as_bool().unwrap_or(false),
         repeats: j["repeats"].as_bool().unwrap_or(false),
         urgency: c["urgency"].as_f64().unwrap_or(0.0).round() as i32,
-        blocked_by: strs(&j["blocked_by"]),
+        blocked_by: if j["blocked_by"].is_array() {
+            strs(&j["blocked_by"])
+        } else if j["blocked"] == true {
+            vec!["?".to_string()]
+        } else {
+            Vec::new()
+        },
         waiting_on: s(pick("waiting_on")),
         resolution: s(pick("resolution")),
         choices: pick("choices").as_array().map_or(0, Vec::len),
@@ -426,20 +463,19 @@ fn query_json(q: &Query) -> Res<Value> {
     );
     let mut filter = Map::new();
     for t in &q.terms {
-        if t.cmp != Cmp::Eq && t.cmp != Cmp::Has {
-            return Err(BackendError::new(
-                "not_supported",
-                format!(
-                    "the server filters by equality only; {}: is not sent",
-                    t.field
-                ),
-            ));
-        }
-        if t.field == "kind" {
+        if t.field == "kind" && t.cmp == Cmp::Eq {
             m.insert("kinds".into(), json!([t.value]));
-        } else {
-            filter.insert(t.field.clone(), filter_value(&t.value));
+            continue;
         }
+        let v = filter_value(&t.value);
+        let cond = match t.cmp {
+            Cmp::Eq => v,
+            Cmp::Not => json!({"ne": v}),
+            Cmp::Lt => json!({"lt": v}),
+            Cmp::Gt => json!({"gt": v}),
+            Cmp::Has => json!({"contains": v}),
+        };
+        filter.insert(t.field.clone(), cond);
     }
     if !filter.is_empty() {
         m.insert("filter".into(), Value::Object(filter));
@@ -769,24 +805,29 @@ fn ticket_of(item: &Value, hist: &Value) -> Ticket {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let changes: Vec<Change> = item["changed_since_seen"]
+    // `changed_since_seen` is `{fields, by, reasons, changes:[{v, op, by, t,
+    // changed, receipt, role, reason | reasons}]}`; the writes are Flynn's
+    // to see, so none of them is his own.
+    let changes: Vec<Change> = item["changed_since_seen"]["changes"]
         .as_array()
         .map(|a| {
             a.iter()
                 .map(|c| {
-                    let version = ver(&c["version"]);
+                    let version = ver(&c["v"]);
                     let at = entries
                         .iter()
                         .find(|e| ver(&e["v"]) == version)
                         .map(|e| hhmm(e["t_local"].as_str()))
                         .unwrap_or_default();
+                    let mut reasons = strs(&c["reasons"]);
+                    reasons.extend(s(&c["reason"]));
                     Change {
                         version,
-                        receipt: c["rc"].as_str().unwrap_or("").to_string(),
-                        agent: c["agent"].as_str().unwrap_or("").to_string(),
+                        receipt: c["receipt"].as_str().unwrap_or("").to_string(),
+                        agent: c["by"].as_str().unwrap_or("").to_string(),
                         role: c["role"].as_str().unwrap_or("agent").to_string(),
                         op: c["op"].as_str().unwrap_or("").to_string(),
-                        fields: strs(&c["fields"])
+                        fields: strs(&c["changed"])
                             .into_iter()
                             .map(|f| FieldChange {
                                 field: f.rsplit('/').next().unwrap_or(&f).to_string(),
@@ -794,8 +835,8 @@ fn ticket_of(item: &Value, hist: &Value) -> Ticket {
                                 to: None,
                             })
                             .collect(),
-                        reasons: strs(&c["reasons"]),
-                        mine: c["mine"].as_bool().unwrap_or(false),
+                        reasons,
+                        mine: false,
                         at: Some(at).filter(|a| !a.is_empty()),
                     }
                 })
@@ -894,7 +935,7 @@ impl TicketsBackend for McpTickets {
         let mut q = query_json(query)?;
         q["fields"] = json!(ROW_FIELDS);
         q["seen"] = json!(true);
-        q["limit"] = json!(query.limit.clamp(1, 500));
+        q["limit"] = json!(query.limit.clamp(1, MAX_LIMIT));
         if let Some(c) = &query.cursor {
             q["cursor"] = json!(c);
         }
@@ -994,10 +1035,11 @@ impl TicketsBackend for McpTickets {
                 None => json!({"claim": c.claim}),
             })
             .collect();
-        let b = self.call(
-            "release",
-            json!({"claims": cl, "reason": reason, "idempotency_key": key}),
-        )?;
+        let mut args = json!({"claims": cl, "idempotency_key": key});
+        if !reason.trim().is_empty() {
+            args["reason"] = json!(reason);
+        }
+        let b = self.call("release", args)?;
         Ok(receipt_of(&b, "released", false))
     }
 
