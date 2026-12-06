@@ -26,6 +26,10 @@ pub const CORE_OPS: &[&str] = &[
     "for_each",
 ];
 
+/// The op names TRON itself handles before the planner (`undo`); a plugin
+/// op may not reuse them either.
+pub const KERNEL_OPS: &[&str] = &["undo"];
+
 /// What an op handler sees.
 pub struct OpCtx<'a> {
     pub view: &'a View,
@@ -101,7 +105,7 @@ impl PluginsBuilder {
         let mut rules = self.rules.clone();
         rules.add(p.rules)?;
         for (i, o) in p.ops.iter().enumerate() {
-            if CORE_OPS.contains(&o.op) {
+            if CORE_OPS.contains(&o.op) || KERNEL_OPS.contains(&o.op) {
                 return Err(format!("op {} is a core op", o.op));
             }
             if o.roles.is_empty() {

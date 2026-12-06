@@ -287,6 +287,10 @@ pub const PSEUDO_FIELDS: &[&str] = &["kind", "parent", "closed", "voided"];
 /// Creating an item sets its `kind`, its `parent`, that it is open (not
 /// `closed`) and that it is not `voided`.
 ///
+/// An undo is not the setter of what it puts back: a value it restored
+/// (listed in its engine record's `restored`) counts as set by whoever set it
+/// before the undone write.
+///
 /// A stand-in until K-3's per-field provenance labels (`label_of(id, field)
 /// == owner`); only TRON writes the engine record, so the role in it is the
 /// one TRON gave the writer.
@@ -302,33 +306,105 @@ pub fn set_by_owner(view: &View, item: ItemId, field: &str) -> bool {
         format!("/fields/{field}")
     };
     let created_sets = matches!(field, "kind" | "parent" | "closed" | "voided");
-    it.history
-        .iter()
-        .rev()
-        .find(|h| {
-            h.ev.changed().contains(&ptr)
-                || (pseudo && created_sets && matches!(h.ev, Event::Created { .. }))
-        })
-        .and_then(|h| view.journal.get(&h.meta.rc))
-        .and_then(|j| j.blob.get("role"))
-        .and_then(|r| r.as_str())
-        == Some(Role::Owner.as_str())
+    let name = flynnos_items::ids::display(item);
+    // An undo that put this field back (its engine record lists it under
+    // `restored` with the receipt it undid) did not set the value: whoever
+    // set it before that receipt did. Look again from there.
+    let mut before = u64::MAX;
+    loop {
+        let Some(h) = it.history.iter().rev().find(|h| {
+            h.seq < before
+                && (h.ev.changed().contains(&ptr)
+                    || (pseudo && created_sets && matches!(h.ev, Event::Created { .. })))
+        }) else {
+            return false;
+        };
+        let Some(j) = view.journal.get(&h.meta.rc) else {
+            return false;
+        };
+        let undone = j
+            .blob
+            .get("restored")
+            .and_then(|r| r.as_array())
+            .into_iter()
+            .flatten()
+            .find(|r| {
+                r.get(0).and_then(|x| x.as_str()) == Some(name.as_str())
+                    && r.get(1).and_then(|x| x.as_str()) == Some(ptr.as_str())
+            })
+            .and_then(|r| r.get(2))
+            .and_then(|x| x.as_u64())
+            .and_then(|rc| view.journal.get(&rc));
+        match undone {
+            Some(u) if u.first_seq < before => before = u.first_seq,
+            _ => {
+                return j.blob.get("role").and_then(|r| r.as_str()) == Some(Role::Owner.as_str());
+            }
+        }
+    }
 }
 
 /// Whether the owner made link record `no` (`LK-n`): the write whose batch
 /// holds the record names the role `owner` in its engine record.
+///
+/// A link an undo made again (its engine record lists it under `restored`
+/// as `["link", from, type, to, rc]`) stands for the link the undone write
+/// removed, so it was made by whoever made that one.
 pub fn link_made_by_owner(view: &View, no: u64) -> bool {
-    let Some(r) = view.links.get(no) else {
-        return false;
-    };
-    view.journal
-        .values()
-        .rev()
-        .take_while(|j| j.first_seq + u64::from(j.count) > r.seq)
-        .find(|j| j.first_seq <= r.seq)
-        .and_then(|j| j.blob.get("role"))
-        .and_then(|x| x.as_str())
-        == Some(Role::Owner.as_str())
+    let mut no = no;
+    // each step goes to an older record, so this ends; the bound is a guard
+    for _ in 0..1024 {
+        let Some(r) = view.links.get(no) else {
+            return false;
+        };
+        let Some(j) = view
+            .journal
+            .values()
+            .rev()
+            .take_while(|j| j.first_seq + u64::from(j.count) > r.seq)
+            .find(|j| j.first_seq <= r.seq)
+        else {
+            return false;
+        };
+        let (from, to) = (r.from.to_string(), r.to.to_string());
+        let undone = j
+            .blob
+            .get("restored")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .find(|e| {
+                e.get(0).and_then(|x| x.as_str()) == Some("link")
+                    && e.get(1).and_then(|x| x.as_str()) == Some(from.as_str())
+                    && e.get(2).and_then(|x| x.as_str()) == Some(r.ty.as_str())
+                    && e.get(3).and_then(|x| x.as_str()) == Some(to.as_str())
+            })
+            .and_then(|e| e.get(4))
+            .and_then(|x| x.as_u64())
+            .and_then(|rc| view.journal.get(&rc));
+        let was = undone.and_then(|u| {
+            let end = u.first_seq + u64::from(u.count);
+            view.links
+                .records()
+                .find(|x| {
+                    x.no < r.no
+                        && x.ty == r.ty
+                        && x.from == r.from
+                        && x.to == r.to
+                        && x.removed
+                            .as_ref()
+                            .is_some_and(|rm| rm.seq >= u.first_seq && rm.seq < end)
+                })
+                .map(|x| x.no)
+        });
+        match was {
+            Some(older) => no = older,
+            None => {
+                return j.blob.get("role").and_then(|x| x.as_str()) == Some(Role::Owner.as_str());
+            }
+        }
+    }
+    false
 }
 
 /// The active rules: the union of every pack, sorted by id.

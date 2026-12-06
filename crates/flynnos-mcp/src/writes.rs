@@ -700,6 +700,58 @@ where
         write_done(mws, data, &text, false)
     }
 
+    /// `apply` with `ops`: merge-safe ops that need no plan (today
+    /// `mark_seen`, the per-user seen marker; spec §11.4).
+    fn apply_seen_inline(&self, actor: &Actor, ops: &Value, key: &str) -> CallToolResult {
+        let op = "apply";
+        let p = Self::principal(actor);
+        let (o, replayed) = match self.tron.mark_seen_inline(&p, ops, key) {
+            Ok(Done::Replay { rc, .. }) => match self.tron.mark_seen_replayed(&p, ops, key, rc) {
+                Ok(o) => (o, true),
+                Err(f) => return self.failure(op, f, None, None),
+            },
+            Ok(Done::Reused { rc }) => return self.reused(op, key, rc),
+            Ok(Done::Applied(o)) => (o, false),
+            Err(f) => return self.failure(op, f, None, None),
+        };
+        let seen: serde_json::Map<String, Value> = self.store.read(|v, _| {
+            o.marks
+                .iter()
+                .map(|(i, n)| (id_str(self, v, *i), json!(vtok(*n))))
+                .collect()
+        });
+        let outcome = match (replayed, o.receipt) {
+            (true, _) => "replayed",
+            (false, Some(_)) => "applied",
+            (false, None) => "no_change",
+        };
+        let mws = json!({"shape": "write-result/0.1", "outcome": outcome,
+            "repeat": "same_key", "operation": op, "applied_count": o.moved});
+        let shown = if seen.len() > 50 {
+            json!({"count": seen.len()})
+        } else {
+            Value::Object(seen)
+        };
+        let mut data = json!({"seen": shown, "moved": o.moved});
+        if let Some(rc) = o.receipt {
+            data["ledger"] = json!({"receipt": format!("rc-{rc}")});
+        }
+        write_done(
+            mws,
+            data,
+            &format!(
+                "Applied inline: {} seen marker(s) moved forward{}.",
+                o.moved,
+                if o.receipt.is_none() {
+                    "; nothing was written"
+                } else {
+                    ""
+                }
+            ),
+            false,
+        )
+    }
+
     // ------------------------------------------------------- INTERIM plan/apply
 
     pub(crate) fn plan(&self, args: &Value, who: &Ident) -> CallToolResult {
@@ -828,6 +880,10 @@ where
                     .collect();
                 return arg_refused(self.def(op), &errs);
             }
+            // seen markers are a settings write, not an item batch
+            if flynnos_tron::Tron::<S>::is_seen_batch(ops) {
+                return self.apply_seen_inline(&actor, ops, &key);
+            }
         }
         let pid = args["plan_id"].as_str().unwrap_or("");
         let n = if inline.is_some() {
@@ -922,7 +978,7 @@ where
                 }
                 write_done(
                     mws,
-                    json!({"created": created, "created_ids": ids_created, "touched": items, "ledger": Self::ledger(&c), "undo": null, "warnings": done.warnings,
+                    json!({"created": created, "created_ids": ids_created, "touched": items, "ledger": Self::ledger(&c), "undo": {"op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}, "warnings": done.warnings,
                         "replanned": c.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>()}),
                     &format!(
                         "Applied: {} operation(s), {} item(s) written{}.\nSend the call again only with the same idempotency_key {key:?}.",

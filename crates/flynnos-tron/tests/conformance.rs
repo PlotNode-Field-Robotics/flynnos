@@ -205,6 +205,9 @@ where
                     fences.push(FenceExpect {
                         target: t.clone(),
                         presented: s.fences.get(t).copied(),
+                        // as the engine does: true only if every write to
+                        // the target only tightens it
+                        tightens: false,
                     });
                 }
             }
@@ -1683,6 +1686,95 @@ fn disc_holds_pass_the_shared_hold_conformance_check() {
     let now = r.store.now_ms() as u64;
     // FT-1 exists (seeded); the check takes and lapses holds on it
     mws_engine::conformance::holds(&mut r.holds, "FT-", now).unwrap();
+}
+
+#[test]
+fn disc_holds_list_engine_holds_only() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let now = r.store.now_ms() as u64;
+    assert_eq!(r.holds.list(now), Ok(vec![]));
+    let hold = r.holds.acquire(&who("a"), "FT-2", 1_000, now).unwrap();
+    // an interim claim shares the ledger but is not an engine hold
+    interim_claim(&r, &[3]);
+    let listed = r.holds.list(now).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, hold.id);
+    assert_eq!(listed[0].target, "FT-2");
+    assert_eq!(listed[0].fence, hold.fence);
+    // a lapsed hold is not listed
+    assert_eq!(
+        r.holds
+            .list(now + 2_000)
+            .unwrap()
+            .iter()
+            .filter(|h| h.target == "FT-2")
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn a_target_only_tightened_skips_the_hold_check() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let now = r.store.now_ms() as u64;
+    r.holds.acquire(&who("a"), "FT-2", 1_000, now).unwrap();
+    let b = who("b");
+    let u = step(
+        "item.update",
+        Some("FT-2"),
+        json!({"set": {"status": "doing"}}),
+    );
+    let prep = prepare_one(&r, &b, now, &u).unwrap();
+    let fenced = |tightens: bool| {
+        let mut batch = atomic(&b, now, vec![prep.records.clone()]);
+        batch.expect.fences.push(FenceExpect {
+            target: "FT-2".into(),
+            presented: None,
+            tightens,
+        });
+        batch
+    };
+    let before = snapshot(&r.store);
+    assert!(matches!(
+        r.journal.commit_atomic(&fenced(false)),
+        Err(JournalError::Fenced { .. })
+    ));
+    assert_eq!(before, snapshot(&r.store));
+    // listed as only tightened: the hold does not block it
+    let res = r.journal.commit_atomic(&fenced(true)).unwrap();
+    assert_eq!(
+        res.versions,
+        vec![("FT-2".to_owned(), Version("v:2".into()))]
+    );
+}
+
+#[test]
+fn a_batch_whose_fences_name_another_principal_is_invalid() {
+    let mut r = Rig::new(open(Mem::new()));
+    seed(&mut r);
+    let now = r.store.now_ms() as u64;
+    let a = who("a");
+    let u = step(
+        "item.update",
+        Some("FT-2"),
+        json!({"set": {"status": "doing"}}),
+    );
+    let prep = prepare_one(&r, &a, now, &u).unwrap();
+    let mut batch = atomic(&a, now, vec![prep.records]);
+    // the same batch commits for its own principal ...
+    let mut other = batch.clone();
+    // ... but not when the fences were checked for someone else
+    other.expect.principal = who("b");
+    let before = snapshot(&r.store);
+    assert!(matches!(
+        r.journal.commit_atomic(&other),
+        Err(JournalError::Invalid(_))
+    ));
+    assert_eq!(before, snapshot(&r.store));
+    batch.intent.idempotency_key = "k-own".into();
+    r.journal.commit_atomic(&batch).unwrap();
 }
 
 #[test]

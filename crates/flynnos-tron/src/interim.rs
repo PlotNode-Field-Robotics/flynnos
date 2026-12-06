@@ -50,7 +50,28 @@ pub(crate) struct PlanRec {
     reasons: BTreeMap<usize, String>,
     /// op index -> the plugin op it was written as
     plugin_ops: BTreeMap<usize, String>,
+    /// the receipts this plan undoes (`undo` ops), for its engine record
+    undoes: Vec<u64>,
+    /// the earliest undo window end of those receipts: apply checks it
+    undo_deadline: Option<i64>,
+    /// what the undos put back (item, history pointer, receipt undone),
+    /// for its engine record (`restored`, read by KR-001)
+    restored: Vec<(u64, String, u64)>,
+    /// the links the undos make again (from, type, to, receipt undone)
+    relinked: Vec<(String, String, String, u64)>,
     expires_ms: i64,
+}
+
+/// A request after caps, plugin ops and undo expansion.
+struct Expanded {
+    /// the core ops the planner sees
+    ops: Value,
+    reasons: ByOp,
+    plugin_ops: ByOp,
+    /// when an `undo` expanded into several ops: where each planner op sat
+    /// in the request
+    paths: Option<Vec<String>>,
+    undos: Vec<crate::undo::Expansion>,
 }
 
 pub(crate) enum KeyState {
@@ -488,6 +509,219 @@ where
         }
     }
 
+    /// Apply ops inline, without a plan, when every op is merge-safe and
+    /// needs no preview (F-023: no new tools; spec §8.1 one-call writes).
+    /// Today that is `mark_seen` ([`crate::settings`]); any other op is
+    /// `not_supported` here and goes through [`Tron::plan`] and
+    /// [`Tron::apply`].
+    ///
+    /// `{"op":"mark_seen","ids":["FT-3"]}` marks at the current version,
+    /// `{"op":"mark_seen","items":{"FT-3":"v:4"}}` at the version shown,
+    /// `{"op":"mark_seen","all":true}` every item that is not voided. One
+    /// batch and one key for the whole request (at most
+    /// [`crate::settings::MAX_SEEN_BATCH`] marks), all or nothing. A call
+    /// that moves no marker writes nothing (and binds no key: marks are
+    /// idempotent by themselves).
+    pub fn mark_seen_inline(
+        &self,
+        who: &Principal,
+        ops: &Value,
+        key: &str,
+    ) -> Result<Done<crate::settings::SeenOut>, Failure> {
+        let actor = who.actor();
+        let hash = hash_value(&json!({"op": "apply", "ops": ops}));
+        let marks = self.inline_marks(ops)?;
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        let mut extra = Map::new();
+        extra.insert("interim".into(), json!(1));
+        extra.insert("op".into(), json!("apply"));
+        extra.insert("key".into(), json!(key));
+        extra.insert("hash".into(), json!(hash));
+        // One batch for the whole request, so it is all or nothing and the
+        // key binds to the one receipt that holds every mark.
+        let out = self.mark_seen_with(who, &marks, crate::settings::MAX_SEEN_BATCH, extra)?;
+        if let Some(rc) = out.receipt {
+            im.bind(&actor.agent, key, &hash, rc);
+        }
+        Ok(Done::Applied(out))
+    }
+
+    /// Whether an inline batch is only `mark_seen` ops (the settings path,
+    /// [`Tron::mark_seen_inline`]); the one `apply {ops}` path sends such a
+    /// batch there and every other to [`Tron::apply_inline`].
+    pub fn is_seen_batch(ops: &Value) -> bool {
+        ops.as_array().is_some_and(|l| {
+            !l.is_empty()
+                && l.iter()
+                    .all(|o| o.get("op").and_then(Value::as_str) == Some("mark_seen"))
+        })
+    }
+
+    /// The answer an inline `mark_seen` gave, for a replay of the same
+    /// request under the same key (`rc` is the receipt the key is bound
+    /// to): the requested items' markers as they are now, and how many
+    /// markers the request's batches moved.
+    pub fn mark_seen_replayed(
+        &self,
+        who: &Principal,
+        ops: &Value,
+        key: &str,
+        rc: u64,
+    ) -> Result<crate::settings::SeenOut, Failure> {
+        let marks = self.inline_marks(ops)?;
+        let agent = who.agent().to_owned();
+        let moved = self.reader.read(|v, _| {
+            v.journal
+                .values()
+                .filter(|j| {
+                    j.meta.agent == agent && j.blob.get("key").and_then(Value::as_str) == Some(key)
+                })
+                .filter_map(|j| j.blob.get("marks").and_then(Value::as_array))
+                .map(Vec::len)
+                .sum()
+        });
+        let now = self.seen(&agent);
+        Ok(crate::settings::SeenOut {
+            marks: marks
+                .iter()
+                .map(|(id, _)| (*id, now.get(id).copied().unwrap_or(0)))
+                .collect(),
+            moved,
+            receipt: Some(rc),
+        })
+    }
+
+    /// The marks an inline batch asks for, or why it cannot be inline.
+    fn inline_marks(&self, ops: &Value) -> Result<Vec<(u64, Option<u32>)>, Failure> {
+        let schema = &**self.plugins.schema();
+        let mut problems = Vec::new();
+        let mut marks = Vec::new();
+        let list = ops.as_array().filter(|l| !l.is_empty() && l.len() <= 200);
+        let Some(list) = list else {
+            return Err(Failure {
+                code: "invalid_argument",
+                message: "ops must be a list of 1 to 200 operations".into(),
+                ..Default::default()
+            });
+        };
+        for (i, op) in list.iter().enumerate() {
+            let path = format!("/ops/{i}");
+            let name = op.get("op").and_then(Value::as_str).unwrap_or("");
+            if name != "mark_seen" {
+                problems.push(
+                    Problem::new(
+                        format!("{path}/op"),
+                        "not_supported",
+                        format!("op {name:?} is not applied inline; only mark_seen is"),
+                    )
+                    .fix("plan it, then apply the plan_id"),
+                );
+                continue;
+            }
+            let o = op.as_object().cloned().unwrap_or_default();
+            if let Some(k) = o
+                .keys()
+                .find(|k| !["op", "ids", "items", "all"].contains(&k.as_str()))
+            {
+                problems.push(Problem::new(
+                    format!("{path}/{k}"),
+                    "invalid_argument",
+                    format!("mark_seen takes ids, items or all, not {k}"),
+                ));
+                continue;
+            }
+            let given = ["ids", "items", "all"]
+                .iter()
+                .filter(|k| o.contains_key(**k))
+                .count();
+            if given != 1 {
+                problems.push(
+                    Problem::new(
+                        path.clone(),
+                        "invalid_argument",
+                        "mark_seen takes exactly one of ids, items or all",
+                    )
+                    .fix("{\"op\":\"mark_seen\",\"ids\":[\"FT-3\"]}"),
+                );
+                continue;
+            }
+            if let Some(a) = o.get("all") {
+                if a == &json!(true) {
+                    marks.extend(self.all_items());
+                } else {
+                    problems.push(Problem::new(
+                        format!("{path}/all"),
+                        "invalid_argument",
+                        "all must be true",
+                    ));
+                }
+            }
+            if let Some(ids) = o.get("ids") {
+                match ids.as_array().filter(|a| !a.is_empty()) {
+                    None => problems.push(Problem::new(
+                        format!("{path}/ids"),
+                        "invalid_argument",
+                        "ids must be a non-empty list of item ids",
+                    )),
+                    Some(a) => {
+                        for (k, x) in a.iter().enumerate() {
+                            match flynnos_items::plan::parse_id(schema, x.as_str().unwrap_or("")) {
+                                Ok(n) => marks.push((n, None)),
+                                Err(m) => problems.push(Problem::new(
+                                    format!("{path}/ids/{k}"),
+                                    "invalid_argument",
+                                    m,
+                                )),
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(items) = o.get("items") {
+                match items.as_object().filter(|m| !m.is_empty()) {
+                    None => problems.push(Problem::new(
+                        format!("{path}/items"),
+                        "invalid_argument",
+                        "items must be an object of id to version, like {\"FT-3\":\"v:4\"}",
+                    )),
+                    Some(m) => {
+                        for (k, v) in m {
+                            let at = format!("{path}/items/{k}");
+                            let ver = v
+                                .as_str()
+                                .and_then(|s| s.strip_prefix("v:"))
+                                .and_then(|n| n.parse::<u32>().ok());
+                            match (flynnos_items::plan::parse_id(schema, k), ver) {
+                                (Ok(n), Some(v)) => marks.push((n, Some(v))),
+                                (Err(m), _) => {
+                                    problems.push(Problem::new(at, "invalid_argument", m))
+                                }
+                                (_, None) => problems.push(Problem::new(
+                                    at,
+                                    "invalid_argument",
+                                    "a version looks like \"v:4\"",
+                                )),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if problems.is_empty() {
+            Ok(marks)
+        } else {
+            Err(Failure {
+                code: problems[0].code,
+                message: format!("{} problem(s); nothing was written", problems.len()),
+                problems,
+                ..Default::default()
+            })
+        }
+    }
+
     /// Plan a batch: caps and plugin ops first (§2.4), then the item planner.
     /// Nothing is written; the plan is kept in memory for [`Tron::apply`].
     ///
@@ -500,13 +734,28 @@ where
         ops: &Value,
         presented: Option<Presented>,
     ) -> Result<PlanOut, Refused> {
-        let (expanded, reasons, plugin_ops) = self.expand(who, ops)?;
-        let mut planned = self.reader.plan_as(
-            &who.actor(),
-            who.role() == Role::Owner,
-            presented.as_ref(),
-            &expanded,
-        )?;
+        let Expanded {
+            ops: expanded,
+            reasons,
+            plugin_ops,
+            paths,
+            undos,
+        } = self.expand(who, ops)?;
+        let mut planned = self
+            .reader
+            .plan_as(
+                &who.actor(),
+                who.role() == Role::Owner,
+                presented.as_ref(),
+                &expanded,
+            )
+            .map_err(|r| match &paths {
+                Some(m) => crate::undo::remap_refused(r, m),
+                None => r,
+            })?;
+        if let Some(m) = &paths {
+            crate::undo::remap_planned(&mut planned, m, &undos);
+        }
         self.judge_plan(who, &mut planned, &reasons)?;
         let now = self.reader.now_ms();
         let mut im = self.im();
@@ -521,6 +770,20 @@ where
                 presented,
                 reasons,
                 plugin_ops,
+                undoes: undos.iter().map(|u| u.rc).collect(),
+                undo_deadline: undos.iter().map(|u| u.deadline).min(),
+                restored: undos
+                    .iter()
+                    .flat_map(|u| u.restored.iter().map(|(i, p)| (*i, p.clone(), u.rc)))
+                    .collect(),
+                relinked: undos
+                    .iter()
+                    .flat_map(|u| {
+                        u.relinked
+                            .iter()
+                            .map(|(f, t, to)| (f.clone(), t.clone(), to.clone(), u.rc))
+                    })
+                    .collect(),
                 expires_ms: now + PLAN_TTL_MS,
             },
         );
@@ -551,6 +814,28 @@ where
         if rec.expires_ms <= now {
             return Err(ApplyErr::Expired);
         }
+        // the undo window is checked again here, on the same clock
+        if let Some(d) = rec.undo_deadline
+            && now > d
+        {
+            let message = format!(
+                "the undo window ({} minutes after the write) closed after this plan was made; nothing was written",
+                crate::undo::UNDO_WINDOW_MS / 60_000
+            );
+            return Err(ApplyErr::Failed {
+                failure: Failure {
+                    code: "illegal_state",
+                    message: message.clone(),
+                    problems: vec![
+                        Problem::new("/plan_id", "illegal_state", message)
+                            .fix("plan the change back by hand"),
+                    ],
+                    ..Default::default()
+                },
+                ops: rec.ops,
+                presented: rec.presented,
+            });
+        }
         // the role is part of the record: a later batch reads it to tell a
         // field the owner set (CLU's KR-001)
         let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str()});
@@ -560,6 +845,27 @@ where
                     .iter()
                     .map(|(i, o)| (i.to_string(), json!(o)))
                     .collect::<Map<_, _>>(),
+            );
+        }
+        if !rec.undoes.is_empty() {
+            blob["undoes"] = json!(
+                rec.undoes
+                    .iter()
+                    .map(|n| format!("rc-{n}"))
+                    .collect::<Vec<_>>()
+            );
+            // fields as [item, pointer, rc]; links made again as
+            // ["link", from, type, to, rc]
+            blob["restored"] = json!(
+                rec.restored
+                    .iter()
+                    .map(|(i, p, rc)| json!([flynnos_items::ids::display(*i), p, rc]))
+                    .chain(
+                        rec.relinked
+                            .iter()
+                            .map(|(f, t, to, rc)| json!(["link", f, t, to, rc]))
+                    )
+                    .collect::<Vec<_>>()
             );
         }
         if !rec.reasons.is_empty() {
@@ -637,6 +943,22 @@ where
                 ));
             }
         };
+        // seen markers are a settings write, never part of an item batch
+        if let Some(i) = list
+            .iter()
+            .position(|o| o.get("op").and_then(Value::as_str) == Some("mark_seen"))
+        {
+            return Err(refuse(
+                format!("/ops/{i}/op"),
+                "not_supported",
+                if Self::is_seen_batch(ops) {
+                    "a batch of only mark_seen is applied by Tron::mark_seen_inline".into()
+                } else {
+                    "mark_seen goes in its own inline apply, not with item ops".into()
+                },
+                "send the mark_seen ops alone: {\"ops\":[{\"op\":\"mark_seen\",\"ids\":[\"FT-3\"]}]}",
+            ));
+        }
         let is_comment = |o: &Value| o.get("op").and_then(Value::as_str) == Some("comment");
         if list.iter().any(is_comment) {
             return self.inline_comments(who, list, key);
@@ -692,7 +1014,14 @@ where
                 ..Default::default()
             }));
         }
-        let (expanded, reasons, plugin_ops) = self.expand(who, ops).map_err(ApplyErr::Refused)?;
+        // inline ops are capture, create, tag and untag only (checked
+        // above), so nothing expands into several ops and paths stay as sent
+        let Expanded {
+            ops: expanded,
+            reasons,
+            plugin_ops,
+            ..
+        } = self.expand(who, ops).map_err(ApplyErr::Refused)?;
         let parsed = flynnos_items::plan::parse_ops(schema, &expanded).map_err(|problems| {
             ApplyErr::Refused(Refused {
                 problems,
@@ -911,16 +1240,26 @@ where
     /// Caps and plugin ops, op by op, before the planner sees the batch.
     /// Returns the batch with plugin ops replaced by their core ops and
     /// `reason`s taken off.
-    fn expand(&self, who: &Principal, ops: &Value) -> Result<(Value, ByOp, ByOp), Refused> {
+    fn expand(&self, who: &Principal, ops: &Value) -> Result<Expanded, Refused> {
         let mut reasons = BTreeMap::new();
         let mut plugin_ops = BTreeMap::new();
         let Some(list) = ops.as_array() else {
             // the planner says what is wrong with it
-            return Ok((ops.clone(), reasons, plugin_ops));
+            return Ok(Expanded {
+                ops: ops.clone(),
+                reasons,
+                plugin_ops,
+                paths: None,
+                undos: Vec::new(),
+            });
         };
         let schema = &**self.plugins.schema();
         let mut problems = Vec::new();
+        let mut conflicts = Vec::new();
         let mut out = Vec::with_capacity(list.len());
+        // where each op of `out` sat in the request
+        let mut paths: Vec<String> = Vec::with_capacity(list.len());
+        let mut undos = Vec::new();
         for (i, op) in list.iter().enumerate() {
             let path = format!("/ops/{i}");
             let mut op = op.clone();
@@ -943,6 +1282,45 @@ where
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            if name == "mark_seen" {
+                problems.push(
+                    Problem::new(
+                        format!("{path}/op"),
+                        "not_supported",
+                        "mark_seen is merge-safe and needs no plan: send it to apply as ops",
+                    )
+                    .fix("{\"ops\":[{\"op\":\"mark_seen\",\"ids\":[\"FT-3\"]}],\"idempotency_key\":\"k-...\"}"),
+                );
+                continue;
+            }
+            if name == "undo" {
+                // the receipt's inverse ops, read under the store's lock
+                let x = self
+                    .reader
+                    .read(|v, now| crate::undo::expand(schema, v, now, who, &op, &path));
+                match x {
+                    Ok(x) if undos.iter().any(|u: &crate::undo::Expansion| u.rc == x.rc) => {
+                        problems.push(Problem::new(
+                            format!("{path}/receipt"),
+                            "invalid_argument",
+                            format!("rc-{} is undone earlier in this batch already", x.rc),
+                        ));
+                    }
+                    Ok(x) => {
+                        for (k, o) in x.ops.iter().enumerate() {
+                            out.push(o.clone());
+                            paths.push(format!("{path}/undo/{k}"));
+                        }
+                        undos.push(x);
+                    }
+                    Err(r) => {
+                        problems.extend(r.problems);
+                        conflicts.extend(r.conflicts);
+                    }
+                }
+                continue;
+            }
+            paths.push(path.clone());
             if !self.plugins.is_op(&name) {
                 // the core `answer` is the owner's (tickets spec §8.2: the
                 // owner's words, verbatim); the role is TRON's, never the
@@ -976,11 +1354,20 @@ where
             }
         }
         if problems.is_empty() {
-            Ok((Value::Array(out), reasons, plugin_ops))
+            Ok(Expanded {
+                ops: Value::Array(out),
+                reasons,
+                plugin_ops,
+                paths: (!undos.is_empty()).then_some(paths),
+                undos,
+            })
         } else {
+            let lead = (!conflicts.is_empty() && problems.iter().all(|p| p.code == "conflict"))
+                .then_some("conflict");
             Err(Refused {
                 problems,
-                ..Default::default()
+                conflicts,
+                lead,
             })
         }
     }

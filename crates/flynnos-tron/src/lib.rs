@@ -38,6 +38,8 @@ pub mod mws;
 pub mod plugin;
 pub mod principal;
 mod rules;
+pub mod settings;
+pub mod undo;
 
 /// CLU, the rules layer, for plugins and tests that build rule packs.
 pub use clu;
@@ -46,6 +48,8 @@ pub use plugin::{
     Mode, OpCtx, OpHandler, OpSpec, Plugin, Plugins, PluginsBuilder, Rule, RulePack, RuleSet,
 };
 pub use principal::{Channel, OwnerProof, OwnerVerifier, Principal, Role};
+pub use settings::{SeenChange, SeenOut, SeenRow};
+pub use undo::UNDO_WINDOW_MS;
 
 use flynnos_items::store::{Clock, ItemReader, ItemStore, ItemWriter, Rng, Stamp};
 use std::sync::{Arc, Mutex};
@@ -104,6 +108,8 @@ pub struct Tron<S: disc::Store> {
     plugins: Plugins,
     cfg: TronConfig,
     interim: Mutex<interim::Interim>,
+    /// The settings namespace (seen markers), folded from the ledger.
+    settings: Mutex<settings::Settings>,
     /// Plan ids are drawn from it.
     rng: Arc<dyn Rng>,
 }
@@ -130,12 +136,14 @@ where
             return Err(OpenErr::SchemaMismatch);
         }
         let interim = interim::Interim::rebuild(&reader);
+        let settings = settings::Settings::rebuild(&reader);
         Ok(Tron {
             writer: Arc::new(writer),
             reader,
             plugins,
             cfg,
             interim: Mutex::new(interim),
+            settings: Mutex::new(settings),
             rng,
         })
     }

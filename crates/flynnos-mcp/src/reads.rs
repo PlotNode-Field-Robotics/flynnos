@@ -322,6 +322,7 @@ where
                 "cost_hint",
                 "count_only",
                 "label",
+                "seen",
             ],
         );
         let mut errs = Vec::new();

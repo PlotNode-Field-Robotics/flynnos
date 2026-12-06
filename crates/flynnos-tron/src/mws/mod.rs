@@ -1,5 +1,5 @@
 //! FlynnOS side of the shared MCP write-safety engine (`mws-engine`, S.A.W.
-//! PR #564), over the kernel's item store. Moved from the removed
+//! tag mws-v0.1.0), over the kernel's item store. Moved from the removed
 //! `flynnos-mws` crate. Only TRON builds these (the journal and the holds
 //! hold its writer), and until the engine drives writes (WP-12) it hands
 //! them out only in `conformance` builds: the journal appends whatever
