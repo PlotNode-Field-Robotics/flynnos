@@ -136,13 +136,7 @@ fn catalog_is_strict_honest_and_deterministic() {
             );
         }
     }
-    let size: usize = t
-        .core
-        .catalog
-        .iter()
-        .map(|d| serde_json::to_string(&d.to_tool()).unwrap().len())
-        .sum();
-    assert!(size < 16_000, "tools/list is {size} bytes");
+    // The size of tools/list is a token budget now: tests/budget.rs (F-023).
 }
 
 #[test]

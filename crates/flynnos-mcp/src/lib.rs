@@ -12,6 +12,7 @@
 //! as a whole.
 
 pub mod activity;
+pub mod budget;
 pub mod cli;
 pub mod core;
 pub mod reads;
@@ -22,5 +23,5 @@ pub mod validate;
 pub mod writes;
 
 pub use activity::CallMeta;
-pub use core::{Config, Core, Ident};
+pub use core::{Config, Core, Ident, server_instructions};
 pub use server::FlynnServer;

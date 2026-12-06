@@ -1,0 +1,168 @@
+//! The tool-surface checks (F-023), all offline and free: the token budget
+//! against the committed snapshot, the description lints, the overlap lint
+//! and the BM25 retrieval test. The snapshot is refreshed by
+//! `cargo run -p flynnos-mcp --bin tool-budget -- refresh`.
+
+use flynnos_mcp::budget::{self, Snapshot};
+use flynnos_mcp::{server_instructions, tools};
+
+fn snapshot() -> Snapshot {
+    let text = std::fs::read_to_string(budget::snapshot_path()).expect("tool-tokens.json");
+    Snapshot::parse(&text).expect("tool-tokens.json parses")
+}
+
+#[test]
+fn token_budget_holds_and_snapshot_is_fresh() {
+    let catalog = tools::catalog();
+    let r = budget::check(&catalog, &server_instructions(), &snapshot());
+    for w in &r.warnings {
+        eprintln!("warning: {w}");
+    }
+    eprintln!(
+        "always-loaded {} tokens, catalogue {} tokens",
+        r.always_loaded, r.catalogue
+    );
+    assert!(r.errors.is_empty(), "tool budget: {:#?}", r.errors);
+}
+
+#[test]
+fn limits_are_enforced() {
+    // The checker itself: break each limit on a copy and see it fail.
+    let catalog = tools::catalog();
+    let instr = server_instructions();
+    let good = Snapshot::estimate(&catalog, &instr);
+    assert!(budget::check(&catalog, &instr, &good).errors.is_empty());
+
+    let mut stale = good.clone();
+    stale.hash = "0".repeat(64);
+    assert!(budget::check(&catalog, &instr, &stale).errors[0].contains("stale"));
+
+    let mut fat = good.clone();
+    fat.tools[0].1 = budget::TOOL_MAX + 1;
+    assert!(
+        budget::check(&catalog, &instr, &fat)
+            .errors
+            .iter()
+            .any(|e| e.contains("max 600"))
+    );
+
+    let mut always = good.clone();
+    always.instructions_tokens = budget::ALWAYS_FAIL + 1;
+    assert!(
+        budget::check(&catalog, &instr, &always)
+            .errors
+            .iter()
+            .any(|e| e.contains("always-loaded"))
+    );
+    always.instructions_tokens = budget::ALWAYS_WARN + 1;
+    let r = budget::check(&catalog, &instr, &always);
+    assert!(r.errors.is_empty() && r.warnings.iter().any(|w| w.contains("always-loaded")));
+
+    let long = "x".repeat(budget::INSTRUCTIONS_MAX_CHARS + 1);
+    let mut s = good.clone();
+    s.hash = budget::surface_hash(&catalog, &long);
+    assert!(
+        budget::check(&catalog, &long, &s)
+            .errors
+            .iter()
+            .any(|e| e.contains("instructions"))
+    );
+}
+
+#[test]
+fn first_sentence_lint() {
+    for d in tools::catalog() {
+        let first = budget::first_sentence(&d.description);
+        assert!(!first.trim().is_empty(), "{}: empty first sentence", d.name);
+        assert!(
+            first.chars().count() <= budget::FIRST_SENTENCE_MAX,
+            "{}: first sentence is {} chars",
+            d.name,
+            first.chars().count()
+        );
+    }
+    assert_eq!(budget::first_sentence("Find it. Then more."), "Find it.");
+}
+
+#[test]
+fn always_load_marks_and_deterministic_list() {
+    let a = tools::catalog();
+    let b = tools::catalog();
+    let render = |c: &[tools::ToolDef]| {
+        serde_json::to_string(&c.iter().map(|d| d.to_tool()).collect::<Vec<_>>()).unwrap()
+    };
+    assert_eq!(render(&a), render(&b), "tools/list differs between runs");
+    let marked: Vec<&str> = a
+        .iter()
+        .filter(|d| {
+            serde_json::to_value(d.to_tool()).unwrap()["_meta"]["anthropic/alwaysLoad"]
+                == serde_json::json!(true)
+        })
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(marked, ["brief", "find", "get", "plan", "apply"]);
+    assert_eq!(budget::surface_hash(&a, "i"), budget::surface_hash(&b, "i"));
+}
+
+#[test]
+fn descriptions_do_not_overlap() {
+    let c = tools::catalog();
+    eprintln!(
+        "largest description overlap: {:.2}",
+        budget::max_overlap(&c)
+    );
+    let bad = budget::overlaps(&c, budget::OVERLAP_MAX);
+    assert!(
+        bad.is_empty(),
+        "descriptions too alike (Jaccard > {}): {bad:?}",
+        budget::OVERLAP_MAX
+    );
+    assert!(
+        !budget::overlaps(&c, -1.0).is_empty(),
+        "the lint must see pairs"
+    );
+}
+
+#[test]
+fn retrieval_finds_the_tool_in_the_top_five() {
+    let c = tools::catalog();
+    let text = include_str!("fixtures/tool-requests.tsv");
+    let (mut total, mut hit, mut top1) = (0, 0, 0);
+    let mut misses = Vec::new();
+    let mut per_tool = std::collections::BTreeMap::<&str, usize>::new();
+    for line in text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let (tool, req) = line.split_once('\t').expect("tool<TAB>request");
+        assert!(
+            c.iter().any(|d| d.name == tool),
+            "unknown tool {tool} in fixtures"
+        );
+        *per_tool.entry(tool).or_default() += 1;
+        let ranked = budget::bm25_rank(&c, req);
+        total += 1;
+        if ranked.iter().take(5).any(|n| n == tool) {
+            hit += 1;
+        } else {
+            misses.push(format!("{tool}: {req} -> {:?}", &ranked[..5]));
+        }
+        if ranked[0] == tool {
+            top1 += 1;
+        }
+    }
+    for d in &c {
+        assert!(
+            per_tool.get(d.name).copied().unwrap_or(0) >= 3,
+            "tool {} needs 3+ sample requests",
+            d.name
+        );
+    }
+    assert!(total >= 60, "only {total} sample requests");
+    let rate = hit as f64 / total as f64;
+    eprintln!("retrieval: top-5 {hit}/{total}, top-1 {top1}/{total}");
+    assert!(
+        rate >= budget::RETRIEVAL_MIN,
+        "top-5 rate {rate:.3}; misses: {misses:#?}"
+    );
+}

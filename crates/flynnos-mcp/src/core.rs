@@ -98,7 +98,7 @@ where
     }
 
     pub fn instructions(&self) -> String {
-        "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. Errors carry legal_next. Agent identity is self-asserted (the --agent flag or x-flynnos-agent header) until per-agent auth exists, so plan and key binding to an agent is nominal.".into()
+        server_instructions()
     }
 
     /// Dispatch one tool call. `args` is the raw arguments object.
@@ -582,4 +582,9 @@ pub(crate) fn qhash(args: &Value, skip: &[&str]) -> String {
 
 pub(crate) fn size_of(v: &Value) -> usize {
     bytes(v)
+}
+
+/// The server instructions (sent at initialize; counted in the token budget).
+pub fn server_instructions() -> String {
+    "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. Errors carry legal_next. Agent identity is self-asserted (the --agent flag or x-flynnos-agent header) until per-agent auth exists, so plan and key binding to an agent is nominal.".into()
 }

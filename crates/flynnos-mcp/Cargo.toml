@@ -14,12 +14,19 @@ name = "flynnos_mcp"
 name = "flynnos-mcp"
 path = "src/bin/flynnos-mcp.rs"
 
+# Dev tool, not run in CI: refreshes tool-tokens.json with count_tokens.
+[[bin]]
+name = "tool-budget"
+path = "src/bin/tool-budget.rs"
+
 [dependencies]
 flynnos-items = { path = "../flynnos-items" }
 # The kernel: the only writer. Every write tool is a call to it.
 flynnos-tron = { path = "../flynnos-tron" }
 disc = { path = "../disc" }
 disc-store-file = { path = "../disc-store-file" }
+# The snapshot's surface hash (std only).
+disc-sha256 = { path = "../disc-sha256" }
 # HomeZone (the home time zone, F-013): one value type, no global state.
 flynnos-platform = { path = "../flynnos-platform" }
 # LIGHTCYCLE: the live activity feed of tool calls (std only).
