@@ -95,6 +95,14 @@ where
         let mut fences = Vec::with_capacity(expect.fences.len());
         let mut holders: Vec<Option<String>> = Vec::with_capacity(expect.fences.len());
         for f in &expect.fences {
+            // A target the batch only tightens is listed so its version is
+            // minted, but a hold never blocks it (mws-engine 0.1.0). The
+            // item domain tightens nothing today (`only_tightens` is false).
+            if f.tightens {
+                fences.push(FenceCheck::Free);
+                holders.push(None);
+                continue;
+            }
             let Some(id) = self.id(&f.target) else {
                 // not an item: nothing can hold it
                 fences.push(FenceCheck::Free);
@@ -339,6 +347,13 @@ where
     }
 
     fn commit_atomic(&mut self, batch: &AtomicBatch) -> Result<AtomicResult, JournalError> {
+        // Fences are checked for `expect.principal` and the write is stamped
+        // for it, so it must be the intent's principal (mws-engine 0.1.0).
+        if batch.expect.principal != batch.intent.principal {
+            return Err(JournalError::Invalid(
+                "the fences were checked for a different principal than the intent's".into(),
+            ));
+        }
         let mut recs: Vec<WriteRec> = Vec::new();
         let mut steps: Vec<clu::Step> = Vec::new();
         // the reason each step gave, from the intent's steps (KR-001)
