@@ -1552,10 +1552,35 @@ fn seen_markers_through_get_find_and_mark_seen() {
     let g = t.ok("get", json!({"ids": ["FT-1"], "seen": true}), &f);
     assert_eq!(g["items"][0]["seen"], Value::Null);
     assert_eq!(g["items"][0]["unseen"], json!(true));
-    // the tickets view marks through TRON (no MCP tool yet)
-    let flynn = flynnos_tron::Principal::mcp("flynn", "flynn-s");
-    let m = t.core.tron.mark_seen(&flynn, &[(ft1, None)]).unwrap();
-    assert_eq!(m.marks[&ft1], 1);
+    // marking is a merge-safe op applied inline: no plan, no new tool
+    let m = t.ok(
+        "apply",
+        json!({"ops": [{"op": "mark_seen", "ids": ["FT-1"]}], "idempotency_key": "k-seen-001"}),
+        &f,
+    );
+    assert_eq!(m["data"]["seen"]["FT-1"], json!("v:1"));
+    assert_eq!(m["mws"]["outcome"], json!("applied"));
+    // the same key again is a replay; a mark that moves nothing writes nothing
+    let r = t.ok(
+        "apply",
+        json!({"ops": [{"op": "mark_seen", "ids": ["FT-1"]}], "idempotency_key": "k-seen-001"}),
+        &f,
+    );
+    assert!(r.to_string().contains("rc-"), "{r}");
+    let r = t.ok("apply", json!({"ops": [{"op": "mark_seen", "items": {"FT-1": "v:1"}}], "idempotency_key": "k-seen-00x"}), &f);
+    assert_eq!(r["mws"]["outcome"], json!("no_change"));
+    // anything else inline is refused; mark_seen inside a plan is refused
+    let (sc, err, _) = t.call("apply", json!({"ops": [{"op": "tag", "id": "FT-1", "tags": ["x"]}], "idempotency_key": "k-seen-00y"}), &f);
+    assert!(err && sc.to_string().contains("not_supported"), "{sc}");
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops": [{"op": "mark_seen", "ids": ["FT-1"]}]}),
+        &f,
+    );
+    assert!(err && sc.to_string().contains("not_supported"), "{sc}");
+    let (_, err, _) = t.call("apply", json!({"idempotency_key": "k-seen-00z"}), &f);
+    assert!(err, "plan_id or ops is needed");
+    let _ = ft1;
     let h = t.ok("history", json!({"id": "FT-1"}), &f);
     let g = t.ok("get", json!({"ids": ["FT-1"]}), &f);
     assert_eq!(
@@ -1595,7 +1620,11 @@ fn seen_markers_through_get_find_and_mark_seen() {
             .unwrap()
     );
     // mark all seen
-    t.core.tron.mark_all_seen(&flynn).unwrap();
+    t.ok(
+        "apply",
+        json!({"ops": [{"op": "mark_seen", "all": true}], "idempotency_key": "k-seen-002"}),
+        &f,
+    );
     let g = t.ok("get", json!({"ids": ["FT-1"], "seen": true}), &f);
     assert_eq!(g["items"][0]["unseen"], json!(false));
     // without an identity there is no marker

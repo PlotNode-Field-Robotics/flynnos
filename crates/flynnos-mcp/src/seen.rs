@@ -1,9 +1,8 @@
 //! The seen marker on the MCP surface (tickets spec §11.4, #114): `get` and
 //! `find` with `"seen":true` add the caller's marker to every item or row,
-//! moved by the tickets view through `Tron::mark_seen` (no MCP tool yet:
-//! the core profile has no room under its tools/list budget; it joins the
-//! deferred tools with `record`, `upload` and `show`). The marker itself lives in TRON's
-//! settings namespace (see `flynnos_tron::settings`), per agent name.
+//! moved by `apply` with inline ops (`{"ops":[{"op":"mark_seen",...}]}`,
+//! F-023: no new tools; `writes.rs`). The marker itself lives in TRON's
+//! settings namespace (`flynnos_tron::settings`), per agent name.
 
 use crate::core::{Core, Ident, vtok};
 use flynnos_items::plan::parse_id;

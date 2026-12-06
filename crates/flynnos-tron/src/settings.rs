@@ -223,6 +223,17 @@ where
         who: &Principal,
         marks: &[(u64, Option<u32>)],
     ) -> Result<SeenOut, Failure> {
+        self.mark_seen_with(who, marks, serde_json::Map::new())
+    }
+
+    /// [`Tron::mark_seen`] with more members for the batch's engine record
+    /// (the inline apply's key and request hash).
+    pub(crate) fn mark_seen_with(
+        &self,
+        who: &Principal,
+        marks: &[(u64, Option<u32>)],
+        extra: serde_json::Map<String, Value>,
+    ) -> Result<SeenOut, Failure> {
         if marks.is_empty() || marks.len() > MAX_SEEN_MARKS {
             return Err(Failure {
                 code: if marks.is_empty() {
@@ -286,12 +297,15 @@ where
         }
         let mut receipt = None;
         if !moving.is_empty() {
-            let blob = json!({
+            let mut blob = json!({
                 "settings": 1,
                 "ns": SEEN_NS,
                 "user": user,
                 "marks": moving.iter().map(|(id, v)| json!([display(*id), v])).collect::<Vec<_>>(),
             });
+            if let Some(b) = blob.as_object_mut() {
+                b.extend(extra);
+            }
             let c = self
                 .writer
                 .journal_only(&who.actor(), &self.stamp(who), blob)?;
@@ -310,16 +324,21 @@ where
         })
     }
 
-    /// "Mark all seen": every item that is not voided, at its current
-    /// version, in one batch.
-    pub fn mark_all_seen(&self, who: &Principal) -> Result<SeenOut, Failure> {
-        let ids: Vec<(u64, Option<u32>)> = self.reader.read(|v, _| {
+    /// Every item that is not voided, unmarked (at its current version).
+    pub(crate) fn all_items(&self) -> Vec<(u64, Option<u32>)> {
+        self.reader.read(|v, _| {
             v.items
                 .values()
                 .filter(|i| !i.voided)
                 .map(|i| (i.id, None))
                 .collect()
-        });
+        })
+    }
+
+    /// "Mark all seen": every item that is not voided, at its current
+    /// version, in one batch.
+    pub fn mark_all_seen(&self, who: &Principal) -> Result<SeenOut, Failure> {
+        let ids = self.all_items();
         if ids.is_empty() {
             return Ok(SeenOut {
                 marks: BTreeMap::new(),

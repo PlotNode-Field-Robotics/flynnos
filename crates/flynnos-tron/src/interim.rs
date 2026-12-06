@@ -493,6 +493,183 @@ where
         }
     }
 
+    /// Apply ops inline, without a plan, when every op is merge-safe and
+    /// needs no preview (F-023: no new tools; spec §8.1 one-call writes).
+    /// Today that is `mark_seen` ([`crate::settings`]); any other op is
+    /// `not_supported` here and goes through [`Tron::plan`] and
+    /// [`Tron::apply`].
+    ///
+    /// `{"op":"mark_seen","ids":["FT-3"]}` marks at the current version,
+    /// `{"op":"mark_seen","items":{"FT-3":"v:4"}}` at the version shown,
+    /// `{"op":"mark_seen","all":true}` every item. One batch, one key; a
+    /// call that moves no marker writes nothing (and binds no key: marks
+    /// are idempotent by themselves).
+    pub fn apply_inline(
+        &self,
+        who: &Principal,
+        ops: &Value,
+        key: &str,
+    ) -> Result<Done<crate::settings::SeenOut>, Failure> {
+        let actor = who.actor();
+        let hash = hash_value(&json!({"op": "apply", "ops": ops}));
+        let marks = self.inline_marks(ops)?;
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        let mut extra = Map::new();
+        extra.insert("interim".into(), json!(1));
+        extra.insert("op".into(), json!("apply"));
+        extra.insert("key".into(), json!(key));
+        extra.insert("hash".into(), json!(hash));
+        let out = self.mark_seen_with(who, &marks, extra)?;
+        if let Some(rc) = out.receipt {
+            im.bind(&actor.agent, key, &hash, rc);
+        }
+        Ok(Done::Applied(out))
+    }
+
+    /// The marks an inline batch asks for, or why it cannot be inline.
+    fn inline_marks(&self, ops: &Value) -> Result<Vec<(u64, Option<u32>)>, Failure> {
+        let schema = &**self.plugins.schema();
+        let mut problems = Vec::new();
+        let mut marks = Vec::new();
+        let list = ops.as_array().filter(|l| !l.is_empty() && l.len() <= 200);
+        let Some(list) = list else {
+            return Err(Failure {
+                code: "invalid_argument",
+                message: "ops must be a list of 1 to 200 operations".into(),
+                ..Default::default()
+            });
+        };
+        for (i, op) in list.iter().enumerate() {
+            let path = format!("/ops/{i}");
+            let name = op.get("op").and_then(Value::as_str).unwrap_or("");
+            if name != "mark_seen" {
+                problems.push(
+                    Problem::new(
+                        format!("{path}/op"),
+                        "not_supported",
+                        format!("op {name:?} is not applied inline; only mark_seen is"),
+                    )
+                    .fix("plan it, then apply the plan_id"),
+                );
+                continue;
+            }
+            let o = op.as_object().cloned().unwrap_or_default();
+            if let Some(k) = o
+                .keys()
+                .find(|k| !["op", "ids", "items", "all"].contains(&k.as_str()))
+            {
+                problems.push(Problem::new(
+                    format!("{path}/{k}"),
+                    "invalid_argument",
+                    format!("mark_seen takes ids, items or all, not {k}"),
+                ));
+                continue;
+            }
+            let given = ["ids", "items", "all"]
+                .iter()
+                .filter(|k| o.contains_key(**k))
+                .count();
+            if given != 1 {
+                problems.push(
+                    Problem::new(
+                        path.clone(),
+                        "invalid_argument",
+                        "mark_seen takes exactly one of ids, items or all",
+                    )
+                    .fix("{\"op\":\"mark_seen\",\"ids\":[\"FT-3\"]}"),
+                );
+                continue;
+            }
+            if let Some(a) = o.get("all") {
+                if a == &json!(true) {
+                    marks.extend(self.all_items());
+                } else {
+                    problems.push(Problem::new(
+                        format!("{path}/all"),
+                        "invalid_argument",
+                        "all must be true",
+                    ));
+                }
+            }
+            if let Some(ids) = o.get("ids") {
+                match ids.as_array().filter(|a| !a.is_empty()) {
+                    None => problems.push(Problem::new(
+                        format!("{path}/ids"),
+                        "invalid_argument",
+                        "ids must be a non-empty list of item ids",
+                    )),
+                    Some(a) => {
+                        for (k, x) in a.iter().enumerate() {
+                            match flynnos_items::plan::parse_id(schema, x.as_str().unwrap_or("")) {
+                                Ok(n) => marks.push((n, None)),
+                                Err(m) => problems.push(Problem::new(
+                                    format!("{path}/ids/{k}"),
+                                    "invalid_argument",
+                                    m,
+                                )),
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(items) = o.get("items") {
+                match items.as_object().filter(|m| !m.is_empty()) {
+                    None => problems.push(Problem::new(
+                        format!("{path}/items"),
+                        "invalid_argument",
+                        "items must be an object of id to version, like {\"FT-3\":\"v:4\"}",
+                    )),
+                    Some(m) => {
+                        for (k, v) in m {
+                            let at = format!("{path}/items/{k}");
+                            let ver = v
+                                .as_str()
+                                .and_then(|s| s.strip_prefix("v:"))
+                                .and_then(|n| n.parse::<u32>().ok());
+                            match (flynnos_items::plan::parse_id(schema, k), ver) {
+                                (Ok(n), Some(v)) => marks.push((n, Some(v))),
+                                (Err(m), _) => {
+                                    problems.push(Problem::new(at, "invalid_argument", m))
+                                }
+                                (_, None) => problems.push(Problem::new(
+                                    at,
+                                    "invalid_argument",
+                                    "a version looks like \"v:4\"",
+                                )),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if marks.len() > crate::settings::MAX_SEEN_MARKS && problems.is_empty() {
+            // every item at once: the store is small enough today; refuse
+            // rather than split one key over several batches
+            return Err(Failure {
+                code: "too_many",
+                message: format!(
+                    "{} items in one inline apply; at most {}",
+                    marks.len(),
+                    crate::settings::MAX_SEEN_MARKS
+                ),
+                ..Default::default()
+            });
+        }
+        if problems.is_empty() {
+            Ok(marks)
+        } else {
+            Err(Failure {
+                code: problems[0].code,
+                message: format!("{} problem(s); nothing was written", problems.len()),
+                problems,
+                ..Default::default()
+            })
+        }
+    }
+
     /// Plan a batch: caps and plugin ops first (§2.4), then the item planner.
     /// Nothing is written; the plan is kept in memory for [`Tron::apply`].
     ///
@@ -705,6 +882,17 @@ where
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            if name == "mark_seen" {
+                problems.push(
+                    Problem::new(
+                        format!("{path}/op"),
+                        "not_supported",
+                        "mark_seen is merge-safe and needs no plan: send it to apply as ops",
+                    )
+                    .fix("{\"ops\":[{\"op\":\"mark_seen\",\"ids\":[\"FT-3\"]}],\"idempotency_key\":\"k-...\"}"),
+                );
+                continue;
+            }
             if name == "undo" {
                 // the receipt's inverse ops, read under the store's lock
                 let x = self

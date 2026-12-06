@@ -644,6 +644,49 @@ where
 
     /// The first answer again, rebuilt from the ledger. A claim token is
     /// never stored, so it is not repeated.
+    /// `apply` with `ops`: merge-safe ops that need no plan (today
+    /// `mark_seen`, the per-user seen marker; spec §11.4).
+    fn apply_inline(&self, actor: &Actor, ops: &Value, key: &str) -> CallToolResult {
+        let op = "apply";
+        let o = match self.tron.apply_inline(&Self::principal(actor), ops, key) {
+            Ok(Done::Replay { rc, token }) => return self.replay(op, rc, token),
+            Ok(Done::Reused { rc }) => return self.reused(op, key, rc),
+            Ok(Done::Applied(o)) => o,
+            Err(f) => return self.failure(op, f, None, None),
+        };
+        let seen: serde_json::Map<String, Value> = self.store.read(|v, _| {
+            o.marks
+                .iter()
+                .map(|(i, n)| (id_str(self, v, *i), json!(vtok(*n))))
+                .collect()
+        });
+        let mws = json!({"shape": "write-result/0.1", "outcome": if o.receipt.is_some() {"applied"} else {"no_change"},
+            "repeat": "same_key", "operation": op, "applied_count": o.moved});
+        let shown = if seen.len() > 50 {
+            json!({"count": seen.len()})
+        } else {
+            Value::Object(seen)
+        };
+        let mut data = json!({"seen": shown, "moved": o.moved});
+        if let Some(rc) = o.receipt {
+            data["ledger"] = json!({"receipt": format!("rc-{rc}")});
+        }
+        write_done(
+            mws,
+            data,
+            &format!(
+                "Applied inline: {} seen marker(s) moved forward{}.",
+                o.moved,
+                if o.receipt.is_none() {
+                    "; nothing was written"
+                } else {
+                    ""
+                }
+            ),
+            false,
+        )
+    }
+
     pub(crate) fn replay(&self, op: &str, rc: u64, token: Option<String>) -> CallToolResult {
         let (mut mws, data, text) = self.store.read(|v, now| {
             let j = v.journal.get(&rc);
@@ -804,6 +847,21 @@ where
             Err(r) => return r,
         };
         let key = Self::key_of(args);
+        match (args.get("plan_id"), args.get("ops")) {
+            (None, Some(ops)) => return self.apply_inline(&actor, ops, &key),
+            (Some(_), Some(_)) | (None, None) => {
+                return arg_refused(
+                    self.def(op),
+                    &[crate::validate::ArgError {
+                        argument: "/plan_id".into(),
+                        code: "invalid_argument",
+                        message: "give plan_id (a plan), or ops (merge-safe ops inline), not both"
+                            .into(),
+                    }],
+                );
+            }
+            _ => {}
+        }
         let pid = args["plan_id"].as_str().unwrap_or("");
         let Some(n) = parse_prefixed(pid, "pl-") else {
             return arg_refused(

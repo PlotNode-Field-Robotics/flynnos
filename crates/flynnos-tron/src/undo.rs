@@ -123,6 +123,14 @@ impl Moved {
     ) {
         let it = &view.items[&id];
         let by = changed_by(view, id, last_seq, ptr);
+        let overlap = match ptr.strip_prefix("/fields/") {
+            Some(f) => vec![json!({
+                "field": f,
+                "value": it.fields.get(f).cloned().unwrap_or(Value::Null),
+                "by": by.as_ref().map(|b| b.0.clone()).unwrap_or_default(),
+            })],
+            None => vec![],
+        };
         let message = match &by {
             Some((agent, rc)) => format!("{message} ({agent} changed it after, in rc-{rc})"),
             None => message,
@@ -146,6 +154,7 @@ impl Moved {
             },
             changed: vec![ptr.to_owned()],
             wanted: vec![ptr.to_owned()],
+            overlap,
         });
     }
 }
@@ -531,6 +540,7 @@ pub(crate) fn expand(
                         changed_by: json!({"agent": x.by}),
                         changed: vec![format!("link:{}", r.ty)],
                         wanted: vec![format!("link:{}", r.ty)],
+                        overlap: vec![],
                     });
                 }
             }
@@ -555,6 +565,7 @@ pub(crate) fn expand(
                     changed_by: json!({"agent": again.by}),
                     changed: vec![format!("link:{}", r.ty)],
                     wanted: vec![format!("link:{}", r.ty)],
+                    overlap: vec![],
                 });
                 continue;
             }

@@ -114,7 +114,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "view":{"type":"string","enum":["summary","work","full","history"]},
                 "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Limit the fields object to these names."},
-                "seen":{"type":"boolean","description":"Add your seen marker: seen, unseen, changed_since_seen."},
+                "seen":{"type":"boolean"},
                 "max_bytes": max_bytes(),
                 "cost_hint":{"type":"boolean"}
             }), vec!["ids"]),
@@ -146,8 +146,8 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "apply",
             title: "Apply a plan (all or nothing)",
-            description: "INTERIM until the shared write engine lands. Commits a plan_id from plan, every op in it (up to 200, many items) all or nothing, in one ledger batch under one idempotency_key. If anything the plan read changed since, nothing is written and you get a conflict with the current state as JSON, who changed it, and a ready re-plan when it is safe. Retries are safe with the same idempotency_key. Example: {\"plan_id\":\"pl-4101\",\"idempotency_key\":\"k-3f9c2a77\"}.".into(),
-            schema: obj(json!({"plan_id":{"type":"string"},"idempotency_key": key_prop()}), vec!["plan_id","idempotency_key"]),
+            description: "INTERIM until the shared write engine lands. Commits a plan_id from plan, every op in it (up to 200, many items) all or nothing, in one ledger batch under one idempotency_key. If anything the plan read changed since, nothing is written and you get a conflict with the current state as JSON, who changed it, and a ready re-plan when it is safe. Retries are safe with the same idempotency_key. Example: {\"plan_id\":\"pl-4101\",\"idempotency_key\":\"k-3f9c2a77\"}. Merge-safe ops need no plan: {\"ops\":[{\"op\":\"mark_seen\",\"ids\":[\"FT-3\"]}]}.".into(),
+            schema: obj(json!({"plan_id":{"type":"string"},"ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},"idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: true, idempotent: true, write: true, always_load: true,
         },
         ToolDef {
