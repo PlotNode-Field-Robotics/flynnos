@@ -644,52 +644,6 @@ where
 
     /// The first answer again, rebuilt from the ledger. A claim token is
     /// never stored, so it is not repeated.
-    /// `apply` with `ops`: merge-safe ops that need no plan (today
-    /// `mark_seen`, the per-user seen marker; spec §11.4).
-    fn apply_seen_inline(&self, actor: &Actor, ops: &Value, key: &str) -> CallToolResult {
-        let op = "apply";
-        let o = match self
-            .tron
-            .mark_seen_inline(&Self::principal(actor), ops, key)
-        {
-            Ok(Done::Replay { rc, token }) => return self.replay(op, rc, token),
-            Ok(Done::Reused { rc }) => return self.reused(op, key, rc),
-            Ok(Done::Applied(o)) => o,
-            Err(f) => return self.failure(op, f, None, None),
-        };
-        let seen: serde_json::Map<String, Value> = self.store.read(|v, _| {
-            o.marks
-                .iter()
-                .map(|(i, n)| (id_str(self, v, *i), json!(vtok(*n))))
-                .collect()
-        });
-        let mws = json!({"shape": "write-result/0.1", "outcome": if o.receipt.is_some() {"applied"} else {"no_change"},
-            "repeat": "same_key", "operation": op, "applied_count": o.moved});
-        let shown = if seen.len() > 50 {
-            json!({"count": seen.len()})
-        } else {
-            Value::Object(seen)
-        };
-        let mut data = json!({"seen": shown, "moved": o.moved});
-        if let Some(rc) = o.receipt {
-            data["ledger"] = json!({"receipt": format!("rc-{rc}")});
-        }
-        write_done(
-            mws,
-            data,
-            &format!(
-                "Applied inline: {} seen marker(s) moved forward{}.",
-                o.moved,
-                if o.receipt.is_none() {
-                    "; nothing was written"
-                } else {
-                    ""
-                }
-            ),
-            false,
-        )
-    }
-
     pub(crate) fn replay(&self, op: &str, rc: u64, token: Option<String>) -> CallToolResult {
         let (mut mws, data, text) = self.store.read(|v, now| {
             let j = v.journal.get(&rc);
@@ -744,6 +698,58 @@ where
             mws.as_object_mut().map(|m| m.remove("object"));
         }
         write_done(mws, data, &text, false)
+    }
+
+    /// `apply` with `ops`: merge-safe ops that need no plan (today
+    /// `mark_seen`, the per-user seen marker; spec §11.4).
+    fn apply_seen_inline(&self, actor: &Actor, ops: &Value, key: &str) -> CallToolResult {
+        let op = "apply";
+        let p = Self::principal(actor);
+        let (o, replayed) = match self.tron.mark_seen_inline(&p, ops, key) {
+            Ok(Done::Replay { rc, .. }) => match self.tron.mark_seen_replayed(&p, ops, key, rc) {
+                Ok(o) => (o, true),
+                Err(f) => return self.failure(op, f, None, None),
+            },
+            Ok(Done::Reused { rc }) => return self.reused(op, key, rc),
+            Ok(Done::Applied(o)) => (o, false),
+            Err(f) => return self.failure(op, f, None, None),
+        };
+        let seen: serde_json::Map<String, Value> = self.store.read(|v, _| {
+            o.marks
+                .iter()
+                .map(|(i, n)| (id_str(self, v, *i), json!(vtok(*n))))
+                .collect()
+        });
+        let outcome = match (replayed, o.receipt) {
+            (true, _) => "replayed",
+            (false, Some(_)) => "applied",
+            (false, None) => "no_change",
+        };
+        let mws = json!({"shape": "write-result/0.1", "outcome": outcome,
+            "repeat": "same_key", "operation": op, "applied_count": o.moved});
+        let shown = if seen.len() > 50 {
+            json!({"count": seen.len()})
+        } else {
+            Value::Object(seen)
+        };
+        let mut data = json!({"seen": shown, "moved": o.moved});
+        if let Some(rc) = o.receipt {
+            data["ledger"] = json!({"receipt": format!("rc-{rc}")});
+        }
+        write_done(
+            mws,
+            data,
+            &format!(
+                "Applied inline: {} seen marker(s) moved forward{}.",
+                o.moved,
+                if o.receipt.is_none() {
+                    "; nothing was written"
+                } else {
+                    ""
+                }
+            ),
+            false,
+        )
     }
 
     // ------------------------------------------------------- INTERIM plan/apply

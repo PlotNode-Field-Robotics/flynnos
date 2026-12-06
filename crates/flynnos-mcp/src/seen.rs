@@ -33,6 +33,7 @@ where
                 .iter()
                 .flat_map(|c| c.reasons.iter().map(String::as_str))
                 .collect();
+            reasons.sort();
             reasons.dedup();
             let mut c = json!({"fields": row.fields(), "by": by});
             if !reasons.is_empty() {

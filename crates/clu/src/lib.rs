@@ -285,6 +285,10 @@ pub const PSEUDO_FIELDS: &[&str] = &["kind", "parent", "closed", "voided"];
 /// Creating an item sets its `kind`, its `parent`, that it is open (not
 /// `closed`) and that it is not `voided`.
 ///
+/// An undo is not the setter of what it puts back: a value it restored
+/// (listed in its engine record's `restored`) counts as set by whoever set it
+/// before the undone write.
+///
 /// A stand-in until K-3's per-field provenance labels (`label_of(id, field)
 /// == owner`); only TRON writes the engine record, so the role in it is the
 /// one TRON gave the writer.
@@ -300,17 +304,42 @@ pub fn set_by_owner(view: &View, item: ItemId, field: &str) -> bool {
         format!("/fields/{field}")
     };
     let created_sets = matches!(field, "kind" | "parent" | "closed" | "voided");
-    it.history
-        .iter()
-        .rev()
-        .find(|h| {
-            h.ev.changed().contains(&ptr)
-                || (pseudo && created_sets && matches!(h.ev, Event::Created { .. }))
-        })
-        .and_then(|h| view.journal.get(&h.meta.rc))
-        .and_then(|j| j.blob.get("role"))
-        .and_then(|r| r.as_str())
-        == Some(Role::Owner.as_str())
+    let name = flynnos_items::ids::display(item);
+    // An undo that put this field back (its engine record lists it under
+    // `restored` with the receipt it undid) did not set the value: whoever
+    // set it before that receipt did. Look again from there.
+    let mut before = u64::MAX;
+    loop {
+        let Some(h) = it.history.iter().rev().find(|h| {
+            h.seq < before
+                && (h.ev.changed().contains(&ptr)
+                    || (pseudo && created_sets && matches!(h.ev, Event::Created { .. })))
+        }) else {
+            return false;
+        };
+        let Some(j) = view.journal.get(&h.meta.rc) else {
+            return false;
+        };
+        let undone = j
+            .blob
+            .get("restored")
+            .and_then(|r| r.as_array())
+            .into_iter()
+            .flatten()
+            .find(|r| {
+                r.get(0).and_then(|x| x.as_str()) == Some(name.as_str())
+                    && r.get(1).and_then(|x| x.as_str()) == Some(ptr.as_str())
+            })
+            .and_then(|r| r.get(2))
+            .and_then(|x| x.as_u64())
+            .and_then(|rc| view.journal.get(&rc));
+        match undone {
+            Some(u) if u.first_seq < before => before = u.first_seq,
+            _ => {
+                return j.blob.get("role").and_then(|r| r.as_str()) == Some(Role::Owner.as_str());
+            }
+        }
+    }
 }
 
 /// Whether the owner made link record `no` (`LK-n`): the write whose batch

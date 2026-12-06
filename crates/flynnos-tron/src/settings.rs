@@ -175,6 +175,7 @@ fn seen_row(view: &View, user: &str, id: u64, seen: Option<u32>) -> Option<SeenR
                         .collect()
                 })
                 .unwrap_or_default();
+            reasons.sort();
             reasons.dedup();
             changes.push(SeenChange {
                 version: h.version,

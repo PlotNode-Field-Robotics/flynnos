@@ -56,6 +56,14 @@ pub(crate) struct Expansion {
     /// The preview row for the undo itself (receipt, inverse ops, kept
     /// comments).
     pub preview: Value,
+    /// When the window closes (the receipt's time plus [`UNDO_WINDOW_MS`]);
+    /// apply checks it again.
+    pub deadline: i64,
+    /// What the undo puts back, as `(item, history pointer)`: the value
+    /// there is the one set before the receipt, so its setter is that
+    /// value's setter, not the undo's writer (KR-001 reads this from the
+    /// undo's engine record, `restored`).
+    pub restored: Vec<(u64, String)>,
 }
 
 /// A receipt id `rc-N`.
@@ -104,13 +112,21 @@ struct Net {
 }
 
 /// The conflicts an undo found, collected so every one is reported at once.
-struct Moved {
+struct Moved<'a> {
+    schema: &'a dyn flynnos_items::Schema,
     path: String,
     problems: Vec<Problem>,
     conflicts: Vec<Conflict>,
 }
 
-impl Moved {
+impl Moved<'_> {
+    fn sensitive(&self, kind: &str, field: &str) -> bool {
+        self.schema
+            .kind(kind)
+            .and_then(|k| k.field(field))
+            .is_some_and(|f| flynnos_items::schema::is_sensitive(&f.ty))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
@@ -126,7 +142,11 @@ impl Moved {
         let overlap = match ptr.strip_prefix("/fields/") {
             Some(f) => vec![json!({
                 "field": f,
-                "value": it.fields.get(f).cloned().unwrap_or(Value::Null),
+                "value": if self.sensitive(&it.kind, f) {
+                    json!(flynnos_items::schema::MASK)
+                } else {
+                    it.fields.get(f).cloned().unwrap_or(Value::Null)
+                },
                 "by": by.as_ref().map(|b| b.0.clone()).unwrap_or_default(),
             })],
             None => vec![],
@@ -170,6 +190,7 @@ fn closed_text(c: &ClosedState) -> String {
 /// Build the inverse ops of `op` (`{"op":"undo","receipt":"rc-N"}`, its
 /// `reason` already taken off) at `path`, over `view` at `now`, for `who`.
 pub(crate) fn expand(
+    schema: &dyn flynnos_items::Schema,
     view: &View,
     now: i64,
     who: &Principal,
@@ -211,15 +232,23 @@ pub(crate) fn expand(
             format!("rc-{rc} is not a write in this store"),
         )));
     };
-    // only the write's own agent, or the owner
-    if who.role() != Role::Owner && who.agent() != j.meta.agent {
+    // Only the owner, or the write's own writer: the same agent name *and*
+    // the same role TRON stamped on the write. Agent names are
+    // self-asserted, so a name alone never reaches a write TRON stamped as
+    // the owner's.
+    let wrote_as = j.blob.get("role").and_then(Value::as_str);
+    // (the fused writers, comment and claim, stamp no role; nothing they
+    // write is undoable, and the checks below say so)
+    let own = who.agent() == j.meta.agent && wrote_as.is_none_or(|r| r == who.role().as_str());
+    if who.role() != Role::Owner && !own {
         return Err(refused(
             Problem::new(
                 &at,
                 "not_permitted",
                 format!(
-                    "rc-{rc} was written by {}; only its writer or the owner may undo it",
-                    j.meta.agent
+                    "rc-{rc} was written by {} ({}); only its writer or the owner may undo it",
+                    j.meta.agent,
+                    wrote_as.unwrap_or("unknown role")
                 ),
             )
             .fix("ask its writer or the owner to undo it, or plan the change by hand"),
@@ -351,12 +380,14 @@ pub(crate) fn expand(
 
     // Check every revert against the live state, and build the ops.
     let mut moved = Moved {
+        schema,
         path: at.clone(),
         problems: Vec::new(),
         conflicts: Vec::new(),
     };
     let (mut reopen, mut update, mut tags, mut links, mut close) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut restored: Vec<(u64, String)> = Vec::new();
     for (id, net) in &nets {
         let Some(it) = view.items.get(id) else {
             continue;
@@ -415,7 +446,11 @@ pub(crate) fn expand(
                 continue;
             }
             if it.fields.get(k) != after.as_ref() {
-                let now_v = it.fields.get(k).cloned().unwrap_or(Value::Null);
+                let now_v = if moved.sensitive(&it.kind, k) {
+                    json!(flynnos_items::schema::MASK)
+                } else {
+                    it.fields.get(k).cloned().unwrap_or(Value::Null)
+                };
                 moved.add(
                     view,
                     *id,
@@ -426,6 +461,7 @@ pub(crate) fn expand(
                 );
                 continue;
             }
+            restored.push((*id, format!("/fields/{k}")));
             match before {
                 Some(v) => {
                     set.insert(k.clone(), v.clone());
@@ -621,7 +657,13 @@ pub(crate) fn expand(
         "kept": kept,
         "expires_in_s": (UNDO_WINDOW_MS - age).max(0) / 1000,
     });
-    Ok(Expansion { rc, ops, preview })
+    Ok(Expansion {
+        rc,
+        ops,
+        preview,
+        deadline: j.meta.t + UNDO_WINDOW_MS,
+        restored,
+    })
 }
 
 fn note_fields(net: &mut Net, set: &FieldMap, unset: &[String], before: &FieldMap) {

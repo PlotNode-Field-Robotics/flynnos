@@ -895,3 +895,318 @@ fn mark_seen_applies_inline_with_a_key_that_survives_a_restart() {
         .unwrap_err();
     assert_eq!(r.problems[0].code, "not_supported");
 }
+
+// ------------------------------------------------------- review fixes
+
+#[test]
+fn a_name_alone_never_undoes_the_owners_write() {
+    let (t, _) = boot();
+    seed(&t);
+    let o = owner(&t);
+    let rc = run(
+        &t,
+        &o,
+        json!([{"op": "update", "id": "FT-1", "expected_version": ver(&t, "FT-1"), "set": {"status": "doing"}}]),
+    );
+    // an MCP caller asserting the owner's agent name, with a reason
+    let evil = Principal::mcp("flynn", "evil");
+    let r = t
+        .plan(
+            &evil,
+            &json!([{"op": "undo", "receipt": format!("rc-{rc}"), "reason": "trust me"}]),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
+    assert!(r.problems[0].message.contains("owner"), "{r:?}");
+    // and an agent's write is undone only by that agent in the same role
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "update", "id": "FT-1", "expected_version": ver(&t, "FT-1"), "set": {"priority": 2}}]),
+    );
+    let as_connector = Principal::connector("claude", "c-2");
+    let r = refusal(&t, &as_connector, rc);
+    assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
+}
+
+#[test]
+fn an_undo_restores_the_setter_too_so_kr_001_still_guards_the_owners_value() {
+    let (t, _) = boot();
+    seed(&t);
+    let o = owner(&t);
+    run(
+        &t,
+        &o,
+        json!([{"op": "update", "id": "FT-1", "expected_version": ver(&t, "FT-1"), "set": {"status": "doing"}}]),
+    );
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "update", "id": "FT-1", "expected_version": ver(&t, "FT-1"), "set": {"status": "done"}, "reason": "finished"}]),
+    );
+    // claude set it last, so its own undo needs no reason
+    let un = undo(&t, &agent(), rc);
+    assert_eq!(field(&t, "FT-1", "status"), Some(json!("doing")));
+    let blob = t.reader().read(|v, _| v.journal[&un].blob.clone());
+    assert_eq!(blob["restored"], json!([["FT-1", "/fields/status", rc]]));
+    // the value is the owner's again: another agent needs a reason
+    let r = t
+        .plan(
+            &other(),
+            &json!([{"op": "update", "id": "FT-1", "expected_version": ver(&t, "FT-1"), "set": {"status": "todo"}}]),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
+    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    // undo of the undo changes the owner's value again: it needs a reason,
+    // and then claude is the setter of what it puts back
+    let r = refusal(&t, &agent(), un);
+    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "undo", "receipt": format!("rc-{un}"), "reason": "it was done after all"}]),
+    );
+    assert_eq!(field(&t, "FT-1", "status"), Some(json!("done")));
+    run(
+        &t,
+        &other(),
+        json!([{"op": "update", "id": "FT-1", "expected_version": ver(&t, "FT-1"), "set": {"status": "todo"}}]),
+    );
+}
+
+#[test]
+fn the_window_is_checked_again_at_apply() {
+    let (t, clock) = boot();
+    seed(&t);
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "update", "id": "FT-1", "expected_version": ver(&t, "FT-1"), "set": {"status": "doing"}}]),
+    );
+    clock.advance(UNDO_WINDOW_MS - 60_000);
+    let p = t
+        .plan(
+            &agent(),
+            &json!([{"op": "undo", "receipt": format!("rc-{rc}")}]),
+            None,
+        )
+        .unwrap();
+    // the plan is still live (10 minutes), the window is not
+    clock.advance(120_000);
+    match t.apply(&agent(), p.n, "k-late-window") {
+        Err(ApplyErr::Failed { failure, .. }) => {
+            assert_eq!(failure.code, "illegal_state");
+            assert!(failure.message.contains("window"), "{}", failure.message);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(field(&t, "FT-1", "status"), Some(json!("doing")));
+}
+
+#[test]
+fn the_same_receipt_twice_in_one_batch_is_refused() {
+    let (t, _) = boot();
+    seed(&t);
+    let rc = run(
+        &t,
+        &agent(),
+        json!([{"op": "tag", "id": "FT-1", "tags": ["x"]}]),
+    );
+    let r = t
+        .plan(
+            &agent(),
+            &json!([
+                {"op": "undo", "receipt": format!("rc-{rc}")},
+                {"op": "undo", "receipt": format!("rc-{rc}")}
+            ]),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(r.problems.len(), 1, "{r:?}");
+    assert_eq!(r.problems[0].path, "/ops/1/receipt");
+}
+
+#[test]
+fn inline_mark_seen_of_more_than_one_batch_is_chunked_under_one_key() {
+    let (t, _) = boot();
+    for b in 0..21 {
+        let ops: Vec<Value> = (0..50)
+            .map(|i| json!({"op": "create", "kind": "task", "fields": {"title": format!("t{b}-{i}")}}))
+            .collect();
+        run(&t, &agent(), Value::Array(ops));
+    }
+    let o = owner(&t);
+    let ops = json!([{"op": "mark_seen", "all": true}]);
+    let out = match t.mark_seen_inline(&o, &ops, "k-all-1").unwrap() {
+        Done::Applied(out) => out,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(out.moved, 1050);
+    assert_eq!(t.seen("flynn").len(), 1050);
+    let rc = out.receipt.unwrap();
+    match t.mark_seen_inline(&o, &ops, "k-all-1").unwrap() {
+        Done::Replay { rc: r, .. } => {
+            assert_eq!(r, rc);
+            let again = t.mark_seen_replayed(&o, &ops, "k-all-1", r).unwrap();
+            assert_eq!((again.moved, again.marks.len()), (1050, 1050));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+mod answers {
+    use super::*;
+    use flynnos_items::Schema;
+    use flynnos_items::schema::{FieldSpec, FieldType, KindSpec, LinkType, Questions};
+
+    struct Q(Vec<KindSpec>, bool);
+    impl Schema for Q {
+        fn name(&self) -> &str {
+            "undo-questions-test/1"
+        }
+        fn kinds(&self) -> &[KindSpec] {
+            &self.0
+        }
+        fn link_types(&self) -> &[LinkType] {
+            &[]
+        }
+        fn summary_fields(&self) -> &[&str] {
+            &["title", "status"]
+        }
+        fn questions(&self) -> Option<Questions> {
+            self.1.then(|| Questions {
+                kind: "question".into(),
+                asked: "asked".into(),
+                answered: "answered".into(),
+            })
+        }
+    }
+
+    fn boot_q() -> Tron<MemStore> {
+        boot_q_on(MemStore::new(), true)
+    }
+
+    fn boot_q_on<S: disc::Store>(store: S, gate: bool) -> Tron<S>
+    where
+        S::Error: std::fmt::Debug,
+    {
+        let mut b = Plugins::builder();
+        b.add(Plugin {
+            schema: Arc::new(Q(
+                vec![KindSpec {
+                    name: "question".into(),
+                    prefix: "FT".into(),
+                    parent_kinds: vec![],
+                    fields: vec![
+                        FieldSpec::new("title", FieldType::Text { max: 200 }, true, ""),
+                        FieldSpec::new(
+                            "status",
+                            FieldType::Enum(
+                                ["open", "asked", "answered", "dropped"]
+                                    .map(String::from)
+                                    .to_vec(),
+                            ),
+                            false,
+                            "",
+                        ),
+                        FieldSpec::new("note", FieldType::Text { max: 200 }, false, ""),
+                        FieldSpec::new("answer", FieldType::Text { max: 8000 }, false, ""),
+                    ],
+                }],
+                gate,
+            )),
+            ops: vec![],
+            rules: RulePack::default(),
+        })
+        .unwrap();
+        Tron::boot(
+            store,
+            b.build(),
+            TronConfig {
+                owner_verifier: Some(Arc::new(TestVerifier)),
+                exporter: None,
+            },
+            Arc::new(ManualClock::new(1_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_agent_undo_can_never_revert_or_unset_the_owners_answer() {
+        let t = boot_q();
+        run(
+            &t,
+            &agent(),
+            json!([{"op": "create", "kind": "question", "fields": {"title": "Which one?", "status": "asked"}}]),
+        );
+        let o = owner(&t);
+        let rc = run(
+            &t,
+            &o,
+            json!([{"op": "answer", "id": "FT-1", "expected_version": ver(&t, "FT-1"), "answer": "the black one"}]),
+        );
+        assert_eq!(field(&t, "FT-1", "answer"), Some(json!("the black one")));
+        // not the agent's write, whatever name or reason it sends
+        for who in [agent(), Principal::mcp("flynn", "evil")] {
+            let r = t
+                .plan(
+                    &who,
+                    &json!([{"op": "undo", "receipt": format!("rc-{rc}"), "reason": "please"}]),
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
+        }
+        assert_eq!(field(&t, "FT-1", "answer"), Some(json!("the black one")));
+        // the owner's own undo goes through the planner like any write
+        undo(&t, &o, rc);
+        assert_eq!(field(&t, "FT-1", "answer"), None);
+    }
+
+    #[test]
+    fn the_planners_answer_gate_judges_an_undos_inverse_ops() {
+        // An agent's write of `answer` cannot be made now (F-025). One made
+        // before the gate existed (the same store opened without it) is
+        // still the agent's to undo, and its undo would unset the answer:
+        // the planner's gate refuses the inverse op like any other.
+        let dir = std::env::temp_dir().join(format!("flynnos-undo-f025-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ledger.disc");
+        let _ = std::fs::remove_file(&path);
+        let file = || FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
+        let rc;
+        {
+            let t = boot_q_on(file(), false);
+            run(
+                &t,
+                &agent(),
+                json!([{"op": "create", "kind": "question", "fields": {"title": "Which one?", "status": "asked"}}]),
+            );
+            rc = run(
+                &t,
+                &agent(),
+                json!([{"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"answer": "a guess"}}]),
+            );
+            t.sync().unwrap();
+        }
+        let t = boot_q_on(file(), true);
+        let r = t
+            .plan(
+                &agent(),
+                &json!([{"op": "undo", "receipt": format!("rc-{rc}"), "reason": "wrong"}]),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
+        assert_eq!(r.problems[0].path, "/ops/0/undo/0/answer", "{r:?}");
+        // the owner may
+        undo(&t, &owner(&t), rc);
+        assert_eq!(field(&t, "FT-1", "answer"), None);
+        drop(t);
+        let _ = std::fs::remove_file(&path);
+    }
+}

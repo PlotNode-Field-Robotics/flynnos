@@ -52,6 +52,11 @@ pub(crate) struct PlanRec {
     plugin_ops: BTreeMap<usize, String>,
     /// the receipts this plan undoes (`undo` ops), for its engine record
     undoes: Vec<u64>,
+    /// the earliest undo window end of those receipts: apply checks it
+    undo_deadline: Option<i64>,
+    /// what the undos put back (item, history pointer, receipt undone),
+    /// for its engine record (`restored`, read by KR-001)
+    restored: Vec<(u64, String, u64)>,
     expires_ms: i64,
 }
 
@@ -501,9 +506,10 @@ where
     ///
     /// `{"op":"mark_seen","ids":["FT-3"]}` marks at the current version,
     /// `{"op":"mark_seen","items":{"FT-3":"v:4"}}` at the version shown,
-    /// `{"op":"mark_seen","all":true}` every item. One batch, one key; a
-    /// call that moves no marker writes nothing (and binds no key: marks
-    /// are idempotent by themselves).
+    /// `{"op":"mark_seen","all":true}` every item. One key; up to
+    /// [`crate::settings::MAX_SEEN_MARKS`] marks a batch. A call that moves
+    /// no marker writes nothing (and binds no key: marks are idempotent by
+    /// themselves).
     pub fn mark_seen_inline(
         &self,
         who: &Principal,
@@ -522,11 +528,58 @@ where
         extra.insert("op".into(), json!("apply"));
         extra.insert("key".into(), json!(key));
         extra.insert("hash".into(), json!(hash));
-        let out = self.mark_seen_with(who, &marks, extra)?;
-        if let Some(rc) = out.receipt {
-            im.bind(&actor.agent, key, &hash, rc);
+        // in batches of at most MAX_SEEN_MARKS, like mark_all_seen; each
+        // batch carries the key, so a retry after a partial run replays the
+        // last one and the marks (which only move forward) stay right
+        let mut out = crate::settings::SeenOut {
+            marks: Default::default(),
+            moved: 0,
+            receipt: None,
+        };
+        for chunk in marks.chunks(crate::settings::MAX_SEEN_MARKS) {
+            let o = self.mark_seen_with(who, chunk, extra.clone())?;
+            if let Some(rc) = o.receipt {
+                im.bind(&actor.agent, key, &hash, rc);
+            }
+            out.marks.extend(o.marks);
+            out.moved += o.moved;
+            out.receipt = o.receipt.or(out.receipt);
         }
         Ok(Done::Applied(out))
+    }
+
+    /// The answer an inline `mark_seen` gave, for a replay of the same
+    /// request under the same key (`rc` is the receipt the key is bound
+    /// to): the requested items' markers as they are now, and how many
+    /// markers the request's batches moved.
+    pub fn mark_seen_replayed(
+        &self,
+        who: &Principal,
+        ops: &Value,
+        key: &str,
+        rc: u64,
+    ) -> Result<crate::settings::SeenOut, Failure> {
+        let marks = self.inline_marks(ops)?;
+        let agent = who.agent().to_owned();
+        let moved = self.reader.read(|v, _| {
+            v.journal
+                .values()
+                .filter(|j| {
+                    j.meta.agent == agent && j.blob.get("key").and_then(Value::as_str) == Some(key)
+                })
+                .filter_map(|j| j.blob.get("marks").and_then(Value::as_array))
+                .map(Vec::len)
+                .sum()
+        });
+        let now = self.seen(&agent);
+        Ok(crate::settings::SeenOut {
+            marks: marks
+                .iter()
+                .map(|(id, _)| (*id, now.get(id).copied().unwrap_or(0)))
+                .collect(),
+            moved,
+            receipt: Some(rc),
+        })
     }
 
     /// The marks an inline batch asks for, or why it cannot be inline.
@@ -645,19 +698,6 @@ where
                 }
             }
         }
-        if marks.len() > crate::settings::MAX_SEEN_MARKS && problems.is_empty() {
-            // every item at once: the store is small enough today; refuse
-            // rather than split one key over several batches
-            return Err(Failure {
-                code: "too_many",
-                message: format!(
-                    "{} items in one inline apply; at most {}",
-                    marks.len(),
-                    crate::settings::MAX_SEEN_MARKS
-                ),
-                ..Default::default()
-            });
-        }
         if problems.is_empty() {
             Ok(marks)
         } else {
@@ -719,6 +759,11 @@ where
                 reasons,
                 plugin_ops,
                 undoes: undos.iter().map(|u| u.rc).collect(),
+                undo_deadline: undos.iter().map(|u| u.deadline).min(),
+                restored: undos
+                    .iter()
+                    .flat_map(|u| u.restored.iter().map(|(i, p)| (*i, p.clone(), u.rc)))
+                    .collect(),
                 expires_ms: now + PLAN_TTL_MS,
             },
         );
@@ -749,6 +794,28 @@ where
         if rec.expires_ms <= now {
             return Err(ApplyErr::Expired);
         }
+        // the undo window is checked again here, on the same clock
+        if let Some(d) = rec.undo_deadline
+            && now > d
+        {
+            let message = format!(
+                "the undo window ({} minutes after the write) closed after this plan was made; nothing was written",
+                crate::undo::UNDO_WINDOW_MS / 60_000
+            );
+            return Err(ApplyErr::Failed {
+                failure: Failure {
+                    code: "illegal_state",
+                    message: message.clone(),
+                    problems: vec![
+                        Problem::new("/plan_id", "illegal_state", message)
+                            .fix("plan the change back by hand"),
+                    ],
+                    ..Default::default()
+                },
+                ops: rec.ops,
+                presented: rec.presented,
+            });
+        }
         // the role is part of the record: a later batch reads it to tell a
         // field the owner set (CLU's KR-001)
         let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str()});
@@ -765,6 +832,12 @@ where
                 rec.undoes
                     .iter()
                     .map(|n| format!("rc-{n}"))
+                    .collect::<Vec<_>>()
+            );
+            blob["restored"] = json!(
+                rec.restored
+                    .iter()
+                    .map(|(i, p, rc)| json!([flynnos_items::ids::display(*i), p, rc]))
                     .collect::<Vec<_>>()
             );
         }
@@ -897,8 +970,15 @@ where
                 // the receipt's inverse ops, read under the store's lock
                 let x = self
                     .reader
-                    .read(|v, now| crate::undo::expand(v, now, who, &op, &path));
+                    .read(|v, now| crate::undo::expand(schema, v, now, who, &op, &path));
                 match x {
+                    Ok(x) if undos.iter().any(|u: &crate::undo::Expansion| u.rc == x.rc) => {
+                        problems.push(Problem::new(
+                            format!("{path}/receipt"),
+                            "invalid_argument",
+                            format!("rc-{} is undone earlier in this batch already", x.rc),
+                        ));
+                    }
                     Ok(x) => {
                         for (k, o) in x.ops.iter().enumerate() {
                             out.push(o.clone());

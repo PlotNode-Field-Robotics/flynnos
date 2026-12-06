@@ -61,10 +61,10 @@ fn find_query_props() -> Value {
         "state":{"type":"string","enum":["open","closed","any"]},
         "filter":{"type":"object","description":"field -> value, or field -> {op: value}."},
         "text":{"type":"string","maxLength":200,"description":"All words must match."},
-        "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Row fields."},
+        "fields":{"type":"array","items":{"type":"string"},"maxItems":20},
         "order":{"type":"string","enum":["id","-id","updated","-updated"]},
-        "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Rows per page."},
-        "cursor":{"type":"string","description":"next_cursor from the last page."},
+        "limit":{"type":"integer","minimum":1,"maximum":200},
+        "cursor":{"type":"string"},
         "count_only":{"type":"boolean"},
         "seen":{"type":"boolean"}
     })
@@ -86,7 +86,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search (look up, locate), list and count items (tasks, epics, tickets) by kind, status, tag, text or filter. Takes queries (1 to 10; even one is a list). Returns results[] of compact rows and a cursor; rows carry v for expected_version. Examples: {\"queries\":[{\"text\":\"login\"}]}; {\"queries\":[{\"kinds\":[\"task\"],\"filter\":{\"status\":\"doing\"}},{\"count_only\":true}]}. Filter keys: item fields, kind, parent, closed, claimed, blocked, has_children; operators: eq, ne, in, lt, lte, gt, gte, exists, contains. Queries share max_bytes; a cut one reports next_cursor, an unaffordable one skipped_queries. view:logs = log feed. Read-only.".into(),
+            description: "Search (look up, locate), list and count items (tasks, epics, tickets) by kind, status, tag, text or filter. Takes queries (1 to 10; even one is a list). Rows are compact and carry v (expected_version). Example: {\"queries\":[{\"text\":\"login\"},{\"filter\":{\"status\":\"doing\"},\"count_only\":true}]}. Filter keys: item fields, kind, parent, closed, claimed, blocked, has_children; ops: eq ne in lt lte gt gte exists contains. Queries share max_bytes (cut: next_cursor, skipped_queries). view:logs = log feed. Read-only.".into(),
             schema: {
                 // Everything is a batch: one query is a one-item list. The
                 // Query schema is inline (it is used once; no $ref needed).

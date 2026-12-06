@@ -1566,7 +1566,13 @@ fn seen_markers_through_get_find_and_mark_seen() {
         json!({"ops": [{"op": "mark_seen", "ids": ["FT-1"]}], "idempotency_key": "k-seen-001"}),
         &f,
     );
-    assert!(r.to_string().contains("rc-"), "{r}");
+    assert_eq!(r["mws"]["outcome"], json!("replayed"));
+    assert_eq!(
+        r["data"]["seen"], m["data"]["seen"],
+        "a replay answers like the first call"
+    );
+    assert_eq!(r["data"]["moved"], m["data"]["moved"]);
+    assert_eq!(r["data"]["ledger"], m["data"]["ledger"]);
     let r = t.ok("apply", json!({"ops": [{"op": "mark_seen", "items": {"FT-1": "v:1"}}], "idempotency_key": "k-seen-00x"}), &f);
     assert_eq!(r["mws"]["outcome"], json!("no_change"));
     // anything else inline is refused; mark_seen inside a plan is refused
