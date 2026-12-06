@@ -49,7 +49,7 @@ Claude (Anthropic cloud) ──HTTPS──▶ Cloudflare edge ──tunnel──
                                     (2nd layer)                      │ http://127.0.0.1:PORT
                                                                      ▼
  GRID (flynnosd) [remote] ┌───────────────────────────────────────────────────────────┐
- runs as user `flynnos`   │ /.well-known/oauth-protected-resource[/mcp]   (RFC 9728)   │
+                          │ /.well-known/oauth-protected-resource[/mcp]   (RFC 9728)   │
                           │ /.well-known/oauth-authorization-server       (RFC 8414)   │
  flynnos_mcp::remote      │ /authorize  /authorize/confirm  /token  /revoke            │
  (router)                 │ /mcp  ← bearer → grant → identity {agent, session, scopes} │
@@ -58,19 +58,22 @@ Claude (Anthropic cloud) ──HTTPS──▶ Cloudflare edge ──tunnel──
                                          ▼                           ▼
                                        ledger            /var/lib/flynnos/auth/ (0700)
                                                                      ▲
-              sudo -u flynnos flynnosd grants set-pin | unlock | list | revoke | pending | approve
+              (as GRID's user) flynnosd grants set-pin | unlock | list | revoke | pending | approve
 ```
 
 - **GRID serves it.** The remote endpoints are a router in the library
   (`flynnos_mcp::remote`) that GRID (`flynnosd`, which owns the kernel) serves
   when the config has a `[remote]` section. It shares GRID's kernel, I/O TOWER
   bus and RECOGNIZER, like the hub socket does.
-- **A dedicated service user.** GRID runs as a system user `flynnos` that owns
-  `/var/lib/flynnos`; `auth/` is 0700 and its files 0600. The owner's login
-  user (and Claude over SSH as that user) cannot read the PIN hash or the
-  grant store without sudo. Whether Claude keeps sudo on ARCADE is the owner's
-  call (§11); without that, a shell-level Claude can bypass the PIN, and this
-  design says so rather than pretend otherwise.
+- **Users on ARCADE.** `auth/` is 0700 and its files 0600, owned by the user
+  GRID runs as. Claude has its own account `claude` on ARCADE with full sudo
+  (owner's decision, 2026-12-06); the Claude app's MCP transport uses a
+  dedicated key on the owner's account restricted to
+  `command="/usr/local/bin/flynnos-mcp ..."` (no shell). So the PIN protects
+  against outsiders, not against Claude (§3, accepted risk). The code takes
+  the data dir and user from config, so GRID can later move to a dedicated
+  service user `flynnos` owning `/var/lib/flynnos` without code changes; that
+  is designed for but not required now.
 - **Identity comes only from the token** (§6.2). The handler ignores the
   `x-flynnos-agent` / `x-flynnos-session` headers on this router (a mismatch
   is audited). There is no static bearer token in this mode.
@@ -123,9 +126,19 @@ Who can reach what:
 | A client acting for the owner (Claude and all its subagents) | `/mcp` with its grant | what the grant's effective scopes allow, as its own `remote-` agent | more scopes; another grant's session; a stdio agent's claims or undo; owner level |
 | A holder of a leaked access token | `/mcp` until expiry or revocation | what the grant allows, for at most 1 h | a refresh, other grants, owner level |
 | A holder of a leaked refresh token | `/token` | rotate it; the real client's next refresh then trips reuse detection (§6) | a silent, lasting second copy |
-| A shell as the owner's login user on ARCADE, without sudo (the owner, or Claude over SSH, F-029) | stdio MCP, as today | everything stdio gives | the PIN, its hash, the grant store (`flynnos`-owned, 0700) |
-| A shell with sudo, the `flynnos` user, or root | everything | — | out of scope: that is the whole machine (§11) |
+| The Claude app's restricted SSH key on the owner's account | `flynnos-mcp` over stdio only (forced command, no shell) | everything stdio gives, as its self-asserted agent | a shell; a `remote-` agent name |
+| Claude's own `claude` account on ARCADE (full sudo) | everything, as root | everything | **accepted risk**: Claude-as-root is trusted (below) |
+| Any other shell as root or as GRID's user | everything | — | out of scope: that is the whole machine |
 | Cloudflare | TLS plaintext at the edge | see traffic in transit, including tokens and a PIN typed on the consent page | tokens at rest (only hashes are stored) |
+
+**Accepted risk: Claude with root on ARCADE** (owner's decision, 2026-12-06).
+Claude's `claude` account has full sudo, so a shell-level Claude can read the
+PIN hash, edit the grant store, approve a consent request locally or run
+anything as GRID's user. The PIN and the consent gate protect against
+outsiders, not against Claude. What covers Claude here is audit, not
+prevention: every grant change is an I/O TOWER event, every root action is in
+the sudo log, and `flynnosd grants list` shows every live grant. A later
+dedicated service user (§2) narrows only what Claude can do without sudo.
 
 Threats and answers:
 
@@ -163,7 +176,7 @@ Threats and answers:
    on `mcp.plotnode.io`; Cloudflare Access in front of the page and the
    lockout limit what a phisher can do with it; passkeys remove it later.
 5. **Offline cracking of the PIN hash.** Answer: Argon2id (memory-hard), the
-   file is `flynnos`-owned, excluded from exports and backups, and the PIN is
+   file is 0600 in a 0700 dir, excluded from exports and backups, and the PIN is
    at least 8 characters; `set-pin` warns about digits-only PINs under 10
    characters. Because Cloudflare sees the PIN in transit, rotate it with
    `set-pin` from time to time, and passkeys move up the list.
@@ -205,8 +218,8 @@ Threats and answers:
 13. **SSRF through CIMD.** The server never fetches client metadata documents:
     clients are pinned in config (§4).
 14. **Grant store disclosure.** Tokens and codes are stored only as SHA-256
-    hashes (256-bit tokens), the PIN only as Argon2id; `auth/` is
-    `flynnos`-owned, mode 0700, and both `flynnosd export` and backups leave
+    hashes (256-bit tokens), the PIN only as Argon2id; `auth/` is mode 0700,
+    files 0600, and both `flynnosd export` and backups leave
     it out.
 15. **Logs leaking secrets.** Nothing logs a token, code, PIN, cookie, the
     `Authorization` header or a `/token` or `/authorize/confirm` body; logs
@@ -249,7 +262,7 @@ one place where Cloudflare Access adds real protection, hence "recommended".)
 
 ### 5.1 The PIN
 
-`sudo -u flynnos flynnosd grants set-pin` asks for a PIN twice without echo
+`flynnosd grants set-pin` (run as GRID's user) asks for a PIN twice without echo
 and stores an Argon2id hash (m=19 MiB, t=2, p=1, in a PHC-style string) in
 `auth/pin`. Claude never sees or stores it. Changing the PIN does not touch
 live grants; setting it also clears a lock. Without a PIN, the consent page
@@ -378,7 +391,7 @@ scope idea from IsoKron):
 ### 6.3 The grant store
 
 `/var/lib/flynnos/auth/` (that is, `<data dir>/auth/`; dir 0700, files 0600,
-owned by `flynnos`):
+owned by GRID's user):
 - `.lock`: a stable lock file, never replaced. Every change takes an
   exclusive `flock` on it, **reads `grants.json` from disk**, changes it,
   writes it atomically (temp file, fsync, rename, fsync dir) and releases the
@@ -507,19 +520,18 @@ Dependency: `argon2` (RustCrypto, MIT/Apache, pure Rust; brings `blake2`,
 `flynnos-mcp`, SHA-256 from `disc-sha256`, `toml` in `flynnosd`. Form parsing
 is a few lines by hand; HTML is static templates with escaping.
 
-Owner's part, later: the `flynnos` service user, set the PIN, tunnel and
-rules (Access on `/authorize*`), add the connector.
+Owner's part, later: set the PIN, tunnel and rules (Access on
+`/authorize*`), add the connector; a dedicated service user when wanted.
 
 ## 11. Open for the owner
 
-- **Sudo on ARCADE.** GRID runs as `flynnos` so the auth dir is out of reach
-  of the owner's login user. If Claude keeps passwordless sudo on ARCADE, a
-  shell-level Claude can still read the PIN hash, edit the grant store or
-  approve locally; the PIN then guards against the internet, not against a
-  local Claude.
-- **Absolute grant lifetime.** The review asked for one; the owner asked that
-  refresh renews "until revoked". This design sets `grant_max_days = 365`
-  (configurable); a value of 0 would mean no absolute limit.
+- **Absolute grant lifetime** (pending). The review asked for one; the owner
+  asked that refresh renews "until revoked". `grant_max_days` is
+  configurable, default 365 (recommended); 0 means no absolute limit.
+
+Decided: Claude keeps full sudo on ARCADE through its own `claude` account;
+the Claude app's MCP key on the owner's account is restricted to
+`flynnos-mcp` (no shell); Claude-as-root is an accepted, audited risk (§3).
 
 ## 12. Owner answers (2026-12-06)
 
