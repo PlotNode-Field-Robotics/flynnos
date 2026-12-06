@@ -33,6 +33,10 @@ pub const MIN_LEN: usize = 8;
 /// The longest (a private key fits).
 pub const MAX_LEN: usize = 16 * 1024;
 const SUFFIX: &str = ".secret.json";
+/// What a removed secret leaves for [`PREVIOUS_KEEP_MS`]: its values, so the
+/// masker still knows them (a value that was just deleted is as sensitive as
+/// one that was just rotated).
+const GONE_SUFFIX: &str = ".removed.json";
 
 /// What a secret is, for the listing.
 pub const KINDS: &[&str] = &["token", "password", "key", "other"];
@@ -303,13 +307,47 @@ impl SecretStore {
 
     pub fn remove(&self, name: &str) -> Result<(), SecretError> {
         let p = self.path(name)?;
-        fs::remove_file(&p).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                SecretError::NotFound
-            } else {
-                io(e)
+        let now = (self.now)();
+        // the live value and the still-kept old ones become the tombstone
+        let mut keep: Vec<Value> = Vec::new();
+        if let Ok(rec) = self.read_raw(name) {
+            if let Some(v) = rec["value"].as_str() {
+                keep.push(json!({"value": v, "until_ms": now + PREVIOUS_KEEP_MS}));
             }
-        })
+            keep.extend(
+                rec["previous"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p["until_ms"].as_i64().unwrap_or(0) > now)
+                    .cloned(),
+            );
+        }
+        if !p.exists() {
+            return Err(SecretError::NotFound);
+        }
+        if !keep.is_empty() {
+            let gone = self.dir.join(format!("{name}{GONE_SUFFIX}"));
+            let mut all: Vec<Value> = fs::read_to_string(&gone)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v["previous"].as_array().cloned())
+                .unwrap_or_default();
+            all.extend(keep);
+            let tmp = self.dir.join(format!(".{name}.gone.tmp"));
+            let _ = fs::remove_file(&tmp);
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(io)?;
+            f.write_all(json!({"previous": all}).to_string().as_bytes())
+                .map_err(io)?;
+            f.sync_all().map_err(io)?;
+            fs::rename(&tmp, &gone).map_err(io)?;
+        }
+        fs::remove_file(&p).map_err(io)
     }
 
     pub fn meta(&self, name: &str) -> Result<Meta, SecretError> {
@@ -333,6 +371,36 @@ impl SecretStore {
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
+    }
+}
+
+impl SecretStore {
+    /// The values a removed secret left that are still inside their keep
+    /// time; an all-expired tombstone is deleted.
+    fn gone_values(&self, name: &str, now: i64, out: &mut Vec<String>) {
+        let p = self.dir.join(format!("{name}{GONE_SUFFIX}"));
+        let rec = match fs::read_to_string(&p)
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("flynnos: tombstone {name} skipped by the masker: {e}");
+                return;
+            }
+        };
+        let mut any = false;
+        for v in rec["previous"].as_array().into_iter().flatten() {
+            if v["until_ms"].as_i64().unwrap_or(0) > now
+                && let Some(x) = v["value"].as_str()
+            {
+                out.push(x.to_owned());
+                any = true;
+            }
+        }
+        if !any {
+            let _ = fs::remove_file(&p);
+        }
     }
 }
 
@@ -372,6 +440,10 @@ impl Credentials for SecretStore {
         let mut out = Vec::new();
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
+            if let Some(name) = n.strip_suffix(GONE_SUFFIX).filter(|n| valid_name(n)) {
+                self.gone_values(name, now, &mut out);
+                continue;
+            }
             let Some(name) = n.strip_suffix(SUFFIX).filter(|n| valid_name(n)) else {
                 continue;
             };
@@ -417,6 +489,24 @@ mod tests {
         let s =
             SecretStore::open_with_clock(&d, Arc::new(move || t2.load(Ordering::SeqCst))).unwrap();
         (s, t, d)
+    }
+
+    #[test]
+    fn a_removed_secret_stays_masked_for_a_week() {
+        let (s, t, d) = store("removed");
+        s.add("a.tok", "token", "first-value-0123456").unwrap();
+        s.rotate("a.tok", "second-value-012345").unwrap();
+        s.remove("a.tok").unwrap();
+        assert!(s.list().unwrap().is_empty() && !s.has("a.tok"));
+        let v = s.secret_values();
+        assert!(v.contains(&"first-value-0123456".to_owned()));
+        assert!(v.contains(&"second-value-012345".to_owned()));
+        // after the keep time the tombstone is gone
+        t.store(1_000 + PREVIOUS_KEEP_MS + 1, Ordering::SeqCst);
+        assert!(s.secret_values().is_empty());
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        assert_eq!(s.remove("a.tok"), Err(SecretError::NotFound));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -550,7 +640,8 @@ mod tests {
         let vals = s.secret_values();
         assert_eq!(vals, vec!["new-password-2".to_owned()]);
         s.remove("x.y").unwrap();
-        assert!(s.secret_values().is_empty());
+        // a removed value is masked for the keep time, like a rotated one
+        assert_eq!(s.secret_values(), vec!["new-password-2".to_owned()]);
         assert!(!s.has("x.y"));
         assert_eq!(s.remove("x.y"), Err(SecretError::NotFound));
         fs::remove_dir_all(&d).unwrap();

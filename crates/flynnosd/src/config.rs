@@ -136,6 +136,10 @@ pub struct SshSettings {
     /// What a device runs for `-ops` and `-logs` certs.
     pub ops_command: Option<String>,
     pub logs_command: Option<String>,
+    /// Extra addresses or CIDRs the service may reach (`IPAddressAllow=`),
+    /// for devices named by host name. IP-literal hosts are added by
+    /// themselves.
+    pub allow_addresses: Vec<String>,
 }
 
 impl Default for Config {
@@ -407,6 +411,18 @@ impl Config {
                 }
                 *slot = Some(p);
             }
+        }
+        if let Some(list) = strings(&mut ssh, "allow_addresses", "ssh.allow_addresses")? {
+            if !list
+                .iter()
+                .all(|a| flynnos_platform::service::valid_allow_address(a))
+            {
+                return Err(invalid(
+                    "ssh.allow_addresses",
+                    "addresses or CIDRs (digits, hex, . : /)",
+                ));
+            }
+            c.ssh.allow_addresses = list;
         }
         no_leftovers(&ssh, "ssh.")?;
 

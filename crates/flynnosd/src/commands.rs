@@ -151,6 +151,7 @@ fn install(ctx: &Ctx, user: Option<&str>, start: bool) -> Result<u8, String> {
         data_dir: ctx.dirs.data.clone(),
         log_dir: ctx.dirs.log.clone(),
         user: user.unwrap_or(DEFAULT_SERVICE_USER).to_string(),
+        allow_addresses: crate::devices::allowed_addresses(&ctx.config),
     };
     let msg = service::install(&spec, start).map_err(|e| e.to_string())?;
     println!("{msg}");

@@ -6,7 +6,7 @@
 //!   master must never be shared with an ops master, and a master opened
 //!   with an old cert is never reused after renewal). `ControlPersist` is
 //!   never longer than the cert's remaining life, and when a renewed cert
-//!   takes over, the old master is told to exit, because a busy master would
+//!   takes over, the old master is told to stop (not exit: running sessions finish), because a busy master would
 //!   otherwise outlive its cert.
 //! - **Nothing from the user's own ssh setup**: `-F /dev/null`, no agent,
 //!   `IdentitiesOnly`, only the cert's key, `BatchMode` (never a prompt),
@@ -153,21 +153,59 @@ impl SystemSsh {
         Ok(SystemSsh::default())
     }
 
-    /// Ask the master at (`cert`'s serial) to exit, best effort.
-    fn stop_master(t: &SshTarget, device: &str, principal: &str, serial: u64) {
+    /// Tell the master of (device, principal, serial) to go, best effort.
+    fn close_master(t: &SshTarget, device: &str, principal: &str, serial: u64, how: Close) {
         let Ok(ssh) = crate::ca::tool_path("ssh") else {
             return;
         };
-        let cp = control_path(&t.control_dir, device, principal, serial);
         let _ = Command::new(ssh)
-            .args(["-F", "/dev/null", "-q", "-O", "exit", "-o"])
-            .arg(format!("ControlPath={}", cp.display()))
-            .args(["-p", &t.port.to_string(), "-l", &t.user, "--", &t.host])
+            .args(close_args(t, device, principal, serial, how))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
+}
+
+/// How to end a master.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Close {
+    /// A renewed cert took over: refuse new sessions and let the running
+    /// ones finish (`-O stop`). A busy op, say a 15-minute package upgrade,
+    /// must never be cut by an unrelated read that happened to renew.
+    Renewal,
+    /// The command timed out: end the master and its sessions (`-O exit`).
+    Timeout,
+}
+
+/// The `ssh` arguments that end a master.
+pub fn close_args(
+    t: &SshTarget,
+    device: &str,
+    principal: &str,
+    serial: u64,
+    how: Close,
+) -> Vec<String> {
+    let op = match how {
+        Close::Renewal => "stop",
+        Close::Timeout => "exit",
+    };
+    let cp = control_path(&t.control_dir, device, principal, serial);
+    vec![
+        "-F".into(),
+        "/dev/null".into(),
+        "-q".into(),
+        "-O".into(),
+        op.into(),
+        "-o".into(),
+        format!("ControlPath={}", cp.display()),
+        "-p".into(),
+        t.port.to_string(),
+        "-l".into(),
+        t.user.clone(),
+        "--".into(),
+        t.host.clone(),
+    ]
 }
 fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
     std::thread::spawn(move || {
@@ -204,7 +242,7 @@ impl SshExec for SystemSsh {
                 .filter(|s| *s != cert.serial)
         };
         if let Some(old) = old {
-            SystemSsh::stop_master(target, &cert.device, &cert.principal, old);
+            SystemSsh::close_master(target, &cert.device, &cert.principal, old, Close::Renewal);
         }
         let ssh = crate::ca::tool_path("ssh").map_err(|e| e.to_string())?;
         let mut child = Command::new(ssh)
@@ -225,7 +263,13 @@ impl SshExec for SystemSsh {
                     let _ = child.wait();
                     // closing the master ends the remote session too, which
                     // is the best this side can do to stop the job
-                    SystemSsh::stop_master(target, &cert.device, &cert.principal, cert.serial);
+                    SystemSsh::close_master(
+                        target,
+                        &cert.device,
+                        &cert.principal,
+                        cert.serial,
+                        Close::Timeout,
+                    );
                     return Err(format!(
                         "{TIMEOUT}the command did not finish in {timeout_s} s; ssh was stopped, but the job may still be running on the device"
                     ));
@@ -283,6 +327,29 @@ mod tests {
         assert_eq!(control_persist_s(130), 130);
         assert_eq!(control_persist_s(0), 1);
         assert_eq!(control_persist_s(-50), 1);
+    }
+
+    #[test]
+    fn renewal_stops_the_old_master_it_never_exits_it() {
+        let t = SshTarget {
+            host: "h".into(),
+            port: 22,
+            user: "flynnos".into(),
+            known_hosts: "/k".into(),
+            control_dir: "/d".into(),
+        };
+        let r = close_args(&t, "nuc", "nuc-ops", 3, Close::Renewal);
+        let o = r.iter().position(|a| a == "-O").unwrap();
+        assert_eq!(r[o + 1], "stop");
+        assert!(!r.iter().any(|a| a == "exit"));
+        // only a timeout ends the sessions too
+        let x = close_args(&t, "nuc", "nuc-ops", 3, Close::Timeout);
+        assert_eq!(x[x.iter().position(|a| a == "-O").unwrap() + 1], "exit");
+        // both name the old serial's socket
+        assert!(r.contains(&format!(
+            "ControlPath={}",
+            control_path(Path::new("/d"), "nuc", "nuc-ops", 3).display()
+        )));
     }
 
     #[test]

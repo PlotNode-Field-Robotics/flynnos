@@ -366,34 +366,17 @@ impl Ca {
     /// lock file made with O_EXCL.
     fn next_serial(&self) -> Result<u64, CaError> {
         let _g = self.serial_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let lock = self.dir.join("serial.lock");
-        let started = std::time::Instant::now();
-        let _file_lock = loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&lock)
-            {
-                Ok(_) => break SerialLock(lock.clone()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // a lock left by a crash is old: take it over
-                    let stale = fs::metadata(&lock)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|d| d.as_secs() > 30);
-                    if stale {
-                        let _ = fs::remove_file(&lock);
-                    } else if started.elapsed().as_secs() > 10 {
-                        return Err(CaError::Io("the serial counter is locked".into()));
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
-                Err(e) => return Err(io(e)),
-            }
-        };
+        // flock(2) on a lock file: held until the file is dropped, and
+        // released by the system if this process dies, so no stale lock can
+        // ever block the counter
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.dir.join("serial.lock"))
+            .map_err(io)?;
+        lock.lock().map_err(io)?;
         let p = self.dir.join("serial");
         let last: u64 = match fs::read_to_string(&p) {
             Ok(t) => t.trim().parse().map_err(|_| {
@@ -548,15 +531,6 @@ impl Ca {
                 let _ = fs::remove_file(e.path());
             }
         }
-    }
-}
-
-/// The serial counter's lock file, removed when it drops.
-struct SerialLock(PathBuf);
-
-impl Drop for SerialLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
     }
 }
 

@@ -76,7 +76,7 @@ impl LinuxHost {
     ) -> Result<LinuxHost, String> {
         if !control_dir_fits(&control_dir) {
             return Err(format!(
-                "{} is too long for a connection socket path (keep it under 70 characters, for example /var/lib/flynnos/ssh-run)",
+                "{} is too long for a connection socket path (keep it under 70 characters: set [ssh].run_dir to a shorter path, for example /run/flynnos)",
                 control_dir.display()
             ));
         }

@@ -39,6 +39,18 @@ pub struct ServiceSpec {
     pub log_dir: PathBuf,
     /// Linux service account (created on install if missing).
     pub user: String,
+    /// Addresses (IPs or CIDRs) the unit may reach besides localhost: the
+    /// devices this box manages (`IPAddressAllow=`). Empty keeps the unit
+    /// loopback-only.
+    pub allow_addresses: Vec<String>,
+}
+
+/// An address or CIDR fit for `IPAddressAllow=`: hex digits and `. : /` only.
+pub fn valid_allow_address(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/'))
 }
 
 /// Why a service operation failed.
@@ -184,6 +196,13 @@ fn systemd_word(s: &str) -> String {
 /// The systemd system unit, hardened and sized for ARCADE (a 2 GB Raspberry Pi
 /// CM4 shared with Home Assistant). Pure.
 pub fn systemd_unit(spec: &ServiceSpec) -> String {
+    // one line per device address (devices.md: ssh to the managed hosts)
+    let allow: String = spec
+        .allow_addresses
+        .iter()
+        .filter(|a| valid_allow_address(a))
+        .map(|a| format!("IPAddressAllow={a}\n"))
+        .collect();
     let exe = systemd_word(&spec.exe.display().to_string());
     let cfg = systemd_word(&spec.config_file.display().to_string());
     let data = systemd_word(&spec.data_dir.display().to_string());
@@ -234,11 +253,12 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
-# Loopback only for now (health endpoint). Widen this when the phone/MCP
-# listener arrives and is meant to be reached from the LAN.
+# Loopback, plus the managed devices' addresses (written from the config at
+# install). Widen this when the phone/MCP listener arrives and is meant to
+# be reached from the LAN.
 IPAddressDeny=any
 IPAddressAllow=localhost
-
+{allow}
 # Resources, for a 2 GB box shared with Home Assistant: throttle at 640 MB,
 # hard stop at 768 MB.
 MemoryHigh=640M
@@ -556,6 +576,7 @@ mod tests {
             data_dir: PathBuf::from("/var/lib/flynnos"),
             log_dir: PathBuf::from("/var/log/flynnos"),
             user: "flynnos".into(),
+            allow_addresses: Vec::new(),
         }
     }
 
@@ -568,6 +589,7 @@ mod tests {
             data_dir: PathBuf::from("/Users/test/Library/Application Support/FlynnOS/data"),
             log_dir: PathBuf::from("/Users/test/Library/Logs/FlynnOS"),
             user: "flynnos".into(),
+            allow_addresses: Vec::new(),
         }
     }
 
@@ -596,6 +618,26 @@ mod tests {
     #[test]
     fn launchd_plist_matches_golden() {
         golden("io.plotnode.flynnosd.plist", &launchd_plist(&mac_spec()));
+    }
+
+    #[test]
+    fn device_addresses_are_allowed_and_nothing_else_gets_in() {
+        let mut sp = spec();
+        sp.allow_addresses = vec![
+            "192.168.1.20".into(),
+            "fd00::/8".into(),
+            "evil\nExecStartPre=/bin/x".into(),
+        ];
+        let u = systemd_unit(&sp);
+        let lines: Vec<&str> = u.lines().collect();
+        let i = lines
+            .iter()
+            .position(|l| *l == "IPAddressAllow=localhost")
+            .unwrap();
+        assert_eq!(lines[i + 1], "IPAddressAllow=192.168.1.20");
+        assert_eq!(lines[i + 2], "IPAddressAllow=fd00::/8");
+        assert!(!u.contains("ExecStartPre"));
+        assert!(valid_allow_address("10.0.0.0/24") && !valid_allow_address("host name"));
     }
 
     #[test]

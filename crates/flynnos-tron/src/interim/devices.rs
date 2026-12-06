@@ -572,8 +572,7 @@ where
         };
         let actor = who.actor();
         let stamp = self.stamp(who);
-        // what is written down passes the masker; the hash is of the raw
-        // arguments, except for a secret op, which leaves no trace at all
+        // what is written down passes the masker, the hash included
         let masker = hub.masker();
         let args_hash = if st.risk == Risk::R3Secret {
             String::new()

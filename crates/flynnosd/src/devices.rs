@@ -88,6 +88,88 @@ pub fn open_ca(config: &Config, data: &Path) -> Result<Ca, CaProblem> {
     .map_err(|e| CaProblem::Wrong(e.to_string()))
 }
 
+/// The real path of `p`, even when its last parts do not exist yet: the
+/// nearest existing ancestor is canonicalized and the rest appended (with
+/// `.` and `..` folded).
+fn canon_lossy(p: &Path) -> PathBuf {
+    let mut abs = if p.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    };
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                abs.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => abs.push(other),
+        }
+    }
+    let mut tail = Vec::new();
+    let mut base = abs.clone();
+    loop {
+        if let Ok(r) = base.canonicalize() {
+            return tail
+                .iter()
+                .rev()
+                .fold(r, |a, c: &std::ffi::OsString| a.join(c));
+        }
+        match (base.file_name().map(|n| n.to_owned()), base.parent()) {
+            (Some(n), Some(par)) => {
+                tail.push(n);
+                base = par.to_owned();
+            }
+            _ => return abs,
+        }
+    }
+}
+
+/// The addresses the unit must let the service reach: `[ssh].allow_addresses`,
+/// and the host of every device door, as an IP when it is one and resolved
+/// now (at install, as root) when it is a name. A name that does not resolve
+/// is warned about: list its address in `[ssh].allow_addresses`.
+pub fn allowed_addresses(config: &Config) -> Vec<String> {
+    let mut out: Vec<String> = config.ssh.allow_addresses.clone();
+    for d in &config.devices {
+        let mut hosts: Vec<(String, u16)> = Vec::new();
+        if let Some(s) = &d.ssh {
+            hosts.push((s.host.clone(), s.port));
+        }
+        if let Some(url) = d.native.as_ref().and_then(|n| n.url.as_deref()) {
+            let (https, rest) = match url.strip_prefix("https://") {
+                Some(r) => (true, r),
+                None => (false, url.strip_prefix("http://").unwrap_or(url)),
+            };
+            let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let (h, p) = match auth.rsplit_once(':') {
+                Some((h, p)) if p.parse::<u16>().is_ok() && !auth.ends_with(']') => {
+                    (h, p.parse().unwrap_or(80))
+                }
+                _ => (auth, if https { 443 } else { 80 }),
+            };
+            hosts.push((h.trim_matches(['[', ']']).to_owned(), p));
+        }
+        for (h, port) in hosts {
+            if h.parse::<std::net::IpAddr>().is_ok() {
+                out.push(h);
+                continue;
+            }
+            use std::net::ToSocketAddrs;
+            match (h.as_str(), port).to_socket_addrs() {
+                Ok(it) => out.extend(it.map(|a| a.ip().to_string())),
+                Err(e) => eprintln!(
+                    "WARNING: device {}: cannot resolve {h} ({e}); add its address to [ssh].allow_addresses or the unit will block it",
+                    d.id
+                ),
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Where connection sockets go: `[ssh].run_dir`, else `/run/flynnos` (give
 /// the unit `RuntimeDirectory=flynnos`). Never inside the data dir except
 /// under `secrets/`: the rest of the data dir is exported.
@@ -97,7 +179,10 @@ pub fn ssh_run_dir(config: &Config, data: &Path) -> Result<PathBuf, String> {
         .run_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from("/run/flynnos"));
-    if dir.starts_with(data) && !dir.starts_with(secret_paths(data).root) {
+    // compare real paths: `..`, symlinks and a relative data dir must not
+    // get a run_dir past the check
+    let (real_dir, real_data) = (canon_lossy(&dir), canon_lossy(data));
+    if real_dir.starts_with(&real_data) && !real_dir.starts_with(real_data.join(SECRETS_DIR)) {
         return Err(format!(
             "[ssh].run_dir {} is inside the data dir, which is exported; use a place outside it, or under {}",
             dir.display(),
@@ -177,6 +262,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_unit_is_told_the_device_addresses() {
+        let c = Config::parse(
+            "[ssh]\nallow_addresses = [\"10.1.0.0/24\"]\n[[device]]\nid=\"a\"\nplugin=\"linux-host\"\n[device.ssh]\nhost=\"192.168.1.20\"\n[[device]]\nid=\"b\"\nplugin=\"fake\"\n[device.native]\nurl=\"http://127.0.0.1:8123/x\"",
+        )
+        .unwrap();
+        assert_eq!(
+            allowed_addresses(&c),
+            vec!["10.1.0.0/24", "127.0.0.1", "192.168.1.20"]
+        );
+        assert!(Config::parse("[ssh]\nallow_addresses = [\"a b\"]").is_err());
+    }
+
+    #[test]
     fn no_devices_means_no_hub() {
         assert!(
             build(&Config::default(), Path::new("/nonexistent"))
@@ -227,6 +325,15 @@ mod tests {
         c.ssh.run_dir = Some(d.join("sockets"));
         let e = build(&c, &d).err().unwrap();
         assert!(e.contains("inside the data dir"), "{e}");
+        // `..` and a symlink do not get past it
+        c.ssh.run_dir = Some(d.join("secrets").join("..").join("sockets"));
+        assert!(build(&c, &d).err().unwrap().contains("inside the data dir"));
+        let link = std::env::temp_dir().join(format!("flynnosd-rl-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&d, &link).unwrap();
+        c.ssh.run_dir = Some(link.join("sockets"));
+        assert!(build(&c, &d).err().unwrap().contains("inside the data dir"));
+        std::fs::remove_file(&link).unwrap();
         assert!(
             ssh_run_dir(&Config::default(), &d)
                 .unwrap()

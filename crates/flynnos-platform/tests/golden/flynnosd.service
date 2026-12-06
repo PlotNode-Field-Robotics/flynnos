@@ -42,8 +42,9 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
-# Loopback only for now (health endpoint). Widen this when the phone/MCP
-# listener arrives and is meant to be reached from the LAN.
+# Loopback, plus the managed devices' addresses (written from the config at
+# install). Widen this when the phone/MCP listener arrives and is meant to
+# be reached from the LAN.
 IPAddressDeny=any
 IPAddressAllow=localhost
 

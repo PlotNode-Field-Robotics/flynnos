@@ -181,19 +181,11 @@ fn a_damaged_serial_counter_is_refused_not_restarted_at_one() {
     let err = e.ca().issue("nuc", Kind::Ops).unwrap_err();
     assert!(err.to_string().contains("not a number"), "{err}");
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "garbage");
-    // a lock left behind by a live process makes the signer wait, then fail;
-    // a lock left by a crashed one (old) is taken over
+    // a lock file left behind by a dead process blocks nothing: the lock is
+    // flock(2), not the file's existence
     std::fs::write(&f, "5").unwrap();
     std::fs::write(e.dir.join("ca").join("serial.lock"), "").unwrap();
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
-    std::fs::File::options()
-        .write(true)
-        .open(e.dir.join("ca").join("serial.lock"))
-        .unwrap()
-        .set_modified(old)
-        .unwrap();
     assert_eq!(e.ca().issue("nuc", Kind::Ops).unwrap().serial, 6);
-    assert!(!e.dir.join("ca").join("serial.lock").exists());
 }
 
 #[test]
