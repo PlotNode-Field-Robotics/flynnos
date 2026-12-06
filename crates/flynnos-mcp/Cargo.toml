@@ -22,6 +22,8 @@ disc = { path = "../disc" }
 disc-store-file = { path = "../disc-store-file" }
 # HomeZone (the home time zone, F-013): one value type, no global state.
 flynnos-platform = { path = "../flynnos-platform" }
+# RECOGNIZER: the read-only system status behind `get @system` (F-023).
+recognizer = { path = "../recognizer" }
 # LIGHTCYCLE: the live activity feed of tool calls (std only).
 lightcycle = { path = "../lightcycle" }
 # I/O TOWER, the log feed read by find {view:"logs"} and get @logs (no adapters here).

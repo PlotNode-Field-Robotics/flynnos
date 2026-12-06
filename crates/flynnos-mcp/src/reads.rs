@@ -546,65 +546,7 @@ where
         })
     }
 
-    /// `get` with registry ids: `@logs` is the log feed summary (I/O TOWER);
-    /// other ids are read as usual and the registries come first.
-    fn get_with_registries(&self, args: &Value, all: &[Value]) -> CallToolResult {
-        let mut regs = Vec::new();
-        let mut unknown = Vec::new();
-        let mut rest = Vec::new();
-        for x in all {
-            match x.as_str() {
-                Some(crate::logs::REGISTRY) => regs.push(self.logs_registry()),
-                Some(r) if r.starts_with('@') => unknown.push(json!(r)),
-                _ => rest.push(x.clone()),
-            }
-        }
-        let mut out = if rest.is_empty() {
-            json!({"items": []})
-        } else {
-            let mut a = args.clone();
-            a["ids"] = json!(rest);
-            let r = self.get(&a);
-            let sc = r.structured_content.clone().unwrap_or(Value::Null);
-            match (r.is_error == Some(true), sc.pointer("/error/code")) {
-                (false, _) => sc,
-                // none of the items exist, but a registry does: not an error
-                (true, Some(c)) if c == "not_found" && !regs.is_empty() => {
-                    json!({"items": [], "not_found": sc["error"]["not_found"]})
-                }
-                (true, _) => return r,
-            }
-        };
-        if let Some(items) = out["items"].as_array_mut() {
-            for (i, r) in regs.into_iter().enumerate() {
-                items.insert(i, r);
-            }
-        }
-        if !unknown.is_empty() {
-            let mut nf = out["not_found"].as_array().cloned().unwrap_or_default();
-            nf.extend(unknown);
-            out["not_found"] = json!(nf);
-            if out["items"].as_array().is_some_and(Vec::is_empty) {
-                return error(
-                    "not_found",
-                    format!("no such registry; registries: {}", crate::logs::REGISTRY),
-                    json!({"not_found": out["not_found"]}),
-                    &[],
-                );
-            }
-        }
-        read_ok(out)
-    }
-
     pub(crate) fn get(&self, args: &Value) -> CallToolResult {
-        // registries (`@logs`) answer beside the items
-        let all = args["ids"].as_array().cloned().unwrap_or_default();
-        if all
-            .iter()
-            .any(|x| x.as_str().is_some_and(|s| s.starts_with('@')))
-        {
-            return self.get_with_registries(args, &all);
-        }
         let view = args
             .get("view")
             .and_then(Value::as_str)
@@ -615,7 +557,12 @@ where
             .get("cost_hint")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let mut ids = Vec::new();
+        // Item ids, or registry ids (`@system`), in the order asked.
+        enum Target {
+            Item(u64),
+            Registry(String),
+        }
+        let mut targets = Vec::new();
         let mut errs = Vec::new();
         for (i, x) in args["ids"]
             .as_array()
@@ -624,9 +571,12 @@ where
             .iter()
             .enumerate()
         {
-            match self.id_arg(x, &format!("/ids/{i}")) {
-                Ok(n) => ids.push(n),
-                Err(e) => errs.push(e),
+            match x.as_str() {
+                Some(r) if r.starts_with('@') => targets.push(Target::Registry(r.to_owned())),
+                _ => match self.id_arg(x, &format!("/ids/{i}")) {
+                    Ok(n) => targets.push(Target::Item(n)),
+                    Err(e) => errs.push(e),
+                },
             }
         }
         if !errs.is_empty() {
@@ -637,33 +587,65 @@ where
                 &errs,
             );
         }
+        // Registries are read before the store, so a slow collector never
+        // holds the store's read side.
+        let registries: BTreeMap<&str, Option<Value>> = targets
+            .iter()
+            .filter_map(|t| match t {
+                Target::Registry(r) => Some((r.as_str(), self.registry_item(r, view, &sel))),
+                Target::Item(_) => None,
+            })
+            .collect();
         let out = self.store.read(|v, now| {
             let mut items = Vec::new();
             let mut missing = Vec::new();
             let mut omitted = Vec::new();
+            let mut partial = Vec::new();
             let mut used = 200usize;
             let mut cut = false;
             let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
-            for id in &ids {
-                match v.items.get(id).filter(|i| !i.voided) {
-                    None => missing.push(json!(format!("{}", id_label(self, v, *id)))),
-                    Some(it) => {
-                        if cost {
-                            for vw in ["summary", "work", "full"] {
-                                *sizes.entry(vw).or_default() += size_of(&self.item_json(v, it, vw, &sel, now));
-                            }
-                        }
-                        let j = self.item_json(v, it, view, &sel, now);
-                        let n = size_of(&j) + 1;
-                        if used + n > max_bytes && !items.is_empty() {
-                            cut = true;
-                            omitted.push(json!(id_str(self, v, *id)));
+            for t in &targets {
+                let (label, j) = match t {
+                    Target::Registry(r) => match registries.get(r.as_str()).cloned().flatten() {
+                        None => {
+                            missing.push(json!(r));
                             continue;
                         }
-                        used += n;
-                        items.push(j);
-                    }
+                        Some(mut j) => {
+                            // Over budget, a registry drops its history first.
+                            if used + size_of(&j) + 1 > max_bytes
+                                && let Some(f) = j["fields"].as_object_mut()
+                                && f.remove("history").is_some()
+                            {
+                                cut = true;
+                                partial.push(json!(r));
+                            }
+                            (r.clone(), j)
+                        }
+                    },
+                    Target::Item(id) => match v.items.get(id).filter(|i| !i.voided) {
+                        None => {
+                            missing.push(json!(format!("{}", id_label(self, v, *id))));
+                            continue;
+                        }
+                        Some(it) => {
+                            if cost {
+                                for vw in ["summary", "work", "full"] {
+                                    *sizes.entry(vw).or_default() += size_of(&self.item_json(v, it, vw, &sel, now));
+                                }
+                            }
+                            (id_str(self, v, *id), self.item_json(v, it, view, &sel, now))
+                        }
+                    },
+                };
+                let n = size_of(&j) + 1;
+                if used + n > max_bytes && !items.is_empty() {
+                    cut = true;
+                    omitted.push(json!(label));
+                    continue;
                 }
+                used += n;
+                items.push(j);
             }
             cut |= used > max_bytes;
             let mut o = json!({"view": view, "items": items});
@@ -673,6 +655,9 @@ where
             if cut {
                 o["truncated"] = json!(true);
                 o["omitted_ids"] = json!(omitted);
+                if !partial.is_empty() {
+                    o["partial_ids"] = json!(partial);
+                }
                 o["narrow"] = json!({"argument": "ids", "hint": format!("the byte budget ({max_bytes}) was reached; ask for the omitted_ids in a second call, use view summary, select fields, or raise max_bytes")});
             }
             if cost {

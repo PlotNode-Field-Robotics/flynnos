@@ -438,9 +438,10 @@ where
         presented: Option<Presented>,
     ) -> Result<PlanOut, Refused> {
         let (expanded, reasons, plugin_ops) = self.expand(who, ops)?;
-        let planned = self
+        let mut planned = self
             .reader
             .plan(&who.actor(), presented.as_ref(), &expanded)?;
+        self.judge_plan(who, &mut planned, &reasons)?;
         let now = self.reader.now_ms();
         let mut im = self.im();
         im.prune(now);
@@ -484,7 +485,9 @@ where
         if rec.expires_ms <= now {
             return Err(ApplyErr::Expired);
         }
-        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest});
+        // the role is part of the record: a later batch reads it to tell a
+        // field the owner set (CLU's KR-001)
+        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash, "plan": format!("pl-{n}"), "digest": rec.planned.digest, "role": who.role().as_str()});
         if !rec.plugin_ops.is_empty() {
             blob["plugin_ops"] = Value::Object(
                 rec.plugin_ops
@@ -501,12 +504,18 @@ where
                     .collect::<Map<_, _>>(),
             );
         }
-        match self.writer.commit(
+        let rules = self.plugins.rules();
+        let schema = &**self.plugins.schema();
+        let reasons = &rec.reasons;
+        match self.writer.commit_with(
             &actor,
             &self.stamp(who),
             rec.presented.as_ref(),
             &rec.planned,
             blob,
+            |view, live, recs| {
+                crate::rules::under_lock(rules, schema, view, live, recs, reasons, who, now)
+            },
         ) {
             Err(failure) => Err(ApplyErr::Failed {
                 failure,
@@ -523,6 +532,37 @@ where
                 }))
             }
         }
+    }
+
+    /// Judge a fresh plan with CLU over the live state: new violations of
+    /// `Enforce` rules refuse it (all of them, each at its step); `Shadow`
+    /// rules add warnings.
+    fn judge_plan(
+        &self,
+        who: &Principal,
+        planned: &mut Planned,
+        reasons: &ByOp,
+    ) -> Result<(), Refused> {
+        let rules = self.plugins.rules();
+        let schema = &**self.plugins.schema();
+        let steps = crate::rules::steps_of(planned, reasons);
+        let j = self.reader.read(|v, now| {
+            let r = flynnos_items::rec::resolve(schema, v, planned)?;
+            crate::rules::judge(rules, schema, v, &r.recs, &steps, who, now)
+        });
+        let j = j.map_err(|m| Refused::one(Problem::new("", "internal_error", m)))?;
+        let gate = clu::Gate::for_batch(who.role(), false);
+        let problems = j.problems(gate);
+        if !problems.is_empty() {
+            let lead = problems[0].code;
+            return Err(Refused {
+                problems,
+                lead: Some(lead),
+                ..Default::default()
+            });
+        }
+        planned.warnings.extend(j.warnings(gate));
+        Ok(())
     }
 
     /// Caps and plugin ops, op by op, before the planner sees the batch.

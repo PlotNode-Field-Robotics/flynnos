@@ -310,9 +310,7 @@ where
                 })
             })
             .collect();
-        json!({
-            "id": REGISTRY,
-            "kind": "registry",
+        json!({"id": REGISTRY, "kind": "registry", "fields": {
             "feed": iotower::NAME,
             "cursor": s.cursor,
             "floor": s.floor.as_str(),
@@ -323,6 +321,6 @@ where
             "evicted": s.evicted,
             "pins_lost": s.pins_lost,
             "sources": sources,
-        })
+        }})
     }
 }

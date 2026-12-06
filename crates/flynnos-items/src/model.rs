@@ -552,6 +552,26 @@ fn next_lk(next_num: &BTreeMap<u64, u64>) -> u64 {
         .unwrap_or(1)
 }
 
+/// Add and remove tags on a field map, as a `Tagged` event does.
+pub fn apply_tags(fields: &mut FieldMap, add: &[String], remove: &[String]) {
+    let mut tags: Vec<Value> = fields
+        .get("tags")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    tags.retain(|t| !t.as_str().is_some_and(|s| remove.iter().any(|r| r == s)));
+    for a in add {
+        if !tags.iter().any(|t| t.as_str() == Some(a.as_str())) {
+            tags.push(Value::String(a.clone()));
+        }
+    }
+    if tags.is_empty() {
+        fields.remove("tags");
+    } else {
+        fields.insert("tags".into(), Value::Array(tags));
+    }
+}
+
 /// The projection TRAIL folds.
 pub struct ItemsProjection;
 
@@ -775,25 +795,7 @@ impl Projection for ItemsProjection {
                             it.fields.remove(k);
                         }
                     }
-                    Event::Tagged { add, remove } => {
-                        let mut tags: Vec<Value> = it
-                            .fields
-                            .get("tags")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        tags.retain(|t| !t.as_str().is_some_and(|s| remove.iter().any(|r| r == s)));
-                        for a in add {
-                            if !tags.iter().any(|t| t.as_str() == Some(a.as_str())) {
-                                tags.push(Value::String(a.clone()));
-                            }
-                        }
-                        if tags.is_empty() {
-                            it.fields.remove("tags");
-                        } else {
-                            it.fields.insert("tags".into(), Value::Array(tags));
-                        }
-                    }
+                    Event::Tagged { add, remove } => apply_tags(&mut it.fields, add, remove),
                     Event::Moved { from, to } => {
                         it.parent = *to;
                         if let Some(f) = from

@@ -2572,3 +2572,103 @@ fn a_second_unlink_of_the_same_link_in_one_batch_is_a_conflict() {
     ));
     assert_eq!(mid, snapshot(&r.store));
 }
+
+/// The engine path runs CLU too: `validate_batch` at plan time and the
+/// journal under the lock; a step's `args.reason` satisfies KR-001, and the
+/// journal record carries the writer's role and the intent with the reason.
+#[test]
+fn the_engine_path_runs_clu_with_reasons_and_records_the_role() {
+    struct V;
+    impl flynnos_tron::OwnerVerifier for V {
+        fn verify(&self, session: &str, p: &flynnos_tron::OwnerProof) -> bool {
+            p.signature == b"ok" && p.signed == session.as_bytes()
+        }
+    }
+    let t = Arc::new(
+        Tron::boot(
+            Mem::new(),
+            Plugins::schema_only(Arc::new(TestSchema::default())),
+            TronConfig {
+                owner_verifier: Some(Arc::new(V)),
+                exporter: None,
+            },
+            Arc::new(ManualClock::new(1_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap(),
+    );
+    let owner = t
+        .owner(
+            &flynnos_tron::Principal::cli("o", "cli-1"),
+            &flynnos_tron::OwnerProof {
+                key_id: "k".into(),
+                signed: b"cli-1".to_vec(),
+                signature: b"ok".to_vec(),
+            },
+        )
+        .unwrap();
+    let p = t
+        .plan(
+            &owner,
+            &json!([{"op": "create", "kind": "task", "fields": {"title": "Owner words", "description": "d"}}]),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        t.apply(&owner, p.n, "o").unwrap(),
+        flynnos_tron::Done::Applied(_)
+    ));
+    let mut r = Rig::new(t.clone());
+    let a = who("a");
+    let upd = |args: Value| at(step("item.update", Some("FT-1"), args), "v:1");
+    let ctx = Ctx {
+        principal: &a,
+        now_ms: 1,
+    };
+    let bc = r.domain.validate_batch(
+        &ctx,
+        &[upd(json!({"set": {"title": "x"}}))],
+        &StagedMap::default(),
+    );
+    assert_eq!(bc.problems.len(), 1, "{bc:?}");
+    assert_eq!(bc.problems[0].code, "not_permitted");
+    assert!(bc.problems[0].message.contains("CLU KR-001"), "{bc:?}");
+    assert_eq!(bc.problems[0].step, Some(0));
+    // a caller that skips the plan is refused under the lock as well
+    let head = t.reader().head();
+    let e = r
+        .commit(
+            &a,
+            2,
+            "k0",
+            &[upd(json!({"set": {"title": "x"}}))],
+            vec![("FT-1".into(), Version("v:1".into()))],
+        )
+        .unwrap_err();
+    match e {
+        JournalError::Refused { code, message, .. } => {
+            assert_eq!(code, "not_permitted");
+            assert!(message.contains("KR-001"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(t.reader().head(), head, "nothing was written");
+    // with a reason it plans and commits
+    r.run(
+        &a,
+        3,
+        "k1",
+        &[upd(
+            json!({"set": {"title": "x"}, "reason": "typo in the part name"}),
+        )],
+    )
+    .unwrap();
+    let blob = t
+        .reader()
+        .read(|v, _| v.journal.values().last().unwrap().blob.clone());
+    assert_eq!(blob["role"], "agent");
+    assert_eq!(
+        blob["intent"]["steps"][0]["args"]["reason"],
+        "typo in the part name"
+    );
+}

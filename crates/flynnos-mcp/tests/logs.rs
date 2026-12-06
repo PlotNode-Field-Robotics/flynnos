@@ -251,8 +251,8 @@ fn get_at_logs_counts_per_source_and_level() {
     t.bus.log("tron", Level::Debug, "c", &[]);
     let (sc, err, text) = t.call("get", json!({"ids": ["@logs"]}));
     assert!(!err, "{text}");
-    let r = &sc["items"][0];
-    assert_eq!(r["id"], "@logs");
+    assert_eq!(sc["items"][0]["id"], "@logs");
+    let r = &sc["items"][0]["fields"];
     assert_eq!(r["unacked"], 1);
     assert_eq!(r["lines"], json!({"info": 2, "error": 1}));
     let tron = r["sources"]
@@ -273,7 +273,7 @@ fn get_at_logs_counts_per_source_and_level() {
     let nf = sc["not_found"].as_array().unwrap();
     assert_eq!(nf.len(), 2, "{nf:?}");
     assert!(nf.contains(&json!("@nope")));
-    // beside an item that exists, the registry comes first
+    // beside an item that exists, answers come in the order asked
     let (sc, _, _) = t.call(
         "plan",
         json!({"ops": [{"op": "create", "kind": "asset", "fields": {"name": "drill"}}]}),
@@ -283,8 +283,8 @@ fn get_at_logs_counts_per_source_and_level() {
     assert!(!err, "{text}");
     let (sc, err, text) = t.call("get", json!({"ids": ["AS-1", "@logs"]}));
     assert!(!err, "{text}");
-    assert_eq!(sc["items"][0]["id"], "@logs");
-    assert_eq!(sc["items"][1]["id"], "AS-1");
+    assert_eq!(sc["items"][0]["id"], "AS-1");
+    assert_eq!(sc["items"][1]["id"], "@logs");
 }
 
 #[test]
