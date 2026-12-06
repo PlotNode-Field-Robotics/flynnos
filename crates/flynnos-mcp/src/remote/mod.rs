@@ -312,6 +312,17 @@ where
         .layer(axum::middleware::from_fn_with_state(remote, host_guard))
 }
 
+/// Serve `app` on `listener` until `stop` is cancelled.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    stop: tokio_util::sync::CancellationToken,
+) -> std::io::Result<()> {
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await
+}
+
 /// Every route answers only for the issuer's host (DNS-rebinding guard).
 async fn host_guard(State(r): State<Arc<Remote>>, req: Request, next: Next) -> Response {
     let ok = req

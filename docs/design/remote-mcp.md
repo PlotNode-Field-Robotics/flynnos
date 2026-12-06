@@ -554,3 +554,28 @@ Notes: Claude's `client_id` is shared by all Claude users, so the PIN is asked
 on every consent page, including a re-connect (threat 1). The owner has two
 Claude accounts, so one client may hold several grants, told apart by label
 (§5.2).
+
+## 13. Turning it on (owner checklist)
+
+On ARCADE, as the service's user:
+1. Add `[remote]` and the client entries to `flynnosd.toml` (template in the
+   config file's comments); keep `listen` on loopback.
+2. `flynnosd grants set-pin` (8+ characters; letters or 10+ digits).
+3. Restart the service; the log says `remote mcp up`.
+
+On Cloudflare (the owner's account):
+4. A named tunnel from ARCADE to `[remote].listen`, hostname
+   `mcp.plotnode.io`.
+5. Cloudflare Access (email code) on `/authorize*` (recommended, threat 2).
+6. Optional: `/mcp`, `/token`, `/revoke` only from Anthropic's published
+   egress range; one rate-limit rule; WAF managed rules.
+
+In Claude:
+7. Add the custom connector `https://mcp.plotnode.io/mcp`, press Connect,
+   check the request id and time, tick the access, type the PIN.
+8. Check `flynnosd grants list` on ARCADE and the pinned `grant.approved`
+   alert in I/O TOWER.
+
+Backups: leave `<data dir>/auth/` out of every backup and copy; `flynnosd
+export` already does. Revoke with `flynnosd grants revoke <id>` (or
+`--all`); a locked PIN opens with `flynnosd grants unlock`.

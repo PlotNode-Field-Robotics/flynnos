@@ -42,10 +42,17 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     let system = Arc::new(recognizer::SystemStatus::platform());
     rt.status.attach_system(Arc::clone(&system));
     handles.push(poll_system(Arc::clone(&system), rt.shutdown.clone()));
-    match serve_mcp_socket(rt, system) {
+    match serve_mcp_socket(rt, Arc::clone(&system)) {
         Ok(h) => handles.push(h),
         // the service runs on without it; stdio clients then say why
         Err(e) => logging::warn("mcp socket off", &[("error", &e)]),
+    }
+    if let Some(remote) = rt.config.remote.as_ref().filter(|r| r.enabled) {
+        match serve_remote(rt, remote, system) {
+            Ok(h) => handles.push(h),
+            // the rest of the service runs on; the reason is in the log
+            Err(e) => logging::error("remote MCP off", &[("error", &e)]),
+        }
     }
     if rt.config.health_enabled {
         let addr = rt.config.health_listen;
@@ -138,6 +145,98 @@ fn serve_mcp_socket(
             runtime.shutdown_timeout(Duration::from_secs(2));
         })
         .map_err(|e| format!("cannot start the MCP socket thread: {e}"))
+}
+
+/// Remote MCP with OAuth (`[remote]`, docs/design/remote-mcp.md): the
+/// `flynnos_mcp::remote` router on a loopback address for the tunnel, over
+/// the same kernel, log feed and system monitor as the local socket. Every
+/// remote caller is an agent with its grant's scopes, never the owner.
+fn serve_remote(
+    rt: &Runtime,
+    cfg: &crate::config::Remote,
+    system: Arc<recognizer::SystemStatus>,
+) -> Result<JoinHandle<()>, String> {
+    use flynnos_mcp::remote;
+    if !cfg.listen.ip().is_loopback() {
+        return Err("remote.listen must be a loopback address".into());
+    }
+    let engine = cfg.engine()?;
+    let dir = flynnos_auth::AuthDir::open(rt.dirs.data.join(crate::store::AUTH_DIR))
+        .map_err(|e| e.to_string())?;
+    if dir.pin().map_err(|e| e.to_string())?.is_none() {
+        logging::warn(
+            "no owner PIN is set; consent pages will refuse until `flynnosd grants set-pin`",
+            &[],
+        );
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("remote")
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the remote runtime: {e}"))?;
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind(cfg.listen))
+        .map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
+    let core = Arc::new(
+        flynnos_mcp::Core::new(
+            Arc::clone(&rt.tron),
+            flynnos_mcp::Config {
+                read_only: false,
+                default_actor: None,
+                time_zone: rt.config.time_zone.clone(),
+            },
+        )
+        .with_logs(Arc::clone(&rt.logs))
+        .with_system(system, true),
+    );
+    let state = Arc::new(remote::Remote::new(
+        engine,
+        dir,
+        Arc::clone(&rt.logs),
+        remote::system_wall(),
+        rt.config.time_zone.clone(),
+    ));
+    let app = remote::router(
+        flynnos_mcp::FlynnServer {
+            core: Arc::clone(&core),
+        },
+        state,
+    );
+    logging::info(
+        "remote mcp up",
+        &[
+            ("listen", &cfg.listen.to_string()),
+            ("public_url", &cfg.public_url),
+            (
+                "clients",
+                &cfg.clients.iter().filter(|c| c.enabled).count().to_string(),
+            ),
+        ],
+    );
+    let shutdown = rt.shutdown.clone();
+    std::thread::Builder::new()
+        .name("remote-mcp".into())
+        .spawn(move || {
+            let stop = tokio_util::sync::CancellationToken::new();
+            let watcher = {
+                let stop = stop.clone();
+                runtime.spawn_blocking(move || {
+                    while !shutdown.sleep(Duration::from_secs(3600)) {}
+                    stop.cancel();
+                })
+            };
+            if let Err(e) = runtime.block_on(remote::serve(listener, app, stop.clone())) {
+                logging::error("remote mcp stopped", &[("error", &e.to_string())]);
+            }
+            stop.cancel();
+            if !runtime.block_on(flynnos_mcp::hub::drain(&core, flynnos_mcp::hub::DRAIN_CAP)) {
+                logging::warn("remote mcp calls still running after the drain time", &[]);
+            }
+            drop(watcher);
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        })
+        .map_err(|e| format!("cannot start the remote MCP thread: {e}"))
 }
 
 /// The machine's own log sources for I/O TOWER, each only where the machine
