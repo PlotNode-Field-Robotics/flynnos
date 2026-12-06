@@ -525,13 +525,12 @@ Owner's part, later: set the PIN, tunnel and rules (Access on
 
 ## 11. Decided after v3
 
-Nothing open. Decided after v3:
 - **Absolute grant lifetime:** `grant_max_days = 365` (owner, 2026-12-06): at
   most one PIN entry per client per year. It stays configurable; 0 means no
   absolute limit.
-- Claude keeps full sudo on ARCADE through its own `claude` account;
-the Claude app's MCP key on the owner's account is restricted to
-`flynnos-mcp` (no shell); Claude-as-root is an accepted, audited risk (§3).
+- Claude keeps full sudo on ARCADE through its own `claude` account; the
+  Claude app's MCP key on the owner's account is restricted to `flynnos-mcp`
+  (no shell); Claude-as-root is an accepted, audited risk (§3).
 
 ## 12. Owner answers (2026-12-06)
 
