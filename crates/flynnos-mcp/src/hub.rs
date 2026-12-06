@@ -96,6 +96,40 @@ pub fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// The uid of the process on the other end of a connected Unix socket, as the
+/// kernel reports it (`SO_PEERCRED` on Linux, `getpeereid` elsewhere).
+pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `cred` and `len` are valid for the call; fd is open.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &mut len,
+            )
+        };
+        (rc == 0).then_some(cred.uid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (u32::MAX, 0);
+        // SAFETY: both out-pointers are valid; fd is open.
+        let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+        (rc == 0).then_some(uid)
+    }
+}
+
 /// Create the run directory (mode 0700) or check an existing one: a real
 /// directory (not a link), owned by this user, with no group or other access.
 /// An existing directory with looser bits is tightened, since only its owner

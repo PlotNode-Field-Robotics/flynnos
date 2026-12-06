@@ -33,11 +33,17 @@ flynnos-auth = { path = "../flynnos-auth" }
 # The runtime the MCP socket is served on (already in the tree via flynnos-mcp).
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
 tokio-util = "0.7"
+serde_json = "1"
 # Config file parser. Parsed into a generic table (no serde derive, no proc macros).
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
+[features]
+# Tests only: FLYNNOS_TEST_OWNER_UID names one more uid the owner socket
+# accepts, so the real binaries can be tested without root. Never in a release.
+test-owner-uid = []
+
 [dev-dependencies]
+flynnosd = { path = ".", features = ["test-owner-uid"] }
 flynnos-auth = { path = "../flynnos-auth", features = ["test-util"] }
-serde_json = "1"
 # The integration tests fill a ledger with item records before the daemon starts.
 flynnos-items = { path = "../flynnos-items", features = ["test-writer"] }
