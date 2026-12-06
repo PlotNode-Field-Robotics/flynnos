@@ -249,7 +249,9 @@ one place where Cloudflare Access adds real protection, hence "recommended".)
   refuse to start.
 - **Claude (hosted)**: on. Redirect `https://claude.ai/api/mcp/auth_callback`.
   Preselects full agent (read + write).
-- **Claude Code (localhost)**: built and tested in CI, shipped `enabled =
+- **Claude Code (localhost)**: `client_id` is
+  `https://claude.ai/oauth/claude-code-client-metadata` (pinned in
+  `ci/remote-clients.json`). Built and tested in CI, shipped `enabled =
   false`. Redirects `http://localhost:{port}/callback` and
   `http://127.0.0.1:{port}/callback`, any port. Preselects read-only.
 - Any other client (Grok later): preselects read-only.
@@ -573,8 +575,13 @@ On Cloudflare (the owner's account):
    egress range; one rate-limit rule; WAF managed rules.
 
 In Claude:
-7. Add the custom connector `https://mcp.plotnode.io/mcp`, press Connect,
-   check the request id and time, tick the access, type the PIN.
+7. Add the custom connector `https://mcp.plotnode.io/mcp` and press Connect.
+   The hosted Claude `client_id` is not published yet: the first try is
+   refused and I/O TOWER shows `authorize.rejected` with the `client_id`
+   Claude sent. Check it is an `https://claude.ai/...` URL, put it in the
+   `[[remote.client]]` entry (and in `ci/remote-clients.json`), restart,
+   and press Connect again: check the request id and time, tick the
+   access, type the PIN.
 8. Check `flynnosd grants list` on ARCADE and the pinned `grant.approved`
    alert in I/O TOWER.
 

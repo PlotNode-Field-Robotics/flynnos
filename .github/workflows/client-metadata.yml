@@ -1,0 +1,80 @@
+# Remote MCP clients (docs/design/remote-mcp.md section 4): the server pins each
+# public client in config and never fetches its metadata document. This job
+# fetches each pinned document in ci/remote-clients.json once a week and
+# compares client_id, redirect_uris, token_endpoint_auth_method and
+# grant_types with the pin. A difference (or a fetch that fails) opens or
+# updates the issue "background: remote client metadata changed", labelled
+# nightly. NOT a required check; it never blocks a pull request.
+name: client-metadata
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: client-metadata
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare each pin with the published document
+        id: cmp
+        run: |
+          set -u
+          report="$RUNNER_TEMP/report.md"
+          : > "$report"
+          n=$(jq '.clients | length' ci/remote-clients.json)
+          for i in $(seq 0 $((n - 1))); do
+            pin=$(jq -c ".clients[$i]" ci/remote-clients.json)
+            id=$(jq -r .client_id <<<"$pin")
+            name=$(jq -r .name <<<"$pin")
+            if ! doc=$(curl -fsSL --max-time 20 -H 'Accept: application/json' "$id"); then
+              echo "- $name: fetching $id failed" >> "$report"
+              continue
+            fi
+            if ! jq -e . >/dev/null 2>&1 <<<"$doc"; then
+              echo "- $name: $id did not return JSON" >> "$report"
+              continue
+            fi
+            for k in client_id redirect_uris token_endpoint_auth_method grant_types; do
+              want=$(jq -cS ".$k" <<<"$pin")
+              got=$(jq -cS ".$k" <<<"$doc")
+              if [ "$want" != "$got" ]; then
+                echo "- $name: \`$k\` is \`$got\`, pinned \`$want\`" >> "$report"
+              fi
+            done
+          done
+          { echo "## Remote client metadata"; echo; if [ -s "$report" ]; then cat "$report"; else echo "Every pin matches."; fi; } >> "$GITHUB_STEP_SUMMARY"
+          if [ -s "$report" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+      - name: File the issue
+        if: steps.cmp.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          repo="$GITHUB_REPOSITORY"
+          title="background: remote client metadata changed"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          { echo "A pinned remote MCP client's published metadata differs from ci/remote-clients.json (run: $run_url)."; echo; cat "$RUNNER_TEMP/report.md"; echo; echo "Check the change, then update the pin and the [[remote.client]] entry on ARCADE (redirect_uris), or open a decision if the client changed in a way the design does not allow. This job never blocks a pull request."; } > "$RUNNER_TEMP/body.md"
+          num=$(gh issue list --repo "$repo" --label nightly --state open --search "in:title \"$title\"" --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --repo "$repo" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create --repo "$repo" --title "$title" --label nightly --body-file "$RUNNER_TEMP/body.md"
+          fi
