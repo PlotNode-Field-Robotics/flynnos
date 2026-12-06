@@ -24,11 +24,11 @@
 17-ticket-open: enter
 18-edit-fields: e
 19-edit-field: j enter
-20-edit-cancelled: esc esc
+20-edit-cancelled: esc
 21-lanes: v
 22-lane-next: l
 23-move-popup: >
-24-moved: enter wait=900
+24-move-cancelled: esc
 25-list: v
 26-comment-typed: c "Looks good, shipping it on Friday."
 27-comment-sent: enter wait=900

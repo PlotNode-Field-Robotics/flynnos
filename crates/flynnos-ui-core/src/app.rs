@@ -366,6 +366,14 @@ impl Model {
 
     /// Applies one event.
     pub fn update(&mut self, event: Event) -> Vec<Effect> {
+        let effects = self.update_event(event);
+        // Whatever the event was (a key, a tick that settled a request), no
+        // dead lens overlay is left on the stack.
+        self.prune_dead_overlays();
+        effects
+    }
+
+    fn update_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Resize { cols, rows } => {
                 self.cols = cols;
