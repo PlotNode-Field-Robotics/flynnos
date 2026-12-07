@@ -121,6 +121,7 @@ fn serve_mcp_socket(
         Arc::clone(&rt.tron),
         flynnos_mcp::Config {
             read_only: false,
+            human: false,
             default_actor: None,
             time_zone: rt.config.time_zone.clone(),
         },
@@ -203,6 +204,7 @@ fn serve_remote(
         Arc::clone(&rt.tron),
         flynnos_mcp::Config {
             read_only: false,
+            human: false,
             default_actor: None,
             time_zone: rt.config.time_zone.clone(),
         },

@@ -24,6 +24,11 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
         "serve Streamable HTTP on a loopback address instead of stdio",
     ),
     ("--agent", "NAME", "the agent name writes are stamped with"),
+    (
+        "--human",
+        "flynn",
+        "this connection is the owner as a person (the Mac app): writes are stamped flynn with role human, never owner",
+    ),
     ("--session", "LABEL", "the session label of this connection"),
     ("--read-only", "true|false", "refuse every write tool"),
     (

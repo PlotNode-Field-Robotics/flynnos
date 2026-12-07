@@ -64,8 +64,11 @@ impl Level {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub seq: u64,
-    /// `HH:MM:SS` in the ledger's home zone.
+    /// `HH:MM:SS` in the ledger's home zone: when the line last happened
+    /// (a folded line keeps its first `t`, so this is `last_t` for one).
     pub time: String,
+    /// The same instant, in ms since 1970: what the lines are ordered by.
+    pub at_ms: u64,
     pub source: String,
     pub level: Level,
     pub message: String,
@@ -83,7 +86,7 @@ impl Entry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogsView {
-    /// Newest first.
+    /// Oldest first, so the newest is the last (the bottom of the panel).
     pub entries: Vec<Entry>,
     /// Top-level source names known to the feed, sorted.
     pub lanes: Vec<String>,
@@ -101,9 +104,18 @@ impl LogsView {
                 a.iter()
                     .filter_map(|e| {
                         let t = e["t_local"].as_str().unwrap_or("");
+                        let first = e["t"].as_u64().unwrap_or(0);
+                        // a repeated line is folded into its first entry: its
+                        // `t` stays old while `last_t` moves on
+                        let at_ms = e["last_t"].as_u64().unwrap_or(first).max(first);
                         Some(Entry {
                             seq: e["seq"].as_u64()?,
-                            time: clean(t.get(11..19).unwrap_or("--:--:--")),
+                            time: if at_ms == first {
+                                clean(t.get(11..19).unwrap_or("--:--:--"))
+                            } else {
+                                local_hms(at_ms, t)
+                            },
+                            at_ms,
                             source: clean(e["source"].as_str()?),
                             level: Level::parse(e["level"].as_str().unwrap_or("")),
                             message: clean(e["message"].as_str().unwrap_or("")),
@@ -114,7 +126,7 @@ impl LogsView {
                     .collect()
             })
             .unwrap_or_default();
-        entries.sort_by_key(|e| std::cmp::Reverse(e.seq));
+        entries.sort_by_key(|e| (e.at_ms, e.seq));
         let mut lanes: Vec<String> = match registry {
             Some(r) => r["sources"]
                 .as_array()
@@ -136,6 +148,29 @@ impl LogsView {
             lanes_at: registry.map(|_| std::time::Instant::now()),
         }
     }
+}
+
+/// `HH:MM:SS` of the instant `at_ms` in the zone of `t_local`
+/// (`2026-12-06T16:13:09.362-07:00`), which carries the offset.
+fn local_hms(at_ms: u64, t_local: &str) -> String {
+    let off = t_local
+        .len()
+        .checked_sub(6)
+        .and_then(|i| t_local.get(i..))
+        .and_then(|z| {
+            let sign = match z.as_bytes().first()? {
+                b'+' => 1i64,
+                b'-' => -1i64,
+                _ => return None,
+            };
+            let h: i64 = z.get(1..3)?.parse().ok()?;
+            let m: i64 = z.get(4..6)?.parse().ok()?;
+            Some(sign * (h * 3600 + m * 60))
+        })
+        .unwrap_or(0);
+    let secs = i64::try_from(at_ms / 1000).unwrap_or(0) + off;
+    let d = secs.rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", d / 3600, d % 3600 / 60, d % 60)
 }
 
 /// The poll job.
@@ -192,6 +227,16 @@ fn clip(s: &str, n: usize) -> String {
         t.push('…');
         t
     }
+}
+
+/// The lane tabs and a blank line (they stay on top), and the log lines for
+/// lane `tab` (0 = ALL), oldest first: the newest is the last.
+pub fn parts(v: &LogsView, tab: usize, floor: Level) -> (Vec<Line>, Vec<Line>) {
+    let mut all = lines(v, tab, floor);
+    let body = all.split_off(2.min(all.len()));
+    // the tab line and the blank line under it are `lines()`' first two
+    debug_assert!(all.len() == 2, "lines() starts with the tabs and a blank");
+    (all, body)
 }
 
 /// The lane tabs line and the log lines for lane `tab` (0 = ALL).
@@ -373,15 +418,17 @@ impl Lens for LogsLens {
                 _ => "reading the log feed…".into(),
             }),
             Some(v) => {
-                let mut l = Vec::new();
+                let (mut head, body) = parts(v, self.tab, FLOORS[self.floor]);
                 if matches!(s.link, Link::Down { .. }) {
-                    l.push(vec![Span::new(
-                        "▲ link down · showing the last lines",
-                        Role::Warn,
-                    )]);
+                    head.insert(
+                        0,
+                        vec![Span::new(
+                            "▲ link down · showing the last lines",
+                            Role::Warn,
+                        )],
+                    );
                 }
-                l.extend(lines(v, self.tab, FLOORS[self.floor]));
-                Body::Text(l)
+                Body::Tail { head, lines: body }
             }
         }))
     }
@@ -407,15 +454,22 @@ mod tests {
     }
 
     #[test]
-    fn parses_newest_first_with_lanes() {
+    fn parses_oldest_first_with_the_newest_last_and_a_folded_line_at_its_last_time() {
         let v = view();
-        assert_eq!(v.entries[0].seq, 6);
-        assert_eq!(v.entries[0].time, "14:22:07");
+        assert_eq!(v.entries[0].seq, 1);
+        // the folded line (first seen 14:20:12) last happened at 14:22:12, so
+        // it is the newest, and shows that time
+        let last = v.entries.last().unwrap();
+        assert_eq!(
+            (last.seq, last.time.as_str(), last.count),
+            (4, "14:22:12", 3)
+        );
+        assert_eq!(v.entries[v.entries.len() - 2].time, "14:22:07");
         assert_eq!(
             v.lanes,
             ["arcade", "backup", "mcp", "plugin", "radio", "usb"]
         );
-        assert_eq!(v.entries.last().unwrap().dropped, Some(120));
+        assert_eq!(v.entries[0].dropped, Some(120));
     }
 
     #[test]
@@ -432,7 +486,7 @@ mod tests {
         let mut f = fixtures::logs_find_reply();
         f["results"][0]["entries"][5]["message"] = json!("hi\u{1b}[31m \u{202e}there");
         let v = LogsView::parse(&f, None, &[]);
-        assert_eq!(v.entries[0].message, "hi[31m there");
+        assert!(v.entries.iter().any(|e| e.message == "hi[31m there"));
     }
 
     #[test]
@@ -444,14 +498,16 @@ mod tests {
             t[0]
         );
         assert!(t[0].contains("≥ info"));
-        assert!(t[2].starts_with("14:22:07 INFO  usb"), "{}", t[2]);
+        assert!(t[2].starts_with("14:12:00 ····"), "{}", t[2]);
+        assert!(t.last().unwrap().starts_with("14:22:12 WARN"), "{t:?}");
         let all = t.join("\n");
         assert!(all.contains("ERROR mcp"), "{all}");
         assert!(all.contains("×3"), "{all}");
         assert!(all.contains("····"), "{all}");
-        // newest first
+        // oldest first: the newest is at the bottom
         let pos = |s: &str| all.find(s).unwrap();
-        assert!(pos("14:22:07") < pos("14:21:58") && pos("14:21:58") < pos("14:15:44"));
+        assert!(pos("14:15:44") < pos("14:21:58") && pos("14:21:58") < pos("14:22:07"));
+        assert!(pos("14:22:07") < pos("14:22:12"));
     }
 
     #[test]

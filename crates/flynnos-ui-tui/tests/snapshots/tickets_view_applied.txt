@@ -1,7 +1,7 @@
  ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                            Flynn
 
  ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
- ┃ TICKETS                                                                                                                                      [t] ┃
+ ┃ TICKETS                                                                                                                                 [t] full ┃
  ┃                                                                                                                            LIST  LANES  v switch ┃
  ┃ / filter: open · kind=idea · status=new · sort: -urg…  1 │ FT-109  idea · flynnos.outlands · v1                                                  ┃
  ┃ [state: open ×] [kind: idea ×] [status: new ×]           │ Idea: rain gauge on the mesh                                                          ┃

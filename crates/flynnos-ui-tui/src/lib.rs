@@ -394,6 +394,33 @@ fn render_body(body: &Body, area: Rect, theme: &Theme, buf: &mut Buffer) {
                 );
             }
         }
+        Body::Tail { head, lines } => {
+            let h = usize::from(area.height);
+            for (i, line) in head.iter().take(h).enumerate() {
+                put(
+                    buf,
+                    area.x,
+                    area.y + i as u16,
+                    area.right(),
+                    line,
+                    theme,
+                    Role::Pane,
+                );
+            }
+            let rows = h.saturating_sub(head.len());
+            let from = lines.len().saturating_sub(rows);
+            for (i, line) in lines[from..].iter().enumerate() {
+                put(
+                    buf,
+                    area.x,
+                    area.y + (head.len() + i) as u16,
+                    area.right(),
+                    line,
+                    theme,
+                    Role::Pane,
+                );
+            }
+        }
         Body::Tickets(vm) => render_tickets(vm, area, theme, buf),
         Body::Modal(m) => render_modal(m, area, theme, buf),
         Body::List { items, selected } => {
@@ -677,10 +704,20 @@ fn render_overlay(o: &OverlayVm, theme: &Theme, buf: &mut Buffer) {
             }
         }
         OverlayVm::Lens {
-            body: Some(body), ..
-        } => render_body(body, area, theme, buf),
-        OverlayVm::Lens { name, body: None } => {
-            let r = centered(area, 48, 5);
+            body: Some(body),
+            anchor,
+            ..
+        } => {
+            let a = to_rect(*anchor).intersection(area);
+            render_body(body, if a.is_empty() { area } else { a }, theme, buf)
+        }
+        OverlayVm::Lens {
+            name,
+            body: None,
+            anchor,
+        } => {
+            let a = to_rect(*anchor).intersection(area);
+            let r = centered(if a.is_empty() { area } else { a }, 48, 5);
             let inner = popup(r, &name.to_uppercase(), theme, buf);
             if inner.height > 0 {
                 put(

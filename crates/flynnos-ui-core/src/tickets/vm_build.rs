@@ -296,7 +296,7 @@ impl State {
                 .comments
                 .iter()
                 .map(|c| {
-                    let who = if c.by == "flynn" {
+                    let who = if crate::tickets::data::is_flynn(&c.by) {
                         Role::Accent
                     } else {
                         Role::Warn

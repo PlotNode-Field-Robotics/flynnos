@@ -49,6 +49,10 @@ pub enum Body {
         items: Vec<Line>,
         selected: Option<usize>,
     },
+    /// A log that follows its end: `head` stays on top, and of `lines`
+    /// (oldest first) the shell shows the last ones that fit, so the newest
+    /// is always at the bottom of the panel.
+    Tail { head: Vec<Line>, lines: Vec<Line> },
     /// The tickets view (list + full ticket, or lanes).
     Tickets(Box<TicketsVm>),
     /// A lens dialog: editors, previews, the question panel.
@@ -188,7 +192,13 @@ pub enum OverlayVm {
     },
     /// A lens overlay (viewer, editor, question panel). `body` is what the
     /// lens fills it with; `None` while the lens has nothing to draw yet.
-    Lens { name: String, body: Option<Body> },
+    /// `anchor` is the pane that opened it: the pop-up is drawn over that
+    /// pane, not the whole screen.
+    Lens {
+        name: String,
+        body: Option<Body>,
+        anchor: Rect,
+    },
 }
 
 /// Everything a shell needs for one frame.

@@ -52,6 +52,13 @@ pub enum Role {
     Owner,
     Agent,
     Connector,
+    /// The owner as a person, writing through a trusted app (the Mac app),
+    /// without an owner proof. It is recorded as its own role so the ledger
+    /// tells a person's write from an agent's, but it has no owner power:
+    /// every check that asks "is this the owner" says no, and every check
+    /// that asks "may this role run the op" treats it as an [`Role::Agent`]
+    /// ([`Role::gate`]).
+    Human,
 }
 
 impl Role {
@@ -63,6 +70,16 @@ impl Role {
             Role::Owner => "owner",
             Role::Agent => "agent",
             Role::Connector => "connector",
+            Role::Human => "human",
+        }
+    }
+
+    /// The role that op and rule tables are written for: a human who is not
+    /// the owner may do what an agent may, and nothing more.
+    pub fn gate(self) -> Role {
+        match self {
+            Role::Human => Role::Agent,
+            other => other,
         }
     }
 }

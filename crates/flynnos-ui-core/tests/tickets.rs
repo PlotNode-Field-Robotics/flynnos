@@ -2068,3 +2068,26 @@ fn a_capture_has_no_undo_hint() {
     let st = list(&m).status.unwrap().text;
     assert!(!st.contains("u undo"), "{st}");
 }
+
+#[test]
+fn pop_ups_are_anchored_to_the_tickets_view_and_none_is_left_empty() {
+    let (mut m, _fake) = setup();
+    // `t` is full screen: a pop-up sits over the tickets body, not the screen.
+    let body = m.body_area();
+    keys(&mut m, "e");
+    match m.view().overlay {
+        Some(OverlayVm::Lens { anchor, .. }) => assert_eq!(anchor, body),
+        other => panic!("no edit pop-up: {other:?}"),
+    }
+    keys(&mut m, "esc");
+    // A move, answered: nothing is left on the stack, so no empty pop-up.
+    keys(&mut m, "v l >");
+    keys(&mut m, "enter");
+    assert!(m.overlays().is_empty(), "left over: {:?}", m.overlays());
+    assert!(m.view().overlay.is_none());
+    keys(&mut m, "v c");
+    typed(&mut m, "ok");
+    keys(&mut m, "enter");
+    assert!(m.overlays().is_empty(), "left over: {:?}", m.overlays());
+    assert!(m.view().overlay.is_none());
+}

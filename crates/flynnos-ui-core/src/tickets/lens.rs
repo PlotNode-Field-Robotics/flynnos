@@ -271,6 +271,10 @@ impl Lens for TicketsLens {
         self.s.modal_vm().map(|m| Body::Modal(Box::new(m)))
     }
 
+    fn overlay_alive(&self, _overlay: &str) -> bool {
+        self.s.modal_vm().is_some()
+    }
+
     fn overlay_closed(&mut self, _overlay: &str) {
         self.s.modal = Modal::None;
     }

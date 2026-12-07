@@ -54,9 +54,16 @@ where
         })
     }
 
-    /// An MCP caller, as TRON sees it: always an agent (F-007, F-015 #6).
-    fn principal(a: &Actor) -> Principal {
-        Principal::mcp(a.agent.clone(), a.session.clone())
+    /// An MCP caller, as TRON sees it: an agent (F-007, F-015 #6), or, on a
+    /// connection the server itself configured with `--human`, the owner as a
+    /// person: role `human`, still never the owner. The name alone is not
+    /// enough: it must also be the configured connection.
+    fn principal(&self, a: &Actor) -> Principal {
+        if self.cfg.human && flynnos_auth::client::is_human_name(&a.agent) {
+            Principal::human(a.agent.clone(), a.session.clone())
+        } else {
+            Principal::mcp(a.agent.clone(), a.session.clone())
+        }
     }
 
     fn ledger(c: &Committed) -> Value {
@@ -314,7 +321,7 @@ where
         };
         let key = Self::key_of(args);
         match self.tron.comment(
-            &Self::principal(&actor),
+            &self.principal(&actor),
             id,
             args["body"].as_str().unwrap_or(""),
             &key,
@@ -357,7 +364,7 @@ where
             return arg_refused(self.def(op), &errs);
         }
         let key = Self::key_of(args);
-        match self.tron.comment_many(&Self::principal(actor), &list, &key) {
+        match self.tron.comment_many(&self.principal(actor), &list, &key) {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(c)) => {
@@ -474,7 +481,7 @@ where
             },
             None => None,
         };
-        let who = Self::principal(&actor);
+        let who = self.principal(&actor);
         let note = args.get("note");
         if let Some(n) = renew_no {
             return match self.tron.renew(
@@ -567,7 +574,7 @@ where
         };
         let key = Self::key_of(args);
         match self.tron.release(
-            &Self::principal(&actor),
+            &self.principal(&actor),
             n,
             args["token"].as_str(),
             args["reason"].as_str(),
@@ -626,12 +633,10 @@ where
         }
         let key = Self::key_of(args);
         let ids: Vec<u64> = list.iter().map(|(c, _)| *c).collect();
-        match self.tron.release_many(
-            &Self::principal(actor),
-            &list,
-            args["reason"].as_str(),
-            &key,
-        ) {
+        match self
+            .tron
+            .release_many(&self.principal(actor), &list, args["reason"].as_str(), &key)
+        {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(c)) => {
@@ -717,7 +722,7 @@ where
     /// `mark_seen`, the per-user seen marker; spec §11.4).
     fn apply_seen_inline(&self, actor: &Actor, ops: &Value, key: &str) -> CallToolResult {
         let op = "apply";
-        let p = Self::principal(actor);
+        let p = self.principal(actor);
         let (o, replayed) = match self.tron.mark_seen_inline(&p, ops, key) {
             Ok(Done::Replay { rc, .. }) => match self.tron.mark_seen_replayed(&p, ops, key, rc) {
                 Ok(o) => (o, true),
@@ -808,11 +813,11 @@ where
             return arg_refused(self.def(op), &errs);
         }
         if flynnos_tron::Tron::<S>::is_device_batch(&args["ops"]) {
-            return self.plan_device_ops(&args["ops"], who, &Self::principal(&actor));
+            return self.plan_device_ops(&args["ops"], who, &self.principal(&actor));
         }
         match self
             .tron
-            .plan(&Self::principal(&actor), &args["ops"], presented.clone())
+            .plan(&self.principal(&actor), &args["ops"], presented.clone())
         {
             Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref()),
             Ok(out) => {
@@ -898,7 +903,7 @@ where
             }
             // device ops: only reads apply without a plan
             if flynnos_tron::Tron::<S>::is_device_batch(ops) {
-                return self.apply_device_ops(Err(ops), &key, who, &Self::principal(&actor));
+                return self.apply_device_ops(Err(ops), &key, who, &self.principal(&actor));
             }
             // seen markers are a settings write, not an item batch
             if flynnos_tron::Tron::<S>::is_seen_batch(ops) {
@@ -922,11 +927,11 @@ where
             );
         };
         if inline.is_none() && self.tron.is_device_plan(n) {
-            return self.apply_device_ops(Ok(n), &key, who, &Self::principal(&actor));
+            return self.apply_device_ops(Ok(n), &key, who, &self.principal(&actor));
         }
         let result = match inline {
-            Some(ops) => self.tron.apply_inline(&Self::principal(&actor), ops, &key),
-            None => self.tron.apply(&Self::principal(&actor), n, &key),
+            Some(ops) => self.tron.apply_inline(&self.principal(&actor), ops, &key),
+            None => self.tron.apply(&self.principal(&actor), n, &key),
         };
         let done = match result {
             Err(ApplyErr::Refused(r)) => {
@@ -1160,6 +1165,7 @@ mod scope_gate {
             Arc::new(tron),
             Config {
                 read_only: false,
+                human: false,
                 default_actor: None,
                 time_zone: HomeZone::default(),
             },

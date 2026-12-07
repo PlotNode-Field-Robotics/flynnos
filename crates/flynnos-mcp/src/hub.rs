@@ -219,6 +219,10 @@ pub fn unbind(ledger: &Path) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
     pub agent: Option<String>,
+    /// The owner as a person (`--human flynn`). Then `agent` is the reserved
+    /// human name. Self-asserted like the agent name, over a socket only the
+    /// service's own user can open, and never an owner.
+    pub human: bool,
     pub session: String,
     pub read_only: bool,
     pub time_zone: HomeZone,
@@ -229,6 +233,7 @@ impl Hello {
         let mut s = json!({
             "flynnos_hub": HELLO_VERSION,
             "agent": self.agent,
+            "human": self.human,
             "session": self.session,
             "read_only": self.read_only,
             "time_zone": self.time_zone.name(),
@@ -245,8 +250,20 @@ impl Hello {
         if v.get("flynnos_hub").and_then(Value::as_u64) != Some(HELLO_VERSION) {
             return Err(format!("this hub speaks hello version {HELLO_VERSION}"));
         }
+        let human = match v.get("human") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("human must be true or false".into()),
+        };
         let agent = match v.get("agent") {
+            None | Some(Value::Null) if human => {
+                return Err("human needs the agent name flynn".into());
+            }
             None | Some(Value::Null) => None,
+            Some(Value::String(a)) if human && a == crate::cli::HUMAN_NAME => Some(a.clone()),
+            Some(Value::String(_)) if human => {
+                return Err("human needs the agent name flynn".into());
+            }
             Some(Value::String(a)) if crate::cli::ok_local_agent(a) => Some(a.clone()),
             Some(_) => {
                 return Err(
@@ -270,6 +287,7 @@ impl Hello {
         };
         Ok(Hello {
             agent,
+            human,
             session,
             read_only,
             time_zone,
@@ -281,6 +299,7 @@ impl Hello {
     pub fn config(&self, hub_read_only: bool) -> Config {
         Config {
             read_only: hub_read_only || self.read_only,
+            human: self.human,
             default_actor: self.agent.as_ref().map(|a| Actor {
                 agent: a.clone(),
                 session: self.session.clone(),
@@ -901,6 +920,7 @@ mod tests {
     fn hello_round_trips_and_ignores_extra_fields() {
         let h = Hello {
             agent: Some("claude".into()),
+            human: false,
             session: "s1".into(),
             read_only: true,
             time_zone: HomeZone::parse("Europe/Berlin").unwrap(),
@@ -948,6 +968,36 @@ mod tests {
         assert!(h.config(true).read_only);
         let anon = Hello::parse(r#"{"flynnos_hub":1,"session":"s"}"#).unwrap();
         assert!(anon.config(false).default_actor.is_none());
+    }
+
+    #[test]
+    fn the_human_hello_needs_the_reserved_name_and_the_name_needs_the_hello() {
+        let ok = Hello::parse(r#"{"flynnos_hub":1,"agent":"flynn","human":true,"session":"s"}"#)
+            .unwrap();
+        assert!(ok.human);
+        let c = ok.config(false);
+        assert!(c.human && c.default_actor.unwrap().agent == "flynn");
+        assert_eq!(Hello::parse(ok.to_line().trim_end()).unwrap(), ok);
+        // a plain client cannot use the name, in any case
+        for a in ["flynn", "Flynn", "FLYNN"] {
+            let l = format!(r#"{{"flynnos_hub":1,"agent":"{a}","session":"s"}}"#);
+            assert!(Hello::parse(&l).is_err(), "{a}");
+        }
+        // and a human hello is for that name only
+        for l in [
+            r#"{"flynnos_hub":1,"agent":"bob","human":true,"session":"s"}"#,
+            r#"{"flynnos_hub":1,"human":true,"session":"s"}"#,
+            r#"{"flynnos_hub":1,"agent":"flynn","human":"yes","session":"s"}"#,
+        ] {
+            assert!(Hello::parse(l).is_err(), "{l}");
+        }
+        // the hub's own default config is never human
+        assert!(
+            !Hello::parse(r#"{"flynnos_hub":1,"session":"s"}"#)
+                .unwrap()
+                .config(false)
+                .human
+        );
     }
 
     #[test]

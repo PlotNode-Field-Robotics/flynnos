@@ -161,7 +161,8 @@ fn core_actions() -> Vec<Action> {
         Action::new("ui.focus.logs", "Focus Logs")
             .key("l")
             .footer("logs"),
-        Action::new("ui.focus.tickets", "Focus Tickets")
+        Action::new("ui.focus.tickets", "Focus Tickets").key("space t"),
+        Action::new("ui.tickets.full", "Tickets full screen")
             .key("t")
             .footer("tickets"),
         Action::new("ui.claude.full", "Claude · Live full screen")
@@ -365,6 +366,14 @@ impl Model {
 
     /// Applies one event.
     pub fn update(&mut self, event: Event) -> Vec<Effect> {
+        let effects = self.update_event(event);
+        // Whatever the event was (a key, a tick that settled a request), no
+        // dead lens overlay is left on the stack.
+        self.prune_dead_overlays();
+        effects
+    }
+
+    fn update_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Resize { cols, rows } => {
                 self.cols = cols;
@@ -666,7 +675,26 @@ impl Model {
         }
     }
 
+    /// Drops lens overlays whose lens has nothing to show for them any more
+    /// (its dialog is gone but the name was left on the stack): an empty
+    /// pop-up must not linger and swallow keys.
+    fn prune_dead_overlays(&mut self) {
+        let lenses = &self.lenses;
+        self.overlays.retain(|o| {
+            let owner = o.split('.').next().unwrap_or_default();
+            match lenses.iter().find(|l| l.id() == owner) {
+                Some(l) => l.overlay_alive(o),
+                None => true,
+            }
+        });
+    }
+
     fn apply_lens(&mut self, lens: &str, outcome: LensOutcome) {
+        self.apply_lens_inner(lens, outcome);
+        self.prune_dead_overlays();
+    }
+
+    fn apply_lens_inner(&mut self, lens: &str, outcome: LensOutcome) {
         match outcome {
             LensOutcome::Message(m) => self.say(m),
             LensOutcome::OpenOverlay(o) => {
@@ -683,7 +711,7 @@ impl Model {
             }
             LensOutcome::Sequence(list) => {
                 for o in list {
-                    self.apply_lens(lens, o);
+                    self.apply_lens_inner(lens, o);
                 }
             }
             LensOutcome::None => {}
@@ -733,6 +761,15 @@ impl Model {
                 } else {
                     self.focus = PanelId::CLAUDE;
                     self.zoomed = Some(PanelId::CLAUDE);
+                }
+            }
+            // `t` is `z` aimed at Tickets (esc comes back).
+            "ui.tickets.full" => {
+                if self.zoomed == Some(PanelId::TICKETS) {
+                    self.zoomed = None;
+                } else {
+                    self.focus = PanelId::TICKETS;
+                    self.zoomed = Some(PanelId::TICKETS);
                 }
             }
             "ui.zoom" => {
@@ -830,7 +867,7 @@ impl Model {
         match p {
             PanelId::SYSTEM => ("SYSTEM · ARCADE", "RECOGNIZER", "ui.focus.system"),
             PanelId::CLAUDE => ("CLAUDE · LIVE", "LIGHTCYCLE", "ui.claude.full"),
-            PanelId::TICKETS => ("TICKETS", "", "ui.focus.tickets"),
+            PanelId::TICKETS => ("TICKETS", "", "ui.tickets.full"),
             PanelId::LOGS => ("LOGS", "I/O TOWER", "ui.focus.logs"),
             _ => ("", "", ""),
         }
@@ -903,7 +940,7 @@ impl Model {
                     .and_then(|a| a.keys.iter().find(|k| keymap.get(k) == Some(&id)))
                     .map(|k| format!("[{k}]"))
                     .unwrap_or_default();
-                if p == PanelId::CLAUDE && !key.is_empty() {
+                if matches!(p, PanelId::CLAUDE | PanelId::TICKETS) && !key.is_empty() {
                     key.push_str(" full");
                 }
                 let body = self
@@ -998,9 +1035,17 @@ impl Model {
                 .iter()
                 .find(|l| l.id() == owner)
                 .and_then(|l| l.overlay_body(o));
+            // The pop-up sits over the pane that opened it.
+            let anchor = self
+                .panel_rects()
+                .into_iter()
+                .find(|(p, _)| *p == self.focus)
+                .map(|(_, r)| r)
+                .unwrap_or_else(|| self.body_area());
             return Some(OverlayVm::Lens {
                 name: o.clone(),
                 body,
+                anchor,
             });
         }
         None

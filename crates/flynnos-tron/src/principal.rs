@@ -82,6 +82,15 @@ impl Principal {
         Self::make(agent, session, Role::Agent, Channel::Mcp)
     }
 
+    /// A person writing through a trusted app on the MCP server (the Mac
+    /// app): recorded as role `human`, so the ledger tells it from an agent,
+    /// but never the owner. Every op and rule gate treats it as an agent
+    /// ([`Role::gate`]); only [`crate::Tron::owner`] can make an owner, and it
+    /// accepts only the Cli and Web channels.
+    pub fn human(agent: impl Into<String>, session: impl Into<String>) -> Self {
+        Self::make(agent, session, Role::Human, Channel::Mcp)
+    }
+
     /// A connector process.
     pub fn connector(agent: impl Into<String>, session: impl Into<String>) -> Self {
         Self::make(agent, session, Role::Connector, Channel::Connector)
@@ -153,6 +162,8 @@ mod tests {
     fn roles_come_from_the_channel() {
         assert_eq!(Principal::mcp("owner", "s").role(), Role::Agent);
         assert_eq!(Principal::web("owner", "s").role(), Role::Agent);
+        assert_eq!(Principal::human("flynn", "s").role(), Role::Human);
+        assert_eq!(Principal::human("flynn", "s").role().gate(), Role::Agent);
         assert_eq!(Principal::cli("x", "s").role(), Role::Agent);
         assert_eq!(Principal::cli("x", "s").as_owner().role(), Role::Owner);
         assert_eq!(Principal::connector("conn:x", "s").role(), Role::Connector);

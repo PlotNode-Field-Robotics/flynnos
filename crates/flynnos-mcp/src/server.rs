@@ -53,7 +53,9 @@ pub fn ident_of(default: &Option<Actor>, ext: &rmcp::model::Extensions) -> Ident
                 .and_then(|v| v.to_str().ok())
                 .and_then(clean)
         };
-        return match h("x-flynnos-agent").filter(|a| !flynnos_auth::client::is_remote_name(a)) {
+        return match h("x-flynnos-agent").filter(|a| {
+            !flynnos_auth::client::is_remote_name(a) && !flynnos_auth::client::is_human_name(a)
+        }) {
             Some(agent) => Ident {
                 actor: Some(Actor {
                     agent,

@@ -1,7 +1,7 @@
  ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                                                                    Flynn
 
  ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
- ┃ TICKETS                                                                                                                                                                              [t] ┃
+ ┃ TICKETS                                                                                                                                                                         [t] full ┃
  ┃                                                                                                                                                                    LIST  LANES  v switch ┃
  ┃ / filter: open + done in today · sort: -urgency   lanes come from status groups · open + done in today                                                                                   ┃
  ┃                                                                                                                                                                                          ┃

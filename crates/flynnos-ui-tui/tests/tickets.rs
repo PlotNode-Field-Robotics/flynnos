@@ -21,8 +21,8 @@ fn model(cols: u16, rows: u16) -> (Model, Shared) {
         .unwrap();
     m.update(Event::Resize { cols, rows });
     m.update(Event::Key(flynnos_ui_core::KeyPress::parse("esc").unwrap()));
-    // Focus the Tickets panel and zoom it: the view wants the whole screen.
-    keys(&mut m, "t z");
+    // `t` opens Tickets full screen: the view wants the whole screen.
+    keys(&mut m, "t");
     (m, fake)
 }
 
