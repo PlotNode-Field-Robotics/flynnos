@@ -91,59 +91,158 @@ impl ViewStore {
         })
     }
 
-    /// Saves a view under `name` (an existing one of that name is replaced);
-    /// returns its id.
-    pub fn save(&mut self, name: &str, query: &Query, shared: bool) -> Result<String, String> {
-        self.reload();
-        let name: String = name.trim().chars().take(MAX_NAME).collect();
-        if name.is_empty() {
-            return Err("type a name for the view first".into());
-        }
-        let mut query = query.clone();
-        query.cursor = None;
-        let existing = self.views.iter().position(|v| v.name == name);
-        let id = match existing {
-            Some(i) => {
-                let v = &mut self.views[i];
-                v.query = query;
-                v.shared = shared;
-                v.v += 1;
-                v.id.clone()
-            }
-            None => {
-                if self.views.len() >= MAX_VIEWS {
-                    return Err(format!(
-                        "{MAX_VIEWS} saved views is the most; delete one first"
-                    ));
-                }
-                let id = format!("VW-{}", self.next);
-                self.next += 1;
-                self.views.push(SavedView {
-                    id: id.clone(),
-                    name,
-                    query,
-                    builtin: false,
-                    shared,
-                    v: 1,
-                });
-                id
-            }
-        };
-        self.write()?;
-        Ok(id)
+    /// The version of the view called `name`, if there is one.
+    pub fn version_of_name(&self, name: &str) -> Option<u32> {
+        let name = name.trim();
+        self.views.iter().find(|v| v.name == name).map(|v| v.v)
     }
 
+    pub fn find(&self, id: &str) -> Option<&SavedView> {
+        self.views.iter().find(|v| v.id == id)
+    }
+
+    /// Applies all the ops or none: they are checked and made on a copy, and
+    /// the file is written once. `expect` is the version each view had when
+    /// the plan was made; a view changed since then is refused as stale.
+    /// Returns what each op did, for the receipt.
+    pub fn apply(&mut self, ops: &[ViewOp]) -> Result<Vec<Done>, String> {
+        self.reload();
+        let (views, next) = (self.views.clone(), self.next);
+        let r = self.apply_mem(ops);
+        if r.is_err() {
+            self.views = views;
+            self.next = next;
+            return r;
+        }
+        if let Err(e) = self.write() {
+            self.views = views;
+            self.next = next;
+            return Err(e);
+        }
+        r
+    }
+
+    fn apply_mem(&mut self, ops: &[ViewOp]) -> Result<Vec<Done>, String> {
+        let mut done = Vec::new();
+        for op in ops {
+            match op {
+                ViewOp::Save {
+                    name,
+                    query,
+                    shared,
+                    expect,
+                } => {
+                    let name: String = name.trim().chars().take(MAX_NAME).collect();
+                    if name.is_empty() {
+                        return Err("type a name for the view first".into());
+                    }
+                    if self.version_of_name(&name) != *expect {
+                        return Err(format!(
+                            "conflict: view {name} changed since the plan; try again"
+                        ));
+                    }
+                    let mut query = query.clone();
+                    query.cursor = None;
+                    let id = match self.views.iter().position(|v| v.name == name) {
+                        Some(i) => {
+                            let v = &mut self.views[i];
+                            v.query = query;
+                            v.shared = *shared;
+                            v.v += 1;
+                            v.id.clone()
+                        }
+                        None => {
+                            if self.views.len() >= MAX_VIEWS {
+                                return Err(format!(
+                                    "{MAX_VIEWS} saved views is the most; delete one first"
+                                ));
+                            }
+                            let id = format!("VW-{}", self.next);
+                            self.next += 1;
+                            self.views.push(SavedView {
+                                id: id.clone(),
+                                name: name.clone(),
+                                query,
+                                builtin: false,
+                                shared: *shared,
+                                v: 1,
+                            });
+                            id
+                        }
+                    };
+                    done.push(Done::Saved { id, name });
+                }
+                ViewOp::Delete { id, expect } => {
+                    let i = self
+                        .views
+                        .iter()
+                        .position(|v| &v.id == id)
+                        .ok_or_else(|| format!("{id} is already gone"))?;
+                    if self.views[i].v != *expect {
+                        return Err(format!(
+                            "conflict: view {id} changed since you read it; read it again"
+                        ));
+                    }
+                    let name = self.views.remove(i).name;
+                    done.push(Done::Deleted { name });
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// Saves one view (a plan of one op).
+    pub fn save(&mut self, name: &str, query: &Query, shared: bool) -> Result<String, String> {
+        self.reload();
+        let expect = self.version_of_name(name);
+        let done = self.apply(&[ViewOp::Save {
+            name: name.into(),
+            query: query.clone(),
+            shared,
+            expect,
+        }])?;
+        match done.into_iter().next() {
+            Some(Done::Saved { id, .. }) => Ok(id),
+            _ => Err("nothing saved".into()),
+        }
+    }
+
+    /// Deletes one view whatever its version.
     pub fn delete(&mut self, id: &str) -> Result<String, String> {
         self.reload();
-        let i = self
-            .views
-            .iter()
-            .position(|v| v.id == id)
-            .ok_or_else(|| format!("{id} is already gone"))?;
-        let name = self.views.remove(i).name;
-        self.write()?;
-        Ok(name)
+        let expect = self.find(id).map_or(0, |v| v.v);
+        let done = self.apply(&[ViewOp::Delete {
+            id: id.into(),
+            expect,
+        }])?;
+        match done.into_iter().next() {
+            Some(Done::Deleted { name }) => Ok(name),
+            _ => Err("nothing deleted".into()),
+        }
     }
+}
+
+/// One change to the views, with the version it was planned against.
+#[derive(Clone, Debug)]
+pub enum ViewOp {
+    Save {
+        name: String,
+        query: Query,
+        shared: bool,
+        /// The version of the view of that name when planned (`None`: none).
+        expect: Option<u32>,
+    },
+    Delete {
+        id: String,
+        expect: u32,
+    },
+}
+
+/// What a [`ViewOp`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Done {
+    Saved { id: String, name: String },
+    Deleted { name: String },
 }
 
 fn json_of(v: &SavedView) -> Value {
@@ -281,6 +380,45 @@ mod tests {
             "ids follow the highest left"
         );
         assert!(s.delete("VW-9").is_err());
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_batch_is_all_or_nothing_and_stale_versions_are_refused() {
+        let p = tmp("batch");
+        let mut s = ViewStore::open(Some(p.clone()));
+        s.save("keep", &q(), false).unwrap();
+        // the second op fails (gone): the first must not stick
+        let r = s.apply(&[
+            ViewOp::Save {
+                name: "new".into(),
+                query: q(),
+                shared: false,
+                expect: None,
+            },
+            ViewOp::Delete {
+                id: "VW-9".into(),
+                expect: 1,
+            },
+        ]);
+        assert!(r.is_err());
+        assert_eq!(s.list().len(), 1);
+        assert_eq!(ViewStore::open(Some(p.clone())).list().len(), 1);
+        // a delete planned at version 1 is stale once the view was replaced
+        s.save("keep", &Query::default(), false).unwrap();
+        let r = s.apply(&[ViewOp::Delete {
+            id: "VW-1".into(),
+            expect: 1,
+        }]);
+        assert!(r.unwrap_err().contains("conflict"));
+        // a save planned when no such view existed is stale once it does
+        let r = s.apply(&[ViewOp::Save {
+            name: "keep".into(),
+            query: q(),
+            shared: false,
+            expect: None,
+        }]);
+        assert!(r.unwrap_err().contains("conflict"));
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

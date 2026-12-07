@@ -166,8 +166,18 @@ pub struct McpTickets {
     /// Saved views, kept on this Mac (the server has no such ops yet).
     saved: crate::saved_views::ViewStore,
     /// Plans made here for view ops, by id.
-    local_plans: Vec<(String, Vec<Op>)>,
+    local_plans: Vec<LocalPlan>,
+    next_local: u64,
 }
+
+/// A plan made here for view ops: its id, the ops as planned, when it lapses.
+struct LocalPlan {
+    id: String,
+    ops: Vec<crate::saved_views::ViewOp>,
+    until: std::time::Instant,
+}
+
+const LOCAL_PLAN_SECS: u64 = 600;
 
 impl McpTickets {
     pub fn new(spec: CommandSpec) -> McpTickets {
@@ -178,6 +188,7 @@ impl McpTickets {
             today: Mutex::new(String::new()),
             saved: crate::saved_views::ViewStore::open(crate::saved_views::default_path()),
             local_plans: Vec::new(),
+            next_local: 1,
         }
     }
 
@@ -1463,27 +1474,52 @@ impl TicketsBackend for McpTickets {
                     "saved views are kept on this Mac: change them on their own",
                 ));
             }
+            let now = std::time::Instant::now();
+            self.local_plans.retain(|p| p.until > now);
+            self.saved.reload();
             let mut preview = Vec::new();
+            let mut planned = Vec::new();
             for o in ops {
                 match o {
-                    Op::SaveView { name, .. } => preview.push(format!("save view {name}")),
-                    Op::DeleteView { id, .. } => {
+                    Op::SaveView {
+                        name,
+                        query,
+                        shared,
+                        ..
+                    } => {
+                        preview.push(format!("save view {name}"));
+                        planned.push(crate::saved_views::ViewOp::Save {
+                            name: name.clone(),
+                            query: query.clone(),
+                            shared: *shared,
+                            expect: self.saved.version_of_name(name),
+                        });
+                    }
+                    Op::DeleteView { id, version, .. } => {
                         let name = self
                             .saved
-                            .list()
-                            .iter()
-                            .find(|v| &v.id == id)
+                            .find(id)
                             .map_or_else(|| id.clone(), |v| v.name.clone());
                         preview.push(format!("delete view {name}"));
+                        planned.push(crate::saved_views::ViewOp::Delete {
+                            id: id.clone(),
+                            expect: *version,
+                        });
                     }
                     _ => {}
                 }
             }
-            let plan_id = format!("local-{}", self.local_plans.len() + 1);
-            self.local_plans.push((plan_id.clone(), ops.to_vec()));
+            // ids only ever count up, so a lapsed or applied plan's id is never reused
+            let plan_id = format!("local-{}", self.next_local);
+            self.next_local += 1;
+            self.local_plans.push(LocalPlan {
+                id: plan_id.clone(),
+                ops: planned,
+                until: now + Duration::from_secs(LOCAL_PLAN_SECS),
+            });
             return Ok(Plan {
                 plan_id,
-                expires_in_s: 600,
+                expires_in_s: LOCAL_PLAN_SECS as u32,
                 preview,
                 ..Plan::default()
             });
@@ -1494,38 +1530,45 @@ impl TicketsBackend for McpTickets {
     }
 
     fn apply(&mut self, plan_id: &str, key: &str) -> Res<Receipt> {
-        if let Some(i) = self.local_plans.iter().position(|(id, _)| id == plan_id) {
-            let (_, ops) = self.local_plans.remove(i);
-            let mut done = Vec::new();
+        if plan_id.starts_with("local-") {
+            let now = std::time::Instant::now();
+            let Some(i) = self.local_plans.iter().position(|p| p.id == plan_id) else {
+                return Err(BackendError::new(
+                    "not_found",
+                    "that plan is gone or was already applied; make the change again",
+                ));
+            };
+            let plan = self.local_plans.remove(i);
+            if plan.until <= now {
+                return Err(BackendError::new(
+                    "expired",
+                    "that plan lapsed; make the change again",
+                ));
+            }
+            let done = self.saved.apply(&plan.ops).map_err(|e| {
+                let code = if e.starts_with("conflict") {
+                    "conflict"
+                } else {
+                    "invalid_argument"
+                };
+                BackendError::new(code, &e)
+            })?;
             let mut created = Vec::new();
-            for o in ops {
-                match o {
-                    Op::SaveView {
-                        name,
-                        query,
-                        shared,
-                        ..
-                    } => {
-                        let id = self
-                            .saved
-                            .save(&name, &query, shared)
-                            .map_err(|e| BackendError::new("invalid_argument", &e))?;
-                        done.push(format!("saved view {name}"));
+            let mut said = Vec::new();
+            for d in done {
+                match d {
+                    crate::saved_views::Done::Saved { id, name } => {
+                        said.push(format!("saved view {name}"));
                         created.push(id);
                     }
-                    Op::DeleteView { id, .. } => {
-                        let name = self
-                            .saved
-                            .delete(&id)
-                            .map_err(|e| BackendError::new("not_found", &e))?;
-                        done.push(format!("deleted view {name}"));
+                    crate::saved_views::Done::Deleted { name } => {
+                        said.push(format!("deleted view {name}"));
                     }
-                    _ => {}
                 }
             }
             return Ok(Receipt {
                 id: format!("rc-{plan_id}"),
-                summary: done.join(", "),
+                summary: said.join(", "),
                 created,
                 undoable: false,
             });
@@ -1819,6 +1862,24 @@ mod saved_view_tests {
         assert_eq!(plan.preview, ["delete view my tasks"]);
         b.apply(&plan.plan_id, "k2").unwrap();
         assert!(!b.views().unwrap().iter().any(|v| v.id == "VW-1"));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn local_plan_ids_are_never_reused_and_an_applied_plan_is_gone() {
+        let (mut b, p) = backend("ids");
+        let a = b.plan(&[save("a")]).unwrap().plan_id;
+        let bb = b.plan(&[save("b")]).unwrap().plan_id;
+        b.apply(&a, "k").unwrap();
+        let c = b.plan(&[save("c")]).unwrap().plan_id;
+        assert!(c != bb && c != a, "{a} {bb} {c}");
+        // applying c saves c, not b
+        b.apply(&c, "k").unwrap();
+        let names: Vec<String> = b.views().unwrap().into_iter().map(|v| v.name).collect();
+        assert!(names.contains(&"c".to_string()) && names.contains(&"a".to_string()));
+        assert!(!names.contains(&"b".to_string()));
+        // a plan applies once
+        assert!(b.apply(&a, "k").is_err());
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
