@@ -19,9 +19,9 @@
  ┃  $ FT-58   Buy freezer thermometer┃ due › 2026-12-08someday▏                                                 ┃                                   ┃
  ┃  · FT-81   Gate opener replacement┃                                                                          ┃                                   ┃
  ┃  ✦ FT-109  Idea: rain gauge on the┃ "2026-12-08someday" is not a date: try 2026-12-08, today, +3d or dec 8   ┃                                   ┃
- ┃  ■ FT-77   LoRa antenna (ordered) ┃                                                                          ┃                                   ┃
- ┃  ■ FT-90   Battery bank capacity t┃ enter save · ctrl-d clear · esc cancel                                   ┃                                   ┃
- ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃  ■ FT-77   LoRa antenna (ordered) ┃ enter save · ctrl-d clear · esc cancel                                   ┃                                   ┃
+ ┃  ■ FT-90   Battery bank capacity t┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃                                                          │                                                                                       ┃
  ┃                                                          │                                                                                       ┃
  ┃                                                          │                                                                                       ┃
  ┃                                                          │                                                                                       ┃
@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │                                                                                       ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.edit   enter save   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump       ? keys    14pt
+ NORMAL  main › tickets › tickets.edit   enter save   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live          ? keys    14pt

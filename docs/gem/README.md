@@ -2,7 +2,7 @@
 
 GEM is FlynnOS's help system (design: `docs/design/ui.md` section 6). This folder holds the pages and `gem-check` (in `tools/gem-check`) keeps them true. This is the minimal first format; the generator, `gem://` MCP resources and pager of U-3 (#78) build on it.
 
-**Rule (Flynn, 2026-12-06):** every new or changed FlynnOS thing ships with its GEM page in the same PR.
+**Rule (Flynn, 2026-12-06):** every new or changed FlynnOS thing ships with its GEM page in the same PR (F-032 #5). A full audit also runs nightly, and Flynn approves changes to the checker and its lists (below).
 
 ## What needs a page
 
@@ -76,3 +76,9 @@ Honest limits:
 ## Changing the checker needs Flynn's review
 
 The check itself and the lists it reads are code-owned by Flynn (`.github/CODEOWNERS`): `tools/gem-check/`, this README, and the `gem.rs` file of each crate that holds a list. A pull request that touches any of them needs his approving review on GitHub before it can merge (the main branch rules require a code-owner review). Adding an entry to a list (a new op, flag or key) is such a change too: the list is where the thing becomes known to GEM.
+
+How the approval happens (F-032 #5):
+- Flynn's yes to a list change is asked in chat first: the agent says in plain words what is being added to the docs check's lists and recommends yes or no, and he answers there. The question and his answer are recorded in his source notes (the private design repo's `docs/source/`), not in this repository.
+- The GitHub code-owner review is the mechanical gate that follows. Approvals so far (F-036 #4): the `config-key` entries for `flynnos.toml`, the assets entries, and the attach, detach and upload entries.
+- **New sources for the lists** are folders and registries as they appear; the ones approved since the first version are: config (`flynnos_config::gem::KEYS` and the `flynnos` commands, `docs/gem/cli/flynnos_*`), assets (kinds, ops, rules, registries from `flynnos-assets`), and attach/detach and the upload settings (`flynnos-mcp --blobs`, `--blob-quota`, `--upload-root`). A new list needs its own approval; a new entry in an approved list needs one too.
+- **Nightly:** `gem-check audit` runs the full check every night and files one "nightly: GEM audit" issue; it never blocks a merge.

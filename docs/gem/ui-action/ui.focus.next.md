@@ -7,4 +7,8 @@ spec_hash: 64d6b7e1d969c380
 
 # ui.focus.next
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Moves focus to the next pane in reading order.
+
+Example: Press `tab`: focus goes from System to Claude, then Tickets, then Logs, then round again.
+
+Why: Tab walks every pane in a loop when you do not want to think about where the panes are.

@@ -40,5 +40,5 @@
  ┃                                                                                                                                                                                          ┃
  ┃ h/l lane · j/k card · < > move card · enter open · v list · W done window                                                                                                                ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
-
+                                                                                                                                                                      this is the first lane
  NORMAL  main › tickets   enter open   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump   V views   x select   ⌘K command   f hints   ⌘T terminal    ? keys    14pt

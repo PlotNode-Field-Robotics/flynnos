@@ -2,6 +2,7 @@
 # does not have. A scenario that starts passing must be removed here (the suite fails on stale entries).
 server:
   # Fixture scenarios: the suite expects test tools, resources, prompts, completions, logging, sampling or elicitation.
+  # FlynnOS serves resources (flynn://blob/sha256:<hex>, templates only), but not the suite's fixture resources.
   - logging-set-level
   - completion-complete
   - tools-call-image
@@ -14,7 +15,6 @@ server:
   - tools-call-elicitation
   - elicitation-sep1034-defaults
   - elicitation-sep1330-enums
-  - resources-list
   - resources-read-text
   - resources-read-binary
   - resources-templates-read

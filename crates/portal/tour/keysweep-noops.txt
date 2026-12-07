@@ -15,3 +15,8 @@ tickets.mark.clear | | nothing is selected to clear
 tickets.seen.all | | nothing unseen to mark
 tickets.seen | | the ticket has nothing unseen
 ui.help | ▸ help | the palette closes help, then running it opens it again
+ui.help | terminal | a live terminal owns the keyboard: ? goes to the shell, and the palette row cannot show help over it
+tickets.capture | tickets.capture | the capture box is already open; the palette row finds it open
+tickets.mark.all | marked | every listed ticket is already selected
+tickets.lane.prev | list | in the wide layout the ticket is always beside the list: nothing to step back to
+tickets.lane.next | list | in the wide layout the ticket is always beside the list: nothing to step to

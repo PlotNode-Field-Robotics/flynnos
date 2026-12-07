@@ -23,7 +23,7 @@ PORTAL (Mac)                                   ARCADE
   PORTAL's calls separate from Claude's in history and in LIGHTCYCLE.
 - **Read-mostly:** the forced command passes `--read-only true`, so even a
   bug in PORTAL cannot write. PORTAL calls only `get`, `find` and `brief`.
-- **Owner actions stay out of MCP (F-015).** Approving, settings and anything
+- **Owner actions stay out of MCP (F-015; Touch ID is K-6, #70).** Approving, settings and anything
   only the owner may do will need the owner path (the PIN / owner session on
   ARCADE), not this link. When PORTAL gets such actions (ticket edits by Flynn,
   the question panel) they need: an owner proof step (not an MCP tool), a
@@ -139,7 +139,9 @@ its own, separate from the polling worker, and writes through `plan`/`apply`,
   comment, capture, lanes and bulk write with no Touch ID, and the view runs
   with `is_owner() = false`: answering a question, closing an unanswered one
   and releasing someone else's claim stay disabled. (Unlocking them takes one
-  owner proof per PORTAL session; that is a later step.) An older key that
+  owner proof, a Touch ID press, per PORTAL session; that is K-6, **#70**, not
+  built. Until then Flynn's owner actions are `sudo flynnosd owner ...` on
+  ARCADE, `docs/design/owner-local-root.md`.) An older key that
   still says `--agent portal` keeps writing as that agent.
 - **Only the forced command sets it.** An agent's ssh key has its own forced
   command with `--agent NAME` and cannot add flags. The name `flynn` is

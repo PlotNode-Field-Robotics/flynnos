@@ -572,3 +572,87 @@ fn hidden_characters_are_refused_in_names_and_captions() {
     let p = t.plan_err(json!([{"op":"link","from":"FT-1","type":"attachment","to":blob,"meta":{"filename":"x\u{2066}.png"}}]));
     assert_eq!(p["path"], "/ops/0/meta");
 }
+
+fn with_scopes(s: flynnos_auth::ScopeSet) -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: "remote-y".into(),
+            session: "r".into(),
+        }),
+        scopes: Some(s),
+    }
+}
+
+#[test]
+fn resources_read_returns_the_stored_bytes_of_recorded_blobs_only() {
+    use flynnos_mcp::blobs::ReadErr;
+    let t = t_with("read", true);
+    let r = upload_png(&t, "key-up-000130");
+    let uri = r["data"]["blobs"][0]["resource_link"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let png = flynnos_mcp::blobs::base64_decode(PNG_1X1).unwrap();
+    let (mime, bytes) = t.core.read_blob(&uri, &who()).unwrap();
+    assert_eq!(mime, "image/png");
+    assert_eq!(bytes, png);
+    // a read-only grant may read; a grant without read may not
+    assert!(
+        t.core
+            .read_blob(&uri, &with_scopes(flynnos_auth::ScopeSet::read_only()))
+            .is_ok()
+    );
+    assert_eq!(
+        t.core
+            .read_blob(&uri, &with_scopes(flynnos_auth::ScopeSet::new())),
+        Err(ReadErr::NotPermitted)
+    );
+    // not a recorded blob, or not a blob URI: not found
+    let other = format!("flynn://blob/sha256:{}", "0".repeat(64));
+    for u in [
+        other.as_str(),
+        "flynn://blob/sha256:../../etc/passwd",
+        "file:///etc/passwd",
+        "flynn://blob/sha256:ABC",
+    ] {
+        assert_eq!(t.core.read_blob(u, &who()), Err(ReadErr::NotFound), "{u}");
+    }
+    // bytes on disk that no longer match the hash are never returned
+    let hex = uri.trim_start_matches("flynn://blob/sha256:");
+    let p = t
+        .dir
+        .join("blobs")
+        .join("blobs")
+        .join("sha256")
+        .join(&hex[..2])
+        .join(hex);
+    let mut perm = std::fs::metadata(&p).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    std::fs::set_permissions(&p, perm).unwrap();
+    std::fs::write(&p, b"tampered").unwrap();
+    assert!(matches!(
+        t.core.read_blob(&uri, &who()),
+        Err(ReadErr::Unavailable(_))
+    ));
+}
+
+#[test]
+fn resources_read_refuses_files_over_the_cap() {
+    use flynnos_mcp::blobs::{MAX_READ, ReadErr};
+    let t = t_with("readbig", true);
+    let f = t.dir.join("root").join("big.bin");
+    std::fs::write(&f, vec![7u8; MAX_READ as usize + 1]).unwrap();
+    let r = t.ok(
+        "upload",
+        json!({"files": [{"path": f}], "idempotency_key": "key-up-000140"}),
+    );
+    let uri = r["data"]["blobs"][0]["resource_link"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        t.core.read_blob(&uri, &who()),
+        Err(ReadErr::TooLarge(MAX_READ + 1))
+    );
+}

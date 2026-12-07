@@ -2,13 +2,13 @@
 # does not have. A scenario that starts passing must be removed here (the suite fails on stale entries).
 server:
   # Fixture scenarios: the suite expects test tools, resources, prompts, completions, logging, sampling or elicitation.
+  # FlynnOS serves resources (flynn://blob/sha256:<hex>, templates only), but not the suite's fixture resources.
   - completion-complete
   - tools-call-image
   - tools-call-audio
   - tools-call-embedded-resource
   - tools-call-mixed-content
   - tools-call-with-progress
-  - resources-list
   - resources-read-text
   - resources-read-binary
   - resources-templates-read
@@ -37,11 +37,8 @@ server:
   # Needs a tool that requires a client capability; FlynnOS has none (items need no sampling/elicitation).
   - server-stateless:sep-2575-server-rejects-undeclared-capability
   - server-stateless:sep-2575-missing-capability-http-400
-  # prompts/resources are not offered; list-caching hints for them cannot be shown.
+  # prompts are not offered; list-caching hints for them cannot be shown.
   - caching:sep-2549-prompts-list-caching-hints
-  - caching:sep-2549-resources-list-caching-hints
-  - caching:sep-2549-resources-templates-list-caching-hints
-  # These pass but report SHOULD-level warnings (the suite counts a warning as a failure here): a server with
-  # no resources cannot show resource-not-found, and FlynnOS takes no client-supplied input responses.
-  - sep-2164-resource-not-found
+  # These pass but report SHOULD-level warnings (the suite counts a warning as a failure here): FlynnOS takes
+  # no client-supplied input responses.
   - input-required-result-missing-input-response
