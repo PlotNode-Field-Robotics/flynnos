@@ -106,8 +106,17 @@ fn connects_reads_system_and_reports_on_the_load_screen() {
         "eth0 up · wlan0 up",
         "12d 4h",
         "Debian GNU/Linux 13 · aarch64",
+        "updates",
+        "7 pending",
+        "14h ago · 2026-12-05",
+        "2 configured",
+        "not built yet",
+        "top by CPU",
+        "flynnos-mcp",
+        "12%",
+        "180M",
+        "top by RAM",
         "not collected yet:",
-        "top processes",
     ] {
         assert!(t.contains(want), "missing {want:?} in:\n{t}");
     }

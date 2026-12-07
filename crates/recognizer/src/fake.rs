@@ -6,7 +6,7 @@
 //! "busy since the last sample" arithmetic sees exactly the scripted
 //! percentage when CPU is sampled every tick.
 
-use crate::model::{CpuTimes, Disk, Memory, NetIf, OsInfo};
+use crate::model::{Backup, CpuTimes, Disk, Memory, NetIf, OsInfo, ProcRow, TopProcs};
 use crate::source::Source;
 use crate::throttle::Throttle;
 
@@ -30,6 +30,12 @@ pub struct FakeSource {
     pub net: Vec<NetIf>,
     pub load: [f64; 3],
     pub clock_synced: bool,
+    /// Packages the OS could upgrade (`None`: not collected here).
+    pub updates: Option<u32>,
+    /// The processes shown by `top_processes`.
+    pub top: Option<TopProcs>,
+    /// The newest backup's date and its age in hours at each tick.
+    pub backup: Option<(String, u64)>,
     /// Uptime at the first tick.
     pub uptime_at_start_s: u64,
     idx: usize,
@@ -41,6 +47,14 @@ pub struct FakeSource {
 const GIB: u64 = 1024 * 1024 * 1024;
 /// Counter units per tick for the scripted CPU times.
 const TICK_UNITS: u64 = 10_000;
+
+fn proc_row(name: &str, cpu_pct: f64, rss_mib: u64) -> ProcRow {
+    ProcRow {
+        name: name.into(),
+        cpu_pct,
+        rss_bytes: rss_mib * 1024 * 1024,
+    }
+}
 
 impl FakeSource {
     /// A source that plays `frames` with neutral static values.
@@ -72,6 +86,21 @@ impl FakeSource {
             ],
             load: [0.42, 0.37, 0.31],
             clock_synced: true,
+            updates: Some(7),
+            top: Some(TopProcs {
+                by_cpu: vec![
+                    proc_row("flynnos-mcp", 12.4, 180),
+                    proc_row("gridd", 4.1, 96),
+                    proc_row("sshd", 0.6, 12),
+                ],
+                by_mem: vec![
+                    proc_row("flynnos-mcp", 12.4, 180),
+                    proc_row("gridd", 4.1, 96),
+                    proc_row("systemd-journal", 0.0, 44),
+                ],
+                total: 143,
+            }),
+            backup: Some(("2026-12-05".into(), 14)),
             uptime_at_start_s: 12 * 86_400 + 4 * 3_600,
             idx: 0,
             started_ms: None,
@@ -169,5 +198,20 @@ impl Source for FakeSource {
 
     fn clock_synced(&mut self) -> Option<bool> {
         Some(self.clock_synced)
+    }
+
+    fn top_processes(&mut self) -> Option<TopProcs> {
+        self.top.clone()
+    }
+
+    fn updates(&mut self) -> Option<u32> {
+        self.updates
+    }
+
+    fn backup(&mut self) -> Option<Backup> {
+        self.backup.as_ref().map(|(date, hours)| Backup {
+            date: Some(date.clone()),
+            modified_ms: Some(self.now_ms.saturating_sub(hours * 3_600_000)),
+        })
     }
 }
