@@ -7,7 +7,7 @@
 //! | entities | source |
 //! |---|---|
 //! | FlynnOS version, flynnosd uptime | the running binary |
-//! | per service (`flynnosd`, `flynnos-previewd`, `vaultwarden`, `caddy`, `glances-api`): a state text and a problem flag | `systemctl show` (30 s) |
+//! | per service (`flynnosd`, `flynnos-preview`, `vaultwarden`, `caddy`, `glances-api`): a state text and a problem flag | `systemctl show` (30 s) |
 //! | open tickets, waiting on Flynn, active, unanswered questions | the ledger, counts only |
 //! | per backup (`sea-backup`, `vaultwarden-backup`): last success, result, stale (over 26 h) | `systemctl show` and the newest Sea backup file |
 //! | apt upgrades available, reboot required, FlynnOS last updated | RECOGNIZER's dry run, `/var/run/reboot-required`, the update script's stamp |

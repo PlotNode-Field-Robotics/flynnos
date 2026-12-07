@@ -107,7 +107,7 @@ impl EntitySpec {
 use Component::{BinarySensor as B, Sensor as S};
 use Group::{Services as Svc, Status as St};
 
-/// Title-case a unit for a name: `flynnos-previewd` is `flynnos-previewd`,
+/// Title-case a unit for a name: `flynnos-preview` is `flynnos-preview`,
 /// kept as the unit is spelled (people grep for it).
 fn unit_name(u: &str) -> String {
     u.to_string()
@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(j["svc_caddy_problem"], Value::Null);
         assert_eq!(j["svc_caddy_state"], Value::Null);
         assert!(
-            j.get("svc_flynnos_previewd_problem").is_some(),
+            j.get("svc_flynnos_preview_problem").is_some(),
             "dashes become _"
         );
     }

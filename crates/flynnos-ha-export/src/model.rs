@@ -8,7 +8,7 @@ pub const STALE_AFTER_S: i64 = 26 * 3600;
 /// `<name>.service`.
 pub const SERVICES: &[&str] = &[
     "flynnosd",
-    "flynnos-previewd",
+    "flynnos-preview",
     "vaultwarden",
     "caddy",
     "glances-api",
@@ -83,8 +83,10 @@ pub enum BackupResult {
     Running,
     /// The unit exists and has never run.
     NeverRan,
-    /// systemd could not be asked, or the unit is not installed.
+    /// systemd could not be asked.
     Unknown,
+    /// The unit is not installed (yet). Neutral: not a problem.
+    NotInstalled,
 }
 
 impl BackupResult {
@@ -95,6 +97,7 @@ impl BackupResult {
             BackupResult::Running => "running",
             BackupResult::NeverRan => "never ran",
             BackupResult::Unknown => "unknown",
+            BackupResult::NotInstalled => "not installed",
         }
     }
 }
@@ -112,12 +115,18 @@ impl BackupReport {
     /// (the Sea backup folder), the newest backup file's time. A failed run
     /// installs nothing, so a file's time is a true "last success".
     pub fn from_show(show: Option<&UnitShow>, file_epoch: Option<i64>) -> BackupReport {
-        let Some(s) = show.filter(|s| s.load != "not-found") else {
+        let Some(s) = show else {
             return BackupReport {
                 result: BackupResult::Unknown,
                 last_success: file_epoch,
             };
         };
+        if s.load == "not-found" {
+            return BackupReport {
+                result: BackupResult::NotInstalled,
+                last_success: file_epoch,
+            };
+        }
         let from_unit = (s.result == "success").then_some(s.last_exit).flatten();
         let result = if matches!(s.active.as_str(), "active" | "activating" | "reloading") {
             BackupResult::Running
@@ -139,7 +148,7 @@ impl BackupReport {
     pub fn stale(&self, now: i64) -> Option<bool> {
         match (self.last_success, self.result) {
             (Some(t), _) => Some(now.saturating_sub(t) > STALE_AFTER_S),
-            (None, BackupResult::Unknown) => None,
+            (None, BackupResult::Unknown | BackupResult::NotInstalled) => None,
             // it exists but has never succeeded
             (None, _) => Some(true),
         }
@@ -285,6 +294,20 @@ mod tests {
         let running = r(Some(running), None);
         assert_eq!(running.result, BackupResult::Running);
         assert_eq!(running.last_success, Some(1000), "the run before this one");
+        let missing = UnitShow {
+            load: "not-found".into(),
+            active: "inactive".into(),
+            sub: "dead".into(),
+            ..UnitShow::default()
+        };
+        let none_yet = r(Some(missing), None);
+        assert_eq!(none_yet.result, BackupResult::NotInstalled);
+        assert_eq!(none_yet.result.text(), "not installed");
+        assert_eq!(
+            none_yet.stale(1000),
+            None,
+            "not installed is neutral, not stale"
+        );
         let gone = r(None, Some(42));
         assert_eq!(
             (gone.result, gone.last_success),
