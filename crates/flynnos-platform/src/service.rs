@@ -38,8 +38,7 @@ pub const PDFIUM_PATH: &str = "/usr/local/lib/flynnos/libpdfium.so";
 /// `chromium/8193`, `pdfium-linux-arm64.tgz`, its `lib/libpdfium.so`. The
 /// same pin is in arcade-build.yml and scripts/arcade-update.sh.
 pub const PDFIUM_BUILD: &str = "chromium/8193";
-pub const PDFIUM_SHA256: &str =
-    "4ced453aed02683e722630a75d1d71d8cf41da509b6bfbf4c328526132016e74";
+pub const PDFIUM_SHA256: &str = "4ced453aed02683e722630a75d1d71d8cf41da509b6bfbf4c328526132016e74";
 
 /// Everything the unit/plist text depends on.
 #[derive(Clone, Debug)]
@@ -831,7 +830,11 @@ mod tests {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o666)).unwrap();
         assert!(check_pdfium(&p, me).unwrap_err().contains("mode"));
         fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(check_pdfium(&p, me.wrapping_add(1)).unwrap_err().contains("owned"));
+        assert!(
+            check_pdfium(&p, me.wrapping_add(1))
+                .unwrap_err()
+                .contains("owned")
+        );
         assert!(check_pdfium(&p, me).unwrap_err().contains("sha256"));
         let l = d.join("link.so");
         std::os::unix::fs::symlink(&p, &l).unwrap();
