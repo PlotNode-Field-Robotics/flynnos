@@ -9,12 +9,17 @@ pub const MAX_FILE: u64 = 1024 * 1024;
 /// The most completions offered.
 const MAX_MATCHES: usize = 200;
 
-/// `~` and `~/...` made absolute with `$HOME`.
+/// `~` and `~/...` made absolute with `$HOME`; a relative path is taken
+/// from the home folder too, never from the app's working directory.
 pub fn expand(p: &str) -> PathBuf {
-    match (p.strip_prefix('~'), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
-            let mut h = PathBuf::from(home);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match (p.strip_prefix('~'), home) {
+        (Some(rest), Some(mut h)) if rest.is_empty() || rest.starts_with('/') => {
             h.push(rest.trim_start_matches('/'));
+            h
+        }
+        (None, Some(mut h)) if !p.starts_with('/') => {
+            h.push(p);
             h
         }
         _ => PathBuf::from(p),
@@ -32,7 +37,7 @@ pub fn complete(partial: &str) -> Vec<String> {
         None => ("", partial),
     };
     let base = if dir.is_empty() {
-        expand(".")
+        expand("~")
     } else {
         expand(dir)
     };
@@ -58,8 +63,11 @@ pub fn complete(partial: &str) -> Vec<String> {
 /// The file at `path` (a regular file, at most [`MAX_FILE`]): its name and
 /// bytes.
 pub fn read_for_upload(path: &str) -> Result<(String, Vec<u8>), String> {
+    use std::io::Read;
     let p = expand(path.trim());
-    let meta = std::fs::metadata(&p).map_err(|e| format!("{path}: {e}"))?;
+    // one open: what is checked is what is read (no swap in between)
+    let f = std::fs::File::open(&p).map_err(|e| format!("{path}: {e}"))?;
+    let meta = f.metadata().map_err(|e| format!("{path}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{path} is not a file"));
     }
@@ -73,7 +81,10 @@ pub fn read_for_upload(path: &str) -> Result<(String, Vec<u8>), String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| format!("{path} has no file name"))?;
-    let bytes = std::fs::read(&p).map_err(|e| format!("{path}: {e}"))?;
+    let mut bytes = Vec::new();
+    f.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{path}: {e}"))?;
     if bytes.len() as u64 > MAX_FILE {
         return Err(format!("{path} grew past 1 MiB while it was read"));
     }
@@ -143,7 +154,12 @@ mod tests {
     #[test]
     fn tilde_is_the_home_folder() {
         if let Some(h) = std::env::var_os("HOME") {
-            assert_eq!(expand("~/x"), PathBuf::from(h).join("x"));
+            assert_eq!(expand("~/x"), PathBuf::from(&h).join("x"));
+            // relative: from home, not from the working directory
+            assert_eq!(
+                expand("Documents/a.md"),
+                PathBuf::from(&h).join("Documents/a.md")
+            );
         }
         assert_eq!(expand("/a/b"), PathBuf::from("/a/b"));
     }

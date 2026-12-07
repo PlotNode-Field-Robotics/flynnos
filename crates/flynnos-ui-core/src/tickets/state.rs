@@ -219,6 +219,9 @@ pub(super) enum Modal {
         error: Option<String>,
         /// The candidates the last tab found, when it found several.
         matches: Vec<String>,
+        /// A warning was shown for this path (it looks like a secret, or
+        /// the plan warned): the next enter goes ahead.
+        armed: Option<String>,
     },
     Views {
         sel: usize,

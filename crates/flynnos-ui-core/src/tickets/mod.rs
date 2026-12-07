@@ -89,8 +89,14 @@ impl<T: TicketsBackend> TicketsBackend for Rc<RefCell<T>> {
     fn complete_path(&mut self, partial: &str) -> Vec<String> {
         self.borrow_mut().complete_path(partial)
     }
-    fn attach_file(&mut self, id: &str, path: &str, key: &str) -> backend::Result<String> {
-        self.borrow_mut().attach_file(id, path, key)
+    fn attach_file(
+        &mut self,
+        id: &str,
+        path: &str,
+        key: &str,
+        confirmed: bool,
+    ) -> backend::Result<String> {
+        self.borrow_mut().attach_file(id, path, key, confirmed)
     }
     fn categories(&mut self) -> backend::Result<Vec<String>> {
         self.borrow_mut().categories()

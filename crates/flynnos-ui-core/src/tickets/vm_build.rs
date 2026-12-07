@@ -737,6 +737,7 @@ impl State {
                 input,
                 error,
                 matches,
+                armed,
             } => Some(ModalVm {
                 title: "ATTACH A FILE".into(),
                 prompt: vec![plain(
@@ -755,8 +756,21 @@ impl State {
                     }))
                     .collect(),
                 selected: None,
-                note: error.as_ref().map(|e| Span::new(e.clone(), Role::Danger)),
-                footer: "tab complete · enter attach · esc cancel".into(),
+                note: error.as_ref().map(|e| {
+                    Span::new(
+                        e.clone(),
+                        if armed.is_some() {
+                            Role::Warn
+                        } else {
+                            Role::Danger
+                        },
+                    )
+                }),
+                footer: if armed.is_some() {
+                    "enter attach anyway · type to change · esc cancel".into()
+                } else {
+                    "tab complete · enter attach · esc cancel".into()
+                },
             }),
             Modal::Jump { input, error } => Some(ModalVm {
                 title: "JUMP TO TICKET".into(),

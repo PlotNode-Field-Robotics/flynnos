@@ -1442,7 +1442,7 @@ impl TicketsBackend for McpTickets {
         crate::local_files::complete(partial)
     }
 
-    fn attach_file(&mut self, id: &str, path: &str, key: &str) -> Res<String> {
+    fn attach_file(&mut self, id: &str, path: &str, key: &str, confirmed: bool) -> Res<String> {
         let (name, bytes) = crate::local_files::read_for_upload(path)
             .map_err(|m| BackendError::new("invalid_argument", m))?;
         let up = self.call(
@@ -1458,16 +1458,20 @@ impl TicketsBackend for McpTickets {
             "plan",
             json!({"ops": [{"op": "attach", "id": id, "blob": blob, "filename": name}]}),
         )?;
-        if let Some(w) = plan["warnings"].as_array().and_then(|w| w.first()) {
-            return Err(BackendError::new(
-                w["code"].as_str().unwrap_or("warning"),
-                w["message"].as_str().unwrap_or("the plan has a warning"),
-            ));
+        let Some(plan_id) = plan["plan_id"].as_str().map(str::to_owned) else {
+            return Err(BackendError::new("unexpected", "the server made no plan"));
+        };
+        // warnings are shown, and applied only once Flynn confirms
+        let warnings: Vec<String> = plan["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w["message"].as_str().map(str::to_owned))
+            .collect();
+        if !warnings.is_empty() && !confirmed {
+            return Err(BackendError::new("confirm", warnings.join("; ")));
         }
-        let r = self.call(
-            "apply",
-            json!({"plan_id": plan["plan_id"], "idempotency_key": key}),
-        )?;
+        let r = self.call("apply", json!({"plan_id": plan_id, "idempotency_key": key}))?;
         if r["mws"]["replayed"] != true && r["mws"]["applied_count"].as_u64().unwrap_or(0) == 0 {
             return Err(BackendError::new(
                 "unavailable",

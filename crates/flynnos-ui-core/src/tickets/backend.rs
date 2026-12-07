@@ -447,8 +447,16 @@ pub trait TicketsBackend: crate::viewer::ViewSource {
     }
     /// Reads the file at `path` on this machine, uploads it and attaches it
     /// to `id` in one go (`upload`, then plan/apply `attach`). Returns the
-    /// file name attached.
-    fn attach_file(&mut self, _id: &str, _path: &str, _idempotency_key: &str) -> Result<String> {
+    /// file name attached. Unless `confirmed`, a plan with warnings is not
+    /// applied: the error (code `confirm`) carries them, to be shown and
+    /// confirmed first.
+    fn attach_file(
+        &mut self,
+        _id: &str,
+        _path: &str,
+        _idempotency_key: &str,
+        _confirmed: bool,
+    ) -> Result<String> {
         Err(BackendError::new(
             "not_supported",
             "attaching files is not available on this connection",

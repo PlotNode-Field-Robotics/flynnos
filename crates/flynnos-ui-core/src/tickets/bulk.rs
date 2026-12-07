@@ -13,6 +13,41 @@ use crate::lens::LensOutcome;
 pub(super) const OV_JUMP: &str = "tickets.jump";
 pub(super) const OV_ATTACH: &str = "tickets.attach";
 
+/// A path that may hold a secret: SSH and GnuPG folders, keychains, `.env`
+/// files, keys and certificates by name. Attaching one needs a second enter.
+pub(super) fn looks_secret(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let name = p.rsplit('/').next().unwrap_or(&p);
+    [
+        ".ssh/",
+        ".gnupg/",
+        "keychains/",
+        ".aws/",
+        ".kube/",
+        ".docker/config",
+    ]
+    .iter()
+    .any(|d| p.contains(d))
+        || name == ".env"
+        || name.starts_with(".env.")
+        || name.ends_with(".env")
+        || [
+            ".pem",
+            ".p12",
+            ".pfx",
+            ".key",
+            ".keychain",
+            ".keychain-db",
+            ".kdbx",
+        ]
+        .iter()
+        .any(|e| name.ends_with(e))
+        || name.contains("key")
+        || name.contains("secret")
+        || name.contains("token")
+        || name.starts_with("id_")
+}
+
 /// The longest prefix every string in `v` shares (by characters).
 fn common_prefix(v: &[String]) -> String {
     let Some(first) = v.first() else {
@@ -85,6 +120,7 @@ impl State {
             input: String::new(),
             error: None,
             matches: Vec::new(),
+            armed: None,
         };
         open(OV_ATTACH)
     }
@@ -95,6 +131,7 @@ impl State {
             input,
             error,
             matches,
+            armed,
         } = &mut self.modal
         else {
             return None;
@@ -105,6 +142,7 @@ impl State {
                 input,
                 error,
                 matches,
+                ..
             } = &mut self.modal
             else {
                 return None;
@@ -131,31 +169,48 @@ impl State {
         }
         type_into(input, key, false).then(|| {
             *error = None;
+            *armed = None;
             matches.clear();
             LensOutcome::None
         })
     }
 
-    /// Enter: read, upload and attach the file in one go.
+    /// Enter: read, upload and attach the file in one go. A path that looks
+    /// like a secret, or a plan with warnings, is shown first and needs a
+    /// second enter.
     pub(super) fn attach_go(&mut self) -> LensOutcome {
-        let Modal::Attach { input, .. } = &self.modal else {
+        let Modal::Attach { input, armed, .. } = &self.modal else {
             return LensOutcome::None;
         };
         let path = input.trim().to_string();
-        let set_err = |s: &mut Self, e: String| {
-            if let Modal::Attach { error, .. } = &mut s.modal {
+        let confirmed = armed.as_deref() == Some(path.as_str());
+        let warn = |s: &mut Self, e: String, arm: bool| {
+            if let Modal::Attach { error, armed, .. } = &mut s.modal {
                 *error = Some(e);
+                *armed = arm.then(|| path.clone());
             }
             LensOutcome::None
         };
         if path.is_empty() || path.ends_with('/') {
-            return set_err(self, "type the path of a file (tab completes)".into());
+            return warn(
+                self,
+                "type the path of a file (tab completes)".into(),
+                false,
+            );
+        }
+        if !confirmed && looks_secret(&path) {
+            return warn(
+                self,
+                "this looks like a secret (keys, .env, keychains): enter again to attach it anyway"
+                    .into(),
+                true,
+            );
         }
         let Some(id) = self.current_id().map(str::to_owned) else {
-            return set_err(self, "no ticket is selected".into());
+            return warn(self, "no ticket is selected".into(), false);
         };
         let key = self.new_key();
-        match self.backend.attach_file(&id, &path, &key) {
+        match self.backend.attach_file(&id, &path, &key, confirmed) {
             Ok(name) => {
                 self.modal = Modal::None;
                 self.reload(Some(&id));
@@ -163,12 +218,17 @@ impl State {
                 self.last = Last::Done(m.clone());
                 seq(vec![close(), msg(m)])
             }
+            Err(e) if e.code == "confirm" => warn(
+                self,
+                format!("{} · enter again to attach anyway", e.message),
+                true,
+            ),
             Err(e) => {
                 let m = match e.fix {
                     Some(f) => format!("{} ({f})", e.message),
                     None => e.message,
                 };
-                set_err(self, format!("not attached: {m}"))
+                warn(self, format!("not attached: {m}"), false)
             }
         }
     }

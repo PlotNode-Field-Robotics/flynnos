@@ -559,3 +559,32 @@ fn links_are_named_once_and_attachments_are_not_repeated() {
     let t = buffer_text(&draw(&m)).join("\n");
     assert!(!t.contains("attachment blob:"), "{t}");
 }
+
+/// A path that looks like a secret is shown with a warning and needs a
+/// second enter.
+#[test]
+fn attaching_something_that_looks_secret_needs_a_second_enter() {
+    let (mut m, fake) = model(150, 40);
+    fake.borrow_mut()
+        .files
+        .insert("~/.ssh/id_ed25519".into(), 400);
+    keys(&mut m, "g g a");
+    typed(&mut m, "~/.ssh/id_ed25519");
+    keys(&mut m, "enter");
+    let t = buffer_text(&draw(&m)).join("\n");
+    assert!(t.contains("looks like a secret"), "{t}");
+    assert!(
+        !fake
+            .borrow()
+            .calls
+            .iter()
+            .any(|c| c.starts_with("attach_file"))
+    );
+    keys(&mut m, "enter");
+    assert!(
+        fake.borrow()
+            .calls
+            .iter()
+            .any(|c| c.starts_with("attach_file FT-88 ~/.ssh/id_ed25519") && c.ends_with("true"))
+    );
+}

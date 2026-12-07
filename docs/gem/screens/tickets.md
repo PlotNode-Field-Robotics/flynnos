@@ -579,7 +579,7 @@ Why: Links show what waits on what.
 
 ### enter - Upload and attach the file
 
-In the attach dialog: reads the file at the typed path, uploads it and attaches it to the ticket, then closes the dialog and says what was attached. A missing file, a folder or a file over 1 MiB is refused in the dialog, with the reason.
+In the attach dialog: reads the file at the typed path, uploads it and attaches it to the ticket, then closes the dialog and says what was attached. A missing file, a folder or a file over 1 MiB is refused in the dialog, with the reason. A path that looks like a secret (`~/.ssh`, `.env`, `*.pem`, names with `key`, keychains), or a plan the server warns about, is shown first and needs a second `enter`. A relative path is taken from your home folder.
 
 Example: `enter` after `~/Documents/notes.md`.
 

@@ -1970,8 +1970,9 @@ impl TicketsBackend for FakeBackend {
         self.fake_complete(partial)
     }
 
-    fn attach_file(&mut self, id: &str, path: &str, key: &str) -> Result<String> {
-        self.calls.push(format!("attach_file {id} {path} {key}"));
+    fn attach_file(&mut self, id: &str, path: &str, key: &str, confirmed: bool) -> Result<String> {
+        self.calls
+            .push(format!("attach_file {id} {path} {key} {confirmed}"));
         let size = *self
             .files
             .get(path)
