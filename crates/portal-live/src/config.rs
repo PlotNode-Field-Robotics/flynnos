@@ -48,6 +48,9 @@ pub struct TerminalConfig {
 pub struct LiveConfig {
     pub arcade: Option<Connector>,
     pub terminal: Option<TerminalConfig>,
+    /// The folder the config file is in: PORTAL keeps its own small files
+    /// there (the GEM favourites).
+    pub dir: Option<PathBuf>,
 }
 
 /// Where the config file lives: `$FLYNNOS_CONFIG`, else
@@ -67,9 +70,13 @@ pub fn default_path() -> Option<PathBuf> {
 /// Reads the file. A missing file is an empty config, not an error: PORTAL
 /// then says on the load screen that no connector is set.
 pub fn load(path: &Path) -> Result<LiveConfig, String> {
+    let dir = path.parent().map(Path::to_path_buf);
     match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text, home().as_deref()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LiveConfig::default()),
+        Ok(text) => parse(&text, home().as_deref()).map(|c| LiveConfig { dir, ..c }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LiveConfig {
+            dir,
+            ..LiveConfig::default()
+        }),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
 }

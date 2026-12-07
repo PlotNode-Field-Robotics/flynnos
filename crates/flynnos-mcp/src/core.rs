@@ -401,6 +401,21 @@ where
                 }
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
+            // GEM pages, embedded in this binary (read-only, no store)
+            crate::gem_pages::INDEX => {
+                let mut f = crate::gem_pages::index();
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            _ if id.starts_with(crate::gem_pages::PAGE_PREFIX) => {
+                let mut f = crate::gem_pages::page(id)?;
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             // the device hub's registries (devices.md §5.1)
             _ if id == "@devices" || id.starts_with("@device/") => {
                 let mut f = self.devices.as_ref()?.read(id)?;

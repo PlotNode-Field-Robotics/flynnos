@@ -127,7 +127,7 @@ fn load_live_config(args: &[String]) -> LiveConfig {
 
 /// Starts the worker and puts its lenses in the model.
 fn go_live(model: &mut Model, cfg: LiveConfig) -> Live {
-    let live = Live::start(cfg.arcade);
+    let live = Live::start(cfg.arcade).with_data_dir(cfg.dir);
     for lens in live.lenses() {
         if let Err(e) = model.install(lens) {
             eprintln!("portal: cannot install a lens: {e}");

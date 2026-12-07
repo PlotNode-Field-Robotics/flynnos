@@ -8,6 +8,9 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     (crate::logs::REGISTRY, 1),
     ("@devices", 1),
     ("@device", 1),
+    ("@gem", 1),
+    // `@gem/<kind>/<slug>`
+    ("@gem/page", 1),
 ];
 
 /// Every flag of the binary and its value, for GEM (`gem-check`). A test keeps

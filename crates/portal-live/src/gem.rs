@@ -20,6 +20,7 @@ pub const TERMINAL_KEYS: &[(&str, &str)] = &[("host", "a Host from the owner's s
 /// added here is seen by both.
 pub(crate) fn lenses_over(
     shared: std::sync::Arc<crate::state::Shared>,
+    gem: Box<dyn flynnos_ui_core::gem::GemBackend>,
 ) -> Vec<Box<dyn flynnos_ui_core::Lens>> {
     vec![
         Box::new(crate::system::SystemLens {
@@ -30,5 +31,7 @@ pub(crate) fn lenses_over(
         }),
         Box::new(crate::logs::LogsLens::new(shared.clone())),
         Box::new(crate::claude::ClaudeLens { shared }),
+        // the GEM viewer: reads the pages over its own link, on first use
+        Box::new(flynnos_ui_core::gem::GemLens::new(gem)),
     ]
 }
