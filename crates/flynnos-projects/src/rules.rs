@@ -54,16 +54,17 @@ fn tree_whole(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 pub const PJ_002: Rule = Rule {
     id: "PJ-002",
     rev: 1,
-    says: "A stage needs only other stages of its own project",
+    says: "Only a stage needs, and only other stages of its own project",
     fix: "link a stage to a stage under the same project, never to itself",
     gem: "rules/PJ-002",
     code: RuleCode::IllegalState,
     mode: Mode::Enforce,
     watch: Watch {
-        kinds: &[STAGE],
+        kinds: &["*"],
         fields: &["parent", "voided"],
         links: &[NEEDS],
-        hop: Hop::None,
+        // a stage that moves or goes is also judged through the stages that need it
+        hop: Hop::LinkTo(NEEDS),
     },
     check: Check::State(needs_stay_inside),
 };
@@ -73,18 +74,23 @@ fn needs_stay_inside(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     if it.voided {
         return None;
     }
-    let bad: Vec<ItemId> = l
-        .links_from(id, NEEDS)
-        .into_iter()
-        .filter(|t| {
-            *t == id
-                || l.item(*t).is_none_or(|o: &ItemState| {
-                    o.kind != STAGE || o.voided || o.parent != it.parent
-                })
-        })
-        .collect();
-    let end_not_stage = l.item(id).is_some_and(|i| i.kind != STAGE) && !bad.is_empty();
-    (!bad.is_empty() || end_not_stage).then(|| Witness::with("", bad))
+    let to = l.links_from(id, NEEDS);
+    if to.is_empty() {
+        return None;
+    }
+    // only a stage needs, and only a stage of its own project
+    let bad: Vec<ItemId> = if it.kind != STAGE {
+        to
+    } else {
+        to.into_iter()
+            .filter(|t| {
+                *t == id
+                    || l.item(*t)
+                        .is_none_or(|o: &ItemState| o.kind != STAGE || o.parent != it.parent)
+            })
+            .collect()
+    };
+    (!bad.is_empty()).then(|| Witness::with("", bad))
 }
 
 /// PJ-003: only a step tracks work.

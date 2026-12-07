@@ -99,6 +99,7 @@ pub fn needed_by(view: &View, stage: u64) -> Vec<&ItemState> {
         .filter(|l| l.ty == NEEDS)
         .filter_map(|l| id_of_ref(&l.from))
         .filter_map(|id| live(view, id))
+        .filter(|s| s.kind == STAGE)
         .collect()
 }
 
@@ -131,17 +132,18 @@ pub fn tally(view: &View, stage: &ItemState) -> (usize, usize, i64, i64) {
             ed += e;
         }
     }
+    if steps.is_empty() {
+        // a stage with no steps weighs its own effort, all done when it is
+        let e = int(stage, "effort").unwrap_or(1).max(1);
+        let done = i64::from(stored_status(stage) == "done");
+        return (0, 0, e * done, e);
+    }
     (d, steps.len(), ed, et)
 }
 
 /// The weight the roadmap draws a stage with.
 pub fn stage_effort(view: &View, stage: &ItemState) -> i64 {
-    let (_, n, _, et) = tally(view, stage);
-    if n == 0 {
-        int(stage, "effort").unwrap_or(1)
-    } else {
-        et
-    }
+    tally(view, stage).3
 }
 
 fn ratio(done: i64, total: i64) -> f64 {

@@ -43,9 +43,6 @@ pub const WAITING: &str = "waiting";
 /// The status of a project. The first is a new project's default.
 pub const PROJECT_STATUSES: &[&str] = &["active", "paused", "done", "dropped"];
 
-/// The most steps one stage may hold.
-pub const MAX_STEPS: usize = 200;
-
 fn text(max: usize) -> FieldType {
     FieldType::Text { max }
 }

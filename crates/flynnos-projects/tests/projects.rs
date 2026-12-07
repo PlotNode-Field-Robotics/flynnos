@@ -326,11 +326,50 @@ fn a_dependency_stays_inside_one_project() {
     assert_eq!((q.as_str(), s.as_str()), ("PJ-2", "ST-4"));
     let r = t.refused(&o, json!([{"op":"depend","stage":"ST-3","on":"ST-4"}]));
     assert!(mentions(&r, "PJ-002"), "{:?}", r.problems);
-    // a dependency on a step is refused by the link rules or PJ-002
-    t.refused(
+    // a dependency on a step is refused
+    let r = t.refused(
         &o,
         json!([{"op":"link","from":"ST-3","type":"needs","to":"SP-1"}]),
     );
+    assert!(mentions(&r, "PJ-002"), "{:?}", r.problems);
+    // moving a needed stage to another project is refused too
+    let r = t.refused(
+        &o,
+        json!([{"op":"move","id":"ST-1","expected_version":t.v("ST-1"),"parent":"PJ-2"}]),
+    );
+    assert!(mentions(&r, "PJ-002"), "{:?}", r.problems);
+}
+
+#[test]
+fn only_a_stage_needs() {
+    let t = boot();
+    roadmap(&t);
+    let o = t.owner();
+    // a step or a ticket cannot need a stage by a plain link
+    for from in ["SP-1", "FT-1"] {
+        let r = t.refused(
+            &o,
+            json!([{"op":"link","from":from,"type":"needs","to":"ST-1"}]),
+        );
+        assert!(mentions(&r, "PJ-002"), "{from}: {:?}", r.problems);
+    }
+}
+
+#[test]
+fn a_stage_without_steps_weighs_its_own_effort() {
+    let t = boot();
+    roadmap(&t);
+    let o = t.owner();
+    // ST-3 has no steps, effort 1, ready: 0 of 1. ST-1 is 4 of 4, ST-2 is 0 of 3.
+    assert_eq!(t.computed("ST-3")["progress"], json!(0.0));
+    assert_eq!(t.computed("PJ-1")["progress"], json!(0.5));
+    // marked done it is whole
+    t.run(
+        &o,
+        json!([{"op":"update","id":"ST-3","expected_version":t.v("ST-3"),"set":{"status":"done"}}]),
+    );
+    assert_eq!(t.computed("ST-3")["progress"], json!(1.0));
+    assert_eq!(t.computed("PJ-1")["progress"], json!(0.625));
 }
 
 #[test]
