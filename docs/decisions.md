@@ -383,3 +383,9 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 3. Order: groups in one fixed order on every screen: Move, Open & read, Create, Change, Filter & views, Questions, Finish, Global. Inside a group: sorted by key (a–z, then Shift, then Ctrl, then symbols), next/previous pairs kept together.
 4. Combined pages are committed in the repo (readable on GitHub); gem-check on free GitHub Actions fails if any is stale. They are also embedded in the ARCADE build so they can be read locally with no internet.
 5. Every ui-action GEM page gets a required `group` field from the fixed list, enforced by gem-check (GEM rules change, approved).
+
+## F-043 (2026-12-06): the Knowledge Store is named The Codex; roadmap v1 built overnight
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 21:02–21:08).
+1. The Knowledge Store is **The Codex**, shown in the app as **CODEX**. Article numbers are **CDX-n** (replaces KS-n in F-041). Code and docs say "Codex"; "Knowledge Store"/"KB" remain plain-language descriptions.
+2. The Projects roadmap v1 is built straight from Flynn's design wants (2026-12-06 20:22), the Roadmap and Stage mockups and F-041.3. His review of the working v1 is the design discussion; changes come after.
+3. For this overnight build only, Claude may add code-owned GEM list entries (gem.rs, gem-check) for The Codex, the roadmap, the shared viewer and combined GEM pages. Any other code-owned change still needs his yes.
