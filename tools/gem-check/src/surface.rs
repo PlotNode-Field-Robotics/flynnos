@@ -229,6 +229,22 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnosd flag {f} {what}"),
         ));
     }
+    for (name, synopsis, help) in flynnos_config::gem::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            format!("flynnos {name}"),
+            format!("flynnos {synopsis}"),
+            format!("flynnos command: {synopsis} | {help}"),
+        ));
+    }
+    for (f, what) in flynnos_config::gem::FLAGS {
+        v.push(Item::new(
+            "cli",
+            format!("flynnos {f}"),
+            format!("flynnos flag {f}"),
+            format!("flynnos flag {f} {what}"),
+        ));
+    }
     for (f, value, help) in flynnos_mcp::cli::FLAGS {
         v.push(Item::new(
             "cli",
@@ -310,6 +326,9 @@ fn config(v: &mut Vec<Item>) {
     };
     for (k, what) in flynnosd::config::KEYS {
         add("flynnosd", (*k).to_string(), what);
+    }
+    for (k, what) in flynnos_config::gem::KEYS {
+        add("flynnos", (*k).to_string(), what);
     }
     for (k, what) in portal_live::config::CONNECTOR_KEYS {
         add("flynnos", format!("connectors.arcade.{k}"), what);

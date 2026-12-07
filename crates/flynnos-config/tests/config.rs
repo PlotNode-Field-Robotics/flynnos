@@ -1,0 +1,1036 @@
+//! flynnos-config: parse, merge, plan, apply, generations, rollback, --try,
+//! migrate. Synthetic data only; every test works in its own temp dir.
+
+use flynnos_config::apply::{self, Env, Error, Opts, Targets};
+use flynnos_config::migrate::{self, Sources};
+use flynnos_config::model::Config;
+use flynnos_config::plan::Impact;
+use flynnos_config::store::Store;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+struct Tmp(PathBuf);
+impl Tmp {
+    fn new() -> Tmp {
+        let p = std::env::temp_dir().join(format!(
+            "flynnos-config-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        Tmp(p)
+    }
+    fn path(&self, s: &str) -> PathBuf {
+        self.0.join(s)
+    }
+}
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const BASE: &str = r#"
+schema = 1
+
+[home]
+time_zone = "America/Phoenix"
+
+[service]
+data_dir = "/var/lib/flynnos-test"
+
+[service.log]
+level = "info"
+format = "json"
+
+[service.health]
+listen = "127.0.0.1:7870"
+
+[[device]]
+id = "box"
+plugin = "linux-host"
+[device.ssh]
+host = "box.example"
+
+[connectors.arcade]
+host = "flynnos@arcade.example"
+
+[portal.terminal]
+host = "arcade"
+
+[machine.arcade]
+runs = ["flynnosd"]
+
+[machine.mac]
+runs = ["portal"]
+[machine.mac.portal.terminal]
+host = "arcade-mac"
+"#;
+
+fn env(t: &Tmp, machine: &str) -> Env {
+    Env {
+        master: t.path("flynnos.toml"),
+        state_dir: t.path("state"),
+        targets: Targets {
+            flynnosd: t.path("etc/flynnosd.toml"),
+            portal: t.path("portal.toml"),
+        },
+        machine: machine.into(),
+        author: "tester".into(),
+    }
+}
+
+fn opts(now: i64) -> Opts {
+    Opts {
+        approved: true,
+        now,
+        ..Opts::default()
+    }
+}
+
+fn setup(machine: &str, text: &str) -> (Tmp, Env) {
+    let t = Tmp::new();
+    let e = env(&t, machine);
+    std::fs::write(&e.master, text).unwrap();
+    (t, e)
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap()
+}
+
+fn err(text: &str) -> String {
+    match Config::parse(text) {
+        Err(e) => e.to_string(),
+        Ok(c) => c.check().expect_err("should be refused").to_string(),
+    }
+}
+
+// ---- parse and check ----
+
+#[test]
+fn base_file_is_fine() {
+    Config::parse(BASE).unwrap().check().unwrap();
+}
+
+#[test]
+fn schema_is_required_and_known_keys_only() {
+    assert!(err("[home]\ntime_zone = \"UTC\"").contains("schema"));
+    assert!(err("schema = 2").contains("must be 1"));
+    assert!(err("schema = 1\nbogus = 1").contains("bogus"));
+    assert!(err("schema = 1\n[home]\nzone = 1").contains("home.zone"));
+    assert!(err("schema = 1\n[machine.Mac]").contains("machine name"));
+    assert!(err("schema = 1\n[machine.mac]\nruns = [\"toaster\"]").contains("runs"));
+    assert!(err("schema = 1\n[machine.mac]\nschema = 1").contains("machine.mac.schema"));
+}
+
+#[test]
+fn time_zone_belongs_in_home() {
+    let e = err("schema = 1\n[service]\ntime_zone = \"UTC\"");
+    assert!(e.contains("[home]"), "{e}");
+    let e = err("schema = 1\n[service]\ndevice = []");
+    assert!(e.contains("[[device]]"), "{e}");
+}
+
+#[test]
+fn real_types_have_the_last_word() {
+    let e = err("schema = 1\n[service.log]\nlevel = \"loud\"");
+    assert!(e.contains("log.level"), "{e}");
+    assert!(e.contains("flynnosd.toml"), "{e}");
+    let e = err("schema = 1\n[connectors.arcade]\ntransport = \"tcp\"\nhost = \"a\"");
+    assert!(e.contains("transport"), "{e}");
+    let e = err("schema = 1\n[home]\ntime_zone = \"Mars/Olympus\"");
+    assert!(e.contains("time_zone"), "{e}");
+    // an error inside a machine override is found too
+    let e = err("schema = 1\n[machine.a.service.log]\nlevel = \"loud\"");
+    assert!(e.contains("machine `a`"), "{e}");
+}
+
+#[test]
+fn secrets_are_named_never_written() {
+    for bad in [
+        "[service]\n[service.remote]\npublic_url = \"https://m.example\"\napi_token = \"abc\"",
+        "[portal.terminal]\nhost = \"ghp_abcdefghijklmnopqrstuvwxyz0123456789\"",
+        "[portal.terminal]\nhost = \"a8f3c91d77e2b04a5c6d8e9f0a1b2c3d4e5f6a7b8c9d\"",
+        "[[device]]\nid = \"x\"\nplugin = \"linux-host\"\npassword = \"hunter2\"",
+        "[portal.terminal]\nhost = \"-----BEGIN OPENSSH PRIVATE KEY-----\"",
+    ] {
+        let e = err(&format!("schema = 1\n{bad}"));
+        assert!(e.contains("secret"), "{bad}: {e}");
+    }
+    // a credential is a name, and that is fine
+    let ok = "schema = 1\n[[device]]\nid = \"ha\"\nplugin = \"linux-host\"\n[device.native]\nurl = \"http://ha.example:8123\"\ncredential = \"ha.admin-token\"\n[device.ssh]\nhost = \"ha.example\"";
+    Config::parse(ok).unwrap();
+}
+
+// ---- merge ----
+
+#[test]
+fn machine_overrides_merge_by_one_rule() {
+    let text = format!("{BASE}\n[machine.arcade.service.log]\nlevel = \"debug\"\n");
+    let c = Config::parse(&text).unwrap();
+    let arcade = c.resolve("arcade").unwrap();
+    assert_eq!(arcade.components.len(), 1);
+    let f = &arcade.components[0];
+    assert_eq!(f.name, "flynnosd");
+    let log = f.table["log"].as_table().unwrap();
+    assert_eq!(log["level"].as_str(), Some("debug"), "scalar replaced");
+    assert_eq!(log["format"].as_str(), Some("json"), "sibling kept");
+    assert_eq!(f.table["time_zone"].as_str(), Some("America/Phoenix"));
+    assert!(f.table.contains_key("device"));
+    assert!(f.text.starts_with("# Generated by `flynnos apply`"));
+
+    let mac = c.resolve("mac").unwrap();
+    assert_eq!(mac.components.len(), 1);
+    assert_eq!(mac.components[0].name, "portal");
+    let term = mac.components[0].table["portal"]["terminal"]["host"].as_str();
+    assert_eq!(term, Some("arcade-mac"));
+    assert!(
+        c.resolve("iphone")
+            .unwrap_err()
+            .to_string()
+            .contains("known: arcade, mac")
+    );
+}
+
+#[test]
+fn lists_replace_whole() {
+    let text = "schema = 1\n[[device]]\nid = \"a\"\nplugin = \"linux-host\"\n[device.ssh]\nhost = \"a.example\"\n[[device]]\nid = \"b\"\nplugin = \"linux-host\"\n[device.ssh]\nhost = \"b.example\"\n[machine.m]\n[[machine.m.device]]\nid = \"c\"\nplugin = \"linux-host\"\n[machine.m.device.ssh]\nhost = \"c.example\"\n";
+    let c = Config::parse(text).unwrap();
+    let r = c.resolve("m").unwrap();
+    let devs = r.components[0].table["device"].as_array().unwrap();
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0]["id"].as_str(), Some("c"));
+}
+
+#[test]
+fn no_machines_declared_means_base_for_any_name() {
+    let c = Config::parse("schema = 1\n[home]\ntime_zone = \"UTC\"").unwrap();
+    assert_eq!(c.resolve("anything").unwrap().components.len(), 2);
+}
+
+// ---- apply ----
+
+#[test]
+fn first_apply_writes_atomically_and_records_generation_one() {
+    let (_t, e) = setup("arcade", BASE);
+    let plan = apply::preview(&e).unwrap();
+    assert!(plan.changed());
+    assert!(plan.needs_yes(), "devices are new");
+    let out = apply::apply(&e, &opts(1000)).unwrap();
+    assert_eq!(out.generation, Some(1));
+    let written = read(&e.targets.flynnosd);
+    flynnosd::config::Config::parse(&written).unwrap();
+    assert!(!e.targets.portal.exists(), "arcade runs only flynnosd");
+    let s = Store::new(&e.state_dir);
+    let g = s.load(1).unwrap();
+    assert_eq!(
+        (g.kind.as_str(), g.parent, g.author.as_str()),
+        ("apply", None, "tester")
+    );
+    assert_eq!(g.master, BASE);
+    // no temp files left behind
+    let left: Vec<_> = std::fs::read_dir(e.targets.flynnosd.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|x| x.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, ["flynnosd.toml"]);
+    // second apply: nothing to do
+    let out = apply::apply(&e, &opts(1001)).unwrap();
+    assert_eq!(out.generation, None);
+    assert!(apply::preview(&e).unwrap().lines.is_empty());
+}
+
+#[test]
+fn needs_yes_blocks_until_approved() {
+    let (_t, e) = setup("arcade", BASE);
+    let o = Opts {
+        approved: false,
+        now: 1,
+        ..Opts::default()
+    };
+    assert_eq!(apply::apply(&e, &o).unwrap_err(), Error::NeedsYes);
+    assert!(!e.targets.flynnosd.exists());
+    assert!(Store::new(&e.state_dir).list().is_empty());
+}
+
+#[test]
+fn impacts_are_per_line() {
+    let (_t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    std::fs::write(
+        &e.master,
+        BASE.replace("level = \"info\"", "level = \"debug\""),
+    )
+    .unwrap();
+    let plan = apply::preview(&e).unwrap();
+    assert_eq!(plan.lines.len(), 1);
+    assert_eq!(plan.lines[0].key, "log.level");
+    assert_eq!(plan.lines[0].impact, Impact::Restart);
+    assert!(!plan.needs_yes());
+    assert!(plan.render().contains("log.level"));
+    assert!(plan.render().contains("RESTART"));
+    // a new remote client is a new door: needs a yes
+    let with_remote = BASE.replace(
+        "[[device]]",
+        "[service.remote]\npublic_url = \"https://mcp.example\"\n\n[[device]]",
+    );
+    std::fs::write(&e.master, with_remote).unwrap();
+    let plan = apply::preview(&e).unwrap();
+    assert!(
+        plan.lines
+            .iter()
+            .any(|l| l.key.starts_with("remote") && l.impact == Impact::NeedsYes)
+    );
+    let o = Opts {
+        approved: false,
+        now: 2,
+        ..Opts::default()
+    };
+    assert_eq!(apply::apply(&e, &o).unwrap_err(), Error::NeedsYes);
+}
+
+#[test]
+fn expect_must_match_the_preview() {
+    let (_t, e) = setup("arcade", BASE);
+    let plan = apply::preview(&e).unwrap();
+    let mut o = opts(1);
+    o.expect = Some("0000000000000000".into());
+    assert!(matches!(
+        apply::apply(&e, &o),
+        Err(Error::PlanChanged { .. })
+    ));
+    o.expect = Some(plan.hash);
+    apply::apply(&e, &o).unwrap();
+}
+
+#[test]
+fn a_bad_file_never_reaches_disk() {
+    let (_t, e) = setup("arcade", &BASE.replace("\"info\"", "\"loud\""));
+    assert!(matches!(apply::apply(&e, &opts(1)), Err(Error::Problem(_))));
+    assert!(!e.targets.flynnosd.exists());
+    assert!(Store::new(&e.state_dir).list().is_empty());
+}
+
+#[test]
+fn a_failed_write_puts_earlier_files_back() {
+    let (t, mut e) = setup(
+        "base",
+        "schema = 1\n[home]\ntime_zone = \"UTC\"\n[connectors.arcade]\nhost = \"a\"\n",
+    );
+    // flynnosd.toml exists with old content; portal's target is a directory so its rename fails
+    std::fs::create_dir_all(t.path("etc")).unwrap();
+    std::fs::write(&e.targets.flynnosd, "time_zone = \"America/Phoenix\"\n").unwrap();
+    std::fs::create_dir_all(&e.targets.portal).unwrap();
+    e.machine = "base".into();
+    let r = apply::apply(&e, &opts(1));
+    assert!(r.is_err());
+    assert_eq!(
+        read(&e.targets.flynnosd),
+        "time_zone = \"America/Phoenix\"\n"
+    );
+    assert!(
+        Store::new(&e.state_dir).list().is_empty(),
+        "no generation for a failed apply"
+    );
+}
+
+#[test]
+fn existing_matching_files_are_adopted_not_rewritten() {
+    let (t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    // a second state dir, as on a fresh install over the same files
+    let e2 = Env {
+        state_dir: t.path("state2"),
+        ..e.clone()
+    };
+    let before = std::fs::metadata(&e.targets.flynnosd)
+        .unwrap()
+        .modified()
+        .unwrap();
+    let out = apply::apply(&e2, &opts(2)).unwrap();
+    assert_eq!(out.generation, Some(1));
+    assert!(out.written.is_empty());
+    assert_eq!(Store::new(&e2.state_dir).load(1).unwrap().kind, "adopt");
+    assert_eq!(
+        std::fs::metadata(&e.targets.flynnosd)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        before
+    );
+}
+
+#[test]
+fn hand_edits_to_a_generated_file_show_as_changes() {
+    let (_t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    let mut t = read(&e.targets.flynnosd);
+    t.push_str("\n[store]\nsync = \"manual\"\n");
+    std::fs::write(&e.targets.flynnosd, t).unwrap();
+    let plan = apply::preview(&e).unwrap();
+    assert!(plan.lines.iter().any(|l| l.key == "store.sync"));
+}
+
+// ---- rollback ----
+
+#[test]
+fn rollback_is_a_new_generation_and_never_touches_data() {
+    let (t, e) = setup("arcade", BASE);
+    let data = t.path("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("disc.seg"), b"records").unwrap();
+    apply::apply(&e, &opts(10)).unwrap();
+    let v2 = BASE.replace("level = \"info\"", "level = \"debug\"");
+    std::fs::write(&e.master, &v2).unwrap();
+    apply::apply(&e, &opts(20)).unwrap();
+    assert!(read(&e.targets.flynnosd).contains("debug"));
+
+    let plan = apply::preview_rollback(&e, Some(1)).unwrap();
+    assert!(plan.lines.iter().any(|l| l.key == "log.level"));
+    let out = apply::rollback(&e, Some(1), &opts(30)).unwrap();
+    assert_eq!(out.generation, Some(3));
+    assert!(read(&e.targets.flynnosd).contains("info"));
+    assert_eq!(read(&e.master), BASE, "the file is the truth again");
+    let s = Store::new(&e.state_dir);
+    assert_eq!(s.list(), [1, 2, 3], "history is never erased");
+    let g = s.load(3).unwrap();
+    assert_eq!(
+        (g.kind.as_str(), g.rollback_of, g.parent),
+        ("rollback", Some(1), Some(2))
+    );
+    assert_eq!(s.load(2).unwrap().master, v2);
+    // the unapplied-edits copy exists
+    let saved: Vec<_> = std::fs::read_dir(e.state_dir.join("saved"))
+        .unwrap()
+        .collect();
+    assert_eq!(
+        saved.len(),
+        2,
+        "the old flynnos.toml and the file it replaced"
+    );
+    assert_eq!(std::fs::read(data.join("disc.seg")).unwrap(), b"records");
+    // rolling back again to where we are is a no-op
+    assert_eq!(
+        apply::rollback(&e, Some(3), &opts(40)).unwrap().generation,
+        None
+    );
+}
+
+#[test]
+fn rollback_default_is_the_one_before() {
+    let (_t, e) = setup("arcade", BASE);
+    assert!(apply::rollback(&e, None, &opts(1)).is_err());
+    apply::apply(&e, &opts(1)).unwrap();
+    std::fs::write(&e.master, BASE.replace("\"info\"", "\"warn\"")).unwrap();
+    apply::apply(&e, &opts(2)).unwrap();
+    apply::rollback(&e, None, &opts(3)).unwrap();
+    assert!(read(&e.targets.flynnosd).contains("info"));
+    assert!(
+        apply::rollback(&e, Some(9), &opts(4))
+            .unwrap_err()
+            .to_string()
+            .contains("no generation 9")
+    );
+}
+
+#[test]
+fn rollback_refuses_another_machines_generation() {
+    let (_t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    let other = Env {
+        machine: "mac".into(),
+        ..e.clone()
+    };
+    assert!(
+        apply::rollback(&other, Some(1), &opts(2))
+            .unwrap_err()
+            .to_string()
+            .contains("arcade")
+    );
+}
+
+// ---- --try ----
+
+fn two_generations() -> (Tmp, Env) {
+    let (t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(100)).unwrap();
+    std::fs::write(&e.master, BASE.replace("\"info\"", "\"debug\"")).unwrap();
+    (t, e)
+}
+
+#[test]
+fn try_needs_a_generation_to_go_back_to() {
+    let (_t, e) = setup("arcade", BASE);
+    let mut o = opts(1);
+    o.try_secs = Some(60);
+    assert!(
+        apply::apply(&e, &o)
+            .unwrap_err()
+            .to_string()
+            .contains("--try needs a generation")
+    );
+    assert!(!e.targets.flynnosd.exists());
+}
+
+#[test]
+fn try_kept_in_time_stays() {
+    let (_t, e) = two_generations();
+    let mut o = opts(200);
+    o.try_secs = Some(120);
+    let out = apply::apply(&e, &o).unwrap();
+    assert_eq!((out.generation, out.try_deadline), (Some(2), Some(320)));
+    assert_eq!(apply::try_left(&e, 250), Some((2, 70)));
+    // nothing else can be applied meanwhile
+    assert!(
+        apply::apply(&e, &opts(210))
+            .unwrap_err()
+            .to_string()
+            .contains("--try")
+    );
+    // not due yet
+    assert_eq!(apply::revert_due(&e, 300).unwrap(), None);
+    assert_eq!(apply::keep(&e, 300).unwrap(), 2);
+    assert!(Store::new(&e.state_dir).is_kept(2));
+    assert_eq!(apply::revert_due(&e, 9999).unwrap(), None);
+    assert!(read(&e.targets.flynnosd).contains("debug"));
+    assert!(apply::keep(&e, 301).is_err(), "nothing left to keep");
+}
+
+#[test]
+fn try_that_runs_out_reverts_as_a_new_generation() {
+    let (_t, e) = two_generations();
+    let mut o = opts(200);
+    o.try_secs = Some(120);
+    apply::apply(&e, &o).unwrap();
+    assert!(read(&e.targets.flynnosd).contains("debug"));
+    assert_eq!(apply::revert_due(&e, 320).unwrap(), Some(3));
+    assert!(read(&e.targets.flynnosd).contains("info"));
+    let g = Store::new(&e.state_dir).load(3).unwrap();
+    assert_eq!((g.kind.as_str(), g.rollback_of), ("revert", Some(1)));
+    assert!(Store::new(&e.state_dir).pending().is_none());
+    // the file on disk is gen 1's too, so the owner sees the revert
+    assert!(read(&e.master).contains("\"info\""));
+}
+
+#[test]
+fn keep_too_late_reverts() {
+    let (_t, e) = two_generations();
+    let mut o = opts(200);
+    o.try_secs = Some(10);
+    apply::apply(&e, &o).unwrap();
+    let err = apply::keep(&e, 500).unwrap_err().to_string();
+    assert!(err.contains("too late"), "{err}");
+    assert!(read(&e.targets.flynnosd).contains("info"));
+}
+
+// ---- migrate ----
+
+const OLD_FLYNNOSD: &str = r#"
+time_zone = "America/Phoenix"
+data_dir = "/var/lib/flynnos-test"
+
+[log]
+level = "debug"
+
+[health]
+listen = "127.0.0.1:7870"
+
+[store]
+sync = "manual"
+
+[ssh]
+source_address = "192.0.2.10"
+
+[[device]]
+id = "box"
+plugin = "linux-host"
+
+[device.ssh]
+host = "box.example"
+"#;
+
+const OLD_PORTAL: &str = r#"
+[connectors.arcade]
+host = "flynnos@arcade.example"
+identity = "~/.ssh/flynnos-test"
+
+[portal.terminal]
+host = "arcade"
+"#;
+
+#[test]
+fn migrate_builds_a_file_that_resolves_to_the_same_files() {
+    let text = migrate::migrate(&Sources {
+        flynnosd: Some(OLD_FLYNNOSD.into()),
+        portal: Some(OLD_PORTAL.into()),
+    })
+    .unwrap();
+    let c = Config::parse(&text).unwrap();
+    c.check().unwrap();
+    assert_eq!(c.machines(), ["arcade", "mac"]);
+    let arcade = c.resolve("arcade").unwrap();
+    let old: toml::Table = OLD_FLYNNOSD.parse().unwrap();
+    assert_eq!(arcade.components[0].table, old);
+    let mac = c.resolve("mac").unwrap();
+    let old: toml::Table = OLD_PORTAL.parse().unwrap();
+    assert_eq!(mac.components[0].table, old);
+
+    // and the first apply over the old files changes nothing
+    let t = Tmp::new();
+    let e = Env {
+        master: t.path("flynnos.toml"),
+        state_dir: t.path("state"),
+        targets: Targets {
+            flynnosd: t.path("flynnosd.toml"),
+            portal: t.path("portal.toml"),
+        },
+        machine: "arcade".into(),
+        author: "t".into(),
+    };
+    std::fs::write(&e.master, &text).unwrap();
+    std::fs::write(&e.targets.flynnosd, OLD_FLYNNOSD).unwrap();
+    let plan = apply::preview(&e).unwrap();
+    assert!(plan.lines.is_empty(), "{}", plan.render());
+    assert!(!plan.changed());
+    let out = apply::apply(
+        &e,
+        &Opts {
+            now: 1,
+            ..Opts::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.generation, Some(1));
+    assert_eq!(Store::new(&e.state_dir).load(1).unwrap().kind, "adopt");
+}
+
+#[test]
+fn migrate_one_source_has_no_machine_tables() {
+    let text = migrate::migrate(&Sources {
+        flynnosd: None,
+        portal: Some(OLD_PORTAL.into()),
+    })
+    .unwrap();
+    assert!(!text.contains("[machine"));
+    assert!(text.contains("[connectors.arcade]"));
+    assert!(migrate::migrate(&Sources::default()).is_err());
+}
+
+#[test]
+fn migrate_refuses_what_it_cannot_place() {
+    let new_style = "schema = 1\n[connectors.arcade]\nhost = \"a\"\n";
+    let e = migrate::migrate(&Sources {
+        flynnosd: None,
+        portal: Some(new_style.into()),
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("already"), "{e}");
+    let e = migrate::migrate(&Sources {
+        flynnosd: Some("bogus = 1".into()),
+        portal: None,
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("bogus"), "{e}");
+    let e = migrate::migrate(&Sources {
+        flynnosd: None,
+        portal: Some("[colors]\nx = 1\n[connectors.arcade]\nhost = \"a\"".into()),
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("colors"), "{e}");
+}
+
+// ---- the binary ----
+
+fn flynnos(t: &Tmp, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_flynnos"))
+        .args(args)
+        .arg("--config")
+        .arg(t.path("flynnos.toml"))
+        .arg("--state-dir")
+        .arg(t.path("state"))
+        .arg("--flynnosd-target")
+        .arg(t.path("out/flynnosd.toml"))
+        .arg("--portal-target")
+        .arg(t.path("out/portal.toml"))
+        .arg("--machine")
+        .arg("arcade")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cli_end_to_end() {
+    let t = Tmp::new();
+    std::fs::write(t.path("flynnos.toml"), BASE).unwrap();
+    let o = flynnos(&t, &["check"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = flynnos(&t, &["apply", "--dry-run"]);
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).contains("NEEDS-YES"));
+    assert!(!t.path("out/flynnosd.toml").exists());
+    // no terminal and no --yes: refuses, changes nothing
+    let o = flynnos(&t, &["apply"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!t.path("out/flynnosd.toml").exists());
+    let o = flynnos(&t, &["apply", "--yes", "--why", "first"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(t.path("out/flynnosd.toml").exists());
+    let o = flynnos(&t, &["gen", "list"]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(out.contains("first") && out.contains("(current)"), "{out}");
+    let o = flynnos(&t, &["show"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("flynnosd.toml"));
+    let o = flynnos(&t, &["rollback", "7", "--yes"]);
+    assert_eq!(o.status.code(), Some(1));
+    let o = flynnos(&t, &["bogus"]);
+    assert_eq!(o.status.code(), Some(2));
+}
+
+#[test]
+fn cli_try_reverts_by_itself() {
+    let t = Tmp::new();
+    std::fs::write(t.path("flynnos.toml"), BASE).unwrap();
+    assert!(flynnos(&t, &["apply", "--yes"]).status.success());
+    std::fs::write(
+        t.path("flynnos.toml"),
+        BASE.replace("\"info\"", "\"debug\""),
+    )
+    .unwrap();
+    let o = flynnos(&t, &["apply", "--yes", "--try", "2"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(read(&t.path("out/flynnosd.toml")).contains("debug"));
+    // the detached watcher goes back after the deadline
+    let mut back = false;
+    for _ in 0..80 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if read(&t.path("out/flynnosd.toml")).contains("info") {
+            back = true;
+            break;
+        }
+    }
+    assert!(back, "the watcher did not revert");
+}
+
+// ---- review round: safety of the writes ----
+
+use flynnos_config::plan::{self, impact};
+use flynnos_config::store::{self, LockError};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+fn is_root() -> bool {
+    std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+}
+
+#[test]
+fn a_symlinked_target_is_refused_and_left_alone() {
+    let (t, e) = setup("arcade", BASE);
+    std::fs::create_dir_all(t.path("etc")).unwrap();
+    let victim = t.path("victim");
+    std::fs::write(&victim, "precious").unwrap();
+    std::os::unix::fs::symlink(&victim, &e.targets.flynnosd).unwrap();
+    let err = apply::apply(&e, &opts(1)).unwrap_err().to_string();
+    assert!(err.contains("symlink"), "{err}");
+    assert_eq!(read(&victim), "precious");
+    assert!(Store::new(&e.state_dir).list().is_empty());
+}
+
+#[test]
+fn write_atomic_never_follows_a_planted_name_or_link() {
+    let t = Tmp::new();
+    let target = t.path("x.toml");
+    // a link planted where a predictable temp name used to be
+    let victim = t.path("victim");
+    std::fs::write(&victim, "precious").unwrap();
+    for n in [std::process::id().to_string(), "tmp".into()] {
+        let _ = std::os::unix::fs::symlink(&victim, t.path(&format!(".x.toml.flynnos-tmp-{n}")));
+    }
+    store::write_atomic(&target, b"new", 0o600).unwrap();
+    assert_eq!(read(&victim), "precious");
+    assert_eq!(read(&target), "new");
+    let err = store::write_atomic(&t.0, b"x", 0o600).unwrap_err();
+    assert!(err.contains("not a regular file"), "{err}");
+}
+
+#[test]
+fn modes_are_kept_and_new_files_are_private_where_they_should_be() {
+    let (t, e) = setup(
+        "base",
+        "schema = 1\n[home]\ntime_zone = \"UTC\"\n[connectors.arcade]\nhost = \"a\"\n",
+    );
+    std::fs::create_dir_all(t.path("etc")).unwrap();
+    std::fs::write(&e.targets.flynnosd, "time_zone = \"America/Phoenix\"\n").unwrap();
+    std::fs::set_permissions(&e.targets.flynnosd, std::fs::Permissions::from_mode(0o640)).unwrap();
+    if is_root() {
+        std::os::unix::fs::chown(&e.targets.flynnosd, Some(0), Some(4242)).unwrap();
+    }
+    apply::apply(&e, &opts(1)).unwrap();
+    let m = std::fs::metadata(&e.targets.flynnosd).unwrap();
+    assert_eq!(
+        m.permissions().mode() & 0o7777,
+        0o640,
+        "an existing file keeps its mode"
+    );
+    if is_root() {
+        assert_eq!((m.uid(), m.gid()), (0, 4242), "and its owner and group");
+    }
+    let p = std::fs::metadata(&e.targets.portal).unwrap();
+    assert_eq!(
+        p.permissions().mode() & 0o7777,
+        0o600,
+        "a new PORTAL file is private"
+    );
+    let s = std::fs::metadata(e.state_dir.join("generations/0001/meta.toml")).unwrap();
+    assert_eq!(s.permissions().mode() & 0o7777, 0o600);
+}
+
+#[test]
+fn a_rollback_writes_the_master_copy_private() {
+    let (_t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    std::fs::write(&e.master, BASE.replace("\"info\"", "\"warn\"")).unwrap();
+    apply::apply(&e, &opts(2)).unwrap();
+    let out = apply::rollback(&e, Some(1), &opts(3)).unwrap();
+    assert!(!out.saved.is_empty());
+    for p in &out.saved {
+        assert_eq!(
+            std::fs::metadata(p).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn a_target_that_cannot_be_read_stops_the_plan() {
+    let (t, e) = setup("arcade", BASE);
+    std::fs::create_dir_all(&e.targets.flynnosd).unwrap(); // a directory where the file goes
+    let _ = t;
+    assert!(apply::preview(&e).is_err());
+}
+
+#[test]
+fn the_plan_hash_moves_when_the_disk_moves() {
+    let (_t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    std::fs::write(&e.master, BASE.replace("\"info\"", "\"warn\"")).unwrap();
+    let h1 = apply::preview(&e).unwrap().hash;
+    let mut t = read(&e.targets.flynnosd);
+    t.push_str("# someone touched it\n");
+    std::fs::write(&e.targets.flynnosd, t).unwrap();
+    assert_ne!(apply::preview(&e).unwrap().hash, h1);
+}
+
+#[test]
+fn a_hand_edit_is_kept_when_it_is_replaced() {
+    let (_t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    let mut t = read(&e.targets.flynnosd);
+    t.push_str("\n[store]\nsync = \"manual\"\n");
+    std::fs::write(&e.targets.flynnosd, &t).unwrap();
+    let out = apply::apply(&e, &opts(2)).unwrap();
+    assert_eq!(out.saved.len(), 1);
+    assert_eq!(read(&out.saved[0]), t);
+}
+
+// ---- locks and the deadman ----
+
+#[test]
+fn the_lock_is_an_flock_so_a_dead_holder_never_blocks() {
+    let t = Tmp::new();
+    let s = Store::new(&t.path("state"));
+    let a = s.lock().unwrap();
+    assert_eq!(s.lock().unwrap_err(), LockError::Busy);
+    drop(a);
+    s.lock().unwrap();
+    // a leftover lock file with nobody holding it is not a lock
+    assert!(t.path("state/apply.lock").exists());
+    s.lock().unwrap();
+}
+
+#[test]
+fn a_busy_lock_means_try_again_not_failure() {
+    let (_t, e) = two_generations();
+    let mut o = opts(200);
+    o.try_secs = Some(10);
+    apply::apply(&e, &o).unwrap();
+    let held = Store::new(&e.state_dir).lock().unwrap();
+    assert_eq!(apply::revert_due(&e, 9999).unwrap_err(), Error::Busy);
+    drop(held);
+    assert_eq!(apply::revert_due(&e, 9999).unwrap(), Some(3));
+}
+
+#[test]
+fn a_stale_watcher_never_acts_on_an_older_try() {
+    let (_t, e) = two_generations();
+    let mut o = opts(200);
+    o.try_secs = Some(100);
+    apply::apply(&e, &o).unwrap(); // gen 2, deadline 300
+    apply::keep(&e, 250).unwrap();
+    std::fs::write(&e.master, read(&e.master).replace("\"debug\"", "\"warn\"")).unwrap();
+    let mut o = opts(260);
+    o.try_secs = Some(1000);
+    apply::apply(&e, &o).unwrap(); // gen 3, deadline 1260, back to 2
+    // the first try's watcher wakes at 300: the marker it sees is the new one, not due
+    assert_eq!(apply::revert_due(&e, 300).unwrap(), None);
+    assert!(Store::new(&e.state_dir).pending().is_some());
+    assert_eq!(apply::revert_due(&e, 1260).unwrap(), Some(4));
+    let g = Store::new(&e.state_dir).load(4).unwrap();
+    assert_eq!(
+        g.rollback_of,
+        Some(2),
+        "back to the generation before the newer try"
+    );
+    assert!(read(&e.targets.flynnosd).contains("debug"));
+}
+
+#[test]
+fn the_deadman_is_written_before_the_files_and_dropped_on_failure() {
+    // a failing apply with --try leaves no pending marker
+    let (_t3, e3) = setup(
+        "base",
+        "schema = 1\n[home]\ntime_zone = \"UTC\"\n[connectors.arcade]\nhost = \"a\"\n",
+    );
+    apply::apply(&e3, &opts(1)).unwrap();
+    std::fs::write(
+        &e3.master,
+        "schema = 1\n[home]\ntime_zone = \"Europe/Paris\"\n[connectors.arcade]\nhost = \"b\"\n",
+    )
+    .unwrap();
+    std::fs::remove_file(&e3.targets.portal).unwrap();
+    std::fs::create_dir(&e3.targets.portal).unwrap();
+    let mut o = opts(10);
+    o.try_secs = Some(60);
+    assert!(apply::apply(&e3, &o).is_err());
+    assert!(Store::new(&e3.state_dir).pending().is_none());
+    assert!(
+        read(&e3.targets.flynnosd).contains("America/Phoenix")
+            || read(&e3.targets.flynnosd).contains("UTC")
+    );
+}
+
+#[test]
+fn revert_now_aborts_a_try_and_keeps_a_copy() {
+    let (_t, e) = two_generations();
+    let mut o = opts(200);
+    o.try_secs = Some(600);
+    apply::apply(&e, &o).unwrap();
+    assert!(read(&e.targets.flynnosd).contains("debug"));
+    assert_eq!(apply::revert_now(&e, 210).unwrap(), Some(3));
+    assert!(read(&e.targets.flynnosd).contains("info"));
+    assert!(Store::new(&e.state_dir).pending().is_none());
+    assert_eq!(apply::revert_now(&e, 211).unwrap(), None);
+    assert!(
+        Store::new(&e.state_dir)
+            .load(3)
+            .unwrap()
+            .why
+            .contains("revert-now")
+    );
+    // the debug master that the revert replaced was saved
+    assert!(
+        std::fs::read_dir(e.state_dir.join("saved"))
+            .unwrap()
+            .count()
+            >= 1
+    );
+}
+
+// ---- who has to say yes: one table ----
+
+#[test]
+fn the_yes_table_says_what_flynn_decided() {
+    for k in [
+        "data_dir",
+        "store.recovery",
+        "store.sync",
+        "remote.listen",
+        "remote.client[c].scopes",
+        "device[ha].native.credential",
+    ] {
+        assert_eq!(impact("flynnosd", k), Impact::NeedsYes, "{k}");
+    }
+    for k in [
+        "log.level",
+        "time_zone",
+        "health.listen",
+        "ssh.source_address",
+        "device[a]",
+        "device[a].ssh.host",
+        "device[a].native.url",
+    ] {
+        assert_eq!(impact("flynnosd", k), Impact::Restart, "{k}");
+    }
+    assert_eq!(impact("portal", "connectors.arcade.host"), Impact::Reload);
+    assert_eq!(impact("portal", "portal.terminal.host"), Impact::NeedsYes);
+    assert!(
+        plan::RULES
+            .iter()
+            .all(|(c, _, _)| ["flynnosd", "portal"].contains(c))
+    );
+}
+
+#[test]
+fn a_device_coming_and_going_is_not_a_yes_but_its_credential_is() {
+    let (_t, e) = setup("arcade", "schema = 1\n[home]\ntime_zone = \"UTC\"\n");
+    apply::apply(&e, &opts(1)).unwrap();
+    let with_dev = "schema = 1\n[home]\ntime_zone = \"UTC\"\n[[device]]\nid = \"box\"\nplugin = \"linux-host\"\n[device.ssh]\nhost = \"box.example\"\n";
+    std::fs::write(&e.master, with_dev).unwrap();
+    let plan = apply::preview(&e).unwrap();
+    assert!(
+        !plan.lines.is_empty() && !plan.needs_yes(),
+        "{}",
+        plan.render()
+    );
+    let with_cred = with_dev.replace("[device.ssh]", "[device.native]\nurl = \"http://box.example:8123\"\ncredential = \"box.token\"\n[device.ssh]");
+    std::fs::write(&e.master, with_cred).unwrap();
+    assert!(apply::preview(&e).unwrap().needs_yes());
+}
+
+// ---- secrets ----
+
+#[test]
+fn more_ways_to_write_a_secret_are_caught() {
+    for bad in [
+        "[portal.terminal]\npassword = 12345678",
+        "[portal.terminal]\ntoken = [\"a\", \"b\"]",
+        "[portal.terminal]\nhost = \"https://user:hunter2@example.com/x\"",
+        "[portal.terminal]\nhost = \"dGhpcy9pcy9hL2xvbmcvYmFzZTY0L3NlY3JldC92YWx1ZTEyMw==\"",
+        "[portal.terminal]\npsk = \"x\"",
+        "[portal.terminal]\nauth = \"x\"",
+        "[portal.terminal]\nbearer = \"x\"",
+        "[portal.terminal]\ncookie = \"x\"",
+        "[portal.terminal]\npwd = \"x\"",
+        "[portal.terminal]\npass = \"x\"",
+        "[portal.terminal]\nssh_key = \"x\"",
+        "[portal.terminal.nested]\nclient-secret = 5",
+    ] {
+        let e = err(&format!("schema = 1\n{bad}"));
+        assert!(e.contains("secret"), "{bad}: {e}");
+    }
+    for ok in [
+        "[portal.terminal]\ntoken_file = \"/etc/flynnos/token\"",
+        "[portal.terminal]\nkey_ref = \"ha.admin\"",
+        "[portal.terminal]\nsecret_name = \"ha.admin\"",
+        "[portal.terminal]\nhost = \"123e4567-e89b-12d3-a456-426614174000\"",
+        "[portal.terminal]\nhost = \"a-very-long-host-name-for-the-box.home.example\"",
+        "[portal.terminal]\nhost = \"/var/lib/flynnos2/some/long/path/with/digits/123\"",
+        "[portal.terminal]\nhost = \"flynnos@arcade.example\"",
+        "[portal.terminal]\nkeys = []",
+    ] {
+        Config::parse(&format!("schema = 1\n{ok}")).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+}
+
+// ---- dry start ----
+
+#[test]
+fn a_config_the_service_would_refuse_is_refused_here() {
+    let e = err(
+        "schema = 1\n[[device]]\nid = \"a\"\nplugin = \"no-such-plugin\"\n[device.native]\nurl = \"http://a.example\"",
+    );
+    assert!(e.contains("would not start"), "{e}");
+}

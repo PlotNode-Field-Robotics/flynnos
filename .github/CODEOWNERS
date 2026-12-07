@@ -8,3 +8,4 @@
 /crates/flynnos-tickets/src/gem.rs @rafe-walker
 /crates/flynnosd/src/gem.rs @rafe-walker
 /crates/portal-live/src/gem.rs @rafe-walker
+/crates/flynnos-config/src/gem.rs @rafe-walker

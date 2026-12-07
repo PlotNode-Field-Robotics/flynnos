@@ -3,7 +3,7 @@
 # apply a cgroup memory and CPU cap.
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
-# `time` gives GNU /usr/bin/time -v (peak RSS); `git` and `procps` (kill) are for tests that build a throwaway repository and signal a daemon.
+# `time` gives GNU /usr/bin/time -v (peak RSS); `git`, `procps` (kill) and `openssh-client` (ssh-keygen) are for tests that build a throwaway repository and signal a daemon.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends time git procps \
+ && apt-get install -y --no-install-recommends time git procps openssh-client \
  && rm -rf /var/lib/apt/lists/*

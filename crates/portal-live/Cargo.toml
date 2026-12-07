@@ -22,6 +22,10 @@ vt100 = { version = "0.18", default-features = false }
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
+[features]
+# The key-sweep tap and the fresh-view factory (portal --sweep). Off in the product.
+sweep = []
+
 [[bin]]
 name = "fake-arcade"
 path = "src/bin/fake-arcade.rs"

@@ -67,6 +67,22 @@ pub fn default_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".config/flynnos/flynnos.toml"))
 }
 
+/// The file PORTAL reads: the `portal.toml` that `flynnos apply` generated
+/// beside `flynnos.toml` when there is one (it has this machine's overrides
+/// merged in), else `flynnos.toml` itself.
+pub fn portal_path() -> Option<PathBuf> {
+    default_path().map(prefer_generated)
+}
+
+fn prefer_generated(master: PathBuf) -> PathBuf {
+    let generated = master.with_file_name("portal.toml");
+    if generated.is_file() {
+        generated
+    } else {
+        master
+    }
+}
+
 /// Reads the file. A missing file is an empty config, not an error: PORTAL
 /// then says on the load screen that no connector is set.
 pub fn load(path: &Path) -> Result<LiveConfig, String> {
@@ -251,6 +267,17 @@ fn connector(t: &toml::Table, home: Option<&str>) -> Result<Connector, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_generated_portal_toml_beside_the_file_wins() {
+        let d = std::env::temp_dir().join(format!("portal-live-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let master = d.join("flynnos.toml");
+        assert_eq!(prefer_generated(master.clone()), master);
+        std::fs::write(d.join("portal.toml"), "").unwrap();
+        assert_eq!(prefer_generated(master), d.join("portal.toml"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     use super::*;
 
     #[test]

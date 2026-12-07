@@ -1,0 +1,27 @@
+[package]
+name = "flynnos-config"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "flynnos-config: the one environment file (flynnos.toml, F-017). Checks it against the real config types, merges per-machine overrides, previews and applies it as generated per-component files, and keeps numbered generations with rollback and a --try deadman. The `flynnos` CLI. Not part of the kernel."
+license.workspace = true
+
+[dependencies]
+# The real types the generated files are checked against: flynnosd's
+# service config (and the [[device]] checks it runs) and PORTAL's connector.
+flynnosd = { path = "../flynnosd" }
+portal-live = { path = "../portal-live" }
+# Default directories per OS.
+flynnos-platform = { path = "../flynnos-platform" }
+# The plan hash.
+disc-sha256 = { path = "../disc-sha256" }
+# O_NOFOLLOW for the atomic writes (a constant; no unsafe here).
+libc = "0.2"
+# Parse and write TOML. Generic tables, no derive; `display` writes the
+# generated files.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde", "display"] }
+
+[[bin]]
+name = "flynnos"
+path = "src/main.rs"
