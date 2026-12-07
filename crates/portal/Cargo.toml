@@ -18,4 +18,5 @@ bytemuck = { version = "1", features = ["derive"] }
 # Default features minus wayland-csd-adwaita (it pulls ttf-parser, unmaintained).
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 pollster = "0.4"
+serde_json = "1"
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }

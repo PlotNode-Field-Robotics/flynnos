@@ -7,6 +7,7 @@
 //! portal --screenshot out.ppm    render one frame off-screen and exit
 //!        [--size 1440x900] [--scale 2] [--screen boot|main] [--keys "f"]
 //! portal --tour steps.txt --out DIR   one frame per step of a key tour
+//! portal --sweep --out DIR            press every bound key in every state (sweep.rs)
 //! ```
 //!
 //! The renderer is our own small wgpu cell renderer (see `gpu.rs`): the
@@ -18,6 +19,7 @@
 mod glyphs;
 mod gpu;
 mod keys;
+mod sweep;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -735,6 +737,9 @@ fn main() {
             "portal: the FlynnOS Mac shell\n\n  portal                       open the window\n  portal --screenshot F.ppm    render one frame off-screen\n         [--size WxH] [--scale N] [--screen boot|main] [--keys \"KEYS\"]\n\n  --config PATH   flynnos.toml to read (default ~/.config/flynnos/flynnos.toml,\n                  or $FLYNNOS_CONFIG); its [connectors.arcade] says how to reach ARCADE"
         );
         return;
+    }
+    if args.iter().any(|a| a == "--sweep") {
+        std::process::exit(sweep::run(&args));
     }
     if args.iter().any(|a| a == "--screenshot" || a == "--tour") {
         if let Err(e) = screenshot(&args) {

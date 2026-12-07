@@ -2348,6 +2348,7 @@ dependencies = [
  "pollster",
  "portal-live",
  "ratatui-core",
+ "serde_json",
  "swash",
  "wgpu",
  "winit",

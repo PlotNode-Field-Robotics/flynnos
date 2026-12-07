@@ -81,6 +81,61 @@ fn outcome_unknown(why: &str) -> BackendError {
         .fix("retry the same action: it reuses the same idempotency key, so it cannot write twice")
 }
 
+/// A tap on the tickets link's tool calls, for the key sweep
+/// (`portal --sweep`): when switched on it counts every call and keeps each
+/// refusal (tool, code, message) until drained. Off by default, so the app
+/// never collects anything.
+pub mod tap {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use flynnos_ui_core::tickets::BackendError;
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static FAULTS: Mutex<Vec<Fault>> = Mutex::new(Vec::new());
+
+    /// One refused or failed tool call.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Fault {
+        pub tool: String,
+        pub code: String,
+        pub message: String,
+    }
+
+    /// Starts collecting.
+    pub fn enable() {
+        ON.store(true, Ordering::Release);
+    }
+
+    /// Tool calls made since the tap was switched on.
+    pub fn calls() -> u64 {
+        CALLS.load(Ordering::Acquire)
+    }
+
+    /// The faults since the last drain.
+    pub fn drain() -> Vec<Fault> {
+        std::mem::take(&mut *FAULTS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(super) fn note(tool: &str, err: Option<&BackendError>) {
+        if !ON.load(Ordering::Acquire) {
+            return;
+        }
+        CALLS.fetch_add(1, Ordering::AcqRel);
+        if let Some(e) = err {
+            FAULTS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Fault {
+                    tool: tool.to_string(),
+                    code: e.code.clone(),
+                    message: e.message.clone(),
+                });
+        }
+    }
+}
+
 pub struct McpTickets {
     spec: CommandSpec,
     client: Option<McpClient>,
@@ -143,6 +198,12 @@ impl McpTickets {
     }
 
     fn call(&mut self, tool: &str, args: Value) -> Res<Value> {
+        let r = self.call_inner(tool, args);
+        tap::note(tool, r.as_ref().err());
+        r
+    }
+
+    fn call_inner(&mut self, tool: &str, args: Value) -> Res<Value> {
         let (is_err, body) = self.raw(tool, args)?;
         if body["mws"]["outcome"] == "unknown" {
             return Err(outcome_unknown(
@@ -177,7 +238,9 @@ impl McpTickets {
             .fix("narrow the filter or look at fewer tickets"));
         }
         if r.get("error").is_some() {
-            return Err(refusal(&json!({"error": r["error"]})));
+            let e = refusal(&json!({"error": r["error"]}));
+            tap::note("find", Some(&e));
+            return Err(e);
         }
         Ok(r)
     }
@@ -1103,6 +1166,32 @@ impl TicketsBackend for McpTickets {
         };
         let b = self.call("apply", json!({"ops": [op], "idempotency_key": key}))?;
         Ok(b["data"]["moved"].as_u64().unwrap_or(0) as usize)
+    }
+}
+
+/// Fresh full tickets views over one shared link: the key sweep starts every
+/// probe from a new view (a new model) without a new child process each time.
+pub struct TicketsFactory {
+    backend: std::rc::Rc<std::cell::RefCell<McpTickets>>,
+    read_only: Arc<AtomicBool>,
+}
+
+impl TicketsFactory {
+    pub fn new(spec: CommandSpec) -> TicketsFactory {
+        let backend = McpTickets::new(spec);
+        let read_only = backend.read_only_flag();
+        TicketsFactory {
+            backend: std::rc::Rc::new(std::cell::RefCell::new(backend)),
+            read_only,
+        }
+    }
+
+    /// A new tickets view; it loads its list at once, on the shared link.
+    pub fn lens(&self) -> Box<dyn flynnos_ui_core::Lens> {
+        Box::new(LiveTicketsLens {
+            inner: flynnos_ui_core::tickets::TicketsLens::new(Box::new(self.backend.clone())),
+            read_only: Arc::clone(&self.read_only),
+        })
     }
 }
 

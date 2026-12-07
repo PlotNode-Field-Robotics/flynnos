@@ -6,6 +6,12 @@
 # Look at it: Actions > portal-ui-tour > the run > Artifacts > portal-ui-tour
 # (a zip of numbered PNGs, one per step), or the job summary for the list.
 # Not a required check, and it compares nothing: the screenshots are for eyes.
+#
+# The second job, `keysweep`, presses every bound key in every reachable state
+# (the list comes from the action registry, see crates/portal/src/sweep.rs) and
+# reports what it finds in the job summary and a JSON artifact. It fails the
+# job only on crashes and on server errors the UI caused; everything else is
+# reported, not failing.
 name: portal-ui-tour
 
 on:
@@ -95,3 +101,66 @@ jobs:
           path: ui-tour/
           if-no-files-found: error
           retention-days: 14
+
+  keysweep:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build PORTAL, flynnos-mcp and the seeder
+        run: |
+          cargo build --release --locked -p portal -p flynnos-mcp
+          cargo build --release --locked -p portal-live --example tour_seed
+      - name: Seed a temporary ledger
+        run: |
+          work=$(mktemp -d "${RUNNER_TEMP}/sweep.XXXXXX")
+          echo "SWEEP_DIR=$work" >> "$GITHUB_ENV"
+          target/release/examples/tour_seed target/release/flynnos-mcp "$work/disc.seg"
+          cat > "$work/flynnos.toml" <<TOML
+          [connectors.arcade]
+          transport = "command"
+          program = "$PWD/target/release/flynnos-mcp"
+          args = ["--data", "$work/disc.seg", "--agent", "portal", "--read-only", "false", "--time-zone", "America/Phoenix", "--hub-idle", "900"]
+          TOML
+      - name: Run the key sweep
+        run: |
+          # exit 1 = a crash or a UI-caused server error, 2 = the sweep could not run;
+          # the report is written either way, and the last step fails the job
+          set +e
+          FLYNNOS_TIME_ZONE=America/Phoenix target/release/portal \
+            --config "$SWEEP_DIR/flynnos.toml" --sweep --out "$SWEEP_DIR/out" \
+            --size 1440x900 --scale 1.5 --budget 1200 --gem docs/gem 2>&1 | tee "$SWEEP_DIR/sweep.log" | tail -n 40
+          echo "SWEEP_RC=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          exit 0
+      - name: Write the summary and convert the screenshots
+        if: always()
+        run: |
+          mkdir -p key-sweep/shots
+          cp "$SWEEP_DIR"/out/report.json "$SWEEP_DIR"/out/report.md key-sweep/ 2>/dev/null || true
+          cp "$SWEEP_DIR/sweep.log" key-sweep/ 2>/dev/null || true
+          for f in "$SWEEP_DIR"/out/shots/*.ppm; do
+            [ -e "$f" ] || continue
+            sips -s format png "$f" --out "key-sweep/shots/$(basename "${f%.ppm}").png" > /dev/null
+          done
+          if [ -e key-sweep/report.md ]; then
+            cat key-sweep/report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### PORTAL key sweep: no report (the sweep could not run, see the log artifact)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: portal-key-sweep
+          path: key-sweep/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Fail on crashes and UI-caused server errors
+        if: env.SWEEP_RC != '0'
+        run: |
+          echo "key sweep exit code: $SWEEP_RC (1 = crash or UI-caused server error, 2 = could not run)"
+          exit 1
