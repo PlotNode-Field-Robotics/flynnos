@@ -2,6 +2,7 @@
 id: tickets.clash.theirs
 kind: ui-action
 summary: Keep the other writer's (action tickets.clash.theirs)
+group: change
 spec_hash: e1356a7105f73579
 ---
 

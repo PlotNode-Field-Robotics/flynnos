@@ -2,6 +2,7 @@
 id: tickets.seen
 kind: ui-action
 summary: Mark the ticket seen (action tickets.seen)
+group: change
 spec_hash: b455a67d52db7c1d
 ---
 

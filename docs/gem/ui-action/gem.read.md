@@ -2,6 +2,7 @@
 id: gem.read
 kind: ui-action
 summary: Read the page (move to it) (action gem.read)
+group: open
 spec_hash: 31747e8cf3c9d0da
 ---
 

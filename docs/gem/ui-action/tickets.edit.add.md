@@ -2,6 +2,7 @@
 id: tickets.edit.add
 kind: ui-action
 summary: Add a checklist row (action tickets.edit.add)
+group: create
 spec_hash: 65933c5e5edcb60d
 ---
 

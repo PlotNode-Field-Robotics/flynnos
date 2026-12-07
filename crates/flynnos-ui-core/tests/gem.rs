@@ -393,3 +393,80 @@ fn the_screen_stays_a_main_view_under_the_viewer() {
     m.update(Event::Resize { cols: 20, rows: 6 });
     let _ = doc(&mut m);
 }
+
+/// A key page like the generated ones: jump links, then a long group each.
+fn key_page() -> PageDoc {
+    let mut body =
+        String::from("# Demo keys\n\nJump to: [m Move (30)](#move) · [d Finish (30)](#finish)\n\n");
+    for g in ["Move", "Finish"] {
+        body.push_str(&format!("## {g}\n\n"));
+        for i in 1..=30 {
+            body.push_str(&format!("{g} entry {i}.\n\n"));
+        }
+    }
+    PageDoc::new("screens", "demo", "demo", "Demo keys", &body, false)
+}
+
+fn key_page_model() -> Model {
+    let mut m = model_with(FakeGem::new(vec![key_page()]));
+    open(&mut m);
+    keys(&mut m, "l");
+    m
+}
+
+#[test]
+fn a_letter_jumps_to_its_group_on_a_key_page() {
+    let mut m = key_page_model();
+    let d = doc(&mut m);
+    assert_eq!(d.scroll, "top");
+    keys(&mut m, "d");
+    let d = doc(&mut m);
+    let text = page_text(&d);
+    assert!(text.starts_with("Finish"), "page starts at Finish: {text}");
+    assert!(!text.contains("Move entry"));
+    // m goes back to Move; the page may sit at the top again
+    keys(&mut m, "m");
+    assert!(page_text(&doc(&mut m)).contains("Move"));
+    // a group the page does not have is said, not guessed
+    keys(&mut m, "a");
+    assert!(page_text(&doc(&mut m)).contains("Move"));
+    let t = m.view().toast.unwrap_or_default();
+    assert!(t.contains("no such part"), "{t}");
+}
+
+#[test]
+fn an_anchor_link_scrolls_to_the_heading() {
+    let mut m = key_page_model();
+    run_hints(&mut m);
+    // the links are labelled a, s in reading order: `#move`, `#finish`
+    keys(&mut m, "s");
+    let text = page_text(&doc(&mut m));
+    assert!(text.starts_with("Finish"), "{text}");
+}
+
+#[test]
+fn group_letters_do_nothing_off_the_key_pages() {
+    let mut m = model();
+    open(&mut m);
+    keys(&mut m, "G");
+    keys(&mut m, "k");
+    keys(&mut m, "l"); // the long page
+    keys(&mut m, "j");
+    let before = doc(&mut m).scroll;
+    for k in ["d", "m", "a"] {
+        keys(&mut m, k);
+    }
+    let d = doc(&mut m);
+    assert_eq!(d.scroll, before);
+    assert!(m.view().toast.is_none_or(|t| t.is_empty()));
+}
+
+#[test]
+fn backspace_after_a_jump_returns_to_where_you_were() {
+    let mut m = key_page_model();
+    let top = page_text(&doc(&mut m));
+    keys(&mut m, "d");
+    assert!(page_text(&doc(&mut m)).starts_with("Finish"));
+    keys(&mut m, "backspace");
+    assert_eq!(page_text(&doc(&mut m)), top);
+}

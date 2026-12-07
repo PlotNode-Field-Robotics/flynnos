@@ -2,6 +2,7 @@
 id: gem.close
 kind: ui-action
 summary: Close the viewer (action gem.close)
+group: finish
 spec_hash: 1b0155c19dd648bc
 ---
 

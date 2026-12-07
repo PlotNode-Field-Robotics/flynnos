@@ -2,6 +2,7 @@
 id: gem.favourites
 kind: ui-action
 summary: Show all pages or only favourites (action gem.favourites)
+group: filter
 spec_hash: 606cc003cbee0d49
 ---
 

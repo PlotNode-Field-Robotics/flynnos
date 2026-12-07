@@ -2,6 +2,7 @@
 id: tickets.choose.next
 kind: ui-action
 summary: Next choice (action tickets.choose.next)
+group: move
 spec_hash: e4ee91edaf3e0497
 ---
 

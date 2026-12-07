@@ -2,6 +2,7 @@
 id: gem.bottom
 kind: ui-action
 summary: End of the page or list (action gem.bottom)
+group: move
 spec_hash: 720ec25ccfc70c7a
 ---
 

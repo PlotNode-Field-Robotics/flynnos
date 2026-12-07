@@ -2,6 +2,7 @@
 id: ui.tickets.full
 kind: ui-action
 summary: Tickets full screen (action ui.tickets.full)
+group: open
 spec_hash: b8003af8742ab89d
 ---
 

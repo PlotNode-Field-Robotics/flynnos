@@ -2,6 +2,7 @@
 id: tickets.refresh
 kind: ui-action
 summary: Reload the list (action tickets.refresh)
+group: global
 spec_hash: be8cdb5064716a8d
 ---
 

@@ -2,6 +2,7 @@
 id: tickets.edit.toggle
 kind: ui-action
 summary: Toggle the checklist row (action tickets.edit.toggle)
+group: change
 spec_hash: e2353f503ab17c28
 ---
 

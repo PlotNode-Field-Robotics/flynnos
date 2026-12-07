@@ -2,6 +2,7 @@
 id: tickets.comment
 kind: ui-action
 summary: Comment on the ticket (action tickets.comment)
+group: create
 spec_hash: 677432447e133cc2
 ---
 

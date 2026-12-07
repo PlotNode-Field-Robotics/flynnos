@@ -2,6 +2,7 @@
 id: tickets.jump.go
 kind: ui-action
 summary: Jump to the ticket (action tickets.jump.go)
+group: move
 spec_hash: 54f6bf805ab88ffb
 ---
 

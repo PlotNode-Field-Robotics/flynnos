@@ -2,6 +2,7 @@
 id: tickets.question.pick5
 kind: ui-action
 summary: Pick choice 5 (action tickets.question.pick5)
+group: questions
 spec_hash: 90f4fb60d6240851
 ---
 

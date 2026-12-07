@@ -2,6 +2,7 @@
 id: tickets.mark
 kind: ui-action
 summary: Select / unselect the ticket for a bulk edit (action tickets.mark)
+group: change
 spec_hash: bb0fb2d5c5f77e51
 ---
 

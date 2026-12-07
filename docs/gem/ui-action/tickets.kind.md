@@ -2,6 +2,7 @@
 id: tickets.kind
 kind: ui-action
 summary: Filter by the next kind (action tickets.kind)
+group: filter
 spec_hash: e0a4ca4315c8c65a
 ---
 
