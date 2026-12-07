@@ -1,0 +1,24 @@
+[package]
+name = "ecoflow-reader"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "EcoFlow DELTA Pro reader and controller over the local Wi-Fi TCP port 8055, published to MQTT with Home Assistant discovery. Packaged as the addons/ecoflow-reader Home Assistant add-on."
+license.workspace = true
+
+[[bin]]
+name = "ecoflow-reader"
+path = "src/main.rs"
+
+[dependencies]
+# MQTT client. Plain TCP only: no TLS stack (the broker is the local Mosquitto
+# add-on), so no ring or rustls. Already used by eg4-reader.
+rumqttc = { version = "0.25", default-features = false }
+# Options (options.json from Home Assistant) and the MQTT JSON payloads.
+serde_json = "1"
+
+# Fake unit for the Home Assistant test bench; never run against a real device.
+[[bin]]
+name = "ecoflow-fake"
+path = "src/bin/ecoflow-fake.rs"

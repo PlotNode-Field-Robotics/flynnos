@@ -1,0 +1,32 @@
+name: FlynnOS EcoFlow
+version: "0.1.0"
+slug: flynnos_ecoflow
+description: Reads and controls an EcoFlow DELTA Pro (and its extra batteries) over its local Wi-Fi port and publishes it to Home Assistant through MQTT.
+url: https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/addons/ecoflow-reader
+arch:
+  - aarch64
+  - amd64
+startup: services
+boot: auto
+init: false
+# The add-on gets the broker's host and login from the Supervisor.
+services:
+  - mqtt:need
+# `host` has no default on purpose: the add-on will not start until it is set.
+options:
+  port: 8055
+  name: EcoFlow DELTA Pro
+  allow_writes: false
+  poll_interval_s: 5
+  slow_interval_s: 300
+  stale_timeout_s: 20
+  log_level: info
+schema:
+  host: str
+  port: port?
+  name: str?
+  allow_writes: bool
+  poll_interval_s: int(1,3600)
+  slow_interval_s: int(5,86400)
+  stale_timeout_s: int(5,600)
+  log_level: list(debug|info|warning|error)
