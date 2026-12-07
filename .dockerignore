@@ -1,0 +1,14 @@
+# Build context for the add-on images (.github/workflows/addon-images.yml): the
+# repo root. Keep it small and keep local build output out of the image build.
+# Not ignored on purpose: crates/ and tools/ (every workspace member's manifest
+# must be present for `cargo build -p <crate>`), Cargo.lock, rust-toolchain.toml
+# and addons/.
+.git
+target
+**/target
+fuzz
+docs
+arcade
+ci
+scripts
+.github

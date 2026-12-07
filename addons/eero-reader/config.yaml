@@ -1,8 +1,9 @@
 name: eero Reader
-version: "0.1.0"
+version: "0.1.1"
 slug: eero_reader
 description: Read-only eero mesh (nodes, clients, WAN, speed test) published to Home Assistant through MQTT, plus a network-topology JSON topic.
 url: https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/addons/eero-reader
+image: ghcr.io/plotnode-field-robotics/{arch}-addon-eero-reader
 arch:
   - aarch64
   - amd64
