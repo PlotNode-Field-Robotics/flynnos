@@ -153,8 +153,25 @@ pub fn run_job(blob: File, media: &str, job: &Job, pdf: Option<&crate::pdf::Boun
             if *page != 1 {
                 return json!({"kind": "error", "reason": format!("an image has one page, not {page}")});
             }
+            // the thumbnail fits the longer side: a portrait image gets a
+            // longer side that makes it `width` wide (up to MAX_HEIGHT)
+            let width = (*width).min(MAX_WIDTH);
+            let dims = image::ImageReader::new(std::io::BufReader::new(&blob))
+                .with_guessed_format()
+                .ok()
+                .and_then(|r| r.into_dimensions().ok());
+            let mut blob = blob;
+            if std::io::Seek::rewind(&mut blob).is_err() {
+                return json!({"kind": "error", "reason": "cannot read the image twice"});
+            }
+            let longest = match dims {
+                Some((w, h)) if h > w && w > 0 => (u64::from(width) * u64::from(h) / u64::from(w))
+                    .min(u64::from(MAX_HEIGHT))
+                    as u32,
+                _ => width,
+            };
             let cfg = StoreConfig {
-                thumb_max_dim: (*width).min(MAX_WIDTH),
+                thumb_max_dim: longest.max(1),
                 ..StoreConfig::default()
             };
             match make_preview(blob, media, &cfg) {

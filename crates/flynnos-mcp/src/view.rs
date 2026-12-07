@@ -77,6 +77,15 @@ pub fn parse_page_uri(uri: &str) -> Option<(String, u32, u32)> {
     Some((hex, n, width))
 }
 
+/// The most `@view` ids one `get` reads (each may run the worker).
+pub const VIEW_IDS_PER_GET: usize = 3;
+
+/// The answer for a `@view` id over [`VIEW_IDS_PER_GET`] in one call.
+pub fn busy_item(id: &str) -> Value {
+    json!({"id": id, "kind": "registry", "fields": {"busy": true,
+        "reason": format!("at most {VIEW_IDS_PER_GET} @view ids per get; ask again for this one")}})
+}
+
 /// The URI template of a page picture.
 pub const PAGE_TEMPLATE: &str = "flynn://view/sha256:{hash}/page/{page}{?width}";
 
@@ -125,7 +134,9 @@ where
         })
     }
 
-    fn open_view_blob(&self, hex: &str) -> Result<std::fs::File, String> {
+    /// The stored blob's path, after checking once that its bytes still
+    /// hash to its name (nothing is rendered or cached from damaged bytes).
+    fn checked_blob_path(&self, hex: &str) -> Result<std::path::PathBuf, String> {
         let up = self
             .uploads
             .as_ref()
@@ -138,15 +149,24 @@ where
         if !f.metadata().is_ok_and(|m| m.is_file()) {
             return Err("the stored bytes are missing".into());
         }
-        Ok(f)
+        let (got, _, _) = crate::blobs::digest(f, u64::MAX)
+            .map_err(|e| format!("the stored bytes cannot be read: {e}"))?;
+        if got != hex {
+            return Err("the stored bytes do not match their hash".into());
+        }
+        Ok(p)
     }
 
+    /// Run a viewer job on a recorded blob. Every caller (`get @view`,
+    /// `resources/read`) takes one of the process's read slots first and
+    /// gives up after [`crate::blobs::READ_WAIT`]; the worker's own gate has
+    /// a deadline too, so nothing queues without end.
     fn view_outcome(
         &self,
         hex: &str,
         run: impl FnOnce(
             &flynnos_preview::viewer::Viewer,
-            std::fs::File,
+            &dyn Fn() -> std::io::Result<std::fs::File>,
             &flynnos_blobs::BlobId,
         ) -> Outcome,
     ) -> Outcome {
@@ -155,24 +175,27 @@ where
                 reason: "this server has no viewer (no blob store)".into(),
             };
         };
-        let id: flynnos_blobs::BlobId = match format!("sha256:{hex}").parse() {
-            Ok(i) => i,
-            Err(_) => {
-                return Outcome::Failed {
-                    reason: "not a blob id".into(),
-                };
-            }
+        let Ok(id) = format!("sha256:{hex}").parse::<flynnos_blobs::BlobId>() else {
+            return Outcome::Failed {
+                reason: "not a blob id".into(),
+            };
         };
-        match self.open_view_blob(hex) {
-            Ok(f) => run(viewer, f, &id),
-            Err(m) => Outcome::Failed { reason: m },
-        }
+        let Some(_slot) = crate::blobs::ReadSlot::acquire(crate::blobs::READ_WAIT) else {
+            return Outcome::Failed {
+                reason: flynnos_preview::BUSY.into(),
+            };
+        };
+        let path = match self.checked_blob_path(hex) {
+            Ok(p) => p,
+            Err(m) => return Outcome::Failed { reason: m },
+        };
+        let open = move || crate::blobs::open_nofollow(&path);
+        run(viewer, &open, &id)
     }
 
     /// `get @view/...`: the registry item, or None for an id that is not a
     /// blob this ledger recorded.
-    pub(crate) fn view_registry(&self, id: &str, who: &Ident, max_bytes: usize) -> Option<Value> {
-        let _ = who;
+    pub(crate) fn view_registry(&self, id: &str, max_bytes: usize) -> Option<Value> {
         let (hex, ask) = parse_id(id)?;
         let (size, media, on) = self.view_record(&hex)?;
         let filename = on.iter().find_map(|a| a.filename.clone());
@@ -200,20 +223,17 @@ where
         match (ask, format) {
             (Ask::Info, Format::Pdf) => {
                 // the preview job: page count and the first pages' text
-                let o = self.view_outcome(&hex, |vw, file, id| {
-                    let w = vw.worker.clone();
-                    match w {
-                        Some(w) => vw.cache.job_or_run(
-                            &w,
-                            file,
-                            id,
-                            &media,
-                            &flynnos_preview::Job::Preview,
-                        ),
-                        None => Outcome::Failed {
-                            reason: vw.no_worker.clone(),
-                        },
+                let o = self.view_outcome(&hex, |vw, open, id| match (&vw.worker, open()) {
+                    (Some(w), Ok(file)) => {
+                        vw.cache
+                            .job_or_run(w, file, id, &media, &flynnos_preview::Job::Preview)
                     }
+                    (None, _) => Outcome::Failed {
+                        reason: vw.no_worker.clone(),
+                    },
+                    (_, Err(e)) => Outcome::Failed {
+                        reason: format!("blob unreadable: {e}"),
+                    },
                 });
                 let r = outcome_json(&o);
                 f["pages"] = r["pages"].clone();
@@ -228,7 +248,7 @@ where
                 f["page"] = json!(page_uri(&hex, 1, 1024));
             }
             (Ask::Info | Ask::Text, Format::Text | Format::Markdown | Format::Html) => {
-                let o = self.view_outcome(&hex, |vw, file, id| vw.text(file, id, &media, format));
+                let o = self.view_outcome(&hex, |vw, open, id| vw.text(open, id, &media, format));
                 let r = outcome_json(&o);
                 put_text(&mut f, &r, budget);
                 if format.editable() {
@@ -245,7 +265,7 @@ where
                 }
             }
             (Ask::Text, Format::Pdf) => {
-                let o = self.view_outcome(&hex, |vw, file, id| vw.text(file, id, &media, format));
+                let o = self.view_outcome(&hex, |vw, open, id| vw.text(open, id, &media, format));
                 let mut r = outcome_json(&o);
                 // page by page, cut to the budget
                 if let Some(list) = r["texts"].as_array_mut() {
@@ -265,7 +285,7 @@ where
                 f["view"] = r;
             }
             (Ask::Page(n), Format::Pdf | Format::Image) => {
-                let o = self.view_outcome(&hex, |vw, file, id| vw.page(file, id, &media, n, 64));
+                let o = self.view_outcome(&hex, |vw, open, id| vw.page(open, id, &media, n, 64));
                 let mut r = outcome_json(&o);
                 for k in ["width", "height"] {
                     if let Some(m) = r.as_object_mut() {
@@ -297,10 +317,7 @@ where
         }
         let (hex, n, width) = parse_page_uri(uri).ok_or(ReadErr::NotFound)?;
         let (_, media, _) = self.view_record(&hex).ok_or(ReadErr::NotFound)?;
-        let _slot = crate::blobs::ReadSlot::acquire(crate::blobs::READ_WAIT).ok_or_else(|| {
-            ReadErr::Unavailable("too many files are being read right now; try again".into())
-        })?;
-        let o = self.view_outcome(&hex, |vw, file, id| vw.page(file, id, &media, n, width));
+        let o = self.view_outcome(&hex, |vw, open, id| vw.page(open, id, &media, n, width));
         match (&o, o.thumbnail_png()) {
             (Outcome::Done { result, .. }, Some(png)) if result["kind"] == "page" => {
                 Ok(("image/png".into(), png))

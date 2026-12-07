@@ -4,6 +4,15 @@
 //! `http(s)`/`mailto` link target and an image's `alt` are dropped; nothing
 //! is ever fetched. Headings, paragraphs, lists, `pre`, emphasis, code and
 //! table cells become their Markdown forms. Input and output are capped.
+//!
+//! **The output is inert Markdown.** Every character of the file's text (and
+//! of an image's `alt`) that Markdown or HTML would read as markup is
+//! escaped: `\ ` * _ [ ] ( ) ! #` and `|` get a backslash, `&`, `<` and `>`
+//! become `&amp;`, `&lt;` and `&gt;`, a line that starts like a list item
+//! (`-`, `+`, `1.`) is escaped, and a `pre` block's fence is longer than any
+//! run of backticks inside it. So no Markdown renderer (PORTAL's, a web
+//! view's, Claude's) can find a link, an image, raw HTML or a fence that the
+//! converter did not make itself. Inline `code` is shown as plain text.
 
 use serde_json::{Value, json};
 use std::fs::File;
@@ -34,10 +43,54 @@ pub fn to_markdown(blob: File) -> Value {
     json!({"kind": "text", "format": "markdown", "text": text, "truncated": truncated})
 }
 
+/// Escape text for Markdown (see the module docs). `line_start`: the text
+/// begins a line, so a list-like start is escaped too.
+pub fn escape(t: &str, line_start: bool) -> String {
+    let mut out = String::with_capacity(t.len() + 8);
+    for c in t.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '!' | '#' | '|' | '~' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    if line_start {
+        let b = out.as_bytes();
+        let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+        if matches!(b.first(), Some(b'-' | b'+' | b'=')) {
+            out.insert(0, '\\');
+        } else if digits > 0 && matches!(b.get(digits), Some(b'.' | b')')) {
+            out.insert(digits, '\\');
+        }
+    }
+    out
+}
+
+/// The longest run of backticks in `s`.
+fn longest_backticks(s: &str) -> usize {
+    let (mut best, mut run) = (0, 0);
+    for c in s.chars() {
+        if c == '`' {
+            run += 1;
+            best = best.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    best
+}
+
 struct Out {
     s: String,
     /// Inside `pre`: whitespace is kept.
     pre: u32,
+    /// Where the open `pre` block's content starts in `s`.
+    pre_at: Option<usize>,
     /// The pending space between words.
     space: bool,
     truncated: bool,
@@ -52,9 +105,19 @@ impl Out {
         self.s.push_str(t);
     }
 
+    fn at_line_start(&self) -> bool {
+        self.s.is_empty() || self.s.ends_with('\n')
+    }
+
     fn text(&mut self, t: &str) {
         if self.pre > 0 {
-            self.push(t);
+            // a code block: kept as it is (its fence is made long enough
+            // when it closes), only control characters dropped
+            let clean: String = t
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .collect();
+            self.push(&clean);
             return;
         }
         for (i, w) in t.split_ascii_whitespace().enumerate() {
@@ -63,7 +126,8 @@ impl Out {
                 self.push(" ");
             }
             self.space = false;
-            self.push(w);
+            let start = self.at_line_start();
+            self.push(&escape(w, start));
         }
         if t.ends_with(|c: char| c.is_ascii_whitespace()) {
             self.space = true;
@@ -77,6 +141,29 @@ impl Out {
         }
         self.space = false;
         self.push(t);
+    }
+
+    /// Close an open `pre` block with fences longer than any backtick run
+    /// in it.
+    fn close_pre(&mut self) {
+        let Some(at) = self.pre_at.take() else {
+            return;
+        };
+        let body = self.s.split_off(at.min(self.s.len()));
+        let fence = "`".repeat(longest_backticks(&body).max(2) + 1);
+        let body = body.trim_matches('\n');
+        self.s.push_str(&format!("{fence}\n{body}\n{fence}"));
+        if self.s.len() > MAX_MARKDOWN {
+            // the cap cut it: still a closed block
+            let mut cut = MAX_MARKDOWN.saturating_sub(fence.len() + 1);
+            while !self.s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            self.s.truncate(cut);
+            self.s.push('\n');
+            self.s.push_str(&fence);
+            self.truncated = true;
+        }
     }
 
     /// End the current block: at most one blank line.
@@ -116,7 +203,10 @@ fn parse_tag(t: &str) -> Option<Tag> {
         None => (false, t),
     };
     let t = t.strip_suffix('/').unwrap_or(t);
-    let end = t.find(|c: char| c.is_ascii_whitespace()).unwrap_or(t.len());
+    // `<script/x>` is a script tag, as browsers read it
+    let end = t
+        .find(|c: char| c.is_ascii_whitespace() || c == '/')
+        .unwrap_or(t.len());
     let name = t[..end].to_ascii_lowercase();
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
@@ -236,6 +326,7 @@ pub fn convert(src: &str) -> (String, bool) {
     let mut o = Out {
         s: String::new(),
         pre: 0,
+        pre_at: None,
         space: false,
         truncated: false,
     };
@@ -332,18 +423,19 @@ pub fn convert(src: &str) -> (String, bool) {
                 }
             }
             ("pre", false) => {
-                o.block();
-                o.push("```\n");
+                if o.pre == 0 {
+                    o.block();
+                    o.pre_at = Some(o.s.len());
+                }
                 o.pre += 1;
             }
             ("pre", true) => {
+                if o.pre == 1 {
+                    o.close_pre();
+                    o.block();
+                }
                 o.pre = o.pre.saturating_sub(1);
-                o.line();
-                o.push("```");
-                o.block();
             }
-            ("code" | "kbd" | "samp", false) if o.pre == 0 => o.open("`"),
-            ("code" | "kbd" | "samp", true) if o.pre == 0 => o.push("`"),
             ("strong" | "b", false) => o.open("**"),
             ("strong" | "b", true) => o.push("**"),
             ("em" | "i", false) => o.open("*"),
@@ -360,6 +452,7 @@ pub fn convert(src: &str) -> (String, bool) {
                 }
             }
             ("img", _) => {
+                // made here, so its own brackets are escaped too: never an image
                 let alt = attr(&tag, "alt").unwrap_or("").trim();
                 o.text(&format!(
                     " [image{}{}] ",
@@ -369,6 +462,9 @@ pub fn convert(src: &str) -> (String, bool) {
             }
             _ => {}
         }
+    }
+    if o.pre > 0 {
+        o.close_pre();
     }
     let mut s = o.s.trim().to_string();
     // no more than one blank line anywhere
@@ -397,11 +493,59 @@ mod tests {
         assert!(md.starts_with("# Pump **manual**"), "{md}");
         assert!(!md.contains("alert") && !md.contains("body{}") && !md.contains("evil"));
         assert!(!md.contains("onclick") && !md.contains("javascript") && !md.contains("note"));
-        assert!(md.contains("Turn the *valve* & wait 5 min."), "{md}");
+        assert!(md.contains("Turn the *valve* &amp; wait 5 min."), "{md}");
         assert!(md.contains("- one\n- two bad"), "{md}");
         assert!(md.contains("[the site](https://example.org/x)"), "{md}");
         assert!(md.contains("```\na  b\n  c\n```"), "{md}");
-        assert!(md.contains("[image: wiring]"), "{md}");
+        assert!(md.contains("\\[image: wiring\\]"), "{md}");
+    }
+
+    /// Each way text could become markup in the Markdown made from it.
+    #[test]
+    fn nothing_in_the_text_becomes_markup() {
+        let cases = [
+            // a remote image written as text, or hidden in alt
+            ("<p>![x](https://evil/t.png)</p>", "!["),
+            ("<img alt=\"![x](https://evil/t.png)\">", "!["),
+            // a link to javascript: written as text
+            ("<p>[click](javascript:alert(1))</p>", "]("),
+            // raw HTML written as text, entity-encoded, or double-encoded
+            ("<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>", "<script"),
+            ("<p>&amp;lt;img src=x&amp;gt;</p>", "&lt;img"),
+            // a tag browsers read as script, written oddly
+            ("<script/x>alert(1)</script>after", "alert"),
+            // list items, headings and quotes written as text
+            ("<p>- not a list</p>", "\n- not"),
+            ("<p>1. not a list</p>", "\n1. not"),
+            ("<p># not a heading</p>", "\n# not"),
+            ("<p>&gt; not a quote</p>", "\n> not"),
+            // emphasis and code written as text
+            ("<p>*a* _b_ `c`</p>", "*a*"),
+        ];
+        for (html, bad) in cases {
+            let (md, _) = convert(html);
+            let md = format!("\n{md}");
+            assert!(!md.contains(bad), "{html} -> {md}");
+        }
+        // a pre block cannot be closed early by its own backticks
+        let (md, _) = convert("<pre>a\n```\n[x](https://evil)\n</pre><p>after</p>");
+        assert!(md.starts_with("````\n"), "{md}");
+        assert!(md.contains("\n````\n\nafter"), "{md}");
+        // and an unclosed pre is closed at the end
+        let (md, _) = convert("<pre>x ``` y");
+        assert!(md.starts_with("````\n") && md.ends_with("\n````"), "{md}");
+    }
+
+    /// Bump [`crate::VIEW_DERIVER_VERSION`] whenever what the converter
+    /// makes changes (cached Markdown made by the old rules is then never
+    /// served), and update the pinned output here with it.
+    #[test]
+    fn the_output_is_pinned_to_the_view_deriver_version() {
+        let (md, _) = convert("<h2>A*b</h2><p>1. x &amp; <b>y</b> [z]</p><pre>`q`</pre>");
+        assert_eq!(
+            (crate::VIEW_DERIVER_VERSION, md.as_str()),
+            (2, "## A\\*b\n\n1\\. x &amp; **y** \\[z\\]\n\n```\n`q`\n```")
+        );
     }
 
     #[test]
