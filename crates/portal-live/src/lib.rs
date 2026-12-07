@@ -25,6 +25,7 @@ pub mod fake_tickets;
 pub mod fixtures;
 pub mod gem;
 pub mod gem_backend;
+pub mod local_files;
 pub mod logs;
 pub mod roadmap_backend;
 pub mod state;

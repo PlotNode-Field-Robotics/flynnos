@@ -861,20 +861,19 @@ fn ticket_of(item: &Value, hist: &Value) -> Ticket {
             }
         }
     }
+    // the view names the link type and the other end itself; the label is
+    // the link's own note. Attachments are listed in their own section.
     let mut links: Vec<LinkVm> = item["links"]
         .as_array()
         .map(|a| {
             a.iter()
+                .filter(|l| l["type"] != "attachment")
                 .map(|l| LinkVm {
                     id: l["lk"].as_str().unwrap_or("").to_string(),
                     ty: l["type"].as_str().unwrap_or("link").to_string(),
                     inward: false,
                     other: l["to"].as_str().unwrap_or("").to_string(),
-                    label: format!(
-                        "{} {}",
-                        l["says"].as_str().unwrap_or(""),
-                        l["to"].as_str().unwrap_or("")
-                    ),
+                    label: l["note"].as_str().unwrap_or("").to_string(),
                 })
                 .collect()
         })
@@ -884,16 +883,13 @@ fn ticket_of(item: &Value, hist: &Value) -> Ticket {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|l| l["type"] != "attachment")
             .map(|l| LinkVm {
                 id: l["lk"].as_str().unwrap_or("").to_string(),
                 ty: l["type"].as_str().unwrap_or("link").to_string(),
                 inward: true,
                 other: l["from"].as_str().unwrap_or("").to_string(),
-                label: format!(
-                    "{} {}",
-                    l["says"].as_str().unwrap_or(""),
-                    l["from"].as_str().unwrap_or("")
-                ),
+                label: l["note"].as_str().unwrap_or("").to_string(),
             }),
     );
     // the server's full get carries the count and the last comment
@@ -1440,6 +1436,49 @@ impl TicketsBackend for McpTickets {
         }
         let b = self.call("release", args)?;
         Ok(receipt_of(&b, "released", false))
+    }
+
+    fn complete_path(&mut self, partial: &str) -> Vec<String> {
+        crate::local_files::complete(partial)
+    }
+
+    fn attach_file(&mut self, id: &str, path: &str, key: &str, confirmed: bool) -> Res<String> {
+        let (name, bytes) = crate::local_files::read_for_upload(path)
+            .map_err(|m| BackendError::new("invalid_argument", m))?;
+        let up = self.call(
+            "upload",
+            json!({"files": [{"base64": b64_encode(&bytes), "filename": name}],
+                "idempotency_key": format!("{key}-up")}),
+        )?;
+        let blob = up["data"]["blobs"][0]["blob"]
+            .as_str()
+            .ok_or_else(|| BackendError::new("unavailable", "the upload returned no blob"))?
+            .to_owned();
+        let plan = self.call(
+            "plan",
+            json!({"ops": [{"op": "attach", "id": id, "blob": blob, "filename": name}]}),
+        )?;
+        let Some(plan_id) = plan["plan_id"].as_str().map(str::to_owned) else {
+            return Err(BackendError::new("unexpected", "the server made no plan"));
+        };
+        // warnings are shown, and applied only once Flynn confirms
+        let warnings: Vec<String> = plan["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w["message"].as_str().map(str::to_owned))
+            .collect();
+        if !warnings.is_empty() && !confirmed {
+            return Err(BackendError::new("confirm", warnings.join("; ")));
+        }
+        let r = self.call("apply", json!({"plan_id": plan_id, "idempotency_key": key}))?;
+        if r["mws"]["replayed"] != true && r["mws"]["applied_count"].as_u64().unwrap_or(0) == 0 {
+            return Err(BackendError::new(
+                "unavailable",
+                "the server attached nothing",
+            ));
+        }
+        Ok(name)
     }
 
     fn mark_seen(&mut self, items: Option<&[(String, u32)]>, key: &str) -> Res<usize> {

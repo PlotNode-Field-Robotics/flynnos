@@ -401,6 +401,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("ui-action", "roadmap.up", include_str!("../../../docs/gem/ui-action/roadmap.up.md")),
     ("ui-action", "tickets.answer", include_str!("../../../docs/gem/ui-action/tickets.answer.md")),
     ("ui-action", "tickets.attach", include_str!("../../../docs/gem/ui-action/tickets.attach.md")),
+    ("ui-action", "tickets.attach.go", include_str!("../../../docs/gem/ui-action/tickets.attach.go.md")),
     ("ui-action", "tickets.attachment.open", include_str!("../../../docs/gem/ui-action/tickets.attachment.open.md")),
     ("ui-action", "tickets.bottom", include_str!("../../../docs/gem/ui-action/tickets.bottom.md")),
     ("ui-action", "tickets.capture", include_str!("../../../docs/gem/ui-action/tickets.capture.md")),

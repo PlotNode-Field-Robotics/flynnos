@@ -289,6 +289,15 @@ impl TicketsBackend for Sanitised {
         ticket(&mut t);
         Ok(t)
     }
+    fn complete_path(&mut self, partial: &str) -> Vec<String> {
+        lines(&self.inner.complete_path(partial))
+    }
+    fn attach_file(&mut self, id: &str, path: &str, key: &str, confirmed: bool) -> Result<String> {
+        self.inner
+            .attach_file(id, path, key, confirmed)
+            .map(|n| clean_line(&n))
+            .map_err(error)
+    }
     fn categories(&mut self) -> Result<Vec<String>> {
         Ok(lines(&self.inner.categories().map_err(error)?))
     }
