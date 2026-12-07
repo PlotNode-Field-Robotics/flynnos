@@ -8,6 +8,7 @@
 //! background; after that every read, search and scroll is local, so the
 //! viewer keeps working with the link down.
 
+pub mod groups;
 mod render;
 mod search;
 
@@ -27,6 +28,7 @@ pub const OV_VIEWER: &str = "gem.viewer";
 
 /// Kinds in the order the list shows them; others follow alphabetically.
 const KIND_ORDER: &[&str] = &[
+    "screens",
     "ui-lens",
     "ui-screen",
     "ui-action",
@@ -526,6 +528,25 @@ impl GemLens {
             Some(LinkTarget::External(url)) => {
                 LensOutcome::Message(format!("outside FlynnOS, not opened: {}", clean_text(&url)))
             }
+            Some(LinkTarget::Anchor(a)) => self.jump_to(&a),
+        }
+    }
+
+    /// Scrolls the page to the heading with this anchor.
+    fn jump_to(&mut self, anchor: &str) -> LensOutcome {
+        self.ensure_render();
+        let line = self
+            .cache
+            .borrow()
+            .as_ref()
+            .and_then(|(_, _, r)| r.anchors.iter().find(|(a, _)| a == anchor).map(|(_, l)| *l));
+        match line {
+            Some(l) => {
+                self.list_focus = false;
+                self.scroll = l.min(self.max_scroll());
+                LensOutcome::None
+            }
+            None => LensOutcome::Message("this page has no such part".into()),
         }
     }
 
@@ -769,6 +790,14 @@ impl Lens for GemLens {
             viewer("gem.retry", "Try loading the pages again").key("r"),
             viewer("gem.close", "Close the viewer").key("q"),
         ];
+        let jumps = groups::GROUPS.iter().map(|g| {
+            viewer(
+                &format!("gem.group.{}", g.id),
+                &format!("Jump to {} on the page", g.label),
+            )
+            .key(&g.letter.to_string())
+        });
+        let acts: Vec<Action> = acts.into_iter().chain(jumps).collect();
         for mut a in acts {
             if matches!(a.scope, Scope::Overlay(_)) {
                 // the viewer's keys win over the main view's while it is open
@@ -984,6 +1013,13 @@ impl Lens for GemLens {
             "gem.back" => return self.back(),
             "gem.retry" => self.start_load(),
             "gem.close" => return LensOutcome::CloseOverlay,
+            a if a.starts_with("gem.group.") => {
+                let heading =
+                    groups::group(&a["gem.group.".len()..]).map(|g| groups::anchor(g.label));
+                if let Some(h) = heading {
+                    return self.jump_to(&h);
+                }
+            }
             _ => {}
         }
         LensOutcome::None

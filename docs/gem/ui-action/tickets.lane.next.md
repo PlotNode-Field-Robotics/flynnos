@@ -2,6 +2,7 @@
 id: tickets.lane.next
 kind: ui-action
 summary: Focus the lane to the right (action tickets.lane.next)
+group: move
 spec_hash: 17e1566f2af6ba9a
 ---
 

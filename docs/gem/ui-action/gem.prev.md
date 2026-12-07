@@ -2,6 +2,7 @@
 id: gem.prev
 kind: ui-action
 summary: Previous page in the list (action gem.prev)
+group: move
 spec_hash: 17c15243b1d05525
 ---
 

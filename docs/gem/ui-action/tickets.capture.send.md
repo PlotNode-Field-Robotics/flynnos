@@ -2,6 +2,7 @@
 id: tickets.capture.send
 kind: ui-action
 summary: Capture the idea(s) (action tickets.capture.send)
+group: create
 spec_hash: 59a7be08fc355888
 ---
 

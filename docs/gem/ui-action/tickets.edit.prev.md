@@ -2,6 +2,7 @@
 id: tickets.edit.prev
 kind: ui-action
 summary: Previous choice (action tickets.edit.prev)
+group: move
 spec_hash: e690f16c83cfe844
 ---
 

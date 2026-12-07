@@ -2,6 +2,7 @@
 id: gem.half.up
 kind: ui-action
 summary: Scroll half a page up (action gem.half.up)
+group: move
 spec_hash: 6450aacb8581ac30
 ---
 

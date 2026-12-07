@@ -2,6 +2,7 @@
 id: gem.back
 kind: ui-action
 summary: Back to the page you came from (action gem.back)
+group: open
 spec_hash: 4668ab1499598e95
 ---
 

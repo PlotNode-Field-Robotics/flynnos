@@ -2,6 +2,7 @@
 id: gem.search.clear
 kind: ui-action
 summary: Clear the search (action gem.search.clear)
+group: filter
 spec_hash: e8133c8c72a69a63
 ---
 

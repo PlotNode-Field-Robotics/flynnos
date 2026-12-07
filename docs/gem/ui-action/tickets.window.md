@@ -2,6 +2,7 @@
 id: tickets.window
 kind: ui-action
 summary: Done lane window: today, 7 days, 30 days (action tickets.window)
+group: filter
 spec_hash: 28b5a9c774ff43f8
 ---
 

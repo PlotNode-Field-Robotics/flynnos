@@ -2,6 +2,7 @@
 id: gem.top
 kind: ui-action
 summary: Top of the page or list (action gem.top)
+group: move
 spec_hash: 58ce054e26973390
 ---
 

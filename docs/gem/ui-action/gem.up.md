@@ -2,6 +2,7 @@
 id: gem.up
 kind: ui-action
 summary: Previous page, or scroll up (action gem.up)
+group: move
 spec_hash: aa8c8702cbb98cd5
 ---
 

@@ -8,6 +8,7 @@ description = "Repo chores, run as `cargo xtask <task>`. `gem-files` regenerates
 license.workspace = true
 
 [dependencies]
+gem-check = { path = "../gem-check" }
 
 [[bin]]
 name = "xtask"

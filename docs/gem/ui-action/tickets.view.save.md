@@ -2,6 +2,7 @@
 id: tickets.view.save
 kind: ui-action
 summary: Save the filter as a view (action tickets.view.save)
+group: filter
 spec_hash: 1e72b83d28fcf9aa
 ---
 

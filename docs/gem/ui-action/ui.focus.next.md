@@ -2,6 +2,7 @@
 id: ui.focus.next
 kind: ui-action
 summary: Focus the next pane (action ui.focus.next)
+group: move
 spec_hash: 64d6b7e1d969c380
 ---
 

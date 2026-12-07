@@ -2,6 +2,7 @@
 id: tickets.release
 kind: ui-action
 summary: Release Claude's claim (owner) (action tickets.release)
+group: change
 spec_hash: 043034addcca4470
 ---
 

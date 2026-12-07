@@ -2,6 +2,7 @@
 id: tickets.question.send
 kind: ui-action
 summary: Send the answer (owner only) (action tickets.question.send)
+group: questions
 spec_hash: 3b31c8b1b1a3d7c8
 ---
 

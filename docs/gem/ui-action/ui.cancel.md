@@ -2,6 +2,7 @@
 id: ui.cancel
 kind: ui-action
 summary: Close the pop-up, or leave zoom (action ui.cancel)
+group: finish
 spec_hash: 614539bd3e7ee9ff
 ---
 

@@ -2,6 +2,7 @@
 id: tickets.edit.save
 kind: ui-action
 summary: Save the field (action tickets.edit.save)
+group: change
 spec_hash: 164c68d834b8e2b8
 ---
 

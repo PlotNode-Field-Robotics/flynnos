@@ -2,6 +2,7 @@
 id: ui.gem
 kind: ui-action
 summary: GEM page for what is focused (action ui.gem)
+group: open
 spec_hash: a42a931c5ace253f
 ---
 

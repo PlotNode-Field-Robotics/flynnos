@@ -2,6 +2,7 @@
 id: ui.focus.right
 kind: ui-action
 summary: Focus the pane to the right (action ui.focus.right)
+group: move
 spec_hash: a9ee2381207f2bd5
 ---
 
