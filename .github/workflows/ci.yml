@@ -79,14 +79,6 @@ jobs:
           echo "FLYNNOS_PDFIUM_LIB=$d/lib/libpdfium.so" >> "$GITHUB_ENV"
           echo "FLYNNOS_REQUIRE_PDFIUM=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
-      # TEMPORARY (removed before merge): which calls the PDF path tries
-      # under the seccomp allow list.
-      - name: Trace refused calls on the PDF path (temporary)
-        if: always() && runner.os == 'Linux'
-        run: |
-          sudo apt-get install -y -qq strace >/dev/null
-          strace -f -qq -Z -e signal=none -o "$RUNNER_TEMP/tr.txt" cargo test -q --locked -p flynnos-preview --test worker pdf -- --test-threads=1 || true
-          grep -E 'EPERM|ENOSYS' "$RUNNER_TEMP/tr.txt" | sed -E 's/^[0-9]+ +//; s/\(.*= -1/(...) = -1/' | sort | uniq -c | sort -rn | head -60
 
       # GEM CHECK, pull requests only: the things this PR adds or changes need
       # a written GEM page with a current spec_hash (docs/gem/README.md). It

@@ -54,7 +54,9 @@ pub fn preview(b: &Bound, blob: File) -> Value {
     }
     match pages.first() {
         Ok(p) => {
+            // scaled so the longer side is THUMB_MAX (small pages grow)
             let cfg = PdfRenderConfig::new()
+                .set_target_width(THUMB_MAX)
                 .set_maximum_width(THUMB_MAX)
                 .set_maximum_height(THUMB_MAX);
             match p.render_with_config(&cfg) {

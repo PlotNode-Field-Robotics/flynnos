@@ -452,7 +452,9 @@ fn pdf_is_deferred_without_pdfium_and_previewed_with_it() {
     assert!(r["text"].as_str().unwrap().contains("Hello FlynnOS"), "{r}");
     let png = o.thumbnail_png().expect("first-page thumbnail");
     assert!(png.starts_with(b"\x89PNG"));
-    assert_eq!(r["width"], 256);
+    // a 200 x 100 pt page: the longer side is scaled to 256
+    assert_eq!(r["width"], 256, "{r}");
+    assert_eq!(r["height"], 128, "{r}");
     // a damaged PDF is refused, in the jail, without a crash
     let (o, _) = run("bad.pdf", b"%PDF-1.4\n garbage", "application/pdf");
     assert_eq!(result(&o)["kind"], "pdf_refused");
