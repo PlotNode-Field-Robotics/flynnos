@@ -12,6 +12,10 @@ pub struct Opts {
     pub data: Option<String>,
     pub http: Option<SocketAddr>,
     pub agent: Option<String>,
+    /// `--human flynn`: this connection is the owner as a person, writing
+    /// through a trusted app. Writes are stamped `flynn` with role `human`
+    /// (never the owner). Set only here, from the forced command.
+    pub human: bool,
     pub session: String,
     /// Whether the session came from `--session` or `FLYNNOS_SESSION`
     /// (otherwise a stdio client of the shared service makes its own).
@@ -38,9 +42,10 @@ pub enum Parsed {
 }
 
 /// One-line usage, printed for `--help`.
-pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS]";
+pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS]";
 
 pub use crate::gem::FLAGS;
+pub use flynnos_auth::client::HUMAN_NAME;
 
 /// The environment values that seed the options (`FLYNNOS_AGENT`,
 /// `FLYNNOS_SESSION`, `FLYNNOS_READ_ONLY`, `FLYNNOS_TIME_ZONE`).
@@ -75,6 +80,7 @@ where
         data: None,
         http: None,
         agent: env.agent,
+        human: false,
         session_set: env.session.is_some(),
         session: env.session.unwrap_or_else(|| "stdio".into()),
         read_only: false,
@@ -91,6 +97,7 @@ where
     if let Some(v) = env.time_zone.filter(|v| !v.is_empty()) {
         o.time_zone = parse_zone("FLYNNOS_TIME_ZONE", &v)?;
     }
+    let mut agent_flag = false;
     let mut a = args.into_iter();
     while let Some(f) = a.next() {
         let mut val = |n: &str| a.next().ok_or_else(|| format!("{n} needs a value"));
@@ -103,7 +110,24 @@ where
                         .map_err(|_| "--http needs an address like 127.0.0.1:8787".to_string())?,
                 )
             }
-            "--agent" => o.agent = Some(val("--agent")?),
+            "--agent" => {
+                if o.human {
+                    return Err("--agent cannot be used with --human".into());
+                }
+                agent_flag = true;
+                o.agent = Some(val("--agent")?);
+            }
+            "--human" => {
+                let n = val("--human")?;
+                if !flynnos_auth::client::is_human_name(&n) || n != HUMAN_NAME {
+                    return Err(format!("--human must be {HUMAN_NAME}, got {n:?}"));
+                }
+                if agent_flag {
+                    return Err("--human cannot be used with --agent".into());
+                }
+                o.human = true;
+                o.agent = Some(n);
+            }
             "--session" => {
                 o.session = val("--session")?;
                 o.session_set = true;
@@ -128,6 +152,11 @@ where
     if o.hub && (o.data.is_none() || o.http.is_some()) {
         return Err("--hub needs --data and cannot be used with --http".into());
     }
+    if o.human && (o.http.is_some() || o.hub) {
+        return Err(
+            "--human is for a stdio connection; it cannot be used with --http or --hub".into(),
+        );
+    }
     Ok(Parsed::Run(Box::new(o)))
 }
 
@@ -142,7 +171,9 @@ pub fn ok_name(s: &str) -> bool {
 /// An agent name a local client may use: [`ok_name`] and not the reserved
 /// `remote-` prefix, which only remote grants write as.
 pub fn ok_local_agent(s: &str) -> bool {
-    ok_name(s) && !flynnos_auth::client::is_remote_name(s)
+    ok_name(s)
+        && !flynnos_auth::client::is_remote_name(s)
+        && !flynnos_auth::client::is_human_name(s)
 }
 
 /// Equal bytes, in time that does not depend on where they first differ.
@@ -270,6 +301,47 @@ mod tests {
         // the scheme matters: the bare token is not enough
         assert!(!bearer_ok(Some("tok"), "tok"));
         assert!(!bearer_ok(Some("bearer tok"), "tok"));
+    }
+
+    #[test]
+    fn the_human_name_is_reserved_and_only_the_flag_sets_it() {
+        assert!(!ok_local_agent("flynn") && !ok_local_agent("Flynn"));
+        assert!(ok_local_agent("flynnbot"));
+        let p = |a: &[&str], env: EnvSeed| parse_args(a.iter().map(|s| s.to_string()), env);
+        let Ok(Parsed::Run(o)) = p(
+            &["--human", "flynn", "--session", "mac-app"],
+            EnvSeed::default(),
+        ) else {
+            panic!("--human flynn should parse");
+        };
+        assert!(o.human && o.agent.as_deref() == Some("flynn"));
+        // an environment agent does not make a human, and --human wins over it
+        let env = EnvSeed {
+            agent: Some("flynn".into()),
+            ..EnvSeed::default()
+        };
+        let Ok(Parsed::Run(o)) = p(&[], env) else {
+            panic!()
+        };
+        assert!(!o.human, "FLYNNOS_AGENT=flynn must not make a human");
+        assert!(p(&["--human", "bob"], EnvSeed::default()).is_err());
+        assert!(p(&["--human"], EnvSeed::default()).is_err());
+        assert!(p(&["--agent", "a", "--human", "flynn"], EnvSeed::default()).is_err());
+        assert!(p(&["--human", "flynn", "--agent", "a"], EnvSeed::default()).is_err());
+        assert!(
+            p(
+                &["--human", "flynn", "--http", "127.0.0.1:1"],
+                EnvSeed::default()
+            )
+            .is_err()
+        );
+        assert!(
+            p(
+                &["--human", "flynn", "--hub", "--data", "x"],
+                EnvSeed::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]

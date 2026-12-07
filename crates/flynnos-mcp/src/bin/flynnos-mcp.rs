@@ -145,6 +145,7 @@ where
         tron,
         Config {
             read_only: o.read_only,
+            human: o.human,
             default_actor,
             time_zone: o.time_zone.clone(),
         },
@@ -226,6 +227,7 @@ where
 async fn main() {
     let o = opts();
     if let Some(a) = &o.agent
+        && !o.human
         && !cli::ok_local_agent(a)
     {
         die("--agent must be 1-48 characters of letters, digits, . _ -");
@@ -295,6 +297,7 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
         ledger,
         hello: Hello {
             agent: o.agent.clone(),
+            human: o.human,
             session,
             read_only: o.read_only,
             time_zone: o.time_zone.clone(),
@@ -394,6 +397,7 @@ async fn run_hub(o: &Opts) -> ! {
     // The hub has no identity of its own: each client brings its own.
     let mut ho = o.clone();
     ho.agent = None;
+    ho.human = false;
     let booted = tokio::task::spawn_blocking(move || {
         let fs = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse)
             .map_err(|e| format!("ledger does not open: {e}"))?;

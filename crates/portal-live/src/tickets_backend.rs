@@ -3,13 +3,15 @@
 //! `comment`, `release` and the inline `mark_seen` apply, on a link of its
 //! own (a second ssh connection, so the polling worker is never held up).
 //!
-//! Who writes. Over MCP every write is stamped with the connection's agent
-//! name (`portal`, fixed by the forced command of the ssh key) and the role
-//! `agent`: the server has no way to attribute an MCP write to the human
-//! owner (TRON gives the owner role only after an owner proof, which never
-//! travels over MCP, F-015). So [`TicketsBackend::is_owner`] is false and the
-//! view disables the owner-only actions (answering a question, releasing a
-//! claim without its token); everything else writes, as `portal`.
+//! Who writes. PORTAL is Flynn at the Mac, so its key's forced command says
+//! `--human flynn` (F-032): every write is stamped `flynn` with the role
+//! `human`, shown as "Flynn (via Mac app)" ([`display_agent`]). That role is
+//! never the owner (TRON gives the owner role only after an owner proof, which
+//! never travels over MCP, F-015). So [`TicketsBackend::is_owner`] is false
+//! and the view disables the owner-only actions (answering a question,
+//! closing an unanswered one, releasing someone else's claim); everything
+//! else writes with no Touch ID. A key that still says `--agent portal`
+//! writes as that agent, as before.
 //!
 //! Read-only. When the key's forced command says `--read-only true` the
 //! server refuses every write with `read_only`. That is remembered in a flag
@@ -221,7 +223,7 @@ fn refusal(body: &Value) -> BackendError {
         .map(|cs| {
             cs.iter()
                 .flat_map(|c| {
-                    let by = c["changed_by"]["agent"].as_str().unwrap_or("").to_string();
+                    let by = display_agent(c["changed_by"]["agent"].as_str().unwrap_or(""));
                     let at = hhmm(c["changed_by"]["t_local"].as_str());
                     let cur = c["current_state"]["fields"].clone();
                     c["changed"]
@@ -313,10 +315,32 @@ fn updated_of(v: &Value) -> String {
     }
 }
 
+/// How a ledger agent name is shown: the owner's own writes through this app
+/// are stamped `flynn` and read "Flynn (via Mac app)"; every other name stays
+/// as the ledger has it. Display only: claims are released by id.
+pub fn display_agent(agent: &str) -> String {
+    if agent == "flynn" {
+        data::HUMAN_LABEL.to_string()
+    } else {
+        agent.to_string()
+    }
+}
+
+/// The same for an entry that carries its role (history, changes): the label
+/// only where the role is `human`, so an agent that was somehow called `flynn`
+/// is never shown as Flynn.
+fn display_by_role(agent: &str, role: &str) -> String {
+    if role == "human" {
+        display_agent(agent)
+    } else {
+        agent.to_string()
+    }
+}
+
 /// The holder of a live claim, from `claim` (null or an object).
 fn holder_of(v: &Value) -> Option<Holder> {
     // `claim` is null or `{id, holder, session, expires_in_s, generation, note}`
-    let agent = v["holder"].as_str()?.to_string();
+    let agent = display_agent(v["holder"].as_str()?);
     Some(Holder {
         claim: v["id"].as_str().unwrap_or("").to_string(),
         agent,
@@ -681,7 +705,7 @@ fn plan_of(p: &Value) -> Plan {
             .as_str()
             .or(r["ends_claim"].as_str())
         {
-            ends = Some(a.to_string());
+            ends = Some(display_agent(a));
         }
         if r["op"] == "close"
             && let (Some(a), Some(b)) = (r["status"]["from"].as_str(), r["status"]["to"].as_str())
@@ -801,7 +825,7 @@ fn ticket_of(item: &Value, hist: &Value) -> Ticket {
     let comments = if last.is_object() {
         vec![Comment {
             no: u32::try_from(last["no"].as_u64().unwrap_or(u64::from(count))).unwrap_or(count),
-            by: last["by"].as_str().unwrap_or("").to_string(),
+            by: display_agent(last["by"].as_str().unwrap_or("")),
             at: hhmm(last["t_local"].as_str()),
             body: last["body"].as_str().unwrap_or("").to_string(),
         }]
@@ -831,7 +855,10 @@ fn ticket_of(item: &Value, hist: &Value) -> Ticket {
                     Change {
                         version,
                         receipt: c["receipt"].as_str().unwrap_or("").to_string(),
-                        agent: c["by"].as_str().unwrap_or("").to_string(),
+                        agent: display_by_role(
+                            c["by"].as_str().unwrap_or(""),
+                            c["role"].as_str().unwrap_or("agent"),
+                        ),
                         role: c["role"].as_str().unwrap_or("agent").to_string(),
                         op: c["op"].as_str().unwrap_or("").to_string(),
                         fields: strs(&c["changed"])
@@ -863,8 +890,8 @@ fn ticket_of(item: &Value, hist: &Value) -> Ticket {
         attachments: Vec::new(),
         comments,
         created: hhmm(item["created"]["t_local"].as_str()),
-        created_by: item["created"]["agent"].as_str().unwrap_or("").to_string(),
-        updated_by: item["updated"]["agent"].as_str().unwrap_or("").to_string(),
+        created_by: display_agent(item["created"]["agent"].as_str().unwrap_or("")),
+        updated_by: display_agent(item["updated"]["agent"].as_str().unwrap_or("")),
         history_len: u32::try_from(hist["items"][0]["total"].as_u64().unwrap_or(0)).unwrap_or(0),
         seen: ver(&item["seen"]),
         changes,

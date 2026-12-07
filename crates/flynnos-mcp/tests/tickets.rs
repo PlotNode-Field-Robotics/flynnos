@@ -28,6 +28,7 @@ fn core() -> Core<MemStore> {
         Arc::new(tron),
         Config {
             read_only: false,
+            human: false,
             default_actor: None,
             time_zone: zone,
         },

@@ -85,6 +85,15 @@ impl Ledger {
     fn backend(&self, agent: &str) -> McpTickets {
         McpTickets::new(self.spec(agent, false))
     }
+
+    /// PORTAL's key as it should be on ARCADE: `--human flynn`.
+    fn human_spec(&self) -> CommandSpec {
+        let mut s = self.spec("x", false);
+        let at = s.args.iter().position(|a| a == "--agent").unwrap();
+        s.args[at] = "--human".into();
+        s.args[at + 1] = "flynn".into();
+        s
+    }
 }
 
 impl Drop for Ledger {
@@ -525,4 +534,67 @@ fn a_refused_write_shows_the_read_only_banner() {
     keys(&mut m, "enter");
     assert_eq!(status(&m), READ_ONLY_BANNER);
     assert_eq!(vm(&m).rows.len(), 5);
+}
+
+#[test]
+fn portal_writes_as_flynn_the_human_and_never_as_the_owner() {
+    let l = Ledger::new();
+    seed(&l);
+    let mut b = McpTickets::new(l.human_spec());
+    // ordinary writes work with no owner proof: update, capture, comment
+    let p = b
+        .plan(&[Op::Update {
+            id: "FT-1".into(),
+            version: 1,
+            set: vec![("priority".into(), Val::Text("urgent".into()))],
+            unset: vec![],
+            reason: Some("from the Mac".into()),
+        }])
+        .unwrap();
+    b.apply(&p.plan_id, "k-h-0001").unwrap();
+    b.capture(&["idea from the mac".into()], "k-h-0002")
+        .unwrap();
+    b.comment("FT-1", "cable is in the truck", "k-h-0003")
+        .unwrap();
+    // shown as "Flynn (via Mac app)", on the ticket and on its last comment
+    let t = b.get("FT-1").unwrap();
+    assert_eq!(t.updated_by, "Flynn (via Mac app)");
+    assert_eq!(t.comments.last().unwrap().by, "Flynn (via Mac app)");
+    assert!(!b.is_owner());
+    // the ledger says: agent flynn, role human (not agent, not owner)
+    let h = l.as_agent("reader", &[("history", json!({"id": "FT-1"}))]);
+    let all = h[0].to_string();
+    assert!(
+        all.contains(r#""agent":"flynn""#) && all.contains(r#""role":"human""#),
+        "{all}"
+    );
+    assert!(!all.contains(r#""role":"owner""#), "{all}");
+    // answering a question is the owner's: refused, as for any agent
+    let e = b
+        .plan(&[Op::Answer {
+            id: "FT-2".into(),
+            version: 1,
+            answer: "30A".into(),
+            reason: None,
+        }])
+        .map(|p| b.apply(&p.plan_id, "k-h-0004"))
+        .map(|r| r.unwrap_err())
+        .unwrap_or_else(|e| e);
+    assert_eq!(e.code, "not_permitted", "{e}");
+    let again = b.get("FT-2").unwrap();
+    assert_ne!(again.row.status, "answered");
+}
+
+#[test]
+fn an_agent_key_cannot_ask_to_be_flynn() {
+    let l = Ledger::new();
+    // the name is reserved: refused at start (the client sees a dropped link)
+    let s = l.spec("flynn", false);
+    let r = McpClient::connect(&s, Duration::from_secs(10));
+    assert!(
+        r.is_err()
+            || r.unwrap()
+                .call("brief", json!({}), Duration::from_secs(5))
+                .is_err()
+    );
 }

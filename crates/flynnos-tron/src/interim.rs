@@ -1461,7 +1461,7 @@ where
                 .fix(format!("op {name} applies to: {}", kinds.join(", "))),
             ]);
         };
-        if !spec.roles.contains(&who.role()) {
+        if !spec.roles.contains(&who.role().gate()) {
             return Err(vec![
                 Problem::new(
                     format!("{path}/op"),
