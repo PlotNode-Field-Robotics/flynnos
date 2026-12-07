@@ -198,9 +198,12 @@ impl<T: Transport, S: Store> Session<T, S> {
     }
 
     /// Read the token file again (a new `login` may have written it).
-    pub fn reload(&mut self) -> Result<(), String> {
-        self.token = self.store.load()?;
-        Ok(())
+    /// True when the token in the file differs from the one in use.
+    pub fn reload(&mut self) -> Result<bool, String> {
+        let t = self.store.load()?;
+        let changed = t != self.token;
+        self.token = t;
+        Ok(changed)
     }
 
     /// Run `f`; on a session error refresh once, save the new token, retry.
@@ -331,6 +334,15 @@ mod tests {
             ApiError::NeedsLogin
         );
         assert_eq!(s.api.transport.count("POST", "/2.2/login/refresh"), 1);
+    }
+
+    #[test]
+    fn reload_says_whether_the_token_changed() {
+        let mut s = session(Fake::default());
+        assert!(!s.reload().unwrap());
+        s.store.save(&Secret::new("tok-NEW-SYNTHETIC")).unwrap();
+        assert!(s.reload().unwrap());
+        assert!(!s.reload().unwrap());
     }
 
     #[test]

@@ -102,8 +102,8 @@ impl<T: Transport, S: Store> Poller<T, S> {
         Ok(parse_network(&link, &net, eeros.as_ref(), &devices))
     }
 
-    /// Pick up a token that `eero-reader login` wrote since.
-    pub fn reload(&mut self) -> Result<(), String> {
+    /// Pick up a token that `eero-reader login` wrote since. True when it changed.
+    pub fn reload(&mut self) -> Result<bool, String> {
         self.session.reload()
     }
 }
@@ -139,6 +139,9 @@ pub fn run(cfg: &Config) -> Result<(), String> {
     let mut last_poll: Option<String> = None;
     let mut state = ReaderState::LoginRequired;
     let (mut failures, mut seen_gen) = (0u32, 0u64);
+    // eero refused the session and the refresh: do not ask eero again with the
+    // same dead token, only once the session file holds a new one.
+    let mut dead = false;
     let _ = seen_gen;
     let mut last_msg = String::new();
     log::info("eero-reader started (read-only)");
@@ -163,7 +166,16 @@ pub fn run(cfg: &Config) -> Result<(), String> {
         }
         let mut wait = cfg.poll_interval;
         if let Some(p) = poller.as_mut() {
-            match p.poll() {
+            if dead && p.reload().unwrap_or(false) {
+                log::info("new eero session found; polling again");
+                dead = false;
+            }
+            let result = if dead {
+                Err(ApiError::NeedsLogin)
+            } else {
+                p.poll()
+            };
+            match result {
                 Ok(net) => {
                     if state != ReaderState::Ok {
                         log::info("eero poll ok");
@@ -179,7 +191,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
                     note(&mut last_msg, &ApiError::NeedsLogin.to_string());
                     state = ReaderState::LoginRequired;
                     wait = LOGIN_RECHECK;
-                    let _ = p.reload();
+                    dead = true;
                 }
                 Err(e) => {
                     note(&mut last_msg, &e.to_string());
