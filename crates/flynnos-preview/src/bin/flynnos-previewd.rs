@@ -68,11 +68,15 @@ fn main() {
             .unwrap_or_else(|e| die(2, &format!("cannot find myself: {e}")))
             .with_file_name("flynnos-preview")
     });
-    if !exe.is_file() {
-        die(2, &format!("no worker at {}", exe.display()));
-    }
+    // absolute: workers start with / as their working directory
+    let exe = std::fs::canonicalize(&exe)
+        .ok()
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| die(2, &format!("no worker at {}", exe.display())));
     let mut w = Worker::new(exe, Limits::default());
-    let pdfium = pdfium.filter(|p| p.is_file());
+    let pdfium = pdfium
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .filter(|p| p.is_file());
     let pdfium_id = pdfium.as_deref().and_then(service::pdfium_id_of);
     w.pdfium = pdfium;
     w.pdfium_id = pdfium_id.clone();

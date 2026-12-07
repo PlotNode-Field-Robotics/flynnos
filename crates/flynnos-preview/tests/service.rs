@@ -41,11 +41,14 @@ impl Drop for Service {
 fn start() -> Service {
     let dir = TempDir::new();
     let socket = dir.path().join("preview.sock");
+    // a relative --worker path, as CI's packaging check passes one
+    let worker = Path::new(env!("CARGO_BIN_EXE_flynnos-preview"));
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_flynnos-previewd"));
-    cmd.arg("--socket")
+    cmd.current_dir(worker.parent().unwrap())
+        .arg("--socket")
         .arg(&socket)
         .arg("--worker")
-        .arg(env!("CARGO_BIN_EXE_flynnos-preview"));
+        .arg(worker.file_name().unwrap());
     if let Some(p) = std::env::var_os("FLYNNOS_PDFIUM_LIB") {
         cmd.arg("--pdfium").arg(p);
     }
