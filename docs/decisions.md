@@ -313,3 +313,11 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 14:2x–16:10).
 1. The nightly mutation run stays report-only.
 2. Revisit once the survivors are worked through and the run finishes within its time cap.
+
+## F-034 (2026-12-06): Knowledge Store direction
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 17:19 and 17:40).
+1. **It is a knowledge store, not a file server.** Files are there because they carry knowledge (manuals, diagrams, a photo of a wiring diagram or the inside of a device, documents, firmware, a few small ROMs). No family photos, no bulk media; photos are few.
+2. **Every stored file is individually addressable and linkable.** No "photo set" bundles: any single photo can link to an asset, a KB article or a ticket.
+3. **The Knowledge Store is its own system** beside tickets, assets and GEM, linked to all of them (not merged with GEM).
+4. **A file is not the knowledge.** Source documents, what a source says, what Flynn saw, tested procedures and disputes are recorded separately, each claim marked as source says / Flynn saw / tested / disputed, and each says which model, hardware revision or firmware it applies to.
+5. **Storage:** rarely used files (e.g. ROMs) may be stored compressed and unpacked on use. Moving heavy files to a NAS and linking them from the article is a later upgrade, only if space becomes a problem.
