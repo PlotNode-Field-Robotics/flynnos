@@ -134,7 +134,33 @@ pub struct CellPicture {
     pub rows: u16,
     /// `cols * rows` cells, row by row: (top RGB, bottom RGB).
     pub cells: Vec<([u8; 3], [u8; 3])>,
+    /// The real image, for a shell that draws images (PORTAL's GPU): drawn
+    /// sharp over these cells, which stay the fallback (snapshots, TUI).
+    pub image: Option<ImageRef>,
 }
+
+/// An image a shell may draw at full pixel density over the cells of a
+/// [`CellPicture`].
+#[derive(Clone, Debug)]
+pub struct ImageRef {
+    /// Stable for the same page at the same width (a texture cache key).
+    pub key: u64,
+    pub width: u32,
+    pub height: u32,
+    /// RGBA, 4 bytes a pixel.
+    pub rgba: std::sync::Arc<Vec<u8>>,
+    /// The part shown, in image pixels: x, y, w, h.
+    pub src: [f32; 4],
+}
+
+/// Two image references are the same picture when their key and the part
+/// shown match (the pixels are not compared).
+impl PartialEq for ImageRef {
+    fn eq(&self, o: &Self) -> bool {
+        self.key == o.key && (self.width, self.height) == (o.width, o.height) && self.src == o.src
+    }
+}
+impl Eq for ImageRef {}
 
 /// What the viewer window draws. The lens has laid everything out for the
 /// grid [`terminal_grid`] gives: one top row, the content rows, one bottom

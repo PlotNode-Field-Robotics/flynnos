@@ -120,6 +120,11 @@ pub trait Lens {
     /// The screen's size in cells, told after every event (the viewer lays
     /// its window out from it, [`crate::view::terminal_grid`]).
     fn screen_size(&mut self, _cols: u16, _rows: u16) {}
+
+    /// The shell's cell size in device pixels, when it can draw images
+    /// (PORTAL's GPU window); (0, 0) when it cannot. Told before
+    /// [`Lens::screen_size`] after every event.
+    fn cell_px(&mut self, _w: u16, _h: u16) {}
 }
 
 /// Keys no lens may ever bind, in any scope: the leader (`space` and every

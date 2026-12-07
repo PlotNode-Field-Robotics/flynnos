@@ -102,6 +102,78 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # FT-79: the viewer's real GPU images, where pages are rendered. The jailed
+  # preview worker runs on Linux only (macOS has no sandbox for it yet), so
+  # this tour runs on Linux with a software Vulkan (lavapipe) and the pinned
+  # pdfium beside the binaries, as on ARCADE.
+  viewer-sharp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Software Vulkan for the offscreen frames
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends mesa-vulkan-drivers libvulkan1 > /dev/null
+      - name: Build PORTAL, flynnos-mcp, the preview worker and the seeder
+        run: |
+          cargo build --release --locked -p portal -p flynnos-mcp -p flynnos-preview
+          cargo build --release --locked -p portal-live --example tour_seed
+      - name: Pinned pdfium beside the binaries
+        run: |
+          sum=36c4e0662cd8189e43a67632dc39ed895ff80d68d51213058f17cc2d186845d3
+          d="$RUNNER_TEMP/pdfium"
+          mkdir -p "$d"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$d/pdfium.tgz" "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8193/pdfium-linux-x64.tgz"
+          echo "$sum  $d/pdfium.tgz" | sha256sum -c -
+          tar -xzf "$d/pdfium.tgz" -C "$d"
+          cp "$d/lib/libpdfium.so" target/release/
+      - name: Seed a temporary ledger
+        run: |
+          work=$(mktemp -d "${RUNNER_TEMP}/vs.XXXXXX")
+          echo "VS_DIR=$work" >> "$GITHUB_ENV"
+          target/release/examples/tour_seed target/release/flynnos-mcp "$work/disc.seg"
+          cat > "$work/flynnos.toml" <<TOML
+          [connectors.arcade]
+          transport = "command"
+          program = "$PWD/target/release/flynnos-mcp"
+          args = ["--data", "$work/disc.seg", "--agent", "portal", "--read-only", "false", "--time-zone", "America/Phoenix", "--hub-idle", "900"]
+          TOML
+      - name: Run the viewer tour (a 14-inch Retina window, 1512x982 points at 2x)
+        run: |
+          mkdir -p "$VS_DIR/ppm"
+          FLYNNOS_TIME_ZONE=America/Phoenix target/release/portal \
+            --config "$VS_DIR/flynnos.toml" \
+            --tour crates/portal/tour/viewer-sharp.txt --out "$VS_DIR/ppm" \
+            --size 1512x982 --scale 2 2>&1 | tee "$VS_DIR/tour.log"
+      - name: Convert the frames to PNG
+        if: always()
+        run: |
+          mkdir -p viewer-sharp
+          for f in "$VS_DIR"/ppm/*.ppm; do
+            [ -e "$f" ] || continue
+            python3 -c "import sys,zlib,struct
+          d=open(sys.argv[1],'rb').read().split(b'\\n',3)
+          w,h=map(int,d[1].split()); px=d[3]
+          raw=b''.join(b'\\x00'+px[y*w*3:(y+1)*w*3] for y in range(h))
+          c=lambda t,b: struct.pack('>I',len(b))+t+b+struct.pack('>I',zlib.crc32(t+b))
+          open(sys.argv[2],'wb').write(b'\\x89PNG\\r\\n\\x1a\\n'+c(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+c(b'IDAT',zlib.compress(raw,6))+c(b'IEND',b''))" "$f" "viewer-sharp/$(basename "${f%.ppm}").png"
+          done
+          cp "$VS_DIR/tour.log" viewer-sharp/ 2>/dev/null || true
+          echo "$(ls viewer-sharp/*.png 2>/dev/null | wc -l) frames" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: portal-viewer-sharp
+          path: viewer-sharp/
+          if-no-files-found: error
+          retention-days: 14
+
   keysweep:
     runs-on: macos-15
     timeout-minutes: 45
