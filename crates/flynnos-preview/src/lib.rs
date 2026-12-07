@@ -70,7 +70,8 @@ pub const DERIVER_VERSION: u32 = 2;
 /// The viewer's jobs (pages, text) key their cache entries with this.
 pub const VIEW_DERIVER: &str = "flynnos-view";
 /// Version 2: HTML escaped to inert Markdown, page numbers checked first.
-pub const VIEW_DERIVER_VERSION: u32 = 2;
+/// Version 3: a PDF's text has plain newlines (pdfium's CR LF made LF).
+pub const VIEW_DERIVER_VERSION: u32 = 3;
 /// The largest answer a viewer job may send (a page PNG in base64).
 pub const VIEW_MAX_OUTPUT: usize = 16 * 1024 * 1024;
 /// Wire format version of the worker's answer.

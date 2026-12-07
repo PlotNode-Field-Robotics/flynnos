@@ -544,7 +544,7 @@ mod tests {
         let (md, _) = convert("<h2>A*b</h2><p>1. x &amp; <b>y</b> [z]</p><pre>`q`</pre>");
         assert_eq!(
             (crate::VIEW_DERIVER_VERSION, md.as_str()),
-            (2, "## A\\*b\n\n1\\. x &amp; **y** \\[z\\]\n\n```\n`q`\n```")
+            (3, "## A\\*b\n\n1\\. x &amp; **y** \\[z\\]\n\n```\n`q`\n```")
         );
     }
 
