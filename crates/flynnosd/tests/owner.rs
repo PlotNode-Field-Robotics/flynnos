@@ -196,11 +196,7 @@ fn a_faked_answer_cannot_put_control_codes_on_the_screen() {
         let (mut s, _) = l.accept().unwrap();
         let mut line = String::new();
         BufReader::new(&s).read_line(&mut line).unwrap();
-        writeln!(
-            s,
-            "{}",
-            r#"{"ok":false,"code":"x\u001b[2J","message":"m\u001b]0;pwn\u0007\nnext","problems":[{"path":"/p\u001b","code":"c","message":"\u001b[31mred"}]}"#
-        )
+        writeln!(s, r#"{"ok":false,"code":"x\u001b[2J","message":"m\u001b]0;pwn\u0007\nnext","problems":[{"path":"/p\u001b","code":"c","message":"\u001b[31mred"}]}"#)
         .unwrap();
     });
     let o = b.owner(&["add-category", "saw", "S.A.W."], Some(&uid()));
