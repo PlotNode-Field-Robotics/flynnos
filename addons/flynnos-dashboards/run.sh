@@ -14,10 +14,16 @@ install_file() { # src dest
     bashio::log.info "installed $2"
 }
 
+NEW_WWW=0; [ -d "$CFG/www" ] || NEW_WWW=1
 for f in /payload/flynnos-cards.js; do install_file "$f" "$CFG/www/flynnos/$(basename "$f")"; done
 for f in /payload/fonts/*.woff2; do install_file "$f" "$CFG/www/flynnos/fonts/$(basename "$f")"; done
+install_file /payload/fonts/OFL.txt "$CFG/www/flynnos/fonts/OFL.txt"
 install_file /payload/themes/flynnos-plotnode.yaml "$CFG/themes/flynnos-plotnode.yaml"
-printf '%s\n' "$VER" > "$CFG/www/flynnos/VERSION"
+printf '%s\n' "$VER" > /tmp/VERSION
+install_file /tmp/VERSION "$CFG/www/flynnos/VERSION"
 
 bashio::log.info "FlynnOS Dashboards ${VER} installed."
 bashio::log.info "Reload themes (Developer tools, YAML) or restart; the resource URL is /local/flynnos/flynnos-cards.js?v=${VER}"
+if [ "$NEW_WWW" = 1 ]; then
+    bashio::log.warning "Created /config/www for the first time: restart Home Assistant Core so it serves /local/."
+fi

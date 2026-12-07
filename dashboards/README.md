@@ -19,6 +19,12 @@ that have a temperature sensor, plus a configured list with one entry, Caravan
 
 1. Install and start the **FlynnOS Dashboards** app (copies the cards, fonts,
    theme). Reload themes so `flynnos-plotnode` appears.
+   - Home Assistant only serves `/local/` if `/config/www` existed when it
+     started. If the app's log shows it created `www/` for the first time,
+     restart Home Assistant Core before step 2, then check
+     `/local/flynnos/flynnos-cards.js` returns the file (not 404).
+   - Themes in `/config/themes/` load only when `configuration.yaml` has
+     `frontend: themes: !include_dir_merge_named themes` (new installs do).
 2. Register the resource (admin websocket command):
    `{"type":"lovelace/resources/create","res_type":"module","url":"/local/flynnos/flynnos-cards.js?v=0.1.0"}`
    (list first with `lovelace/resources` and update with `lovelace/resources/update`
