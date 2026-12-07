@@ -369,6 +369,19 @@ async fn run_hub(o: &Opts) -> ! {
         .unwrap_or_else(|| die("--hub needs --data"));
     let path = std::path::absolute(p).unwrap_or_else(|e| die(&format!("--data {p}: {e}")));
     hub::ensure_run_dir(&hub::run_dir(&path)).unwrap_or_else(|e| die(&e.to_string()));
+    // flynnosd owns this data dir (its system service, or one starting and
+    // taking it over): stay off it; the client waits for flynnosd's socket
+    if let Some(dir) = flynnosd_dir(&path)
+        && flynnos_platform::lock::hub_must_wait(dir)
+    {
+        {
+            use std::io::Write;
+            let _ = std::io::stderr().lock().write_all(
+                b"flynnos-mcp: hub: flynnosd serves this data dir; waiting for it instead\n",
+            );
+        }
+        std::process::exit(hub::EXIT_FLYNNOSD);
+    }
     let Some(_lock) = try_lock_ledger(&path) else {
         {
             use std::io::Write;

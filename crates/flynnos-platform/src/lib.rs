@@ -18,7 +18,8 @@
 //! the data dir holds everything that matters and nothing machine specific
 //! (the config file lives outside it, in the config dir).
 
-#![forbid(unsafe_code)]
+// One audited exception: `lock::sigterm` (kill(2)); everything else is safe.
+#![deny(unsafe_code)]
 
 pub mod home_zone;
 pub mod lock;

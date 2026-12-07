@@ -437,6 +437,10 @@ fn poll_system(system: Arc<recognizer::SystemStatus>, shutdown: Shutdown) -> Joi
     })
 }
 
+/// How long flynnosd waits for a `flynnos-mcp --hub` to hand the data dir
+/// over.
+pub const HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 pub fn run(ctx: &Ctx) -> Result<(), String> {
     let logs = Arc::new(iotower::LogBus::system());
     logging::attach(Arc::clone(&logs));
@@ -456,15 +460,26 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
             ("config", &ctx.config_file.display().to_string()),
         ],
     );
-    let lock = DataLock::acquire(data).map_err(|e| {
-        format!(
-            "{e} (a flynnos-mcp ledger service also holds it while it serves clients; it exits after 60 s with none)"
-        )
-    })?;
+    let lock = DataLock::acquire_taking_over(
+        data,
+        HANDOFF_WAIT,
+        |pid, signalled| match signalled {
+            Ok(()) => logging::info(
+                "taking the data dir over from a flynnos-mcp ledger service",
+                &[("pid", &pid.to_string())],
+            ),
+            Err(e) => logging::warn(
+                "cannot ask the flynnos-mcp ledger service holding the data dir to stop; waiting for it",
+                &[("pid", &pid.to_string()), ("reason", &e.to_string())],
+            ),
+        },
+    )?;
     // The ledger's own lock, the one flynnos-mcp takes: while this service
     // starts, a client's `flynnos-mcp --hub` finds it held and waits for
     // the socket instead of failing.
-    let _ledger_lock = lock_ledger(data)?;
+    let _ledger_lock = lock_ledger(data);
+    let _ = std::fs::remove_file(data.join(flynnos_platform::lock::STARTING_FILE));
+    let _ledger_lock = _ledger_lock?;
     if crate::archive::import_unfinished(data) {
         return Err(format!(
             "{} holds an unfinished import (IMPORT-INCOMPLETE); empty the directory and import again",
