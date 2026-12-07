@@ -960,6 +960,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-links",
  "flynnos-platform",
+ "flynnos-projects",
  "flynnos-tickets",
  "flynnos-tron",
  "http",
@@ -996,6 +997,18 @@ dependencies = [
  "libc",
  "pdfium-render",
  "seccompiler",
+ "serde_json",
+]
+
+[[package]]
+name = "flynnos-projects"
+version = "0.1.0"
+dependencies = [
+ "disc",
+ "disc-store-file",
+ "flynnos-items",
+ "flynnos-tickets",
+ "flynnos-tron",
  "serde_json",
 ]
 
@@ -1217,6 +1230,7 @@ dependencies = [
  "flynnos-config",
  "flynnos-items",
  "flynnos-mcp",
+ "flynnos-projects",
  "flynnos-tickets",
  "flynnos-ui-core",
  "flynnosd",
