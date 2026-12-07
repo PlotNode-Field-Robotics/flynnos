@@ -13,9 +13,8 @@ use crate::source::{Cmd, RunError, Runner, Source, disk_usage, page_size};
 use crate::throttle::Throttle;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -23,6 +22,8 @@ pub struct Paths {
     pub root: PathBuf,
     /// The file system whose usage is reported.
     pub disk: String,
+    /// Where ARCADE writes the nightly Sea backups, under `root`.
+    pub backup_dir: String,
 }
 
 impl Default for Paths {
@@ -30,11 +31,12 @@ impl Default for Paths {
         Paths {
             root: PathBuf::from("/"),
             disk: "/".into(),
+            backup_dir: BACKUP_DIR.into(),
         }
     }
 }
 
-/// Where ARCADE writes the nightly Sea backups (under [`Paths::root`]).
+/// The default of [`Paths::backup_dir`] (relative to [`Paths::root`]).
 pub const BACKUP_DIR: &str = "var/backups/flynnos";
 
 /// Clock ticks per second in `/proc/<pid>/stat` (USER_HZ is 100 on every
@@ -44,9 +46,26 @@ const USER_HZ: u64 = 100;
 /// The package manager's dry run: nothing is installed, no lock is taken.
 const APT_GET: &str = "/usr/bin/apt-get";
 const APT_ARGS: &[&str] = &["-s", "-q", "-o", "Debug::NoLocking=1", "upgrade"];
-/// How long the dry run may take, and how long a tick waits for it.
+/// How long the dry run may take, how long its answer is good for, and when
+/// a failed run is tried again. (The runner keeps at most 64 KB of the
+/// output, far more than a long upgrade list needs: one short line per
+/// package.)
 const APT_LIMIT: Duration = Duration::from_secs(25);
-const APT_WAIT: Duration = Duration::from_millis(400);
+const APT_EVERY: Duration = Duration::from_secs(3600);
+const APT_RETRY: Duration = Duration::from_secs(300);
+
+/// What the dry-run thread leaves for `updates()` to read.
+#[derive(Default)]
+struct AptState {
+    /// The last good answer.
+    pending: Option<u32>,
+    /// A run is in flight.
+    running: bool,
+    /// When the next run may start (`None`: now).
+    next_run: Option<Instant>,
+    /// There is no `apt-get` here; never ask again.
+    missing: bool,
+}
 
 /// The most processes one sample looks at (a runaway box must not make the
 /// read slow).
@@ -60,9 +79,7 @@ pub struct LinuxSource {
     timedatectl: Cmd,
     /// The package dry run, on its own thread: it can take many seconds on a
     /// small board and a tick must not wait for it.
-    apt_job: Option<Receiver<Result<u32, RunError>>>,
-    apt_last: Option<u32>,
-    apt_missing: bool,
+    apt: Arc<Mutex<AptState>>,
     now_ms: u64,
     /// The last process sample: pid -> CPU ticks, and when it was taken.
     prev_procs: Option<(u64, HashMap<u32, u64>)>,
@@ -85,9 +102,7 @@ impl LinuxSource {
                 &["/usr/bin/timedatectl", "/bin/timedatectl"],
                 &["show", "-p", "NTPSynchronized", "--value"],
             ),
-            apt_job: None,
-            apt_last: None,
-            apt_missing: false,
+            apt: Arc::default(),
             now_ms: 0,
             prev_procs: None,
         }
@@ -181,37 +196,42 @@ impl Source for LinuxSource {
     }
 
     /// A dry run of the upgrade (lists what it would upgrade, changes
-    /// nothing, takes no lock). It runs on its own thread; a tick waits a
-    /// moment for it and otherwise reports the last answer, so a slow board
-    /// never stalls the other readings.
+    /// nothing, takes no lock). It runs on its own thread and writes its
+    /// answer into shared state; every call just reads that state, so a slow
+    /// board never stalls the other readings and the answer shows up as soon
+    /// as the run ends. A new run starts only when the last answer is more
+    /// than an hour old (a failed run is retried after five minutes).
     fn updates(&mut self) -> Option<u32> {
-        if self.apt_missing {
+        let mut st = self.apt.lock().unwrap_or_else(|e| e.into_inner());
+        if st.missing {
             return None;
         }
-        if self.apt_job.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel();
+        let due = !st.running && st.next_run.is_none_or(|t| Instant::now() >= t);
+        if due {
+            st.running = true;
+            let state = Arc::clone(&self.apt);
             let runner = Arc::clone(&self.runner);
             std::thread::spawn(move || {
                 let r = runner
                     .run_for(APT_GET, APT_ARGS, APT_LIMIT)
                     .map(|out| parse::apt_pending(&out));
-                let _ = tx.send(r);
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.running = false;
+                let wait = match r {
+                    Ok(n) => {
+                        st.pending = Some(n);
+                        APT_EVERY
+                    }
+                    Err(RunError::NotFound) => {
+                        st.missing = true;
+                        APT_EVERY
+                    }
+                    Err(RunError::Failed(_)) => APT_RETRY,
+                };
+                st.next_run = Some(Instant::now() + wait);
             });
-            self.apt_job = Some(rx);
         }
-        match self.apt_job.as_ref()?.recv_timeout(APT_WAIT) {
-            Ok(r) => {
-                self.apt_job = None;
-                match r {
-                    Ok(n) => self.apt_last = Some(n),
-                    Err(RunError::NotFound) => self.apt_missing = true,
-                    Err(RunError::Failed(_)) => {}
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => self.apt_job = None,
-        }
-        self.apt_last
+        st.pending
     }
 
     /// The newest `sea-YYYY-MM-DD.flynnosx` regular file in the backup
@@ -219,7 +239,7 @@ impl Source for LinuxSource {
     /// metadata are read, never a file's contents, and nothing is followed
     /// through a link.
     fn backup(&mut self) -> Option<Backup> {
-        let dir = std::fs::read_dir(self.path(BACKUP_DIR)).ok()?;
+        let dir = std::fs::read_dir(self.path(&self.paths.backup_dir)).ok()?;
         let mut newest: Option<(String, Option<u64>)> = None;
         for e in dir.filter_map(|e| e.ok()) {
             let Some(date) = e.file_name().to_str().and_then(parse::sea_backup_date) else {
@@ -427,6 +447,7 @@ mod tests {
             Paths {
                 root: root.clone(),
                 disk: "/".into(),
+                ..Paths::default()
             },
             Box::new(runner),
         );
@@ -461,6 +482,7 @@ mod tests {
             Paths {
                 root: root.clone(),
                 disk: "/".into(),
+                ..Paths::default()
             },
             Box::new(runner),
         );
@@ -522,6 +544,7 @@ mod tests {
             Paths {
                 root: root.clone(),
                 disk: "/".into(),
+                ..Paths::default()
             },
             Box::new(Table(vec![])),
         );
@@ -549,7 +572,8 @@ mod tests {
             LinuxSource::new(
                 Paths {
                     root: root.clone(),
-                    disk: "/".into()
+                    disk: "/".into(),
+                    ..Paths::default()
                 },
                 Box::new(Table(vec![]))
             )
@@ -562,6 +586,7 @@ mod tests {
             Paths {
                 root: root.clone(),
                 disk: "/".into(),
+                ..Paths::default()
             },
             Box::new(Table(vec![])),
         );
@@ -588,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_updates_wait_for_the_dry_run() {
+    fn pending_updates_arrive_from_the_dry_run_thread() {
         let root = fixture("apt");
         let runner = Table(vec![(
             "apt-get",
@@ -598,19 +623,38 @@ mod tests {
             Paths {
                 root: root.clone(),
                 disk: "/".into(),
+                ..Paths::default()
             },
             Box::new(runner),
         );
-        assert_eq!(s.updates(), Some(2));
+        // the first call starts the run; the answer is picked up by a later
+        // call as soon as the thread is done, with no hour to wait
+        let mut got = s.updates();
+        for _ in 0..200 {
+            if got.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            got = s.updates();
+        }
+        assert_eq!(got, Some(2));
+        assert_eq!(s.updates(), Some(2), "and it stays, without a new run");
         let mut none = LinuxSource::new(
             Paths {
                 root: root.clone(),
                 disk: "/".into(),
+                ..Paths::default()
             },
             Box::new(Table(vec![])),
         );
-        assert_eq!(none.updates(), None, "no apt-get here");
-        assert_eq!(none.updates(), None, "and it is not asked again");
+        for _ in 0..50 {
+            assert_eq!(none.updates(), None, "no apt-get here");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            none.apt.lock().unwrap().missing,
+            "and it is not asked again"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -621,6 +665,7 @@ mod tests {
             Paths {
                 root,
                 disk: "/no/such/fs".into(),
+                ..Paths::default()
             },
             Box::new(Table(vec![])),
         );
