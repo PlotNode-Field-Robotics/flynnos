@@ -204,17 +204,47 @@ fn the_same_name_again_is_a_new_version_and_prune_keeps_the_last_five_of_a_large
 }
 
 #[test]
-fn brief_carries_the_pinned_article() {
+fn an_agent_cannot_pin_so_the_brief_has_no_pinned_section() {
     let t = boot("brief");
-    t.apply(
-        json!([{"op":"create","kind":"article","fields":{"title":"Flynn's preferences",
-            "body":"Plain words.","pinned":true,"tags":["preferences"]}}]),
-        "key-apply-000300",
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops": [{"op":"create","kind":"article","fields":{"title":"Flynn's preferences",
+            "body":"Plain words.","pinned":true}}]}),
     );
+    assert!(err && sc.to_string().contains("CDX-002"), "{sc}");
     let b = t.ok("brief", json!({}));
-    assert_eq!(
-        b["codex"]["pinned"][0]["title"], "Flynn's preferences",
-        "{b}"
+    assert!(b.get("codex").is_none(), "{b}");
+}
+
+#[test]
+fn a_failing_attach_leaves_no_article_and_extracts_follow_their_file() {
+    let t = boot("atomic");
+    let ghost = format!("blob:sha256:{}", "e".repeat(64));
+    let count = |t: &T| get(t, "@codex", "full")["fields"]["count"].clone();
+    let before = count(&t);
+    let p = t.call(
+        "plan",
+        json!({"ops": [
+            {"op":"create","kind":"article","as":"$a","fields":{"title":"Never saved"}},
+            {"op":"attach","id":"$a","blob":ghost,"filename":"x.bin"}]}),
     );
-    assert_eq!(b["codex"]["pinned"][0]["body"], "Plain words.");
+    if !p.1 {
+        let (sc, err, _) = t.call(
+            "apply",
+            json!({"plan_id": p.0["plan_id"], "idempotency_key": "key-apply-000301"}),
+        );
+        assert!(err, "{sc}");
+    }
+    assert_eq!(count(&t), before);
+    // an extract is searchable while its file is attached
+    let blob = upload_big(&t, 3, "key-up-000303", "m.pdf");
+    t.apply(
+        json!([
+            {"op":"create","kind":"article","as":"$a","fields":{"title":"Manual",
+              "extracted":[{"blob":blob,"text":"bootloader recovery"}]}},
+            {"op":"attach","id":"$a","blob":blob,"filename":"m.pdf"}]),
+        "key-apply-000302",
+    );
+    let s = get(&t, "@codex/search/bootloader", "full");
+    assert_eq!(s["fields"]["count"], 1, "{s}");
 }

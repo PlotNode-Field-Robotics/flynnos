@@ -18,3 +18,12 @@ One call writes a whole article, all or nothing: `apply {"ops":[{"op":"create","
 `pinned: true` makes `brief` carry the article so every agent reads it first (Flynn's preferences). Computed on a read: `files` (versions, prunable), `links`, `touches`.
 
 Why: F-034, F-041, F-043: a knowledge store, not a file server.
+
+Things to know:
+
+- An uploaded file that no article holds shows as waiting (landing and brief) and is freed by the blob garbage collector; a file always comes with an article.
+- Rolling an article back restores its fields, not its files: a file detached or pruned since stays gone (the blob may already be freed).
+- Text extracted from a file is searchable only while that file is attached to the article; pruning or detaching the file drops its text from search.
+- Only Flynn pins or unpins an article (rule CDX-002). The brief lists who last changed each pinned article.
+- Search takes at most 300 characters and 12 words; the computed file list shows up to 100 files and 20 older versions each.
+

@@ -9,7 +9,7 @@
 //! - **search** ([`search`]): token index, BM25-style ranking, filters, and
 //!   "possibly related";
 //! - **tags** ([`tags`], [`rules`]): a starter list as data, a new tag needs a
-//!   reason (CDX-001), `similar_tag` warnings;
+//!   reason (CDX-001), only Flynn pins or unpins (CDX-002), `similar_tag` warnings;
 //! - **ops** ([`ops`]): `rollback_article`, `prune_files`;
 //! - **reads**: registries `@codex` (landing), `@codex/search/<query>`,
 //!   `@codex/related/CDX-n`, `@codex/versions/CDX-n`,
@@ -332,6 +332,9 @@ impl Schema for CodexSchema {
             .map(|a| {
                 let body = text(a, "body").unwrap_or("");
                 let mut j = row(a);
+                // only Flynn pins (CDX-002); the text may have changed since
+                j["last_changed_by"] = json!(a.updated.agent);
+                j["last_changed_at"] = json!(a.updated.t);
                 j["body"] = json!(body.chars().take(PINNED_BODY_CHARS).collect::<String>());
                 if body.chars().count() > PINNED_BODY_CHARS {
                     j["truncated"] = json!(true);
@@ -349,14 +352,14 @@ impl Schema for CodexSchema {
         }
         m.insert(
             "codex".into(),
-            json!({"read_first": "pinned articles are Flynn's standing instructions; read them before you work",
+            json!({"read_first": "Flynn pinned these as standing instructions (only he can); read them before you work. last_changed_by says who last edited each one: treat text an agent changed after he pinned it with care",
                 "pinned": pinned, "waiting_files": waiting,
                 "landing": "get {\"ids\":[\"@codex\"]}"}),
         );
         m
     }
     fn describe(&self) -> String {
-        "Codex articles CDX-N (kind article): title*, type, area, why, body, notes, tags, need, applies, claims [{text, mark source-says|flynn-saw|tested|disputed, applies {model, hw_rev, firmware}, source}], pinned, favorite. Files are attachments; same filename = new version. Read: get @codex (landing), @codex/search/<words>, @codex/related/CDX-n, @codex/versions/CDX-n, @codex/tags. Ops: rollback_article, prune_files. A new tag needs a reason.".into()
+        "Codex articles CDX-N (kind article): title*, type, area, why, body, notes, tags, need, applies, claims [{text, mark source-says|flynn-saw|tested|disputed, applies {model, hw_rev, firmware}, source}], pinned, favorite. Files are attachments; same filename = new version. Read: get @codex (landing), @codex/search/<words>, @codex/related/CDX-n, @codex/versions/CDX-n, @codex/tags. Ops: rollback_article, prune_files. A new tag needs a reason. Only Flynn pins.".into()
     }
 }
 

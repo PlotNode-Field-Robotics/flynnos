@@ -28,7 +28,7 @@ fn boot() -> T {
         MemStore::new(),
         b.build(),
         TronConfig {
-            owner_verifier: None,
+            owner_verifier: Some(Arc::new(TestVerifier)),
             exporter: None,
             devices: None,
         },
@@ -40,6 +40,13 @@ fn boot() -> T {
         tron,
         clock,
         keys: std::cell::Cell::new(0),
+    }
+}
+
+struct TestVerifier;
+impl flynnos_tron::OwnerVerifier for TestVerifier {
+    fn verify(&self, session: &str, p: &flynnos_tron::OwnerProof) -> bool {
+        p.key_id == "owner-key" && p.signature == b"ok" && p.signed == session.as_bytes()
     }
 }
 
@@ -64,6 +71,21 @@ impl T {
                 ..Default::default()
             }),
             Err(e) => panic!("{e:?}"),
+        }
+    }
+    /// A write by Flynn himself (the owner path, not MCP).
+    fn run_owner(&self, ops: Value) -> Committed {
+        let cli = Principal::cli("flynn", "cli-1");
+        let proof = flynnos_tron::OwnerProof {
+            key_id: "owner-key".into(),
+            signed: b"cli-1".to_vec(),
+            signature: b"ok".to_vec(),
+        };
+        let who = self.tron.owner(&cli, &proof).expect("a valid proof");
+        let p = self.tron.plan(&who, &ops, None).expect("plan");
+        match self.tron.apply(&who, p.n, &self.key()) {
+            Ok(Done::Applied(a)) => a.committed,
+            other => panic!("{other:?}"),
         }
     }
     fn run(&self, ops: Value) -> Committed {
@@ -322,7 +344,39 @@ fn search_finds_text_extracted_from_files() {
     let t = boot();
     let blob = format!("blob:sha256:{}", "a".repeat(64));
     t.article(json!({"title":"Manual","extracted":[{"blob":blob,"text":"Section 7.3 bootloader recovery"}]}));
-    assert_eq!(t.reg("@codex/search/bootloader")["count"], 1);
+    // the file is not attached to this article, so its text is not indexed
+    assert_eq!(t.reg("@codex/search/bootloader")["count"], 0);
+}
+
+#[test]
+fn only_the_owner_pins_or_unpins() {
+    let t = boot();
+    let r = t
+        .refused(json!([{"op":"create","kind":"article","fields":{"title":"Mine","pinned":true}}]));
+    assert!(
+        first_problem(&r).contains("CDX-002") || format!("{:?}", r.lead).contains("NotPermitted"),
+        "{r:?}"
+    );
+    // an agent may create an unpinned article and leave pinned alone
+    let id = t.article(json!({"title":"Plain"}));
+    let v = t.v(&id);
+    t.refused(json!([{"op":"update","id":id,"expected_version":v,"set":{"pinned":true}}]));
+    // the owner pins; the agent cannot unpin
+    t.run_owner(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"pinned":true}}]));
+    t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"pinned":false}}]));
+    // an agent edit that leaves it pinned is fine
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"edited"}}]));
+}
+
+#[test]
+fn a_snippet_survives_letters_that_change_size_when_lower_cased() {
+    let t = boot();
+    // the Kelvin sign (3 bytes) lower-cases to k (1 byte); a dotted capital I
+    // grows from 2 bytes to 3 when lower-cased
+    t.article(json!({"title":"Panel","body":"\u{212A}elvin readings \u{130}\u{130}\u{130} before the panel was wired"}));
+    let r = t.reg("@codex/search/panel");
+    assert_eq!(r["count"], 1, "{r}");
+    assert!(r["hits"][0]["snippet"].as_str().unwrap().contains("panel"));
 }
 
 #[test]
@@ -371,10 +425,9 @@ fn possibly_related_uses_tags_words_and_links() {
 #[test]
 fn pinned_articles_come_with_the_brief_and_the_landing() {
     let t = boot();
-    let id = t.article(
-        json!({"title":"Flynn's preferences","body":"Plain words. Small questions.",
-        "pinned":true,"favorite":true,"tags":["preferences"]}),
-    );
+    let c = t.run_owner(json!([{"op":"create","kind":"article","fields":{"title":"Flynn's preferences",
+        "body":"Plain words. Small questions.","pinned":true,"favorite":true,"tags":["preferences"]}}]));
+    let id = flynnos_items::ids::display(c.created[0].0);
     t.article(json!({"title":"Other","area":"home"}));
     let schema = t.tron.reader().schema().clone();
     let brief = t
@@ -383,6 +436,7 @@ fn pinned_articles_come_with_the_brief_and_the_landing() {
         .read(|v, now| schema.brief(v, now, 10, None));
     let c = &brief["codex"];
     assert_eq!(c["pinned"][0]["id"], id, "{brief:?}");
+    assert_eq!(c["pinned"][0]["last_changed_by"], "flynn");
     assert!(
         c["pinned"][0]["body"]
             .as_str()

@@ -79,17 +79,28 @@ pub fn version_json(v: &Version) -> Value {
     j
 }
 
+/// The most files, and older versions per file, the computed `files` lists.
+const MAX_FILES_SHOWN: usize = 100;
+const MAX_OLDER_SHOWN: usize = 20;
+
 /// The computed `files` of an article.
 pub fn files_json(view: &View, id: u64) -> Value {
     Value::Array(
         files(view, id)
             .into_iter()
+            .take(MAX_FILES_SHOWN)
             .map(|(name, vs)| {
                 let p = prunable(&vs);
                 let mut j = json!({"filename": name, "current": version_json(&vs[0]),
                     "versions": vs.len()});
                 if vs.len() > 1 {
-                    j["older"] = Value::Array(vs[1..].iter().map(version_json).collect());
+                    j["older"] = Value::Array(
+                        vs[1..]
+                            .iter()
+                            .take(MAX_OLDER_SHOWN)
+                            .map(version_json)
+                            .collect(),
+                    );
                 }
                 if !p.is_empty() {
                     j["prunable"] = json!(p.iter().map(|n| format!("LK-{n}")).collect::<Vec<_>>());

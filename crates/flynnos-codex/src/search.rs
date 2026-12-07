@@ -100,18 +100,23 @@ fn doc(view: &View, it: &ItemState) -> Doc {
             }
         }
     }
+    let mut live = std::collections::BTreeSet::new();
     for (name, vs) in files::files(view, it.id) {
         add(&mut tf, &name, W_FILE);
         for v in vs {
             add(&mut tf, v.caption.as_deref().unwrap_or(""), W_FILE);
+            live.insert(v.blob.clone());
         }
     }
+    // an extract counts only while its file is still attached: when the
+    // file is pruned or detached its text leaves the index with it
     for e in it
         .fields
         .get("extracted")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .filter(|e| e["blob"].as_str().is_some_and(|b| live.contains(b)))
     {
         add(&mut tf, e["text"].as_str().unwrap_or(""), W_EXTRACT);
     }
@@ -171,7 +176,11 @@ impl<'v> Index<'v> {
 
     /// Search with the query language in the module docs.
     pub fn search(&self, query: &str, limit: usize) -> Value {
-        let q = Query::parse(query);
+        // a query is a few words, not a document
+        let query: String = query.chars().take(300).collect();
+        let mut q = Query::parse(&query);
+        q.words.truncate(12);
+        q.not.truncate(12);
         let last = q.words.len().saturating_sub(1);
         let groups: Vec<Vec<&str>> = q
             .words
@@ -342,15 +351,30 @@ fn snippet(it: &ItemState, words: &[String]) -> Option<String> {
     }
     for f in ["body", "notes", "why"] {
         let Some(t) = text(it, f) else { continue };
-        let lower = t.to_lowercase();
-        let Some(pos) = words.iter().filter_map(|w| lower.find(w.as_str())).min() else {
+        // match on the original's characters: lower-casing the string can
+        // change its byte offsets (the Kelvin sign, a dotted capital I)
+        let chars: Vec<char> = t.chars().collect();
+        let low: Vec<char> = chars
+            .iter()
+            .map(|c| c.to_lowercase().next().unwrap_or(*c))
+            .collect();
+        let Some(pos) = words
+            .iter()
+            .filter_map(|w| {
+                let w: Vec<char> = w.chars().collect();
+                (!w.is_empty() && w.len() <= low.len())
+                    .then(|| low.windows(w.len()).position(|x| x == w.as_slice()))
+                    .flatten()
+            })
+            .min()
+        else {
             continue;
         };
-        let start = t[..pos].char_indices().rev().nth(50).map_or(0, |(i, _)| i);
-        let s: String = t[start..]
-            .chars()
+        let start = pos.saturating_sub(50);
+        let s: String = chars[start..]
+            .iter()
             .take(160)
-            .map(|c| if c == '\n' { ' ' } else { c })
+            .map(|c| if *c == '\n' { ' ' } else { *c })
             .collect();
         return Some(s);
     }
