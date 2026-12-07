@@ -1,0 +1,20 @@
+[package]
+name = "flynnos-projects"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS projects plugin (GH #50, #237, F-041): projects (PJ-n), stages (ST-n) and steps (SP-n) for the roadmap, the needs and tracks links, computed stage status (waiting from dependencies), progress weighted by effort, the @roadmap registry, CLU rules and the dependency ops. Writes only through TRON."
+license.workspace = true
+
+[dependencies]
+flynnos-items = { path = "../flynnos-items" }
+# The plugin registers through the kernel (Plugin, OpSpec) and its rules are
+# CLU rules (re-exported by flynnos-tron).
+flynnos-tron = { path = "../flynnos-tron" }
+serde_json = "1"
+
+[dev-dependencies]
+disc = { path = "../disc" }
+disc-store-file = { path = "../disc-store-file" }
+flynnos-tickets = { path = "../flynnos-tickets" }
