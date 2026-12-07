@@ -2,6 +2,7 @@
 id: gem.search
 kind: ui-action
 summary: Search every page (offline) (action gem.search)
+group: filter
 spec_hash: 67ba29f7c4089212
 ---
 

@@ -2,6 +2,7 @@
 id: ui.zoom
 kind: ui-action
 summary: Zoom the focused pane (and back) (action ui.zoom)
+group: open
 spec_hash: 171478ea098d182e
 ---
 

@@ -2,6 +2,7 @@
 id: tickets.saveview.go
 kind: ui-action
 summary: Save the view (action tickets.saveview.go)
+group: filter
 spec_hash: 03b39952fbbf0166
 ---
 

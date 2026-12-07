@@ -2,6 +2,7 @@
 id: tickets.edit.delete
 kind: ui-action
 summary: Delete the checklist row (action tickets.edit.delete)
+group: change
 spec_hash: f1e56c9633955e77
 ---
 

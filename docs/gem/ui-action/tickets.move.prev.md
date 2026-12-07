@@ -2,6 +2,7 @@
 id: tickets.move.prev
 kind: ui-action
 summary: Move the card one lane left (action tickets.move.prev)
+group: change
 spec_hash: 7258695dc5c25a08
 ---
 

@@ -2,6 +2,7 @@
 id: tickets.close.next
 kind: ui-action
 summary: Next resolution (action tickets.close.next)
+group: move
 spec_hash: 812c948b80346d1c
 ---
 

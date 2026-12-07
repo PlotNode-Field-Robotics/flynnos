@@ -1,8 +1,10 @@
 //! GEM CHECK. See `docs/gem/README.md` for the page format and the rules.
 
+pub mod combine;
 pub mod pages;
 pub mod surface;
 
+use flynnos_ui_core::gem::groups;
 use pages::{Page, TODO_MARK};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -69,7 +71,28 @@ fn load(root: &Path, it: &Item, out: &mut Vec<Problem>) -> Option<Page> {
             it.spec_hash()
         ));
     }
+    if it.kind == "ui-action" {
+        match page.group.as_deref() {
+            Some(g) if groups::group(g).is_some() => {}
+            Some(g) => bad(format!(
+                "{path}: `group: {g}` is not one of {}",
+                group_list()
+            )),
+            None => bad(format!(
+                "{path}: add a `group:` line to the front matter, one of {}",
+                group_list()
+            )),
+        }
+    }
     Some(page)
+}
+
+fn group_list() -> String {
+    groups::GROUPS
+        .iter()
+        .map(|g| g.id)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The result of the pull-request check.
@@ -315,7 +338,13 @@ pub fn read_base(root: &Path, base: &str) -> Result<Base, String> {
     };
     let paths: Vec<String> = listing
         .lines()
-        .filter(|l| l.ends_with(".md") && !l.ends_with("README.md"))
+        // `screens/` holds the generated combined pages (F-042), checked by
+        // `combine::check`, not pages of things: skip it here as `pages::list` does.
+        .filter(|l| {
+            l.ends_with(".md")
+                && !l.ends_with("README.md")
+                && !l.starts_with(&format!("{DIR}/screens/"))
+        })
         .map(str::to_owned)
         .collect();
     if paths.is_empty() {

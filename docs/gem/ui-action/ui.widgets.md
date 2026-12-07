@@ -2,6 +2,7 @@
 id: ui.widgets
 kind: ui-action
 summary: Widgets (action ui.widgets)
+group: global
 spec_hash: edc7f365c4f8c96a
 ---
 

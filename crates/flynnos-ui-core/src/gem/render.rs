@@ -15,6 +15,8 @@ pub enum LinkTarget {
     Page(String),
     /// An address outside FlynnOS: shown, never opened.
     External(String),
+    /// A heading of this same page (`#move`): the viewer scrolls to it.
+    Anchor(String),
 }
 
 /// A run of text in one style; `link` is an index into [`Rendered::links`].
@@ -39,6 +41,8 @@ pub struct Link {
 pub struct Rendered {
     pub lines: Vec<Vec<Seg>>,
     pub links: Vec<Link>,
+    /// Each heading's anchor (as GitHub names it) and its line.
+    pub anchors: Vec<(String, usize)>,
 }
 
 /// One word with its style, and whether a space goes before it.
@@ -135,7 +139,9 @@ fn inline(
                     } else if target.starts_with("http://") || target.starts_with("https://") {
                         Some(LinkTarget::External(target.clone()))
                     } else {
-                        None
+                        target
+                            .strip_prefix('#')
+                            .map(|a| LinkTarget::Anchor(a.to_string()))
                     };
                     if let Some(t) = t {
                         flush(&mut plain, &mut atoms, &mut glue);
@@ -183,6 +189,7 @@ struct Out<'a> {
     targets: Vec<LinkTarget>,
     /// Where each link's first cell is (set when it is laid out).
     first: Vec<Option<(usize, usize)>>,
+    anchors: Vec<(String, usize)>,
     width: usize,
     resolve: &'a dyn Fn(&str) -> Option<String>,
 }
@@ -303,6 +310,7 @@ pub fn render(body: &str, width: usize, resolve: &dyn Fn(&str) -> Option<String>
         lines: Vec::new(),
         targets: Vec::new(),
         first: Vec::new(),
+        anchors: Vec::new(),
         width,
         resolve,
     };
@@ -312,7 +320,16 @@ pub fn render(body: &str, width: usize, resolve: &dyn Fn(&str) -> Option<String>
     macro_rules! flush {
         () => {
             if let Some((f, r, role, text)) = para.take() {
+                let from = o.lines.len();
                 o.para(&text, &f, &r, role);
+                // the why is dimmed: it is the part you read last
+                if text.starts_with("Why:") {
+                    for seg in o.lines[from..].iter_mut().flatten() {
+                        if seg.role == Role::Text {
+                            seg.role = Role::TextDim;
+                        }
+                    }
+                }
             }
         };
     }
@@ -342,6 +359,7 @@ pub fn render(body: &str, width: usize, resolve: &dyn Fn(&str) -> Option<String>
             let level = 1 + h.chars().take_while(|c| *c == '#').count();
             let text = h.trim_start_matches('#').trim();
             o.blank();
+            o.anchors.push((super::groups::anchor(text), o.lines.len()));
             o.plain(
                 text.to_string(),
                 if level == 1 { Role::Accent } else { Role::Text },
@@ -405,6 +423,7 @@ pub fn render(body: &str, width: usize, resolve: &dyn Fn(&str) -> Option<String>
     Rendered {
         lines: o.lines,
         links,
+        anchors: o.anchors,
     }
 }
 

@@ -2,6 +2,7 @@
 id: ui.text.smaller
 kind: ui-action
 summary: Smaller text (action ui.text.smaller)
+group: global
 spec_hash: 9bd962d65728d6b3
 ---
 

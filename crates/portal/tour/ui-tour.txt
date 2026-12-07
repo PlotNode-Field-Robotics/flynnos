@@ -61,4 +61,10 @@
 45-gem-back: backspace
 46-gem-star: *
 47-gem-favourites: F
-48-gem-closed: q
+# The key pages: every screen's keys in one page, grouped. A letter jumps to
+# a group (`d` Finish, `v` Filter & views).
+48-gem-keys-search: F c / "tickets keys"
+49-gem-keys-page: enter l
+50-gem-keys-finish: d
+51-gem-keys-filter: v
+52-gem-closed: q

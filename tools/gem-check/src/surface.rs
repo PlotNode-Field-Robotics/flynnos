@@ -268,6 +268,38 @@ fn cli(v: &mut Vec<Item>) {
     }
 }
 
+/// One UI action as the registry has it, for the combined pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiAction {
+    pub id: String,
+    pub title: String,
+    /// `global`, `screen:x`, `panel:x` or `overlay:x`.
+    pub scope: String,
+    /// Default keys in display order.
+    pub keys: Vec<String>,
+}
+
+/// Every UI action of the installed lenses, sorted by id.
+pub fn ui_actions() -> Vec<UiAction> {
+    let mut m = Model::new();
+    for l in portal_live::registry_lenses() {
+        let id = l.id();
+        m.install(l).unwrap_or_else(|e| panic!("lens {id}: {e}"));
+    }
+    let mut v: Vec<UiAction> = m
+        .registry()
+        .iter()
+        .map(|a| UiAction {
+            id: a.id.to_string(),
+            title: a.title.clone(),
+            scope: a.scope.to_string(),
+            keys: a.keys.iter().map(ToString::to_string).collect(),
+        })
+        .collect();
+    v.sort_by(|a, b| a.id.cmp(&b.id));
+    v
+}
+
 fn ui(v: &mut Vec<Item>) {
     let mut m = Model::new();
     let mut lenses: Vec<String> = Vec::new();

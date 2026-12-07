@@ -13,6 +13,10 @@ pub struct Page {
     pub kind: String,
     pub summary: String,
     pub spec_hash: String,
+    /// `group: <id>`: which group of its screen's combined page an action is
+    /// listed under (F-042). Required on every `ui-action` page, see
+    /// [`flynnos_ui_core::gem::groups`].
+    pub group: Option<String>,
     /// `text_unchanged: <reason>`: this change needs no text update (the
     /// hash was stamped with `--text-unchanged`). Honoured once, see `lib.rs`.
     pub text_unchanged: Option<String>,
@@ -47,6 +51,7 @@ impl Page {
             kind: get("kind")?,
             summary: get("summary")?,
             spec_hash: get("spec_hash")?,
+            group: opt("group"),
             text_unchanged: opt("text_unchanged"),
             body: body.to_string(),
         })
@@ -64,6 +69,7 @@ impl Page {
             &self.id,
             &self.kind,
             &self.summary,
+            self.group.as_deref(),
             hash,
             text_unchanged,
             &self.body,
@@ -75,15 +81,17 @@ fn render(
     id: &str,
     kind: &str,
     summary: &str,
+    group: Option<&str>,
     hash: &str,
     unchanged: Option<&str>,
     body: &str,
 ) -> String {
+    let group = group.map(|g| format!("group: {g}\n")).unwrap_or_default();
     let extra = unchanged
         .map(|r| format!("text_unchanged: {r}\n"))
         .unwrap_or_default();
     format!(
-        "---\nid: {id}\nkind: {kind}\nsummary: {summary}\nspec_hash: {hash}\n{extra}---\n{body}"
+        "---\nid: {id}\nkind: {kind}\nsummary: {summary}\n{group}spec_hash: {hash}\n{extra}---\n{body}"
     )
 }
 
@@ -93,7 +101,15 @@ pub fn stub(it: &Item) -> String {
         "\n# {}\n\n{TODO_MARK}: a one-line plain-words explanation, two or three examples, and the why.\n",
         it.id
     );
-    render(&it.id, it.kind, &it.summary, &it.spec_hash(), None, &body)
+    render(
+        &it.id,
+        it.kind,
+        &it.summary,
+        None,
+        &it.spec_hash(),
+        None,
+        &body,
+    )
 }
 
 /// Every page file under `docs/gem` (repo-relative, `/`-separated), the
@@ -105,7 +121,8 @@ pub fn list(root: &Path) -> Vec<String> {
         return out;
     };
     for d in dirs.flatten() {
-        if !d.path().is_dir() {
+        // `screens` holds the generated combined pages, not pages of things
+        if !d.path().is_dir() || d.file_name() == "screens" {
             continue;
         }
         let Ok(files) = std::fs::read_dir(d.path()) else {

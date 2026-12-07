@@ -2,6 +2,7 @@
 id: tickets.sort
 kind: ui-action
 summary: Sort by the next column (action tickets.sort)
+group: filter
 spec_hash: 3e20bafd1dcdc091
 ---
 

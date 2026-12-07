@@ -2,6 +2,7 @@
 id: tickets.new
 kind: ui-action
 summary: New ticket (kind first) (action tickets.new)
+group: create
 spec_hash: 40fdc45f42fa0370
 ---
 
