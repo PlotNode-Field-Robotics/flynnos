@@ -93,7 +93,7 @@ pub fn preview(b: &Bound, blob: File) -> Value {
         if !text.is_empty() {
             text.push('\u{c}');
         }
-        text.push_str(&t.all());
+        text.push_str(&lines(&t.all()));
         if text.len() > TEXT_MAX {
             let mut cut = TEXT_MAX;
             while !text.is_char_boundary(cut) {
@@ -107,6 +107,12 @@ pub fn preview(b: &Bound, blob: File) -> Value {
     out["text"] = json!(text);
     out["text_truncated"] = json!(truncated);
     out
+}
+
+/// pdfium ends lines with CR LF (or a bare CR): plain newlines, so no
+/// carriage return reaches a screen as a replacement character.
+fn lines(t: &str) -> String {
+    t.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// The most text the viewer's whole-document text job returns, in bytes.
@@ -195,7 +201,7 @@ pub fn page(b: &Bound, blob: File, n: u32, width: u32) -> Value {
         Err(e) => out["render_error"] = json!(e.to_string()),
     }
     if let Ok(t) = p.text() {
-        let mut text = t.all();
+        let mut text = lines(&t.all());
         let truncated = cut(&mut text, TEXT_MAX);
         out["text"] = json!(text);
         out["text_truncated"] = json!(truncated);
@@ -221,7 +227,7 @@ pub fn text(b: &Bound, blob: File) -> Value {
     let mut truncated = count > DOC_TEXT_PAGES;
     for i in 0..count.min(DOC_TEXT_PAGES) {
         let mut t = match pages.get(i) {
-            Ok(p) => p.text().map(|t| t.all()).unwrap_or_default(),
+            Ok(p) => p.text().map(|t| lines(&t.all())).unwrap_or_default(),
             Err(_) => String::new(),
         };
         if cut(&mut t, DOC_TEXT_MAX.saturating_sub(used)) {

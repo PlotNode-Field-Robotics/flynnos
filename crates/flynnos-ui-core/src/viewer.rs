@@ -397,9 +397,17 @@ impl Viewer {
         };
         match src.view_open(&it.blob) {
             Ok(d) => {
-                // nothing to draw as a picture here: show the text
-                self.text_mode = d.format == ViewFormat::Pdf && d.note.is_some();
+                // A PDF opens as its text (Flynn, 2026-12-07): the half-block
+                // picture is too coarse to read until PORTAL draws real
+                // images (FT-79). `t` shows the picture.
+                let pdf = d.format == ViewFormat::Pdf;
+                self.text_mode = pdf;
                 self.doc = Some(d);
+                if pdf {
+                    // every page's text, so J/K and search have it; without it
+                    // page 1's text from the open is still shown
+                    let _ = self.ensure_texts(src);
+                }
             }
             Err(e) => self.err = Some(e),
         }
@@ -1247,6 +1255,7 @@ impl Viewer {
             vm.lines = vec![vec![Span::new(
                 match d.format {
                     ViewFormat::Other => "nothing to show for this kind of file (yet)",
+                    ViewFormat::Pdf => "this page has no text (a scan?) · t shows the picture",
                     _ => "(empty)",
                 },
                 Role::TextDim,
