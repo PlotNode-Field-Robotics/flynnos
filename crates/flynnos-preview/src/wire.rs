@@ -168,12 +168,36 @@ pub fn recv(s: &UnixStream, deadline: std::time::Instant) -> io::Result<Request>
     })
 }
 
-/// Read one answer line, at most `max` bytes.
-pub fn read_answer(s: &UnixStream, max: usize) -> io::Result<Vec<u8>> {
+/// Read one answer line, at most `max` bytes, all of it by `deadline` (one
+/// deadline for the whole answer, not a timeout per read).
+pub fn read_answer(
+    s: &UnixStream,
+    max: usize,
+    deadline: std::time::Instant,
+) -> io::Result<Vec<u8>> {
     let mut b = Vec::new();
-    s.take(max as u64 + 1).read_to_end(&mut b)?;
-    if b.len() > max {
-        return Err(io::Error::other(format!("answer over {max} bytes")));
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the answer took too long",
+            ));
+        }
+        s.set_read_timeout(Some(left))?;
+        let n = match (&*s).read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            break;
+        }
+        b.extend_from_slice(&chunk[..n]);
+        if b.len() > max {
+            return Err(io::Error::other(format!("answer over {max} bytes")));
+        }
     }
     while b.last() == Some(&b'\n') {
         b.pop();

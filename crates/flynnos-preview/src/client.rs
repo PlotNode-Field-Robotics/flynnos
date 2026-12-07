@@ -28,8 +28,12 @@ use std::time::Duration;
 /// `flynnos-preview.socket`).
 pub const DEFAULT_SOCKET: &str = "/run/flynnos-preview/preview.sock";
 
-/// The largest answer read from the service: the worker's cap plus room.
-pub const MAX_ANSWER: usize = 1024 * 1024 + 4096;
+/// Room for what the service adds around a worker's answer (the jail
+/// report, the wire version, JSON escaping of rebuilt fields).
+pub const ANSWER_HEADROOM: usize = 64 * 1024;
+/// The largest preview answer read from the service: the worker's cap plus
+/// headroom.
+pub const MAX_ANSWER: usize = 1024 * 1024 + ANSWER_HEADROOM;
 
 /// What the service says about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +82,8 @@ impl PreviewClient {
         use std::os::fd::AsRawFd;
         let s = std::os::unix::net::UnixStream::connect(&self.socket)
             .map_err(|e| format!("the preview service is not reachable: {e}"))?;
-        s.set_read_timeout(Some(self.timeout)).ok();
+        // one deadline for the whole request and answer
+        let deadline = std::time::Instant::now() + self.timeout;
         s.set_write_timeout(Some(self.timeout)).ok();
         let mut line = req.to_string().into_bytes();
         line.push(b'\n');
@@ -89,7 +94,7 @@ impl PreviewClient {
         )
         .map_err(|e| format!("send to the preview service: {e}"))?;
         let _ = s.shutdown(std::net::Shutdown::Write);
-        let b = wire::read_answer(&s, max)
+        let b = wire::read_answer(&s, max, deadline)
             .map_err(|e| format!("answer from the preview service: {e}"))?;
         let v: Value =
             serde_json::from_slice(&b).map_err(|_| "the preview service's answer is not JSON")?;
@@ -134,7 +139,7 @@ impl PreviewClient {
             ),
             _ => (
                 json!({"v": wire::V, "op": "job", "media": media, "job": job.to_json()}),
-                crate::VIEW_MAX_OUTPUT + 4096,
+                crate::VIEW_MAX_OUTPUT + ANSWER_HEADROOM,
             ),
         };
         let v = match self.ask_max(&req, Some(blob), max) {

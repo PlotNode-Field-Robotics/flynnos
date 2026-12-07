@@ -463,3 +463,122 @@ fn the_service_refuses_a_bad_job() {
         assert_eq!(r["kind"], "failed", "{job}: {r}");
     }
 }
+
+/// A box with the service's socket never falls back to a local worker:
+/// when the service does not answer, the viewer refuses, saying why (#261).
+#[test]
+fn the_viewer_fails_closed_when_the_service_is_down() {
+    use flynnos_preview::viewer::Viewer;
+    let d = TempDir::new();
+    let mut v = Viewer::new(
+        Some(flynnos_preview::Worker::new(
+            PathBuf::from(env!("CARGO_BIN_EXE_flynnos-preview")),
+            flynnos_preview::Limits::default(),
+        )),
+        d.path().join("cache"),
+    );
+    v.service_or_closed(PreviewClient::new(d.path().join("gone.sock")));
+    assert!(v.worker.is_none());
+    assert!(v.no_worker.contains("not answering"), "{}", v.no_worker);
+    let png = data("pic.png");
+    let p = d.path().join("i.png");
+    std::fs::write(&p, &png).unwrap();
+    let o = v.page(
+        &|| std::fs::File::open(&p),
+        &flynnos_blobs::BlobId::of(&png),
+        "image/png",
+        1,
+        40,
+    );
+    assert!(
+        matches!(&o, Outcome::Failed { reason } if reason.contains("not reachable")),
+        "{o:?}"
+    );
+}
+
+/// A stand-in service whose pdfium build changes between hellos, and which
+/// answers every job with an image page; how many hellos it got.
+fn fake_service(sock: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let l = UnixListener::bind(sock).unwrap();
+    let hellos = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hellos.clone();
+    let mut png = Vec::new();
+    image::DynamicImage::new_rgb8(40, 20)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let b64 = flynnos_preview::b64::encode(&png);
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { continue };
+            let mut b = [0u8; 4096];
+            let n = c.read(&mut b).unwrap_or(0);
+            let a = if String::from_utf8_lossy(&b[..n]).contains("hello") {
+                let k = h.fetch_add(1, SeqCst);
+                format!(r#"{{"v":1,"pdfium_id":"pdfium-{k}","deriver_version":2}}"#)
+            } else {
+                format!(
+                    r#"{{"v":1,"jail":{{"rlimits":true,"landlock":"none","seccomp":"allowlist"}},"result":{{"kind":"page","page":1,"pages":1,"width":40,"height":20,"png":"{b64}"}}}}"#
+                )
+            };
+            let _ = c.write_all(a.as_bytes());
+        }
+    });
+    hellos
+}
+
+/// On a cache miss the viewer asks the service which pdfium it runs now.
+#[test]
+fn the_viewer_learns_the_services_pdfium_again_on_a_miss() {
+    use flynnos_preview::viewer::Viewer;
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = TempDir::new();
+    let sock = d.path().join("fake.sock");
+    let hellos = fake_service(&sock);
+    let mut v = Viewer::new(None, d.path().join("cache"));
+    v.use_service(PreviewClient::new(&sock)).unwrap();
+    let png = data("pic.png");
+    let p = d.path().join("i.png");
+    std::fs::write(&p, &png).unwrap();
+    let id = flynnos_blobs::BlobId::of(&png);
+    let o = v.page(&|| std::fs::File::open(&p), &id, "image/png", 1, 40);
+    assert_eq!(o.kind(), "page", "{o:?}");
+    assert_eq!(
+        hellos.load(SeqCst),
+        2,
+        "one at use_service, one on the miss"
+    );
+    let pid = v.service.as_ref().unwrap().1.lock().unwrap().clone();
+    assert_eq!(pid.as_deref(), Some("pdfium-1"));
+    // a hit asks nothing
+    let o = v.page(&|| std::fs::File::open(&p), &id, "image/png", 1, 40);
+    assert_eq!(o.kind(), "page");
+    assert_eq!(hellos.load(SeqCst), 2);
+}
+
+/// One deadline for the whole answer: a service that dribbles bytes is cut
+/// off at the client's timeout, not reset by every byte.
+#[test]
+fn a_dribbling_service_is_cut_off_at_the_deadline() {
+    let d = TempDir::new();
+    let sock = d.path().join("slow.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut c, _)) = l.accept() {
+            let mut b = [0u8; 4096];
+            let _ = c.read(&mut b);
+            for _ in 0..100 {
+                if c.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+    let mut c = PreviewClient::new(&sock);
+    c.timeout = Duration::from_millis(800);
+    let t = Instant::now();
+    let r = c.hello();
+    assert!(r.is_err());
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+}

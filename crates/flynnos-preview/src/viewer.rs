@@ -96,9 +96,13 @@ pub fn bucket_width(w: u32) -> u32 {
 /// the cache.
 #[derive(Debug, Clone)]
 pub struct Viewer {
-    /// The preview service, and the pdfium build it said it runs. Used
-    /// before `worker` when set.
-    pub service: Option<(crate::client::PreviewClient, Option<String>)>,
+    /// The preview service, and the pdfium build it last said it runs
+    /// (asked again on every cache miss). When set, it is the only way jobs
+    /// run: never the local worker.
+    pub service: Option<(
+        crate::client::PreviewClient,
+        std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    )>,
     pub worker: Option<Worker>,
     /// Why there is no worker, for the "can't render here" message.
     pub no_worker: String,
@@ -128,9 +132,22 @@ impl Viewer {
     /// runs). Refused, changing nothing, when the service does not answer.
     pub fn use_service(&mut self, client: crate::client::PreviewClient) -> Result<(), String> {
         let info = client.hello()?;
-        self.service = Some((client, info.pdfium_id));
+        self.service = Some((
+            client,
+            std::sync::Arc::new(std::sync::Mutex::new(info.pdfium_id)),
+        ));
         self.no_worker.clear();
         Ok(())
+    }
+
+    /// Use this service; if it does not answer now, keep it anyway (each
+    /// job asks it again) and run nothing else.
+    pub fn service_or_closed(&mut self, client: crate::client::PreviewClient) {
+        if let Err(e) = self.use_service(client.clone()) {
+            self.service = Some((client, std::sync::Arc::new(std::sync::Mutex::new(None))));
+            self.no_worker = format!("the preview service is not answering ({e})");
+        }
+        self.worker = None;
     }
 
     /// Can this viewer run jobs at all?
@@ -142,9 +159,20 @@ impl Viewer {
     /// (by the service, else the local worker) and cache a final result.
     pub fn job(&self, file: File, blob: &flynnos_blobs::BlobId, media: &str, job: &Job) -> Outcome {
         if let Some((c, pid)) = &self.service {
+            let known = pid.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(o) = self.cache.get_job(blob, media, known.as_deref(), job) {
+                return o;
+            }
+            // a miss: ask the service which pdfium it runs now (it may have
+            // restarted with another), so the answer is cached under it
+            let now = match c.hello() {
+                Ok(i) => i.pdfium_id,
+                Err(m) => return failed(m),
+            };
+            *pid.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
             return self
                 .cache
-                .job_or_with(blob, media, pid.as_deref(), job, || {
+                .job_or_with(blob, media, now.as_deref(), job, || {
                     c.job(&file, media, job)
                 });
         }
@@ -161,12 +189,11 @@ impl Viewer {
     /// rendered on this box, and say so.
     pub fn discover(cache_dir: impl Into<PathBuf>) -> Viewer {
         let mut v = Viewer::new(None, cache_dir);
-        // the preview service, when this box runs one (ARCADE)
-        if cfg!(target_os = "linux")
-            && Path::new(crate::client::DEFAULT_SOCKET).exists()
-            && v.use_service(crate::client::PreviewClient::system())
-                .is_ok()
-        {
+        // the preview service, when this box runs one (ARCADE): then it is
+        // the only way, even when it does not answer now (fail closed: never
+        // the local, unpinned worker as flynnosd's own user)
+        if cfg!(target_os = "linux") && Path::new(crate::client::DEFAULT_SOCKET).exists() {
+            v.service_or_closed(crate::client::PreviewClient::system());
             return v;
         }
         if !cfg!(target_os = "linux") {
