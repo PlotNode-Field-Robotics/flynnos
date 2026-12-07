@@ -372,3 +372,36 @@ fn a_very_long_body_says_what_is_not_shown() {
     assert!(t.contains("earlier line(s) not shown"), "{t}");
     assert!(t.contains("line 59"));
 }
+
+#[test]
+fn p_in_the_article_pins_and_does_not_open_the_roadmap() {
+    use flynnos_ui_core::roadmap::{FakeRoadmap, RoadmapLens};
+    let mut m = Model::new();
+    m.update(Event::Resize {
+        cols: 140,
+        rows: 40,
+    });
+    m.update(Event::Key(KeyPress::parse("esc").unwrap()));
+    m.install(Box::new(RoadmapLens::new(Box::new(FakeRoadmap::sample()))))
+        .unwrap();
+    m.install(Box::new(CodexLens::new(Box::new(FakeCodex::sample()))))
+        .unwrap();
+    keys(&mut m, "p");
+    open_top(&mut m);
+    keys(&mut m, "P");
+    assert_eq!(
+        m.overlays().last().map(String::as_str),
+        Some("codex.article")
+    );
+    assert!(doc(&mut m).right.contains("pinned"));
+    // outside the Codex the global P is the roadmap's
+    keys(&mut m, "q");
+    keys(&mut m, "q");
+    keys(&mut m, "P");
+    assert!(
+        m.overlays().iter().all(|o| !o.starts_with("codex")),
+        "{:?}",
+        m.overlays()
+    );
+    assert!(!m.overlays().is_empty(), "the roadmap opened");
+}

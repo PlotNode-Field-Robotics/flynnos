@@ -1,0 +1,44 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                                                            Flynn
+
+ ┏━ PROJECTS › ROADMAP ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+ ┃ F L Y N N O S   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·    ┃
+ ┃ 12 stages · 11 of 23 steps done · 48%                                                                                                            ┃
+ ┃ ·   ·   ·   ·   ·┏━ STAGE · ARCADE BOX ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓ ·   ·   ·   ·    ┃
+ ┃ ┌────────────────┃ ST-3 hardware · done · 100%   effort 2   steps 1/1                                                         ┃                  ┃
+ ┃ │ Stage 0 · Repo ┃                                                                                                            ┃ ·   ·   ·   ·    ┃
+ ┃ │ public repo, fr┃ GOAL                                                                       │LINKED                         ┃                  ┃
+ ┃ │ done · 100%    ┃ HA Yellow, CM4 8GB, NVMe                                                   │asset AS-1                     ┃ ·   ·   ·   ·    ┃
+ ┃ └────────────────┃                                                                            │ARCADE                         ┃                  ┃
+ ┃ ·   ·   ·   ·   ·┃ EXIT REQUIREMENTS                                                          │                               ┃ ·   ·   ·   ·    ┃
+ ┃              ┌───┃ ✓ ARCADE box works end to end                                              │                               ┃                  ┃
+ ┃ ·   ·   ·   ·│  ·┃ ✓ Flynn has tried it                                                       │                               ┃ ·   ·   ·   ·    ┃
+ ┃ ┏━━━━━━━━━━━━━━━━┃                                                                            │                               ┃                  ┃
+ ┃ ┃ Assets + files ┃ DEPENDS ON                                                                 │                               ┃ ·   ·   ·   ·    ┃
+ ┃ ┃ assets, attachm┃ nothing: it can start any time                                             │                               ┃                  ┃
+ ┃ ┃ done · 100%    ┃                                                                            │                               ┃ ·   ·   ·   ·    ┃
+ ┃ ┗━━━━━━━━━━━━━━━━┃ UNLOCKS                                                                    │                               ┃                  ┃
+ ┃ ·   ·   ·   ·│  ·┃ [·] Device access · 0%                                                     │                               ┃ ·   ·   ·   ·    ┃
+ ┃              │───┃                                                                            │                               ┃                  ┃
+ ┃ ·   ·   ·   ·▼  ·┃ STEPS · 1 / 1                                                              │                               ┃ ·   ·   ·   ·    ┃
+ ┃ ┏━━━━━━━━━━━━━━━━┃ ▌✓ Flash and boot                                     AS-1              e2 │                               ┃                  ┃
+ ┃ ┃ Remote MCP go-l┃                                                                            │                               ┃ ·   ·   ·   ·    ┃
+ ┃ ┃ mcp.plotnode.io┃                                                                            │                               ┃                  ┃
+ ┃ ┃ blocked · 60%  ┃                                                                            │                               ┃ ·   ·   ·   ·    ┃
+ ┃ ┗━━━━━━━━━━━━━━━━┃                                                                            │                               ┃                  ┃
+ ┃ ·   ·   ·   ·   ·┃                                                                            │                               ┃ ·   ·   ·   ·    ┃
+ ┃                  ┃                                                                            │                               ┃                  ┃
+ ┃ ·   ·   ·   ·   ·┃                                                                            │                               ┃ ·   ·   ·   ·    ┃
+ ┃                  ┃                                                                            │                               ┃                  ┃
+ ┃ ·   ·   ·   ·   ·┃                                                                            │                               ┃ ·   ·   ·   ·    ┃
+ ┃                  ┃                                                                            │                               ┃                  ┃
+ ┃ ·   ·   ·   ·   ·┃                                                                            │                               ┃ ·   ·   ·   ·    ┃
+ ┃                  ┃                                                                            │                               ┃                  ┃
+ ┃ ·   ·   ·   ·   ·┃                                                                            │                               ┃ ·   ·   ·   ·    ┃
+ ┃                  ┃                                                                            │                               ┃                  ┃
+ ┃ ·   ·   ·   ·   ·┃ j k step · f jump to a stage · esc back to the chart                                                       ┃ ·   ·   ·   ·    ┃
+ ┃ STATUS ▬▬ in desi┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛erred             ┃
+ ┃ SHAPE ┌┐ software   ╱╲ hardware   ╭╮ firmware   f letters   border share = progress · line weight = effort · x/y = steps·   ·   ·   ·   ·   ·    ┃
+ ┃ j k step · f jump to a stage · esc back to the chart                                                                                             ┃
+ ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+
+ NORMAL  main › claude · live › roadmap.stage   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live                ? keys    14pt

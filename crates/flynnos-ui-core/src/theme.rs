@@ -58,10 +58,20 @@ pub enum Role {
     Danger,
     /// The faint background grid.
     Grid,
+    /// Roadmap: a stage in design (blue).
+    Design,
+    /// Roadmap: a stage ready to build (teal).
+    Ready,
+    /// Roadmap: a finished stage (green).
+    Done,
+    /// Roadmap: a deferred stage (violet).
+    Deferred,
+    /// The accent at half strength: the low half of a pulse.
+    AccentDim,
 }
 
 impl Role {
-    pub const ALL: [Role; 15] = [
+    pub const ALL: [Role; 20] = [
         Role::Bg,
         Role::BootBg,
         Role::Pane,
@@ -77,6 +87,11 @@ impl Role {
         Role::Warn,
         Role::Danger,
         Role::Grid,
+        Role::Design,
+        Role::Ready,
+        Role::Done,
+        Role::Deferred,
+        Role::AccentDim,
     ];
 
     fn index(self) -> usize {
@@ -153,6 +168,11 @@ impl Theme {
             (Role::Warn, "#FFC247", 11),
             (Role::Danger, "#FF4D4D", 9),
             (Role::Grid, "#13202A", 0),
+            (Role::Design, "#5B9BFF", 12),
+            (Role::Ready, "#3FD0C9", 6),
+            (Role::Done, "#7FE3A0", 10),
+            (Role::Deferred, "#9A8CFF", 13),
+            (Role::AccentDim, "#23A4AD", 6),
         ];
         match Theme::from_rows("field-kit", "Field Kit", &rows) {
             Ok(t) => t,
@@ -238,6 +258,12 @@ mod tests {
             (Role::Danger, 40.0),
             (Role::TextDim, 35.0),
             (Role::TextMuted, 20.0),
+            // the roadmap's status colours: borders and short labels
+            (Role::Design, 45.0),
+            (Role::Ready, 60.0),
+            (Role::Done, 70.0),
+            (Role::Deferred, 45.0),
+            (Role::AccentDim, 45.0),
         ];
         for (role, floor) in floors {
             for bg in [Role::Bg, Role::Pane, Role::BootBg] {

@@ -21,6 +21,7 @@ pub const TERMINAL_KEYS: &[(&str, &str)] = &[("host", "a Host from the owner's s
 pub(crate) fn lenses_over(
     shared: std::sync::Arc<crate::state::Shared>,
     gem: Box<dyn flynnos_ui_core::gem::GemBackend>,
+    roadmap: Box<dyn flynnos_ui_core::roadmap::RoadmapBackend>,
     codex: Box<dyn flynnos_ui_core::codex::CodexBackend>,
 ) -> Vec<Box<dyn flynnos_ui_core::Lens>> {
     vec![
@@ -36,6 +37,8 @@ pub(crate) fn lenses_over(
         Box::new(flynnos_ui_core::gem::GemLens::new(gem)),
         // the Codex: reads and writes over its own link, made on first use
         Box::new(flynnos_ui_core::codex::CodexLens::new(codex)),
+        // the Projects roadmap: `get @roadmap` over its own link, on first use
+        Box::new(flynnos_ui_core::roadmap::RoadmapLens::new(roadmap)),
     ]
 }
 
@@ -46,9 +49,10 @@ pub(crate) fn lenses_over(
 pub(crate) fn lenses_as_installed(
     shared: std::sync::Arc<crate::state::Shared>,
     gem: Box<dyn flynnos_ui_core::gem::GemBackend>,
+    roadmap: Box<dyn flynnos_ui_core::roadmap::RoadmapBackend>,
     codex: Box<dyn flynnos_ui_core::codex::CodexBackend>,
 ) -> Vec<Box<dyn flynnos_ui_core::Lens>> {
-    lenses_over(shared, gem, codex)
+    lenses_over(shared, gem, roadmap, codex)
         .into_iter()
         .map(|l| {
             if l.id() == "tickets" {

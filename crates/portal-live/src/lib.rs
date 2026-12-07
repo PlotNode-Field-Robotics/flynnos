@@ -26,6 +26,7 @@ pub mod fixtures;
 pub mod gem;
 pub mod gem_backend;
 pub mod logs;
+pub mod roadmap_backend;
 pub mod state;
 pub mod system;
 pub mod terminal;
@@ -45,6 +46,7 @@ pub fn registry_lenses() -> Vec<Box<dyn flynnos_ui_core::Lens>> {
     gem::lenses_as_installed(
         std::sync::Arc::new(Shared::new(Link::Connecting)),
         Box::new(gem_backend::McpGem::new(None, None)),
+        Box::new(flynnos_ui_core::roadmap::FakeRoadmap::sample()),
         Box::new(flynnos_ui_core::codex::FakeCodex::empty()),
     )
 }

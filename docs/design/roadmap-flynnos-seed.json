@@ -1,0 +1,497 @@
+{
+ "ops": [
+  {
+   "op": "create",
+   "kind": "project",
+   "as": "$p",
+   "fields": {
+    "name": "FlynnOS",
+    "status": "active",
+    "body": "The Everything App's runtime: tickets, assets, knowledge and the roadmap, on the owner's own machines. Stages follow the build order of F-035 and the README stage table."
+   }
+  },
+  {
+   "op": "create",
+   "kind": "stage",
+   "as": "$s0",
+   "parent": "$p",
+   "fields": {
+    "name": "Clean slate",
+    "type": "software",
+    "status": "done",
+    "goal": "This repository: the OS crates with their history, normal CI, a PR merges on green with nobody pressing anything.",
+    "exit": [
+     "OS crates with history imported",
+     "CI runs fmt, clippy, tests and cargo-deny on free Actions",
+     "A PR merges on green"
+    ]
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s0_0",
+   "parent": "$s0",
+   "fields": {
+    "text": "Import the OS crates with their history",
+    "effort": 1,
+    "done": true
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s0_1",
+   "parent": "$s0",
+   "fields": {
+    "text": "Normal CI on free GitHub Actions",
+    "effort": 2,
+    "done": true
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s0_2",
+   "parent": "$s0",
+   "fields": {
+    "text": "A PR merges on green with nobody pressing anything",
+    "effort": 1,
+    "done": true
+   }
+  },
+  {
+   "op": "create",
+   "kind": "stage",
+   "as": "$s1",
+   "parent": "$p",
+   "fields": {
+    "name": "Tickets and MCP",
+    "type": "software",
+    "status": "done",
+    "goal": "Claude plans, tracks and closes its next batch of work only in FlynnOS tickets, through FlynnOS's MCP tools.",
+    "exit": [
+     "Claude opens, updates and closes a batch through MCP only",
+     "Runs on a Mac first"
+    ]
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s1_0",
+   "parent": "$s1",
+   "fields": {
+    "text": "Kernel: DISC ledger, TRAIL, TRON, CLU rules",
+    "effort": 5,
+    "done": true
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s1_1",
+   "parent": "$s1",
+   "fields": {
+    "text": "Items, links and the ticket plugin (Sea)",
+    "effort": 5,
+    "done": true
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s1_2",
+   "parent": "$s1",
+   "fields": {
+    "text": "MCP server with plan/apply and expected_version",
+    "effort": 3,
+    "done": true
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s1_3",
+   "parent": "$s1",
+   "fields": {
+    "text": "Assets, places, readings and the attachments + preview worker",
+    "effort": 5,
+    "done": true
+   }
+  },
+  {
+   "op": "create",
+   "kind": "stage",
+   "as": "$s2",
+   "parent": "$p",
+   "fields": {
+    "name": "Human view",
+    "type": "software",
+    "status": "in_progress",
+    "goal": "A ticket can be added from a phone and an AI sees it over MCP.",
+    "exit": [
+     "Mac main view and tickets view in PORTAL",
+     "A ticket added from a phone shows up over MCP",
+     "flynnosd runs on ARCADE"
+    ]
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s2_0",
+   "parent": "$s2",
+   "fields": {
+    "text": "PORTAL main view and tickets view",
+    "effort": 5,
+    "done": true
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s2_1",
+   "parent": "$s2",
+   "fields": {
+    "text": "GEM pages and the combined GEM page per screen",
+    "effort": 3
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s2_2",
+   "parent": "$s2",
+   "fields": {
+    "text": "flynnosd on ARCADE",
+    "effort": 3
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s2_3",
+   "parent": "$s2",
+   "fields": {
+    "text": "Phone capture of a ticket",
+    "effort": 3
+   }
+  },
+  {
+   "op": "create",
+   "kind": "stage",
+   "as": "$s3",
+   "parent": "$p",
+   "fields": {
+    "name": "Shared viewer and editor",
+    "type": "software",
+    "status": "in_progress",
+    "goal": "One viewer and editor for text, images and PDF, used by every screen (F-024, #209).",
+    "exit": [
+     "Open a file from a ticket or article and read it in PORTAL",
+     "Edit text with the revise op",
+     "PDF through the jailed preview service"
+    ]
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s3_0",
+   "parent": "$s3",
+   "fields": {
+    "text": "The @view read path",
+    "effort": 2
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s3_1",
+   "parent": "$s3",
+   "fields": {
+    "text": "The revise op",
+    "effort": 2
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s3_2",
+   "parent": "$s3",
+   "fields": {
+    "text": "Jailed preview service with pinned libpdfium",
+    "effort": 3
+   }
+  },
+  {
+   "op": "create",
+   "kind": "stage",
+   "as": "$s4",
+   "parent": "$p",
+   "fields": {
+    "name": "Codex",
+    "type": "software",
+    "status": "in_progress",
+    "goal": "The Knowledge Store: articles (CDX-n) with every stored file, text search first, linked to tickets and assets (F-041, #207).",
+    "exit": [
+     "An article holds claims marked source says, Flynn saw, tested or disputed",
+     "Search finds an article by text",
+     "The KB pop-up shows possibly related articles"
+    ]
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s4_0",
+   "parent": "$s4",
+   "fields": {
+    "text": "Article kind and ids",
+    "effort": 3
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s4_1",
+   "parent": "$s4",
+   "fields": {
+    "text": "Text search (FTS5)",
+    "effort": 3
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s4_2",
+   "parent": "$s4",
+   "fields": {
+    "text": "Link articles to tickets and assets",
+    "effort": 2
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s4_3",
+   "parent": "$s4",
+   "fields": {
+    "text": "Flynn's preferences article pinned",
+    "effort": 1
+   }
+  },
+  {
+   "op": "create",
+   "kind": "stage",
+   "as": "$s5",
+   "parent": "$p",
+   "fields": {
+    "name": "Projects roadmap",
+    "type": "software",
+    "status": "in_progress",
+    "goal": "The roadmap of stages inside FlynnOS (#50, #237, F-041): flow chart, status from dependencies, progress from steps.",
+    "exit": [
+     "Projects, stages and steps made, edited and deleted through MCP",
+     "PORTAL draws the flow chart and the stage pop-up",
+     "Progress follows closed tickets"
+    ]
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s5_0",
+   "parent": "$s5",
+   "fields": {
+    "text": "Core: kinds, links, computed status and progress, MCP ops",
+    "effort": 5
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s5_1",
+   "parent": "$s5",
+   "fields": {
+    "text": "PORTAL roadmap lens and stage pop-up",
+    "effort": 5
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s5_2",
+   "parent": "$s5",
+   "fields": {
+    "text": "Seed the FlynnOS roadmap",
+    "effort": 1
+   }
+  },
+  {
+   "op": "create",
+   "kind": "stage",
+   "as": "$s6",
+   "parent": "$p",
+   "fields": {
+    "name": "Knowledge base and backups",
+    "type": "software",
+    "status": "in_design",
+    "goal": "Three real questions about the owner's own things get right, labelled answers.",
+    "exit": [
+     "Three real questions answered with labelled sources",
+     "A restore of the data from backup is practised"
+    ]
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s6_0",
+   "parent": "$s6",
+   "fields": {
+    "text": "Backups of the ledger and blobs",
+    "effort": 5
+   }
+  },
+  {
+   "op": "create",
+   "kind": "step",
+   "as": "$s6_1",
+   "parent": "$s6",
+   "fields": {
+    "text": "Three real questions as a test",
+    "effort": 3
+   }
+  },
+  {
+   "op": "create",
+   "kind": "stage",
+   "as": "$s7",
+   "parent": "$p",
+   "fields": {
+    "name": "Notes, lists and calendar",
+    "type": "software",
+    "status": "in_design",
+    "goal": "A note written on the phone becomes a ticket, with a list hanging off it; a week runs from FlynnOS's calendar.",
+    "exit": [
+     "A phone note becomes a ticket",
+     "A week runs from FlynnOS's calendar"
+    ]
+   }
+  },
+  {
+   "op": "create",
+   "kind": "stage",
+   "as": "$s8",
+   "parent": "$p",
+   "fields": {
+    "name": "Connectors, read-only first",
+    "type": "software",
+    "status": "in_design",
+    "goal": "Battery and solar state can be checked through FlynnOS instead of the vendor apps.",
+    "exit": [
+     "Battery and solar state read through FlynnOS"
+    ]
+   }
+  },
+  {
+   "op": "create",
+   "kind": "stage",
+   "as": "$s9",
+   "parent": "$p",
+   "fields": {
+    "name": "Credentials and acting on the world",
+    "type": "software",
+    "status": "in_design",
+    "goal": "An API token is rotated through the credential broker without the AI ever seeing it.",
+    "exit": [
+     "A token is rotated and the AI never sees it"
+    ]
+   }
+  },
+  {
+   "op": "create",
+   "kind": "stage",
+   "as": "$s10",
+   "parent": "$p",
+   "fields": {
+    "name": "Field link and cars",
+    "type": "firmware",
+    "status": "in_design",
+    "goal": "A reading from a far corner of the property shows up on the phone.",
+    "exit": [
+     "A far-corner reading shows up on the phone"
+    ]
+   }
+  },
+  {
+   "op": "create",
+   "kind": "stage",
+   "as": "$s11",
+   "parent": "$p",
+   "fields": {
+    "name": "Grow",
+    "type": "software",
+    "status": "deferred",
+    "goal": "Self-improving plugins, sandboxed outside plugins, and more testing bots, all optional and never blocking."
+   }
+  },
+  {
+   "op": "depend",
+   "stage": "$s1",
+   "on": "$s0"
+  },
+  {
+   "op": "depend",
+   "stage": "$s2",
+   "on": "$s1"
+  },
+  {
+   "op": "depend",
+   "stage": "$s3",
+   "on": "$s2"
+  },
+  {
+   "op": "depend",
+   "stage": "$s4",
+   "on": "$s3"
+  },
+  {
+   "op": "depend",
+   "stage": "$s5",
+   "on": "$s4"
+  },
+  {
+   "op": "depend",
+   "stage": "$s6",
+   "on": "$s5"
+  },
+  {
+   "op": "depend",
+   "stage": "$s7",
+   "on": "$s6"
+  },
+  {
+   "op": "depend",
+   "stage": "$s8",
+   "on": "$s7"
+  },
+  {
+   "op": "depend",
+   "stage": "$s9",
+   "on": "$s8"
+  },
+  {
+   "op": "depend",
+   "stage": "$s10",
+   "on": "$s9"
+  },
+  {
+   "op": "depend",
+   "stage": "$s11",
+   "on": "$s10"
+  }
+ ]
+}

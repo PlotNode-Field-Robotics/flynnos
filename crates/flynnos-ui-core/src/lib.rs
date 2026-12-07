@@ -26,6 +26,7 @@ pub mod hints;
 pub mod keys;
 pub mod layout;
 pub mod lens;
+pub mod roadmap;
 pub mod text_size;
 pub mod theme;
 pub mod tickets;

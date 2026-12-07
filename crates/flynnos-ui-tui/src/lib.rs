@@ -8,8 +8,10 @@
 #![forbid(unsafe_code)]
 
 mod doc;
+mod roadmap;
 mod tickets;
 mod viewer;
+pub use roadmap::{status_role, wrap};
 pub use tickets::{ModalFit, modal_fit, render_modal, render_tickets};
 pub use viewer::render_viewer;
 
@@ -428,6 +430,7 @@ fn render_body(body: &Body, area: Rect, theme: &Theme, buf: &mut Buffer) {
         Body::Modal(m) => render_modal(m, area, theme, buf),
         Body::Viewer(vm) => render_viewer(vm, buf.area, theme, buf),
         Body::Doc(d) => doc::render_doc(d, area, theme, buf),
+        Body::Roadmap(r) => roadmap::render_roadmap(r, area, theme, buf),
         Body::List { items, selected } => {
             for (i, line) in items.iter().take(usize::from(area.height)).enumerate() {
                 let sel = *selected == Some(i);

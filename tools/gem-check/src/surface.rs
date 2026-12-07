@@ -84,6 +84,11 @@ pub fn collect() -> Vec<Item> {
         .with(std::sync::Arc::new(flynnos_tickets::TicketSchema::default()))
         .and_then(|r| r.with(std::sync::Arc::new(flynnos_assets::AssetSchema::default())))
         .and_then(|r| r.with(std::sync::Arc::new(flynnos_codex::CodexSchema::default())))
+        .and_then(|r| {
+            r.with(std::sync::Arc::new(
+                flynnos_projects::ProjectSchema::default(),
+            ))
+        })
         .expect("the default plugins register");
     registries(&mut v, &schema);
     kinds(&mut v, &schema);
@@ -141,6 +146,11 @@ fn plan_ops(v: &mut Vec<Item>) {
             flynnos_codex::ops::specs()
                 .into_iter()
                 .map(|o| (o, "codex")),
+        )
+        .chain(
+            flynnos_projects::ops::specs()
+                .into_iter()
+                .map(|o| (o, "projects")),
         );
     for (op, plugin) in plugin_ops {
         let roles: Vec<String> = op.roles.iter().map(|r| r.as_str().to_string()).collect();
@@ -164,18 +174,20 @@ fn registries(v: &mut Vec<Item>, schema: &dyn Schema) {
         .iter()
         .chain(flynnos_assets::REGISTRIES)
         .chain(flynnos_codex::REGISTRIES)
+        .chain(flynnos_projects::REGISTRIES)
         .map(|(n, _)| *n)
         .collect();
     assert_eq!(
         schema.registries(),
         plugin_names,
-        "the tickets, assets and codex REGISTRIES lists differ from Schema::registries"
+        "the tickets, assets, codex and projects REGISTRIES lists differ from Schema::registries"
     );
     let all = flynnos_mcp::core::REGISTRIES
         .iter()
         .chain(flynnos_tickets::REGISTRIES)
         .chain(flynnos_assets::REGISTRIES)
-        .chain(flynnos_codex::REGISTRIES);
+        .chain(flynnos_codex::REGISTRIES)
+        .chain(flynnos_projects::REGISTRIES);
     for (n, version) in all {
         v.push(Item::new(
             "registry",
@@ -219,6 +231,18 @@ fn kinds(v: &mut Vec<Item>, schema: &dyn Schema) {
                 format!("kind={} status={status} group={}", k.name, group.as_str()),
             ));
         }
+    }
+    for (status, group) in flynnos_projects::kinds::STAGE_STATUSES
+        .iter()
+        .map(|s| (*s, "stored"))
+        .chain([(flynnos_projects::kinds::WAITING, "shown")])
+    {
+        v.push(Item::new(
+            "status",
+            format!("stage.{status}"),
+            format!("status `{status}` of `stage`"),
+            format!("kind=stage status={status} group={group}"),
+        ));
     }
     for l in schema.link_types() {
         v.push(Item::new(
