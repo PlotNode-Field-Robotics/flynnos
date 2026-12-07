@@ -4,6 +4,7 @@
 use crate::actions::{FooterHint, PaletteEntry, WhichKeyEntry};
 use crate::hints::Hint;
 use crate::layout::{PanelId, Rect};
+use crate::roadmap::RoadmapVm;
 use crate::theme::Role;
 use crate::tickets::vm::{ModalVm, TicketsVm};
 
@@ -59,6 +60,8 @@ pub enum Body {
     Modal(Box<ModalVm>),
     /// A document reader: a page list beside a page (the GEM viewer).
     Doc(Box<DocVm>),
+    /// The projects roadmap: a flow chart of stages, and the stage pop-up.
+    Roadmap(Box<RoadmapVm>),
 }
 
 /// One row of a document reader's list.

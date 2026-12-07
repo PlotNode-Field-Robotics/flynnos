@@ -8,7 +8,9 @@
 #![forbid(unsafe_code)]
 
 mod doc;
+mod roadmap;
 mod tickets;
+pub use roadmap::{status_role, wrap};
 pub use tickets::{ModalFit, modal_fit, render_modal, render_tickets};
 
 use flynnos_ui_core::view::{Line, OverlayVm, StatusVm, TopBarVm};
@@ -425,6 +427,7 @@ fn render_body(body: &Body, area: Rect, theme: &Theme, buf: &mut Buffer) {
         Body::Tickets(vm) => render_tickets(vm, area, theme, buf),
         Body::Modal(m) => render_modal(m, area, theme, buf),
         Body::Doc(d) => doc::render_doc(d, area, theme, buf),
+        Body::Roadmap(r) => roadmap::render_roadmap(r, area, theme, buf),
         Body::List { items, selected } => {
             for (i, line) in items.iter().take(usize::from(area.height)).enumerate() {
                 let sel = *selected == Some(i);

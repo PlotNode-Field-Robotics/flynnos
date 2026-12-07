@@ -68,3 +68,16 @@
 50-gem-keys-finish: d
 51-gem-keys-filter: v
 52-gem-closed: q
+# The Projects roadmap, after the GEM viewer so nothing above renumbers. `P` opens the
+# chart (the seeded project reads from ARCADE in the background); `f` puts a letter on
+# every stage, a letter opens that stage's pop-up with its goal, exit
+# requirements, dependency chips and steps; `j` moves down the steps; `q` closes each.
+53-roadmap-open: P wait=3500
+54-roadmap-chart: wait=1500
+55-roadmap-move: l
+56-roadmap-letters: f
+57-roadmap-letter-typed: a
+58-roadmap-stage-step: j
+59-roadmap-stage-chips: f
+60-roadmap-stage-closed: esc q
+61-roadmap-closed: q
