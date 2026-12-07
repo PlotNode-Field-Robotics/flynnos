@@ -5,8 +5,9 @@ use flynnos_items::model::Actor;
 use rmcp::{
     ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResponse, ErrorData, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig,
+        CallToolRequestParams, CallToolResponse, ErrorData, ListResourceTemplatesResult,
+        ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
     },
     service::{MaybeSendFuture, RequestContext, RoleServer},
 };
@@ -75,7 +76,12 @@ where
     S::Error: std::fmt::Debug,
 {
     fn get_info(&self) -> ServerConfig {
-        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        let mut info = ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        );
         info.server_info.name = "flynnos-mcp".into();
         info.server_info.version = env!("CARGO_PKG_VERSION").into();
         info.instructions = Some(self.core.instructions());
@@ -131,6 +137,75 @@ where
                 ErrorData::internal_error("the tool call failed inside the server", None)
             })?;
             Ok(CallToolResponse::Complete(r))
+        }
+    }
+
+    /// One template: the stored files (`flynn://blob/sha256:<hex>`, the
+    /// `resource_link`s `get` returns). Nothing is listed one by one.
+    fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListResourceTemplatesResult, ErrorData>> + MaybeSendFuture + '_
+    {
+        let mut t = ResourceTemplate::new("flynn://blob/sha256:{hash}", "blob");
+        t.title = Some("A stored file".into());
+        t.description = Some(
+            "The bytes of a file uploaded to FlynnOS, by its SHA-256 (the resource_link on an attachment row of get)."
+                .into(),
+        );
+        std::future::ready(Ok(ListResourceTemplatesResult {
+            resource_templates: vec![t],
+            ..Default::default()
+        }))
+    }
+
+    /// `flynn://blob/sha256:<hex>`: the stored bytes, base64, only for a blob
+    /// this ledger recorded, with the read scope, up to 8 MiB.
+    fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ReadResourceResponse, ErrorData>> + MaybeSendFuture + '_ {
+        use crate::blobs::ReadErr;
+        let who = ident_of(&self.core.cfg.default_actor, &context.extensions);
+        let core = self.core.clone();
+        async move {
+            let uri = request.uri.clone();
+            let r = tokio::task::spawn_blocking(move || core.read_blob(&request.uri, &who))
+                .await
+                .map_err(|_| {
+                    ErrorData::internal_error("the read failed inside the server", None)
+                })?;
+            match r {
+                Ok((mime, bytes)) => {
+                    Ok(
+                        ReadResourceResult::new(vec![ResourceContents::BlobResourceContents {
+                            uri,
+                            mime_type: Some(mime),
+                            blob: crate::blobs::base64_encode(&bytes),
+                            meta: None,
+                        }])
+                        .into(),
+                    )
+                }
+                Err(ReadErr::NotFound) => Err(ErrorData::resource_not_found(
+                    "no such resource",
+                    Some(serde_json::json!({"uri": uri})),
+                )),
+                Err(ReadErr::NotPermitted) => Err(ErrorData::invalid_request(
+                    "this connection's grant does not include read",
+                    None,
+                )),
+                Err(ReadErr::TooLarge(n)) => Err(ErrorData::invalid_request(
+                    format!(
+                        "the file is {n} bytes; resources/read returns at most {}",
+                        crate::blobs::MAX_READ
+                    ),
+                    None,
+                )),
+                Err(ReadErr::Unavailable(m)) => Err(ErrorData::internal_error(m, None)),
+            }
         }
     }
 
