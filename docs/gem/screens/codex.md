@@ -393,9 +393,9 @@ Why: The view never guesses; it asks again.
 
 ### t - A PDF: its text or its pictures
 
-Switches a PDF between its page pictures and its text (extracted by pdfium in the jailed worker). Where pages cannot be rendered on this box, the text is what is shown.
+Switches a PDF between its text and its page pictures. A PDF opens as its text (extracted by pdfium in the jailed worker, every page): the pictures are still coarse half-block cells until PORTAL draws real images (FT-79). A page with no text (a scan) says so; `t` then shows its picture.
 
-Example: `t` on a datasheet to read or copy the text instead of the picture.
+Example: `t` on a wiring diagram to see the page as a picture; `t` again for the text.
 
 Why: Text reads better than a coarse picture, and is what search looks in.
 
