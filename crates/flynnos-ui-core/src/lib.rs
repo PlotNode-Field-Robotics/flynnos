@@ -20,6 +20,7 @@
 
 pub mod actions;
 pub mod app;
+pub mod codex;
 pub mod gem;
 pub mod hints;
 pub mod keys;

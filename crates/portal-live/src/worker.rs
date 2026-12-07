@@ -191,7 +191,8 @@ impl Live {
     /// The lenses for the main view, reading this worker's data.
     pub fn lenses(&self) -> Vec<Box<dyn flynnos_ui_core::Lens>> {
         let gem = crate::gem_backend::McpGem::new(self.spawn.clone(), self.data_dir.clone());
-        crate::gem::lenses_over(self.shared(), Box::new(gem))
+        let codex = crate::codex_backend::McpCodex::new(self.spawn.clone());
+        crate::gem::lenses_over(self.shared(), Box::new(gem), Box::new(codex))
     }
 }
 
