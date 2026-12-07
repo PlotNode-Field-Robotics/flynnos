@@ -41,4 +41,4 @@
  ┃ h/l lane · j/k card · < > move card · enter open · v list · W done window                                                                                                                ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.choose   enter ok   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump   V views   x select   ⌘K command   f hints   ? keys    14pt
+ NORMAL  main › tickets › tickets.choose   enter ok   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live   w widgets (none on)   K GEM   i capture        ? keys    14pt

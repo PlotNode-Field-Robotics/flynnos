@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │ kind       maintenance ▾                                                              ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.clash   enter open   / filter   s sort   v lanes / list   < move card   n new   # jump   V views     ? keys    14pt
+ NORMAL  main › tickets › tickets.clash   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live                      ? keys    14pt
