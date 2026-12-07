@@ -7,15 +7,21 @@
 # from GitHub at EERO_REPO / EERO_REF. Pin EERO_REF to a tag or a commit when you
 # release (see README, "Releasing").
 # Supervisor 2026.04+ no longer passes BUILD_FROM: this default is what is used.
-ARG BUILD_FROM=ghcr.io/home-assistant/base:3.24
+# Both images are pinned by digest (multi-arch indexes: amd64 and arm64, so the
+# Yellow's CM4/CM5 gets its aarch64 image). Move them by hand: Dependabot has
+# no docker entry for addons/ yet.
+ARG BUILD_FROM=ghcr.io/home-assistant/base:3.24-2026.11.1@sha256:5021aac8a4b7f2a1397e23a9749dfe9f736463ffa471df6b200216c68d530fe6
 
-FROM docker.io/library/rust:1.97-alpine AS build
+FROM docker.io/library/rust:1.97-alpine@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900 AS build
 ARG EERO_REPO=https://github.com/PlotNode-Field-Robotics/flynnos.git
+# A branch, a tag or a full commit sha (fetched directly, so a sha works too).
 ARG EERO_REF=main
 # build-base: rustls' `ring` provider compiles a little C and assembly.
 RUN apk add --no-cache git musl-dev build-base
 WORKDIR /src
-RUN git clone --depth 1 --branch "${EERO_REF}" "${EERO_REPO}" . \
+RUN git init -q . \
+ && git fetch -q --depth 1 "${EERO_REPO}" "${EERO_REF}" \
+ && git checkout -q FETCH_HEAD \
  && cargo build --release --locked -p eero-reader \
  && strip target/release/eero-reader
 

@@ -14,7 +14,9 @@ Restart=on-failure
 RestartSec=30
 
 # The session token file is the only thing this service writes.
-ReadWritePaths=/etc/flynnos/keys/eero-session
+# "-": a missing file (before the first `eero-reader login`) is not a start
+# failure; the service then shows login_required.
+ReadWritePaths=-/etc/flynnos/keys/eero-session
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
