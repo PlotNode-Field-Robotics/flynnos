@@ -7,4 +7,8 @@ spec_hash: 2c164e1e150bfddc
 
 # ui.focus.claude
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Focuses the Claude · Live pane.
+
+Example: Press `space c`: Claude · Live takes the focus.
+
+Why: One key per pane gets you anywhere in one press.

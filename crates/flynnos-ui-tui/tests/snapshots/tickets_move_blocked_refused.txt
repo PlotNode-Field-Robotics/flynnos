@@ -21,9 +21,9 @@
  ┃ │                           │ │ FT-62                 ┃ ▌ close FT-88                                                            ┃                  ┃ │ FT-80             canceled│      ┃
  ┃ │                           │ │ Water filter swap     ┃   remove the link from FT-88 (LK-1)                                      ┃                  ┃ │ Old gate motor repair     │      ┃
  ┃ │                           │ │                       ┃   cancel                                                                 ┃                  ┃ │                           │      ┃
- ┃ │                           │ │ home.water            ┃                                                                          ┃                  ┃ │ canceled · obsolete       │      ┃
- ┃ │                           │ │                       ┃ j/k move · enter choose · esc cancel                                     ┃                  ┃ │                           │      ┃
- ┃ │                           │ │ FT-74                 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                  ┃ │ FT-79               3d ago│      ┃
+ ┃ │                           │ │ home.water            ┃ j/k move · enter choose · esc cancel                                     ┃                  ┃ │ canceled · obsolete       │      ┃
+ ┃ │                           │ │                       ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                  ┃ │                           │      ┃
+ ┃ │                           │ │ FT-74                  tue│ │                           │ ┃                           ┃ ┃                           ┃ │ FT-79               3d ago│      ┃
  ┃ │                           │ │ Replace Ring cam battery  │ │                           │ ┃                           ┃ ┃                           ┃ │ Chicken coop door         │      ┃
  ┃ │                           │ │                           │ │                           │ ┃                           ┃ ┃                           ┃ │                           │      ┃
  ┃ │                           │ │ home.security             │ │                           │ ┃                           ┃ ┃                           ┃ │ home.yard                 │      ┃
@@ -41,4 +41,4 @@
  ┃ h/l lane · j/k card · < > move card · enter open · v list · W done window                                                                                                                ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.choose   enter ok   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump   V views   x select   ⌘K command   f hints   ? keys    14pt
+ NORMAL  main › tickets › tickets.choose   enter ok   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live   w widgets (none on)   K GEM   i capture        ? keys    14pt

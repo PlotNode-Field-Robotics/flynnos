@@ -2,15 +2,13 @@
 id: tickets
 kind: ui-lens
 summary: UI lens `tickets`
-spec_hash: 5943dc57845d867b
+spec_hash: d28d9923c09b692d
 ---
 
 # tickets
 
-The TICKETS panel: counts by lane, what is waiting on Flynn (amber, first), and what is coming due. It is the glance; `t` opens the full tickets view (list, lanes, editing, capture, search) over the whole body.
+The Tickets lens: the full tickets view (list, lanes, detail, and every dialog) with all of its actions.
 
-```
-t        the full tickets view        space t    focus the small panel
-```
+Example: Its actions are listed in the palette (`cmd-k`) when its pane is focused.
 
-Why: a corner of the screen should tell you if anything needs you without opening anything.
+Why: A lens is one pane's code; GEM lists what each one registers so none can add a key without a page.

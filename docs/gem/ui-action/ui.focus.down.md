@@ -7,4 +7,8 @@ spec_hash: 3cac08ec4097cd31
 
 # ui.focus.down
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Moves focus to the pane below the focused one.
+
+Example: From Claude · Live press `ctrl-w j` to land on Logs.
+
+Why: Panes sit in a grid, so the arrows of the grid are available as ctrl-w plus h, j, k, l, like a vim window.

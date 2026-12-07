@@ -7,4 +7,8 @@ spec_hash: edc7f365c4f8c96a
 
 # ui.widgets
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Says which widgets are on (none by default).
+
+Example: Press `w`: the status line says no widgets are on.
+
+Why: Widgets are optional extras; this key is where they will be switched on.

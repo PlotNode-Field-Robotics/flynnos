@@ -7,4 +7,8 @@ spec_hash: 74947432efcee326
 
 # logs.level
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Cycles the lowest log level shown (info, warn, error, and back).
+
+Example: With Logs focused, press `e`: the header changes from `≥ info` to `≥ warn`, and quieter lines disappear.
+
+Why: A busy log hides the one line you want; raising the floor hides the noise without losing it.

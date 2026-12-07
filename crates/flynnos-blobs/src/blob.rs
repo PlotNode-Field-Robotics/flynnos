@@ -108,6 +108,14 @@ impl BlobStore {
         *lock(&self.total)
     }
 
+    /// Where blob `id` lives under a store rooted at `root`, for readers in
+    /// other processes that must not take the store's lock. Open it without
+    /// following links and check the bytes against the id.
+    pub fn path_in(root: &Path, id: &BlobId) -> PathBuf {
+        let h = id.hex();
+        root.join("blobs").join("sha256").join(&h[0..2]).join(&h)
+    }
+
     pub(crate) fn path_of(&self, id: &BlobId) -> PathBuf {
         let h = id.hex();
         self.root

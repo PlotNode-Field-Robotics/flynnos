@@ -19,9 +19,9 @@
  ┃  $ FT-58   Buy freezer thermometer┃ find › gen▏                                                              ┃                                   ┃
  ┃  · FT-81   Gate opener replacement┃                                                                          ┃                                   ┃
  ┃  ✦ FT-109  Idea: rain gauge on the┃ ▌ AS-8   generator · shed                                                ┃                                   ┃
- ┃  ■ FT-77   LoRa antenna (ordered) ┃                                                                          ┃                                   ┃
- ┃  ■ FT-90   Battery bank capacity t┃ ↑/↓ move · enter pick · esc cancel                                       ┃                                   ┃
- ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃  ■ FT-77   LoRa antenna (ordered) ┃ ↑/↓ move · enter pick · esc cancel                                       ┃                                   ┃
+ ┃  ■ FT-90   Battery bank capacity t┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃                                                          │                                                                                       ┃
  ┃                                                          │ ATTACHMENTS · o open                                                                  ┃
  ┃                                                          │ PDF manual-v1.4.pdf                                                                   ┃
  ┃                                                          │ IMG settings-before.jpg                                                               ┃
@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │ tags       firmware · solar                                                           ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.pick   enter choose   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump     ? keys    14pt
+ NORMAL  main › tickets › tickets.pick   enter choose   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live        ? keys    14pt

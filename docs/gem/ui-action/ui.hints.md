@@ -7,4 +7,8 @@ spec_hash: 4dc46d6fb9fe5df4
 
 # ui.hints
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Labels every pane and link with a short key; type the label to jump there.
+
+Example: Press `f`: letters appear on the panes; press the letter on Logs to focus it. esc cancels.
+
+Why: Jump to something you can see without counting keys or tabs.

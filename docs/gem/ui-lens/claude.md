@@ -7,6 +7,8 @@ spec_hash: 0feb61a22cd1a606
 
 # claude
 
-The CLAUDE · LIVE panel (LIGHTCYCLE): what Claude is doing on ARCADE now, as a timeline of turns and tool calls, and who else is connected. `m` gives it the whole screen (the Circuit and the Flight recorder). It reads the activity feed (`@activity`), which has the shape of every call, never its contents.
+The Claude · Live lens: fills the Claude pane with the live session.
 
-Why: you should be able to see what an agent is doing without asking it.
+Example: Its actions are listed in the palette (`cmd-k`) when its pane is focused.
+
+Why: A lens is one pane's code; GEM lists what each one registers so none can add a key without a page.
