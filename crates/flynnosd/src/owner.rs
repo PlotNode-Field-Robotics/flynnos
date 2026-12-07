@@ -50,10 +50,12 @@ pub const KEY_ID: &str = "local-root";
 pub const OWNER_AGENT: &str = "owner";
 /// The socket's file name inside the run directory.
 pub const SOCKET_FILE: &str = "owner.sock";
+/// The longest answer the client reads.
+const MAX_REPLY: u64 = 1 << 20;
 /// The longest request line the service reads.
 const MAX_REQUEST: u64 = 1 << 20;
 /// How long the service waits for a request and a client for the answer.
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The socket of the service whose data dir is `data`.
 pub fn socket_path(data: &Path) -> PathBuf {
@@ -145,11 +147,14 @@ pub fn serve(
         .spawn(move || {
             while !shutdown.sleep(Duration::from_millis(100)) {
                 while let Ok((stream, _)) = listener.accept() {
-                    let (tron, verifier) = (Arc::clone(&tron), Arc::clone(&verifier));
-                    // a person at a prompt: a thread per call is plenty
-                    let _ = std::thread::Builder::new()
-                        .name("owner-conn".into())
-                        .spawn(move || handle(stream, &tron, &verifier));
+                    // accepted sockets can inherit O_NONBLOCK (macOS/BSD):
+                    // the timeouts below only work on a blocking socket
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    // one at a time: a person at a prompt, and a peer that
+                    // is not root is turned away before anything is read
+                    handle(stream, &tron, &verifier);
                 }
             }
             let _ = std::fs::remove_file(&path);
@@ -283,14 +288,17 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
         }
     };
     let reply = send(&socket_path(&ctx.dirs.data), &ops)?;
+    // The answer comes from a socket in the service user's directory: print
+    // it as plain, bounded text, never as terminal control codes.
+    let text = |v: &Value| clean(v.as_str().unwrap_or(""));
     if reply["ok"] == json!(true) {
-        let created: Vec<&str> = reply["created"]
+        let created: Vec<String> = reply["created"]
             .as_array()
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .map(|a| a.iter().map(&text).collect())
             .unwrap_or_default();
         println!(
             "applied {} op(s) as the owner (proof {KEY_ID}); created: {}",
-            reply["applied"],
+            reply["applied"].as_u64().unwrap_or(0),
             if created.is_empty() {
                 "nothing".into()
             } else {
@@ -301,21 +309,65 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
     }
     let mut msg = format!(
         "{}: {}",
-        reply["code"].as_str().unwrap_or("refused"),
-        reply["message"].as_str().unwrap_or("refused")
+        if reply["code"].is_string() {
+            text(&reply["code"])
+        } else {
+            "refused".into()
+        },
+        if reply["message"].is_string() {
+            text(&reply["message"])
+        } else {
+            "refused".into()
+        }
     );
-    for p in reply["problems"].as_array().into_iter().flatten() {
+    for p in reply["problems"].as_array().into_iter().flatten().take(50) {
         msg.push_str(&format!(
             "\n  {} {}: {}",
-            p["path"].as_str().unwrap_or(""),
-            p["code"].as_str().unwrap_or(""),
-            p["message"].as_str().unwrap_or("")
+            text(&p["path"]),
+            text(&p["code"]),
+            text(&p["message"])
         ));
-        if let Some(f) = p["fix"].as_str() {
-            msg.push_str(&format!("\n    fix: {f}"));
+        if p["fix"].is_string() {
+            msg.push_str(&format!("\n    fix: {}", text(&p["fix"])));
         }
     }
     Err(msg)
+}
+
+/// `s` with every control character (escape codes, newlines, NULs) turned
+/// into `?`, cut to 500 characters.
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .take(500)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// Under `sudo` on macOS `$HOME` may be root's, but the service is the
+/// user's launchd agent and its data is under that user's home: use the
+/// invoking user's home (`SUDO_USER`). Linux root uses the system paths
+/// (`/var/lib/flynnos`) whatever `$HOME` is, and an explicit `--data-dir`
+/// or `FLYNNOS_DATA_DIR` always wins, so neither needs this.
+pub fn sudo_home() -> Option<PathBuf> {
+    let var = |k: &str| std::env::var(k).ok();
+    sudo_home_for(
+        cfg!(target_os = "macos"),
+        flynnos_mcp::hub::euid() == 0,
+        &var,
+    )
+}
+
+fn sudo_home_for(macos: bool, root: bool, var: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if !macos || !root {
+        return None;
+    }
+    let user = var("SUDO_USER")?;
+    let ok = !user.is_empty()
+        && user != "root"
+        && user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    ok.then(|| PathBuf::from("/Users").join(user))
 }
 
 /// Send `ops`, read the answer.
@@ -330,8 +382,35 @@ pub fn send(socket: &Path, ops: &Value) -> Result<Value, String> {
     s.set_write_timeout(Some(IO_TIMEOUT)).ok();
     writeln!(s, "{}", json!({"v": 1, "ops": ops})).map_err(|e| format!("send failed: {e}"))?;
     let mut line = String::new();
-    BufReader::new(&s)
+    BufReader::new((&s).take(MAX_REPLY))
         .read_line(&mut line)
         .map_err(|e| format!("no answer: {e}"))?;
     serde_json::from_str(line.trim()).map_err(|e| format!("bad answer: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_strips_control_characters_and_length() {
+        assert_eq!(clean("a\x1b[31mb\nc\0"), "a?[31mb?c?");
+        assert_eq!(clean(&"x".repeat(900)).len(), 500);
+    }
+
+    #[test]
+    fn sudo_home_is_the_invoking_users_on_macos_only() {
+        let v = |k: &str| (k == "SUDO_USER").then(|| "ann".to_string());
+        assert_eq!(
+            sudo_home_for(true, true, &v),
+            Some(PathBuf::from("/Users/ann"))
+        );
+        assert_eq!(sudo_home_for(false, true, &v), None);
+        assert_eq!(sudo_home_for(true, false, &v), None);
+        let bad = |_: &str| Some("../etc".to_string());
+        assert_eq!(sudo_home_for(true, true, &bad), None);
+        let root = |_: &str| Some("root".to_string());
+        assert_eq!(sudo_home_for(true, true, &root), None);
+        assert_eq!(sudo_home_for(true, true, &|_: &str| None), None);
+    }
 }

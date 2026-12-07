@@ -184,3 +184,29 @@ fn owner_adds_top_level_categories_and_it_is_recorded() {
     assert!(hay.contains("S.A.W."));
     assert!(hay.contains("\"solar\""));
 }
+
+#[test]
+fn a_faked_answer_cannot_put_control_codes_on_the_screen() {
+    use std::io::{BufRead, BufReader, Write};
+    let b = Box_::new("fake");
+    let dir = b.root.join("data/disc.seg.mcp");
+    fs::create_dir_all(&dir).unwrap();
+    let l = std::os::unix::net::UnixListener::bind(dir.join("owner.sock")).unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&s).read_line(&mut line).unwrap();
+        writeln!(
+            s,
+            "{}",
+            r#"{"ok":false,"code":"x\u001b[2J","message":"m\u001b]0;pwn\u0007\nnext","problems":[{"path":"/p\u001b","code":"c","message":"\u001b[31mred"}]}"#
+        )
+        .unwrap();
+    });
+    let o = b.owner(&["add-category", "saw", "S.A.W."], Some(&uid()));
+    t.join().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let out = text(&o);
+    assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
+    assert!(out.contains("m?]0;pwn?"), "{out:?}");
+}

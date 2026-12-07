@@ -135,6 +135,17 @@ jobs:
               ;;
           esac
 
+      - name: No test switch in the shipped binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          # FLYNNOS_TEST_OWNER_UID exists only in builds with the
+          # test-owner-uid feature (tests); a release must never carry it.
+          if grep -aq FLYNNOS_TEST_OWNER_UID "target/$TARGET/release/flynnosd"; then
+            echo "the shipped flynnosd contains the test-only owner switch" >&2
+            exit 1
+          fi
+
       - name: Package
         env:
           TARGET: ${{ matrix.target }}
