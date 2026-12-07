@@ -531,7 +531,7 @@ fn frame_findings(model: &Model, vm: &ViewModel, theme: &Theme) -> BTreeSet<Find
                     + usize::from(is_row) * 2;
                 if width > inner {
                     wide += 1;
-                    if width > widest {
+                    if width > widest && example.is_empty() {
                         widest = width;
                         example = short(&modal_text_line(l), 60);
                     }
@@ -541,7 +541,7 @@ fn frame_findings(model: &Model, vm: &ViewModel, theme: &Theme) -> BTreeSet<Find
                 out.push_finding(f(
                     "render-clipped",
                     format!(
-                        "dialog “{}”: {wide} line(s) wider than the dialog (fits {inner} cells), widest {widest}: “{example}”",
+                        "dialog “{}”: line(s) wider than the dialog (it fits {inner} cells), e.g. {widest} cells: “{example}”",
                         squash_digits(&m.title)
                     ),
                 ));
@@ -762,8 +762,8 @@ impl Opts {
                 .filter(|s: &f32| *s > 0.0)
                 .unwrap_or(1.5),
             budget: Duration::from_secs(num("--budget", 900)? as u64),
-            max_depth: num("--max-depth", 6)?,
-            max_states: num("--max-states", 220)?,
+            max_depth: num("--max-depth", 7)?,
+            max_states: num("--max-states", 500)?,
             gem: PathBuf::from(get("--gem").unwrap_or_else(|| "docs/gem".into())),
             noops,
         })
@@ -2005,7 +2005,10 @@ impl Sweep<'_> {
                                 String::new()
                             }
                         )),
-                        i.shot.as_deref().unwrap_or("")
+                        i.shot
+                            .as_deref()
+                            .map(|s| s.replace(".ppm", ".png"))
+                            .unwrap_or_default()
                     ));
                 }
                 if by_kind[**k].len() > 25 {

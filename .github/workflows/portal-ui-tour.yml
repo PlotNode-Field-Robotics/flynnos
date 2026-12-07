@@ -113,6 +113,10 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build PORTAL, flynnos-mcp and the seeder
+        env:
+          # a release build, but with overflow checks on, so an arithmetic
+          # underflow in a renderer is a crash the sweep sees, as in a debug build
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
         run: |
           cargo build --release --locked -p portal -p flynnos-mcp
           cargo build --release --locked -p portal-live --example tour_seed
