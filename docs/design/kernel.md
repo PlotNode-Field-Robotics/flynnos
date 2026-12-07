@@ -6,7 +6,7 @@ Inputs: F-001 to F-014; `tickets-spec.md` (WP-1 to WP-12); the code on `main` (`
 
 Words: **kernel** = DISC + TRON. **TRON** = the crate `flynnos-tron`: the one commit path, the runner of CLU (the rules layer, crate `clu`), SENTRY and provenance stamping. **Plugin** = a crate that registers kinds, ops, link rules and a rule pack (tickets, assets, links, projects, blobs, later lists, calendar, notes).
 
-Names (F-019): the service is GRID (`gridd`, was `flynnosd`); the rules layer is CLU (was SARK/LASER); the rights and provenance layer is SENTRY (was USER RIGHTS). Code on `main` still uses the old crate and binary names until the one rename PR lands, so paths and test names below may show them.
+Names (F-019): the service is GRID (`gridd`, was `flynnosd`); the rules layer is CLU (was SARK/LASER); the rights and provenance layer is SENTRY (was USER RIGHTS). **None of the renames has landed.** On main the service and binary are still `flynnosd`, the junk generator (DEREZ) is still `flynnos-junk`, SENTRY (K-3, #64) and FLYNN KEY (K-6, #70) are not built, and TRON, CLU, DISC, TRAIL, I/O TOWER, RECOGNIZER, LIGHTCYCLE and PORTAL already have their final crate names (`flynnos-tron`, `clu`, `disc`, `trail`, `iotower`, `recognizer`, `lightcycle`, `portal`). Where this spec says `gridd`, read `flynnosd` until one rename PR lands; paths and test names below show the old names. The built/not-built list is in `docs/design/names/README.md`.
 
 ---
 
@@ -69,6 +69,12 @@ pub struct Principal {
 ```
 
 TRON, not the caller, maps the channel to a role and a label ceiling (§5.2). MCP is always `Agent` (identity self-asserted under F-007); a connector process is `Connector`; the local CLI running as the data dir's owning OS user (checked by socket peer credentials) is `Owner`; the web view is `Owner` only after real sign-in (stage 2, F-011 #3). `Kernel` is TRON's own writes (spawned recurrence copies, rights records).
+
+**As built (updates this section):**
+- **Roles.** `Role` is `Owner | Agent | Connector | Human`. **`Human`** (#201) is Flynn writing through a trusted app (PORTAL on the Mac) without an owner proof: the ledger records it as its own role under the reserved name `flynn`, but every "is this the owner" check says no and every "may this role run the op" check treats it as an `Agent` (F-032 #1). Only a key's forced command `--human flynn` makes it (`docs/portal-live.md`).
+- **Owner is never inferred** from a channel, a name or the OS user (F-015 #6). A CLI or web caller becomes the owner only through `Tron::owner`, which checks an `OwnerProof` with the configured `OwnerVerifier`; the line above that makes the local CLI `Owner` by peer credentials is **superseded**. MCP is never the owner.
+- **Interim: owner by local root** (#204, `docs/design/owner-local-root.md`). Until K-6 (#70, FLYNN KEY with Touch ID) exists, the service registers a `LocalRoot` verifier and `flynnosd owner ...` offers a proof: being root on ARCADE. K-6 replaces it. Nothing in this spec depends on the interim.
+- **Not designed yet:** K-6's proof flow for PORTAL (the one Touch ID per PORTAL session that F-032 #2 needs). It needs its own design pass (key in the Secure Enclave, a challenge that names the session, how PORTAL carries the proof without MCP carrying it) before #70 starts.
 
 ### 2.3 API (sketch)
 
@@ -296,6 +302,8 @@ An agent can never stamp `owner`. For owner writes, DISC needs the basis to be a
 | TRON commit core | Kani | K-1 factors the decision under the lock into a pure, std-only `tron::core::decide(state, batch, expect, verdicts) -> Decision` over small types (no serde, no maps over 4 entries) so Kani can run it. **All or nothing:** a refusal leaves the state unchanged; success adds every effect and exactly one seal. **Versions:** success ⇒ every read version equals the live one or only merge-safe changes intervened. **Idempotency:** same key and digest ⇒ the first receipt, no append; same key, other digest ⇒ refused. **Rules:** refused ⇔ some seed violates after and not before (verdicts symbolic). **Rights:** with any symbolic verdicts, owner cancel of an existing item is accepted. **Stamp:** every stamped label ≤ the ceiling; no guarded field drops label. **Fingerprint:** the seal carries the fingerprint of the set that judged it | nightly |
 | Rules layer | proptest (dev-dependency only) | registration order of packs does not change verdicts or fingerprint; adding a pack never turns a refusal into an accept; **seeded check = full check** (every rule run on every item of the after-state, the literal evaluator) on random worlds of ≤ 30 items and batches of ≤ 8 ops; net effect: reordering independent ops does not change the verdict; old violations never block; rights hold under random packs | `ci` at 64 cases; nightly at 10,000 |
 | DISC append | Verus | append's chain, `seq` and rollback | later (after K-4; a pilot first) |
+
+**Written proof (F-028).** The DISC tamper claim is covered twice: Kani lemmas for the parts that need no hash (`crates/disc/kani/disc_kani.rs`, nightly) and a written induction proof for the rest, with the hash as the one assumption: `docs/proofs/chain-tamper.md`.
 
 Kani and the long proptest run join `nightly.yml`; failures open or update a `nightly` issue and never block a merge (F-001). Everything outside the kernel gets normal tests. Mutation testing (`cargo-mutants`, already nightly) adds `flynnos-tron` and `clu`.
 

@@ -12,6 +12,12 @@
 //! - **HTML:** turned into sanitised Markdown in the worker
 //!   ([`crate::html`]); it is never shown live.
 //!
+//! **One way to run the worker.** [`Viewer`] is a thin adapter: it calls
+//! [`crate::Worker`] (through [`crate::Cache`]) and nothing else, so when the
+//! separate-uid preview service and its client (`flynnos_preview::client`,
+//! #223) land, only [`Viewer::page`] and [`Viewer::text`] change to call the
+//! client; MCP and PORTAL keep calling the viewer.
+//!
 //! The sniffed media type decides what a file is; the attachment's filename
 //! only tells plain text from Markdown and HTML (sniffing calls all three
 //! `text/plain`).

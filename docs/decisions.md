@@ -302,8 +302,8 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 
 ## F-032 (2026-12-06): PORTAL writes, owner proof, and the review gates
 Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 14:2x–16:10).
-1. **PORTAL (Mac app) writes are attributed to Flynn the human.** Ordinary writes need no Touch ID.
-2. **Owner powers need owner proof.** Answering a question, closing an unanswered question, and releasing another's claim each need owner proof: one Touch ID per PORTAL session.
+1. **PORTAL (Mac app) writes are attributed to Flynn the human.** Ordinary writes need no Touch ID. The role is `human`, never owner; the name `flynn` is reserved and only the key's forced command `--human flynn` sets it (#201; `docs/portal-live.md`, GEM page `cli/flynnos-mcp_--human`).
+2. **Owner powers need owner proof.** Answering a question, closing an unanswered question, and releasing another's claim each need owner proof: one Touch ID per PORTAL session (**pending #70**: K-6 is not built, so today Flynn's owner actions run as `sudo flynnosd owner ...` on ARCADE, `docs/design/owner-local-root.md`).
 3. **PORTAL ⌘T opens a full login shell on ARCADE as `flynn`.**
 4. **Device design** answers per `docs/design/devices.md` v3.
 5. **Review gates:** GEM pages are required on PRs; a full GEM audit runs nightly; CODEOWNERS makes Flynn the approver for changes to `gem-check` and its lists.
@@ -335,3 +335,36 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 2. **Assets:** a maintenance ticket must be `about` an asset (TK-003 becomes a refusal). Agents may `ignore` an imported asset if they give a reason.
 3. **Attachments:** real pdfium (pinned, sha256-verified) is downloaded in CI so the PDF preview path is tested. MCP `resources/read` serves blob bytes for `flynn://blob/sha256:…` ("it should have always been this way").
 4. **Docs check:** the GEM list entries for config, assets, attach/detach and upload are approved.
+
+## F-037 (2026-12-06): Sea of Possibilities, the ticket system
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 16:32, 16:43, 16:52).
+1. **Name:** the FlynnOS ticket system on ARCADE is called "Sea of Possibilities", or **Sea**. A "sea ticket" is a ticket in it (`FT-n`).
+2. **All tickets go in Sea,** including the FlynnOS build itself (the dogfood path).
+3. **GitHub stays the code tracker.** Sea holds the plan, the reasons, the status and the design for the work, not code.
+4. **PR number on done:** when a code ticket moves to done, the PR number goes in a comment on it. This is for software and code work only, not life tickets. The point is to find which ticket a PR (and so a behaviour change or breakage) came from.
+5. **Until the internet MCP is live,** Claude manages other agents' Sea tickets and keeps them current as they report back; agents then switch to the online MCP.
+6. **Writes show under their own names.** Claude's and every agent's writes show as that agent, never as `flynn` (the name is reserved for Flynn's own writes, F-032 #1).
+
+## F-038 (2026-12-06): ticket detail standard
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 16:43, 16:50, 17:12).
+1. **Goal:** every ticket is detailed enough to see how it relates to the rest of FlynnOS and to other things (S.A.W., solar, life, vehicles), and the standard is set now so it does not become debt.
+2. **Six top-level areas,** created by the owner (top-level categories are the owner's, TK-010): `flynnos`, `saw`, `solar`, `home`, `vehicles`, `life`. Claude creates the sub-areas as needed.
+3. **Each ticket gets** a category (its area or sub-area), at least two tags, a priority, a parent epic where one fits, and a body that says why it exists.
+4. **Pilot, then retune:** Claude pilots the standard and backfills existing tickets, and it is retuned from that data before other agents use it. A Sea ticket tracks the retune for when the internet MCP goes live.
+5. **Later, not now:** warnings when a ticket lacks the detail, once the pilot data is in.
+6. **Tag and keyword conventions** (areas versus tags versus keywords): `docs/design/tickets.md` §7.
+
+## F-039 (2026-12-06): backups
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 16:43, 17:19).
+1. **Sea ledger, nightly on ARCADE at 03:17:** a verified export of the ledger; the last 14 are kept.
+2. **The Mac pulls at 04:17** and verifies each file's sha256 before keeping it.
+3. **Later:** an encrypted copy goes to Flynn's Cloudflare account (the one that serves the external MCP).
+4. **Later:** the Knowledge Store goes onto two USB sticks, one that stays plugged into ARCADE and one that is swapped in for each backup and kept disconnected in a drawer.
+5. **Never in a backup:** the `auth/` folder (remote grants and PIN hash, #162) and the secrets store (`<data>/secrets/`).
+6. Design and restore steps: `docs/design/backups.md`, `docs/runbooks/restore-sea.md`.
+
+## F-040 (2026-12-06): the UI checks gate
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 17:49, 17:51).
+1. **What runs:** the PORTAL UI tour (#199, screenshots) and the key sweep (#213: every key in every reachable state) run on every pull request that changes PORTAL or the UI core.
+2. **What blocks a merge:** only a crash, or ARCADE refusing something because of what the UI sent. Everything else is reported to Flynn and turned into fixes (the first batch is #219).
+3. **Revisit** once we see how noisy the reports are; more may be made blocking then (Flynn's call).

@@ -28,6 +28,15 @@ fn worker() -> Worker {
         Limits::default(),
     );
     w.pdfium = std::env::var_os("FLYNNOS_PDFIUM_LIB").map(PathBuf::from);
+    w.pdfium_id = w.pdfium.as_ref().map(|_| "test-pdfium".to_owned());
+    w
+}
+
+/// A real worker with no pdfium (its cache key has no pdfium id).
+fn worker_without_pdfium() -> Worker {
+    let mut w = worker();
+    w.pdfium = None;
+    w.pdfium_id = None;
     w
 }
 
@@ -183,6 +192,14 @@ fn the_jail_holds_with_and_without_landlock() {
             "pidfd_open",
             "fork",
             "setsid",
+            "mmap_exec",
+            "mprotect_exec",
+            "ptrace",
+            "process_vm_writev",
+            "read_fd1",
+            "write_fd0",
+            "tgkill_other",
+            "x32_syscall",
         ] {
             assert_eq!(r[k], false, "{k} (landlock off: {no_landlock}): {r}");
         }
@@ -249,6 +266,19 @@ fn a_worker_that_leaves_a_child_behind_does_not_hang_the_caller() {
     let o = run_fake(&w, &d);
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     assert_eq!(o.kind(), "failed");
+}
+
+fn walk_files(p: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(p).unwrap() {
+        let e = e.unwrap().path();
+        if e.is_dir() {
+            out.extend(walk_files(&e));
+        } else {
+            out.push(e);
+        }
+    }
+    out
 }
 
 fn script(d: &TempDir, body: &str) -> PathBuf {
@@ -342,7 +372,7 @@ fn final_results_are_cached_failures_are_not() {
     let id = store.put_bytes(&png).unwrap().id;
     let cache = Cache::new(d.path().join("cache"));
     assert!(cache.get(&id, "image/png", None).is_none());
-    let o = cache.get_or_run(&worker(), &store, &id, "image/png");
+    let o = cache.get_or_run(&worker_without_pdfium(), &store, &id, "image/png");
     assert_eq!(o.kind(), "image", "{o:?}");
     assert_eq!(cache.get(&id, "image/png", None), Some(o.clone()));
     // the key holds the media type and the pdfium build
@@ -360,6 +390,32 @@ fn final_results_are_cached_failures_are_not() {
         "failed"
     );
     assert!(cache.get(&other, "image/png", None).is_none());
+    // a stored answer whose jail report falls short is ignored
+    for e in walk_files(&d.path().join("cache").join("flynnos-preview-v2")) {
+        let t = std::fs::read_to_string(&e)
+            .unwrap()
+            .replace("\"allowlist\"", "\"none\"");
+        std::fs::write(&e, t).unwrap();
+    }
+    assert!(cache.get(&id, "image/png", None).is_none());
+    // a worker with pdfium must name its build to use the cache
+    let mut w = worker();
+    w.pdfium = Some(PathBuf::from("/nonexistent/libpdfium.so"));
+    w.pdfium_id = None;
+    assert!(matches!(
+        cache.get_or_run(&w, &store, &id, "image/png"),
+        Outcome::Failed { reason } if reason.contains("pdfium_id")
+    ));
+    // `deferred` is not cached (a later box may have pdfium)
+    let pdf = store.put_bytes(b"%PDF-1.4\n").unwrap().id;
+    let nopdf = worker_without_pdfium();
+    assert_eq!(
+        cache
+            .get_or_run(&nopdf, &store, &pdf, "application/pdf")
+            .kind(),
+        "deferred"
+    );
+    assert!(cache.get(&pdf, "application/pdf", None).is_none());
     // the cache directories are private
     #[cfg(unix)]
     {

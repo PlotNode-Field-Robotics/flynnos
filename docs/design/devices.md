@@ -1,10 +1,16 @@
 # FlynnOS device access: research and design (draft v3)
 
-Status: **draft for Flynn's review.** This is a design only, with no code.
-Flynn's requirements are from 2026-12-06 (his words are in the private
-design repo's `docs/source/`), and v3 follows his changes at 13:18. Nothing
-here is decided until Flynn answers §13. Claude's suggestions are marked
-**Suggestion**.
+Status: **approved v3 (F-032 #4); steps 1 to 3 of §14 are built** (#172,
+#178, #184; tracker issue #171, still open for steps 4 to 7). Flynn's
+requirements are from 2026-12-06 (his words are in the private design repo's
+`docs/source/`), and v3 follows his changes at 13:18. Claude's suggestions
+are marked **Suggestion**. What exists in code today: `crates/flynnos-devices`
+(hub, plugin trait, op router, fake device, secrets store, masker, SSH CA,
+`linux-host` plugin) and the `device` op in `plan`/`apply` through TRON.
+**Not built:** the `shell` tool and `devices:*` scopes in the MCP layer (step
+4), the Home Assistant, Solar Assistant, S.A.W. proxy, NUC and Mac plugins
+(step 5), the EG4 gate (step 6) and the log plugin (step 7). The round-2
+questions in §13 are still open.
 
 History:
 - v1: first draft.
@@ -628,6 +634,13 @@ reach of Claude's Mac account.
   - `devices:shell`: the `shell` tool.
 
   EG4 settings also need Flynn's press.
+- **Built:** the three `devices:*` scopes are in the scope registry
+  (`flynnos-auth`) and the hub checks them per op type. They are not in the
+  full agent set; a client gets them only when its config lists them.
+- **Deferred (#170):** *area* scopes (`<area>:read` / `<area>:write`, limited
+  to one item kind or view) are in the registry and the config syntax but the
+  kernel does not enforce them, so the config check refuses them until a
+  client needs limited write.
 - **Claude clients** (stdio over SSH, Claude remote, Claude Code) get all
   three. F-030 #4 preselects read-only for Claude Code's remote login, and
   D12 suggests full access when it's turned on (Q10).
@@ -654,11 +667,15 @@ reach of Claude's Mac account.
 
 ## 13. Open questions for Flynn
 
-External AIs: Grok, Gemini and ChatGPT were asked v2's round 1. **They have
-not been re-asked about the changed items** (EG4 settings, SA, HA, S.A.W.).
-Their earlier answers still stand only where noted.
+**Status:** Flynn approved v3 as written (F-032 #4), which answers Round 1
+(Q1 to Q5, the changes he made at 13:18). **Round 2 (Q6 to Q10) is still
+open:** they are separate yes/no points (Claude's recommendation is yes on
+each) that Flynn has not answered one by one. Q6 and Q8 touch work already
+built in step 3 (the CA signer and the use of the system `ssh` and
+`ssh-keygen`); Q7 and Q10 are about step 4 (the `shell` tool and its
+scopes). They need his answers before step 4 starts.
 
-### Round 1
+### Round 1 (answered: approved with v3, F-032 #4)
 
 1. **EG4 integration.** No official (core) HA integration for EG4 exists. Use
    the community EG4 Web Monitor (HACS) in **local-only** mode with no cloud
@@ -682,7 +699,7 @@ Their earlier answers still stand only where noted.
    or the new value is outside a cited limit or HA's own min/max? **Claude:**
    yes. *External AIs: not asked.*
 
-### Round 2
+### Round 2 (open)
 
 6. **CA key against Claude's sudo (conflicts with F-031).** Keep full sudo,
    put the CA key in a hardware security key, and log every cert login
@@ -709,13 +726,13 @@ Also needed, not yes/no:
 
 ---
 
-## 14. Build order (after approval)
+## 14. Build order (approved; steps 1 to 3 built)
 
-1. `flynnos-devices` hub: registry, plugin trait, classes, per-op scopes,
+1. **Built (#172).** `flynnos-devices` hub: registry, plugin trait, classes, per-op scopes,
    untrusted-data marking, the masker, and a fake device.
-2. `device` op type in `plan`/`apply` through TRON, the DISC record kind,
+2. **Built (#178).** `device` op type in `plan`/`apply` through TRON, the DISC record kind,
    holds, R2 rate limits and the budget snapshot.
-3. Secrets store, CLI and GEM page, then the CA signer, cert options and
+3. **Built (#184).** Secrets store, CLI and GEM page, then the CA signer, cert options and
    renewal, the off-box login sink, and `linux-host`.
 4. The `shell` tool and `devices:*` scopes.
 5. The HA plugin (native, MCP proxy, SSH), then Solar Assistant (full), the
