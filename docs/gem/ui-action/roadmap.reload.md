@@ -2,6 +2,7 @@
 id: roadmap.reload
 kind: ui-action
 summary: Read the roadmap again (action roadmap.reload)
+group: change
 spec_hash: f99ce65eeaec555e
 ---
 

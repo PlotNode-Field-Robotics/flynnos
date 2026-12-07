@@ -2,6 +2,7 @@
 id: roadmap.left
 kind: ui-action
 summary: Previous stage (action roadmap.left)
+group: move
 spec_hash: ca9d291540e1014f
 ---
 

@@ -2,6 +2,7 @@
 id: roadmap.stage.open
 kind: ui-action
 summary: Open the stage pop-up (action roadmap.stage.open)
+group: open
 spec_hash: dc2ec1f55a2b8a99
 ---
 

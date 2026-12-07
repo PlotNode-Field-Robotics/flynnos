@@ -2,6 +2,7 @@
 id: roadmap.project.next
 kind: ui-action
 summary: Next project (action roadmap.project.next)
+group: move
 spec_hash: 93b1deb354fa2b2a
 ---
 

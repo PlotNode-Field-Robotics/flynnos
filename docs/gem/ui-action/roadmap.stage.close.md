@@ -2,6 +2,7 @@
 id: roadmap.stage.close
 kind: ui-action
 summary: Close the stage pop-up (action roadmap.stage.close)
+group: finish
 spec_hash: 41fc9033f5008e33
 ---
 

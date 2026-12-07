@@ -2,6 +2,7 @@
 id: roadmap.first
 kind: ui-action
 summary: First stage (action roadmap.first)
+group: move
 spec_hash: b5aa408b0b770053
 ---
 

@@ -2,6 +2,7 @@
 id: roadmap.project.prev
 kind: ui-action
 summary: Previous project (action roadmap.project.prev)
+group: move
 spec_hash: 710a12dda76ddcdf
 ---
 

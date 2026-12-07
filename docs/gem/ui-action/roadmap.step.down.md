@@ -2,6 +2,7 @@
 id: roadmap.step.down
 kind: ui-action
 summary: Next step (action roadmap.step.down)
+group: move
 spec_hash: f82abc9ed2d11a00
 ---
 
