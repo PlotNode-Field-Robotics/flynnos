@@ -16,7 +16,7 @@ plan {"ops":[{"op":"revise","link":"LK-7","from":"blob:sha256:<old>","blob":"blo
 
 - `link`: the attachment's `LK` (from `get` on the item, or `attached` in `get @view/...`).
 - `from`: the blob the edit started from. If the link no longer holds it (someone saved first, or it was detached), the plan is a `conflict`: read the file again and edit the current version. Claude never overwrites a file it did not read.
-- `blob`: the new version, from `upload`. It must have been uploaded; it may not equal `from`.
+- `blob`: the new version, from `upload`. It must have been uploaded; it may not equal `from`; in phase 1 both must be text (a picture cannot replace a note).
 
 Every save is a new blob, so nothing is lost: undo puts the old version back, and the old bytes stay until nothing has them attached for 30 days. No approval wait: an agent's revise applies directly, like any other op (F-024 #6).
 

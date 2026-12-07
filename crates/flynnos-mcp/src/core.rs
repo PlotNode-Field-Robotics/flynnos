@@ -418,6 +418,14 @@ where
                         .is_some_and(|l| l.iter().any(|f| f == "history"));
                 let mut snap = self.system.json(history);
                 snap["collector"] = json!(if self.system_shared { "gridd" } else { "own" });
+                // the device hub's head count (configured devices only: the
+                // hub reads configuration and never contacts a device); null
+                // when this connection may not read devices
+                snap["devices"] = if who.devices_grant().read {
+                    json!({"configured": self.devices.as_ref().map_or(0, |h| h.device_ids().count())})
+                } else {
+                    Value::Null
+                };
                 if let (Some(l), Some(m)) = (sel, snap.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|f| f == k));
                 }
@@ -440,7 +448,7 @@ where
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
             // the shared viewer (F-024): `@view/sha256:<hex>[/page/N|/text]`
-            _ if id.starts_with("@view/") => self.view_registry(id, who, max_bytes),
+            _ if id.starts_with("@view/") => self.view_registry(id, max_bytes),
             // the plugins' registries (`@kinds`, `@categories`, `@tags`)
             _ => self
                 .store

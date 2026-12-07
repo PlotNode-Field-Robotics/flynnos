@@ -47,12 +47,16 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// What a job that found no free worker slot in time answers.
+pub const BUSY: &str = "busy: too many previews are being made right now; ask again";
+
 /// The deriver id and version that key the cache.
 pub const DERIVER: &str = "flynnos-preview";
 pub const DERIVER_VERSION: u32 = 2;
 /// The viewer's jobs (pages, text) key their cache entries with this.
 pub const VIEW_DERIVER: &str = "flynnos-view";
-pub const VIEW_DERIVER_VERSION: u32 = 1;
+/// Version 2: HTML escaped to inert Markdown, page numbers checked first.
+pub const VIEW_DERIVER_VERSION: u32 = 2;
 /// The largest answer a viewer job may send (a page PNG in base64).
 pub const VIEW_MAX_OUTPUT: usize = 16 * 1024 * 1024;
 /// Wire format version of the worker's answer.
@@ -92,13 +96,19 @@ struct Gate {
 struct Permit<'a>(&'a Gate);
 
 impl Gate {
-    fn acquire(&self, max: usize) -> Permit<'_> {
+    /// A slot, waiting at most until `deadline`; `None` when none came free.
+    fn acquire(&self, max: usize, deadline: Instant) -> Option<Permit<'_>> {
         let mut b = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         while *b >= max.max(1) {
-            b = self.cv.wait(b).unwrap_or_else(|e| e.into_inner());
+            let left = deadline.checked_duration_since(Instant::now())?;
+            b = self
+                .cv
+                .wait_timeout(b, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         *b += 1;
-        Permit(self)
+        Some(Permit(self))
     }
 }
 
@@ -197,7 +207,14 @@ impl Worker {
 
     /// Run one job (the preview, or a viewer page or text) on `blob`.
     pub fn run_job(&self, blob: File, media: &str, job: &Job) -> Outcome {
-        let _permit = self.gate.acquire(self.limits.max_concurrent);
+        // a job waits for a slot no longer than it may run; then it is
+        // refused as busy (not cached: it may work next time)
+        let Some(_permit) = self.gate.acquire(
+            self.limits.max_concurrent,
+            Instant::now() + self.limits.timeout,
+        ) else {
+            return failed(BUSY);
+        };
         let (raw, jail) = match self.spawn_and_read(blob, media, job) {
             Ok(x) => x,
             Err(o) => return o,
@@ -422,11 +439,64 @@ fn signal_of(_: &std::process::ExitStatus) -> String {
 #[derive(Debug, Clone)]
 pub struct Cache {
     pub dir: PathBuf,
+    /// The most bytes the viewer's entries (pages, texts) may take; past it
+    /// the least recently used are removed. Previews are small and kept.
+    pub max_view_bytes: u64,
 }
+
+/// The default cap of the viewer's cache entries.
+pub const MAX_VIEW_CACHE: u64 = 512 * 1024 * 1024;
+
+/// The most a stored entry may be on disk: a full answer, with room for
+/// JSON escaping of its text.
+const MAX_ENTRY_BYTES: u64 = 4 * VIEW_MAX_OUTPUT as u64;
 
 impl Cache {
     pub fn new(dir: impl Into<PathBuf>) -> Cache {
-        Cache { dir: dir.into() }
+        Cache {
+            dir: dir.into(),
+            max_view_bytes: MAX_VIEW_CACHE,
+        }
+    }
+
+    /// Remove the least recently used viewer entries until they fit
+    /// [`Cache::max_view_bytes`]. Returns how many were removed.
+    pub fn trim_views(&self) -> usize {
+        let root = self
+            .dir
+            .join(format!("{VIEW_DERIVER}-v{VIEW_DERIVER_VERSION}"));
+        let mut files = Vec::new();
+        let mut total = 0u64;
+        for sub in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(sub.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let Ok(m) = f.metadata() else { continue };
+                if !m.is_file() {
+                    continue;
+                }
+                total += m.len();
+                let t = m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                files.push((t, m.len(), f.path()));
+            }
+        }
+        if total <= self.max_view_bytes {
+            return 0;
+        }
+        files.sort();
+        let mut n = 0;
+        for (_, len, p) in files {
+            if total <= self.max_view_bytes {
+                break;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(len);
+                n += 1;
+            }
+        }
+        n
     }
 
     /// The preview's key is what it was before the viewer jobs (a cache made
@@ -478,9 +548,11 @@ impl Cache {
     ) -> Option<Outcome> {
         let f = open_nofollow(&self.path(&Self::key(blob, media, pdfium, job), job)).ok()?;
         let mut b = Vec::new();
-        f.take(VIEW_MAX_OUTPUT as u64 + 1024)
-            .read_to_end(&mut b)
-            .ok()?;
+        // a hit counts as a use for the least-recently-used trim
+        if !matches!(job, Job::Preview) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+        f.take(MAX_ENTRY_BYTES).read_to_end(&mut b).ok()?;
         let v: Value = serde_json::from_slice(&b).ok()?;
         // a stored answer must still meet today's jail policy
         if !jail::Applied::meets_policy(&v["jail"]) {
@@ -517,6 +589,11 @@ impl Cache {
         if matches!(o, Outcome::Failed { .. }) || o.kind() == "deferred" {
             return Ok(());
         }
+        // a page that is not there (or any other viewer error) is answered,
+        // not kept: the file's page count is checked before the worker runs
+        if !matches!(job, Job::Preview) && o.kind() == "error" {
+            return Ok(());
+        }
         let p = self.path(&Self::key(blob, media, pdfium, job), job);
         let dir = p.parent().unwrap_or(&self.dir).to_path_buf();
         make_private_dirs(&dir)?;
@@ -533,7 +610,11 @@ impl Cache {
         std::io::Write::write_all(&mut f, o.to_json().to_string().as_bytes())?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, &p)
+        std::fs::rename(&tmp, &p)?;
+        if !matches!(job, Job::Preview) {
+            self.trim_views();
+        }
+        Ok(())
     }
 
     /// The cached result, or run the worker once and cache a final result.

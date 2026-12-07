@@ -78,6 +78,11 @@ fn output_shape() {
         "clock",
         "collected_ms",
         "not_collected",
+        "top_processes",
+        "updates",
+        "backup",
+        "knowledge",
+        "devices",
         "history",
         "collector",
     ] {
@@ -157,4 +162,47 @@ fn byte_budget_drops_history_first() {
     // cost_hint works as for items.
     let (sc, _, _) = get(&c, json!({"cost_hint": true}));
     assert!(sc["cost"]["bytes"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn devices_are_counted_for_callers_who_may_read_them() {
+    use flynnos_auth::ScopeSet;
+    use flynnos_devices::fake::FakeDevice;
+    use flynnos_devices::{Hub, NoCredentials, parse_devices};
+    use flynnos_items::model::Actor;
+
+    let now = Arc::new(AtomicU64::new(T0));
+    // no hub: none configured
+    let c = core(false, now.clone());
+    let (_, f, _) = get(&c, json!({}));
+    assert_eq!(f["devices"], json!({"configured": 0}));
+
+    let hub = Arc::new(
+        Hub::new(
+            vec![Arc::new(FakeDevice::new())],
+            parse_devices("[[device]]\nid = \"lab\"\nplugin = \"fake\"\n[device.ssh]\nhost = \"lab.example\"\n")
+                .unwrap(),
+            Arc::new(NoCredentials),
+        )
+        .unwrap(),
+    );
+    let c = core(false, now).with_devices(hub);
+    let (_, f, _) = get(&c, json!({}));
+    assert_eq!(f["devices"], json!({"configured": 1}));
+
+    // a remote caller without devices:read gets null, never a count
+    let who = Ident {
+        actor: Some(Actor {
+            agent: "remote-claude".into(),
+            session: "g0123456789ab.s1".into(),
+        }),
+        scopes: Some(ScopeSet::parse("flynnos:read").unwrap()),
+    };
+    let r = c.call(
+        "get",
+        json!({"ids": ["@system"]}).as_object().cloned(),
+        &who,
+    );
+    let f = r.structured_content.unwrap()["items"][0]["fields"].clone();
+    assert_eq!(f["devices"], Value::Null);
 }

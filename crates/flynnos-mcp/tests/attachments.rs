@@ -852,3 +852,48 @@ fn a_page_picture_is_read_as_a_resource() {
         Err(ReadErr::NotPermitted)
     );
 }
+
+/// One get reads at most three @view ids (each may start a worker); the
+/// rest answer busy. revise replaces text with text only (phase 1).
+#[test]
+fn view_reads_are_capped_and_revise_keeps_the_kind() {
+    let t = t_with("viewcap", true);
+    t.seed();
+    let mut ids = Vec::new();
+    for n in 0..4 {
+        let (b, _) = attach_text(
+            &t,
+            "FT-1",
+            &format!("n{n}.md"),
+            &format!("note {n}\n"),
+            10 + n,
+        );
+        ids.push(format!(
+            "@view/sha256:{}",
+            b.trim_start_matches("blob:sha256:")
+        ));
+    }
+    let g = t.ok("get", json!({"ids": ids}));
+    let items = g["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4, "{g}");
+    assert_eq!(
+        items.iter().filter(|i| i["fields"]["busy"] == true).count(),
+        1,
+        "{g}"
+    );
+    assert!(
+        items[3]["fields"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("ask again")
+    );
+    // a picture cannot replace a note
+    let (old, lk) = attach_text(&t, "FT-2", "a.md", "x\n", 20);
+    let png = upload_png(&t, "key-up-000150")["data"]["blobs"][0]["blob"].clone();
+    let p = t.plan_err(json!([{"op":"revise","link":lk,"from":old,"blob":png}]));
+    assert_eq!(p["code"], "invalid_argument", "{p}");
+    assert!(
+        p["message"].as_str().unwrap().contains("text with text"),
+        "{p}"
+    );
+}

@@ -3637,6 +3637,35 @@ impl<'a> Sim<'a> {
             );
             return;
         }
+        // phase 1 revises text with text: the new version must be the same
+        // kind of file as the one it replaces
+        let mime = |b: &str| match LRef::parse(b) {
+            Ok(LRef::Blob(h)) => self.view.blobs.get(&h).map(|x| x.mime.clone()),
+            _ => None,
+        };
+        if let (Some(old), Some(new)) = (mime(from), mime(blob))
+            && (old != "text/plain" || new != "text/plain")
+        {
+            self.errp(
+                Problem::new(
+                    format!("{path}/blob"),
+                    "invalid_argument",
+                    format!("revise replaces text with text for now; this is {old} to {new}"),
+                )
+                .fix("attach the new file with attach (and detach the old one) instead"),
+            );
+            return;
+        }
+        if let Some(rec) = &live
+            && id_of_ref(&rec.from).is_none()
+        {
+            self.errp(Problem::new(
+                format!("{path}/link"),
+                "invalid_argument",
+                format!("LK-{no} is not attached to an item"),
+            ));
+            return;
+        }
         let before = self.preview.len();
         // refuses a removed, missing or non-attachment link
         self.detach(i, path, no);

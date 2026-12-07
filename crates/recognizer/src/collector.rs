@@ -19,14 +19,7 @@ pub const HISTORY: usize = 60;
 /// What the System panel shows that this collector does not gather yet
 /// (other components own them or they come later). Listed in the output so a
 /// reader knows they are missing on purpose.
-pub const NOT_COLLECTED: [&str; 6] = [
-    "updates",
-    "top_processes",
-    "devices",
-    "knowledge",
-    "last_backup",
-    "plugins",
-];
+pub const NOT_COLLECTED: [&str; 1] = ["plugins"];
 
 pub struct Collector {
     source: Box<dyn Source>,
@@ -148,6 +141,9 @@ impl Collector {
             }
             Metric::Clock => self.snap.clock_synced = s.clock_synced(),
             Metric::Os => self.snap.os = s.os(),
+            Metric::TopProcs => self.snap.top = s.top_processes(),
+            Metric::Updates => self.snap.updates = s.updates(),
+            Metric::Backup => self.snap.backup = s.backup(),
         }
     }
 
@@ -186,6 +182,18 @@ impl Collector {
             "net": s.net.as_ref().map(|n| n.iter().map(|i| json!({"name": i.name, "up": i.up})).collect::<Vec<_>>()),
             "failed_units": s.failed_units.as_ref().map(|u| json!({"count": u.len(), "names": u})),
             "clock": {"synced": s.clock_synced},
+            "top_processes": s.top.as_ref().map(|t| {
+                let row = |r: &crate::model::ProcRow| json!({"name": r.name, "cpu_pct": r1(r.cpu_pct), "rss_bytes": r.rss_bytes});
+                json!({
+                    "total": t.total,
+                    "by_cpu": t.by_cpu.iter().map(row).collect::<Vec<_>>(),
+                    "by_mem": t.by_mem.iter().map(row).collect::<Vec<_>>(),
+                })
+            }),
+            "updates": s.updates.map(|n| json!({"pending": n})),
+            "backup": s.backup.as_ref().map(|b| json!({"date": b.date, "modified_ms": b.modified_ms})),
+            // the Knowledge Store is not built yet (F-034): say so, not null
+            "knowledge": {"built": false},
             "collected_ms": self.collected_ms.iter().map(|(m, t)| (m.name().to_string(), json!(t))).collect::<serde_json::Map<_, _>>(),
             "not_collected": NOT_COLLECTED,
         });

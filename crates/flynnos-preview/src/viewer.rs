@@ -153,11 +153,35 @@ impl Viewer {
         v
     }
 
+    /// How many pages the file has, from the cached preview of a PDF (the
+    /// worker runs once per file for it), 1 for an image.
+    fn page_count(
+        &self,
+        w: &Worker,
+        open: &dyn Fn() -> std::io::Result<File>,
+        blob: &flynnos_blobs::BlobId,
+        media: &str,
+    ) -> Result<u32, Outcome> {
+        if format_of(media, None) == Format::Image {
+            return Ok(1);
+        }
+        let file = open().map_err(|e| failed(format!("blob unreadable: {e}")))?;
+        match self.cache.job_or_run(w, file, blob, media, &Job::Preview) {
+            Outcome::Done { result, .. } if result["kind"] == "pdf" => Ok(result["pages"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0)),
+            o => Err(o),
+        }
+    }
+
     /// Page `page` (from 1) of a PDF or image, `width` pixels wide (rounded
-    /// up to [`WIDTH_STEP`]).
+    /// up to [`WIDTH_STEP`]). The page number is checked against the file's
+    /// page count before a worker runs for it. `open` opens the stored blob
+    /// (it is opened once per worker run).
     pub fn page(
         &self,
-        file: File,
+        open: &dyn Fn() -> std::io::Result<File>,
         blob: &flynnos_blobs::BlobId,
         media: &str,
         page: u32,
@@ -169,22 +193,39 @@ impl Viewer {
         let Some(w) = &self.worker else {
             return failed(self.no_worker.clone());
         };
+        let pages = match self.page_count(w, open, blob, media) {
+            Ok(n) => n,
+            Err(o) => return o,
+        };
+        if page == 0 || page > pages {
+            return Outcome::Done {
+                result: json!({"kind": "error", "reason": format!("page {page} of {pages}")}),
+                jail: json!({"checked_before_render": true}),
+            };
+        }
         let job = Job::Page {
-            page: page.max(1),
+            page,
             width: bucket_width(width),
         };
-        self.cache.job_or_run(w, file, blob, media, &job)
+        match open() {
+            Ok(file) => self.cache.job_or_run(w, file, blob, media, &job),
+            Err(e) => failed(format!("blob unreadable: {e}")),
+        }
     }
 
     /// The text: a PDF's pages (worker), HTML as sanitised Markdown
     /// (worker), plain text and Markdown as they are (here).
     pub fn text(
         &self,
-        file: File,
+        open: &dyn Fn() -> std::io::Result<File>,
         blob: &flynnos_blobs::BlobId,
         media: &str,
         format: Format,
     ) -> Outcome {
+        let file = match open() {
+            Ok(f) => f,
+            Err(e) => return failed(format!("blob unreadable: {e}")),
+        };
         match format {
             Format::Text | Format::Markdown => read_text(file, format),
             Format::Pdf | Format::Html => {
