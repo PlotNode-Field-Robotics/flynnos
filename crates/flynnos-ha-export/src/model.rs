@@ -30,6 +30,9 @@ pub struct UnitShow {
     pub result: String,
     /// When the unit's main process last exited (epoch s), if it ever ran.
     pub last_exit: Option<i64>,
+    /// systemd's `TriggeredBy`: the units (a `.socket`) that start it on
+    /// demand; empty for a unit that is meant to run all the time.
+    pub triggered_by: String,
 }
 
 /// A watched service as shown: the text and whether it is a problem.
@@ -40,9 +43,11 @@ pub struct ServiceState {
 }
 
 impl ServiceState {
-    /// `active (running)` is fine; so is a start in progress and a reload.
-    /// Everything else is a problem: failed, stopped, stopping, waiting to
-    /// restart after a crash, or not installed.
+    /// `active (running)` is fine; so is a start in progress and a reload,
+    /// and so is a socket-activated unit that is idle after a clean stop (or
+    /// has not been needed since boot, like `flynnos-preview`). Everything
+    /// else is a problem: failed, stopped, stopping, waiting to restart after
+    /// a crash, or not installed.
     pub fn from_show(s: &UnitShow) -> ServiceState {
         if s.load == "not-found" {
             return ServiceState {
@@ -53,6 +58,12 @@ impl ServiceState {
         let ok = match (s.active.as_str(), s.sub.as_str()) {
             ("active", _) | ("reloading", _) => true,
             ("activating", sub) => sub.starts_with("start"),
+            ("inactive", _) if !s.triggered_by.is_empty() && s.result == "success" => {
+                return ServiceState {
+                    text: "idle (starts on demand)".into(),
+                    problem: false,
+                };
+            }
             _ => false,
         };
         ServiceState {
@@ -231,6 +242,7 @@ mod tests {
             sub: sub.into(),
             result: "success".into(),
             last_exit: None,
+            triggered_by: String::new(),
         }
     }
 
@@ -254,6 +266,18 @@ mod tests {
         });
         assert!(missing.problem);
         assert_eq!(missing.text, "not installed");
+        // a socket-activated unit not needed since boot is fine; one whose
+        // last run failed is not
+        let mut idle = show("inactive", "dead");
+        idle.triggered_by = "flynnos-preview.socket".into();
+        let st = ServiceState::from_show(&idle);
+        assert!(!st.problem);
+        assert_eq!(st.text, "idle (starts on demand)");
+        idle.result = "exit-code".into();
+        assert!(ServiceState::from_show(&idle).problem);
+        idle.result = "success".into();
+        idle.active = "failed".into();
+        assert!(ServiceState::from_show(&idle).problem);
     }
 
     fn done(result: &str, exit: Option<i64>) -> UnitShow {
@@ -263,6 +287,7 @@ mod tests {
             sub: "dead".into(),
             result: result.into(),
             last_exit: exit,
+            triggered_by: String::new(),
         }
     }
 

@@ -23,7 +23,8 @@
 //! the runner never subscribes, and the only commands run are
 //! `systemctl show`.
 
-#![forbid(unsafe_code)]
+// One unsafe call only: `libc::geteuid` in `config` (the password file's owner).
+#![deny(unsafe_code)]
 
 pub mod collect;
 pub mod config;

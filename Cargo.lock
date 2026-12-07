@@ -959,6 +959,7 @@ dependencies = [
 name = "flynnos-ha-export"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "recognizer",
  "rumqttc",
  "serde_json",

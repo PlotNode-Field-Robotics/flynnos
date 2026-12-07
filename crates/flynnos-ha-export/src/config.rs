@@ -6,14 +6,14 @@
 //! host = "mqtt.lan"                # the broker (plain MQTT on the LAN, no TLS)
 //! port = 1883
 //! username = "flynnos"             # optional
-//! password_file = "/etc/flynnos/mqtt-password"  # absolute; root-only file, read at start
+//! password_file = "/etc/flynnos/mqtt-password"  # absolute; owned by the service user, 0600
 //! topic_prefix = "flynnos/arcade"  # state and availability topics live under it
 //! discovery_prefix = "homeassistant"  # Home Assistant's MQTT discovery prefix
 //! ```
 //!
 //! The password is never in this file: only the path of a file that holds it.
-//! The file is read when the publisher starts and must not be readable by
-//! group or others. The value is never logged and never printed by `Debug`.
+//! The file is read when the publisher starts; it must be owned by the user
+//! flynnosd runs as and not be open to group or others. The value is never logged and never printed by `Debug`.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -229,23 +229,65 @@ impl fmt::Debug for Password {
     }
 }
 
-/// Read the password file: refused when group or others can touch it, empty,
-/// or not text. The error names the path and the problem, never the content.
+/// The longest password file read (a password, not a document).
+const PASSWORD_MAX_BYTES: u64 = 4096;
+
+/// The effective uid of this process: the service user under systemd.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Read the password file: refused unless it is a plain file owned by the
+/// user this service runs as, with no rights for group or others; refused
+/// too when empty, too long or not text. The checks are made on the open
+/// file itself, so the file cannot be swapped between check and read. The
+/// error names the path and the problem, never the content.
 pub fn read_password(path: &Path) -> Result<Password, String> {
+    use std::io::Read;
+    let cannot =
+        |e: std::io::Error| format!("cannot read password_file {}: {}", path.display(), e.kind());
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let md = std::fs::metadata(path)
-            .map_err(|e| format!("cannot read password_file {}: {}", path.display(), e.kind()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        // a FIFO put in its place must not hang the start
+        open.custom_flags(libc::O_NONBLOCK);
+    }
+    let f = open.open(path).map_err(cannot)?;
+    let md = f.metadata().map_err(cannot)?;
+    if !md.is_file() {
+        return Err(format!(
+            "password_file {} is not a plain file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if md.uid() != effective_uid() {
+            return Err(format!(
+                "password_file {} belongs to another user; it must be owned by the user flynnosd runs as (chown flynnos, chmod 600)",
+                path.display()
+            ));
+        }
         if md.permissions().mode() & 0o077 != 0 {
             return Err(format!(
-                "password_file {} is readable by group or others; make it root-only (chmod 600)",
+                "password_file {} is open to group or others; make it chmod 600",
                 path.display()
             ));
         }
     }
-    let raw = std::fs::read(path)
-        .map_err(|e| format!("cannot read password_file {}: {}", path.display(), e.kind()))?;
+    if md.len() > PASSWORD_MAX_BYTES {
+        return Err(format!("password_file {} is too long", path.display()));
+    }
+    let mut raw = Vec::new();
+    f.take(PASSWORD_MAX_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(cannot)?;
     let text = String::from_utf8(raw)
         .map_err(|_| format!("password_file {} is not UTF-8 text", path.display()))?;
     let text = text.trim_end_matches(['\n', '\r']);
@@ -417,7 +459,7 @@ mod tests {
         let open = d.join("open");
         write_mode(&open, secret, 0o644);
         let e = read_password(&open).unwrap_err();
-        assert!(e.contains("readable by group or others"), "{e}");
+        assert!(e.contains("open to group or others"), "{e}");
         assert!(!e.contains(secret));
         let empty = d.join("empty");
         write_mode(&empty, "\n", 0o600);
@@ -435,6 +477,10 @@ mod tests {
                 .unwrap_err()
                 .contains("cannot read")
         );
+        assert!(read_password(&d).unwrap_err().contains("not a plain file"));
+        let long = d.join("long");
+        write_mode(&long, &"x".repeat(5000), 0o600);
+        assert!(read_password(&long).unwrap_err().contains("too long"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

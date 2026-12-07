@@ -115,13 +115,14 @@ verify_on_start = true     # replay the whole hash chain at start
 
 # Publish FlynnOS status to Home Assistant over MQTT (off while enabled is
 # false). Read-only: it publishes and subscribes to nothing. The password is
-# never written here: password_file names a root-only file that holds it.
+# never written here: password_file names a file that holds it, owned
+# by the service user (flynnos) and mode 0600.
 # [ha_export]
 # enabled = false
 # host = \"mqtt.example\"             # the broker (plain MQTT, LAN only)
 # port = 1883
 # username = \"flynnos\"
-# password_file = \"/etc/flynnos/mqtt-password\"   # chmod 600
+# password_file = \"/etc/flynnos/mqtt-password\"   # chown flynnos, chmod 600
 # topic_prefix = \"flynnos/arcade\"
 # discovery_prefix = \"homeassistant\"
 ";

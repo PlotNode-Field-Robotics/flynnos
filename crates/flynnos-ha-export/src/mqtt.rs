@@ -71,6 +71,14 @@ fn why(e: &rumqttc::ConnectionError) -> String {
     }
 }
 
+/// The first reconnect wait and the longest, in tenths of a second.
+const RETRY_FIRST_100MS: u32 = 50;
+const RETRY_MAX_100MS: u32 = 600;
+
+fn next_wait(w: u32) -> u32 {
+    (w * 2).min(RETRY_MAX_100MS)
+}
+
 fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -104,6 +112,10 @@ pub fn start(
             .name("ha-export-link".into())
             .spawn(move || {
                 let mut down = false;
+                // wait before the next try: 5 s, doubling to a minute, back
+                // to 5 s once connected (a broker that is gone for days costs
+                // one connect a minute)
+                let mut wait_100ms = RETRY_FIRST_100MS;
                 while !finished.load(Ordering::SeqCst) {
                     match link.recv_timeout(Duration::from_millis(500)) {
                         Ok(Ok(Event::Incoming(Packet::ConnAck(_)))) => {
@@ -113,6 +125,7 @@ pub fn start(
                                 host.log(Level::Info, "home assistant export: connected");
                             }
                             down = false;
+                            wait_100ms = RETRY_FIRST_100MS;
                         }
                         Ok(Ok(Event::Outgoing(Outgoing::Disconnect))) => break,
                         Ok(Ok(_)) => {}
@@ -129,12 +142,13 @@ pub fn start(
                             }
                             down = true;
                             // the client retries on the next poll; wait first
-                            for _ in 0..50 {
+                            for _ in 0..wait_100ms {
                                 if finished.load(Ordering::SeqCst) {
                                     break;
                                 }
                                 std::thread::sleep(Duration::from_millis(100));
                             }
+                            wait_100ms = next_wait(wait_100ms);
                         }
                         Err(rumqttc::RecvTimeoutError::Timeout) => {}
                         Err(rumqttc::RecvTimeoutError::Disconnected) => break,
@@ -220,6 +234,17 @@ mod tests {
         assert!(will.retain);
         assert!(matches!(o.transport(), rumqttc::Transport::Tcp));
         assert_eq!(o.broker_address(), ("mqtt.example".to_string(), 1883));
+    }
+
+    #[test]
+    fn reconnect_waits_double_to_a_minute() {
+        let mut w = RETRY_FIRST_100MS;
+        let mut seen = vec![w];
+        for _ in 0..6 {
+            w = next_wait(w);
+            seen.push(w);
+        }
+        assert_eq!(seen, [50, 100, 200, 400, 600, 600, 600]);
     }
 
     #[test]

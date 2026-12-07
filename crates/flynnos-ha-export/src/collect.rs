@@ -51,7 +51,8 @@ pub struct Collector {
     version: &'static str,
 }
 
-const PROPS: &str = "--property=LoadState,ActiveState,SubState,Result,ExecMainExitTimestamp";
+const PROPS: &str =
+    "--property=LoadState,ActiveState,SubState,Result,ExecMainExitTimestamp,TriggeredBy";
 
 /// Parse `systemctl show --timestamp=unix` output. A timestamp is `@<secs>`;
 /// empty or `n/a` means "never".
@@ -71,6 +72,7 @@ pub fn parse_show(out: &str) -> Option<UnitShow> {
             "ExecMainExitTimestamp" => {
                 s.last_exit = v.strip_prefix('@').and_then(|n| n.parse::<i64>().ok());
             }
+            "TriggeredBy" => s.triggered_by = v.into(),
             _ => continue,
         }
         seen = true;
@@ -244,6 +246,13 @@ mod tests {
                 .last_exit,
             None
         );
+        let idle = parse_show(&format!(
+            "{}TriggeredBy=flynnos-preview.socket\n",
+            unit("inactive", "dead", "success", "")
+        ))
+        .unwrap();
+        assert_eq!(idle.triggered_by, "flynnos-preview.socket");
+        assert!(!ServiceState::from_show(&idle).problem);
         assert_eq!(parse_show(""), None);
         assert_eq!(parse_show("garbage"), None);
     }
