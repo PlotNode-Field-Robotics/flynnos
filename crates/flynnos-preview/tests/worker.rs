@@ -28,6 +28,15 @@ fn worker() -> Worker {
         Limits::default(),
     );
     w.pdfium = std::env::var_os("FLYNNOS_PDFIUM_LIB").map(PathBuf::from);
+    w.pdfium_id = w.pdfium.as_ref().map(|_| "test-pdfium".to_owned());
+    w
+}
+
+/// A real worker with no pdfium (its cache key has no pdfium id).
+fn worker_without_pdfium() -> Worker {
+    let mut w = worker();
+    w.pdfium = None;
+    w.pdfium_id = None;
     w
 }
 
@@ -363,7 +372,7 @@ fn final_results_are_cached_failures_are_not() {
     let id = store.put_bytes(&png).unwrap().id;
     let cache = Cache::new(d.path().join("cache"));
     assert!(cache.get(&id, "image/png", None).is_none());
-    let o = cache.get_or_run(&worker(), &store, &id, "image/png");
+    let o = cache.get_or_run(&worker_without_pdfium(), &store, &id, "image/png");
     assert_eq!(o.kind(), "image", "{o:?}");
     assert_eq!(cache.get(&id, "image/png", None), Some(o.clone()));
     // the key holds the media type and the pdfium build
@@ -399,8 +408,7 @@ fn final_results_are_cached_failures_are_not() {
     ));
     // `deferred` is not cached (a later box may have pdfium)
     let pdf = store.put_bytes(b"%PDF-1.4\n").unwrap().id;
-    let mut nopdf = worker();
-    nopdf.pdfium = None;
+    let nopdf = worker_without_pdfium();
     assert_eq!(
         cache
             .get_or_run(&nopdf, &store, &pdf, "application/pdf")
