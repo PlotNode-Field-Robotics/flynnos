@@ -389,3 +389,9 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 1. The Knowledge Store is **The Codex**, shown in the app as **CODEX**. Article numbers are **CDX-n** (replaces KS-n in F-041). Code and docs say "Codex"; "Knowledge Store"/"KB" remain plain-language descriptions.
 2. The Projects roadmap v1 is built straight from Flynn's design wants (2026-12-06 20:22), the Roadmap and Stage mockups and F-041.3. His review of the working v1 is the design discussion; changes come after.
 3. For this overnight build only, Claude may add code-owned GEM list entries (gem.rs, gem-check) for The Codex, the roadmap, the shared viewer and combined GEM pages. Any other code-owned change still needs his yes.
+
+## F-044 (2026-12-07): roadmap step and dependency rules; Touch ID owner unlock next
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-07 07:14 and follow-ups).
+1. A step whose ticket is closed as won't-fix or duplicate (any non-done close) drops out of the progress math: it counts toward neither done nor total.
+2. A deferred stage still blocks the stages that need it: "waiting on an earlier stage" stays while the `needs` link exists. To let a later stage go ahead, remove its `needs` on the deferred stage, or split the deferred stage so the later stage needs only the finished part.
+3. The PORTAL owner unlock (one Touch ID per session for owner powers, F-032.2, GH #70, Sea FT-74) is built next. Its design comes to Flynn for a yes before the build.
