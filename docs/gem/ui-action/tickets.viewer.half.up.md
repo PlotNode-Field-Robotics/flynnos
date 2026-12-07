@@ -2,6 +2,7 @@
 id: tickets.viewer.half.up
 kind: ui-action
 summary: Half a window up (action tickets.viewer.half.up)
+group: move
 spec_hash: 63c821f195c82cf5
 ---
 

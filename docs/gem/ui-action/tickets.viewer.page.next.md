@@ -2,6 +2,7 @@
 id: tickets.viewer.page.next
 kind: ui-action
 summary: Next page (action tickets.viewer.page.next)
+group: move
 spec_hash: a1c061da9025f51d
 ---
 

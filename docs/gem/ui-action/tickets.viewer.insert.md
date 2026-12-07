@@ -2,6 +2,7 @@
 id: tickets.viewer.insert
 kind: ui-action
 summary: Editor: insert before the cursor (action tickets.viewer.insert)
+group: change
 spec_hash: dc8d8c6240575917
 ---
 

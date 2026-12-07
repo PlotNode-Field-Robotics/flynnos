@@ -2,6 +2,7 @@
 id: tickets.viewer.bottom
 kind: ui-action
 summary: Bottom of the page (action tickets.viewer.bottom)
+group: move
 spec_hash: 557afd8cee6151a5
 ---
 

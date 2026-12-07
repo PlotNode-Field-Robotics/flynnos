@@ -2,6 +2,7 @@
 id: tickets.viewer.right
 kind: ui-action
 summary: Pan right when zoomed (editor: right) (action tickets.viewer.right)
+group: move
 spec_hash: 844f921fb0f1e308
 ---
 

@@ -2,6 +2,7 @@
 id: tickets.viewer.close
 kind: ui-action
 summary: Close the viewer (leave insert mode, the editor, the search) (action tickets.viewer.close)
+group: open
 spec_hash: f7e3a3e456327ff4
 ---
 

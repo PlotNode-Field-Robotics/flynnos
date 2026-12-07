@@ -2,6 +2,7 @@
 id: tickets.viewer.save
 kind: ui-action
 summary: Editor: save a new version (action tickets.viewer.save)
+group: change
 spec_hash: f9af9d265a7e01cd
 ---
 

@@ -2,6 +2,7 @@
 id: tickets.viewer.zoom.fit
 kind: ui-action
 summary: Fit the width (action tickets.viewer.zoom.fit)
+group: open
 spec_hash: a24322f53a5086b7
 ---
 

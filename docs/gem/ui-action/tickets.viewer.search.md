@@ -2,6 +2,7 @@
 id: tickets.viewer.search
 kind: ui-action
 summary: Search the text (every page of a PDF) (action tickets.viewer.search)
+group: filter
 spec_hash: 2d5b1b0775039e39
 ---
 

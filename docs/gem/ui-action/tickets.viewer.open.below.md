@@ -2,6 +2,7 @@
 id: tickets.viewer.open.below
 kind: ui-action
 summary: Editor: new line below (action tickets.viewer.open.below)
+group: change
 spec_hash: 577c2068ba241aec
 ---
 

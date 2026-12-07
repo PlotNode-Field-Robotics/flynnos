@@ -2,6 +2,7 @@
 id: tickets.viewer.preview
 kind: ui-action
 summary: Editor: show or hide the Markdown preview (action tickets.viewer.preview)
+group: change
 spec_hash: f3370034d6ff759e
 ---
 

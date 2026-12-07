@@ -2,6 +2,7 @@
 id: tickets.viewer.edit
 kind: ui-action
 summary: Edit (text and Markdown) (action tickets.viewer.edit)
+group: change
 spec_hash: 0e0002c78dd5d50c
 ---
 

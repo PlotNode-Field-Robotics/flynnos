@@ -2,6 +2,7 @@
 id: tickets.viewer.zoom.out
 kind: ui-action
 summary: Zoom out (action tickets.viewer.zoom.out)
+group: open
 spec_hash: ff17d680a7575973
 ---
 

@@ -2,6 +2,7 @@
 id: tickets.viewer.text
 kind: ui-action
 summary: A PDF: its text or its pictures (action tickets.viewer.text)
+group: open
 spec_hash: a905bc23f08d4577
 ---
 

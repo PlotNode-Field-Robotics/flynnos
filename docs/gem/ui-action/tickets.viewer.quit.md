@@ -2,6 +2,7 @@
 id: tickets.viewer.quit
 kind: ui-action
 summary: Close the viewer (action tickets.viewer.quit)
+group: open
 spec_hash: fd34ec4379ae44d8
 ---
 

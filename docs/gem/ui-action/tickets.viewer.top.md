@@ -2,6 +2,7 @@
 id: tickets.viewer.top
 kind: ui-action
 summary: Top of the page (action tickets.viewer.top)
+group: move
 spec_hash: 500ec8fc6818e0fb
 ---
 

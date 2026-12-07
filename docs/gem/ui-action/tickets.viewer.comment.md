@@ -2,6 +2,7 @@
 id: tickets.viewer.comment
 kind: ui-action
 summary: Editor: after a refused save, post the text as a comment (action tickets.viewer.comment)
+group: change
 spec_hash: 86e80ec34ab22fa9
 ---
 

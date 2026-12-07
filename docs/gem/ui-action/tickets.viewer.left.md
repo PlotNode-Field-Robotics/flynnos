@@ -2,6 +2,7 @@
 id: tickets.viewer.left
 kind: ui-action
 summary: Pan left when zoomed (editor: left) (action tickets.viewer.left)
+group: move
 spec_hash: 25e7f02b253e2c08
 ---
 

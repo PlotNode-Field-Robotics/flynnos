@@ -2,6 +2,7 @@
 id: tickets.viewer.down
 kind: ui-action
 summary: Scroll down (editor: line down) (action tickets.viewer.down)
+group: move
 spec_hash: 0d0d0e5f9dba0458
 ---
 

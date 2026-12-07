@@ -2,6 +2,7 @@
 id: tickets.viewer.up
 kind: ui-action
 summary: Scroll up (editor: line up) (action tickets.viewer.up)
+group: move
 spec_hash: 0b3db3b6e0e275ae
 ---
 

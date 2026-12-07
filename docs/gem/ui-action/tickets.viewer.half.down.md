@@ -2,6 +2,7 @@
 id: tickets.viewer.half.down
 kind: ui-action
 summary: Half a window down (action tickets.viewer.half.down)
+group: move
 spec_hash: 7161603615a23974
 ---
 
