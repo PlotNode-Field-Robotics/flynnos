@@ -781,14 +781,10 @@ impl Monitor {
         }
         let mut fx = Vec::new();
         t.last_check_ms = Some(now_ms);
-        t.latency_ms = r.latency_ms;
-        t.failed = r.failed;
-        if r.version.is_some() || r.state == State::Up {
-            t.version = r.version.clone();
-        }
         let was_good = matches!(t.state, State::Up | State::Updating);
         if r.state.is_bad() && was_good && !t.confirming {
-            // look again soon before calling it
+            // look again soon before calling it; the shown line keeps its
+            // last good latency and no failed level until the state flips
             t.confirming = true;
             t.next_due_ms = now_ms + (CONFIRM_S * 1000) as i64;
             if r.seen {
@@ -797,6 +793,11 @@ impl Monitor {
             return fx;
         }
         t.confirming = false;
+        t.latency_ms = r.latency_ms;
+        t.failed = r.failed;
+        if r.version.is_some() || r.state == State::Up {
+            t.version = r.version.clone();
+        }
         if r.seen {
             t.last_seen_ms = Some(now_ms);
             let due = t
@@ -1127,6 +1128,9 @@ mod tests {
         assert!(fx.is_empty());
         assert_eq!(m.status()[0].state, State::Up);
         assert_eq!(m.next_due_ms(), Some(35_000));
+        // the Up line does not half-change while it is being confirmed
+        let s = &m.status()[0];
+        assert_eq!((s.failed, s.latency_ms), (None, Some(10)));
         // it answers again: no change was ever recorded
         let fx = m.record(0, up(), 35_000);
         assert!(fx.is_empty());
