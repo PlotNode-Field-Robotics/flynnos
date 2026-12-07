@@ -877,6 +877,7 @@ version = "0.1.0"
 dependencies = [
  "disc-sha256",
  "flate2",
+ "flynnos-blobs",
  "image",
 ]
 

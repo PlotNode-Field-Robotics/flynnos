@@ -1,6 +1,7 @@
 //! The preview worker as a real process: the built `flynnos-preview` binary,
 //! real files, the real jail.
 #![cfg(unix)]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 #[path = "../../flynnos-blobs/tests/common/mod.rs"]
 mod common;
@@ -22,11 +23,16 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn worker() -> Worker {
-    Worker {
-        exe: PathBuf::from(env!("CARGO_BIN_EXE_flynnos-preview")),
-        pdfium: std::env::var_os("FLYNNOS_PDFIUM_LIB").map(PathBuf::from),
-        limits: Limits::default(),
-    }
+    let mut w = Worker::new(
+        PathBuf::from(env!("CARGO_BIN_EXE_flynnos-preview")),
+        Limits::default(),
+    );
+    w.pdfium = std::env::var_os("FLYNNOS_PDFIUM_LIB").map(PathBuf::from);
+    w
+}
+
+fn fake(exe: PathBuf, limits: Limits) -> Worker {
+    Worker::new(exe, limits)
 }
 
 /// Write `bytes` to a file in `d` and open it read-only, as a stored blob is.
@@ -50,6 +56,7 @@ fn result(o: &Outcome) -> &serde_json::Value {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn image_thumbnail_comes_back_from_the_worker() {
     let (o, _) = run("pic", &data("pic.png"), "image/png");
@@ -60,6 +67,7 @@ fn image_thumbnail_comes_back_from_the_worker() {
     assert!(png.starts_with(b"\x89PNG"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn jpeg_gps_is_reported_not_kept_in_the_thumbnail() {
     let (o, _) = run("photo", &data("photo-gps.jpg"), "image/jpeg");
@@ -71,6 +79,7 @@ fn jpeg_gps_is_reported_not_kept_in_the_thumbnail() {
     assert!(!png.windows(4).any(|w| w == b"Exif"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn zip_and_tar_are_listed() {
     let z = zip(&[
@@ -91,6 +100,7 @@ fn zip_and_tar_are_listed() {
 
 /// The WP-8b acceptance: zip-slip, symlink, overlapping-entry and
 /// ratio-bomb fixtures are refused within the time limit.
+#[cfg(target_os = "linux")]
 #[test]
 fn hostile_archives_are_refused_within_the_time_limit() {
     let limit = Limits::default().timeout;
@@ -138,29 +148,107 @@ fn hostile_archives_are_refused_within_the_time_limit() {
     }
 }
 
+/// What the jail must stop, checked with landlock and, through the
+/// debug-build hook, without it (as on ARCADE, whose kernel has none): the
+/// seccomp allow list alone must hold.
+#[cfg(target_os = "linux")]
 #[test]
-fn the_jail_is_in_force() {
-    let (o, _) = run("probe", b"x", JAIL_PROBE);
-    let Outcome::Done { result: r, jail } = &o else {
-        panic!("{o:?}")
-    };
-    assert_eq!(jail["rlimits"], true);
-    // no file writes anywhere (RLIMIT_FSIZE 0, and landlock on Linux)
-    assert_eq!(r["write_file"], false, "{r}");
-    // no exec
-    if cfg!(target_os = "linux") {
-        assert_eq!(jail["seccomp"], true);
-        // no network: no socket can be made at all
-        assert_eq!(r["tcp_socket"], false, "{r}");
-        assert_eq!(r["udp_socket"], false, "{r}");
-        assert_eq!(r["exec"], false, "{r}");
-        // no file system, where the kernel has landlock
-        if jail["landlock"] == "full" || jail["landlock"] == "partial" {
-            assert_eq!(r["open_file"], false, "{r}");
-            assert_eq!(r["list_dir"], false, "{r}");
+fn the_jail_holds_with_and_without_landlock() {
+    for no_landlock in [false, true] {
+        let d = TempDir::new();
+        let mut w = worker();
+        w.test_no_landlock = no_landlock;
+        let o = w.run(blob(&d, "probe", b"x"), JAIL_PROBE);
+        let Outcome::Done { result: r, jail } = &o else {
+            panic!("{o:?}")
+        };
+        assert_eq!(jail["seccomp"], "allowlist");
+        assert_eq!(jail["rlimits"], true);
+        if no_landlock {
+            assert_eq!(jail["landlock"], "off");
         }
-        eprintln!("landlock on this kernel: {}", jail["landlock"]);
+        for k in [
+            "open_file",
+            "open_proc_mem",
+            "list_dir",
+            "stat_path",
+            "write_file",
+            "unlink",
+            "rename",
+            "tcp_socket",
+            "udp_socket",
+            "exec",
+            "kill_parent",
+            "kill_all",
+            "pidfd_open",
+            "fork",
+            "setsid",
+        ] {
+            assert_eq!(r[k], false, "{k} (landlock off: {no_landlock}): {r}");
+        }
+        assert_eq!(r["stdin_fd"], 0);
+        eprintln!("landlock: {}", jail["landlock"]);
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn the_worker_refuses_to_run_without_a_sandbox() {
+    let d = TempDir::new();
+    let o = worker().run(blob(&d, "pic", b"x"), "image/png");
+    assert!(
+        matches!(&o, Outcome::Failed { reason } if reason.contains("exited with 3")),
+        "{o:?}"
+    );
+}
+
+/// A worker that answers but whose jail report falls short is refused.
+#[test]
+fn an_answer_from_an_unjailed_worker_is_refused() {
+    let d = TempDir::new();
+    let w = fake(
+        script(
+            &d,
+            r#"echo '{"v":1,"jail":{"rlimits":true,"landlock":"full","seccomp":"none"},"result":{"kind":"none"}}'"#,
+        ),
+        Limits::default(),
+    );
+    let o = run_fake(&w, &d);
+    assert!(
+        matches!(&o, Outcome::Failed { reason } if reason.contains("policy")),
+        "{o:?}"
+    );
+    // and a jailed one with a kind its media type cannot make
+    let w = fake(
+        script(
+            &d,
+            r#"echo '{"v":1,"jail":{"rlimits":true,"landlock":"none","seccomp":"allowlist"},"result":{"kind":"pdf","pages":1}}'"#,
+        ),
+        Limits::default(),
+    );
+    let o = run_fake(&w, &d);
+    assert!(
+        matches!(&o, Outcome::Failed { reason } if reason.contains("not valid")),
+        "{o:?}"
+    );
+}
+
+/// A worker whose child keeps the pipe open is killed with its group, after
+/// a normal exit too, and the call returns at the deadline at the latest.
+#[test]
+fn a_worker_that_leaves_a_child_behind_does_not_hang_the_caller() {
+    let d = TempDir::new();
+    let w = fake(
+        script(&d, "(sleep 30) & echo done"),
+        Limits {
+            timeout: Duration::from_secs(2),
+            ..Limits::default()
+        },
+    );
+    let t = Instant::now();
+    let o = run_fake(&w, &d);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert_eq!(o.kind(), "failed");
 }
 
 fn script(d: &TempDir, body: &str) -> PathBuf {
@@ -191,14 +279,13 @@ fn run_fake(w: &Worker, d: &TempDir) -> Outcome {
 #[test]
 fn a_hung_worker_is_killed_at_the_timeout() {
     let d = TempDir::new();
-    let w = Worker {
-        exe: script(&d, "sleep 30"),
-        pdfium: None,
-        limits: Limits {
+    let w = fake(
+        script(&d, "sleep 30"),
+        Limits {
             timeout: Duration::from_millis(300),
             ..Limits::default()
         },
-    };
+    );
     let t = Instant::now();
     let o = run_fake(&w, &d);
     assert!(t.elapsed() < Duration::from_secs(10));
@@ -217,14 +304,13 @@ fn garbage_crashes_and_floods_are_failures_not_results() {
         ("kill -9 $$", "killed"),
         ("head -c 200000 /dev/zero", "over"),
     ] {
-        let w = Worker {
-            exe: script(&d, body),
-            pdfium: None,
-            limits: Limits {
+        let w = fake(
+            script(&d, body),
+            Limits {
                 max_output: 100_000,
                 ..Limits::default()
             },
-        };
+        );
         let o = run_fake(&w, &d);
         assert!(
             matches!(&o, Outcome::Failed { reason } if reason.contains(word)),
@@ -247,29 +333,74 @@ fn the_memory_cap_stops_the_worker_cleanly() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn outcomes_are_cached_by_blob_hash_failures_too() {
+fn final_results_are_cached_failures_are_not() {
     let d = TempDir::new();
     let store = flynnos_blobs::BlobStore::open(d.path().join("store"), 1 << 20, 1 << 30).unwrap();
     let png = data("pic.png");
     let id = store.put_bytes(&png).unwrap().id;
     let cache = Cache::new(d.path().join("cache"));
-    assert!(cache.get(&id).is_none());
+    assert!(cache.get(&id, "image/png", None).is_none());
     let o = cache.get_or_run(&worker(), &store, &id, "image/png");
-    assert_eq!(o.kind(), "image");
-    assert_eq!(cache.get(&id), Some(o.clone()));
-    // a cached entry is used without running anything (a worker that would fail)
-    let broken = Worker {
-        exe: d.path().join("no-such-worker"),
-        pdfium: None,
-        limits: Limits::default(),
-    };
+    assert_eq!(o.kind(), "image", "{o:?}");
+    assert_eq!(cache.get(&id, "image/png", None), Some(o.clone()));
+    // the key holds the media type and the pdfium build
+    assert!(cache.get(&id, "image/jpeg", None).is_none());
+    assert!(cache.get(&id, "image/png", Some("pdfium-8193")).is_none());
+    // a hit runs nothing (this worker would fail)
+    let broken = fake(d.path().join("no-such-worker"), Limits::default());
     assert_eq!(cache.get_or_run(&broken, &store, &id, "image/png"), o);
-    // a failure is cached as well
+    // a failure is not cached: it may work next time
     let other = store.put_bytes(b"other bytes").unwrap().id;
-    let f = cache.get_or_run(&broken, &store, &other, "image/png");
-    assert_eq!(f.kind(), "failed");
-    assert_eq!(cache.get(&other), Some(f));
+    assert_eq!(
+        cache
+            .get_or_run(&broken, &store, &other, "image/png")
+            .kind(),
+        "failed"
+    );
+    assert!(cache.get(&other, "image/png", None).is_none());
+    // the cache directories are private
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(d.path().join("cache").join("flynnos-preview-v2"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(m & 0o777, 0o700);
+    }
+}
+
+#[test]
+fn the_concurrency_gate_runs_one_at_a_time() {
+    let d = TempDir::new();
+    // each fake job sleeps 0.3 s then answers garbage; two in parallel on a
+    // gate of one take at least 0.6 s
+    let w = fake(
+        script(&d, "sleep 0.3; echo x"),
+        Limits {
+            max_concurrent: 1,
+            ..Limits::default()
+        },
+    );
+    let t = Instant::now();
+    let hs: Vec<_> = (0..2)
+        .map(|i| {
+            let w = w.clone();
+            let p = d.path().join(format!("in{i}"));
+            std::fs::write(&p, b"x").unwrap();
+            std::thread::spawn(move || w.run(std::fs::File::open(p).unwrap(), "image/png"))
+        })
+        .collect();
+    for h in hs {
+        let _ = h.join();
+    }
+    assert!(
+        t.elapsed() >= Duration::from_millis(600),
+        "{:?}",
+        t.elapsed()
+    );
 }
 
 /// A one-page PDF with the text "Hello FlynnOS", xref offsets exact.
@@ -302,11 +433,16 @@ fn tiny_pdf() -> Vec<u8> {
     out
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn pdf_is_deferred_without_pdfium_and_previewed_with_it() {
     let (o, _) = run("doc.pdf", &tiny_pdf(), "application/pdf");
     let r = result(&o);
     if std::env::var_os("FLYNNOS_PDFIUM_LIB").is_none() {
+        assert!(
+            std::env::var_os("FLYNNOS_REQUIRE_PDFIUM").is_none(),
+            "FLYNNOS_REQUIRE_PDFIUM is set but FLYNNOS_PDFIUM_LIB is not"
+        );
         assert_eq!(r["kind"], "deferred", "{r}");
         eprintln!("FLYNNOS_PDFIUM_LIB is not set: the pdfium half of this test did not run");
         return;

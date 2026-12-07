@@ -1,21 +1,31 @@
 //! The worker's jail, applied by the worker to itself after it has opened
-//! everything it needs (the blob on stdin, libpdfium) and before it reads a
-//! single byte of the untrusted input.
+//! everything it needs (the blob on stdin, libpdfium) and closed every other
+//! descriptor, and before it reads a single byte of the untrusted input.
 //!
-//! - **rlimits** (Unix): address space (Linux; macOS does not enforce it),
-//!   CPU seconds, no core dumps, no file writes (`RLIMIT_FSIZE` 0), few
-//!   open files.
-//! - **landlock** (Linux 5.13+): every file-system access right is handled
-//!   and none is granted, so no path can be opened, read, written or listed;
-//!   on kernels with landlock ABI 4, TCP bind and connect are denied too.
-//!   Best effort: an older kernel enforces what it can and the report says
-//!   so.
-//! - **seccomp** (Linux): sockets, exec, ptrace and the other calls a
-//!   decoder never needs return `EPERM`. This is the "no network" guarantee
-//!   on every Linux kernel, with or without landlock.
+//! **Fail closed.** On Linux the worker refuses to run (exit 3) unless the
+//! seccomp allow list is in force; on every other OS [`apply`] fails, so no
+//! decoder runs unjailed (the macOS App Sandbox helper is not built yet).
+//! The caller also refuses any answer whose jail report falls short
+//! ([`Applied::meets_policy`]).
 //!
-//! macOS has rlimits only here; the App Sandbox / XPC helper the viewer
-//! research names is PORTAL's job (docs/research/viewer/viewer.md §4).
+//! Layers, on Linux:
+//!
+//! - **seccomp allow list** (the main wall; it needs no LSM, so it holds on
+//!   a kernel without landlock, such as ARCADE's): reads and seeks on fd 0
+//!   only, writes on fds 1 and 2 only, memory calls without `PROT_EXEC`,
+//!   futex, signals to itself only, clocks, `getrandom`, exit. Everything
+//!   else (every `open*`, `stat*`, socket, `clone`/`fork`, `exec`, `kill`
+//!   of another process, `pidfd_*`, `ptrace`, `setsid`/`setpgid`, `unlink`,
+//!   `rename`) returns `EPERM`. Applied to all threads (TSYNC).
+//! - **landlock** (where the kernel has it, best effort, ABI up to 6): every
+//!   file-system right handled and none granted, TCP bind/connect, and the
+//!   signal and abstract-UNIX-socket scopes.
+//! - **rlimits**: address space, CPU seconds, no core, no file writes
+//!   (`RLIMIT_FSIZE` 0, `SIGXFSZ` ignored so a write fails with `EFBIG`),
+//!   few descriptors.
+//!
+//! The separate user (a systemd unit with `DynamicUser=`, private network
+//! and so on) is the next layer, in a later change.
 
 use serde_json::{Value, json};
 
@@ -41,52 +51,87 @@ impl Default for Limits {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Applied {
     pub rlimits: bool,
-    /// `full`, `partial`, `none` (kernel without landlock) or `unsupported`
-    /// (not Linux).
+    /// `full`, `partial`, `none` (kernel without landlock) or `off` (the
+    /// debug-build test hook).
     pub landlock: &'static str,
-    pub seccomp: bool,
+    /// `allowlist` when the allow list is in force.
+    pub seccomp: &'static str,
 }
 
 impl Applied {
     pub fn to_json(&self) -> Value {
         json!({"rlimits": self.rlimits, "landlock": self.landlock, "seccomp": self.seccomp})
     }
+
+    /// The caller's policy: rlimits and the seccomp allow list, always.
+    /// Landlock is a second layer and may be missing (ARCADE has none).
+    pub fn meets_policy(report: &Value) -> bool {
+        report["rlimits"] == true && report["seccomp"] == "allowlist"
+    }
 }
 
-/// Apply every layer available on this OS. An error means the worker must
-/// not go on (a layer that should have worked failed).
-pub fn apply(l: &Limits) -> Result<Applied, String> {
-    let mut a = Applied {
-        rlimits: false,
-        landlock: "unsupported",
-        seccomp: false,
+/// How the jail is applied.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    pub limits: Limits,
+    /// Skip landlock, as on a kernel without it (honoured in debug builds
+    /// only; the tests use it to prove the allow list holds alone).
+    pub no_landlock: bool,
+}
+
+/// Apply every layer. An error means the worker must not go on.
+#[cfg(target_os = "linux")]
+pub fn apply(o: &Options) -> Result<Applied, String> {
+    rlimits(&o.limits)?;
+    let landlock = if o.no_landlock && cfg!(debug_assertions) {
+        "off"
+    } else {
+        linux::landlock()?
     };
-    #[cfg(unix)]
-    {
-        rlimits(l)?;
-        a.rlimits = true;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        a.landlock = linux::landlock()?;
-        linux::seccomp()?;
-        a.seccomp = true;
-    }
-    let _ = l;
-    Ok(a)
+    linux::seccomp()?;
+    Ok(Applied {
+        rlimits: true,
+        landlock,
+        seccomp: "allowlist",
+    })
 }
 
-#[cfg(unix)]
+/// Not Linux: refuse, until this OS has a sandbox of its own.
+#[cfg(not(target_os = "linux"))]
+pub fn apply(_: &Options) -> Result<Applied, String> {
+    Err("no sandbox for preview workers on this OS yet; previews are made on Linux".into())
+}
+
+/// Close every descriptor above stderr (before the jail, after pdfium is
+/// loaded): the worker keeps only the blob, its answer and its errors.
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn set(res: libc::c_int, v: u64) -> Result<(), String> {
+pub fn close_others() -> Result<(), String> {
+    // SAFETY: close_range(3, ~0, 0) closes descriptors this process owns;
+    // nothing in the worker holds one of them across this call.
+    let r = unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(format!("close_range: {}", std::io::Error::last_os_error()))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn close_others() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn set(res: libc::__rlimit_resource_t, v: u64) -> Result<(), String> {
     let lim = libc::rlimit {
         rlim_cur: v as libc::rlim_t,
         rlim_max: v as libc::rlim_t,
     };
     // SAFETY: setrlimit reads one valid, initialised rlimit struct; it only
     // ever lowers this process's own limits here.
-    let r = unsafe { libc::setrlimit(res as _, &lim) };
-    if r == 0 {
+    if unsafe { libc::setrlimit(res, &lim) } == 0 {
         Ok(())
     } else {
         Err(format!(
@@ -96,42 +141,39 @@ fn set(res: libc::c_int, v: u64) -> Result<(), String> {
     }
 }
 
-/// A write past RLIMIT_FSIZE then fails with EFBIG instead of killing the
-/// worker with SIGXFSZ (so a decoder that tries to write gets an error).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn ignore_sigxfsz() {
-    // SAFETY: sets the disposition of one signal to SIG_IGN; no handler code
-    // runs, and the worker is single-threaded at this point.
+fn rlimits(l: &Limits) -> Result<(), String> {
+    // SAFETY: sets one signal's disposition to SIG_IGN; no handler runs and
+    // the worker is single-threaded here.
     unsafe {
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
     }
-}
-
-#[cfg(unix)]
-fn rlimits(l: &Limits) -> Result<(), String> {
-    ignore_sigxfsz();
-    set(libc::RLIMIT_CORE as _, 0)?;
-    set(libc::RLIMIT_FSIZE as _, 0)?;
-    set(libc::RLIMIT_CPU as _, l.cpu_secs.max(1))?;
-    set(libc::RLIMIT_NOFILE as _, 64)?;
-    // macOS accepts RLIMIT_AS but does not enforce it, and refuses values
-    // below what is mapped already; there it is left alone.
-    #[cfg(target_os = "linux")]
-    set(libc::RLIMIT_AS as _, l.mem_bytes)?;
+    set(libc::RLIMIT_CORE, 0)?;
+    set(libc::RLIMIT_FSIZE, 0)?;
+    set(libc::RLIMIT_CPU, l.cpu_secs.max(1))?;
+    set(libc::RLIMIT_NOFILE, 16)?;
+    set(libc::RLIMIT_AS, l.mem_bytes)?;
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use seccompiler::{
+        SeccompAction, SeccompCmpArgLen as Len, SeccompCmpOp as Op, SeccompCondition as Cond,
+        SeccompFilter, SeccompRule, TargetArch,
+    };
     use std::collections::BTreeMap;
 
     pub(super) fn landlock() -> Result<&'static str, String> {
-        use landlock::{ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetStatus};
-        let abi = ABI::V4;
+        use landlock::{
+            ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetStatus, Scope,
+        };
+        let abi = ABI::V6;
         let st = Ruleset::default()
             .handle_access(AccessFs::from_all(abi))
             .and_then(|r| r.handle_access(AccessNet::from_all(abi)))
+            .and_then(|r| r.scope(Scope::from_all(abi)))
             .and_then(|r| r.create())
             .and_then(|r| r.restrict_self())
             .map_err(|e| format!("landlock: {e}"))?;
@@ -142,64 +184,77 @@ mod linux {
         })
     }
 
-    /// The calls refused with EPERM. Everything else is allowed: a deny
-    /// list, because the decoders (and pdfium) need the usual memory,
-    /// thread and I/O calls, which differ between libc versions.
-    pub(super) const DENIED: &[i64] = &[
-        libc::SYS_socket,
-        libc::SYS_socketpair,
-        libc::SYS_connect,
-        libc::SYS_bind,
-        libc::SYS_listen,
-        libc::SYS_accept,
-        libc::SYS_accept4,
-        libc::SYS_sendto,
-        libc::SYS_sendmsg,
-        libc::SYS_sendmmsg,
-        libc::SYS_recvfrom,
-        libc::SYS_recvmsg,
-        libc::SYS_recvmmsg,
-        libc::SYS_execve,
-        libc::SYS_execveat,
-        libc::SYS_ptrace,
-        libc::SYS_process_vm_readv,
-        libc::SYS_process_vm_writev,
-        libc::SYS_mount,
-        libc::SYS_umount2,
-        libc::SYS_pivot_root,
-        libc::SYS_chroot,
-        libc::SYS_unshare,
-        libc::SYS_setns,
-        libc::SYS_keyctl,
-        libc::SYS_add_key,
-        libc::SYS_request_key,
-        libc::SYS_bpf,
-        libc::SYS_perf_event_open,
-        libc::SYS_userfaultfd,
-        libc::SYS_init_module,
-        libc::SYS_finit_module,
-        libc::SYS_kexec_load,
-        libc::SYS_reboot,
-        libc::SYS_swapon,
-        libc::SYS_swapoff,
-        libc::SYS_io_uring_setup,
-    ];
+    fn arg_eq(i: u8, v: u64) -> Cond {
+        Cond::new(i, Len::Qword, Op::Eq, v).expect("valid condition")
+    }
+
+    fn no_exec(i: u8) -> Cond {
+        Cond::new(i, Len::Qword, Op::MaskedEq(libc::PROT_EXEC as u64), 0).expect("valid condition")
+    }
+
+    fn when(conds: Vec<Cond>) -> SeccompRule {
+        SeccompRule::new(conds).expect("valid rule")
+    }
+
+    /// The allow list. A call with an empty rule list is allowed with any
+    /// arguments; the others only when one of their rules matches.
+    pub(super) fn rules() -> BTreeMap<i64, Vec<SeccompRule>> {
+        let me = u64::from(std::process::id());
+        let mut m: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+        // the blob is fd 0; the answer fd 1, errors fd 2
+        for n in [libc::SYS_read, libc::SYS_pread64, libc::SYS_lseek] {
+            m.insert(n, vec![when(vec![arg_eq(0, 0)])]);
+        }
+        for n in [libc::SYS_write, libc::SYS_writev] {
+            m.insert(n, vec![when(vec![arg_eq(0, 1)]), when(vec![arg_eq(0, 2)])]);
+        }
+        // memory, never executable
+        m.insert(libc::SYS_mmap, vec![when(vec![no_exec(2)])]);
+        m.insert(libc::SYS_mprotect, vec![when(vec![no_exec(2)])]);
+        // signals only to itself (an abort raises SIGABRT on itself)
+        m.insert(libc::SYS_kill, vec![when(vec![arg_eq(0, me)])]);
+        m.insert(libc::SYS_tgkill, vec![when(vec![arg_eq(0, me)])]);
+        for n in [
+            libc::SYS_close,
+            libc::SYS_munmap,
+            libc::SYS_mremap,
+            libc::SYS_brk,
+            libc::SYS_madvise,
+            libc::SYS_futex,
+            libc::SYS_rt_sigaction,
+            libc::SYS_rt_sigprocmask,
+            libc::SYS_rt_sigreturn,
+            libc::SYS_sigaltstack,
+            libc::SYS_getrandom,
+            libc::SYS_clock_gettime,
+            libc::SYS_clock_getres,
+            libc::SYS_gettimeofday,
+            libc::SYS_clock_nanosleep,
+            libc::SYS_nanosleep,
+            libc::SYS_sched_yield,
+            libc::SYS_getpid,
+            libc::SYS_gettid,
+            libc::SYS_exit,
+            libc::SYS_exit_group,
+        ] {
+            m.insert(n, Vec::new());
+        }
+        m
+    }
 
     pub(super) fn seccomp() -> Result<(), String> {
-        use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
         let arch =
             TargetArch::try_from(std::env::consts::ARCH).map_err(|e| format!("seccomp: {e:?}"))?;
-        let rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> =
-            DENIED.iter().map(|n| (*n, Vec::new())).collect();
         let filter = SeccompFilter::new(
-            rules,
-            SeccompAction::Allow,
+            rules(),
             SeccompAction::Errno(libc::EPERM as u32),
+            SeccompAction::Allow,
             arch,
         )
         .map_err(|e| format!("seccomp: {e}"))?;
-        let prog: BpfProgram = filter.try_into().map_err(|e| format!("seccomp: {e:?}"))?;
-        // also sets no_new_privs
-        seccompiler::apply_filter(&prog).map_err(|e| format!("seccomp: {e}"))
+        let prog: seccompiler::BpfProgram =
+            filter.try_into().map_err(|e| format!("seccomp: {e:?}"))?;
+        // sets no_new_privs, then the filter on every thread (TSYNC)
+        seccompiler::apply_filter_all_threads(&prog).map_err(|e| format!("seccomp: {e}"))
     }
 }

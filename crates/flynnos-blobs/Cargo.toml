@@ -13,3 +13,11 @@ disc-sha256 = { path = "../disc-sha256" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 # gzip for .tar.gz listing; pure-Rust backend (miniz_oxide), no C.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[features]
+# AttachmentStore::preview / preview_blob decode in this process. Tests only:
+# a real box makes previews in the jailed flynnos-preview worker.
+in-process-preview = []
+
+[dev-dependencies]
+flynnos-blobs = { path = ".", features = ["in-process-preview"] }

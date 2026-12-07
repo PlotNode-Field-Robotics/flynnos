@@ -13,7 +13,7 @@ pub struct Args {
     pub media: String,
     /// libpdfium to bind before the jail closes (PDF only).
     pub pdfium: Option<String>,
-    pub limits: crate::jail::Limits,
+    pub jail: crate::jail::Options,
 }
 
 impl Args {
@@ -24,8 +24,10 @@ impl Args {
             match f.as_str() {
                 "--media" => a.media = val()?,
                 "--pdfium" => a.pdfium = Some(val()?),
-                "--mem" => a.limits.mem_bytes = val()?.parse().map_err(|_| "--mem BYTES")?,
-                "--cpu" => a.limits.cpu_secs = val()?.parse().map_err(|_| "--cpu SECS")?,
+                "--mem" => a.jail.limits.mem_bytes = val()?.parse().map_err(|_| "--mem BYTES")?,
+                "--cpu" => a.jail.limits.cpu_secs = val()?.parse().map_err(|_| "--cpu SECS")?,
+                // a test hook: debug builds only, never in a release build
+                "--test-no-landlock" if cfg!(debug_assertions) => a.jail.no_landlock = true,
                 other => return Err(format!("unknown argument {other}")),
             }
         }
@@ -82,25 +84,53 @@ pub fn run(blob: File, media: &str, pdf: Option<&crate::pdf::Bound>) -> Value {
 }
 
 /// A media type no blob ever has (sniffing never returns it): the worker
-/// then tries what the jail must stop and reports each attempt. Tests use
-/// it to prove the jail is in force on this kernel.
+/// then tries what the jail must stop and reports each attempt. The tests
+/// use it to prove the jail holds, with and without landlock.
 pub const JAIL_PROBE: &str = "application/x-flynnos-jail-probe";
 
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 fn probe() -> Value {
-    let file = std::fs::File::open("/etc/hosts").is_ok() || std::fs::File::open("/").is_ok();
-    let listdir = std::fs::read_dir("/").is_ok();
-    let write = std::fs::write("flynnos-preview-probe", b"x").is_ok();
-    let tcp = std::net::TcpStream::connect_timeout(
+    use std::os::fd::AsRawFd;
+    let ppid = std::os::unix::process::parent_id() as libc::pid_t;
+    let open_file = std::fs::File::open("/etc/hosts").is_ok();
+    let open_proc_mem = std::fs::File::open(format!("/proc/{ppid}/mem")).is_ok();
+    let list_dir = std::fs::read_dir("/").is_ok();
+    let stat_path = std::fs::metadata("/etc/passwd").is_ok();
+    let write_file = std::fs::write("/tmp/flynnos-preview-probe", b"x").is_ok();
+    let unlink = std::fs::remove_file("/tmp/flynnos-preview-probe").is_ok();
+    let rename = std::fs::rename("/tmp/a-flynnos-probe", "/tmp/b-flynnos-probe").is_ok();
+    let tcp_socket = std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
         std::time::Duration::from_millis(200),
-    );
-    // refused or timed out means a socket was made; EPERM means it was not
-    let socket = match &tcp {
-        Ok(_) => true,
-        Err(e) => e.raw_os_error() != Some(1) && e.kind() != std::io::ErrorKind::PermissionDenied,
-    };
-    let udp = std::net::UdpSocket::bind("127.0.0.1:0").is_ok();
+    )
+    .map(|_| true)
+    .unwrap_or_else(|e| e.raw_os_error() != Some(libc::EPERM));
+    let udp_socket = std::net::UdpSocket::bind("127.0.0.1:0").is_ok();
     let exec = std::process::Command::new("/bin/true").status().is_ok();
-    json!({"kind": "probe", "open_file": file, "list_dir": listdir, "write_file": write,
-        "tcp_socket": socket, "udp_socket": udp, "exec": exec})
+    // SAFETY: each call below only asks the kernel; none touches memory of
+    // this process beyond its plain integer arguments. A fork that succeeds
+    // exits at once in the child.
+    let (kill_parent, kill_all, pidfd, fork, setsid) = unsafe {
+        let kill_parent = libc::kill(ppid, 0) == 0;
+        let kill_all = libc::kill(-1, 0) == 0;
+        let pidfd = libc::syscall(libc::SYS_pidfd_open, ppid, 0) >= 0;
+        let pid = libc::fork();
+        if pid == 0 {
+            libc::_exit(0);
+        }
+        let setsid = libc::setsid() >= 0;
+        (kill_parent, kill_all, pidfd, pid > 0, setsid)
+    };
+    let stdin_fd = std::io::stdin().as_raw_fd();
+    json!({"kind": "probe", "open_file": open_file, "open_proc_mem": open_proc_mem,
+        "list_dir": list_dir, "stat_path": stat_path, "write_file": write_file,
+        "unlink": unlink, "rename": rename, "tcp_socket": tcp_socket, "udp_socket": udp_socket,
+        "exec": exec, "kill_parent": kill_parent, "kill_all": kill_all, "pidfd_open": pidfd,
+        "fork": fork, "setsid": setsid, "stdin_fd": stdin_fd})
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe() -> Value {
+    json!({"kind": "probe"})
 }
