@@ -2,7 +2,7 @@
 //! implements it (reads are `get @codex...`, writes are `plan` + `apply`);
 //! tests use [`super::FakeCodex`]. The view adds no write path of its own.
 
-use super::data::{Article, Draft, HistoryRow, Hit, Landing, Related, ViewerDoc};
+use super::data::{Article, Draft, HistoryRow, Hit, Landing, Related};
 use std::fmt;
 
 /// A refused call, with the server's words.
@@ -31,7 +31,9 @@ impl std::error::Error for CodexError {}
 
 pub type Result<T> = std::result::Result<T, CodexError>;
 
-pub trait CodexBackend {
+/// It is also the shared viewer's source ([`crate::viewer::ViewSource`]), so
+/// a stored file opens in the same window tickets use.
+pub trait CodexBackend: crate::viewer::ViewSource {
     fn landing(&mut self) -> Result<Landing>;
     /// `words and filters` as `get @codex/search/...` takes them.
     fn search(&mut self, query: &str) -> Result<Vec<Hit>>;
@@ -47,25 +49,4 @@ pub trait CodexBackend {
     fn rollback(&mut self, id: &str, to: u32, expected: u32) -> Result<u32>;
     /// Turn `favorite` or `pinned` on or off; returns the new version.
     fn set_flag(&mut self, id: &str, flag: &str, on: bool, expected: u32) -> Result<u32>;
-}
-
-/// The shared viewer's hook (viewer phase 1, #209/#233). Until that lands in
-/// PORTAL the lens opens files through this small adapter: swap
-/// [`NoViewer`] for the real one and nothing else changes.
-pub trait ViewerHook {
-    /// Open a stored file (`blob:sha256:...`) over the article.
-    fn open(&mut self, blob: &str, name: &str, article: &str) -> Result<ViewerDoc>;
-}
-
-/// The stand-in: says the viewer is not here yet.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoViewer;
-
-impl ViewerHook for NoViewer {
-    fn open(&mut self, _blob: &str, name: &str, _article: &str) -> Result<ViewerDoc> {
-        Err(CodexError::new(
-            "not_supported",
-            format!("the shared viewer is not wired in yet; {name} stays stored"),
-        ))
-    }
 }

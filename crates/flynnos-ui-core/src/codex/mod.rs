@@ -13,12 +13,12 @@ pub mod fake;
 mod lens;
 mod page;
 
-pub use backend::{CodexBackend, CodexError, NoViewer, ViewerHook};
+pub use backend::{CodexBackend, CodexError};
 pub use data::{
     Article, Brief, Claim, Draft, FileRef, HistoryRow, Hit, Landing, LinkRef, Mark, Related,
-    ViewerDoc, claims_text, parse_claims, split_list,
+    claims_text, parse_claims, split_list,
 };
-pub use fake::{FakeCodex, FakeViewer};
+pub use fake::FakeCodex;
 pub use lens::CodexLens;
 
 /// The lens's overlays.

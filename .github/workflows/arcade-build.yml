@@ -102,7 +102,7 @@ jobs:
       - name: Fetch and check the pinned libpdfium
         run: |
           mkdir -p pdfium
-          curl --proto "=https" --tlsv1.2 -fsSL --retry 3 -o pdfium/pdfium.tgz "$PDFIUM_URL"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 -o pdfium/pdfium.tgz "$PDFIUM_URL"
           echo "$PDFIUM_TGZ_SHA256  pdfium/pdfium.tgz" | sha256sum -c -
           tar -xzf pdfium/pdfium.tgz -C pdfium lib/libpdfium.so LICENSE licenses
           so=pdfium/lib/libpdfium.so
@@ -188,7 +188,9 @@ jobs:
             "$d/flynnosd" version
             "$d/flynnos-mcp" --help | head -3
             # the preview service and worker, with the shipped libpdfium
-            "$d/flynnos-previewd" --socket /tmp/p.sock --worker "$d/flynnos-preview" --pdfium "$d/libpdfium.so" &
+            # the service loads only a root-owned libpdfium in a root-owned dir
+            install -d -m 0755 /opt/pdfium && install -m 0644 -o root -g root "$d/libpdfium.so" /opt/pdfium/
+            "$d/flynnos-previewd" --socket /tmp/p.sock --worker "$d/flynnos-preview" --pdfium /opt/pdfium/libpdfium.so &
             for _ in $(seq 1 50); do [ -S /tmp/p.sock ] && break; sleep 0.1; done
             bash /smoke.sh --socket /tmp/p.sock --client "$d/flynnos-previewd"
           '

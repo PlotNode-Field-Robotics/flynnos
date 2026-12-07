@@ -628,9 +628,23 @@ where
         }
         // Registries are read before the store, so a slow collector never
         // holds the store's read side.
+        // The viewer's reads can start a worker each: at most
+        // VIEW_IDS_PER_GET of them per call, the rest answer "busy".
+        let mut views = 0usize;
         let registries: BTreeMap<&str, Option<Value>> = targets
             .iter()
             .filter_map(|t| match t {
+                Target::Registry(r) if r.starts_with("@view/") => {
+                    views += 1;
+                    Some((
+                        r.as_str(),
+                        if views > crate::view::VIEW_IDS_PER_GET {
+                            Some(crate::view::busy_item(r))
+                        } else {
+                            self.registry_item(r, view, &sel, who, max_bytes)
+                        },
+                    ))
+                }
                 Target::Registry(r) => Some((
                     r.as_str(),
                     self.registry_item(r, view, &sel, who, max_bytes),

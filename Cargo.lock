@@ -975,6 +975,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-links",
  "flynnos-platform",
+ "flynnos-preview",
  "flynnos-tickets",
  "flynnos-tron",
  "http",
@@ -997,6 +998,7 @@ version = "0.1.0"
 dependencies = [
  "disc-sha256",
  "jiff",
+ "libc",
  "signal-hook",
 ]
 
@@ -2516,6 +2518,7 @@ name = "portal-live"
 version = "0.1.0"
 dependencies = [
  "flynnos-ui-core",
+ "image",
  "jiff",
  "lightcycle",
  "serde_json",

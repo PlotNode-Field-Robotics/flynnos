@@ -12,6 +12,7 @@ use flynnos_ui_core::codex::{
     Article, Brief, Claim, CodexBackend, CodexError, Draft, FileRef, HistoryRow, Hit, Landing,
     LinkRef, Mark, Related, backend::Result,
 };
+use flynnos_ui_core::viewer::{Picture, ViewDoc, ViewSource};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -22,11 +23,15 @@ pub struct McpCodex {
     spec: Option<CommandSpec>,
     client: Option<McpClient>,
     seq: u64,
+    /// The shared viewer's reads and saves (`get @view`, `revise`) are the
+    /// ones tickets use, on a link of their own.
+    view: Option<crate::tickets_backend::McpTickets>,
 }
 
 impl McpCodex {
     pub fn new(spec: Option<CommandSpec>) -> McpCodex {
         McpCodex {
+            view: spec.clone().map(crate::tickets_backend::McpTickets::new),
             spec,
             client: None,
             seq: 0,
@@ -85,6 +90,51 @@ impl McpCodex {
             )?;
         }
         Ok(r)
+    }
+}
+
+impl McpCodex {
+    fn viewer(&mut self) -> std::result::Result<&mut crate::tickets_backend::McpTickets, String> {
+        self.view
+            .as_mut()
+            .ok_or_else(|| "no [connectors.arcade] in flynnos.toml".to_string())
+    }
+}
+
+/// The shared viewer over the same MCP calls tickets use: `get @view/...`,
+/// `resources/read flynn://view/...`, and a save as `upload` + `revise`.
+impl ViewSource for McpCodex {
+    fn view_open(&mut self, blob: &str) -> std::result::Result<ViewDoc, String> {
+        self.viewer()?.view_open(blob)
+    }
+    fn view_page(
+        &mut self,
+        blob: &str,
+        page: u32,
+        width: u32,
+    ) -> std::result::Result<Picture, String> {
+        self.viewer()?.view_page(blob, page, width)
+    }
+    fn view_texts(&mut self, blob: &str) -> std::result::Result<Vec<String>, String> {
+        self.viewer()?.view_texts(blob)
+    }
+    fn view_save(
+        &mut self,
+        lk: &str,
+        from: &str,
+        filename: &str,
+        text: &str,
+        key: &str,
+    ) -> std::result::Result<(String, String), String> {
+        self.viewer()?.view_save(lk, from, filename, text, key)
+    }
+    fn view_comment(
+        &mut self,
+        owner: &str,
+        text: &str,
+        key: &str,
+    ) -> std::result::Result<(), String> {
+        self.viewer()?.view_comment(owner, text, key)
     }
 }
 
@@ -279,6 +329,7 @@ impl CodexBackend for McpCodex {
                 a.iter()
                     .map(|x| FileRef {
                         name: s(&x["filename"]),
+                        lk: s(&x["current"]["link"]),
                         blob: s(&x["current"]["blob"]),
                         size: x["current"]["size"].as_u64().unwrap_or(0),
                         mime: s(&x["current"]["mime"]),
@@ -490,6 +541,42 @@ fn clean_keep_lines(d: &str) -> String {
 /// fresh model without a new child process each time.
 #[cfg(feature = "sweep")]
 pub struct SharedCodex(std::rc::Rc<std::cell::RefCell<McpCodex>>);
+
+#[cfg(feature = "sweep")]
+impl ViewSource for SharedCodex {
+    fn view_open(&mut self, blob: &str) -> std::result::Result<ViewDoc, String> {
+        self.0.borrow_mut().view_open(blob)
+    }
+    fn view_page(
+        &mut self,
+        blob: &str,
+        page: u32,
+        width: u32,
+    ) -> std::result::Result<Picture, String> {
+        self.0.borrow_mut().view_page(blob, page, width)
+    }
+    fn view_texts(&mut self, blob: &str) -> std::result::Result<Vec<String>, String> {
+        self.0.borrow_mut().view_texts(blob)
+    }
+    fn view_save(
+        &mut self,
+        lk: &str,
+        from: &str,
+        filename: &str,
+        text: &str,
+        key: &str,
+    ) -> std::result::Result<(String, String), String> {
+        self.0.borrow_mut().view_save(lk, from, filename, text, key)
+    }
+    fn view_comment(
+        &mut self,
+        owner: &str,
+        text: &str,
+        key: &str,
+    ) -> std::result::Result<(), String> {
+        self.0.borrow_mut().view_comment(owner, text, key)
+    }
+}
 
 #[cfg(feature = "sweep")]
 impl CodexBackend for SharedCodex {

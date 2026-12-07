@@ -1,15 +1,15 @@
 ---
 id: codex.viewer.half.up
 kind: ui-action
-summary: Scroll half a page up (action codex.viewer.half.up)
+summary: Half a window up (action codex.viewer.half.up)
 group: move
-spec_hash: 97a5aef899969de4
+spec_hash: f5a222c6c167fffa
 ---
 
 # codex.viewer.half.up
 
-Scrolls the file half a page up.
+Moves up half a window.
 
 Example: `ctrl-u`.
 
-Why: As in vim.
+Why: Faster than `k`, as in vim.

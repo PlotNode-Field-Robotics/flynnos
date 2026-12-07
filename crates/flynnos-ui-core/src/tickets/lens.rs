@@ -19,13 +19,79 @@ use crate::view::Body;
 /// opens its dialogs as overlays.
 pub struct TicketsLens {
     pub(super) s: State,
+    /// The shared viewer, while it is open over an attachment.
+    pub(super) viewer: Option<crate::viewer::Viewer>,
+    /// A viewer closed with an unsaved edit (focus moved away, not esc): it
+    /// comes back on the next `o` on the same ticket.
+    pub(super) parked: Option<(String, crate::viewer::Viewer)>,
 }
+
+/// The viewer window's overlay.
+pub const OV_VIEWER: &str = "tickets.viewer";
+
+/// The viewer's actions: (short name, title, keys). Registered as
+/// `tickets.viewer.<name>` in the viewer's overlay; the shared viewer
+/// interprets them by its mode (reading or editing).
+pub(crate) const VIEWER_KEYS: &[(&str, &str, &[&str])] = &[
+    (
+        "close",
+        "Close the viewer (leave insert mode, the editor, the search)",
+        &["esc"],
+    ),
+    ("quit", "Close the viewer", &["q"]),
+    ("down", "Scroll down (editor: line down)", &["j", "down"]),
+    ("up", "Scroll up (editor: line up)", &["k", "up"]),
+    (
+        "left",
+        "Pan left when zoomed (editor: left)",
+        &["h", "left"],
+    ),
+    (
+        "right",
+        "Pan right when zoomed (editor: right)",
+        &["l", "right"],
+    ),
+    ("half.down", "Half a window down", &["ctrl-d"]),
+    ("half.up", "Half a window up", &["ctrl-u"]),
+    ("top", "Top of the page", &["g g"]),
+    ("bottom", "Bottom of the page", &["G"]),
+    ("page.next", "Next page", &["J"]),
+    ("page.prev", "Previous page", &["K"]),
+    ("zoom.in", "Zoom in", &["+", "="]),
+    ("zoom.out", "Zoom out", &["-"]),
+    ("zoom.fit", "Fit the width", &["0"]),
+    ("text", "A PDF: its text or its pictures", &["t"]),
+    ("search", "Search the text (every page of a PDF)", &["/"]),
+    ("hit.next", "Next match", &["n"]),
+    ("hit.prev", "Previous match", &["N"]),
+    ("file.next", "Next attachment", &["L"]),
+    ("file.prev", "Previous attachment", &["H"]),
+    ("edit", "Edit (text and Markdown)", &["e"]),
+    ("insert", "Editor: insert before the cursor", &["i"]),
+    ("append", "Editor: insert after the cursor", &["a"]),
+    ("open.below", "Editor: new line below", &["o"]),
+    ("delete.char", "Editor: delete the character", &["x"]),
+    ("delete.line", "Editor: delete the line", &["d d"]),
+    (
+        "preview",
+        "Editor: show or hide the Markdown preview",
+        &["p"],
+    ),
+    ("save", "Editor: save a new version", &["ctrl-s"]),
+    (
+        "comment",
+        "Editor: after a refused save, post the text as a comment",
+        &["c"],
+    ),
+];
 
 impl TicketsLens {
     /// A lens over a service. It loads the list at once.
     pub fn new(backend: Box<dyn TicketsBackend>) -> Self {
         TicketsLens {
             s: State::new(Box::new(super::sanitise::Sanitised::new(backend))),
+            viewer: None,
+            parked: None,
         }
     }
 }
@@ -44,6 +110,71 @@ fn gem(a: Action) -> Action {
 }
 
 impl TicketsLens {
+    /// `o`: the ticket's attachments in the shared viewer, the first one up.
+    fn open_viewer(&mut self) -> LensOutcome {
+        let Some(t) = self.s.ticket.as_ref() else {
+            return LensOutcome::Message("open a ticket first (enter)".into());
+        };
+        // an unsaved edit parked when the window lost focus comes back
+        if let Some((id, mut v)) = self.parked.take() {
+            if id == t.row.id {
+                v.notice("your unsaved edit is back · ctrl-s saves · esc twice discards");
+                self.viewer = Some(v);
+                return LensOutcome::OpenOverlay(OV_VIEWER.into());
+            }
+            self.parked = Some((id, v));
+        }
+        if t.attachments.is_empty() {
+            return LensOutcome::Message(format!("{} has no attachments", t.row.id));
+        }
+        let items = t
+            .attachments
+            .iter()
+            .map(|a| crate::viewer::Item {
+                blob: a.blob.clone(),
+                filename: a.filename.clone(),
+                lk: a.lk.clone(),
+                owner: t.row.id.clone(),
+            })
+            .collect();
+        let mut v = crate::viewer::Viewer::new(items, 0);
+        v.load(&mut *self.s.backend);
+        self.viewer = Some(v);
+        LensOutcome::OpenOverlay(OV_VIEWER.into())
+    }
+
+    /// Close the viewer: forget it and reload the ticket (a save made a new
+    /// version, and the attachment list shows it).
+    fn close_viewer(&mut self) {
+        self.viewer = None;
+        self.s.reload(None);
+    }
+
+    /// After a save whose new link was not known: reload the ticket and
+    /// take the link of the attachment that now holds the saved blob.
+    fn relink(&mut self) {
+        self.s.reload(None);
+        let Some(v) = self.viewer.as_mut() else {
+            return;
+        };
+        let Some(blob) = v.blob().map(str::to_owned) else {
+            return;
+        };
+        if let Some(a) = self
+            .s
+            .ticket
+            .as_ref()
+            .and_then(|t| t.attachments.iter().find(|a| a.blob == blob))
+        {
+            v.relink(&a.lk);
+        }
+    }
+
+    /// The open viewer, for tests and shells.
+    pub fn viewer(&self) -> Option<&crate::viewer::Viewer> {
+        self.viewer.as_ref()
+    }
+
     /// A card dropped on a lane (a drag): the same rules as `<` and `>`.
     pub fn move_to_lane(&mut self, id: &str, lane: super::data::Lane) -> LensOutcome {
         self.s.reload(Some(id));
@@ -245,6 +376,14 @@ impl Lens for TicketsLens {
             overlay("tickets.capture.send", "Capture the idea(s)", OV_CAPTURE).key("enter"),
             overlay("tickets.close.go", "Close with this resolution", OV_CLOSE).key("enter"),
         ];
+        let mut acts = acts;
+        for (name, title, keys) in VIEWER_KEYS {
+            let mut a = overlay(&format!("tickets.viewer.{name}"), title, OV_VIEWER);
+            for k in *keys {
+                a = a.key(k);
+            }
+            acts.push(a);
+        }
         for mut a in acts {
             // A dialog's keys win over the panel's while it is open.
             if matches!(a.scope, Scope::Overlay(_)) {
@@ -253,7 +392,8 @@ impl Lens for TicketsLens {
                 let label = ["apply", "send", "save", "go", "choose"]
                     .into_iter()
                     .find(|w| id.ends_with(&format!(".{w}")));
-                if let Some(w) = label {
+                // the viewer shows its own keys in its window
+                if let Some(w) = label.filter(|_| !id.starts_with("tickets.viewer.")) {
                     a.footer = Some(if w == "go" { "ok" } else { w }.to_string());
                 }
             }
@@ -267,21 +407,49 @@ impl Lens for TicketsLens {
     }
 
     fn overlay_body(&self, overlay: &str) -> Option<Body> {
-        let _ = overlay;
+        if overlay == OV_VIEWER {
+            return self.viewer.as_ref().map(|v| Body::Viewer(Box::new(v.vm())));
+        }
         self.s.modal_vm().map(|m| Body::Modal(Box::new(m)))
     }
 
     fn overlay_alive(&self, overlay: &str) -> bool {
+        if overlay == OV_VIEWER {
+            return self.viewer.is_some();
+        }
         // One dialog at a time: an overlay name still on the core's stack
         // after another dialog replaced its dialog has nothing behind it.
         self.s.modal_vm().is_some() && self.s.modal.overlay_name() == Some(overlay)
     }
 
-    fn overlay_closed(&mut self, _overlay: &str) {
+    fn overlay_closed(&mut self, overlay: &str) {
+        if overlay == OV_VIEWER {
+            // closed from outside (focus moved, the leader menu): an unsaved
+            // edit is parked and offered back on the next `o`
+            let Some(v) = self.viewer.take() else {
+                return;
+            };
+            if v.has_unsaved_edit()
+                && let Some(owner) = v.items.get(v.at).map(|i| i.owner.clone())
+            {
+                self.parked = Some((owner, v));
+            }
+            self.close_viewer();
+            return;
+        }
         self.s.modal = Modal::None;
     }
 
+    fn screen_size(&mut self, cols: u16, rows: u16) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.sync(&mut *self.s.backend, cols, rows);
+        }
+    }
+
     fn paste(&mut self, overlay: Option<&str>, text: &str) -> Option<LensOutcome> {
+        if overlay == Some(OV_VIEWER) {
+            return self.viewer.as_mut().and_then(|v| v.paste(text));
+        }
         match overlay {
             Some(OV_CAPTURE) => Some(self.s.capture_paste(text, true)),
             // Free text into the question panel's own answer.
@@ -297,6 +465,7 @@ impl Lens for TicketsLens {
 
     fn wants_text(&self, overlay: &str) -> bool {
         match overlay {
+            OV_VIEWER => self.viewer.as_ref().is_some_and(|v| v.wants_text()),
             OV_JUMP => matches!(self.s.modal, Modal::Jump { .. }),
             OV_SAVEVIEW => matches!(self.s.modal, Modal::SaveView { .. }),
             OV_FILTER | OV_COMMENT | OV_PICK => matches!(
@@ -316,6 +485,10 @@ impl Lens for TicketsLens {
 
     fn text_key(&mut self, overlay: &str, key: KeyPress) -> Option<LensOutcome> {
         use super::state::type_into;
+        if overlay == OV_VIEWER {
+            let v = self.viewer.as_mut()?;
+            return v.text_key(key, &mut *self.s.backend);
+        }
         match (&mut self.s.modal, overlay) {
             (Modal::Filter { input, error }, OV_FILTER) => {
                 type_into(input, key, false).then(|| {
@@ -342,6 +515,24 @@ impl Lens for TicketsLens {
     }
 
     fn run(&mut self, action: &ActionId) -> LensOutcome {
+        if let Some(name) = action.as_str().strip_prefix("tickets.viewer.") {
+            let Some(v) = self.viewer.as_mut() else {
+                return LensOutcome::CloseOverlay;
+            };
+            let out = v.run(name, &mut *self.s.backend);
+            if v.take_reload() {
+                self.relink();
+            }
+            if out == LensOutcome::CloseOverlay {
+                // esc / q: the core does not call overlay_closed for a
+                // lens's own close, so the window is cleared here
+                self.close_viewer();
+            }
+            return out;
+        }
+        if action.as_str() == "tickets.attachment.open" {
+            return self.open_viewer();
+        }
         let s = &mut self.s;
         // Cursor and select keys on an empty list say so instead of nothing.
         if matches!(
@@ -402,12 +593,8 @@ impl Lens for TicketsLens {
             "tickets.link" => return s.open_link_picker(),
             "tickets.attach" => {
                 return LensOutcome::Message(
-                    "attaching files arrives with the shared viewer (F-024)".into(),
-                );
-            }
-            "tickets.attachment.open" => {
-                return LensOutcome::Message(
-                    "attachments open in the shared viewer (F-024), which is designed next".into(),
+                    "attaching from PORTAL comes later; Claude attaches with upload + attach"
+                        .into(),
                 );
             }
             "tickets.close" => return s.open_close(),

@@ -1,6 +1,6 @@
 //! The Codex lens: registers the view's actions and routes them to the state.
 
-use super::backend::{CodexBackend, NoViewer, ViewerHook};
+use super::backend::CodexBackend;
 use super::data::*;
 use super::page::{Slot, Target, article_page};
 use super::{OV_ARTICLE, OV_EDITOR, OV_HISTORY, OV_LANDING, OV_VIEWER};
@@ -106,11 +106,6 @@ struct Reader {
     trail: Vec<String>,
 }
 
-struct Viewer {
-    doc: ViewerDoc,
-    scroll: usize,
-}
-
 struct History {
     id: String,
     version: u32,
@@ -123,7 +118,6 @@ struct History {
 /// The Codex as a lens.
 pub struct CodexLens {
     backend: Box<dyn CodexBackend>,
-    viewer: Box<dyn ViewerHook>,
     cols: u16,
     rows: u16,
     landing: Option<Landing>,
@@ -135,7 +129,9 @@ pub struct CodexLens {
     sel: usize,
     preview: Option<Article>,
     reader: Option<Reader>,
-    file_view: Option<Viewer>,
+    viewer: Option<crate::viewer::Viewer>,
+    /// A file editor closed with unsaved text: (article, window).
+    parked_view: Option<(String, crate::viewer::Viewer)>,
     editor: Option<Editor>,
     /// Unsaved drafts of editors that were closed by a focus change or a
     /// lens switch, by article id (empty for a new article).
@@ -145,13 +141,11 @@ pub struct CodexLens {
 }
 
 impl CodexLens {
-    /// A lens over a service. The shared viewer is not wired in yet
-    /// ([`NoViewer`]); see [`CodexLens::with_viewer`].
+    /// A lens over a service (it is also the shared viewer's source).
     pub fn new(backend: Box<dyn CodexBackend>) -> Self {
         let (cols, rows) = doc_viewport(120, 36);
         CodexLens {
             backend,
-            viewer: Box::new(NoViewer),
             cols,
             rows,
             landing: None,
@@ -163,19 +157,13 @@ impl CodexLens {
             sel: 0,
             preview: None,
             reader: None,
-            file_view: None,
+            viewer: None,
+            parked_view: None,
             editor: None,
             parked: std::collections::BTreeMap::new(),
             hist: None,
             status: None,
         }
-    }
-
-    /// Opens stored files through the shared viewer.
-    #[must_use]
-    pub fn with_viewer(mut self, v: Box<dyn ViewerHook>) -> Self {
-        self.viewer = v;
-        self
     }
 
     fn list_w(&self) -> u16 {
@@ -561,20 +549,65 @@ impl CodexLens {
                 let Some(r) = &self.reader else {
                     return LensOutcome::None;
                 };
-                let (Some(f), id) = (r.art.files.get(*i).cloned(), r.art.id.clone()) else {
+                if r.art.files.get(*i).is_none() {
                     return LensOutcome::None;
-                };
-                match self.viewer.open(&f.blob, &f.name, &id) {
-                    Ok(doc) => {
-                        self.file_view = Some(Viewer { doc, scroll: 0 });
-                        LensOutcome::OpenOverlay(OV_VIEWER.into())
-                    }
-                    Err(e) => LensOutcome::Message(e.message),
                 }
+                self.open_viewer(*i)
             }
             Target::Other(x) => {
                 LensOutcome::Message(format!("{x} lives in another view: open it there"))
             }
+        }
+    }
+
+    /// Opens file `at` of the open article in the shared viewer, over the
+    /// article; H and L step to the article's other files.
+    fn open_viewer(&mut self, at: usize) -> LensOutcome {
+        let Some(r) = &self.reader else {
+            return LensOutcome::None;
+        };
+        let owner = r.art.id.clone();
+        if let Some((o, mut v)) = self.parked_view.take() {
+            if o == owner {
+                v.notice("your unsaved edit is back · ctrl-s saves · esc twice discards");
+                self.viewer = Some(v);
+                return LensOutcome::OpenOverlay(OV_VIEWER.into());
+            }
+            self.parked_view = Some((o, v));
+        }
+        let items = r
+            .art
+            .files
+            .iter()
+            .map(|f| crate::viewer::Item {
+                blob: f.blob.clone(),
+                filename: f.name.clone(),
+                lk: f.lk.clone(),
+                owner: owner.clone(),
+            })
+            .collect();
+        let mut v = crate::viewer::Viewer::new(items, at);
+        v.load(&mut *self.backend);
+        self.viewer = Some(v);
+        LensOutcome::OpenOverlay(OV_VIEWER.into())
+    }
+
+    /// After a save: read the article again and point the window at the
+    /// attachment that now holds the saved file.
+    fn relink_viewer(&mut self) {
+        self.reload_reader();
+        let Some(v) = self.viewer.as_mut() else {
+            return;
+        };
+        let Some(blob) = v.blob().map(str::to_owned) else {
+            return;
+        };
+        if let Some(f) = self
+            .reader
+            .as_ref()
+            .and_then(|r| r.art.files.iter().find(|f| f.blob == blob))
+        {
+            v.relink(&f.lk);
         }
     }
 
@@ -873,50 +906,6 @@ impl CodexLens {
             footer: "j k pick a version · d diff against now · R roll back · q close".into(),
         }
     }
-
-    fn viewer_vm(&self) -> DocVm {
-        let (title, sub, lines) = match &self.file_view {
-            Some(v) => (
-                v.doc.title.clone(),
-                v.doc.subtitle.clone(),
-                v.doc.lines.clone(),
-            ),
-            None => (String::new(), String::new(), Vec::new()),
-        };
-        let text = self.text_rows();
-        let max = lines.len().saturating_sub(text);
-        let scroll = self.file_view.as_ref().map_or(0, |v| v.scroll).min(max);
-        DocVm {
-            title: "VIEWER".into(),
-            right: String::new(),
-            tabs: vec![("FILE".into(), true)],
-            search: None,
-            list: vec![DocRow {
-                star: false,
-                label: title.clone(),
-                tag: String::new(),
-                dim: false,
-            }],
-            selected: Some(0),
-            list_w: self.list_w(),
-            list_focused: false,
-            head: vec![
-                vec![Span::bold(title, Role::Accent)],
-                vec![Span::new(sub, Role::TextDim)],
-                Vec::new(),
-            ],
-            lines: lines
-                .into_iter()
-                .skip(scroll)
-                .take(text)
-                .map(|l| vec![Span::new(l, Role::Text)])
-                .collect(),
-            scroll: pct(scroll, max),
-            status: None,
-            empty: String::new(),
-            footer: "j k scroll · esc back to the article".into(),
-        }
-    }
 }
 
 fn gem(a: Action) -> Action {
@@ -1018,23 +1007,6 @@ impl Lens for CodexLens {
             )
             .key("backspace"),
             ov("codex.article.close", "Close the article", OV_ARTICLE).key("q"),
-            // the viewer
-            ov("codex.viewer.down", "Scroll the file down", OV_VIEWER)
-                .key("j")
-                .key("down"),
-            ov("codex.viewer.up", "Scroll the file up", OV_VIEWER)
-                .key("k")
-                .key("up"),
-            ov(
-                "codex.viewer.half.down",
-                "Scroll half a page down",
-                OV_VIEWER,
-            )
-            .key("ctrl-d"),
-            ov("codex.viewer.half.up", "Scroll half a page up", OV_VIEWER).key("ctrl-u"),
-            ov("codex.viewer.top", "Top of the file", OV_VIEWER).key("g g"),
-            ov("codex.viewer.bottom", "End of the file", OV_VIEWER).key("G"),
-            ov("codex.viewer.close", "Back to the article", OV_VIEWER).key("q"),
             // the editor
             ov(
                 "codex.editor.save",
@@ -1065,6 +1037,14 @@ impl Lens for CodexLens {
             .key("R"),
             ov("codex.history.close", "Close the history", OV_HISTORY).key("q"),
         ];
+        let mut acts = acts;
+        for (name, title, keys) in crate::tickets::lens::VIEWER_KEYS {
+            let mut a = ov(&format!("codex.viewer.{name}"), title, OV_VIEWER);
+            for k in *keys {
+                a = a.key(k);
+            }
+            acts.push(a);
+        }
         for mut a in acts {
             if matches!(a.scope, Scope::Overlay(_)) {
                 // the Codex's keys win over the main view's while it is open
@@ -1080,7 +1060,7 @@ impl Lens for CodexLens {
         match overlay {
             OV_LANDING => Some(Body::Doc(Box::new(self.landing_vm()))),
             OV_ARTICLE => Some(Body::Doc(Box::new(self.article_vm()))),
-            OV_VIEWER => Some(Body::Doc(Box::new(self.viewer_vm()))),
+            OV_VIEWER => self.viewer.as_ref().map(|v| Body::Viewer(Box::new(v.vm()))),
             OV_EDITOR => Some(Body::Modal(Box::new(self.editor_vm()))),
             OV_HISTORY => Some(Body::Modal(Box::new(self.history_vm()))),
             _ => None,
@@ -1090,7 +1070,7 @@ impl Lens for CodexLens {
     fn overlay_alive(&self, overlay: &str) -> bool {
         match overlay {
             OV_ARTICLE => self.reader.is_some(),
-            OV_VIEWER => self.file_view.is_some(),
+            OV_VIEWER => self.viewer.is_some(),
             OV_EDITOR => self.editor.is_some(),
             OV_HISTORY => self.hist.is_some(),
             _ => true,
@@ -1098,7 +1078,13 @@ impl Lens for CodexLens {
     }
 
     fn overlay_fullscreen(&self, overlay: &str) -> bool {
-        matches!(overlay, OV_LANDING | OV_ARTICLE | OV_VIEWER)
+        matches!(overlay, OV_LANDING | OV_ARTICLE)
+    }
+
+    fn screen_size(&mut self, cols: u16, rows: u16) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.sync(&mut *self.backend, cols, rows);
+        }
     }
 
     fn viewport(&mut self, cols: u16, rows: u16) {
@@ -1107,11 +1093,17 @@ impl Lens for CodexLens {
     }
 
     fn wants_text(&self, overlay: &str) -> bool {
-        (overlay == OV_LANDING && self.typing.is_some()) || overlay == OV_EDITOR
+        (overlay == OV_LANDING && self.typing.is_some())
+            || overlay == OV_EDITOR
+            || (overlay == OV_VIEWER && self.viewer.as_ref().is_some_and(|v| v.wants_text()))
     }
 
     fn text_key(&mut self, overlay: &str, key: KeyPress) -> Option<LensOutcome> {
         let ok = Some(LensOutcome::None);
+        if overlay == OV_VIEWER {
+            let v = self.viewer.as_mut()?;
+            return v.text_key(key, &mut *self.backend);
+        }
         if overlay == OV_LANDING {
             self.typing.as_ref()?;
             match (key.key, key.mods) {
@@ -1201,6 +1193,9 @@ impl Lens for CodexLens {
     }
 
     fn paste(&mut self, overlay: Option<&str>, text: &str) -> Option<LensOutcome> {
+        if overlay == Some(OV_VIEWER) {
+            return self.viewer.as_mut().and_then(|v| v.paste(text));
+        }
         let t = crate::gem::clean_text(text);
         match overlay {
             Some(OV_LANDING) => {
@@ -1271,6 +1266,20 @@ impl Lens for CodexLens {
     fn run(&mut self, action: &ActionId) -> LensOutcome {
         let half = (self.text_rows() / 2).max(1) as isize;
         let page = (self.text_rows().saturating_sub(1)).max(1) as isize;
+        if let Some(name) = action.as_str().strip_prefix("codex.viewer.") {
+            let Some(v) = self.viewer.as_mut() else {
+                return LensOutcome::CloseOverlay;
+            };
+            let out = v.run(name, &mut *self.backend);
+            if v.take_reload() {
+                self.relink_viewer();
+            }
+            if out == LensOutcome::CloseOverlay {
+                self.viewer = None;
+                self.reload_reader();
+            }
+            return out;
+        }
         match action.as_str() {
             "codex.open" => {
                 self.status = None;
@@ -1343,10 +1352,7 @@ impl Lens for CodexLens {
                     self.run_search();
                 }
             }
-            "codex.close"
-            | "codex.article.close"
-            | "codex.viewer.close"
-            | "codex.history.close" => {
+            "codex.close" | "codex.article.close" | "codex.history.close" => {
                 return LensOutcome::CloseOverlay;
             }
             "codex.article.down" => self.scroll_reader(1),
@@ -1368,26 +1374,6 @@ impl Lens for CodexLens {
             "codex.article.pin" => self.flag("pinned"),
             "codex.article.reload" => self.reload_reader(),
             "codex.article.back" => return self.back(),
-            "codex.viewer.down"
-            | "codex.viewer.up"
-            | "codex.viewer.half.down"
-            | "codex.viewer.half.up"
-            | "codex.viewer.top"
-            | "codex.viewer.bottom" => {
-                let text = self.text_rows();
-                if let Some(v) = &mut self.file_view {
-                    let max = v.doc.lines.len().saturating_sub(text) as isize;
-                    let d: isize = match action.as_str() {
-                        "codex.viewer.down" => 1,
-                        "codex.viewer.up" => -1,
-                        "codex.viewer.half.down" => half,
-                        "codex.viewer.half.up" => -half,
-                        "codex.viewer.top" => -max,
-                        _ => max,
-                    };
-                    v.scroll = (v.scroll as isize + d).clamp(0, max.max(0)) as usize;
-                }
-            }
             "codex.editor.save" => return self.save(),
             "codex.editor.next" => {
                 if let Some(e) = &mut self.editor {
@@ -1469,7 +1455,16 @@ impl Lens for CodexLens {
                 self.reader = None;
             }
             OV_ARTICLE => self.reader = None,
-            OV_VIEWER => self.file_view = None,
+            OV_VIEWER => {
+                // closed from outside: an unsaved edit is parked and offered
+                // back the next time that article's file opens
+                if let Some(v) = self.viewer.take()
+                    && v.has_unsaved_edit()
+                    && let Some(o) = v.items.get(v.at).map(|i| i.owner.clone())
+                {
+                    self.parked_view = Some((o, v));
+                }
+            }
             OV_EDITOR => {
                 // closed with text unsaved and not by a second esc (a focus
                 // change, another lens): keep it for the next time

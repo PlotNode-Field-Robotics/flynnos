@@ -89,6 +89,16 @@ pub enum Op {
     Detach {
         link: u64,
     },
+    /// Replace an attached file with a new version (the viewer's save,
+    /// F-024): the `attachment` link `link` must still hold the blob `from`
+    /// (else `conflict`: the file changed since it was read); it is removed
+    /// and an attachment of `blob` with the same filename, caption and note
+    /// is made on the same item, in one batch. Undo puts the old one back.
+    Revise {
+        link: u64,
+        from: String,
+        blob: String,
+    },
     Close {
         id: u64,
         expected: u32,
@@ -494,7 +504,7 @@ struct Parser<'a> {
 }
 
 pub use crate::gem::OPS;
-const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, close, reopen, void, tag, untag, ask, answer, for_each";
+const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, revise, close, reopen, void, tag, untag, ask, answer, for_each";
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [
     "update", "move", "unlink", "close", "reopen", "void", "tag", "untag",
@@ -1315,6 +1325,43 @@ impl<'a> Parser<'a> {
                 self.only_keys(o, &["op", "link"], path);
                 let link = self.lk_of(o.get("link"), &format!("{path}/link"))?;
                 Op::Detach { link }
+            }
+            "revise" => {
+                // {"op":"revise","link":"LK-7","from":"blob:sha256:<old>",
+                //  "blob":"blob:sha256:<new>"}: the viewer's save
+                self.only_keys(o, &["op", "link", "from", "blob"], path);
+                let link = self.lk_of(o.get("link"), &format!("{path}/link"));
+                let mut blob_of =
+                    |k: &str, what: &str| match o.get(k).and_then(Value::as_str).map(LRef::parse) {
+                        Some(Ok(r @ LRef::Blob(_))) => Some(r.to_string()),
+                        _ => {
+                            self.problems.push(
+                                Problem::new(
+                                    format!("{path}/{k}"),
+                                    "invalid_argument",
+                                    format!("{k} is {what}, like blob:sha256:<64 hex>"),
+                                )
+                                .fix("upload the new version first; it returns the blob id"),
+                            );
+                            None
+                        }
+                    };
+                let from = blob_of("from", "the blob the attachment holds now (as read)");
+                let blob = blob_of("blob", "the new version's blob id");
+                if let (Some(f), Some(b)) = (&from, &blob)
+                    && f == b
+                {
+                    self.bad(
+                        &format!("{path}/blob"),
+                        "blob is the same as from: nothing to save",
+                    );
+                    return None;
+                }
+                Op::Revise {
+                    link: link?,
+                    from: from?,
+                    blob: blob?,
+                }
             }
             "close" | "reopen" => {
                 if name == "close" {
@@ -2330,6 +2377,7 @@ impl<'a> Sim<'a> {
                 } => self.link(i, path, from, *expected, ty, to, extra),
                 Op::UnlinkLk { link } => self.unlink_lk(i, path, *link),
                 Op::Detach { link } => self.detach(i, path, *link),
+                Op::Revise { link, from, blob } => self.revise(i, path, *link, from, blob),
                 Op::Unlink {
                     id,
                     expected,
@@ -3562,6 +3610,93 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// `revise`: detach `no` and attach `blob` in its place, if `no` still
+    /// holds `from`.
+    fn revise(&mut self, i: usize, path: &str, no: u64, from: &str, blob: &str) {
+        let n0 = self.r.problems.len();
+        let live = self
+            .view
+            .links
+            .get(no)
+            .filter(|r| r.live() && !self.unlinked.contains(&no))
+            .cloned();
+        if let Some(rec) = &live
+            && rec.ty == crate::model::ATTACHMENT
+            && rec.to.to_string() != from
+        {
+            self.errp(
+                Problem::new(
+                    format!("{path}/from"),
+                    "conflict",
+                    format!(
+                        "LK-{no} now holds {}, not {from}: the file changed since it was read",
+                        rec.to
+                    ),
+                )
+                .fix("read the file again and make the edit on the current version"),
+            );
+            return;
+        }
+        // phase 1 revises text with text: the new version must be the same
+        // kind of file as the one it replaces
+        let mime = |b: &str| match LRef::parse(b) {
+            Ok(LRef::Blob(h)) => self.view.blobs.get(&h).map(|x| x.mime.clone()),
+            _ => None,
+        };
+        if let (Some(old), Some(new)) = (mime(from), mime(blob))
+            && (old != "text/plain" || new != "text/plain")
+        {
+            self.errp(
+                Problem::new(
+                    format!("{path}/blob"),
+                    "invalid_argument",
+                    format!("revise replaces text with text for now; this is {old} to {new}"),
+                )
+                .fix("attach the new file with attach (and detach the old one) instead"),
+            );
+            return;
+        }
+        if let Some(rec) = &live
+            && id_of_ref(&rec.from).is_none()
+        {
+            self.errp(Problem::new(
+                format!("{path}/link"),
+                "invalid_argument",
+                format!("LK-{no} is not attached to an item"),
+            ));
+            return;
+        }
+        let before = self.preview.len();
+        // refuses a removed, missing or non-attachment link
+        self.detach(i, path, no);
+        let Some(rec) = live else { return };
+        if self.r.problems.len() > n0 {
+            return;
+        }
+        let Some(item) = id_of_ref(&rec.from) else {
+            return;
+        };
+        let extra = LinkExtra {
+            to_ext: Some(blob.to_owned()),
+            note: rec.note.clone(),
+            anchor: rec.anchor.clone(),
+            meta: rec.meta.clone(),
+        };
+        self.link(
+            i,
+            path,
+            &Ref::Id(item),
+            None,
+            crate::model::ATTACHMENT,
+            &LinkEnd::Ext(blob.to_owned()),
+            &extra,
+        );
+        for row in &mut self.preview[before..] {
+            row["op"] = json!("revise");
+            row["revises"] = json!(from);
+        }
+    }
+
     fn unlink_lk(&mut self, i: usize, path: &str, no: u64) {
         self.add_count("unlink");
         let at = format!("{path}/link");
@@ -4261,6 +4396,9 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
         }
         Op::UnlinkLk { link } => json!({"op":"unlink","link":link}),
         Op::Detach { link } => json!({"op":"detach","link":link}),
+        Op::Revise { link, from, blob } => {
+            json!({"op":"revise","link":link,"from":from,"blob":blob})
+        }
         Op::Unlink {
             id,
             expected,

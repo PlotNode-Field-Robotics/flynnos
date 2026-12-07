@@ -51,6 +51,8 @@ serde_json = "1"
 flynnos-devices = { path = "../flynnos-devices" }
 # The attachment blob store: `upload` writes bytes here (WP-8a).
 flynnos-blobs = { path = "../flynnos-blobs" }
+# The shared viewer (F-024): pages and text made by the jailed worker, cached.
+flynnos-preview = { path = "../flynnos-preview" }
 # Link ends (`blob:sha256:...`) on attachment rows.
 flynnos-links = { path = "../flynnos-links" }
 # Remote MCP authorization: the scopes a remote caller's grant carries.

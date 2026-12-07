@@ -1,6 +1,6 @@
 //! The Codex view through the UI core's public API: keys in, view model out.
 
-use flynnos_ui_core::codex::{CodexLens, FakeCodex, FakeViewer};
+use flynnos_ui_core::codex::{CodexLens, FakeCodex};
 use flynnos_ui_core::view::{Body, DocVm, OverlayVm};
 use flynnos_ui_core::{Effect, Event, KeyPress, KeySeq, Model};
 
@@ -25,10 +25,7 @@ fn model_with(f: FakeCodex) -> Model {
         rows: 40,
     });
     m.update(Event::Key(KeyPress::parse("esc").unwrap()));
-    m.install(Box::new(
-        CodexLens::new(Box::new(f)).with_viewer(Box::new(FakeViewer)),
-    ))
-    .unwrap();
+    m.install(Box::new(CodexLens::new(Box::new(f)))).unwrap();
     m
 }
 
@@ -187,9 +184,18 @@ fn a_file_opens_in_the_shared_viewer_on_top() {
         m.overlays().last().map(String::as_str),
         Some("codex.viewer")
     );
-    let d = doc(&mut m);
-    assert_eq!(d.title, "VIEWER");
-    keys(&mut m, "q");
+    m.update(Event::Tick { elapsed_ms: 10_000 });
+    match m.view().overlay {
+        Some(OverlayVm::Lens {
+            body: Some(Body::Viewer(v)),
+            ..
+        }) => {
+            assert!(v.title.contains("firmware-3.4.bin"), "{}", v.title);
+        }
+        other => panic!("no viewer: {other:?}"),
+    }
+    // the article is still under it; esc comes back to it
+    keys(&mut m, "esc");
     assert_eq!(
         m.overlays().last().map(String::as_str),
         Some("codex.article")

@@ -1,15 +1,15 @@
 ---
 id: codex.viewer.half.down
 kind: ui-action
-summary: Scroll half a page down (action codex.viewer.half.down)
+summary: Half a window down (action codex.viewer.half.down)
 group: move
-spec_hash: 009169dc7874f7ce
+spec_hash: fa5c1807e5a9e74f
 ---
 
 # codex.viewer.half.down
 
-Scrolls the file half a page down.
+Moves down half a window (the editor: half a window of lines).
 
-Example: `ctrl-d`.
+Example: `ctrl-d` on a long Markdown note.
 
-Why: As in vim.
+Why: Faster than `j` and keeps your place, as in vim.

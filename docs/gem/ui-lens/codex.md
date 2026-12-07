@@ -2,7 +2,7 @@
 id: codex
 kind: ui-lens
 summary: UI lens `codex`
-spec_hash: c6337c77b2adad5e
+spec_hash: 44ffc105443c0c0f
 ---
 
 # codex

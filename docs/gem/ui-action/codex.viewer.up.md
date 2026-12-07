@@ -1,15 +1,15 @@
 ---
 id: codex.viewer.up
 kind: ui-action
-summary: Scroll the file up (action codex.viewer.up)
+summary: Scroll up (editor: line up) (action codex.viewer.up)
 group: move
-spec_hash: 0a7313cbc8d58b19
+spec_hash: 15481601b4945f61
 ---
 
 # codex.viewer.up
 
-Scrolls the file up one line.
+Scrolls the page or text up a few rows. In the editor it moves the cursor up a line.
 
-Example: `k` or the up arrow.
+Example: `k` (or the up arrow).
 
-Why: As in vim.
+Why: vim-style reading without a mouse.

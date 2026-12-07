@@ -1,7 +1,7 @@
 //! An in-memory Codex for tests and demos. It keeps every version, as the
 //! real store does. Every value is synthetic.
 
-use super::backend::{CodexBackend, CodexError, Result, ViewerHook};
+use super::backend::{CodexBackend, CodexError, Result};
 use super::data::*;
 use std::collections::BTreeMap;
 
@@ -58,6 +58,7 @@ impl FakeCodex {
             tags: vec!["solar".into(), "eg4".into(), "manual".into()],
             files: vec![FileRef {
                 name: "eg4-6000xp-manual.pdf".into(),
+                lk: "LK-1".into(),
                 blob: format!("blob:sha256:{}", "b".repeat(64)),
                 size: 4_100_000,
                 mime: "application/pdf".into(),
@@ -84,6 +85,7 @@ impl FakeCodex {
             ],
             files: vec![FileRef {
                 name: "firmware-3.4.bin".into(),
+                lk: "LK-1".into(),
                 blob: format!("blob:sha256:{}", "c".repeat(64)),
                 size: 4_300_000,
                 mime: "application/octet-stream".into(),
@@ -387,6 +389,7 @@ impl CodexBackend for FakeCodex {
         for f in &d.files {
             let name = f.rsplit('/').next().unwrap_or(f).to_owned();
             a.files.push(FileRef {
+                lk: format!("LK-{}", a.files.len() + 10),
                 name,
                 blob: format!("blob:sha256:{}", "d".repeat(64)),
                 size: 1000,
@@ -439,16 +442,26 @@ impl CodexBackend for FakeCodex {
     }
 }
 
-/// A viewer that shows the file's name and a line of text (tests).
-#[derive(Clone, Debug, Default)]
-pub struct FakeViewer;
-
-impl ViewerHook for FakeViewer {
-    fn open(&mut self, blob: &str, name: &str, article: &str) -> Result<ViewerDoc> {
-        Ok(ViewerDoc {
-            title: name.to_owned(),
-            subtitle: format!("{article} · {}", &blob[..blob.len().min(19)]),
-            lines: (1..=30).map(|i| format!("{name} line {i}")).collect(),
-        })
+impl crate::viewer::ViewSource for FakeCodex {
+    fn view_open(&mut self, blob: &str) -> std::result::Result<crate::viewer::ViewDoc, String> {
+        use crate::viewer::{ViewDoc, ViewFormat};
+        if self
+            .arts
+            .values()
+            .flatten()
+            .any(|a| a.files.iter().any(|f| f.blob == blob))
+        {
+            Ok(ViewDoc {
+                format: ViewFormat::Markdown,
+                media: "text/plain".into(),
+                size: 120,
+                pages: 1,
+                text: Some("# A stored file\n\nline one\nline two".into()),
+                editable: true,
+                note: None,
+            })
+        } else {
+            Err(format!("{blob} is not a stored file"))
+        }
     }
 }

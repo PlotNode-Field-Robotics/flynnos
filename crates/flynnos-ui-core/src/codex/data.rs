@@ -109,6 +109,8 @@ pub struct Hit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileRef {
     pub name: String,
+    /// The attachment link (`LK-n`), which a saved edit revises.
+    pub lk: String,
     pub blob: String,
     pub size: u64,
     pub mime: String,
@@ -185,14 +187,6 @@ pub struct Draft {
     /// Files to store with it (paths under the upload root). A file always
     /// comes with an article, so these are attached in the same call.
     pub files: Vec<String>,
-}
-
-/// A document the shared viewer shows on top of an article.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ViewerDoc {
-    pub title: String,
-    pub subtitle: String,
-    pub lines: Vec<String>,
 }
 
 /// Parses `a, b ,c` into trimmed non-empty words.
