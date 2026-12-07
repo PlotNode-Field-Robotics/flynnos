@@ -333,15 +333,29 @@ impl State {
             .collect();
         let editor = match (def.name, def.ty) {
             ("status", _) => {
-                let mut items: Vec<String> = Vec::new();
-                for k in &kinds {
-                    if let Some(info) = kind_info(k) {
-                        for (s, g) in info.statuses {
-                            if !g.finished() && !items.iter().any(|i| i == s) {
-                                items.push((*s).to_string());
-                            }
-                        }
-                    }
+                // only a status every selected kind has: a status one kind
+                // lacks would be refused for that ticket, and the whole
+                // batch with it (the key sweep found this)
+                let open_of = |k: &str| -> Vec<String> {
+                    kind_info(k)
+                        .map(|info| {
+                            info.statuses
+                                .iter()
+                                .filter(|(_, g)| !g.finished())
+                                .map(|(s, _)| (*s).to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let mut items = kinds.first().map(|k| open_of(k)).unwrap_or_default();
+                for k in kinds.iter().skip(1) {
+                    let these = open_of(k);
+                    items.retain(|s| these.contains(s));
+                }
+                if items.is_empty() {
+                    let m = "the selected kinds share no open status: select tickets of one kind to set their status".to_string();
+                    self.last = Last::Failed(m.clone());
+                    return msg(m);
                 }
                 Editor::Choose { items, sel: 0 }
             }

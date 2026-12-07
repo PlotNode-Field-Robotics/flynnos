@@ -81,6 +81,12 @@ fn reason(v: &Value) -> String {
 /// A base64 PNG that decodes, at most [`THUMB_MAX`] a side, matching the
 /// width and height it claims.
 fn thumb(v: &Value, out: &mut Map<String, Value>) -> Result<(), String> {
+    png_of(v, out, THUMB_MAX, THUMB_MAX)
+}
+
+/// A base64 PNG that decodes, at most `max_w` x `max_h`, matching the width
+/// and height it claims.
+fn png_of(v: &Value, out: &mut Map<String, Value>, max_w: u64, max_h: u64) -> Result<(), String> {
     let b = v["png"].as_str().ok_or("png is missing")?;
     let png = crate::b64::decode(b).ok_or("png is not base64")?;
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -89,15 +95,15 @@ fn thumb(v: &Value, out: &mut Map<String, Value>) -> Result<(), String> {
     let mut r =
         image::ImageReader::with_format(std::io::Cursor::new(&png), image::ImageFormat::Png);
     let mut lim = image::Limits::default();
-    lim.max_image_width = Some(THUMB_MAX as u32);
-    lim.max_image_height = Some(THUMB_MAX as u32);
-    lim.max_alloc = Some(4 * 1024 * 1024);
+    lim.max_image_width = Some(max_w as u32);
+    lim.max_image_height = Some(max_h as u32);
+    lim.max_alloc = Some((max_w * max_h * 4 + 1024 * 1024).max(4 * 1024 * 1024));
     r.limits(lim);
     let img = r
         .decode()
         .map_err(|e| format!("png does not decode: {e}"))?;
     let (w, h) = (u64::from(img.width()), u64::from(img.height()));
-    if uint(v, "width", THUMB_MAX)? != w || uint(v, "height", THUMB_MAX)? != h || w == 0 || h == 0 {
+    if uint(v, "width", max_w)? != w || uint(v, "height", max_h)? != h || w == 0 || h == 0 {
         return Err("thumbnail size does not match its PNG".into());
     }
     out.insert("width".into(), json!(w));
@@ -135,6 +141,114 @@ fn allowed(media: &str) -> &'static [&'static str] {
         crate::JAIL_PROBE => &["probe"],
         _ => &["none", "error"],
     }
+}
+
+/// The most text a viewer text job keeps, in bytes.
+pub const MAX_DOC_TEXT: usize = 1024 * 1024;
+
+/// The kinds a viewer job may produce for a media type.
+fn allowed_view(media: &str, job: &crate::job::Job) -> &'static [&'static str] {
+    use crate::job::Job;
+    let image = matches!(
+        media,
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+    );
+    match (job, media) {
+        (Job::Page { .. }, "application/pdf") => &["page", "pdf_refused", "deferred", "error"],
+        (Job::Page { .. }, _) if image => &["page", "image_refused", "error"],
+        (Job::Text { .. }, "application/pdf") => &["pdf_text", "pdf_refused", "deferred", "error"],
+        (Job::Text { format }, "text/plain") if format == "html" => &["text", "error"],
+        _ => &["error"],
+    }
+}
+
+/// Check and rebuild one answer of `job` for `media`: the preview's rules
+/// for [`crate::job::Job::Preview`], the viewer's for the others.
+pub fn job_result(media: &str, job: &crate::job::Job, v: &Value) -> Result<Value, String> {
+    use crate::job::{Job, MAX_HEIGHT, MAX_WIDTH};
+    if *job == Job::Preview {
+        return result(media, v);
+    }
+    let kind = v["kind"].as_str().ok_or("no kind")?;
+    if !allowed_view(media, job).contains(&kind) {
+        return Err(format!("{media} cannot produce {}", clean(kind, 40)));
+    }
+    let mut o = Map::new();
+    o.insert("kind".into(), json!(kind));
+    match kind {
+        "page" => {
+            let pages = uint(v, "pages", 1_000_000)?;
+            let page = uint(v, "page", pages)?;
+            if page == 0 {
+                return Err("page is 0".into());
+            }
+            if let Job::Page { page: want, width } = job {
+                if u64::from(*want) != page {
+                    return Err("the worker rendered another page".into());
+                }
+                if v.get("png").is_some() {
+                    png_of(
+                        v,
+                        &mut o,
+                        u64::from((*width).min(MAX_WIDTH)),
+                        u64::from(MAX_HEIGHT),
+                    )?;
+                }
+            }
+            o.insert("page".into(), json!(page));
+            o.insert("pages".into(), json!(pages));
+            for k in ["orig_width", "orig_height"] {
+                if v.get(k).is_some() {
+                    o.insert(k.into(), json!(uint(v, k, 1 << 20)?));
+                }
+            }
+            if let Some(m) = v["render_error"].as_str() {
+                o.insert("render_error".into(), json!(clean(m, MAX_REASON)));
+            }
+            if let Some(t) = v["text"].as_str() {
+                let (t, cut) = clean_text(t, MAX_TEXT);
+                o.insert("text".into(), json!(t));
+                o.insert(
+                    "text_truncated".into(),
+                    json!(cut || v["text_truncated"] == true),
+                );
+            }
+        }
+        "pdf_text" => {
+            o.insert("pages".into(), json!(uint(v, "pages", 1_000_000)?));
+            let list = v["texts"].as_array().ok_or("texts is not a list")?;
+            if list.len() > 2000 {
+                return Err("more than 2000 pages of text".into());
+            }
+            let mut used = 0;
+            let mut cut_any = v["truncated"] == true;
+            let mut texts = Vec::with_capacity(list.len());
+            for t in list {
+                let (t, cut) = clean_text(t.as_str().unwrap_or(""), MAX_DOC_TEXT - used);
+                used += t.len();
+                cut_any |= cut;
+                texts.push(json!(t));
+            }
+            o.insert("texts".into(), json!(texts));
+            o.insert("truncated".into(), json!(cut_any));
+        }
+        "text" => {
+            let (t, cut) = clean_text(v["text"].as_str().unwrap_or(""), MAX_DOC_TEXT);
+            o.insert("format".into(), json!("markdown"));
+            o.insert("text".into(), json!(t));
+            o.insert("truncated".into(), json!(cut || v["truncated"] == true));
+        }
+        _ => {
+            o.insert("reason".into(), json!(reason(v)));
+        }
+    }
+    Ok(Value::Object(o))
+}
+
+/// Body text as people may see it: control, bidi and invisible characters
+/// become U+FFFD; newlines and tabs stay; cut at `max` bytes. True when cut.
+pub fn clean_body(s: &str, max: usize) -> (String, bool) {
+    clean_text(s, max)
 }
 
 /// Check and rebuild one answer for `media`.

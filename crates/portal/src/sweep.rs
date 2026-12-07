@@ -3,6 +3,7 @@
 //! ```text
 //! portal --sweep --out DIR [--config flynnos.toml] [--size 1440x900] [--scale 1.5]
 //!        [--budget SECS] [--max-depth N] [--max-states N] [--gem docs/gem] [--noops FILE]
+//!        [--start "KEYS"]
 //! ```
 //!
 //! It drives the real UI core (the same `Model` the window uses, over a real
@@ -31,6 +32,13 @@
 //! * **Side effects stay inside the temporary ledger**: ⌘T never starts a
 //!   terminal (the sweep only sees the effect, then plays a stub session to
 //!   check the keys are handed to it) and ⌘Q is only checked for its effect.
+//!
+//! * **`--start "t # 1 enter o"`**: a second root, reached by those keys from
+//!   the main view (the viewer over FT-1's attachments, from the tour seed).
+//!   It is swept first, with a quarter of the time budget and of the state
+//!   cap reserved for it, so states deep behind a ticket are not left out
+//!   when the main walk fills the cap. The viewer's mode (picture, text,
+//!   search, edit, insert) is part of a state's name.
 //!
 //! Output: `report.md` (issues first), `report.json`, and `shots/*.ppm` for
 //! issues only (when a GPU is there). Exit 0 when clean of crashes and
@@ -89,6 +97,18 @@ const PROBE_KEYS: &[&str] = &[
 
 /// What is pasted as a probe (two lines, so a paste that splits lines runs).
 const PASTE_PROBE: &str = "sweep probe one\nsweep probe two";
+
+/// Routes through the viewer window (key sequences, as for `--start`).
+const VIEWER_ROUTES: &[(&str, &str)] = &[
+    ("search and step", "/ s h e d enter n N"),
+    ("search with no match", "/ z z q enter"),
+    ("edit, type, save", "e o s w e e p esc ctrl-s"),
+    ("edit, change, discard", "e x esc esc"),
+    ("every page and back", "J J J J K K K K"),
+    ("zoom to the ends and pan", "+ + + + l l l h - - - - - 0"),
+    ("every file", "L L L H H H"),
+    ("top and bottom", "G g g ctrl-d ctrl-u"),
+];
 
 /// Palette rows run through the palette in every state up to this depth; deeper
 /// states run only the rows that have no key there.
@@ -400,6 +420,10 @@ fn signature(model: &Model, vm: &ViewModel) -> (String, String) {
             body: Some(Body::Modal(m)),
             ..
         }) => tail.push_str(&format!(" ▸ “{}”", squash_digits(&m.title))),
+        Some(OverlayVm::Lens {
+            body: Some(Body::Viewer(v)),
+            ..
+        }) => tail.push_str(&format!(" ▸ viewer {}", viewer_mode(v))),
         Some(OverlayVm::Lens { body: None, .. }) => tail.push_str(" ▸ (empty)"),
         Some(OverlayVm::Lens { .. }) | None => {}
     }
@@ -409,6 +433,32 @@ fn signature(model: &Model, vm: &ViewModel) -> (String, String) {
     s.push_str(&tail);
     shape.push_str(&tail);
     (s, shape)
+}
+
+/// The viewer's mode, for a state's name: the kind of file and what the
+/// window does with it (picture, text, search, edit, insert).
+fn viewer_mode(v: &flynnos_ui_core::view::ViewerVm) -> String {
+    let kind = v.top.first().map(|s| s.text.clone()).unwrap_or_default();
+    let mode = if v.right.contains("INSERT") {
+        "insert"
+    } else if v.right.contains("EDIT") {
+        "edit"
+    } else if kind.starts_with("search") {
+        "search"
+    } else if v.picture.is_some() {
+        "picture"
+    } else {
+        "text"
+    };
+    let kind = if kind.starts_with("search") {
+        String::new()
+    } else {
+        format!(
+            "{} ",
+            kind.split_whitespace().next().unwrap_or("").to_lowercase()
+        )
+    };
+    format!("[{kind}{mode}]")
 }
 
 fn is_clean(model: &Model, vm: &ViewModel) -> bool {
@@ -485,6 +535,36 @@ fn frame_findings(model: &Model, vm: &ViewModel, theme: &Theme) -> BTreeSet<Find
                 "empty-overlay",
                 format!("{name} is open with nothing to show"),
             ));
+        }
+        Some(OverlayVm::Lens {
+            name,
+            body: Some(Body::Viewer(v)),
+            ..
+        }) => {
+            if v.lines.is_empty() && v.picture.is_none() {
+                out.push_finding(f(
+                    "empty-overlay",
+                    format!("{name}: the viewer shows nothing (no text, no picture)"),
+                ));
+            }
+            if let Some(st) = &v.status
+                && st.role == Role::Danger
+            {
+                out.push_finding(f(
+                    "error-banner",
+                    format!(
+                        "viewer “{}”: {}",
+                        squash_digits(&v.title),
+                        short(&st.text, 100)
+                    ),
+                ));
+            }
+            if vm.cols < 40 || vm.rows < 10 {
+                out.push_finding(f(
+                    "render-clipped",
+                    format!("viewer: the screen is only {}x{} cells", vm.cols, vm.rows),
+                ));
+            }
         }
         Some(OverlayVm::Lens {
             name,
@@ -609,6 +689,13 @@ fn frame_findings(model: &Model, vm: &ViewModel, theme: &Theme) -> BTreeSet<Find
         &vm.overlay,
         Some(OverlayVm::Lens { body: Some(Body::Modal(_)), anchor, .. })
             if anchor.width < flynnos_ui_tui::NARROW_DIALOG_PANE || anchor.height < 8
+    ) || matches!(
+        // the viewer floats over the whole screen, like ⌘T's terminal
+        &vm.overlay,
+        Some(OverlayVm::Lens {
+            body: Some(Body::Viewer(_)),
+            ..
+        })
     );
     let plain_frame = vm.hints.is_empty()
         && !full_screen_dialog
@@ -729,6 +816,8 @@ struct Opts {
     max_states: usize,
     gem: PathBuf,
     noops: String,
+    /// The keys to a second root state, swept first (`--start`).
+    start: Vec<KeyPress>,
 }
 
 impl Opts {
@@ -767,6 +856,13 @@ impl Opts {
             max_states: num("--max-states", 500)?,
             gem: PathBuf::from(get("--gem").unwrap_or_else(|| "docs/gem".into())),
             noops,
+            start: match get("--start") {
+                Some(k) => KeySeq::parse(&k)
+                    .map_err(|e| format!("--start: {e:?}"))?
+                    .keys()
+                    .to_vec(),
+                None => Vec::new(),
+            },
         })
     }
 }
@@ -795,6 +891,9 @@ struct Sweep<'a> {
     shots: usize,
     shots_by_kind: HashMap<&'static str, usize>,
     started: Instant,
+    /// When the current walk must stop (the whole budget, or the start
+    /// root's share of it).
+    deadline: Instant,
     truncated: Option<String>,
     notes: Vec<String>,
 }
@@ -1150,6 +1249,26 @@ impl<'a> Sweep<'a> {
                     act: Act::Paste(PASTE_PROBE.into()),
                     unbound: true,
                 });
+                // the viewer's multi-key routes: a search, an edit that is
+                // saved, one that is thrown away, paging and zoom to the ends
+                if matches!(
+                    &vm.overlay,
+                    Some(OverlayVm::Lens {
+                        body: Some(Body::Viewer(_)),
+                        ..
+                    })
+                ) {
+                    for (label, seq) in VIEWER_ROUTES {
+                        if let Ok(k) = KeySeq::parse(seq) {
+                            out.push(Probe {
+                                label: format!("(viewer) {label}"),
+                                action: String::new(),
+                                act: Act::Keys(k.keys().to_vec()),
+                                unbound: true,
+                            });
+                        }
+                    }
+                }
             }
         }
         out.push(Probe {
@@ -1463,18 +1582,46 @@ impl<'a> Sweep<'a> {
     }
 
     fn over_budget(&self) -> bool {
-        self.started.elapsed() >= self.opts.budget
+        Instant::now() >= self.deadline
     }
 
+    /// The walk: the `--start` root first, with its reserved share of the
+    /// time and the state cap, then the main view with the rest.
     fn explore(&mut self) {
+        let end = self.started + self.opts.budget;
+        let cap = self.opts.max_states;
+        if !self.opts.start.is_empty() {
+            self.deadline = (self.started + self.opts.budget / 4).min(end);
+            let start = self.opts.start.clone();
+            self.explore_from(start, cap / 4);
+            if self.truncated.take().is_some() {
+                self.notes
+                    .push("the --start walk used all of its reserved share".into());
+            }
+        }
+        self.deadline = end;
+        self.explore_from(Vec::new(), cap);
+    }
+
+    fn explore_from(&mut self, root: Vec<KeyPress>, max_states: usize) {
+        let base = self.states.len();
         self.fresh();
+        for k in &root {
+            if self.send(Event::Key(*k)).panic.is_some() {
+                self.notes.push("the --start keys crash the UI".into());
+                return;
+            }
+        }
         let Some((root_sig, root_shape)) = self.sig_now() else {
-            self.notes.push("the main view could not be drawn".into());
+            self.notes.push("the root view could not be drawn".into());
             return;
         };
+        if !root.is_empty() {
+            eprintln!("sweep: --start root: {root_sig}");
+        }
         self.states.push(StateInfo {
             sig: root_sig.clone(),
-            route: Vec::new(),
+            route: root.clone(),
             depth: 0,
             keys: 0,
             lost: false,
@@ -1482,10 +1629,10 @@ impl<'a> Sweep<'a> {
         let mut seen: HashSet<String> = HashSet::from([root_sig.clone()]);
         let mut shapes: HashMap<String, usize> = HashMap::from([(root_shape.clone(), 1)]);
         let mut queue: VecDeque<Node> = VecDeque::from([Node {
-            idx: 0,
+            idx: base,
             sig: root_sig,
             shape: root_shape,
-            route: Vec::new(),
+            route: root,
             depth: 0,
         }]);
         let mut done = 0usize;
@@ -1569,7 +1716,7 @@ impl<'a> Sweep<'a> {
                         && !skip
                         && !seen.contains(&sig)
                         && node.depth < self.opts.max_depth
-                        && self.states.len() < self.opts.max_states
+                        && self.states.len() - base < max_states
                         && *shapes.get(&shape).unwrap_or(&0) < PER_SHAPE
                     {
                         seen.insert(sig.clone());
@@ -1600,10 +1747,9 @@ impl<'a> Sweep<'a> {
                 }
             }
         }
-        if self.states.len() >= self.opts.max_states && self.truncated.is_none() {
+        if self.states.len() - base >= max_states && self.truncated.is_none() {
             self.truncated = Some(format!(
-                "the state cap ({}) was reached; deeper states were not added",
-                self.opts.max_states
+                "the state cap ({max_states}) was reached; deeper states were not added"
             ));
         }
     }
@@ -2276,6 +2422,7 @@ fn run_inner(args: &[String]) -> Result<i32, String> {
         shots: 0,
         shots_by_kind: HashMap::new(),
         started: Instant::now(),
+        deadline: Instant::now(),
         truncated: None,
         notes: Vec::new(),
     };

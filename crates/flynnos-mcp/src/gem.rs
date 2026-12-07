@@ -8,6 +8,7 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     (crate::logs::REGISTRY, 1),
     ("@devices", 1),
     ("@device", 1),
+    (crate::view::REGISTRY, 1),
     ("@gem", 1),
     // `@gem/<kind>/<slug>`
     ("@gem/page", 1),

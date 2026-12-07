@@ -525,6 +525,37 @@ fn the_concurrency_gate_runs_one_at_a_time() {
     );
 }
 
+/// A job that cannot get a slot before its own timeout is refused as busy,
+/// so callers (get @view, resources/read) never queue without end.
+#[test]
+fn a_job_waits_for_a_slot_no_longer_than_its_timeout() {
+    let d = TempDir::new();
+    let w = fake(
+        script(&d, "sleep 5"),
+        Limits {
+            max_concurrent: 1,
+            timeout: Duration::from_millis(300),
+            ..Limits::default()
+        },
+    );
+    let t = Instant::now();
+    let hs: Vec<_> = (0..4)
+        .map(|i| {
+            let w = w.clone();
+            let p = d.path().join(format!("busy{i}"));
+            std::fs::write(&p, b"x").unwrap();
+            std::thread::spawn(move || w.run(std::fs::File::open(p).unwrap(), "image/png"))
+        })
+        .collect();
+    let out: Vec<Outcome> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Outcome::Failed { reason } if reason == flynnos_preview::BUSY)),
+        "{out:?}"
+    );
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+}
+
 /// A one-page PDF with the text "Hello FlynnOS", xref offsets exact.
 fn tiny_pdf() -> Vec<u8> {
     let objs = [
@@ -580,4 +611,138 @@ fn pdf_is_deferred_without_pdfium_and_previewed_with_it() {
     // a damaged PDF is refused, in the jail, without a crash
     let (o, _) = run("bad.pdf", b"%PDF-1.4\n garbage", "application/pdf");
     assert_eq!(result(&o)["kind"], "pdf_refused");
+}
+
+/// An opener for a stored blob, as the MCP server makes one.
+fn opener(d: &TempDir, name: &str, bytes: &[u8]) -> impl Fn() -> std::io::Result<std::fs::File> {
+    let p = d.path().join(name);
+    std::fs::write(&p, bytes).unwrap();
+    move || std::fs::File::open(&p)
+}
+
+/// The viewer's jobs (F-024 phase 1) through the real jailed worker: a PDF
+/// page at a width with its text, every page's text, an image at a width,
+/// HTML as sanitised Markdown; each final result is cached.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_viewer_renders_pages_and_text_in_the_jail() {
+    use flynnos_preview::viewer::{Format, Viewer, outcome_json};
+    let d = TempDir::new();
+    let v = Viewer::new(Some(worker()), d.path().join("cache"));
+    let id = |b: &[u8]| flynnos_blobs::BlobId::of(b);
+
+    // an image at a width (a page of one)
+    let png = data("pic.png");
+    let o = v.page(&opener(&d, "i.png", &png), &id(&png), "image/png", 1, 40);
+    let r = result(&o);
+    assert_eq!(r["kind"], "page", "{r}");
+    assert_eq!(r["pages"], 1);
+    assert!(r["width"].as_u64().unwrap() <= 64, "{r}");
+    assert!(o.thumbnail_png().unwrap().starts_with(b"\x89PNG"));
+    // an image has no page 2
+    let o = v.page(&opener(&d, "i.png", &png), &id(&png), "image/png", 2, 40);
+    assert_eq!(result(&o)["kind"], "error");
+
+    // HTML as Markdown, made in the jail
+    let html = b"<h1>Pump</h1><script>alert(1)</script><p>Turn the <b>valve</b>.</p>";
+    let o = v.text(
+        &opener(&d, "p.html", html),
+        &id(html),
+        "text/plain",
+        Format::Html,
+    );
+    let r = outcome_json(&o);
+    assert_eq!(r["kind"], "text", "{r}");
+    assert_eq!(r["text"], "# Pump\n\nTurn the **valve**.");
+
+    // a PDF page, and the text of every page
+    let pdf = tiny_pdf();
+    let o = v.page(
+        &opener(&d, "d.pdf", &pdf),
+        &id(&pdf),
+        "application/pdf",
+        1,
+        300,
+    );
+    let r = result(&o).clone();
+    if std::env::var_os("FLYNNOS_PDFIUM_LIB").is_none() {
+        assert_eq!(r["kind"], "deferred", "{r}");
+        eprintln!("FLYNNOS_PDFIUM_LIB is not set: the pdfium half of this test did not run");
+        return;
+    }
+    assert_eq!(r["kind"], "page", "{r}");
+    // 300 is rounded up to 320; a 200 x 100 pt page
+    assert_eq!(r["width"], 320, "{r}");
+    assert_eq!(r["height"], 160, "{r}");
+    assert!(r["text"].as_str().unwrap().contains("Hello FlynnOS"));
+    // cached: the same answer without a worker
+    let cached = Viewer::new(None, d.path().join("cache"));
+    let again = cached.cache.get_job(
+        &id(&pdf),
+        "application/pdf",
+        worker().pdfium_id.as_deref(),
+        &flynnos_preview::Job::Page {
+            page: 1,
+            width: 320,
+        },
+    );
+    assert_eq!(again.map(|o| result(&o).clone()), Some(r));
+    let o = v.page(
+        &opener(&d, "d.pdf", &pdf),
+        &id(&pdf),
+        "application/pdf",
+        2,
+        300,
+    );
+    // page 2 of 1: refused before any worker runs for it, and not cached
+    assert_eq!(result(&o)["reason"], "page 2 of 1");
+    assert!(
+        v.cache
+            .get_job(
+                &id(&pdf),
+                "application/pdf",
+                worker().pdfium_id.as_deref(),
+                &flynnos_preview::Job::Page {
+                    page: 2,
+                    width: 320
+                },
+            )
+            .is_none()
+    );
+    let o = v.text(
+        &opener(&d, "d.pdf", &pdf),
+        &id(&pdf),
+        "application/pdf",
+        Format::Pdf,
+    );
+    let r = result(&o);
+    assert_eq!(r["kind"], "pdf_text", "{r}");
+    assert!(r["texts"][0].as_str().unwrap().contains("Hello FlynnOS"));
+}
+
+/// The viewer's cache keeps under its cap by dropping the least recently
+/// used entries; previews are never dropped.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_view_cache_is_capped() {
+    use flynnos_preview::viewer::Viewer;
+    let d = TempDir::new();
+    let mut v = Viewer::new(Some(worker()), d.path().join("cache"));
+    v.cache.max_view_bytes = 1;
+    let png = data("pic.png");
+    let id = flynnos_blobs::BlobId::of(&png);
+    for w in [64, 128, 192] {
+        let o = v.page(&opener(&d, "i.png", &png), &id, "image/png", 1, w);
+        assert_eq!(result(&o)["kind"], "page");
+    }
+    let n = std::fs::read_dir(d.path().join("cache").join(format!(
+        "{}-v{}",
+        flynnos_preview::VIEW_DERIVER,
+        flynnos_preview::VIEW_DERIVER_VERSION
+    )))
+    .unwrap()
+    .flatten()
+    .map(|s| std::fs::read_dir(s.path()).unwrap().count())
+    .sum::<usize>();
+    assert_eq!(n, 0, "every entry over the cap was removed");
 }

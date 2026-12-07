@@ -44,3 +44,9 @@ Crate `flynnos-preview`: one job per process, the blob arrives as an open read-o
 
 **Next layer (#223):** run the worker under its own user: a small systemd service or transient unit on ARCADE with `DynamicUser=yes`, `PrivateNetwork=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `RestrictNamespaces=yes` and a `MemoryMax=` per job. systemd namespaces work without Landlock. The caller-side API stays the same.
 
+
+## Phase 1 (built, #209)
+- **GRID:** `flynnos_preview::viewer` renders on demand in the jailed worker (PDF page at a width with its text, a PDF's text page by page, images at a width, HTML as sanitised Markdown); plain text and Markdown are only checked as UTF-8 and cleaned. Cached by (hash, page, width rounded to 64, deriver version, pdfium id). It is a thin adapter over `Worker`, to be pointed at the separate-uid preview service's client (#223).
+- **MCP (no new tool):** `get @view/sha256:<hex>[/page/N|/text]`, `resources/read flynn://view/sha256:<hex>/page/N?width=W` (PNG). Save = `upload` + plan op `revise {link, from, blob}` (refused if the attachment no longer holds `from`; undo restores).
+- **PORTAL:** a floating window (like ⌘T) opened with `o` on a ticket. Pictures are half-block cells for now (PORTAL's wgpu renderer has no image quads yet); keys `j k J K ctrl-d ctrl-u gg G + - 0 t / n N H L e esc q`; editor `i a o x dd p ctrl-s`.
+- **Not yet:** PDF marks (`h u s n 1-4`, `E` export, `d` dark page), GEM pages and the Knowledge Store in this window, spreadsheets, SVG and JSON Canvas, `$EDITOR` handoff (`⌘E`), syntax colour, real image quads (kitty/GPU), smooth PDF zoom on the Mac, "since you looked" for Claude's edits, macOS jail (PDFs and pictures render on Linux/ARCADE only), shipping the worker and pdfium in the ARCADE bundle.

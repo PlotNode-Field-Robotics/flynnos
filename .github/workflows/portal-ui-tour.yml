@@ -142,7 +142,8 @@ jobs:
           set +e
           FLYNNOS_TIME_ZONE=America/Phoenix target/release/portal \
             --config "$SWEEP_DIR/flynnos.toml" --sweep --out "$SWEEP_DIR/out" \
-            --size 1440x900 --scale 1.5 --budget 1200 --max-states 900 --gem docs/gem 2>&1 | tee "$SWEEP_DIR/sweep.log" | tail -n 40
+            --size 1440x900 --scale 1.5 --budget 1200 --max-states 900 --gem docs/gem \
+            --start "t # 1 enter o" 2>&1 | tee "$SWEEP_DIR/sweep.log" | tail -n 40
           echo "SWEEP_RC=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
           exit 0
       - name: Write the summary and convert the screenshots
