@@ -273,3 +273,96 @@ fn a_down_server_is_said_plainly_and_r_retries() {
     keys(&mut m, "r");
     assert!(!doc(&mut m).list.is_empty());
 }
+
+fn editor_text(m: &mut Model) -> String {
+    match m.view().overlay {
+        Some(OverlayVm::Lens {
+            body: Some(Body::Modal(v)),
+            ..
+        }) => {
+            let mut s: Vec<String> = v
+                .lines
+                .iter()
+                .map(|l| l.iter().map(|x| x.text.as_str()).collect::<String>())
+                .collect();
+            if let Some(n) = &v.note {
+                s.push(n.text.clone());
+            }
+            s.join("\n")
+        }
+        other => panic!("no editor: {other:?}"),
+    }
+}
+
+#[test]
+fn esc_on_unsaved_text_asks_first_and_a_second_esc_discards() {
+    let mut m = model();
+    keys(&mut m, "n");
+    typed(&mut m, "Half written");
+    keys(&mut m, "esc");
+    assert_eq!(
+        m.overlays().last().map(String::as_str),
+        Some("codex.editor")
+    );
+    assert!(editor_text(&mut m).contains("esc again discards"));
+    // typing on cancels the question
+    typed(&mut m, "!");
+    keys(&mut m, "esc");
+    assert_eq!(
+        m.overlays().last().map(String::as_str),
+        Some("codex.editor")
+    );
+    keys(&mut m, "esc");
+    assert_eq!(m.overlays(), ["codex.landing"]);
+    // it was discarded: a new editor is empty
+    keys(&mut m, "n");
+    assert!(!editor_text(&mut m).contains("Half written"));
+    // an untouched editor closes on the first esc
+    keys(&mut m, "esc");
+    assert_eq!(m.overlays(), ["codex.landing"]);
+}
+
+#[test]
+fn a_draft_cut_off_by_a_lens_switch_is_parked_and_comes_back() {
+    use flynnos_ui_core::{ActionId, Lens};
+    let mut l = CodexLens::new(Box::new(FakeCodex::sample()));
+    l.run(&ActionId::new("codex.open"));
+    l.run(&ActionId::new("codex.new"));
+    for c in "Pump notes".chars() {
+        l.text_key("codex.editor", KeyPress::ch(c));
+    }
+    // something else took the screen
+    l.overlay_closed("codex.editor");
+    l.run(&ActionId::new("codex.new"));
+    let Some(Body::Modal(v)) = l.overlay_body("codex.editor") else {
+        panic!()
+    };
+    let text: String = v.lines.iter().flatten().map(|s| s.text.as_str()).collect();
+    assert!(text.contains("Pump notes"), "{text}");
+    assert!(v.note.unwrap().text.contains("restored your unsaved draft"));
+    // saved text is not parked
+    l.run(&ActionId::new("codex.editor.save"));
+    l.overlay_closed("codex.editor");
+    l.run(&ActionId::new("codex.new"));
+    let Some(Body::Modal(v)) = l.overlay_body("codex.editor") else {
+        panic!()
+    };
+    let text: String = v.lines.iter().flatten().map(|s| s.text.as_str()).collect();
+    assert!(!text.contains("Pump notes"), "{text}");
+}
+
+#[test]
+fn a_very_long_body_says_what_is_not_shown() {
+    let mut m = model();
+    keys(&mut m, "n");
+    for _ in 0..10 {
+        keys(&mut m, "tab");
+    }
+    for i in 0..60 {
+        typed(&mut m, &format!("line {i}"));
+        keys(&mut m, "enter");
+    }
+    let t = editor_text(&mut m);
+    assert!(t.contains("earlier line(s) not shown"), "{t}");
+    assert!(t.contains("line 59"));
+}

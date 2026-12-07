@@ -365,7 +365,7 @@ Why: Corrections are cheap and nothing is lost.
 
 ### P - Pin or unpin: agents read pinned articles first
 
-Pins or unpins the article. Agents read pinned articles first, as standing instructions.
+Pins or unpins the article. Agents read pinned articles first, as standing instructions. Only Flynn's own (owner) writes may pin; a refusal from the server is shown in the status line.
 
 Example: `P` while reading.
 
@@ -441,7 +441,7 @@ Why: The article stays where it was.
 
 ### ^S - Save the article as a new version
 
-Saves the article. A new article gets its number; an edit becomes a new version. A refusal, such as a new tag without a reason, is shown in the editor and nothing is lost.
+Saves the article. A new article gets its number; an edit becomes a new version. A refusal, such as a new tag without a reason, is shown in the editor and nothing is lost. Esc on unsaved text asks first and a second esc discards it; text cut off by a focus change comes back the next time the editor opens on that article.
 
 Example: `ctrl-s` in the editor.
 

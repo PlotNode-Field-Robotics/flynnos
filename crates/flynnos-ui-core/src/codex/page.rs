@@ -22,7 +22,32 @@ pub struct Slot {
     pub target: Target,
 }
 
-/// Words wrapped to `w` cells; blank lines kept.
+/// Terminal cells one character takes (std only: the common wide and
+/// zero-width ranges, not the whole Unicode table).
+pub fn cell_width(c: char) -> usize {
+    match c as u32 {
+        0x0300..=0x036F | 0x200B..=0x200F | 0x2060 | 0xFE00..=0xFE0F | 0x20D0..=0x20FF => 0,
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+/// The cells of a string.
+pub fn text_width(s: &str) -> usize {
+    s.chars().map(cell_width).sum()
+}
+
+/// Words wrapped to `w` cells; blank lines kept. A word longer than a line
+/// is split where the line ends.
 pub fn wrap(text: &str, w: usize) -> Vec<String> {
     let w = w.max(8);
     let mut out = Vec::new();
@@ -31,17 +56,34 @@ pub fn wrap(text: &str, w: usize) -> Vec<String> {
             out.push(String::new());
             continue;
         }
-        let indent: String = raw.chars().take_while(|c| *c == ' ').collect();
+        let indent: String = raw.chars().take_while(|c| *c == ' ').take(w / 2).collect();
         let mut cur = indent.clone();
         for word in raw.split_whitespace() {
-            let add = word.chars().count() + usize::from(!cur.trim().is_empty());
-            if cur.chars().count() + add > w && !cur.trim().is_empty() {
-                out.push(std::mem::replace(&mut cur, indent.clone()));
+            let room = w.saturating_sub(text_width(&indent)).max(1);
+            // a word that cannot fit on any line is cut into line-sized pieces
+            let mut pieces: Vec<String> = Vec::new();
+            if text_width(word) > room {
+                let mut p = String::new();
+                for c in word.chars() {
+                    if text_width(&p) + cell_width(c) > room {
+                        pieces.push(std::mem::take(&mut p));
+                    }
+                    p.push(c);
+                }
+                pieces.push(p);
+            } else {
+                pieces.push(word.to_owned());
             }
-            if !cur.trim().is_empty() {
-                cur.push(' ');
+            for piece in pieces {
+                let add = text_width(&piece) + usize::from(!cur.trim().is_empty());
+                if text_width(&cur) + add > w && !cur.trim().is_empty() {
+                    out.push(std::mem::replace(&mut cur, indent.clone()));
+                }
+                if !cur.trim().is_empty() {
+                    cur.push(' ');
+                }
+                cur.push_str(&piece);
             }
-            cur.push_str(word);
         }
         out.push(cur);
     }
@@ -234,4 +276,22 @@ pub fn article_page(
         lines.push(vec![dim("(empty article)")]);
     }
     (lines, slots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_letters_count_two_and_long_words_split() {
+        for l in wrap("日本語日本語日本語 ok", 10) {
+            assert!(text_width(&l) <= 10, "{l}");
+        }
+        let l = wrap(&"x".repeat(50), 20);
+        assert!(
+            l.len() >= 3 && l.iter().all(|x| text_width(x) <= 20),
+            "{l:?}"
+        );
+        assert_eq!(wrap("a b\n\nc", 20), ["a b", "", "c"]);
+    }
 }

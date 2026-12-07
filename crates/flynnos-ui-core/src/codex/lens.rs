@@ -2,7 +2,7 @@
 
 use super::backend::{CodexBackend, NoViewer, ViewerHook};
 use super::data::*;
-use super::page::{Slot, Target, article_page, wrap};
+use super::page::{Slot, Target, article_page};
 use super::{OV_ARTICLE, OV_EDITOR, OV_HISTORY, OV_LANDING, OV_VIEWER};
 use crate::actions::{Action, ActionId, RegistryError, Scope};
 use crate::keys::{Key, KeyPress, Mods};
@@ -11,6 +11,8 @@ use crate::theme::Role;
 use crate::tickets::vm::ModalVm;
 use crate::view::{Body, DocRow, DocVm, Line, Span, doc_viewport};
 
+/// Lines of one editor field shown at once.
+const MAX_FIELD_LINES: usize = 40;
 const HEAD_ROWS: usize = 3;
 const CHROME_ROWS: usize = 3;
 
@@ -83,6 +85,16 @@ struct Editor {
     vals: Vec<String>,
     cur: usize,
     note: Option<String>,
+    /// The fields as the editor opened, to tell unsaved text from none.
+    orig: Vec<String>,
+    /// `esc` was pressed once on unsaved text: the next one discards it.
+    armed: bool,
+}
+
+impl Editor {
+    fn dirty(&self) -> bool {
+        self.vals != self.orig
+    }
 }
 
 struct Reader {
@@ -125,6 +137,9 @@ pub struct CodexLens {
     reader: Option<Reader>,
     file_view: Option<Viewer>,
     editor: Option<Editor>,
+    /// Unsaved drafts of editors that were closed by a focus change or a
+    /// lens switch, by article id (empty for a new article).
+    parked: std::collections::BTreeMap<String, Editor>,
     hist: Option<History>,
     status: Option<(String, bool)>,
 }
@@ -150,6 +165,7 @@ impl CodexLens {
             reader: None,
             file_view: None,
             editor: None,
+            parked: std::collections::BTreeMap::new(),
             hist: None,
             status: None,
         }
@@ -632,13 +648,23 @@ impl CodexLens {
         } else {
             vals[1] = "note".into();
         }
-        self.editor = Some(Editor {
+        let key = id.clone().unwrap_or_default();
+        let mut ed = Editor {
             id,
             version,
+            orig: vals.clone(),
             vals,
             cur: 0,
             note: None,
-        });
+            armed: false,
+        };
+        // the unsaved text of an earlier editor on the same article comes back
+        if let Some(p) = self.parked.remove(&key) {
+            ed.vals = p.vals;
+            ed.cur = p.cur;
+            ed.note = Some("restored your unsaved draft · esc twice discards it".into());
+        }
+        self.editor = Some(ed);
     }
 
     fn draft(e: &Editor) -> Draft {
@@ -720,19 +746,22 @@ impl CodexLens {
                     ),
                     Span::new(format!(" {hint}"), Role::TextMuted),
                 ]);
-                let mut n = 0;
-                for (k, l) in v.split('\n').enumerate() {
-                    if v.is_empty() && k == 0 {
-                        break;
+                if !v.is_empty() {
+                    let all: Vec<&str> = v.split('\n').collect();
+                    let n = all.len();
+                    // the end is where typing happens: show the last lines
+                    let skip = n.saturating_sub(MAX_FIELD_LINES);
+                    if skip > 0 {
+                        lines.push(vec![Span::new(
+                            format!("  … {skip} earlier line(s) not shown: the editor view is {MAX_FIELD_LINES} lines; nothing is cut"),
+                            Role::TextMuted,
+                        )]);
                     }
-                    n += 1;
-                    let last = k == v.split('\n').count() - 1;
-                    lines.push(vec![Span::new(
-                        format!("  {l}{}", if on && last { caret } else { "" }),
-                        Role::Text,
-                    )]);
-                    if n > 40 {
-                        break;
+                    for (k, l) in all.iter().enumerate().skip(skip) {
+                        lines.push(vec![Span::new(
+                            format!("  {l}{}", if on && k == n - 1 { caret } else { "" }),
+                            Role::Text,
+                        )]);
                     }
                 }
                 if v.is_empty() && on {
@@ -1110,8 +1139,10 @@ impl Lens for CodexLens {
                     ok
                 }
                 (Key::Char(c), m) if m == Mods::NONE => {
-                    if let Some((_, i)) = &mut self.typing {
-                        i.push(c);
+                    if let Some((_, i)) = &mut self.typing
+                        && !c.is_control()
+                    {
+                        i.push_str(&crate::gem::clean_text(&c.to_string()));
                     }
                     ok
                 }
@@ -1121,6 +1152,15 @@ impl Lens for CodexLens {
         } else if overlay == OV_EDITOR {
             let e = self.editor.as_mut()?;
             let multi = FIELDS[e.cur].1;
+            if key.key == Key::Esc {
+                if e.dirty() && !e.armed {
+                    e.armed = true;
+                    e.note = Some("unsaved text · esc again discards it · ctrl-s saves".into());
+                    return ok;
+                }
+                return None; // closes (and drops) the editor
+            }
+            e.armed = false;
             match (key.key, key.mods) {
                 (Key::Enter, m) if m == Mods::NONE => {
                     if multi {
@@ -1139,7 +1179,9 @@ impl Lens for CodexLens {
                     ok
                 }
                 (Key::Char(c), m) if m == Mods::NONE => {
-                    e.vals[e.cur].push(c);
+                    if !c.is_control() {
+                        e.vals[e.cur].push_str(&crate::gem::clean_text(&c.to_string()));
+                    }
                     e.note = None;
                     ok
                 }
@@ -1428,16 +1470,20 @@ impl Lens for CodexLens {
             }
             OV_ARTICLE => self.reader = None,
             OV_VIEWER => self.file_view = None,
-            OV_EDITOR => self.editor = None,
+            OV_EDITOR => {
+                // closed with text unsaved and not by a second esc (a focus
+                // change, another lens): keep it for the next time
+                if let Some(e) = self.editor.take()
+                    && e.dirty()
+                    && !e.armed
+                {
+                    self.parked.insert(e.id.clone().unwrap_or_default(), e);
+                }
+            }
             OV_HISTORY => self.hist = None,
             _ => {}
         }
     }
-}
-
-#[allow(dead_code)]
-fn unused(_: &[String]) -> Vec<String> {
-    wrap("", 10)
 }
 
 /// `34%` through a page, or nothing when it fits.
