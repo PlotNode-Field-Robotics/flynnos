@@ -403,3 +403,11 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 3. Claude also gets direct SSH to the Yellow for OS and hardware maintenance.
 4. First setup is done by Claude in Flynn's Chrome after Flynn creates the owner account.
 5. Before building, Claude writes down clearly what a FlynnOS plugin / connector is (Flynn: "we should think clearly about this").
+
+## F-046 (2026-12-07): what a plugin is, and how "Up" is shown
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (11:54, 12:01).
+1. A FlynnOS plugin is: a key-holding doorway (keys stay on ARCADE; Claude never handles them); a map of the thing (devices, entities, add-ons, settings, kept current); rules (free / needs Flynn's OK — anything touching the EG4s — / never); a record of every call in the FlynnOS ledger; one shape for every device so Claude and Grok see them alike; GEM pages and asset links.
+2. Health, one status per plugin or device, worst problem first: reachable (ping or port), logged in (the key still works), doing its job (one small real read), data fresh (last good reading recent; e.g. EG4 numbers unchanged for 10 minutes = stale).
+3. Main view, left under System: one line each, e.g. `● HA Yellow · Up · 18 ms · just now`; the word is **Up**; a failure line says why.
+4. The same check runs for every networked thing, plugin or not (ARCADE, Macs, NUC, Solar Pi, PiKVM); each asset gets a "last seen" time.
+5. Checks every 30–60 s, backing off while something is down; important things (EG4s, Home Assistant) down for a while are raised in "waiting on Flynn", later also by ntfy; a device being updated shows "updating", not broken.
