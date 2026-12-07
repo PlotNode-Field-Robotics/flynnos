@@ -10,7 +10,7 @@
 //! clears the options it has used: `none`, `waiting`, `code_sent`,
 //! `logged_in`, `failed`. Nothing secret is ever printed.
 
-use crate::api::Eero;
+use crate::api::{ApiError, Eero};
 use crate::http::Transport;
 use crate::session::Store;
 use serde_json::Value;
@@ -56,6 +56,13 @@ fn plausible(s: &str) -> bool {
             .all(|c| c.is_ascii_digit() || "+ -().".contains(c))
 }
 
+/// The pending file's marker for "no login waiting" (the token in it is blanked).
+const USED: &str = "used";
+
+fn used_up<P: Store>(pending: &P) {
+    let _ = pending.save(&crate::secret::Secret::new(USED));
+}
+
 /// `msg` gets human text for the add-on log (no secrets).
 pub fn login_step<T: Transport, S: Store, P: Store>(
     options: &Value,
@@ -66,22 +73,41 @@ pub fn login_step<T: Transport, S: Store, P: Store>(
 ) -> Step {
     let identity = opt(options, "login_identity");
     let code = opt(options, "login_code");
-    if session.load().is_ok() {
-        if identity.is_some() || code.is_some() {
-            msg("Already logged in to eero; the login options are not needed (clearing them).");
-            // clearing is the run script's job: report logged_in so it does
-            return Step::LoggedIn;
+    if let Ok(current) = session.load() {
+        if identity.is_none() && code.is_none() {
+            return Step::None;
         }
-        return Step::None;
+        // Login options are set while a session file exists: either leftovers
+        // from a login that worked, or Flynn logging in again because eero ended
+        // the session. One read tells which.
+        match api.account(&current) {
+            Ok(_) => {
+                msg("Already logged in to eero; the login options are not needed (clearing them).");
+                // clearing is the run script's job: report logged_in so it does
+                return Step::LoggedIn;
+            }
+            Err(ApiError::Status {
+                code: 400..=403, ..
+            }) => {
+                msg("The stored eero session no longer works; logging in again.");
+            }
+            Err(e) => {
+                msg(&format!(
+                    "Could not check the stored eero session ({e}); leaving the login options for the next start."
+                ));
+                return Step::None;
+            }
+        }
     }
     if let Some(code) = code {
-        let Ok(token) = pending.load() else {
+        let Some(token) = pending.load().ok().filter(|t| t.expose() != USED) else {
             msg(
                 "A login code was entered but no code was requested. Set login_identity first (and clear login_code).",
             );
             return Step::Failed;
         };
         if code.len() > 12 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+            used_up(pending);
             msg(
                 "That does not look like a verification code. Request a new one by restarting with login_identity set.",
             );
@@ -92,7 +118,7 @@ pub fn login_step<T: Transport, S: Store, P: Store>(
                 Ok(()) => {
                     msg("eero login complete; the session is stored in the add-on's private data.");
                     // the pending file holds the same token; blank it
-                    let _ = pending.save(&crate::secret::Secret::new("used"));
+                    used_up(pending);
                     Step::LoggedIn
                 }
                 Err(e) => {
@@ -101,6 +127,9 @@ pub fn login_step<T: Transport, S: Store, P: Store>(
                 }
             },
             Err(e) => {
+                // a rejected code is spent: the next start with login_identity
+                // set asks eero for a new one instead of waiting forever
+                used_up(pending);
                 msg(&format!(
                     "eero rejected the code ({e}). Set login_identity again to get a new one."
                 ));
@@ -111,7 +140,7 @@ pub fn login_step<T: Transport, S: Store, P: Store>(
     let Some(identity) = identity else {
         return Step::None;
     };
-    if pending.load().is_ok_and(|t| t.expose() != "used") {
+    if pending.load().is_ok_and(|t| t.expose() != USED) {
         msg("Waiting for login_code: paste the code eero sent, save, and restart the add-on.");
         return Step::Waiting;
     }
@@ -161,6 +190,12 @@ mod tests {
             r#"{"meta":{"code":401,"error":"error.verification.invalid"}}"#
         };
         f.on("POST", "/2.2/login/verify", verify, body);
+        f.on(
+            "GET",
+            "/2.2/account",
+            200,
+            r#"{"meta":{"code":200},"data":{"networks":{"data":[]}}}"#,
+        );
         Eero::new(f)
     }
 
@@ -229,6 +264,75 @@ mod tests {
         assert_eq!(st, Step::Failed);
         assert!(s.load().is_err());
         assert!(!log.contains("SYNTHETIC"));
+    }
+
+    #[test]
+    fn a_dead_session_can_log_in_again() {
+        let f = Fake::default();
+        f.on(
+            "GET",
+            "/2.2/account",
+            401,
+            r#"{"meta":{"code":401,"error":"error.session.invalid"}}"#,
+        );
+        f.on(
+            "POST",
+            "/2.2/login",
+            200,
+            r#"{"meta":{"code":200},"data":{"user_token":"tok-SYNTHETIC-NEW"}}"#,
+        );
+        f.on(
+            "POST",
+            "/2.2/login/verify",
+            200,
+            r#"{"meta":{"code":200},"data":{}}"#,
+        );
+        let a = Eero::new(f);
+        let (s, p) = (Mem::default(), Mem::default());
+        s.save(&Secret::new("tok-SYNTHETIC-DEAD")).unwrap();
+        let id = json!({"login_identity": "someone@example.test"});
+        assert_eq!(run(id, &a, &s, &p).0, Step::CodeSent);
+        let (st, log) = run(
+            json!({"login_identity": "someone@example.test", "login_code": "123456"}),
+            &a,
+            &s,
+            &p,
+        );
+        assert_eq!(st, Step::LoggedIn);
+        assert_eq!(s.load().unwrap().expose(), "tok-SYNTHETIC-NEW");
+        assert!(!log.contains("SYNTHETIC") && !log.contains("someone"));
+    }
+
+    #[test]
+    fn an_unreachable_cloud_leaves_the_options_alone() {
+        let f = Fake::default(); // no routes: every request is a network error
+        let a = Eero::new(f);
+        let (s, p) = (Mem::default(), Mem::default());
+        s.save(&Secret::new("tok-SYNTHETIC")).unwrap();
+        let id = json!({"login_identity": "someone@example.test"});
+        assert_eq!(run(id, &a, &s, &p).0, Step::None);
+        assert_eq!(a.transport.count("POST", "/2.2/login"), 0);
+    }
+
+    #[test]
+    fn a_rejected_code_lets_the_next_start_ask_for_a_new_one() {
+        let (a, s, p) = (api(401), Mem::default(), Mem::default());
+        let id = json!({"login_identity": "someone@example.test"});
+        assert_eq!(run(id.clone(), &a, &s, &p).0, Step::CodeSent);
+        let both = json!({"login_identity": "someone@example.test", "login_code": "000000"});
+        assert_eq!(run(both, &a, &s, &p).0, Step::Failed);
+        // the run script cleared login_code; identity is still set
+        assert_eq!(run(id, &a, &s, &p).0, Step::CodeSent);
+        assert_eq!(a.transport.count("POST", "/2.2/login"), 2);
+        // a stale code with nothing pending never reaches eero
+        let before = a.transport.count("POST", "/2.2/login/verify");
+        let p2 = Mem::default();
+        p2.save(&Secret::new("used")).unwrap();
+        assert_eq!(
+            run(json!({"login_code": "123456"}), &a, &s, &p2).0,
+            Step::Failed
+        );
+        assert_eq!(a.transport.count("POST", "/2.2/login/verify"), before);
     }
 
     #[test]
