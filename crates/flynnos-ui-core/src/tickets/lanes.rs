@@ -250,7 +250,12 @@ impl State {
             return msg("no ticket");
         };
         let r = &t.row;
-        let info = kind_info(&r.kind).expect("kind");
+        let Some(info) = kind_info(&r.kind) else {
+            return msg(format!(
+                "“{}” is a kind the tickets view cannot change here",
+                r.kind
+            ));
+        };
         let from = r.lane;
         if from == target {
             return msg(format!("{} is already in {}", r.id, target.title()));
@@ -329,7 +334,12 @@ impl State {
 
     /// Moves to the kind's status in `group`; asks when there are several.
     fn group_move(&mut self, t: &Ticket, group: Group) -> LensOutcome {
-        let info = kind_info(&t.row.kind).expect("kind");
+        let Some(info) = kind_info(&t.row.kind) else {
+            return msg(format!(
+                "“{}” is a kind the tickets view cannot change here",
+                t.row.kind
+            ));
+        };
         let options: Vec<&str> = info
             .statuses
             .iter()
@@ -416,7 +426,12 @@ impl State {
 
     /// Into Blocked / Waiting: a blocker ticket, or a waiting reason.
     fn blocked_or_waiting_dialog(&mut self, t: &Ticket) -> LensOutcome {
-        let info = kind_info(&t.row.kind).expect("kind");
+        let Some(info) = kind_info(&t.row.kind) else {
+            return msg(format!(
+                "“{}” is a kind the tickets view cannot change here",
+                t.row.kind
+            ));
+        };
         let mut items: Vec<(String, Act)> = Vec::new();
         if let Some(w) = info.first_in(Group::Waiting) {
             for reason in REASONS {
@@ -463,7 +478,12 @@ impl State {
     /// Into Needs Flynn: waiting on the owner, or a question about it.
     fn needs_flynn(&mut self, t: &Ticket) -> LensOutcome {
         let r = &t.row;
-        let info = kind_info(&r.kind).expect("kind");
+        let Some(info) = kind_info(&r.kind) else {
+            return msg(format!(
+                "“{}” is a kind the tickets view cannot change here",
+                r.kind
+            ));
+        };
         if r.kind == "question" {
             let ops = vec![Op::Update {
                 id: r.id.clone(),
