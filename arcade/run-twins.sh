@@ -4,7 +4,7 @@
 # it) with the runner's CPUs split fairly. Shell, not Rust: it only orchestrates
 # `docker run`.
 # Env: TWINS (space list of a b c d), BASE (trixie|bookworm), IMG_trixie,
-#      IMG_bookworm (built images), BIN_DIR (tests/ and soak), OUT (result dir),
+#      IMG_bookworm (built images), BIN_DIR (release/deps/, release/ and soak), OUT (result dir),
 #      BUDGET_KB (per-case RSS budget), SOAK_SECONDS, LEG (label for the summary).
 set -u
 : "${TWINS:?}" "${BASE:?}" "${IMG_trixie:?}" "${IMG_bookworm:?}" "${BIN_DIR:?}" "${OUT:?}"
@@ -26,9 +26,10 @@ run_twin() { # twin letter
   local t=$1 d="$OUT/twin-$1" s
   mkdir -p "$d"
   s=$(date +%s.%N)
+  # /tmp is exec: tests write and run fake worker scripts there (docker tmpfs is noexec by default).
   # Fair CPU split; memory identical to ARCADE; no network; read-only root.
   docker run --rm -i --name "twin-$t" --memory 2g --memory-swap 2g --cpus "$CPUS_EACH" \
-    --network none --pids-limit 256 --read-only --tmpfs /tmp:rw,size=256m \
+    --network none --pids-limit 256 --read-only --tmpfs /tmp:rw,exec,size=256m \
     -e SOAK_SECONDS="$SOAK_SECONDS" \
     -v "$BIN_DIR:/opt/bin:ro" -v "$here:/twin:ro" \
     -v "$SRC_DIR:/src:ro" -v "$BIN_DIR/release:/tmp/target/release:ro" -v "$d:/out" \
@@ -72,7 +73,7 @@ for t in $TWINS; do
   echo "| $t | wall | $base | twin total | | | $(sed 's/.*wall=//' "$d/meta") | |" >>"$OUT/summary.md"
 done
 # Every test executable must have produced a case (a missing one is a failure).
-ntests=$(ls "$BIN_DIR/tests" | wc -l)
+ntests=$(ls "$BIN_DIR/release/deps" | wc -l)
 for t in $TWINS; do
   want=0; case $t in a) want=$((ntests + 1));; b) want=1;; c) want=$ntests;; esac
   got=$(ls "$OUT/twin-$t"/*.res 2>/dev/null | wc -l)

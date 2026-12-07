@@ -1,9 +1,11 @@
 #!/bin/bash
 # Runs INSIDE a twin container. One case per workspace test executable, plus the
 # cap control. Usage: smoke.sh [--no-cap-control]
-# Inputs: /opt/bin (tests/ and soak). Results: /out/<case>.res
+# Inputs: /opt/bin (release/deps/ test executables, release/ binaries and soak). Results: /out/<case>.res
 set -u
-for t in /opt/bin/tests/*; do
+# Run each test from release/deps, as cargo does: tests locate sibling binaries
+# (flynnos-mcp) by their own path. (/tmp/target/release is /opt/bin/release.)
+for t in /tmp/target/release/deps/*; do
   n=$(basename "$t")
   # Tests write only to /tmp (a 256 MB tmpfs); the root is read-only.
   /twin/case.sh "test-$n" 0 "$t" </dev/null >"/tmp/test-$n.out" 2>"/tmp/test-$n.err"

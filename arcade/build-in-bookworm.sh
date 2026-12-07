@@ -4,7 +4,9 @@
 # base the twins use, so one build runs on bookworm and trixie alike.
 # Usage: build-in-bookworm.sh SRC_DIR OUT_DIR
 #   SRC_DIR is a source checkout (mounted read-only is fine), OUT_DIR is writable.
-# Result: OUT_DIR/tests/<name> (one per test executable) and OUT_DIR/soak.
+# Result: OUT_DIR/release/deps/<name>-<hash> (one per test executable, the same
+# layout cargo uses: tests find sibling binaries and the worker by their own path),
+# OUT_DIR/release/<bin> (workspace binaries) and OUT_DIR/soak.
 set -eux
 src=$1 out=$2
 export DEBIAN_FRONTEND=noninteractive
@@ -19,21 +21,19 @@ channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$src/rust-toolchain.toml")
 export PATH=/root/.cargo/bin:$PATH
 cd "$src"
 export CARGO_TARGET_DIR=/tmp/target
-mkdir -p "$out/tests"
+mkdir -p "$out/release/deps"
 cargo test --workspace --locked --release --no-run --message-format=json > /tmp/build.json
 jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.name) \(.executable)"' /tmp/build.json | sort -u > /tmp/tests.txt
 [ -s /tmp/tests.txt ]
 while read -r name exe; do
-  # Unit tests and integration tests can share a target name: keep both.
-  dest="$out/tests/$name"
-  [ ! -e "$dest" ] || dest="$dest-$(basename "$exe")"
-  cp "$exe" "$dest"
+  # Keep cargo's own file name (<name>-<hash>): unique, and a bin's unit-test
+  # harness (e.g. flynnos-preview-<hash>) can never shadow the real binary.
+  cp "$exe" "$out/release/deps/$(basename "$exe")"
 done < /tmp/tests.txt
 # Tests that spawn a workspace binary (CARGO_BIN_EXE_*) use its absolute build path
 # (/tmp/target/release/NAME): keep the binaries so the twins can put them there.
-mkdir -p "$out/release"
 jq -r 'select(.reason == "compiler-artifact" and .profile.test == false and (.target.kind | index("bin")) and .executable != null) | .executable' /tmp/build.json | sort -u | while read -r exe; do cp "$exe" "$out/release/"; done
 cargo build --workspace --locked --release --example soak
 cp /tmp/target/release/examples/soak "$out/soak"
-ls -l "$out/tests" "$out/soak"
+ls -l "$out/release/deps" "$out/release" "$out/soak"
 ldd --version | head -n 1
