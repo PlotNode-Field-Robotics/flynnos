@@ -175,6 +175,10 @@ elif [ "$have_current" = 1 ]; then
   err "note: the current install is not healthy, so $BIN_DIR/*.prev is left as it was"
 fi
 
+# binaries this machine did not have before (the preview ones on a first
+# update): a rollback removes them instead of restoring a .prev
+fresh=""
+for b in $BINS; do [ -f "$BIN_DIR/$b" ] || fresh="$fresh $b"; done
 for b in $BINS; do sudo install -m 0755 "$src/$b" "$BIN_DIR/.$b.new"; done
 for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
 sudo install -d -m 0755 -o root -g root "$LIB_DIR"
@@ -196,9 +200,17 @@ else
   rollback_ok=0
   if [ -f "$BIN_DIR/flynnosd.prev" ] && [ -f "$BIN_DIR/flynnos-mcp.prev" ]; then
     err "Rolling back to the previous binaries"
-    for b in $BINS; do [ ! -f "$BIN_DIR/$b.prev" ] || sudo cp -p "$BIN_DIR/$b.prev" "$BIN_DIR/.$b.new"; done
+    for b in $BINS; do
+      case " $fresh " in *" $b "*) continue ;; esac
+      [ ! -f "$BIN_DIR/$b.prev" ] || sudo cp -p "$BIN_DIR/$b.prev" "$BIN_DIR/.$b.new"
+    done
     for b in $BINS; do [ ! -f "$BIN_DIR/.$b.new" ] || sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
+    for b in $fresh; do sudo rm -f "$BIN_DIR/$b"; done
     if sudo systemctl restart "$SERVICE" && wait_for plain_ok; then rollback_ok=1; fi
+    # the preview service runs the restored worker from its next start
+    if systemctl cat flynnos-preview.service > /dev/null 2>&1; then
+      sudo systemctl try-restart flynnos-preview.service || err "note: flynnos-preview.service did not restart"
+    fi
     if [ "$rollback_ok" = 1 ]; then err "Rolled back; the previous version is running"
     else err "Rollback also failed; check: sudo journalctl -u $SERVICE"; fi
   else

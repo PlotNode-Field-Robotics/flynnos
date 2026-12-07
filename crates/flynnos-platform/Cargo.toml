@@ -10,6 +10,8 @@ license.workspace = true
 [dependencies]
 # The pinned libpdfium hash check at `flynnosd install` (std only).
 disc-sha256 = { path = "../disc-sha256" }
+# O_NOFOLLOW for that check (already in the tree via signal-hook).
+libc = "0.2"
 # Signal handling needs the OS; signal-hook is the small, widely used wrapper.
 # Pure Rust (libc bindings only, no C compiled).
 signal-hook = "0.4"

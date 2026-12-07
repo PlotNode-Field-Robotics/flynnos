@@ -321,3 +321,42 @@ fn ask_mode_prints_the_checked_answer() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
 }
+
+/// The service checks its libpdfium itself at start: pinned hash, no link,
+/// not group/other writable; otherwise it does not start.
+#[test]
+fn the_service_refuses_an_unpinned_or_loose_libpdfium() {
+    use flynnos_preview::service::check_pdfium;
+    use std::os::unix::fs::PermissionsExt;
+    let d = TempDir::new();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let lib = d.path().join("libpdfium.so");
+    std::fs::write(&lib, b"not pdfium").unwrap();
+    std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(check_pdfium(&lib).unwrap_err().contains("sha256"));
+    std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o664)).unwrap();
+    assert!(check_pdfium(&lib).unwrap_err().contains("writable"));
+    let link = d.path().join("link.so");
+    std::os::unix::fs::symlink(&lib, &link).unwrap();
+    assert!(check_pdfium(&link).unwrap_err().contains("link"));
+    // the real pinned build passes (when CI provides one)
+    if let Some(p) = std::env::var_os("FLYNNOS_PDFIUM_LIB") {
+        assert!(
+            check_pdfium(Path::new(&p))
+                .unwrap()
+                .starts_with("pdfium-sha256:")
+        );
+    }
+    // and the service will not start with a bad one
+    std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_flynnos-previewd"))
+        .arg("--socket")
+        .arg(d.path().join("s.sock"))
+        .arg("--worker")
+        .arg(env!("CARGO_BIN_EXE_flynnos-preview"))
+        .arg("--pdfium")
+        .arg(&lib)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
