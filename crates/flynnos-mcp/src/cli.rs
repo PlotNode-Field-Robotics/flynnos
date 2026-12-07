@@ -32,6 +32,10 @@ pub struct Opts {
     pub hub: bool,
     /// Seconds the shared ledger service stays up with no client.
     pub hub_idle: Option<u64>,
+    /// The blob store directory (`upload`); default `blobs` beside `--data`.
+    pub blobs: Option<String>,
+    /// Directories `upload {path}` may read from (repeatable).
+    pub upload_roots: Vec<String>,
 }
 
 /// What the command line asked for.
@@ -42,7 +46,7 @@ pub enum Parsed {
 }
 
 /// One-line usage, printed for `--help`.
-pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS]";
+pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--blobs DIR] [--upload-root DIR]...";
 
 pub use crate::gem::FLAGS;
 pub use flynnos_auth::client::HUMAN_NAME;
@@ -90,6 +94,8 @@ where
         time_zone: HomeZone::default(),
         hub: false,
         hub_idle: None,
+        blobs: None,
+        upload_roots: Vec::new(),
     };
     if let Some(v) = env.read_only {
         o.read_only = parse_bool("FLYNNOS_READ_ONLY", &v)?;
@@ -145,6 +151,8 @@ where
                         .map_err(|_| "--hub-idle needs a number of seconds".to_string())?,
                 )
             }
+            "--blobs" => o.blobs = Some(val("--blobs")?),
+            "--upload-root" => o.upload_roots.push(val("--upload-root")?),
             "-h" | "--help" => return Ok(Parsed::Help),
             other => return Err(format!("unknown argument {other}; try --help")),
         }

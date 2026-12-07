@@ -128,6 +128,15 @@ fn serve_mcp_socket(
     )
     .with_logs(Arc::clone(&rt.logs))
     .with_system(system, true);
+    // the blob store beside the ledger; base64 uploads only (no path roots
+    // are configured on the service yet)
+    let core = match ledger.parent() {
+        Some(d) => match flynnos_mcp::blobs::Uploads::new(d.join("blobs"), &[]) {
+            Ok(u) => core.with_uploads(u),
+            Err(_) => core,
+        },
+        None => core,
+    };
     let core = Arc::new(match &rt.devices {
         Some(h) => core.with_devices(Arc::clone(h)),
         None => core,

@@ -84,6 +84,11 @@ pub enum Op {
     UnlinkLk {
         link: u64,
     },
+    /// Remove an attachment by its link record, `LK-n`: an unlink that
+    /// refuses any link that is not an `attachment`.
+    Detach {
+        link: u64,
+    },
     Close {
         id: u64,
         expected: u32,
@@ -476,7 +481,7 @@ struct Parser<'a> {
 }
 
 pub use crate::gem::OPS;
-const OP_NAMES: &str = "create, capture, update, move, link, unlink, close, reopen, void, tag, untag, ask, answer, for_each";
+const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, close, reopen, void, tag, untag, ask, answer, for_each";
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [
     "update", "move", "unlink", "close", "reopen", "void", "tag", "untag",
@@ -1221,6 +1226,83 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+            }
+            "attach" => {
+                // {"op":"attach","id":"FT-3","blob":"blob:sha256:<hex>",
+                //  "filename":"wiring.jpg","caption":"..."}: an `attachment`
+                // link from the item to the blob, meta {filename, caption}
+                self.only_keys(o, &["op", "id", "blob", "filename", "caption"], path);
+                let from = match o.get("id") {
+                    Some(v) => self.ref_of(v, &format!("{path}/id")),
+                    None => {
+                        self.bad(
+                            &format!("{path}/id"),
+                            "id is required (the item to attach to)",
+                        );
+                        None
+                    }
+                };
+                let blob = match o.get("blob").and_then(Value::as_str).map(LRef::parse) {
+                    Some(Ok(r @ LRef::Blob(_))) => Some(r.to_string()),
+                    _ => {
+                        self.problems.push(
+                            Problem::new(
+                                format!("{path}/blob"),
+                                "invalid_argument",
+                                "blob is the id upload returned, like blob:sha256:<64 hex>",
+                            )
+                            .fix("upload the file first; it returns the blob id"),
+                        );
+                        None
+                    }
+                };
+                let mut meta = serde_json::Map::new();
+                match o.get("filename") {
+                    Some(Value::String(f)) => {
+                        meta.insert("filename".into(), json!(f));
+                    }
+                    _ => self.bad(
+                        &format!("{path}/filename"),
+                        "filename is required (a string)",
+                    ),
+                }
+                match o.get("caption") {
+                    None | Some(Value::Null) => {}
+                    Some(c) => {
+                        meta.insert("caption".into(), c.clone());
+                    }
+                }
+                let n_meta = self.problems.len();
+                let mut m = serde_json::Map::new();
+                m.insert("meta".into(), Value::Object(meta));
+                let to = blob.map(LinkEnd::Ext);
+                let mut extra = self.link_extra(&m, path, to.as_ref());
+                // name the bad part as the attach op names it
+                for p in &mut self.problems[n_meta..] {
+                    if p.path == format!("{path}/meta") {
+                        p.path = format!("{path}/filename");
+                        p.message = "filename is one name (no / or \\, no control characters); caption is at most 500 characters".into();
+                    }
+                }
+                if extra.meta.is_none() {
+                    extra.to_ext = None;
+                }
+                match (from, to) {
+                    (Some(from), Some(to)) => Op::Link {
+                        from,
+                        expected: None,
+                        ty: crate::model::ATTACHMENT.to_owned(),
+                        to,
+                        extra,
+                    },
+                    _ => return None,
+                }
+            }
+            "detach" => {
+                // {"op":"detach","link":"LK-7"}
+                self.only_keys(o, &["op", "link"], path);
+                let link = self.lk_of(o.get("link"), &format!("{path}/link"))?;
+                Op::Detach { link }
             }
             "close" | "reopen" => {
                 if name == "close" {
@@ -2235,6 +2317,7 @@ impl<'a> Sim<'a> {
                     extra,
                 } => self.link(i, path, from, *expected, ty, to, extra),
                 Op::UnlinkLk { link } => self.unlink_lk(i, path, *link),
+                Op::Detach { link } => self.detach(i, path, *link),
                 Op::Unlink {
                     id,
                     expected,
@@ -3309,6 +3392,19 @@ impl<'a> Sim<'a> {
             self.link_problems(probs);
             return;
         }
+        if let LRef::Blob(h) = &to_ref
+            && !self.view.blobs.contains_key(h)
+        {
+            self.errp(
+                Problem::new(
+                    format!("{path}/to"),
+                    "not_found",
+                    format!("{to_ref} was never uploaded"),
+                )
+                .fix("upload the file first; attach the blob id it returns"),
+            );
+            return;
+        }
         if self.link_exists(f, ty, t, ext) {
             self.warnings.push(Warning {
                 path: path.to_owned(),
@@ -3425,6 +3521,29 @@ impl<'a> Sim<'a> {
     /// Remove a link by its record. Needs no version: links are immutable,
     /// so `LK-n` names exactly one thing. A link whose end was voided can be
     /// removed too; that is how a dangling link is cleared.
+    /// `detach`: the unlink of an `attachment` link record. Any other link
+    /// type is refused (that is what `unlink` is for).
+    fn detach(&mut self, i: usize, path: &str, no: u64) {
+        if let Some(rec) = self.view.links.get(no)
+            && rec.ty != crate::model::ATTACHMENT
+        {
+            self.errp(
+                Problem::new(
+                    format!("{path}/link"),
+                    "invalid_argument",
+                    format!("LK-{no} is a {} link, not an attachment", rec.ty),
+                )
+                .fix(format!("use {{\"op\":\"unlink\",\"link\":\"LK-{no}\"}}")),
+            );
+            return;
+        }
+        let before = self.preview.len();
+        self.unlink_lk(i, path, no);
+        for row in &mut self.preview[before..] {
+            row["op"] = json!("detach");
+        }
+    }
+
     fn unlink_lk(&mut self, i: usize, path: &str, no: u64) {
         self.add_count("unlink");
         let at = format!("{path}/link");
@@ -4123,6 +4242,7 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             json!({"op":"link","from":r(from),"v":expected,"type":ty,"to":to_j,"extra":extra})
         }
         Op::UnlinkLk { link } => json!({"op":"unlink","link":link}),
+        Op::Detach { link } => json!({"op":"detach","link":link}),
         Op::Unlink {
             id,
             expected,

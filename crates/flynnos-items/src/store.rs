@@ -23,8 +23,8 @@
 
 use crate::canon::{hex, sha256_hex};
 use crate::model::{
-    Actor, CLAIM_BASE, COMMENT_BASE, DEVICE_BASE, DeviceActionRec, Event, ItemsProjection, Meta,
-    Payload, View, kinds,
+    Actor, BLOB_BASE, CLAIM_BASE, COMMENT_BASE, DEVICE_BASE, DeviceActionRec, Event,
+    ItemsProjection, Meta, Payload, View, kinds,
 };
 use crate::plan::{self, Conflict, Planned, Presented, Refused, Replanned};
 use crate::rec::{WriteRec, events_for};
@@ -33,7 +33,7 @@ use disc::{Ctx, Draft, LABEL_AI_GUESS, State, Store};
 use disc_sha256::Sha256Digest;
 use serde_json::Value;
 use std::any::TypeId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use trail::{Entry, Registry};
 
@@ -574,6 +574,20 @@ where
         self.s.journal_only(actor, stamp, journal)
     }
 
+    /// Record uploaded blobs (tickets-spec §6) with the engine's journal note,
+    /// as one DISC batch: one `BlobRecorded` per hash not yet recorded (a hash
+    /// already recorded, or named twice in the call, adds nothing). Returns,
+    /// per input, whether it was already recorded, with the commit.
+    pub fn record_blobs(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        blobs: &[BlobIn],
+        journal: Value,
+    ) -> Result<(Vec<bool>, Committed), Failure> {
+        self.s.record_blobs(actor, stamp, blobs, journal)
+    }
+
     /// Append one device-action record (docs/design/devices.md §5.2) with the
     /// engine's journal note, as one DISC batch. Returns its number (`DA-n`)
     /// with the commit.
@@ -647,6 +661,36 @@ pub const MAX_TTL_MS: i64 = 3_600_000;
 pub const MAX_COMMENT_CHARS: usize = 4000;
 /// The most targets one batch call takes (comments, releases).
 pub const MAX_BATCH: usize = 50;
+
+/// One blob to record: its SHA-256 (64 lowercase hex digits), size and the
+/// media type sniffed from its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobIn {
+    pub hash: String,
+    pub size: u64,
+    pub mime: String,
+}
+
+impl BlobIn {
+    fn check(&self) -> Result<(), String> {
+        if self.hash.len() != 64
+            || !self
+                .hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("hash is 64 lowercase hex digits (SHA-256)".into());
+        }
+        if self.mime.is_empty()
+            || self.mime.len() > 100
+            || !self.mime.bytes().all(|b| b.is_ascii_graphic())
+            || !self.mime.contains('/')
+        {
+            return Err("mime is a media type like image/png".into());
+        }
+        Ok(())
+    }
+}
 
 impl<S: Store> Shared<S>
 where
@@ -1358,6 +1402,56 @@ where
         let mut g = self.lock();
         let now = self.clock.now_ms();
         self.write_streams(&mut g, actor, stamp, now, vec![], journal)
+    }
+
+    /// See [`ItemWriter::record_blobs`].
+    pub fn record_blobs(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        blobs: &[BlobIn],
+        journal: Value,
+    ) -> Result<(Vec<bool>, Committed), Failure> {
+        let mut g = self.lock();
+        let now = self.clock.now_ms();
+        if blobs.is_empty() || blobs.len() > MAX_BATCH {
+            return Err(Failure::new(
+                "invalid_argument",
+                format!("record 1 to {MAX_BATCH} blobs per call"),
+            ));
+        }
+        let mut problems = Vec::new();
+        for (i, b) in blobs.iter().enumerate() {
+            if let Err(m) = b.check() {
+                problems.push(Problem::new(format!("/blobs/{i}"), "invalid_argument", m));
+            }
+        }
+        if !problems.is_empty() {
+            return Err(batch_failure(problems));
+        }
+        let mut no = g.view.next_blob;
+        let mut existed = Vec::with_capacity(blobs.len());
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut evs = Vec::new();
+        for b in blobs {
+            let had = g.view.blobs.contains_key(&b.hash) || seen.contains(b.hash.as_str());
+            existed.push(had);
+            if !had {
+                seen.insert(&b.hash);
+                evs.push((
+                    BLOB_BASE + no,
+                    Event::BlobRecorded {
+                        no,
+                        hash: b.hash.clone(),
+                        size: b.size,
+                        mime: b.mime.clone(),
+                    },
+                ));
+                no += 1;
+            }
+        }
+        let c = self.write_streams(&mut g, actor, stamp, now, evs, journal)?;
+        Ok((existed, c))
     }
 
     /// Append one device-action record and the journal note (see

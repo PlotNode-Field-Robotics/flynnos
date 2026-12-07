@@ -93,10 +93,24 @@ pub fn plugin(day: DayFn) -> flynnos_tron::Plugin {
     }
 }
 
-/// The plugin set a service boots with by default: tickets.
+/// The blob store plugin (tickets-spec §6): no kinds, no ops of its own;
+/// it opens the `blob:` link namespace so `attach` works.
+pub fn blobs_plugin() -> flynnos_tron::Plugin {
+    flynnos_tron::Plugin {
+        schema: Arc::new(flynnos_items::blobs::BlobSchema),
+        ops: Vec::new(),
+        rules: flynnos_tron::RulePack {
+            plugin: "blobs",
+            rules: Vec::new(),
+        },
+    }
+}
+
+/// The plugin set a service boots with by default: tickets, then blobs.
 pub fn default_plugins(day: DayFn) -> Result<flynnos_tron::Plugins, String> {
     let mut b = flynnos_tron::Plugins::builder();
     b.add(plugin(day))?;
+    b.add(blobs_plugin())?;
     Ok(b.build())
 }
 

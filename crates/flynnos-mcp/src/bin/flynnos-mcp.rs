@@ -141,7 +141,7 @@ where
         agent: a.clone(),
         session: o.session.clone(),
     });
-    Ok(Arc::new(Core::new(
+    let core = Core::new(
         tron,
         Config {
             read_only: o.read_only,
@@ -149,7 +149,24 @@ where
             default_actor,
             time_zone: o.time_zone.clone(),
         },
-    )))
+    );
+    // the blob store: --blobs, else `blobs` beside the ledger; none for an
+    // in-memory ledger without --blobs
+    let dir = o.blobs.as_ref().map(std::path::PathBuf::from).or_else(|| {
+        o.data.as_ref().map(|d| {
+            match std::path::Path::new(d).parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => std::path::PathBuf::from("."),
+            }
+            .join("blobs")
+        })
+    });
+    let roots: Vec<std::path::PathBuf> = o.upload_roots.iter().map(Into::into).collect();
+    let core = match dir {
+        Some(d) => core.with_uploads(flynnos_mcp::blobs::Uploads::new(d, &roots)?),
+        None => core,
+    };
+    Ok(Arc::new(core))
 }
 
 async fn serve<S>(store: S, o: &Opts) -> Result<(), Box<dyn std::error::Error>>
@@ -287,6 +304,15 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
         "--read-only".to_string(),
         "false".to_string(),
     ];
+    // the service that starts first takes this client's blob store and
+    // upload roots (they belong to the ledger's box, not to one window)
+    let mut args = args;
+    if let Some(b) = &o.blobs {
+        args.extend(["--blobs".to_string(), b.clone()]);
+    }
+    for r in &o.upload_roots {
+        args.extend(["--upload-root".to_string(), r.clone()]);
+    }
     // one window, one session: the same --agent in many windows stays apart
     let session = if o.session_set {
         o.session.clone()

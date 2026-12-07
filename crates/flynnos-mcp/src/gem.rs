@@ -57,4 +57,14 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
         "SECS",
         "seconds the shared service stays up with no client",
     ),
+    (
+        "--blobs",
+        "DIR",
+        "the blob store upload writes to; default blobs beside --data",
+    ),
+    (
+        "--upload-root",
+        "DIR",
+        "a directory upload may read local files from (repeatable)",
+    ),
 ];

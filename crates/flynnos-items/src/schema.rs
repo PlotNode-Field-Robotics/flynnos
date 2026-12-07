@@ -222,7 +222,16 @@ pub trait Schema: Send + Sync {
         for k in self.kinds() {
             let _ = n.register(&k.prefix, self.name());
         }
+        if self.blobs() {
+            n.register_blob();
+        }
         n
+    }
+    /// Does this schema register the `blob:` namespace (the blob store
+    /// plugin, [`crate::blobs::BlobSchema`])? Until one does, an attachment
+    /// is `not_supported`.
+    fn blobs(&self) -> bool {
+        false
     }
     /// The kind that owns an id prefix.
     fn kind_for_prefix(&self, prefix: &str) -> Option<&KindSpec> {

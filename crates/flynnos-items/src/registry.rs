@@ -168,7 +168,13 @@ impl Schema for Registry {
         for (prefix, idx) in &self.prefix_owner {
             let _ = n.register(prefix, self.plugins[*idx].name());
         }
+        if self.blobs() {
+            n.register_blob();
+        }
         n
+    }
+    fn blobs(&self) -> bool {
+        self.plugins.iter().any(|p| p.blobs())
     }
     fn legacy_prefix(&self, old: &str) -> Option<String> {
         self.legacy.get(old).cloned()

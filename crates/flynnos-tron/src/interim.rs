@@ -26,7 +26,7 @@ use flynnos_items::canon::hash_value;
 use flynnos_items::model::JournalRec;
 use flynnos_items::plan::{Planned, Presented, Refused};
 use flynnos_items::schema::Problem;
-use flynnos_items::store::{ClaimGrant, Committed, Failure, ItemReader, ReleaseAs};
+use flynnos_items::store::{BlobIn, ClaimGrant, Committed, Failure, ItemReader, ReleaseAs};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -350,6 +350,43 @@ where
             .comment_many(&actor, &self.stamp(who), list, blob)?;
         im.bind(&actor.agent, key, &hash, c.no);
         Ok(Done::Applied(c))
+    }
+
+    /// Record uploaded blobs (tickets-spec §6, the `upload` tool): the bytes
+    /// are already in the blob store; this writes one `BlobRecorded` ledger
+    /// record per hash not yet recorded, in one batch under one key. Like a
+    /// comment it only appends, so it skips plan then apply (F-012 #1).
+    /// Returns, per blob, whether it was recorded before this call.
+    pub fn record_blobs(
+        &self,
+        who: &Principal,
+        blobs: &[BlobIn],
+        key: &str,
+    ) -> Result<Done<(Vec<bool>, Committed)>, Failure> {
+        if !self.plugins.schema().blobs() {
+            return Err(Failure {
+                code: "not_supported",
+                message: "the blob store plugin is not registered on this box".into(),
+                ..Default::default()
+            });
+        }
+        let actor = who.actor();
+        let list: Vec<Value> = blobs
+            .iter()
+            .map(|b| json!([b.hash, b.size, b.mime]))
+            .collect();
+        let hash = hash_value(&json!({"op": "upload", "blobs": list}));
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        let blob = json!({"interim": 1, "op": "upload", "key": key, "hash": hash,
+            "blobs": blobs.iter().map(|b| format!("blob:sha256:{}", b.hash)).collect::<Vec<_>>()});
+        let (existed, c) = self
+            .writer
+            .record_blobs(&actor, &self.stamp(who), blobs, blob)?;
+        im.bind(&actor.agent, key, &hash, c.no);
+        Ok(Done::Applied((existed, c)))
     }
 
     /// Lease items. The token is returned once (and again on a replay while

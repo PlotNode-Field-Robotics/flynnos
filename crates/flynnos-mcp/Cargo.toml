@@ -46,6 +46,10 @@ iotower = { path = "../iotower", default-features = false }
 serde_json = "1"
 # The device hub: `get @devices` and `device` ops (docs/design/devices.md).
 flynnos-devices = { path = "../flynnos-devices" }
+# The attachment blob store: `upload` writes bytes here (WP-8a).
+flynnos-blobs = { path = "../flynnos-blobs" }
+# Link ends (`blob:sha256:...`) on attachment rows.
+flynnos-links = { path = "../flynnos-links" }
 # Remote MCP authorization: the scopes a remote caller's grant carries.
 flynnos-auth = { path = "../flynnos-auth" }
 # default-features = false turns off chrono (RUSTSEC-2026-0543).
