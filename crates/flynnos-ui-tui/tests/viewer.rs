@@ -82,10 +82,20 @@ fn screen_text(m: &Model) -> String {
 }
 
 #[test]
-fn a_pdf_page_opens_as_a_picture_and_pages_turn() {
+fn a_pdf_opens_as_text_and_t_shows_the_picture() {
     let (mut m, fake) = viewer(120, 36);
     let t = screen_text(&m);
     assert!(t.contains("VIEWER · manual-v1.4.pdf · 1/3"), "{t}");
+    // text first (the half-block picture is too coarse to read, F-024 / FT-79)
+    assert!(t.contains("page 1/3 · text"), "{t}");
+    assert!(t.contains("Charge controller manual v1.4"), "{t}");
+    assert!(!t.contains('▀'), "{t}");
+    snapshot("viewer_pdf_text", &m);
+    // every page has its text
+    keys(&mut m, "J");
+    assert!(screen_text(&m).contains("2 Settings"));
+    keys(&mut m, "K t");
+    let t = screen_text(&m);
     assert!(t.contains("page 1/3 · 100%"), "{t}");
     assert!(t.contains('▀'), "the page is drawn as half blocks:\n{t}");
     snapshot("viewer_pdf_page", &m);
