@@ -120,15 +120,20 @@ Every write, from a control, the command line or an MQTT message:
   (`mqtt` or `cli`).
 
 Warning flags (108 and 109) are marked R/W in the register map, but they are
-status flags the inverter sets itself, so they are never writable here.
+status flags the inverter sets itself, so they are never writable here. Their
+word order (108 high, 109 low) was verified on hardware on 2026-12-07.
 
 **Where the limits come from.** Ranges and option lists follow the setting
 programs of the EG4 3000EHV-48 user manual (output voltage 110/115/120 V,
-charging current 10 to 80 A, mains charging current 2 or 10 to 80 A, bulk and
+charging current 10.0 to 80.0 A, mains charging current 2.0 to 80.0 A (both
+in 0.1 A, because real units hold values off the 10 A steps), bulk and
 float from 48 V, back-to-utility 44.0 to 57.2 V, cut-off 40.0 to 54.0 V,
 equalization 48 to 64 V and 5 to 900 min in 5 min steps). Bulk is capped at
 60.0 V, below the manual's 62.0 V. Battery overvoltage protection (323) has no
-manual program; it is capped at the spec sheet's 63 V and must stay above bulk.
+manual program; its assumed range is 48.0 to 66.0 V (66.0 V was read from a real
+unit) and it must stay above bulk. Limits apply to writes only: a value read
+from the inverter always shows, even outside them (an unlisted option shows as
+`unknown (n)`), and never blocks writing a known value.
 Check the values against your battery specification before enabling writes. A
 wrong charge voltage can damage a battery. You use writes at your own risk.
 
