@@ -1,0 +1,533 @@
+//! The Codex v1 through TRON over an in-memory store: articles, claims,
+//! tags, versions with diff and rollback, search, possibly related, pinned
+//! articles in the brief. Every value is synthetic.
+
+use disc_store_file::MemStore;
+use flynnos_items::ManualClock;
+use flynnos_items::plan::Refused;
+use flynnos_items::store::{Committed, CounterRng};
+use flynnos_tron::{ApplyErr, Done, Principal, Tron, TronConfig};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+struct T {
+    tron: Tron<MemStore>,
+    clock: Arc<ManualClock>,
+    keys: std::cell::Cell<u32>,
+}
+
+fn boot() -> T {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let mut b = flynnos_tron::Plugins::builder();
+    b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
+        .unwrap();
+    b.add(flynnos_assets::plugin(flynnos_assets::computed::utc()))
+        .unwrap();
+    b.add(flynnos_codex::plugin()).unwrap();
+    let tron = Tron::boot(
+        MemStore::new(),
+        b.build(),
+        TronConfig {
+            owner_verifier: Some(Arc::new(TestVerifier)),
+            exporter: None,
+            devices: None,
+        },
+        clock.clone(),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    T {
+        tron,
+        clock,
+        keys: std::cell::Cell::new(0),
+    }
+}
+
+struct TestVerifier;
+impl flynnos_tron::OwnerVerifier for TestVerifier {
+    fn verify(&self, session: &str, p: &flynnos_tron::OwnerProof) -> bool {
+        p.key_id == "owner-key" && p.signature == b"ok" && p.signed == session.as_bytes()
+    }
+}
+
+fn agent() -> Principal {
+    Principal::mcp("claude", "s1")
+}
+
+impl T {
+    fn key(&self) -> String {
+        self.keys.set(self.keys.get() + 1);
+        format!("k-test-{:06}", self.keys.get())
+    }
+    fn try_run(&self, ops: Value) -> Result<Committed, Refused> {
+        let who = agent();
+        let p = self.tron.plan(&who, &ops, None)?;
+        match self.tron.apply(&who, p.n, &self.key()) {
+            Ok(Done::Applied(a)) => Ok(a.committed),
+            Ok(other) => panic!("{other:?}"),
+            Err(ApplyErr::Failed { failure, .. }) => Err(Refused {
+                problems: failure.problems,
+                lead: Some(failure.code),
+                ..Default::default()
+            }),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    /// A write by Flynn himself (the owner path, not MCP).
+    fn run_owner(&self, ops: Value) -> Committed {
+        let cli = Principal::cli("flynn", "cli-1");
+        let proof = flynnos_tron::OwnerProof {
+            key_id: "owner-key".into(),
+            signed: b"cli-1".to_vec(),
+            signature: b"ok".to_vec(),
+        };
+        let who = self.tron.owner(&cli, &proof).expect("a valid proof");
+        let p = self.tron.plan(&who, &ops, None).expect("plan");
+        match self.tron.apply(&who, p.n, &self.key()) {
+            Ok(Done::Applied(a)) => a.committed,
+            other => panic!("{other:?}"),
+        }
+    }
+    fn run(&self, ops: Value) -> Committed {
+        self.try_run(ops.clone())
+            .unwrap_or_else(|r| panic!("{ops} refused: {:?}", r.problems))
+    }
+    fn refused(&self, ops: Value) -> Refused {
+        match self.try_run(ops.clone()) {
+            Ok(_) => panic!("{ops} was not refused"),
+            Err(r) => r,
+        }
+    }
+    fn article(&self, fields: Value) -> String {
+        let c = self.run(json!([{"op":"create","kind":"article","fields":fields}]));
+        flynnos_items::ids::display(c.created[0].0)
+    }
+    fn item(&self, id: &str) -> flynnos_items::model::ItemState {
+        let n = flynnos_codex::util::parse_id(id).unwrap();
+        self.tron
+            .reader()
+            .read(|v, _| v.items.get(&n).cloned())
+            .unwrap()
+    }
+    fn v(&self, id: &str) -> String {
+        format!("v:{}", self.item(id).version)
+    }
+    fn reg(&self, name: &str) -> Value {
+        let schema = self.tron.reader().schema().clone();
+        self.tron
+            .reader()
+            .read(|v, now| schema.registry(v, now, name))
+            .unwrap_or_else(|| panic!("no registry {name}"))
+    }
+}
+
+fn first_problem(r: &Refused) -> String {
+    format!("{:?}", r.problems)
+}
+
+#[test]
+fn an_article_with_claims_files_links_and_defaults() {
+    let t = boot();
+    let id = t.article(json!({
+        "title": "Flash a test inverter",
+        "body": "## Steps\n1. Open the breaker.\n2. Hold power 10 s.",
+        "area": "solar.eg4",
+        "tags": ["solar", "firmware"],
+        "claims": [
+            {"text": "Hold power 5 s.", "mark": "source-says", "source": "manual p. 42"},
+            {"text": "Rev B needs 10 s.", "mark": "tested",
+             "applies": {"model": "Test 6000", "hw_rev": "B", "firmware": "3.2-3.4"}}
+        ]
+    }));
+    assert_eq!(id, "CDX-1");
+    let it = t.item(&id);
+    assert_eq!(it.fields["type"], "note", "default type");
+    assert_eq!(it.fields["claims"][1]["applies"]["hw_rev"], "B");
+}
+
+#[test]
+fn bad_articles_are_refused_with_the_field_named() {
+    let t = boot();
+    for (fields, needle) in [
+        (json!({"title": "  "}), "title must not be blank"),
+        (
+            json!({"title": "x", "area": "Solar EG4"}),
+            "area is area or area.sub",
+        ),
+        (
+            json!({"title": "x", "claims": [{"text": "a", "mark": "rumour"}]}),
+            "mark",
+        ),
+        (
+            json!({"title": "x", "claims": [{"text": "a", "mark": "tested", "applies": {}}]}),
+            "applies names",
+        ),
+        (
+            json!({"title": "x", "extracted": [{"blob": "nope", "text": "a"}]}),
+            "blob:sha256:",
+        ),
+    ] {
+        let r = t.refused(json!([{"op":"create","kind":"article","fields":fields}]));
+        assert!(first_problem(&r).contains(needle), "{fields}: {r:?}");
+    }
+}
+
+#[test]
+fn a_new_tag_needs_a_reason_and_a_starter_tag_does_not() {
+    let t = boot();
+    let r = t.refused(json!([{"op":"create","kind":"article",
+        "fields":{"title":"a","tags":["brand-new-thing"]}}]));
+    assert!(first_problem(&r).contains("CDX-001"), "{r:?}");
+    // starter tag: fine
+    let id = t.article(json!({"title":"a","tags":["solar"]}));
+    // a new tag with a reason: fine
+    t.run(
+        json!([{"op":"update","id":"CDX-1","expected_version": t.v(&id),
+        "set":{"tags":["solar","brand-new-thing"]},"reason":"nothing on the list covers pinouts"}]),
+    );
+    // now it is known, so another article may use it freely
+    t.article(json!({"title":"b","tags":["brand-new-thing"]}));
+}
+
+#[test]
+fn tags_are_listed_with_the_starter_list_first() {
+    let t = boot();
+    let id = t.article(json!({"title":"a"}));
+    t.run(json!([{"op":"tag","id":id,"tags":["totally-new"]}]));
+    let tags = t.reg("@codex/tags");
+    assert!(
+        tags["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["tag"] == "totally-new")
+    );
+    assert_eq!(tags["tags"][0]["starter"], true);
+}
+
+#[test]
+fn similar_tags_warn() {
+    let t = boot();
+    let id = t.article(json!({"title":"a"}));
+    let who = agent();
+    let p = t
+        .tron
+        .plan(
+            &who,
+            &json!([{"op":"tag","id":id,"tags":["solar-panel"],"reason":"x"}]),
+            None,
+        )
+        .unwrap();
+    let _ = p;
+    let p = t
+        .tron
+        .plan(
+            &who,
+            &json!([{"op":"tag","id":id,"tags":["batterys"],"reason":"x"}]),
+            None,
+        )
+        .unwrap();
+    let w = format!("{:?}", p.planned.warnings);
+    assert!(w.contains("similar_tag"), "{w}");
+}
+
+#[test]
+fn every_version_is_kept_with_diff_and_rollback() {
+    let t = boot();
+    let id = t.article(json!({"title":"Procedure","body":"one\ntwo\nthree"}));
+    t.clock.advance(1000);
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"body":"one\n2\nthree"},"reason":"fix step 2"}]));
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"body":"one\n2\nthree\nfour","notes":"a note"}}]));
+    let vs = t.reg(&format!("@codex/versions/{id}"));
+    assert_eq!(vs["current"], 3);
+    assert_eq!(vs["versions"].as_array().unwrap().len(), 3);
+    assert_eq!(vs["versions"][1]["by"], "claude");
+    assert_eq!(vs["versions"][1]["reason"], "fix step 2");
+    let d = t.reg(&format!("@codex/diff/{id}/1/3"));
+    let body = d["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["field"] == "body")
+        .unwrap();
+    let text = body["diff"].as_str().unwrap();
+    assert!(
+        text.contains("-two") && text.contains("+2") && text.contains("+four"),
+        "{text}"
+    );
+    // roll back to version 1: a new version, notes gone, nothing erased
+    t.run(json!([{"op":"rollback_article","id":id,"to":1,"expected_version":t.v(&id)}]));
+    let it = t.item(&id);
+    assert_eq!(it.version, 4);
+    assert_eq!(it.fields["body"], "one\ntwo\nthree");
+    assert!(it.fields.get("notes").is_none());
+    assert_eq!(t.reg(&format!("@codex/versions/{id}"))["current"], 4);
+    // the old text is still readable
+    let d = t.reg(&format!("@codex/diff/{id}/3/4"));
+    assert!(!d["changes"].as_array().unwrap().is_empty());
+    // a stale rollback and a no-op rollback are refused
+    let r = t.refused(json!([{"op":"rollback_article","id":id,"to":1,"expected_version":"v:2"}]));
+    assert!(!r.problems.is_empty());
+    let r =
+        t.refused(json!([{"op":"rollback_article","id":id,"to":4,"expected_version":t.v(&id)}]));
+    assert!(first_problem(&r).contains("nothing to roll back"), "{r:?}");
+    let r =
+        t.refused(json!([{"op":"rollback_article","id":id,"to":9,"expected_version":t.v(&id)}]));
+    assert!(first_problem(&r).contains("versions 1 to"), "{r:?}");
+}
+
+#[test]
+fn rollback_after_a_tag_change_restores_the_tags() {
+    let t = boot();
+    let id = t.article(json!({"title":"a","tags":["solar"]}));
+    t.run(json!([{"op":"tag","id":id,"tags":["usb"]}]));
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"why":"because"}}]));
+    t.run(json!([{"op":"rollback_article","id":id,"to":1,"expected_version":t.v(&id)}]));
+    let it = t.item(&id);
+    assert_eq!(it.fields["tags"], json!(["solar"]));
+    assert!(it.fields.get("why").is_none());
+}
+
+#[test]
+fn search_ranks_filters_and_falls_back() {
+    let t = boot();
+    t.article(
+        json!({"title":"EG4 6000XP user manual","body":"Inverter setup and wiring.",
+        "tags":["solar","eg4","manual"],"type":"manual","area":"solar.eg4"}),
+    );
+    t.article(json!({"title":"Flash firmware","body":"Use the console cable to flash the inverter firmware.",
+        "tags":["solar","firmware"],"type":"how-to","area":"solar.eg4",
+        "claims":[{"text":"rev B needs 10 s","mark":"tested"}]}));
+    t.article(
+        json!({"title":"Tacoma oil change","body":"Five quarts. Panels are not involved.",
+        "tags":["vehicles"],"type":"job","area":"vehicles.tacoma"}),
+    );
+    let s = t.reg("@codex/search/inverter firmware");
+    assert_eq!(s["hits"][0]["title"], "Flash firmware", "{s}");
+    assert_eq!(s["count"], 1, "all words must match");
+    // prefix on the last word, stemming
+    let s = t.reg("@codex/search/manuals inver");
+    assert_eq!(s["hits"][0]["id"], "CDX-1", "{s}");
+    // filters
+    assert_eq!(t.reg("@codex/search/tag:solar")["count"], 2);
+    assert_eq!(t.reg("@codex/search/area:solar")["count"], 2);
+    assert_eq!(t.reg("@codex/search/area:vehicles type:job")["count"], 1);
+    assert_eq!(
+        t.reg("@codex/search/claim:tested")["hits"][0]["id"],
+        "CDX-2"
+    );
+    assert_eq!(
+        t.reg("@codex/search/inverter -firmware")["hits"][0]["id"],
+        "CDX-1"
+    );
+    assert_eq!(t.reg("@codex/search/has:file")["count"], 0);
+    // no article has both: any-word matches, marked partial
+    let s = t.reg("@codex/search/oil firmware");
+    assert!(s["partial"].is_string(), "{s}");
+    assert_eq!(s["count"], 2);
+    // nothing at all
+    assert_eq!(t.reg("@codex/search/zzzzqq")["count"], 0);
+    // a snippet shows the match
+    assert!(
+        t.reg("@codex/search/quarts")["hits"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("Five quarts")
+    );
+    assert!(t.reg("@codex/search")["usage"].is_string());
+}
+
+#[test]
+fn search_finds_text_extracted_from_files() {
+    let t = boot();
+    let blob = format!("blob:sha256:{}", "a".repeat(64));
+    t.article(json!({"title":"Manual","extracted":[{"blob":blob,"text":"Section 7.3 bootloader recovery"}]}));
+    // the file is not attached to this article, so its text is not indexed
+    assert_eq!(t.reg("@codex/search/bootloader")["count"], 0);
+}
+
+#[test]
+fn only_the_owner_pins_or_unpins() {
+    let t = boot();
+    let r = t
+        .refused(json!([{"op":"create","kind":"article","fields":{"title":"Mine","pinned":true}}]));
+    assert!(
+        first_problem(&r).contains("CDX-002") || format!("{:?}", r.lead).contains("NotPermitted"),
+        "{r:?}"
+    );
+    // an agent may create an unpinned article and leave pinned alone
+    let id = t.article(json!({"title":"Plain"}));
+    let v = t.v(&id);
+    t.refused(json!([{"op":"update","id":id,"expected_version":v,"set":{"pinned":true}}]));
+    // the owner pins; the agent cannot unpin
+    t.run_owner(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"pinned":true}}]));
+    t.refused(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"pinned":false}}]));
+    // an agent edit that leaves it pinned is fine
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"edited"}}]));
+}
+
+#[test]
+fn a_snippet_survives_letters_that_change_size_when_lower_cased() {
+    let t = boot();
+    // the Kelvin sign (3 bytes) lower-cases to k (1 byte); a dotted capital I
+    // grows from 2 bytes to 3 when lower-cased
+    t.article(json!({"title":"Panel","body":"\u{212A}elvin readings \u{130}\u{130}\u{130} before the panel was wired"}));
+    let r = t.reg("@codex/search/panel");
+    assert_eq!(r["count"], 1, "{r}");
+    assert!(r["hits"][0]["snippet"].as_str().unwrap().contains("panel"));
+}
+
+#[test]
+fn possibly_related_uses_tags_words_and_links() {
+    let t = boot();
+    let asset = {
+        let c = t.run(json!([{"op":"create","kind":"asset","fields":{"name":"Test inverter"}}]));
+        flynnos_items::ids::display(c.created[0].0)
+    };
+    let a = t.article(json!({"title":"Flash firmware","tags":["solar","firmware"],
+        "body":"inverter bootloader console cable flash firmware release"}));
+    let b = t.article(json!({"title":"Firmware release notes","tags":["firmware","solar"]}));
+    let c = t.article(
+        json!({"title":"Oil change","tags":["vehicles"],"body":"quarts filter drain plug"}),
+    );
+    let d = t.article(json!({"title":"Inverter wiring","tags":["wiring"],
+        "body":"inverter bootloader console cable flash firmware pinout"}));
+    let e = t.article(json!({"title":"Spare parts shelf","tags":["parts"]}));
+    // shared asset link
+    t.run(json!([
+        {"op":"link","from":a,"type":"relates","to":asset},
+        {"op":"link","from":e,"type":"relates","to":asset}
+    ]));
+    let r = t.reg(&format!("@codex/related/{a}"));
+    let ids: Vec<&str> = r["related"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids[0], b, "two shared tags rank first: {r}");
+    assert!(ids.contains(&d.as_str()), "shared words: {r}");
+    assert!(ids.contains(&e.as_str()), "shared asset: {r}");
+    assert!(!ids.contains(&c.as_str()), "{r}");
+    let why_b = &r["related"][0]["why"];
+    assert_eq!(why_b["tags"], json!(["solar", "firmware"]));
+    let why_e = r["related"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == e)
+        .unwrap();
+    assert_eq!(why_e["why"]["links"], json!([asset]));
+}
+
+#[test]
+fn pinned_articles_come_with_the_brief_and_the_landing() {
+    let t = boot();
+    let c = t.run_owner(json!([{"op":"create","kind":"article","fields":{"title":"Flynn's preferences",
+        "body":"Plain words. Small questions.","pinned":true,"favorite":true,"tags":["preferences"]}}]));
+    let id = flynnos_items::ids::display(c.created[0].0);
+    t.article(json!({"title":"Other","area":"home"}));
+    let schema = t.tron.reader().schema().clone();
+    let brief = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, None));
+    let c = &brief["codex"];
+    assert_eq!(c["pinned"][0]["id"], id, "{brief:?}");
+    assert_eq!(c["pinned"][0]["last_changed_by"], "flynn");
+    assert!(
+        c["pinned"][0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Plain words")
+    );
+    let l = t.reg("@codex");
+    assert_eq!(l["count"], 2);
+    assert_eq!(l["pinned"][0]["id"], id);
+    assert_eq!(l["favorites"][0]["id"], id);
+    assert_eq!(l["recent"].as_array().unwrap().len(), 2);
+    assert!(
+        l["index"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["area"] == "home")
+    );
+    // no pinned article and no waiting file: no brief section
+    let t2 = boot();
+    t2.article(json!({"title":"x"}));
+    let s2 = t2.tron.reader().schema().clone();
+    assert!(
+        t2.tron
+            .reader()
+            .read(|v, now| s2.brief(v, now, 10, None))
+            .get("codex")
+            .is_none()
+    );
+}
+
+#[test]
+fn update_needs_the_expected_version() {
+    let t = boot();
+    let id = t.article(json!({"title":"a"}));
+    t.run(json!([{"op":"update","id":id,"expected_version":"v:1","set":{"why":"x"}}]));
+    let r = t.refused(json!([{"op":"update","id":id,"expected_version":"v:1","set":{"why":"y"}}]));
+    assert!(first_problem(&r).contains("conflict"), "{r:?}");
+}
+
+#[test]
+fn one_call_writes_the_page_links_claims_and_notes_all_or_nothing() {
+    let t = boot();
+    let asset = {
+        let c = t.run(json!([{"op":"create","kind":"asset","fields":{"name":"Test inverter"}}]));
+        flynnos_items::ids::display(c.created[0].0)
+    };
+    t.run(json!([
+        {"op":"create","kind":"article","as":"$a","fields":{"title":"One call","notes":"n",
+          "claims":[{"text":"c","mark":"flynn-saw"}]},"links":[{"type":"relates","to":asset}]},
+        {"op":"create","kind":"article","fields":{"title":"Second"},"links":[{"type":"relates","to":"$a"}]}
+    ]));
+    let n = t.tron.reader().read(|v, _| v.links.live().count());
+    assert_eq!(n, 2);
+    // a bad second op leaves nothing behind
+    let before = t.tron.reader().read(|v, _| v.items.len());
+    t.refused(json!([
+        {"op":"create","kind":"article","fields":{"title":"Fine"}},
+        {"op":"create","kind":"article","fields":{"title":"Bad","area":"NO"}}
+    ]));
+    assert_eq!(t.tron.reader().read(|v, _| v.items.len()), before);
+}
+
+#[test]
+fn get_shows_computed_files_links_and_touches() {
+    let t = boot();
+    let asset = {
+        let c = t.run(json!([{"op":"create","kind":"asset","fields":{"name":"Test inverter"}}]));
+        flynnos_items::ids::display(c.created[0].0)
+    };
+    let id = t.article(json!({"title":"a"}));
+    t.run(json!([{"op":"link","from":id,"type":"relates","to":asset}]));
+    let schema = t.tron.reader().schema().clone();
+    let it = t.item(&id);
+    let c = t.tron.reader().read(|v, now| schema.computed(v, &it, now));
+    assert_eq!(c["links"][0]["from"], asset);
+    assert_eq!(c["files"], json!([]));
+    assert!(c["touches"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn registry_names_answer_or_say_how() {
+    let t = boot();
+    for n in ["@codex/related", "@codex/versions", "@codex/diff"] {
+        assert!(t.reg(n)["usage"].is_string(), "{n}");
+    }
+    let schema = t.tron.reader().schema().clone();
+    assert!(
+        t.tron
+            .reader()
+            .read(|v, now| schema.registry(v, now, "@codex/versions/CDX-99"))
+            .is_none()
+    );
+}

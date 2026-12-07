@@ -33,6 +33,7 @@ flynnos-tron = { path = "../flynnos-tron" }
 flynnos-tickets = { path = "../flynnos-tickets" }
 # The assets plugin (assets, places, meters, readings), registered by default.
 flynnos-assets = { path = "../flynnos-assets" }
+flynnos-codex = { path = "../flynnos-codex" }
 flynnos-projects = { path = "../flynnos-projects" }
 disc = { path = "../disc" }
 disc-store-file = { path = "../disc-store-file" }

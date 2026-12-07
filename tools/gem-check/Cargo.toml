@@ -11,6 +11,7 @@ license.workspace = true
 flynnos-items = { path = "../../crates/flynnos-items" }
 flynnos-tickets = { path = "../../crates/flynnos-tickets" }
 flynnos-assets = { path = "../../crates/flynnos-assets" }
+flynnos-codex = { path = "../../crates/flynnos-codex" }
 flynnos-projects = { path = "../../crates/flynnos-projects" }
 flynnos-mcp = { path = "../../crates/flynnos-mcp" }
 flynnosd = { path = "../../crates/flynnosd" }

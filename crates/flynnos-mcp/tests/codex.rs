@@ -1,0 +1,250 @@
+//! The Codex over MCP: files as attachments (new versions, pruning past the
+//! last 5 of a large file), search and brief through `get` and `brief`.
+
+use disc_store_file::MemStore;
+use flynnos_items::model::Actor;
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::blobs::Uploads;
+use flynnos_mcp::{Config, Core, Ident};
+use flynnos_platform::HomeZone;
+use flynnos_tron::{Plugins, Tron, TronConfig};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+struct T {
+    core: Core<MemStore>,
+    dir: PathBuf,
+}
+
+impl Drop for T {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn plugins() -> Plugins {
+    let mut b = Plugins::builder();
+    b.add(flynnos_codex::plugin()).unwrap();
+    b.add(flynnos_tickets::blobs_plugin()).unwrap();
+    b.build()
+}
+
+fn boot(tag: &str) -> T {
+    let dir = std::env::temp_dir().join(format!("fmatt-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("root")).unwrap();
+    std::fs::create_dir_all(dir.join("outside")).unwrap();
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let tron = Tron::boot(
+        MemStore::new(),
+        plugins(),
+        TronConfig::default(),
+        clock.clone(),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let core = Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: HomeZone::default(),
+        },
+    )
+    .with_uploads(
+        Uploads::new(
+            dir.join("blobs"),
+            &[dir.join("root")],
+            None,
+            flynnos_mcp::blobs::DEFAULT_QUOTA,
+        )
+        .unwrap(),
+    );
+    T { core, dir }
+}
+
+fn who() -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: "a".into(),
+            session: "a-s".into(),
+        }),
+        scopes: None,
+    }
+}
+
+impl T {
+    fn call(&self, name: &str, args: Value) -> (Value, bool, rmcp::model::CallToolResult) {
+        self.call_as(name, args, &who())
+    }
+    fn call_as(
+        &self,
+        name: &str,
+        args: Value,
+        w: &Ident,
+    ) -> (Value, bool, rmcp::model::CallToolResult) {
+        let r = self.core.call(name, args.as_object().cloned(), w);
+        let sc = r.structured_content.clone().unwrap_or(Value::Null);
+        (sc, r.is_error.unwrap_or(false), r)
+    }
+    fn ok(&self, name: &str, args: Value) -> Value {
+        let (sc, err, _) = self.call(name, args);
+        assert!(!err, "{name} failed: {sc}");
+        sc
+    }
+    fn apply(&self, ops: Value, key: &str) -> Value {
+        let p = self.ok("plan", json!({"ops": ops}));
+        self.ok(
+            "apply",
+            json!({"plan_id": p["plan_id"], "idempotency_key": key}),
+        )
+    }
+}
+
+/// `n` megabytes of one repeated byte, as an upload.
+fn upload_big(t: &T, byte: u8, key: &str, name: &str) -> String {
+    let data = vec![byte; 1 << 20];
+    let b64 = b64(&data);
+    let r = t.ok(
+        "upload",
+        json!({"files": [{"base64": b64, "filename": name}], "idempotency_key": key}),
+    );
+    r["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned()
+}
+
+fn b64(d: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut o = String::with_capacity(d.len() / 3 * 4 + 4);
+    for c in d.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                o.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                o.push('=');
+            }
+        }
+    }
+    o
+}
+
+fn get(t: &T, id: &str, view: &str) -> Value {
+    let r = t.ok("get", json!({"ids": [id], "view": view}));
+    r["items"][0].clone()
+}
+
+#[test]
+fn an_article_and_its_files_in_one_atomic_apply() {
+    let t = boot("one");
+    let blob = upload_big(&t, 1, "key-up-000001", "manual.pdf");
+    let r = t.apply(
+        json!([
+            {"op":"create","kind":"article","as":"$a","fields":{"title":"EG4 manual","tags":["manual"],
+              "claims":[{"text":"hold 5 s","mark":"source-says","source":"p. 42"}]}},
+            {"op":"attach","id":"$a","blob":blob,"filename":"manual.pdf","caption":"rev 2.1"}
+        ]),
+        "key-apply-000001",
+    );
+    assert!(r.to_string().contains("CDX-1"), "{r}");
+    let it = get(&t, "CDX-1", "full");
+    assert_eq!(it["computed"]["files"][0]["filename"], "manual.pdf", "{it}");
+    assert_eq!(it["computed"]["files"][0]["current"]["caption"], "rev 2.1");
+    assert_eq!(it["computed"]["files"][0]["versions"], 1);
+    // the file is not waiting any more, and search finds it by name
+    let l = get(&t, "@codex", "full");
+    assert_eq!(l["fields"]["needs"]["waiting_count"], 0, "{l}");
+    let s = get(&t, "@codex/search/manual.pdf has:file", "full");
+    assert_eq!(s["fields"]["hits"][0]["id"], "CDX-1", "{s}");
+}
+
+#[test]
+fn an_uploaded_file_waits_until_it_has_an_article() {
+    let t = boot("wait");
+    upload_big(&t, 2, "key-up-000002", "loose.bin");
+    let l = get(&t, "@codex", "full");
+    assert_eq!(l["fields"]["needs"]["waiting_count"], 1, "{l}");
+    let b = t.ok("brief", json!({}));
+    assert_eq!(b["codex"]["waiting_files"], 1, "{b}");
+}
+
+#[test]
+fn the_same_name_again_is_a_new_version_and_prune_keeps_the_last_five_of_a_large_file() {
+    let t = boot("prune");
+    t.apply(
+        json!([{"op":"create","kind":"article","fields":{"title":"Firmware"}}]),
+        "key-apply-000010",
+    );
+    for i in 0..7u8 {
+        let blob = upload_big(&t, 10 + i, &format!("key-up-0001{i:02}"), "fw.bin");
+        t.apply(
+            json!([{"op":"attach","id":"CDX-1","blob":blob,"filename":"fw.bin"}]),
+            &format!("key-apply-0001{i:02}"),
+        );
+    }
+    let f = get(&t, "CDX-1", "full")["computed"]["files"][0].clone();
+    assert_eq!(f["versions"], 7, "{f}");
+    assert_eq!(f["prunable"].as_array().unwrap().len(), 2, "{f}");
+    // the current one is the newest upload
+    let newest = f["current"]["link"].as_str().unwrap().to_owned();
+    t.apply(
+        json!([{"op":"prune_files","id":"CDX-1"}]),
+        "key-apply-000200",
+    );
+    let f = get(&t, "CDX-1", "full")["computed"]["files"][0].clone();
+    assert_eq!(f["versions"], 5, "{f}");
+    assert!(f.get("prunable").is_none());
+    assert_eq!(f["current"]["link"], newest.as_str());
+    // nothing left to prune
+    let (sc, err, _) = t.call("plan", json!({"ops":[{"op":"prune_files","id":"CDX-1"}]}));
+    assert!(err, "{sc}");
+}
+
+#[test]
+fn an_agent_cannot_pin_so_the_brief_has_no_pinned_section() {
+    let t = boot("brief");
+    let (sc, err, _) = t.call(
+        "plan",
+        json!({"ops": [{"op":"create","kind":"article","fields":{"title":"Flynn's preferences",
+            "body":"Plain words.","pinned":true}}]}),
+    );
+    assert!(err && sc.to_string().contains("CDX-002"), "{sc}");
+    let b = t.ok("brief", json!({}));
+    assert!(b.get("codex").is_none(), "{b}");
+}
+
+#[test]
+fn a_failing_attach_leaves_no_article_and_extracts_follow_their_file() {
+    let t = boot("atomic");
+    let ghost = format!("blob:sha256:{}", "e".repeat(64));
+    let count = |t: &T| get(t, "@codex", "full")["fields"]["count"].clone();
+    let before = count(&t);
+    let p = t.call(
+        "plan",
+        json!({"ops": [
+            {"op":"create","kind":"article","as":"$a","fields":{"title":"Never saved"}},
+            {"op":"attach","id":"$a","blob":ghost,"filename":"x.bin"}]}),
+    );
+    if !p.1 {
+        let (sc, err, _) = t.call(
+            "apply",
+            json!({"plan_id": p.0["plan_id"], "idempotency_key": "key-apply-000301"}),
+        );
+        assert!(err, "{sc}");
+    }
+    assert_eq!(count(&t), before);
+    // an extract is searchable while its file is attached
+    let blob = upload_big(&t, 3, "key-up-000303", "m.pdf");
+    t.apply(
+        json!([
+            {"op":"create","kind":"article","as":"$a","fields":{"title":"Manual",
+              "extracted":[{"blob":blob,"text":"bootloader recovery"}]}},
+            {"op":"attach","id":"$a","blob":blob,"filename":"m.pdf"}]),
+        "key-apply-000302",
+    );
+    let s = get(&t, "@codex/search/bootloader", "full");
+    assert_eq!(s["fields"]["count"], 1, "{s}");
+}

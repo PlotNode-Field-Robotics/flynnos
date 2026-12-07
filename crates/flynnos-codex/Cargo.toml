@@ -1,0 +1,23 @@
+[package]
+name = "flynnos-codex"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The Codex v1 (CDX-n): FlynnOS's knowledge store. One article kind, claims with applicability, files as attachments, every text version kept (diff and rollback), search, tags, possibly related, pinned articles. Writes only through TRON."
+license.workspace = true
+
+[dependencies]
+flynnos-items = { path = "../flynnos-items" }
+flynnos-links = { path = "../flynnos-links" }
+# The plugin registers through the kernel (Plugin, OpSpec) and its rules are
+# CLU rules (re-exported by flynnos-tron).
+flynnos-tron = { path = "../flynnos-tron" }
+# the similar-tag test the Sea uses, so both warn the same way
+flynnos-tickets = { path = "../flynnos-tickets" }
+serde_json = "1"
+
+[dev-dependencies]
+disc = { path = "../disc" }
+disc-store-file = { path = "../disc-store-file" }
+flynnos-assets = { path = "../flynnos-assets" }
