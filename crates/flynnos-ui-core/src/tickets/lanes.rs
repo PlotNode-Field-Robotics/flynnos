@@ -179,11 +179,9 @@ impl State {
             }
             let want = delta > 0;
             if self.detail_open == want {
-                return LensOutcome::Message(if want {
-                    "already showing the ticket (h goes back to the list)".into()
-                } else {
-                    "already on the list (l shows the ticket)".into()
-                });
+                // Wide layout: the ticket is always beside the list, so
+                // there is nothing to step to (listed in keysweep-noops).
+                return LensOutcome::None;
             }
             self.detail_open = want;
             if want {
@@ -569,10 +567,25 @@ impl State {
         open(OV_CHOOSE)
     }
 
-    pub(super) fn choose_move(&mut self, delta: i32) {
+    pub(super) fn choose_move(&mut self, delta: i32) -> LensOutcome {
         if let Modal::Choose(c) = &mut self.modal {
-            let n = c.items.len().max(1) as i64;
+            if c.items.len() < 2 {
+                return LensOutcome::Message("only one choice".into());
+            }
+            let n = c.items.len() as i64;
             c.sel = ((c.sel as i64 + i64::from(delta)).rem_euclid(n)) as usize;
+        }
+        LensOutcome::None
+    }
+
+    /// What an empty cursor says: this lane (others have tickets) or the list.
+    pub(super) fn empty_note(&self) -> &'static str {
+        if self.mode == ViewMode::Lanes
+            && (0..Lane::ALL.len()).any(|l| !self.lane_rows(l).is_empty())
+        {
+            "this lane is empty"
+        } else {
+            "no tickets listed"
         }
     }
 

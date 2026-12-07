@@ -354,7 +354,7 @@ impl Lens for TicketsLens {
                 | "tickets.mark.all"
         ) && s.current_id().is_none()
         {
-            return LensOutcome::Message("no tickets listed".into());
+            return LensOutcome::Message(s.empty_note().into());
         }
         match action.as_str() {
             "tickets.down" => s.move_sel(1),
@@ -381,8 +381,8 @@ impl Lens for TicketsLens {
             "tickets.move.prev" => return s.move_step(-1),
             "tickets.move.next" => return s.move_step(1),
             "tickets.window" => s.cycle_window(),
-            "tickets.choose.next" => s.choose_move(1),
-            "tickets.choose.prev" => s.choose_move(-1),
+            "tickets.choose.next" => return s.choose_move(1),
+            "tickets.choose.prev" => return s.choose_move(-1),
             "tickets.choose.go" => return s.choose_go(),
             "tickets.reason.send" => return s.reason_send(),
             "tickets.capture" => return s.open_capture(),
@@ -448,16 +448,16 @@ impl Lens for TicketsLens {
                 }
             }
             "tickets.fields.go" => return s.fields_go(),
-            "tickets.edit.next" => s.edit_move(1),
-            "tickets.edit.prev" => s.edit_move(-1),
+            "tickets.edit.next" => return s.edit_move(1),
+            "tickets.edit.prev" => return s.edit_move(-1),
             "tickets.edit.save" => return s.edit_save(),
-            "tickets.edit.toggle" => s.edit_toggle(),
-            "tickets.edit.add" => s.edit_add(),
-            "tickets.edit.delete" => s.edit_delete(),
+            "tickets.edit.toggle" => return s.edit_toggle(),
+            "tickets.edit.add" => return s.edit_add(),
+            "tickets.edit.delete" => return s.edit_delete(),
             "tickets.edit.clear" => return s.edit_clear(),
             "tickets.preview.apply" => return s.preview_apply(),
-            "tickets.new.next" => s.new_move(1),
-            "tickets.new.prev" => s.new_move(-1),
+            "tickets.new.next" => return s.new_move(1),
+            "tickets.new.prev" => return s.new_move(-1),
             "tickets.new.go" => return s.new_go(),
             "tickets.pick.next" => s.pick_move(1),
             "tickets.pick.prev" => s.pick_move(-1),

@@ -480,3 +480,33 @@ fn lanes_in_a_narrow_pane_never_panic() {
         }
     }
 }
+
+#[test]
+fn modal_fit_reports_cut_rows_and_a_too_short_area() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "e");
+    let vm = m.view();
+    let Some(flynnos_ui_core::view::OverlayVm::Lens {
+        body: Some(flynnos_ui_core::Body::Modal(d)),
+        ..
+    }) = &vm.overlay
+    else {
+        panic!("no dialog")
+    };
+    assert_eq!(flynnos_ui_tui::modal_fit(d, 150, 40).truncated_rows, 0);
+    assert!(flynnos_ui_tui::modal_fit(d, 30, 40).truncated_rows > 0);
+    assert!(flynnos_ui_tui::modal_fit(d, 150, 3).too_short);
+    // drawing in a tiny area writes nothing outside it
+    let mut buf = ratatui_core::buffer::Buffer::empty(ratatui_core::layout::Rect::new(0, 0, 40, 6));
+    flynnos_ui_tui::render_modal(
+        d,
+        ratatui_core::layout::Rect::new(0, 0, 40, 3),
+        &Theme::field_kit(),
+        &mut buf,
+    );
+    for y in 3..6 {
+        for x in 0..40 {
+            assert_eq!(buf.cell((x, y)).unwrap().symbol(), " ");
+        }
+    }
+}

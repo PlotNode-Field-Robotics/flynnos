@@ -772,6 +772,33 @@ fn wrap_spans(spans: &[Span], w: usize) -> Vec<Vec<Span>> {
         .collect()
 }
 
+/// What `render_modal` could not show in full in an area of `width` x
+/// `height`: rows cut with an ellipsis, and whether the frame, prompt, note
+/// and footer alone (without any row) are taller than the area.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModalFit {
+    pub truncated_rows: usize,
+    pub too_short: bool,
+}
+
+/// How `m` fits in an area of `width` x `height` (same sizing as the drawing).
+pub fn modal_fit(m: &ModalVm, cols: u16, height: u16) -> ModalFit {
+    let w = cols.saturating_sub(4).clamp(20, 76).min(cols);
+    let iw = usize::from(w.saturating_sub(4));
+    let prompt: usize = m.prompt.iter().map(|l| wrap_spans(l, iw).len()).sum();
+    let note = m.note.as_ref().map_or(0, |n| wrap(&n.text, iw).len());
+    let foot = wrap(&m.footer, iw).len();
+    let fixed = prompt + usize::from(m.input.is_some()) * 2 + note + foot + 2;
+    ModalFit {
+        truncated_rows: m
+            .lines
+            .iter()
+            .filter(|l| l.iter().map(|s| width(&s.text)).sum::<usize>() > iw.saturating_sub(2))
+            .count(),
+        too_short: fixed > usize::from(height),
+    }
+}
+
 /// A dialog, sized to `area` (a narrow pane gets a narrow dialog): prompt,
 /// note and footer wrap, rows are cut with `…`, and a long list scrolls with
 /// the selection. Nothing is drawn outside `area`.
@@ -794,11 +821,15 @@ pub fn render_modal(m: &ModalVm, area: Rect, theme: &Theme, buf: &mut Buffer) {
     fill(buf, r, theme, Role::Pane);
     let inner = popup(r, &m.title, theme, buf);
     let mut y = inner.y;
+    let bottom = inner.bottom();
     for l in &prompt {
+        if y >= bottom {
+            break;
+        }
         put(buf, inner.x, y, inner.right(), l, theme, Role::Pane);
         y += 1;
     }
-    if let Some((label, text)) = &m.input {
+    if let Some((label, text)) = m.input.as_ref().filter(|_| y < bottom) {
         let spans = [
             Span::new(format!("{label} › "), Role::Accent),
             Span::new(text.clone(), Role::Text),
@@ -814,6 +845,9 @@ pub fn render_modal(m: &ModalVm, area: Rect, theme: &Theme, buf: &mut Buffer) {
         sel.saturating_sub(shown - 1)
     };
     for (i, l) in m.lines.iter().enumerate().skip(offset).take(shown) {
+        if y >= bottom {
+            break;
+        }
         let is_sel = m.selected == Some(i);
         let mut spans = vec![Span::new(if is_sel { "▌ " } else { "  " }, Role::Accent)];
         spans.extend(clip_spans(l, iw.saturating_sub(2)));
@@ -827,6 +861,9 @@ pub fn render_modal(m: &ModalVm, area: Rect, theme: &Theme, buf: &mut Buffer) {
     }
     if let Some(n) = &m.note {
         for l in &note_lines {
+            if y >= bottom {
+                break;
+            }
             put(
                 buf,
                 inner.x,
@@ -844,6 +881,9 @@ pub fn render_modal(m: &ModalVm, area: Rect, theme: &Theme, buf: &mut Buffer) {
         .saturating_sub(foot_lines.len() as u16)
         .max(y);
     for (k, l) in foot_lines.iter().enumerate() {
+        if foot_y + k as u16 >= bottom {
+            break;
+        }
         put(
             buf,
             inner.x,

@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod tickets;
-pub use tickets::{render_modal, render_tickets};
+pub use tickets::{ModalFit, modal_fit, render_modal, render_tickets};
 
 use flynnos_ui_core::view::{Line, OverlayVm, StatusVm, TopBarVm};
 use flynnos_ui_core::{

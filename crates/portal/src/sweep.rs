@@ -527,6 +527,32 @@ fn frame_findings(model: &Model, vm: &ViewModel, theme: &Theme) -> BTreeSet<Find
                     ),
                 ));
             }
+            let shown_h = if anchor.width < flynnos_ui_tui::NARROW_DIALOG_PANE || anchor.height < 8
+            {
+                vm.rows
+            } else {
+                anchor.height
+            };
+            let fit = flynnos_ui_tui::modal_fit(m, shown_in, shown_h);
+            if fit.too_short {
+                out.push_finding(f(
+                    "render-clipped",
+                    format!(
+                        "dialog “{}”: its frame, prompt and footer need more than the {shown_h} rows it has",
+                        squash_digits(&m.title)
+                    ),
+                ));
+            }
+            if fit.truncated_rows > 0 {
+                out.push_finding(f(
+                    "row-truncated",
+                    format!(
+                        "dialog “{}”: {} row(s) are cut with an ellipsis ({shown_in} cells wide)",
+                        squash_digits(&m.title),
+                        fit.truncated_rows
+                    ),
+                ));
+            }
             let _ = modal_text(m);
         }
         Some(OverlayVm::Palette { entries, query, .. })
@@ -1939,6 +1965,7 @@ impl Sweep<'_> {
             "render-garbage",
             "render-overflow",
             "render-clipped",
+            "row-truncated",
             "terminal-keys",
             "no-op",
             "gem-missing",

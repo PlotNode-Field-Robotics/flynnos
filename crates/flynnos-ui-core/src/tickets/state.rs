@@ -1214,50 +1214,74 @@ impl State {
         }
     }
 
-    pub(super) fn edit_move(&mut self, delta: i32) {
-        if let Some(e) = self.edit_mut() {
-            match &mut e.editor {
-                Editor::Choose { items, sel } => *sel = step(*sel, items.len(), delta),
-                Editor::Check {
-                    items,
-                    sel,
-                    adding: None,
-                } => *sel = step(*sel, items.len(), delta),
-                _ => {}
+    pub(super) fn edit_move(&mut self, delta: i32) -> LensOutcome {
+        let Some(e) = self.edit_mut() else {
+            return LensOutcome::None;
+        };
+        let (sel, n) = match &mut e.editor {
+            Editor::Choose { items, sel } => (sel, items.len()),
+            Editor::Check {
+                items,
+                sel,
+                adding: None,
+            } => (sel, items.len()),
+            _ => return msg("this field is typed in, there is no list to move in"),
+        };
+        if n < 2 {
+            return msg("only one choice");
+        }
+        *sel = step(*sel, n, delta);
+        LensOutcome::None
+    }
+
+    pub(super) fn edit_toggle(&mut self) -> LensOutcome {
+        match self.edit_mut().map(|e| &mut e.editor) {
+            Some(Editor::Check {
+                items,
+                sel,
+                adding: None,
+            }) => match items.get_mut(*sel) {
+                Some(i) => {
+                    i.done = !i.done;
+                    LensOutcome::None
+                }
+                None => msg("no row to tick"),
+            },
+            Some(_) => msg("this field is not a checklist"),
+            None => LensOutcome::None,
+        }
+    }
+
+    pub(super) fn edit_add(&mut self) -> LensOutcome {
+        match self.edit_mut().map(|e| &mut e.editor) {
+            Some(Editor::Check { adding, .. }) => {
+                if adding.is_none() {
+                    *adding = Some(String::new());
+                }
+                LensOutcome::None
             }
+            Some(_) => msg("this field is not a checklist"),
+            None => LensOutcome::None,
         }
     }
 
-    pub(super) fn edit_toggle(&mut self) {
-        if let Some(Editor::Check {
-            items,
-            sel,
-            adding: None,
-        }) = self.edit_mut().map(|e| &mut e.editor)
-            && let Some(i) = items.get_mut(*sel)
-        {
-            i.done = !i.done;
-        }
-    }
-
-    pub(super) fn edit_add(&mut self) {
-        if let Some(Editor::Check { adding, .. }) = self.edit_mut().map(|e| &mut e.editor)
-            && adding.is_none()
-        {
-            *adding = Some(String::new());
-        }
-    }
-
-    pub(super) fn edit_delete(&mut self) {
-        if let Some(Editor::Check {
-            items,
-            sel,
-            adding: None,
-        }) = self.edit_mut().map(|e| &mut e.editor)
-            && *sel < items.len()
-        {
-            items.remove(*sel);
-            *sel = (*sel).min(items.len().saturating_sub(1));
+    pub(super) fn edit_delete(&mut self) -> LensOutcome {
+        match self.edit_mut().map(|e| &mut e.editor) {
+            Some(Editor::Check {
+                items,
+                sel,
+                adding: None,
+            }) => {
+                if *sel < items.len() {
+                    items.remove(*sel);
+                    *sel = (*sel).min(items.len().saturating_sub(1));
+                    LensOutcome::None
+                } else {
+                    msg("no row to delete")
+                }
+            }
+            Some(_) => msg("this field is not a checklist"),
+            None => LensOutcome::None,
         }
     }
 
@@ -1714,12 +1738,15 @@ impl State {
         open(OV_NEW)
     }
 
-    pub(super) fn new_move(&mut self, delta: i32) {
-        if let Modal::New(n) = &mut self.modal
-            && let NewStep::Kind { sel } = &mut n.step
-        {
-            *sel = step(*sel, KINDS.len(), delta);
+    pub(super) fn new_move(&mut self, delta: i32) -> LensOutcome {
+        if let Modal::New(n) = &mut self.modal {
+            if let NewStep::Kind { sel } = &mut n.step {
+                *sel = step(*sel, KINDS.len(), delta);
+            } else {
+                return msg("the kind is chosen; type the fields");
+            }
         }
+        LensOutcome::None
     }
 
     pub(super) fn new_wants_text(&self) -> bool {
