@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Update flynnosd and flynnos-mcp on ARCADE from the rolling `arcade-latest` release.
+# Update flynnosd, flynnos-mcp, the preview worker and service (flynnos-preview,
+# flynnos-previewd) and the pinned libpdfium on ARCADE from the rolling
+# `arcade-latest` release.
 #
 # Run as the normal user (flynn); it uses sudo only to install and restart.
 # Needs: curl, sha256sum, tar, sudo, systemd, and gh (see "Trust").
@@ -12,7 +14,8 @@
 #      top directory), runs the new flynnosd (and checks the machine is aarch64)
 #      before touching BIN_DIR, and refuses a downgrade unless FORCE=1
 #   4. copies the working binaries to <name>.prev, installs the new ones atomically
-#      (temp name in BIN_DIR, then mv)
+#      (temp name in BIN_DIR, then mv); libpdfium goes to LIB_DIR/libpdfium.so,
+#      0644 root:root, only if its sha256 is the pinned one (F-041)
 #   5. restarts flynnosd and checks systemctl is-active, `flynnosd status`, the
 #      version the daemon reports, and that the running process is the new file;
 #      on any failure puts the .prev binaries back, restarts, and exits 1
@@ -30,7 +33,7 @@
 #
 # Environment (all optional):
 #   REPO=PlotNode-Field-Robotics/flynnos   TAG=arcade-latest
-#   BIN_DIR=/usr/local/bin   SERVICE=flynnosd
+#   BIN_DIR=/usr/local/bin   SERVICE=flynnosd   LIB_DIR=/usr/local/lib/flynnos
 #   STATE_DIR=/usr/local/share/flynnos      (remembers the installed build time)
 #   REQUIRE_ATTESTATION=1   FORCE=0 (allow a downgrade or a reinstall)
 #   STATUS_TRIES=10   (one try per 2 seconds; the daemon needs a moment to come up)
@@ -39,12 +42,17 @@ set -euo pipefail
 REPO=${REPO:-PlotNode-Field-Robotics/flynnos}
 TAG=${TAG:-arcade-latest}
 BIN_DIR=${BIN_DIR:-/usr/local/bin}
+LIB_DIR=${LIB_DIR:-/usr/local/lib/flynnos}
 SERVICE=${SERVICE:-flynnosd}
 STATE_DIR=${STATE_DIR:-/usr/local/share/flynnos}
 REQUIRE_ATTESTATION=${REQUIRE_ATTESTATION:-1}
 FORCE=${FORCE:-0}
 STATUS_TRIES=${STATUS_TRIES:-10}
-BINS="flynnosd flynnos-mcp"
+BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd"
+# The one libpdfium build ARCADE runs: bblanchon/pdfium-binaries chromium/8193
+# (linux-arm64) lib/libpdfium.so. Same pin as arcade-build.yml and
+# flynnos-platform (PDFIUM_SHA256, which `flynnosd install` checks).
+PDFIUM_SO_SHA256=4ced453aed02683e722630a75d1d71d8cf41da509b6bfbf4c328526132016e74
 BASE="https://github.com/$REPO/releases/download/$TAG"
 SIGNER_WORKFLOW="$REPO/.github/workflows/arcade-build.yml"
 
@@ -60,6 +68,7 @@ work=$(mktemp -d)
 cleanup() {
   rm -rf "$work"
   for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new" 2> /dev/null || true; done
+  sudo rm -f "$LIB_DIR/.libpdfium.so.new" 2> /dev/null || true
 }
 trap cleanup EXIT
 cleanup_leftovers() { for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new"; done; }
@@ -108,10 +117,14 @@ mkdir "$work/x"
 tar -xzf "$work/$tarball" -C "$work/x" --no-same-owner
 src="$work/x/$topdir"
 [ -d "$src" ] && [ ! -L "$src" ] || die "unexpected tarball layout"
-for b in $BINS VERSION; do
+for b in $BINS VERSION libpdfium.so PDFIUM.sha256; do
   [ -f "$src/$b" ] && [ ! -L "$src/$b" ] || die "$b is missing or not a regular file in the tarball"
 done
-chmod 0755 "$src/flynnosd" "$src/flynnos-mcp"
+for b in $BINS; do chmod 0755 "$src/$b"; done
+# libpdfium: the pinned build only, whatever the tarball's own file says
+[ "$(sha256sum "$src/libpdfium.so" | cut -d' ' -f1)" = "$PDFIUM_SO_SHA256" ] \
+  || die "libpdfium.so in the tarball is not the pinned build"
+(cd "$src" && sha256sum -c PDFIUM.sha256 > /dev/null) || die "PDFIUM.sha256 does not match libpdfium.so"
 
 # Run the new binary before touching BIN_DIR.
 new_out=$("$src/flynnosd" version) || die "the new flynnosd does not run on this machine"
@@ -150,18 +163,30 @@ wait_for() { # $1 = a command that succeeds when the service is right
 }
 plain_ok() { sudo systemctl is-active --quiet "$SERVICE" && "$BIN_DIR/flynnosd" status > /dev/null 2>&1; }
 
-# Keep .prev only from an install that works right now (both files together).
+# Keep .prev only from an install that works right now (flynnosd and
+# flynnos-mcp together; the preview binaries too when they are there).
+CORE="flynnosd flynnos-mcp"
 have_current=1
-for b in $BINS; do [ -f "$BIN_DIR/$b" ] || have_current=0; done
+for b in $CORE; do [ -f "$BIN_DIR/$b" ] || have_current=0; done
 if [ "$have_current" = 1 ] && plain_ok; then
-  for b in $BINS; do sudo cp -p "$BIN_DIR/$b" "$BIN_DIR/.$b.new"; done
-  for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b.prev"; done
+  for b in $BINS; do [ ! -f "$BIN_DIR/$b" ] || sudo cp -p "$BIN_DIR/$b" "$BIN_DIR/.$b.new"; done
+  for b in $BINS; do [ ! -f "$BIN_DIR/.$b.new" ] || sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b.prev"; done
 elif [ "$have_current" = 1 ]; then
   err "note: the current install is not healthy, so $BIN_DIR/*.prev is left as it was"
 fi
 
 for b in $BINS; do sudo install -m 0755 "$src/$b" "$BIN_DIR/.$b.new"; done
 for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
+sudo install -d -m 0755 -o root -g root "$LIB_DIR"
+sudo install -m 0644 -o root -g root "$src/libpdfium.so" "$LIB_DIR/.libpdfium.so.new"
+sudo mv -f "$LIB_DIR/.libpdfium.so.new" "$LIB_DIR/libpdfium.so"
+# the preview service (socket-activated) picks up the new worker and library
+# on its next start; restart it now if it is running
+if systemctl cat flynnos-preview.service > /dev/null 2>&1; then
+  sudo systemctl try-restart flynnos-preview.service || err "note: flynnos-preview.service did not restart"
+else
+  err "note: the preview units are not installed yet; run: sudo $BIN_DIR/flynnosd install"
+fi
 
 say "Restarting $SERVICE"
 if sudo systemctl restart "$SERVICE" && wait_for check_up; then
@@ -171,8 +196,8 @@ else
   rollback_ok=0
   if [ -f "$BIN_DIR/flynnosd.prev" ] && [ -f "$BIN_DIR/flynnos-mcp.prev" ]; then
     err "Rolling back to the previous binaries"
-    for b in $BINS; do sudo cp -p "$BIN_DIR/$b.prev" "$BIN_DIR/.$b.new"; done
-    for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
+    for b in $BINS; do [ ! -f "$BIN_DIR/$b.prev" ] || sudo cp -p "$BIN_DIR/$b.prev" "$BIN_DIR/.$b.new"; done
+    for b in $BINS; do [ ! -f "$BIN_DIR/.$b.new" ] || sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
     if sudo systemctl restart "$SERVICE" && wait_for plain_ok; then rollback_ok=1; fi
     if [ "$rollback_ok" = 1 ]; then err "Rolled back; the previous version is running"
     else err "Rollback also failed; check: sudo journalctl -u $SERVICE"; fi
@@ -185,3 +210,4 @@ fi
 sudo mkdir -p "$STATE_DIR"
 printf '%s %s\n' "$new_sha" "$new_epoch" | sudo tee "$STATE_DIR/arcade-build" > /dev/null
 say "Running now: $("$BIN_DIR/flynnosd" version) (build $new_sha). flynnos-mcp sessions already open keep the old binary until restarted."
+say "Previews: after a first install of the preview units (sudo $BIN_DIR/flynnosd install), check them with scripts/arcade-preview-smoke.sh --unit"

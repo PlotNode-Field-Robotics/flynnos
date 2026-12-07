@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! flynnos-previewd [--socket PATH] [--worker PATH] [--pdfium LIB]
+//! flynnos-previewd --ask SOCKET FILE MEDIA     (a client: one preview, printed)
 //! ```
 //!
 //! Under systemd it takes its socket from socket activation; otherwise it
@@ -19,7 +20,33 @@ fn die(code: i32, m: &str) -> ! {
     std::process::exit(code)
 }
 
+/// `--ask SOCKET FILE MEDIA`: ask a running service for one preview, the
+/// way flynnosd does, and print the checked answer (the smoke test on
+/// ARCADE). Exit 0 for a final answer, 1 for a failure.
+fn ask(mut a: impl Iterator<Item = String>) -> ! {
+    let (Some(sock), Some(file), Some(media)) = (a.next(), a.next(), a.next()) else {
+        die(2, "--ask SOCKET FILE MEDIA")
+    };
+    let f = std::fs::File::open(&file).unwrap_or_else(|e| die(2, &format!("{file}: {e}")));
+    let o = flynnos_preview::client::PreviewClient::new(sock).preview(&f, &media);
+    let mut v = o.summary(false);
+    if let flynnos_preview::Outcome::Done { result, jail } = &o {
+        v["jail"] = jail.clone();
+        if result["kind"] == "probe" {
+            v["probe"] = result.clone();
+        }
+    }
+    println!("{v}");
+    std::process::exit(if o.kind() == "failed" { 1 } else { 0 })
+}
+
 fn main() {
+    {
+        let mut a = std::env::args().skip(1);
+        if a.next().as_deref() == Some("--ask") {
+            ask(a);
+        }
+    }
     if !cfg!(target_os = "linux") {
         die(3, "previews are made on Linux only for now");
     }

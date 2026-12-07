@@ -1,7 +1,9 @@
 # ARCADE binaries, built on GitHub's free arm64 runners instead of on the Pi.
 #
-# - Push to main (or run it by hand on main): builds `flynnosd` and `flynnos-mcp`
-#   for aarch64-unknown-linux-gnu, attests them, and publishes them to the rolling
+# - Push to main (or run it by hand on main): builds `flynnosd`, `flynnos-mcp`,
+#   the preview worker `flynnos-preview` and the preview service
+#   `flynnos-previewd` for aarch64-unknown-linux-gnu, adds the pinned libpdfium
+#   (F-041, sha256-checked, ELF-checked), attests them, and publishes them to the rolling
 #   prerelease `arcade-latest` (assets replaced) plus the per-commit file name
 #   `flynnos-aarch64-linux-<shortsha>.tar.gz`.
 # - Pull requests, and manual runs on any other branch: build and check only; the
@@ -26,6 +28,7 @@ on:
     paths:
       - ".github/workflows/arcade-build.yml"
       - "scripts/arcade-update.sh"
+      - "scripts/arcade-preview-smoke.sh"
   workflow_dispatch:
 
 permissions:
@@ -38,6 +41,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # The one libpdfium build ARCADE runs (F-041): bblanchon/pdfium-binaries
+  # chromium/8193, linux-arm64. The archive and the library are both pinned;
+  # the library hash is also in flynnos-platform (PDFIUM_SHA256, checked by
+  # `flynnosd install`) and scripts/arcade-update.sh.
+  PDFIUM_URL: https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8193/pdfium-linux-arm64.tgz
+  PDFIUM_TGZ_SHA256: b1277515589da87eff56325f56cbd2cf1c7e5a0cf9ab5ef82af46f3690d36792
+  PDFIUM_SO_SHA256: 4ced453aed02683e722630a75d1d71d8cf41da509b6bfbf4c328526132016e74
 
 jobs:
   build:
@@ -72,14 +82,15 @@ jobs:
               echo "$sum  /tmp/rustup-init" | sha256sum -c -
               chmod +x /tmp/rustup-init
               /tmp/rustup-init -y --profile minimal --default-toolchain none >/dev/null
-              cargo build --release --locked -p flynnosd -p flynnos-mcp --bin flynnosd --bin flynnos-mcp \
+              cargo build --release --locked -p flynnosd -p flynnos-mcp -p flynnos-preview \
+                --bin flynnosd --bin flynnos-mcp --bin flynnos-preview --bin flynnos-previewd \
                 --target aarch64-unknown-linux-gnu
             '
 
       - name: Check the binaries
         run: |
           out=target/aarch64-unknown-linux-gnu/release
-          for b in flynnosd flynnos-mcp; do
+          for b in flynnosd flynnos-mcp flynnos-preview flynnos-previewd; do
             file "$out/$b"
             # The glibc floor must stay at Debian 12's 2.36 (trixie has 2.41).
             newest=$(objdump -T "$out/$b" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
@@ -87,6 +98,31 @@ jobs:
             [ "$(printf '%s\nGLIBC_2.36\n' "$newest" | sort -V | tail -1)" = GLIBC_2.36 ]
           done
           "$out/flynnosd" version
+
+      - name: Fetch and check the pinned libpdfium
+        run: |
+          mkdir -p pdfium
+          curl --proto "=https" --tlsv1.2 -fsSL --retry 3 -o pdfium/pdfium.tgz "$PDFIUM_URL"
+          echo "$PDFIUM_TGZ_SHA256  pdfium/pdfium.tgz" | sha256sum -c -
+          tar -xzf pdfium/pdfium.tgz -C pdfium lib/libpdfium.so LICENSE licenses
+          so=pdfium/lib/libpdfium.so
+          echo "$PDFIUM_SO_SHA256  $so" | sha256sum -c -
+          file "$so" | grep -q 'ELF 64-bit LSB shared object, ARM aarch64'
+          # no text relocations, and a stack that is not executable
+          if readelf -dW "$so" | grep -q TEXTREL; then echo "libpdfium has TEXTREL" >&2; exit 1; fi
+          stack=$(readelf -lW "$so" | awk '$1 == "GNU_STACK" {print $NF}')
+          echo "GNU_STACK flags: $stack"
+          [ "$stack" = RW ] || { echo "libpdfium's stack is not RW only" >&2; exit 1; }
+
+      - name: The preview worker binds the shipped libpdfium and makes a PDF preview
+        run: |
+          out=target/aarch64-unknown-linux-gnu/release
+          sock="$RUNNER_TEMP/preview.sock"
+          "$out/flynnos-previewd" --socket "$sock" --worker "$out/flynnos-preview" \
+            --pdfium "$PWD/pdfium/lib/libpdfium.so" &
+          for _ in $(seq 1 50); do [ -S "$sock" ] && break; sleep 0.1; done
+          bash scripts/arcade-preview-smoke.sh --socket "$sock" --client "$out/flynnos-previewd"
+          kill %1
 
       - name: No test switch in the shipped binary
         run: |
@@ -103,8 +139,13 @@ jobs:
         run: |
           out=target/aarch64-unknown-linux-gnu/release
           name="flynnos-aarch64-linux-$SHORT"
-          mkdir -p dist "stage/$name"
-          cp "$out/flynnosd" "$out/flynnos-mcp" "stage/$name/"
+          mkdir -p dist "stage/$name/pdfium-licenses"
+          cp "$out/flynnosd" "$out/flynnos-mcp" "$out/flynnos-preview" "$out/flynnos-previewd" "stage/$name/"
+          # libpdfium (BSD-3/Apache-2.0) with its licence texts, 0644
+          install -m 0644 pdfium/lib/libpdfium.so "stage/$name/libpdfium.so"
+          cp pdfium/LICENSE "stage/$name/pdfium-licenses/LICENSE"
+          cp pdfium/licenses/* "stage/$name/pdfium-licenses/"
+          echo "$PDFIUM_SO_SHA256  libpdfium.so" > "stage/$name/PDFIUM.sha256"
           # "<shortsha> <commit time>": the updater refuses to go back in time.
           echo "$SHORT $(git log -1 --format=%ct)" > "stage/$name/VERSION"
           tar -C stage -czf "dist/$name.tar.gz" "$name"
@@ -128,16 +169,28 @@ jobs:
           name: arcade-tarball
           path: dist
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: src
+          sparse-checkout: scripts/arcade-preview-smoke.sh
+          sparse-checkout-cone-mode: false
+
       - name: Run the binaries in trixie
         # Tag, not digest: this container only runs the test, it never ends up in
         # the published files.
         run: |
-          mkdir -p x && tar -xzf dist/*.tar.gz -C x
-          docker run --rm -v "$PWD/x:/x:ro" debian:trixie-slim bash -euxc '
+          mkdir -p x smoke && tar -xzf dist/*.tar.gz -C x
+          cp src/scripts/arcade-preview-smoke.sh smoke/
+          docker run --rm -v "$PWD/x:/x:ro" -v "$PWD/smoke/arcade-preview-smoke.sh:/smoke.sh:ro" debian:trixie-slim bash -euxc '
             ldd --version | head -1
             d=$(echo /x/flynnos-aarch64-linux-*)
             "$d/flynnosd" version
             "$d/flynnos-mcp" --help | head -3
+            # the preview service and worker, with the shipped libpdfium
+            "$d/flynnos-previewd" --socket /tmp/p.sock --worker "$d/flynnos-preview" --pdfium "$d/libpdfium.so" &
+            for _ in $(seq 1 50); do [ -S /tmp/p.sock ] && break; sleep 0.1; done
+            bash /smoke.sh --socket /tmp/p.sock --client "$d/flynnos-previewd"
           '
 
   publish:
