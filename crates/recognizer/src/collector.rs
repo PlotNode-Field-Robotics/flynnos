@@ -19,7 +19,7 @@ pub const HISTORY: usize = 60;
 /// What the System panel shows that this collector does not gather yet
 /// (other components own them or they come later). Listed in the output so a
 /// reader knows they are missing on purpose.
-pub const NOT_COLLECTED: [&str; 1] = ["plugins"];
+pub const NOT_COLLECTED: [&str; 0] = [];
 
 pub struct Collector {
     source: Box<dyn Source>,
