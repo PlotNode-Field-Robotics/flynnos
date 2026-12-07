@@ -701,21 +701,14 @@ fn op_json(op: &Op) -> Res<Value> {
             set("expected_version", json!(vtok(*version)));
             set("answer", json!(answer));
         }
-        Op::SaveView {
-            name,
-            query,
-            shared,
-            ..
-        } => {
-            set("op", json!("save_view"));
-            set("name", json!(name));
-            set("query", query_json(query)?);
-            set("shared", json!(shared));
-        }
-        Op::DeleteView { id, version, .. } => {
-            set("op", json!("delete_view"));
-            set("id", json!(id));
-            set("expected_version", json!(vtok(*version)));
+        // ARCADE has no saved-view ops yet (spec 8.1 lists them, the service
+        // does not): refuse here, in words, rather than send an op it can only
+        // call an invalid argument.
+        Op::SaveView { .. } | Op::DeleteView { .. } => {
+            return Err(BackendError::new(
+                "unsupported",
+                "saved views are not on this server yet; the built-in views still work",
+            ));
         }
         Op::Undo { receipt } => {
             set("op", json!("undo"));

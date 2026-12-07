@@ -9,6 +9,6 @@ spec_hash: b455a67d52db7c1d
 
 Marks the current ticket as seen, clearing its unseen change dot.
 
-Example: Press `.` on a ticket showing `● 2`.
+Example: Press `.` on a ticket showing a dot with a count.
 
 Why: The dot tells you what changed since you looked; seen resets it.
