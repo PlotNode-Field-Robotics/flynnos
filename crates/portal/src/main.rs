@@ -19,6 +19,7 @@
 mod glyphs;
 mod gpu;
 mod keys;
+#[cfg(feature = "sweep")]
 mod sweep;
 
 use std::sync::Arc;
@@ -117,7 +118,7 @@ fn load_live_config(args: &[String]) -> LiveConfig {
             }
         }
     });
-    let path = explicit.or_else(portal_live::config::default_path);
+    let path = explicit.or_else(portal_live::config::portal_path);
     let Some(path) = path else {
         return LiveConfig::default();
     };
@@ -739,7 +740,13 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--sweep") {
+        #[cfg(feature = "sweep")]
         std::process::exit(sweep::run(&args));
+        #[cfg(not(feature = "sweep"))]
+        {
+            eprintln!("portal: --sweep is a CI test tool, not part of this build");
+            std::process::exit(2);
+        }
     }
     if args.iter().any(|a| a == "--screenshot" || a == "--tour") {
         if let Err(e) = screenshot(&args) {

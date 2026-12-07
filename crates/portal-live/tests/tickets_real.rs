@@ -9,6 +9,8 @@
 use flynnos_ui_core::tickets::{
     ClaimRef, Cmp, Op, PickKind, Query, StateFilter, Term, TicketsBackend, data::Value as Val,
 };
+mod common;
+
 use flynnos_ui_core::{Body, Event, KeyPress, KeySeq, Model, PanelId, ScreenVm};
 use portal_live::client::McpClient;
 use portal_live::config::CommandSpec;
@@ -19,18 +21,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 fn server() -> PathBuf {
-    let exe = std::env::current_exe().expect("test exe");
-    let bin = exe
-        .parent()
-        .and_then(|d| d.parent())
-        .expect("target dir")
-        .join(format!("flynnos-mcp{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        bin.exists(),
-        "{} is missing: run `cargo build -p flynnos-mcp` (cargo test --workspace builds it)",
-        bin.display()
-    );
-    bin
+    common::workspace_bin("flynnos-mcp")
 }
 
 /// A temporary ledger file, removed with it.
