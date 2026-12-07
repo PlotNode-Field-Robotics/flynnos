@@ -667,7 +667,7 @@ impl Viewer {
         if !self.text_mode
             && let Err(e) = self.ensure_texts(src)
         {
-            return self.say(format!("no text: {e}"), Role::Danger);
+            return self.say(format!("no text: {e}"), Role::Warn);
         }
         self.text_mode = !self.text_mode;
         self.scroll = 0;
@@ -684,7 +684,7 @@ impl Viewer {
             return LensOutcome::None;
         }
         if let Err(e) = self.ensure_texts(src) {
-            return self.say(format!("cannot search: {e}"), Role::Danger);
+            return self.say(format!("cannot search: {e}"), Role::Warn);
         }
         let md = matches!(
             self.doc.as_ref().map(|d| d.format),
