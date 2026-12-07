@@ -41,12 +41,12 @@
 34-bulk-edit: e
 35-bulk-closed: esc ctrl-x
 36-main-again: esc
-# The GEM viewer, last so it never renumbers the steps above. `s` focuses the
+# The GEM viewer, last so it never renumbers the steps above. `space c s` focuses the
 # System panel and `K` opens its GEM page; the pages load from ARCADE in the
 # background, so the first frame waits and the second shows the loaded list.
 # Then read, search offline, label the links with `f`, follow one, go back,
 # star the page and show only the favourites.
-37-gem-open: s K wait=3500
+37-gem-open: space c s K wait=3500
 38-gem-list: wait=1500
 39-gem-read: l
 40-gem-search-typed: / "gem"

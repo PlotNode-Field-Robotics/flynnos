@@ -119,9 +119,13 @@ impl GemBackend for McpGem {
             text.push('\n');
         }
         // write beside it and rename, so a crash never leaves half a file
-        let tmp = path.with_extension("tmp");
+        // (a name of this process's own, so two PORTALs never share it)
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
     }
 }
 
