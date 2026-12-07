@@ -19,6 +19,7 @@
 
 pub mod claude;
 pub mod client;
+pub mod codex_backend;
 pub mod config;
 pub mod fake_tickets;
 pub mod fixtures;
@@ -46,5 +47,6 @@ pub fn registry_lenses() -> Vec<Box<dyn flynnos_ui_core::Lens>> {
         std::sync::Arc::new(Shared::new(Link::Connecting)),
         Box::new(gem_backend::McpGem::new(None, None)),
         Box::new(flynnos_ui_core::roadmap::FakeRoadmap::sample()),
+        Box::new(flynnos_ui_core::codex::FakeCodex::empty()),
     )
 }

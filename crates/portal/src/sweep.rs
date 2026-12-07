@@ -54,6 +54,7 @@ use flynnos_ui_core::tickets::vm::ModalVm;
 use flynnos_ui_core::view::{Body, MainVm, OverlayVm, ScreenVm, TerminalVm, ViewModel};
 use flynnos_ui_core::{Effect, Event, KeyPress, KeySeq, Mode, Model, PanelId, Role, Theme};
 use portal_live::Live;
+use portal_live::codex_backend::CodexFactory;
 use portal_live::tickets_backend::{TicketsFactory, tap};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
@@ -871,6 +872,7 @@ struct Sweep<'a> {
     opts: Opts,
     live: &'a Live,
     factory: TicketsFactory,
+    codex: CodexFactory,
     theme: Theme,
     glyphs: Glyphs,
     cols: u16,
@@ -904,8 +906,8 @@ impl<'a> Sweep<'a> {
     fn fresh(&mut self) {
         let mut m = Model::new();
         for l in self.live.lenses() {
-            if l.id() == "tickets" {
-                continue; // the summary panel gives way to the full view
+            if l.id() == "tickets" || l.id() == "codex" {
+                continue; // the summary panel gives way to the full view; the Codex shares one link
             }
             if let Err(e) = m.install(l) {
                 eprintln!("sweep: cannot install a lens: {e}");
@@ -913,6 +915,9 @@ impl<'a> Sweep<'a> {
         }
         if let Err(e) = m.install(self.factory.lens()) {
             eprintln!("sweep: cannot install the tickets view: {e}");
+        }
+        if let Err(e) = m.install(self.codex.lens()) {
+            eprintln!("sweep: cannot install the Codex view: {e}");
         }
         crate::boot_checks(&mut m, &self.theme, &self.glyphs, "sweep");
         m.update(Event::Gridd(flynnos_ui_core::GriddStatus::Running {
@@ -2395,6 +2400,12 @@ fn run_inner(args: &[String]) -> Result<i32, String> {
     let theme = Theme::field_kit();
     let mut glyphs = Glyphs::new(28.0);
     let factory = TicketsFactory::new(arcade.spawn.clone());
+    // start states the walk cannot reach on an empty ledger: an article with
+    // claims, a link, two versions and a related article (the Codex pop-ups)
+    let codex = CodexFactory::new(arcade.spawn.clone());
+    if let Err(e) = codex.seed() {
+        eprintln!("sweep: could not seed the Codex ({e}); its article pop-ups are not swept");
+    }
     let size = [
         (opts.size.0 as f32 * opts.scale).round().max(1.0) as u32,
         (opts.size.1 as f32 * opts.scale).round().max(1.0) as u32,
@@ -2404,6 +2415,7 @@ fn run_inner(args: &[String]) -> Result<i32, String> {
         opts,
         live: &live,
         factory,
+        codex,
         theme,
         glyphs: Glyphs::new(28.0),
         cols: 120,

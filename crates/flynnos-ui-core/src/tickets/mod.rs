@@ -16,7 +16,7 @@ mod capture;
 pub mod data;
 pub mod fake;
 mod lanes;
-mod lens;
+pub(crate) mod lens;
 pub mod sanitise;
 mod seen;
 mod state;

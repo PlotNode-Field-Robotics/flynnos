@@ -32,7 +32,7 @@ pub const OV_VIEWER: &str = "tickets.viewer";
 /// The viewer's actions: (short name, title, keys). Registered as
 /// `tickets.viewer.<name>` in the viewer's overlay; the shared viewer
 /// interprets them by its mode (reading or editing).
-const VIEWER_KEYS: &[(&str, &str, &[&str])] = &[
+pub(crate) const VIEWER_KEYS: &[(&str, &str, &[&str])] = &[
     (
         "close",
         "Close the viewer (leave insert mode, the editor, the search)",
