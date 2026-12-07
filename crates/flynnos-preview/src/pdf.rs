@@ -1,0 +1,108 @@
+//! PDF previews with pdfium (F-024): page count, the first page rendered as
+//! a PNG thumbnail, and the text of the first pages (capped). pdfium is
+//! loaded and initialised before the jail closes; the document is opened
+//! from memory afterwards, so the jailed worker never opens a path. JS and
+//! forms are never run (pdfium-render does not enable them).
+
+use crate::b64;
+use pdfium_render::prelude::*;
+use serde_json::{Value, json};
+use std::fs::File;
+use std::io::Read;
+
+/// The largest PDF previewed (it is read into memory).
+pub const MAX_PDF_BYTES: u64 = 128 * 1024 * 1024;
+/// Longest side of the first-page thumbnail, in pixels.
+pub const THUMB_MAX: i32 = 256;
+/// Pages whose text is extracted, and the text cap in bytes.
+pub const TEXT_PAGES: i32 = 20;
+pub const TEXT_MAX: usize = 64 * 1024;
+
+/// pdfium, bound and initialised.
+pub struct Bound(Pdfium);
+
+/// Load libpdfium from `path` and initialise it. Call before the jail.
+pub fn bind(path: &str) -> Result<Bound, String> {
+    let b = Pdfium::bind_to_library(path).map_err(|e| format!("cannot load pdfium: {e}"))?;
+    Ok(Bound(Pdfium::new(b)))
+}
+
+fn refused(m: impl Into<String>) -> Value {
+    json!({"kind": "pdf_refused", "reason": m.into()})
+}
+
+pub fn preview(b: &Bound, blob: File) -> Value {
+    let mut bytes = Vec::new();
+    if let Err(e) = blob.take(MAX_PDF_BYTES + 1).read_to_end(&mut bytes) {
+        return refused(format!("read failed: {e}"));
+    }
+    if bytes.len() as u64 > MAX_PDF_BYTES {
+        return refused(format!("over {MAX_PDF_BYTES} bytes"));
+    }
+    let doc = match b.0.load_pdf_from_byte_slice(&bytes, None) {
+        Ok(d) => d,
+        Err(PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError)) => {
+            return refused("encrypted (password protected)");
+        }
+        Err(e) => return refused(format!("not a readable PDF: {e}")),
+    };
+    let pages = doc.pages();
+    let count = pages.len();
+    let mut out = json!({"kind": "pdf", "pages": count});
+    if count == 0 {
+        return out;
+    }
+    match pages.first() {
+        Ok(p) => {
+            let cfg = PdfRenderConfig::new()
+                .set_maximum_width(THUMB_MAX)
+                .set_maximum_height(THUMB_MAX);
+            match p.render_with_config(&cfg) {
+                Ok(bm) => {
+                    let (w, h) = (bm.width().max(0) as u32, bm.height().max(0) as u32);
+                    match image::RgbaImage::from_raw(w, h, bm.as_rgba_bytes()) {
+                        Some(img) => {
+                            let mut png = Vec::new();
+                            if image::DynamicImage::ImageRgba8(img)
+                                .write_to(
+                                    &mut std::io::Cursor::new(&mut png),
+                                    image::ImageFormat::Png,
+                                )
+                                .is_ok()
+                            {
+                                out["width"] = json!(w);
+                                out["height"] = json!(h);
+                                out["png"] = json!(b64::encode(&png));
+                            }
+                        }
+                        None => out["render_error"] = json!("bitmap size mismatch"),
+                    }
+                }
+                Err(e) => out["render_error"] = json!(e.to_string()),
+            }
+        }
+        Err(e) => out["render_error"] = json!(e.to_string()),
+    }
+    let mut text = String::new();
+    let mut truncated = count > TEXT_PAGES;
+    for i in 0..count.min(TEXT_PAGES) {
+        let Ok(p) = pages.get(i) else { continue };
+        let Ok(t) = p.text() else { continue };
+        if !text.is_empty() {
+            text.push('\u{c}');
+        }
+        text.push_str(&t.all());
+        if text.len() > TEXT_MAX {
+            let mut cut = TEXT_MAX;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+            truncated = true;
+            break;
+        }
+    }
+    out["text"] = json!(text);
+    out["text_truncated"] = json!(truncated);
+    out
+}

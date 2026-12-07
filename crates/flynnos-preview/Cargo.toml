@@ -1,0 +1,38 @@
+[package]
+name = "flynnos-preview"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS preview worker (WP-8b): makes bounded previews of untrusted blobs in a short-lived jailed process (no network, landlock/seccomp on Linux, rlimits, wall-clock timeout), plus the caller side and a cache keyed by blob hash."
+license.workspace = true
+
+[lib]
+name = "flynnos_preview"
+
+[[bin]]
+name = "flynnos-preview"
+path = "src/bin/flynnos-preview.rs"
+
+[dependencies]
+# The decoders themselves (thumbnails, archive listing) and the blob id.
+flynnos-blobs = { path = "../flynnos-blobs" }
+serde_json = "1"
+# PNG encoding of the PDF first-page render (already in the tree through flynnos-blobs).
+image = { version = "0.25", default-features = false, features = ["png"] }
+# PDF (F-024: pdfium, never MuPDF/AGPL). Binds a prebuilt libpdfium at run
+# time (libloading); nothing is compiled from C. 0.9 has no chrono
+# (RUSTSEC-2026-0543); no image feature, we encode the PNG ourselves.
+pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_latest", "thread_safe"] }
+# setrlimit(2) and the syscall numbers for the seccomp filter.
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The worker's file-system and TCP jail (Linux 5.13+; best effort on older kernels).
+landlock = { version = "0.4", default-features = false }
+# The worker's syscall filter: no sockets, no exec, no ptrace.
+seccompiler = { version = "0.5", default-features = false }
+
+[dev-dependencies]
+# The shared archive fixture builders (flynnos-blobs/tests/common) gzip with it.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
