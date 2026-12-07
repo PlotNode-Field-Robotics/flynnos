@@ -1,7 +1,7 @@
 //! The [`Source`] trait the collector reads through, the injectable command
 //! [`Runner`], and the one `statvfs` call.
 
-use crate::model::{CpuTimes, Disk, Memory, NetIf, OsInfo};
+use crate::model::{Backup, CpuTimes, Disk, Memory, NetIf, OsInfo, TopProcs};
 use crate::throttle::Throttle;
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -27,6 +27,18 @@ pub trait Source: Send {
     fn net(&mut self) -> Option<Vec<NetIf>>;
     fn failed_units(&mut self) -> Option<Vec<String>>;
     fn clock_synced(&mut self) -> Option<bool>;
+    /// The busiest processes (names only). Needs two samples for CPU.
+    fn top_processes(&mut self) -> Option<TopProcs> {
+        None
+    }
+    /// How many packages the OS could upgrade.
+    fn updates(&mut self) -> Option<u32> {
+        None
+    }
+    /// The newest Sea backup file (`None`: no backup folder here).
+    fn backup(&mut self) -> Option<Backup> {
+        None
+    }
 }
 
 /// Why a command gave no output.
@@ -44,6 +56,13 @@ pub enum RunError {
 /// shell, no user input.
 pub trait Runner: Send + Sync {
     fn run(&self, program: &str, args: &[&str]) -> Result<String, RunError>;
+
+    /// Like [`Runner::run`] with its own time limit, for the rare slow
+    /// command (the package manager's dry run). Runners without a clock
+    /// ignore the limit.
+    fn run_for(&self, program: &str, args: &[&str], _limit: Duration) -> Result<String, RunError> {
+        self.run(program, args)
+    }
 }
 
 /// Runs nothing; every command is "not found". For sources that must not run
@@ -76,6 +95,16 @@ const MAX_OUTPUT: u64 = 64 * 1024;
 
 impl Runner for StdRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<String, RunError> {
+        self.run_limit(program, args, self.timeout)
+    }
+
+    fn run_for(&self, program: &str, args: &[&str], limit: Duration) -> Result<String, RunError> {
+        self.run_limit(program, args, limit)
+    }
+}
+
+impl StdRunner {
+    fn run_limit(&self, program: &str, args: &[&str], limit: Duration) -> Result<String, RunError> {
         let mut child = match Command::new(program)
             .args(args)
             .stdin(Stdio::null())
@@ -97,7 +126,7 @@ impl Runner for StdRunner {
             let _ = (&mut stdout).take(MAX_OUTPUT).read_to_end(&mut out);
             let _ = tx.send(out);
         });
-        let end = Instant::now() + self.timeout;
+        let end = Instant::now() + limit;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(s)) => break s,
@@ -198,6 +227,21 @@ pub fn disk_usage(path: &str) -> Option<Disk> {
 #[cfg(not(unix))]
 pub fn disk_usage(_path: &str) -> Option<Disk> {
     None
+}
+
+/// The size of a memory page in bytes (4 KiB on most boards, 16 KiB on a
+/// Pi 5's default kernel).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn page_size() -> u64 {
+    // SAFETY: sysconf takes an int and returns a long; no pointers.
+    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if n > 0 { n as u64 } else { 4096 }
+}
+
+#[cfg(not(unix))]
+pub fn page_size() -> u64 {
+    4096
 }
 
 /// The source for this platform: Linux reads /proc and /sys, macOS uses

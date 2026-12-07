@@ -16,10 +16,13 @@ pub enum Metric {
     FailedUnits,
     Clock,
     Os,
+    TopProcs,
+    Updates,
+    Backup,
 }
 
 impl Metric {
-    pub const ALL: [Metric; 10] = [
+    pub const ALL: [Metric; 13] = [
         Metric::Cpu,
         Metric::Memory,
         Metric::Temp,
@@ -30,6 +33,9 @@ impl Metric {
         Metric::FailedUnits,
         Metric::Clock,
         Metric::Os,
+        Metric::TopProcs,
+        Metric::Updates,
+        Metric::Backup,
     ];
 
     pub fn name(self) -> &'static str {
@@ -44,6 +50,9 @@ impl Metric {
             Metric::FailedUnits => "failed_units",
             Metric::Clock => "clock",
             Metric::Os => "os",
+            Metric::TopProcs => "top_processes",
+            Metric::Updates => "updates",
+            Metric::Backup => "backup",
         }
     }
 }
@@ -115,6 +124,36 @@ pub struct NetIf {
     pub up: bool,
 }
 
+/// One process as the System panel shows it. The name is the kernel's short
+/// command name (`comm`), never the command line, so no argument, path or
+/// secret can leave with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcRow {
+    pub name: String,
+    /// Share of one core since the last sample (100 = one full core).
+    pub cpu_pct: f64,
+    pub rss_bytes: u64,
+}
+
+/// The busiest processes now: by CPU and by memory.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TopProcs {
+    pub by_cpu: Vec<ProcRow>,
+    pub by_mem: Vec<ProcRow>,
+    /// Processes seen in this sample.
+    pub total: u32,
+}
+
+/// The newest Sea backup file: its name's date and its modified time. Never
+/// a path and never the file's contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backup {
+    /// `YYYY-MM-DD` from the file name, `None` when the folder has no backup.
+    pub date: Option<String>,
+    /// When the file was written (ms since the epoch).
+    pub modified_ms: Option<u64>,
+}
+
 /// The latest value of every metric (None until first collected, or where the
 /// platform does not provide it), and when each was last collected.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -130,6 +169,10 @@ pub struct Snapshot {
     pub net: Option<Vec<NetIf>>,
     pub failed_units: Option<Vec<String>>,
     pub clock_synced: Option<bool>,
+    pub top: Option<TopProcs>,
+    /// Packages the OS says it could upgrade.
+    pub updates: Option<u32>,
+    pub backup: Option<Backup>,
 }
 
 pub(crate) fn pct(part: u64, whole: u64) -> Option<f64> {
