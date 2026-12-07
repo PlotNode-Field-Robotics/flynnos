@@ -3,6 +3,10 @@
 //!
 //! - a step is **finished** when every ticket or epic (`FT-n`) it `tracks`
 //!   is closed; a step that tracks none is finished by its own `done` flag;
+//! - a step is **dropped** when every ticket it tracks is closed and none of
+//!   them as done (won't do, duplicate, obsolete: F-044); a dropped step
+//!   counts toward neither done nor total, and a stage whose steps are all
+//!   dropped weighs like a stage with no steps;
 //! - a stage's **progress** is the effort of its finished steps over the
 //!   effort of all its steps (a step weighs its `effort`, default 1);
 //! - a stage's **effective** status is its stored status, except that a
@@ -28,6 +32,7 @@ pub const NAMES: &[&str] = &[
     "waiting_on",
     "steps",
     "finished",
+    "dropped",
     "tracks",
 ];
 
@@ -103,16 +108,35 @@ pub fn needed_by(view: &View, stage: u64) -> Vec<&ItemState> {
         .collect()
 }
 
-/// Whether a step is finished (see the module doc).
-pub fn step_finished(view: &View, step: &ItemState) -> bool {
-    let tickets: Vec<&ItemState> = tracked(view, step.id)
+/// Whether a step is dropped (see the module doc).
+pub fn step_dropped(view: &View, step: &ItemState) -> bool {
+    let tickets = tracked_tickets(view, step);
+    !tickets.is_empty()
+        && tickets.iter().all(|t| t.closed.is_some())
+        && !tickets
+            .iter()
+            .any(|t| t.closed.as_ref().is_some_and(closed_as_done))
+}
+
+/// A close with no resolution, or the resolution `done`, finished the work.
+fn closed_as_done(c: &flynnos_items::model::Closed) -> bool {
+    matches!(c.resolution.as_deref(), None | Some("done"))
+}
+
+fn tracked_tickets<'v>(view: &'v View, step: &ItemState) -> Vec<&'v ItemState> {
+    tracked(view, step.id)
         .into_iter()
         .filter(|t| code_of(t.id) == 0)
-        .collect();
+        .collect()
+}
+
+/// Whether a step is finished (see the module doc). A dropped step is not.
+pub fn step_finished(view: &View, step: &ItemState) -> bool {
+    let tickets = tracked_tickets(view, step);
     if tickets.is_empty() {
         step.fields.get("done").and_then(Value::as_bool) == Some(true)
     } else {
-        tickets.iter().all(|t| t.closed.is_some())
+        tickets.iter().all(|t| t.closed.is_some()) && !step_dropped(view, step)
     }
 }
 
@@ -122,7 +146,10 @@ pub fn step_effort(step: &ItemState) -> i64 {
 
 /// `(steps done, steps total, effort done, effort total)` of a stage.
 pub fn tally(view: &View, stage: &ItemState) -> (usize, usize, i64, i64) {
-    let steps = steps_of(view, stage.id);
+    let steps: Vec<&ItemState> = steps_of(view, stage.id)
+        .into_iter()
+        .filter(|s| !step_dropped(view, s))
+        .collect();
     let (mut d, mut ed, mut et) = (0usize, 0i64, 0i64);
     for s in &steps {
         let e = step_effort(s);
@@ -219,6 +246,7 @@ pub fn computed(view: &View, it: &ItemState) -> Map<String, Value> {
         }
         STEP => {
             m.insert("finished".into(), json!(step_finished(view, it)));
+            m.insert("dropped".into(), json!(step_dropped(view, it)));
             m.insert("tracks".into(), ids(&tracked(view, it.id)));
         }
         _ => {}
@@ -276,6 +304,7 @@ pub fn roadmap_of(view: &View, project: &ItemState) -> Value {
                         .collect();
                     json!({"id": display(p.id), "text": text(p, "text"),
                         "effort": step_effort(p), "finished": step_finished(view, p),
+                        "dropped": step_dropped(view, p),
                         "tracks": tracks})
                 })
                 .collect();
