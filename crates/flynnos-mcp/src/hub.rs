@@ -66,6 +66,13 @@ const RESPAWN: Duration = Duration::from_secs(1);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(300);
 /// The hub's exit code when another process already holds the ledger lock.
 pub const EXIT_BUSY: i32 = 3;
+/// The hub's exit code when flynnosd serves (or is taking over) this data
+/// dir: the client waits for flynnosd's socket, up to [`FLYNNOSD_PATIENCE`].
+pub const EXIT_FLYNNOSD: i32 = 4;
+/// How long a client waits for flynnosd (a restart replays the ledger).
+pub const FLYNNOSD_PATIENCE: Duration = Duration::from_secs(120);
+/// How often a client checks again by starting a hub while it waits for flynnosd.
+const FLYNNOSD_RESPAWN: Duration = Duration::from_secs(5);
 
 /// The run directory of a ledger: the full file name with `.mcp` appended.
 pub fn run_dir(ledger: &Path) -> PathBuf {
@@ -597,8 +604,10 @@ pub struct Connected {
 pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
     let sock = socket_path(&opts.ledger);
     path_fits(&sock).map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + opts.patience;
+    let mut deadline = Instant::now() + opts.patience;
     let mut child: Option<Started> = None;
+    // a hub said flynnosd serves this data dir: wait for its socket
+    let mut for_flynnosd = false;
     let mut last_start: Option<Instant> = None;
     // Since when a started hub has found the ledger held with nobody
     // answering. A hub on its way up binds its socket at once, so a lock
@@ -624,6 +633,12 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
                     // start may have begun a new section of the log
                     busy_why = hub_log_tail(&opts.ledger).or(busy_why);
                 }
+                Some(EXIT_FLYNNOSD) => {
+                    if !for_flynnosd {
+                        for_flynnosd = true;
+                        deadline = deadline.max(Instant::now() + FLYNNOSD_PATIENCE);
+                    }
+                }
                 None | Some(0) => {}
                 Some(code) => {
                     let why = hub_log_tail(&opts.ledger).unwrap_or_else(|| format!("exit {code}"));
@@ -637,7 +652,13 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
             Attempt::Lost => busy = None,
             Attempt::Nobody => {
                 // after a busy exit, start again at most once a second
-                let due = busy.is_none() || last_start.is_none_or(|t| t.elapsed() >= RESPAWN);
+                let every = if for_flynnosd {
+                    FLYNNOSD_RESPAWN
+                } else {
+                    RESPAWN
+                };
+                let due = (busy.is_none() && !for_flynnosd)
+                    || last_start.is_none_or(|t| t.elapsed() >= every);
                 if child.is_none() && due && Instant::now() < deadline {
                     child = start_hub(opts)
                         .map_err(|e| format!("cannot start the ledger service: {e}"))?;
@@ -646,6 +667,12 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
             }
         }
         let held = busy.is_some_and(|t| t.elapsed() >= BUSY_PATIENCE);
+        if Instant::now() >= deadline && for_flynnosd {
+            return Err(format!(
+                "flynnosd did not answer on {} (it serves this data dir); check `systemctl status flynnosd`",
+                sock.display()
+            ));
+        }
         if held || Instant::now() >= deadline {
             let base = format!("no ledger service answered on {}", sock.display());
             let said = if busy.is_some() {

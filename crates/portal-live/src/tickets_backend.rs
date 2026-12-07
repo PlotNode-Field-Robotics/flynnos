@@ -288,13 +288,39 @@ fn link_err(e: LinkError) -> BackendError {
 fn refusal(body: &Value) -> BackendError {
     let e = &body["error"];
     let code = e["code"].as_str().unwrap_or("error");
-    let msg = e["message"]
-        .as_str()
-        .or_else(|| e["argument_errors"][0]["message"].as_str())
-        .unwrap_or("refused");
+    // a refused plan's own words: each problem's message (the summary line,
+    // "1 problem(s); no plan was made", says nothing about what is wrong)
+    let problems: Vec<&Value> = e["problems"]
+        .as_array()
+        .map(|a| a.iter().filter(|p| p["message"].is_string()).collect())
+        .unwrap_or_default();
+    let said: Vec<&str> = problems
+        .iter()
+        .take(3)
+        .filter_map(|p| p["message"].as_str())
+        .collect();
+    let joined;
+    let msg = if said.is_empty() {
+        e["message"]
+            .as_str()
+            .or_else(|| e["argument_errors"][0]["message"].as_str())
+            .unwrap_or("refused")
+    } else {
+        joined = if problems.len() > said.len() {
+            format!(
+                "{} (and {} more)",
+                said.join("; "),
+                problems.len() - said.len()
+            )
+        } else {
+            said.join("; ")
+        };
+        &joined
+    };
     let mut be = BackendError::new(code, msg);
     if let Some(f) = e["fix"]
         .as_str()
+        .or_else(|| problems.first().and_then(|p| p["fix"].as_str()))
         .or_else(|| e["legal_next"][0]["why"].as_str())
     {
         be = be.fix(f);
@@ -1621,5 +1647,32 @@ impl flynnos_ui_core::Lens for LiveTicketsLens {
     }
     fn screen_size(&mut self, cols: u16, rows: u16) {
         self.inner.screen_size(cols, rows);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #255: a refused plan shows what is wrong (each problem's message and
+    /// its fix), not "1 problem(s); no plan was made".
+    #[test]
+    fn a_refused_plan_shows_its_problems() {
+        let body = json!({"error": {"code": "illegal_state",
+            "message": "1 problem(s); no plan was made, nothing was written",
+            "problems": [{"path": "/ops/0/id", "code": "illegal_state",
+                "message": "FT-7 is closed", "fix": "reopen it first"}]}});
+        let e = refusal(&body);
+        assert_eq!(e.message, "FT-7 is closed");
+        assert_eq!(e.fix.as_deref(), Some("reopen it first"));
+        let many: Vec<Value> = (1..=5)
+            .map(|i| json!({"message": format!("p{i}")}))
+            .collect();
+        let e =
+            refusal(&json!({"error": {"code": "x", "message": "5 problem(s)", "problems": many}}));
+        assert_eq!(e.message, "p1; p2; p3 (and 2 more)");
+        // no problems: the message as before
+        let e = refusal(&json!({"error": {"code": "x", "message": "plain"}}));
+        assert_eq!(e.message, "plain");
     }
 }
