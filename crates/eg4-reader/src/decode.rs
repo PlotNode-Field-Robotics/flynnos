@@ -102,8 +102,11 @@ pub const WARNING_BITS: [(u32, &str); 19] = [
 ];
 
 /// Combine two registers into one 32-bit flag word. The map gives "100~101"
-/// without saying which half is high; this assumes the first register is the
-/// high word (big-endian, like the rest of Modbus). Unverified on hardware.
+/// without saying which half is high; the first register is the high word
+/// (big-endian, like the rest of Modbus). Verified on hardware (bench test
+/// 2026-12-07, two EG4 3000EHV-48 off-grid units): warnings 108..109 read
+/// 0x0000 0x0001, which is "Mains zero crossing lost" (bit 0 in register 109),
+/// correct for units with no mains.
 pub fn flags32(hi: u16, lo: u16) -> u32 {
     (u32::from(hi) << 16) | u32::from(lo)
 }
@@ -437,6 +440,11 @@ mod tests {
         );
         // Reserved bits are never named.
         assert!(flag_names(1 | (1 << 3), &FAULT_BITS).is_empty());
+        // Bench-verified word order: 108..109 = 0x0000 0x0001 is bit 0.
+        assert_eq!(
+            flag_names(flags32(0x0000, 0x0001), &WARNING_BITS),
+            vec!["Mains zero crossing lost"]
+        );
         let w = flags32(0, (1 << 8) | (1 << 14));
         assert_eq!(
             flag_names(w, &WARNING_BITS),

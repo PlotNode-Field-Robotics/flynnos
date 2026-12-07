@@ -7,7 +7,11 @@
 //! program number and page next to each). Page numbers are the printed page
 //! numbers of manual rev 1.0.5; V2 manual 1.3.6 has the same options. Only
 //! battery overvoltage protection (323) has no LCD program; its bound is
-//! `Bounds::Assumed`, capped at the spec sheet's 63 V overcharge protection.
+//! `Bounds::Assumed`, up to 66.0 V (a real unit reads 66.0 V).
+//!
+//! Bounds apply to writes only. A value read from the inverter always decodes
+//! and displays, even outside the bounds (enums show `unknown (n)`), and an
+//! unknown current value never blocks writing a known one.
 //!
 //! The manual also ties some settings to each other (bulk >= float, "back to
 //! battery" above "back to utility", cut-off below "back to utility"). Those
@@ -100,30 +104,6 @@ const TURN_ON_MODE: &[(u16, &str)] = &[
 const REMOTE_SWITCH: &[(u16, &str)] = &[(0, "Remote shutdown"), (1, "Remote turn-on")];
 /// 320 (0.1 V): manual program 08, p. 20: 110, 115 or 120 V only.
 const OUTPUT_VOLTAGE: &[(u16, &str)] = &[(1100, "110 V"), (1150, "115 V"), (1200, "120 V")];
-/// 332 (0.1 A): manual program 02, p. 19: 10 to 80 A in 10 A steps.
-const MAX_CHARGING_CURRENT: &[(u16, &str)] = &[
-    (100, "10 A"),
-    (200, "20 A"),
-    (300, "30 A"),
-    (400, "40 A"),
-    (500, "50 A"),
-    (600, "60 A"),
-    (700, "70 A"),
-    (800, "80 A"),
-];
-/// 333 (0.1 A): manual program 11, p. 20: 2 A, then 10 to 80 A in 10 A steps.
-const MAX_MAINS_CHARGING_CURRENT: &[(u16, &str)] = &[
-    (20, "2 A"),
-    (100, "10 A"),
-    (200, "20 A"),
-    (300, "30 A"),
-    (400, "40 A"),
-    (500, "50 A"),
-    (600, "60 A"),
-    (700, "70 A"),
-    (800, "80 A"),
-];
-
 const fn volts(min: f64, max: f64, bounds: Bounds) -> Kind {
     Kind::Number {
         min,
@@ -133,6 +113,20 @@ const fn volts(min: f64, max: f64, bounds: Bounds) -> Kind {
         unit: "V",
         device_class: Some("voltage"),
         bounds,
+    }
+}
+/// Charging currents, 0.1 A registers. The LCD programs offer 10 A steps, but a
+/// real unit holds values off that grid (79.0 A was read from a bench unit), so
+/// these are numbers on 0.1 A, never enums.
+const fn amps(min: f64, max: f64) -> Kind {
+    Kind::Number {
+        min,
+        max,
+        step: 0.1,
+        increment: 0.1,
+        unit: "A",
+        device_class: Some("current"),
+        bounds: Bounds::Manual,
     }
 }
 /// Manual programs 35 and 36: 5 to 900 min in 5 min steps (the map says 0 to 900).
@@ -228,9 +222,10 @@ pub static REGISTERS: &[Reg] = &[
         323,
         "battery_ovp",
         "Battery overvoltage protection",
-        // No LCD program; spec sheet: overcharge protection 63 V. Must stay
-        // above the bulk voltage (LINKS).
-        volts(48.0, 63.0, Bounds::Assumed),
+        // No LCD program. Assumed range; 66.0 V was observed on a real unit
+        // (bench test 2026-12-07), so the top is 66.0 V. Must stay above the
+        // bulk voltage (LINKS).
+        volts(48.0, 66.0, Bounds::Assumed),
     ),
     reg(
         324,
@@ -278,13 +273,17 @@ pub static REGISTERS: &[Reg] = &[
         332,
         "max_charging_current",
         "Max charging current",
-        Kind::Enum(MAX_CHARGING_CURRENT),
+        // Program 02, p. 19: 10 to 80 A. Real units hold odd values (79.0 A
+        // read on the bench), so this is a 0.1 A number, not 10 A steps.
+        amps(10.0, 80.0),
     ),
     reg(
         333,
         "max_mains_charging_current",
         "Max mains charging current",
-        Kind::Enum(MAX_MAINS_CHARGING_CURRENT),
+        // Program 11, p. 20: 2 A, then 10 to 80 A. A 0.1 A number from 2.0 to
+        // 80.0 A so off-grid values read from the unit still show.
+        amps(2.0, 80.0),
     ),
     reg(
         334,
@@ -822,7 +821,7 @@ mod tests {
     #[test]
     fn numbers_scale_and_bound() {
         assert_eq!(check_write(ON, 324, "56.4").unwrap().1, 564);
-        assert_eq!(check_write(ON, 332, "600").unwrap().1, 600);
+        assert_eq!(check_write(ON, 332, "60").unwrap().1, 600);
         assert!(check_write(ON, 324, "70").is_err());
         assert!(check_write(ON, 324, "30").is_err());
         assert!(check_write(ON, 324, "56.45").is_err());
@@ -851,15 +850,19 @@ mod tests {
         // Program 29: 40.0 to 54.0 V.
         assert!(check_write(ON, 329, "54.1").is_err());
         assert!(check_write(ON, 329, "40").is_ok());
-        // 323: capped at the spec's 63 V overcharge protection.
-        assert!(check_write(ON, 323, "63.1").is_err());
-        // Program 02: 10..80 A in 10 A steps; program 11 adds 2 A.
-        assert_eq!(check_write(ON, 332, "60 A").unwrap().1, 600);
-        assert!(check_write(ON, 332, "1000").is_err());
-        assert!(check_write(ON, 332, "550").is_err());
-        assert!(check_write(ON, 332, "2 A").is_err());
-        assert_eq!(check_write(ON, 333, "2 A").unwrap().1, 20);
-        assert!(check_write(ON, 333, "90 A").is_err());
+        // 323: assumed 48.0 to 66.0 V (66.0 V seen on a real unit).
+        assert_eq!(check_write(ON, 323, "66").unwrap().1, 660);
+        assert!(check_write(ON, 323, "66.1").is_err());
+        assert!(check_write(ON, 323, "47.9").is_err());
+        // Program 02: 10.0 to 80.0 A in 0.1 A; program 11 adds 2.0 A.
+        assert_eq!(check_write(ON, 332, "60").unwrap().1, 600);
+        assert_eq!(check_write(ON, 332, "79").unwrap().1, 790);
+        assert!(check_write(ON, 332, "80.1").is_err());
+        assert!(check_write(ON, 332, "9.9").is_err());
+        assert!(check_write(ON, 332, "2").is_err());
+        assert_eq!(check_write(ON, 333, "2").unwrap().1, 20);
+        assert_eq!(check_write(ON, 333, "79.5").unwrap().1, 795);
+        assert!(check_write(ON, 333, "90").is_err());
     }
 
     #[test]
@@ -1062,8 +1065,69 @@ mod tests {
     fn display() {
         assert_eq!(by_reg(321).unwrap().display(6000), "60 Hz");
         assert_eq!(by_reg(324).unwrap().display(564), "56.4");
-        assert_eq!(by_reg(332).unwrap().display(600), "60 A");
+        assert_eq!(by_reg(332).unwrap().display(600), "60.0");
         assert_eq!(by_reg(335).unwrap().display(30), "30");
         assert_eq!(by_reg(301).unwrap().display(9), "unknown (9)");
+    }
+
+    #[test]
+    fn real_bench_values_decode_and_display() {
+        // Read from two EG4 3000EHV-48 units on 2026-12-07. A value read from
+        // the inverter always decodes, even outside the write bounds.
+        let max_charge = by_reg(332).unwrap();
+        assert_eq!(max_charge.display(790), "79.0");
+        assert!(!max_charge.display(790).contains("unknown"));
+        let ovp = by_reg(323).unwrap();
+        assert_eq!(ovp.display(660), "66.0");
+        assert!(!ovp.display(660).contains("unknown"));
+        // 333 read "20 A" (raw 200).
+        assert_eq!(by_reg(333).unwrap().display(200), "20.0");
+        // 302 reads 2; the map lists only 0 and 1.
+        assert_eq!(by_reg(302).unwrap().display(2), "unknown (2)");
+        // Out-of-bounds numbers still display (bounds are for writes only).
+        assert_eq!(by_reg(332).unwrap().display(1), "0.1");
+        assert_eq!(by_reg(323).unwrap().display(u16::MAX), "6553.5");
+        // Every register displays every raw value without panicking.
+        for r in REGISTERS {
+            for raw in [0, 1, 2, 790, 660, u16::MAX] {
+                assert!(!r.display(raw).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_current_value_never_blocks_a_known_write() {
+        // 302 reads 2 (not in the map): writing a known value still goes out.
+        let mock = Mock::new(vec![reply(1, 3, &[2]), echo(302, 0), reply(1, 3, &[0])]);
+        let mut c = Client::new(mock, opts());
+        let out = perform_write(&mut c, ON, "inv", 302, "Wide range", "cli", &mut |_| {});
+        assert_eq!(
+            out,
+            Ok(WriteOutcome::Ok {
+                old: Some(2),
+                new: 0
+            })
+        );
+        // 332 holds 79.0 A (off the 10 A grid): writing 60 A is not blocked.
+        let mock = Mock::new(vec![
+            reply(1, 3, &[790]),
+            echo(332, 600),
+            reply(1, 3, &[600]),
+        ]);
+        let mut c = Client::new(mock, opts());
+        let out = perform_write(&mut c, ON, "inv", 332, "60", "cli", &mut |_| {});
+        assert_eq!(
+            out,
+            Ok(WriteOutcome::Ok {
+                old: Some(790),
+                new: 600
+            })
+        );
+        // 323 at 66.0 V is above bulk (56.4 V), so the link rule holds for it.
+        assert!(
+            LINKS
+                .iter()
+                .any(|l| l.reg == 323 && l.other == 324 && l.holds(660, 564))
+        );
     }
 }
