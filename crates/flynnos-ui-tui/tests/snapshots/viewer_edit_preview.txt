@@ -1,0 +1,36 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                              Flynn
+
+ ⌜━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌝
+ ┃ TICKETS                                                                                                            ┃
+ ┃    ┏━ VIEWER · firmware-notes.md · 3/3 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓tch ┃
+ ┃ / f┃ MARKDOWN  text/plain · 47.1 KiB                                                  -- INSERT -- · modified ┃    ┃
+ ┃ [st┃ # Firmware notes                                    │ Firmware notes                                     ┃    ┃
+ ┃    ┃                                                     │                                                    ┃im  ┃
+ ┃   I┃ The controller runs **v1.4** since the update.      │ The controller runs v1.4 since the update.         ┃    ┃
+ ┃ ▌▲ ┃ - note: checked on Friday                           │ • note: checked on Friday                          ┃ p… ┃
+ ┃  ▲ ┃                                                     │                                                    ┃ta… ┃
+ ┃  ◆ ┃ - float voltage: 27.0 V                             │ • float voltage: 27.0 V                            ┃    ┃
+ ┃  · ┃ - absorb: 28.8 V for 2 h                            │ • absorb: 28.8 V for 2 h                           ┃    ┃
+ ┃  · ┃ - equalise: off                                     │ • equalise: off                                    ┃    ┃
+ ┃  · ┃                                                     │                                                    ┃    ┃
+ ┃  · ┃ ## Before updating                                  │ Before updating                                    ┃    ┃
+ ┃  ? ┃                                                     │                                                    ┃    ┃
+ ┃  ? ┃ Save the settings screen as a photo first.          │ Save the settings screen as a photo first.         ┃    ┃
+ ┃  $ ┃                                                     │                                                    ┃    ┃
+ ┃  · ┃                                                     │                                                    ┃    ┃
+ ┃  ✦ ┃                                                     │                                                    ┃    ┃
+ ┃  ■ ┃                                                     │                                                    ┃    ┃
+ ┃  ■ ┃                                                     │                                                    ┃    ┃
+ ┃    ┃                                                     │                                                    ┃    ┃
+ ┃    ┃                                                     │                                                    ┃    ┃
+ ┃    ┃                                                     │                                                    ┃    ┃
+ ┃    ┃                                                     │                                                    ┃    ┃
+ ┃    ┃                                                     │                                                    ┃    ┃
+ ┃    ┃                                                     │                                                    ┃    ┃
+ ┃    ┃                                                     │                                                    ┃    ┃
+ ┃    ┃ type · enter new line · esc normal mode                                                                  ┃ ca ┃
+ ┃ ▲ l┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛    ┃
+ ┃ blocked/waiting ↻ repeats $ purchase ✦ idea  │                                                                     ┃
+ ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
+
+ NORMAL  main › tickets › tickets.viewer   ⌘K command   f hints   ⌘T terminal   m claude live            ? keys    14pt

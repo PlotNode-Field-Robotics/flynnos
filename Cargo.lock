@@ -2502,6 +2502,7 @@ name = "portal-live"
 version = "0.1.0"
 dependencies = [
  "flynnos-ui-core",
+ "image",
  "jiff",
  "lightcycle",
  "serde_json",

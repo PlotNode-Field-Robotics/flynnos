@@ -220,6 +220,11 @@ impl McpClient {
         }
     }
 
+    /// `resources/read`: the result (`contents`).
+    pub fn read_resource(&mut self, uri: &str, timeout: Duration) -> Result<Value, LinkError> {
+        self.request("resources/read", json!({"uri": uri}), timeout)
+    }
+
     /// `tools/call`: the tool's structured result.
     pub fn call(&mut self, tool: &str, args: Value, timeout: Duration) -> Result<Value, LinkError> {
         match self.call_full(tool, args, timeout)? {

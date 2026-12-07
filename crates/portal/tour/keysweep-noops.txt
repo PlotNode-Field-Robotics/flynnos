@@ -20,3 +20,9 @@ tickets.capture | tickets.capture | the capture box is already open; the palette
 tickets.mark.all | marked | every listed ticket is already selected
 tickets.lane.prev | list | in the wide layout the ticket is always beside the list: nothing to step back to
 tickets.lane.next | list | in the wide layout the ticket is always beside the list: nothing to step to
+tickets.viewer.up | viewer | at the top of the page there is nothing above to scroll to
+tickets.viewer.half.up | viewer | at the top of the page there is nothing above to scroll to
+tickets.viewer.top | viewer | already at the top of the page
+tickets.viewer.down | viewer [ | the whole page or picture fits the window: nothing below
+tickets.viewer.half.down | viewer [ | the whole page or picture fits the window: nothing below
+tickets.viewer.bottom | viewer [ | the whole page or picture fits the window: nothing below

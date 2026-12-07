@@ -372,6 +372,10 @@ impl Model {
         // Whatever the event was (a key, a tick that settled a request), no
         // dead lens overlay is left on the stack.
         self.prune_dead_overlays();
+        let (c, r) = (self.cols, self.rows);
+        for l in &mut self.lenses {
+            l.screen_size(c, r);
+        }
         self.sync_viewports();
         effects
     }

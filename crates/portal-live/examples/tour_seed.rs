@@ -10,6 +10,7 @@
 
 use portal_live::client::McpClient;
 use portal_live::config::CommandSpec;
+use portal_live::tickets_backend::b64_encode;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -76,6 +77,33 @@ impl Seeder {
         .expect("the comment is accepted");
     }
 
+    /// Files on FT-1 for the viewer steps: a PDF, a Markdown note and a
+    /// picture (uploaded, then attached through plan/apply).
+    fn attachments(&mut self, agent: &str) {
+        let mut c = McpClient::connect(&self.spec(agent), T).expect("flynnos-mcp starts");
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let files = [
+            ("shed-wiring.pdf", b64_encode(&tiny_pdf())),
+            ("shed-notes.md", b64_encode(NOTES.as_bytes())),
+            ("panel.png", png.to_string()),
+        ];
+        let mut ops = Vec::new();
+        for (name, b64) in files {
+            let key = self.key();
+            let up = c
+                .call(
+                    "upload",
+                    json!({"files": [{"base64": b64, "filename": name}], "idempotency_key": key}),
+                    T,
+                )
+                .expect("the upload is accepted");
+            let blob = up["data"]["blobs"][0]["blob"].clone();
+            ops.push(json!({"op": "attach", "id": "FT-1", "blob": blob, "filename": name}));
+        }
+        drop(c);
+        self.apply(agent, Value::Array(ops));
+    }
+
     /// `agent` takes a one-hour lease on `ids`, so edits by anyone else show
     /// the claim preview. The lease lives in the shared service's memory.
     fn claim(&mut self, agent: &str, ids: &[&str], note: &str) {
@@ -98,6 +126,39 @@ impl Seeder {
         let _ = c.call("history", json!({"id": "FT-405"}), T);
         let _ = c.call("claim", json!({"id": "FT-406"}), T);
     }
+}
+
+/// The Markdown note the tour opens, edits and saves.
+const NOTES: &str = "# Shed wiring\n\nRun 6 AWG from the main panel to the shed.\n\n- breaker: 30 A (see the question)\n- conduit: 1 inch, buried 18 inches\n- ground rod at the shed\n\n## Before pulling wire\n\nCheck the conduit is clear end to end.\n";
+
+/// A one-page PDF with the text "Shed wiring plan", xref offsets exact.
+fn tiny_pdf() -> Vec<u8> {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        "<< /Length 47 >>\nstream\nBT /F1 18 Tf 10 40 Td (Shed wiring plan) Tj ET\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
 }
 
 fn main() {
@@ -142,6 +203,7 @@ fn main() {
         "FT-3",
         "Workaround in place: read the gauge from the inverter instead.",
     );
+    s.attachments("claude");
     // Claude holds FT-6 while it labels the breakers
     s.claim("claude", &["FT-6"], "labelling the breakers");
     s.refusals("codex");

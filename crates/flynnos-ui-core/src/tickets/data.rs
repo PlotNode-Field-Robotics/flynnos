@@ -430,6 +430,8 @@ pub struct Attachment {
     pub blob: String,
     pub filename: String,
     pub mime: String,
+    /// The attachment link (`LK-n`): what a save in the viewer revises.
+    pub lk: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
