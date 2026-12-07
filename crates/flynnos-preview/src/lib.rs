@@ -145,6 +145,7 @@ impl Worker {
     pub fn run(&self, blob: File, media: &str) -> Outcome {
         let mut cmd = Command::new(&self.exe);
         cmd.env_clear()
+            .current_dir("/")
             .arg("--media")
             .arg(media)
             .arg("--mem")

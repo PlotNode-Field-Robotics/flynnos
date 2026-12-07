@@ -96,8 +96,21 @@ fn set(res: libc::c_int, v: u64) -> Result<(), String> {
     }
 }
 
+/// A write past RLIMIT_FSIZE then fails with EFBIG instead of killing the
+/// worker with SIGXFSZ (so a decoder that tries to write gets an error).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn ignore_sigxfsz() {
+    // SAFETY: sets the disposition of one signal to SIG_IGN; no handler code
+    // runs, and the worker is single-threaded at this point.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+    }
+}
+
 #[cfg(unix)]
 fn rlimits(l: &Limits) -> Result<(), String> {
+    ignore_sigxfsz();
     set(libc::RLIMIT_CORE as _, 0)?;
     set(libc::RLIMIT_FSIZE as _, 0)?;
     set(libc::RLIMIT_CPU as _, l.cpu_secs.max(1))?;
