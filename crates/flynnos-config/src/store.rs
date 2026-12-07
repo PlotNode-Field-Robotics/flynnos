@@ -81,26 +81,81 @@ fn io(what: &str, e: std::io::Error) -> String {
     format!("{what}: {e}")
 }
 
+fn random_suffix() -> String {
+    use std::io::Read;
+    let mut b = [0u8; 8];
+    let ok = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_ok();
+    if !ok {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        b = (n ^ (u64::from(std::process::id()) << 32)).to_le_bytes();
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Create `dir` (and parents) private to the owner (0700).
+pub fn private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| io(&format!("cannot create {}", dir.display()), e))
+}
+
 /// Write `bytes` to `path` so a reader sees the old file or the new one,
-/// never half: a temp file beside it, synced, then renamed over it. An
-/// existing file keeps its permissions; a new one is `0644`.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+/// never half: a fresh temp file beside it (`create_new`, random name, never
+/// following a link), synced, then renamed over it.
+///
+/// - A target that is a symlink or not a regular file is refused, so a link
+///   cannot steer a root write to another file.
+/// - An existing file keeps its owner, group and permissions (a root apply
+///   must not turn `root:flynnos 0640` into `root:root`); a new one gets
+///   `new_mode`.
+pub fn write_atomic(path: &Path, bytes: &[u8], new_mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let existing = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!(
+                "{} is a symlink: refusing to write through it (point the target at the real file)",
+                path.display()
+            ));
+        }
+        Ok(m) if !m.is_file() => {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io(&format!("cannot look at {}", path.display()), e)),
+    };
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
     let dir = dir.unwrap_or(Path::new("."));
     fs::create_dir_all(dir).map_err(|e| io(&format!("cannot create {}", dir.display()), e))?;
     let name = path
         .file_name()
         .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
-    let tmp = dir.join(format!(".{name}.flynnos-tmp-{}", std::process::id()));
-    let mode = fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o7777);
+    let tmp = dir.join(format!(".{name}.flynnos-{}", random_suffix()));
     let res = (|| -> std::io::Result<()> {
         let mut f = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)?;
         f.write_all(bytes)?;
+        let mode = match &existing {
+            Some(m) => {
+                let mine = f.metadata()?;
+                if (mine.uid(), mine.gid()) != (m.uid(), m.gid()) {
+                    std::os::unix::fs::fchown(&f, Some(m.uid()), Some(m.gid()))?;
+                }
+                m.permissions().mode() & 0o7777
+            }
+            None => new_mode,
+        };
         f.set_permissions(fs::Permissions::from_mode(mode))?;
         f.sync_all()?;
         fs::rename(&tmp, path)?;
@@ -115,14 +170,29 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     res.map_err(|e| io(&format!("cannot write {}", path.display()), e))
 }
 
-/// Held while a change is being made; released on drop.
-#[derive(Debug)]
-pub struct Lock(PathBuf);
+/// Why the lock was not taken.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LockError {
+    /// Another change holds it.
+    Busy,
+    Other(String),
+}
 
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+impl std::fmt::Display for LockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LockError::Busy => write!(f, "another flynnos change is running; try again"),
+            LockError::Other(e) => write!(f, "{e}"),
+        }
     }
+}
+
+/// Held while a change is being made. It is an `flock` on `apply.lock`: the
+/// system drops it when the process dies, so a crash never leaves a stale
+/// lock behind.
+#[derive(Debug)]
+pub struct Lock {
+    _file: fs::File,
 }
 
 pub struct Store {
@@ -144,19 +214,41 @@ impl Store {
         self.gens().join(format!("{n:04}"))
     }
 
-    pub fn lock(&self) -> Result<Lock, String> {
-        fs::create_dir_all(&self.dir).map_err(|e| io("cannot create the state dir", e))?;
+    pub fn lock(&self) -> Result<Lock, LockError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        private_dir(&self.dir).map_err(LockError::Other)?;
         let p = self.dir.join("apply.lock");
-        match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-            Ok(mut f) => {
-                let _ = writeln!(f, "{}", std::process::id());
-                Ok(Lock(p))
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&p)
+            .map_err(|e| LockError::Other(io("cannot open the lock", e)))?;
+        match f.try_lock() {
+            Ok(()) => {
+                let _ = f.set_len(0);
+                let mut g = &f;
+                let _ = writeln!(g, "{}", std::process::id());
+                Ok(Lock { _file: f })
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
-                "another flynnos change is running (or died: delete {} if you are sure)",
-                p.display()
-            )),
-            Err(e) => Err(io("cannot take the lock", e)),
+            Err(fs::TryLockError::WouldBlock) => Err(LockError::Busy),
+            Err(fs::TryLockError::Error(e)) => Err(LockError::Other(io("cannot take the lock", e))),
+        }
+    }
+
+    /// [`Store::lock`], retrying while it is busy for up to `secs` seconds.
+    pub fn lock_wait(&self, secs: u32) -> Result<Lock, LockError> {
+        let mut left = secs * 10;
+        loop {
+            match self.lock() {
+                Err(LockError::Busy) if left > 0 => {
+                    left -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                other => return other,
+            }
         }
     }
 
@@ -189,14 +281,14 @@ impl Store {
     }
 
     pub fn mark_kept(&self, n: u32) -> Result<(), String> {
-        write_atomic(&self.gen_dir(n).join("kept"), b"kept\n")
+        write_atomic(&self.gen_dir(n).join("kept"), b"kept\n", 0o600)
     }
 
     /// Write the generation whole, then make it current.
     pub fn record(&self, g: &Generation) -> Result<(), String> {
         let tmp = self.gens().join(format!(".tmp-{:04}", g.number));
         let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).map_err(|e| io("cannot create the generation", e))?;
+        private_dir(&tmp)?;
         let mut m = Table::new();
         m.insert("number".into(), Value::Integer(i64::from(g.number)));
         if let Some(p) = g.parent {
@@ -222,16 +314,17 @@ impl Store {
             ),
         );
         let meta = toml::to_string(&m).map_err(|e| e.to_string())?;
-        fs::write(tmp.join("meta.toml"), meta).map_err(|e| io("cannot write meta", e))?;
-        fs::write(tmp.join("flynnos.toml"), &g.master).map_err(|e| io("cannot write source", e))?;
+        write_atomic(&tmp.join("meta.toml"), meta.as_bytes(), 0o600)?;
+        write_atomic(&tmp.join("flynnos.toml"), g.master.as_bytes(), 0o600)?;
         for (n, t) in &g.files {
-            fs::write(tmp.join(format!("{n}.toml")), t).map_err(|e| io("cannot write file", e))?;
+            write_atomic(&tmp.join(format!("{n}.toml")), t.as_bytes(), 0o600)?;
         }
         fs::rename(&tmp, self.gen_dir(g.number))
             .map_err(|e| io("cannot finish the generation", e))?;
         write_atomic(
             &self.dir.join("current"),
             format!("{}\n", g.number).as_bytes(),
+            0o600,
         )
     }
 
@@ -281,11 +374,15 @@ impl Store {
 
     /// Keep a copy of a `flynnos.toml` before a rollback replaces it.
     pub fn save_master_copy(&self, text: &str) -> Result<PathBuf, String> {
-        let p = self
-            .dir
-            .join("saved")
-            .join(format!("flynnos.toml.{}", now()));
-        write_atomic(&p, text.as_bytes())?;
+        self.save_copy("flynnos.toml", text.as_bytes())
+    }
+
+    /// Keep a copy of a file an apply, rollback or revert is about to replace
+    /// (`saved/<name>.<unix time>`, 0600). Returns where it is.
+    pub fn save_copy(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        private_dir(&self.dir.join("saved"))?;
+        let p = self.dir.join("saved").join(format!("{name}.{}", now()));
+        write_atomic(&p, bytes, 0o600)?;
         Ok(p)
     }
 
@@ -307,7 +404,7 @@ impl Store {
             "generation = {}\nrevert_to = {}\ndeadline = {}\n",
             p.generation, p.revert_to, p.deadline
         );
-        write_atomic(&self.dir.join("pending-try.toml"), text.as_bytes())
+        write_atomic(&self.dir.join("pending-try.toml"), text.as_bytes(), 0o600)
     }
 
     pub fn clear_pending(&self) {

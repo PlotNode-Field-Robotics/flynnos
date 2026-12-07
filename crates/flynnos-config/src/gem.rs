@@ -37,7 +37,12 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "revert-due",
         "revert-due",
-        "go back now if a --try has run out (the watcher and boot scripts call this)",
+        "go back now if a --try has run out (the watcher, the boot service and the timer call this)",
+    ),
+    (
+        "revert-now",
+        "revert-now",
+        "abort a waiting --try and go back to the generation before it right now",
     ),
     (
         "try-watch",

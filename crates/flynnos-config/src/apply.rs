@@ -1,7 +1,9 @@
 //! `flynnos apply`, `rollback`, `keep` and the `--try` deadman.
 //!
 //! Order of an apply, so a crash never leaves a half-made setup:
-//! 1. take the lock; plan against what is on disk; refuse if the plan is not
+//! 0. (with `--try`) write the pending marker first, so a crash or a reboot
+//!    mid-apply still ends in a revert (`flynnos revert-due` at boot or on a timer);
+//! 1. take the lock (an `flock`, gone when the process dies); plan against what is on disk; refuse if the plan is not
 //!    the one the caller previewed (`expect`) or needs a yes it lacks;
 //! 2. write each changed generated file atomically (temp file, sync, rename),
 //!    restoring the earlier ones if a later one fails;
@@ -14,7 +16,7 @@
 
 use crate::model::{COMPONENTS, Component, Config, Problem, Table};
 use crate::plan::{self, Plan};
-use crate::store::{self, Generation, Pending, Store};
+use crate::store::{self, Generation, Lock, LockError, Pending, Store};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -47,6 +49,8 @@ pub enum Error {
         expected: String,
         actual: String,
     },
+    /// Another change holds the lock.
+    Busy,
     Other(String),
 }
 
@@ -59,6 +63,7 @@ impl fmt::Display for Error {
                 f,
                 "the plan changed since the preview (previewed {expected}, now {actual}); preview again"
             ),
+            Error::Busy => write!(f, "another flynnos change is running; try again"),
             Error::Other(s) => write!(f, "{s}"),
         }
     }
@@ -71,6 +76,18 @@ impl From<Problem> for Error {
         Error::Problem(p)
     }
 }
+
+impl From<LockError> for Error {
+    fn from(e: LockError) -> Error {
+        match e {
+            LockError::Busy => Error::Busy,
+            LockError::Other(s) => Error::Other(s),
+        }
+    }
+}
+
+/// How long an interactive change waits for another one to finish.
+const LOCK_WAIT_SECS: u32 = 10;
 
 impl From<String> for Error {
     fn from(s: String) -> Error {
@@ -100,6 +117,9 @@ pub struct Outcome {
     pub written: Vec<PathBuf>,
     /// The deadline of a `--try`, unix seconds.
     pub try_deadline: Option<i64>,
+    /// Copies kept of what this replaced (the old flynnos.toml, a hand-edited
+    /// generated file), so nothing is lost.
+    pub saved: Vec<PathBuf>,
 }
 
 struct Desired {
@@ -151,11 +171,7 @@ fn from_generation(g: &Generation, kind: &'static str) -> Result<Desired, Error>
 /// The preview of `flynnos apply`: no lock, no writes.
 pub fn preview(env: &Env) -> Result<Plan, Error> {
     let d = from_master(env)?;
-    Ok(plan::plan_components(
-        &env.machine,
-        &d.components,
-        &env.targets,
-    ))
+    plan::plan_components(&env.machine, &d.components, &env.targets).map_err(Error::Other)
 }
 
 /// The preview of `flynnos rollback N`.
@@ -164,11 +180,7 @@ pub fn preview_rollback(env: &Env, n: Option<u32>) -> Result<Plan, Error> {
     let g = store.load(rollback_target(&store, n)?)?;
     check_machine(env, &g)?;
     let d = from_generation(&g, "rollback")?;
-    Ok(plan::plan_components(
-        &env.machine,
-        &d.components,
-        &env.targets,
-    ))
+    plan::plan_components(&env.machine, &d.components, &env.targets).map_err(Error::Other)
 }
 
 fn rollback_target(store: &Store, n: Option<u32>) -> Result<u32, Error> {
@@ -221,14 +233,35 @@ fn tables_equal(g: &Generation, d: &Desired) -> bool {
 
 fn commit(env: &Env, d: Desired, o: &Opts, is_revert: bool) -> Result<Outcome, Error> {
     let store = Store::new(&env.state_dir);
-    let _lock = store.lock()?;
+    let lock = store.lock_wait(LOCK_WAIT_SECS)?;
+    commit_locked(env, &store, &lock, d, o, is_revert)
+}
+
+fn read_opt(p: &std::path::Path) -> Result<Option<Vec<u8>>, Error> {
+    match std::fs::read(p) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::Other(format!("cannot read {}: {e}", p.display()))),
+    }
+}
+
+/// `commit` with the lock already held (the proof is the `Lock` argument).
+fn commit_locked(
+    env: &Env,
+    store: &Store,
+    _lock: &Lock,
+    d: Desired,
+    o: &Opts,
+    is_revert: bool,
+) -> Result<Outcome, Error> {
     if !is_revert && let Some(p) = store.pending() {
         return Err(Error::Other(format!(
-            "a --try of generation {} is waiting: run `flynnos keep` to keep it, or wait for it to revert",
+            "a --try of generation {} is waiting: run `flynnos keep` to keep it, `flynnos revert-now` to abort it, or wait for it to revert",
             p.generation
         )));
     }
-    let plan = plan::plan_components(&env.machine, &d.components, &env.targets);
+    let plan =
+        plan::plan_components(&env.machine, &d.components, &env.targets).map_err(Error::Other)?;
     if let Some(e) = &o.expect
         && *e != plan.hash
     {
@@ -243,7 +276,7 @@ fn commit(env: &Env, d: Desired, o: &Opts, is_revert: bool) -> Result<Outcome, E
         None => None,
     };
     let record_needed = cur_gen.as_ref().is_none_or(|g| !tables_equal(g, &d));
-    let master_now = std::fs::read_to_string(&env.master).ok();
+    let master_now = read_opt(&env.master)?.map(|b| String::from_utf8_lossy(&b).into_owned());
     let write_master = d.kind != "apply" && master_now.as_deref() != Some(d.master.as_str());
     if !plan.changed() && !record_needed && !write_master {
         return Ok(Outcome {
@@ -251,6 +284,7 @@ fn commit(env: &Env, d: Desired, o: &Opts, is_revert: bool) -> Result<Outcome, E
             generation: None,
             written: vec![],
             try_deadline: None,
+            saved: vec![],
         });
     }
     if plan.needs_yes() && !o.approved {
@@ -262,46 +296,72 @@ fn commit(env: &Env, d: Desired, o: &Opts, is_revert: bool) -> Result<Outcome, E
         ));
     }
 
+    // The deadman first: if we die half way, a revert is already owed.
+    let number = store.next_number();
+    let mut try_deadline = None;
+    if let (Some(secs), Some(back)) = (o.try_secs, cur) {
+        let deadline = o.now + i64::from(secs);
+        store.set_pending(&Pending {
+            generation: number,
+            revert_to: back,
+            deadline,
+        })?;
+        try_deadline = Some(deadline);
+    }
+
     // 2. write the files; undo on failure
     let mut done: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     let mut written = Vec::new();
-    let mut fail = None;
-    for f in plan.files.iter().filter(|f| f.changed) {
-        let before = std::fs::read(&f.path).ok();
-        match store::write_atomic(&f.path, f.text.as_bytes()) {
-            Ok(()) => {
-                done.push((f.path.clone(), before));
-                written.push(f.path.clone());
+    let mut saved = Vec::new();
+    let result = (|| -> Result<(), Error> {
+        for f in plan.files.iter().filter(|f| f.changed) {
+            let before = read_opt(&f.path)?;
+            if let Some(b) = &before {
+                // keep a hand edit (or the file a rollback replaces)
+                let same_as_gen = std::str::from_utf8(b)
+                    .ok()
+                    .and_then(|t| t.parse::<crate::model::Table>().ok())
+                    .zip(cur_gen.as_ref())
+                    .is_some_and(|(t, g)| {
+                        g.files
+                            .iter()
+                            .find(|(n, _)| n == f.component)
+                            .and_then(|(_, gt)| gt.parse::<crate::model::Table>().ok())
+                            .is_some_and(|gt| gt == t)
+                    });
+                if d.kind != "apply" || !same_as_gen {
+                    saved.push(store.save_copy(&format!("{}.toml", f.component), b)?);
+                }
             }
-            Err(e) => {
-                fail = Some(e);
-                break;
+            store::write_atomic(&f.path, f.text.as_bytes(), f.new_mode)?;
+            done.push((f.path.clone(), before));
+            written.push(f.path.clone());
+        }
+        if write_master {
+            if let Some(old) = &master_now {
+                saved.push(store.save_master_copy(old)?);
             }
+            let before = master_now.clone().map(String::into_bytes);
+            store::write_atomic(&env.master, d.master.as_bytes(), 0o600)?;
+            done.push((env.master.clone(), before));
+            written.push(env.master.clone());
         }
-    }
-    if fail.is_none() && write_master {
-        if let Some(old) = &master_now {
-            store.save_master_copy(old)?;
-        }
-        let before = master_now.clone().map(String::into_bytes);
-        match store::write_atomic(&env.master, d.master.as_bytes()) {
-            Ok(()) => {
-                done.push((env.master.clone(), before));
-                written.push(env.master.clone());
-            }
-            Err(e) => fail = Some(e),
-        }
-    }
-    if let Some(e) = fail {
+        Ok(())
+    })();
+    if let Err(e) = result {
+        // put back what we changed: only a file that was really absent is removed
         for (p, before) in done.into_iter().rev() {
             match before {
                 Some(b) => {
-                    let _ = store::write_atomic(&p, &b);
+                    let _ = store::write_atomic(&p, &b, 0o600);
                 }
                 None => {
                     let _ = std::fs::remove_file(&p);
                 }
             }
+        }
+        if try_deadline.is_some() {
+            store.clear_pending();
         }
         return Err(Error::Other(format!(
             "{e}; the earlier files were put back"
@@ -309,7 +369,6 @@ fn commit(env: &Env, d: Desired, o: &Opts, is_revert: bool) -> Result<Outcome, E
     }
 
     // 3. record
-    let number = store.next_number();
     let kind = if is_revert {
         "revert"
     } else if d.kind == "apply" && cur.is_none() && !plan.changed() {
@@ -335,61 +394,93 @@ fn commit(env: &Env, d: Desired, o: &Opts, is_revert: bool) -> Result<Outcome, E
             .collect(),
     };
     store.record(&g)?;
-    let mut try_deadline = None;
-    if let (Some(secs), Some(back)) = (o.try_secs, cur) {
-        let deadline = o.now + i64::from(secs);
-        store.set_pending(&Pending {
-            generation: number,
-            revert_to: back,
-            deadline,
-        })?;
-        try_deadline = Some(deadline);
-    }
     Ok(Outcome {
         plan,
         generation: Some(number),
         written,
         try_deadline,
+        saved,
     })
 }
 
-/// If a `--try` ran out, go back to the generation before it (recorded as a
-/// new `revert` generation). `Ok(None)` when none is waiting or time is left.
-pub fn revert_due(env: &Env, now: i64) -> Result<Option<u32>, Error> {
-    let store = Store::new(&env.state_dir);
-    let Some(p) = store.pending() else {
-        return Ok(None);
-    };
-    if now < p.deadline {
-        return Ok(None);
-    }
+/// Go back to the generation a waiting `--try` was made from (the caller
+/// holds the lock and has just read `p` under it), recorded as a `revert`.
+fn do_revert(
+    env: &Env,
+    store: &Store,
+    lock: &Lock,
+    p: &Pending,
+    now: i64,
+    why: String,
+) -> Result<Option<u32>, Error> {
     let g = store.load(p.revert_to)?;
     let d = from_generation(&g, "rollback")?;
     let o = Opts {
-        why: format!("--try of generation {} ran out", p.generation),
+        why,
         approved: true,
         now,
         ..Opts::default()
     };
-    let out = commit(env, d, &o, true)?;
+    let out = commit_locked(env, store, lock, d, &o, true)?;
     store.clear_pending();
     Ok(out.generation)
+}
+
+/// If a `--try` ran out, go back to the generation before it (recorded as a
+/// new `revert` generation). `Ok(None)` when none is waiting or time is left.
+/// The lock is taken first and the marker is read again under it, so a late
+/// or doubled watcher acts on the marker as it is now, never on an old one.
+/// `Err(Busy)` means try again.
+pub fn revert_due(env: &Env, now: i64) -> Result<Option<u32>, Error> {
+    revert_inner(env, now, false)
+}
+
+/// `flynnos revert-now`: abort a waiting `--try` and go back at once.
+pub fn revert_now(env: &Env, now: i64) -> Result<Option<u32>, Error> {
+    revert_inner(env, now, true)
+}
+
+fn revert_inner(env: &Env, now: i64, force: bool) -> Result<Option<u32>, Error> {
+    let store = Store::new(&env.state_dir);
+    let lock = store.lock_wait(2)?;
+    let Some(p) = store.pending() else {
+        return Ok(None);
+    };
+    if !force && now < p.deadline {
+        return Ok(None);
+    }
+    let why = if force {
+        format!(
+            "--try of generation {} aborted with revert-now",
+            p.generation
+        )
+    } else {
+        format!("--try of generation {} ran out", p.generation)
+    };
+    do_revert(env, &store, &lock, &p, now, why)
 }
 
 /// `flynnos keep`: the `--try` stays. Too late if its time has run out.
 pub fn keep(env: &Env, now: i64) -> Result<u32, Error> {
     let store = Store::new(&env.state_dir);
+    let lock = store.lock_wait(LOCK_WAIT_SECS)?;
     let Some(p) = store.pending() else {
         return Err(Error::Other("there is no --try waiting".into()));
     };
     if now >= p.deadline {
-        let back = revert_due(env, now)?;
+        let back = do_revert(
+            env,
+            &store,
+            &lock,
+            &p,
+            now,
+            format!("--try of generation {} ran out", p.generation),
+        )?;
         return Err(Error::Other(format!(
             "too late: the --try ran out and went back (generation {})",
             back.map_or_else(|| "?".into(), |n| n.to_string())
         )));
     }
-    let _lock = store.lock()?;
     store.mark_kept(p.generation)?;
     store.clear_pending();
     Ok(p.generation)

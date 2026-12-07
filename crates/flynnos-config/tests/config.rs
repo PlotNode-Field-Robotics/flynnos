@@ -407,7 +407,11 @@ fn rollback_is_a_new_generation_and_never_touches_data() {
     let saved: Vec<_> = std::fs::read_dir(e.state_dir.join("saved"))
         .unwrap()
         .collect();
-    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved.len(),
+        2,
+        "the old flynnos.toml and the file it replaced"
+    );
     assert_eq!(std::fs::read(data.join("disc.seg")).unwrap(), b"records");
     // rolling back again to where we are is a no-op
     assert_eq!(
@@ -710,4 +714,323 @@ fn cli_try_reverts_by_itself() {
         }
     }
     assert!(back, "the watcher did not revert");
+}
+
+// ---- review round: safety of the writes ----
+
+use flynnos_config::plan::{self, impact};
+use flynnos_config::store::{self, LockError};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+fn is_root() -> bool {
+    std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+}
+
+#[test]
+fn a_symlinked_target_is_refused_and_left_alone() {
+    let (t, e) = setup("arcade", BASE);
+    std::fs::create_dir_all(t.path("etc")).unwrap();
+    let victim = t.path("victim");
+    std::fs::write(&victim, "precious").unwrap();
+    std::os::unix::fs::symlink(&victim, &e.targets.flynnosd).unwrap();
+    let err = apply::apply(&e, &opts(1)).unwrap_err().to_string();
+    assert!(err.contains("symlink"), "{err}");
+    assert_eq!(read(&victim), "precious");
+    assert!(Store::new(&e.state_dir).list().is_empty());
+}
+
+#[test]
+fn write_atomic_never_follows_a_planted_name_or_link() {
+    let t = Tmp::new();
+    let target = t.path("x.toml");
+    // a link planted where a predictable temp name used to be
+    let victim = t.path("victim");
+    std::fs::write(&victim, "precious").unwrap();
+    for n in [std::process::id().to_string(), "tmp".into()] {
+        let _ = std::os::unix::fs::symlink(&victim, t.path(&format!(".x.toml.flynnos-tmp-{n}")));
+    }
+    store::write_atomic(&target, b"new", 0o600).unwrap();
+    assert_eq!(read(&victim), "precious");
+    assert_eq!(read(&target), "new");
+    let err = store::write_atomic(&t.0, b"x", 0o600).unwrap_err();
+    assert!(err.contains("not a regular file"), "{err}");
+}
+
+#[test]
+fn modes_are_kept_and_new_files_are_private_where_they_should_be() {
+    let (t, e) = setup(
+        "base",
+        "schema = 1\n[home]\ntime_zone = \"UTC\"\n[connectors.arcade]\nhost = \"a\"\n",
+    );
+    std::fs::create_dir_all(t.path("etc")).unwrap();
+    std::fs::write(&e.targets.flynnosd, "time_zone = \"America/Phoenix\"\n").unwrap();
+    std::fs::set_permissions(&e.targets.flynnosd, std::fs::Permissions::from_mode(0o640)).unwrap();
+    if is_root() {
+        std::os::unix::fs::chown(&e.targets.flynnosd, Some(0), Some(4242)).unwrap();
+    }
+    apply::apply(&e, &opts(1)).unwrap();
+    let m = std::fs::metadata(&e.targets.flynnosd).unwrap();
+    assert_eq!(
+        m.permissions().mode() & 0o7777,
+        0o640,
+        "an existing file keeps its mode"
+    );
+    if is_root() {
+        assert_eq!((m.uid(), m.gid()), (0, 4242), "and its owner and group");
+    }
+    let p = std::fs::metadata(&e.targets.portal).unwrap();
+    assert_eq!(
+        p.permissions().mode() & 0o7777,
+        0o600,
+        "a new PORTAL file is private"
+    );
+    let s = std::fs::metadata(e.state_dir.join("generations/0001/meta.toml")).unwrap();
+    assert_eq!(s.permissions().mode() & 0o7777, 0o600);
+}
+
+#[test]
+fn a_rollback_writes_the_master_copy_private() {
+    let (_t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    std::fs::write(&e.master, BASE.replace("\"info\"", "\"warn\"")).unwrap();
+    apply::apply(&e, &opts(2)).unwrap();
+    let out = apply::rollback(&e, Some(1), &opts(3)).unwrap();
+    assert!(!out.saved.is_empty());
+    for p in &out.saved {
+        assert_eq!(
+            std::fs::metadata(p).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn a_target_that_cannot_be_read_stops_the_plan() {
+    let (t, e) = setup("arcade", BASE);
+    std::fs::create_dir_all(&e.targets.flynnosd).unwrap(); // a directory where the file goes
+    let _ = t;
+    assert!(apply::preview(&e).is_err());
+}
+
+#[test]
+fn the_plan_hash_moves_when_the_disk_moves() {
+    let (_t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    std::fs::write(&e.master, BASE.replace("\"info\"", "\"warn\"")).unwrap();
+    let h1 = apply::preview(&e).unwrap().hash;
+    let mut t = read(&e.targets.flynnosd);
+    t.push_str("# someone touched it\n");
+    std::fs::write(&e.targets.flynnosd, t).unwrap();
+    assert_ne!(apply::preview(&e).unwrap().hash, h1);
+}
+
+#[test]
+fn a_hand_edit_is_kept_when_it_is_replaced() {
+    let (_t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    let mut t = read(&e.targets.flynnosd);
+    t.push_str("\n[store]\nsync = \"manual\"\n");
+    std::fs::write(&e.targets.flynnosd, &t).unwrap();
+    let out = apply::apply(&e, &opts(2)).unwrap();
+    assert_eq!(out.saved.len(), 1);
+    assert_eq!(read(&out.saved[0]), t);
+}
+
+// ---- locks and the deadman ----
+
+#[test]
+fn the_lock_is_an_flock_so_a_dead_holder_never_blocks() {
+    let t = Tmp::new();
+    let s = Store::new(&t.path("state"));
+    let a = s.lock().unwrap();
+    assert_eq!(s.lock().unwrap_err(), LockError::Busy);
+    drop(a);
+    s.lock().unwrap();
+    // a leftover lock file with nobody holding it is not a lock
+    assert!(t.path("state/apply.lock").exists());
+    s.lock().unwrap();
+}
+
+#[test]
+fn a_busy_lock_means_try_again_not_failure() {
+    let (_t, e) = two_generations();
+    let mut o = opts(200);
+    o.try_secs = Some(10);
+    apply::apply(&e, &o).unwrap();
+    let held = Store::new(&e.state_dir).lock().unwrap();
+    assert_eq!(apply::revert_due(&e, 9999).unwrap_err(), Error::Busy);
+    drop(held);
+    assert_eq!(apply::revert_due(&e, 9999).unwrap(), Some(3));
+}
+
+#[test]
+fn a_stale_watcher_never_acts_on_an_older_try() {
+    let (_t, e) = two_generations();
+    let mut o = opts(200);
+    o.try_secs = Some(100);
+    apply::apply(&e, &o).unwrap(); // gen 2, deadline 300
+    apply::keep(&e, 250).unwrap();
+    std::fs::write(&e.master, read(&e.master).replace("\"debug\"", "\"warn\"")).unwrap();
+    let mut o = opts(260);
+    o.try_secs = Some(1000);
+    apply::apply(&e, &o).unwrap(); // gen 3, deadline 1260, back to 2
+    // the first try's watcher wakes at 300: the marker it sees is the new one, not due
+    assert_eq!(apply::revert_due(&e, 300).unwrap(), None);
+    assert!(Store::new(&e.state_dir).pending().is_some());
+    assert_eq!(apply::revert_due(&e, 1260).unwrap(), Some(4));
+    let g = Store::new(&e.state_dir).load(4).unwrap();
+    assert_eq!(
+        g.rollback_of,
+        Some(2),
+        "back to the generation before the newer try"
+    );
+    assert!(read(&e.targets.flynnosd).contains("debug"));
+}
+
+#[test]
+fn the_deadman_is_written_before_the_files_and_dropped_on_failure() {
+    // a failing apply with --try leaves no pending marker
+    let (_t3, e3) = setup(
+        "base",
+        "schema = 1\n[home]\ntime_zone = \"UTC\"\n[connectors.arcade]\nhost = \"a\"\n",
+    );
+    apply::apply(&e3, &opts(1)).unwrap();
+    std::fs::write(
+        &e3.master,
+        "schema = 1\n[home]\ntime_zone = \"Europe/Paris\"\n[connectors.arcade]\nhost = \"b\"\n",
+    )
+    .unwrap();
+    std::fs::remove_file(&e3.targets.portal).unwrap();
+    std::fs::create_dir(&e3.targets.portal).unwrap();
+    let mut o = opts(10);
+    o.try_secs = Some(60);
+    assert!(apply::apply(&e3, &o).is_err());
+    assert!(Store::new(&e3.state_dir).pending().is_none());
+    assert!(
+        read(&e3.targets.flynnosd).contains("America/Phoenix")
+            || read(&e3.targets.flynnosd).contains("UTC")
+    );
+}
+
+#[test]
+fn revert_now_aborts_a_try_and_keeps_a_copy() {
+    let (_t, e) = two_generations();
+    let mut o = opts(200);
+    o.try_secs = Some(600);
+    apply::apply(&e, &o).unwrap();
+    assert!(read(&e.targets.flynnosd).contains("debug"));
+    assert_eq!(apply::revert_now(&e, 210).unwrap(), Some(3));
+    assert!(read(&e.targets.flynnosd).contains("info"));
+    assert!(Store::new(&e.state_dir).pending().is_none());
+    assert_eq!(apply::revert_now(&e, 211).unwrap(), None);
+    assert!(
+        Store::new(&e.state_dir)
+            .load(3)
+            .unwrap()
+            .why
+            .contains("revert-now")
+    );
+    // the debug master that the revert replaced was saved
+    assert!(
+        std::fs::read_dir(e.state_dir.join("saved"))
+            .unwrap()
+            .count()
+            >= 1
+    );
+}
+
+// ---- who has to say yes: one table ----
+
+#[test]
+fn the_yes_table_says_what_flynn_decided() {
+    for k in [
+        "data_dir",
+        "store.recovery",
+        "store.sync",
+        "remote.listen",
+        "remote.client[c].scopes",
+        "device[ha].native.credential",
+    ] {
+        assert_eq!(impact("flynnosd", k), Impact::NeedsYes, "{k}");
+    }
+    for k in [
+        "log.level",
+        "time_zone",
+        "health.listen",
+        "ssh.source_address",
+        "device[a]",
+        "device[a].ssh.host",
+        "device[a].native.url",
+    ] {
+        assert_eq!(impact("flynnosd", k), Impact::Restart, "{k}");
+    }
+    assert_eq!(impact("portal", "connectors.arcade.host"), Impact::Reload);
+    assert_eq!(impact("portal", "portal.terminal.host"), Impact::NeedsYes);
+    assert!(
+        plan::RULES
+            .iter()
+            .all(|(c, _, _)| ["flynnosd", "portal"].contains(c))
+    );
+}
+
+#[test]
+fn a_device_coming_and_going_is_not_a_yes_but_its_credential_is() {
+    let (_t, e) = setup("arcade", "schema = 1\n[home]\ntime_zone = \"UTC\"\n");
+    apply::apply(&e, &opts(1)).unwrap();
+    let with_dev = "schema = 1\n[home]\ntime_zone = \"UTC\"\n[[device]]\nid = \"box\"\nplugin = \"linux-host\"\n[device.ssh]\nhost = \"box.example\"\n";
+    std::fs::write(&e.master, with_dev).unwrap();
+    let plan = apply::preview(&e).unwrap();
+    assert!(
+        !plan.lines.is_empty() && !plan.needs_yes(),
+        "{}",
+        plan.render()
+    );
+    let with_cred = with_dev.replace("[device.ssh]", "[device.native]\nurl = \"http://box.example:8123\"\ncredential = \"box.token\"\n[device.ssh]");
+    std::fs::write(&e.master, with_cred).unwrap();
+    assert!(apply::preview(&e).unwrap().needs_yes());
+}
+
+// ---- secrets ----
+
+#[test]
+fn more_ways_to_write_a_secret_are_caught() {
+    for bad in [
+        "[portal.terminal]\npassword = 12345678",
+        "[portal.terminal]\ntoken = [\"a\", \"b\"]",
+        "[portal.terminal]\nhost = \"https://user:hunter2@example.com/x\"",
+        "[portal.terminal]\nhost = \"dGhpcy9pcy9hL2xvbmcvYmFzZTY0L3NlY3JldC92YWx1ZTEyMw==\"",
+        "[portal.terminal]\npsk = \"x\"",
+        "[portal.terminal]\nauth = \"x\"",
+        "[portal.terminal]\nbearer = \"x\"",
+        "[portal.terminal]\ncookie = \"x\"",
+        "[portal.terminal]\npwd = \"x\"",
+        "[portal.terminal]\npass = \"x\"",
+        "[portal.terminal]\nssh_key = \"x\"",
+        "[portal.terminal.nested]\nclient-secret = 5",
+    ] {
+        let e = err(&format!("schema = 1\n{bad}"));
+        assert!(e.contains("secret"), "{bad}: {e}");
+    }
+    for ok in [
+        "[portal.terminal]\ntoken_file = \"/etc/flynnos/token\"",
+        "[portal.terminal]\nkey_ref = \"ha.admin\"",
+        "[portal.terminal]\nsecret_name = \"ha.admin\"",
+        "[portal.terminal]\nhost = \"123e4567-e89b-12d3-a456-426614174000\"",
+        "[portal.terminal]\nhost = \"a-very-long-host-name-for-the-box.home.example\"",
+        "[portal.terminal]\nhost = \"/var/lib/flynnos2/some/long/path/with/digits/123\"",
+        "[portal.terminal]\nhost = \"flynnos@arcade.example\"",
+        "[portal.terminal]\nkeys = []",
+    ] {
+        Config::parse(&format!("schema = 1\n{ok}")).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+}
+
+// ---- dry start ----
+
+#[test]
+fn a_config_the_service_would_refuse_is_refused_here() {
+    let e = err(
+        "schema = 1\n[[device]]\nid = \"a\"\nplugin = \"no-such-plugin\"\n[device.native]\nurl = \"http://a.example\"",
+    );
+    assert!(e.contains("would not start"), "{e}");
 }

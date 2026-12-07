@@ -315,16 +315,26 @@ pub fn merge(base: &mut Table, over: &Table) {
     }
 }
 
-const SECRET_WORDS: &[&str] = &[
+/// Whole words (segments of a key split on `_`, `-` and `.`) that mark a key
+/// as holding a secret.
+const SECRET_SEGMENTS: &[&str] = &[
     "token",
     "password",
     "passwd",
+    "pass",
+    "pwd",
     "passphrase",
     "secret",
-    "private_key",
-    "api_key",
+    "psk",
+    "key",
     "apikey",
+    "auth",
+    "bearer",
+    "cookie",
 ];
+/// A key ending in one of these only names or points at a secret
+/// (`token_file`, `key_ref`, `secret_name`): its value is not one.
+const NAMING_SEGMENTS: &[&str] = &["file", "ref", "name", "names", "path", "id", "env"];
 const SECRET_PREFIXES: &[&str] = &[
     "ghp_",
     "gho_",
@@ -338,10 +348,71 @@ const SECRET_PREFIXES: &[&str] = &[
     "-----begin",
 ];
 
-/// F-017 #6: secrets by name only. A value under a key that sounds like a
-/// secret, a string shaped like a known token, and a long run of letters and
-/// digits are all refused. A credential is named with `credential = "name"`.
+fn is_uuid(s: &str) -> bool {
+    let p: Vec<&str> = s.split('-').collect();
+    p.len() == 5
+        && [8, 4, 4, 4, 12]
+            .iter()
+            .zip(&p)
+            .all(|(n, x)| x.len() == *n && x.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn secret_key(k: &str) -> bool {
+    if k == "credential" {
+        return false;
+    }
+    let seg: Vec<String> = k
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|x| !x.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if seg
+        .last()
+        .is_some_and(|l| NAMING_SEGMENTS.contains(&l.as_str()))
+    {
+        return false;
+    }
+    seg.iter().any(|x| SECRET_SEGMENTS.contains(&x.as_str()))
+}
+
+fn secret_string(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    if SECRET_PREFIXES.iter().any(|p| l.starts_with(p)) {
+        return true;
+    }
+    // user:password@host in a URL
+    if let Some((_, rest)) = s.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && userinfo.contains(':')
+        {
+            return true;
+        }
+    }
+    // a long unbroken run of letters and digits (hex, base64, base64url);
+    // paths, hostnames (they have dots) and UUIDs are not secrets
+    let path_like = s.starts_with(['/', '~', '.']);
+    s.len() >= 32
+        && !path_like
+        && !is_uuid(s)
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '=' | '/'))
+        && s.chars().any(|c| c.is_ascii_digit())
+        && s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// F-017 #6: secrets by name only. Every value type is looked at: a value of
+/// any kind (text, number, list) under a key that sounds like a secret, a
+/// string shaped like a known token, a password in a URL, and a long run of
+/// letters and digits are all refused. A credential is named with
+/// `credential = "name"`; keys like `token_file` or `key_ref` may name one.
 fn scan_secrets(v: &Value, at: &str) -> Result<(), Problem> {
+    let refuse = |p: &str| {
+        problem(
+            p,
+            "looks like a secret value; secrets are named here, never written (name it with credential = \"name\"; the value stays in the Keychain or the ARCADE secret store)",
+        )
+    };
     match v {
         Value::Table(t) => {
             for (k, x) in t {
@@ -350,14 +421,10 @@ fn scan_secrets(v: &Value, at: &str) -> Result<(), Problem> {
                 } else {
                     format!("{at}.{k}")
                 };
-                if x.is_str() {
-                    let lk = k.to_ascii_lowercase();
-                    if k != "credential" && SECRET_WORDS.iter().any(|w| lk.contains(w)) {
-                        return Err(problem(
-                            p,
-                            "looks like a secret value; name the secret (credential = \"name\") and keep the value in the secret store",
-                        ));
-                    }
+                let empty = matches!(x, Value::Array(a) if a.is_empty())
+                    || matches!(x, Value::Table(_) | Value::Boolean(_));
+                if !empty && secret_key(k) {
+                    return Err(refuse(&p));
                 }
                 scan_secrets(x, &p)?;
             }
@@ -369,21 +436,7 @@ fn scan_secrets(v: &Value, at: &str) -> Result<(), Problem> {
             }
             Ok(())
         }
-        Value::String(s) => {
-            let l = s.to_ascii_lowercase();
-            let long_run = s.len() >= 32
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '='))
-                && s.chars().any(|c| c.is_ascii_digit())
-                && s.chars().any(|c| c.is_ascii_alphabetic());
-            if SECRET_PREFIXES.iter().any(|p| l.starts_with(p)) || long_run {
-                return Err(problem(
-                    at,
-                    "looks like a secret value; secrets are named here, never written (the value stays in the Keychain or the ARCADE secret store)",
-                ));
-            }
-            Ok(())
-        }
+        Value::String(s) if secret_string(s) => Err(refuse(at)),
         _ => Ok(()),
     }
 }
@@ -424,10 +477,16 @@ fn render(name: &'static str, merged: &Table, machine: &str) -> Result<Component
     // The real type that reads the file has the last word.
     match name {
         "flynnosd" => {
-            flynnosd::config::Config::parse(&text).map_err(|e| {
+            let cfg = flynnosd::config::Config::parse(&text).map_err(|e| {
                 problem(
                     format!("flynnosd.toml for machine `{machine}`"),
                     format!("{e} {HINT}"),
+                )
+            })?;
+            dry_start(&cfg).map_err(|e| {
+                problem(
+                    format!("flynnosd.toml for machine `{machine}`"),
+                    format!("the service would not start: {e}"),
                 )
             })?;
         }
@@ -441,4 +500,28 @@ fn render(name: &'static str, merged: &Table, machine: &str) -> Result<Component
         table: t,
         text,
     })
+}
+
+/// Build the device hub the way `flynnosd` does at start (plugin names,
+/// device checks), against a throwaway data dir, so a config the service
+/// would refuse is refused here. `linux-host` devices are left out: that
+/// plugin needs the box's CA and is off without it, and building it would
+/// only log.
+fn dry_start(cfg: &flynnosd::config::Config) -> Result<(), String> {
+    let mut c = cfg.clone();
+    c.devices.retain(|d| d.plugin != "linux-host");
+    if c.devices.is_empty() {
+        return Ok(());
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "flynnos-dry-start-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    crate::store::private_dir(&dir)?;
+    let r = flynnosd::devices::build(&c, &dir).map(|_| ());
+    let _ = std::fs::remove_dir_all(&dir);
+    r
 }

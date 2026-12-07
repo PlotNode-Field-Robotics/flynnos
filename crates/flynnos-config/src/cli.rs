@@ -16,7 +16,7 @@ flynnos: the one environment file (flynnos.toml)
   flynnos apply [--dry-run] [--yes] [--try SECS] [--expect HASH] [--why TEXT]
   flynnos rollback [N] [--yes] [--try SECS] [--why TEXT]
   flynnos gen list | gen show N
-  flynnos keep | revert-due
+  flynnos keep | revert-due | revert-now
   flynnos migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]
   flynnos version | help
 
@@ -260,15 +260,24 @@ fn run(args: &[String]) -> Res {
             }
             Ok(0)
         }
+        ["revert-now"] => {
+            let env = build_env(&a).map_err(|e| (2, e))?;
+            match apply::revert_now(&env, store::now()).map_err(|e| (1, e.to_string()))? {
+                Some(n) => println!("the --try is aborted: went back, recorded as generation {n}"),
+                None => println!("there is no --try waiting"),
+            }
+            Ok(0)
+        }
         ["try-watch"] => {
+            // Never gives up while a try is waiting: a busy lock or a failed
+            // attempt is retried, so one bad moment cannot drop the deadman.
             let env = build_env(&a).map_err(|e| (2, e))?;
             let s = Store::new(&env.state_dir);
             while s.pending().is_some() {
-                if apply::revert_due(&env, store::now())
-                    .map_err(|e| (1, e.to_string()))?
-                    .is_some()
-                {
-                    break;
+                match apply::revert_due(&env, store::now()) {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {}
+                    Err(e) => eprintln!("flynnos: try-watch: {e}; will retry"),
                 }
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
@@ -309,7 +318,8 @@ fn migrate_cmd(a: &Args) -> Res {
             if std::path::Path::new(p).exists() && !a.flag("--force") {
                 return Err((1, format!("{p} exists; use --force to replace it")));
             }
-            store::write_atomic(std::path::Path::new(p), text.as_bytes()).map_err(|e| (1, e))?;
+            store::write_atomic(std::path::Path::new(p), text.as_bytes(), 0o600)
+                .map_err(|e| (1, e))?;
             println!("wrote {p}; preview what it would generate with `flynnos apply --dry-run`");
         }
     }
@@ -380,11 +390,14 @@ fn change(a: &Args, target: Option<Option<u32>>) -> Res {
             for p in &out.written {
                 println!("wrote {}", p.display());
             }
+            for p in &out.saved {
+                println!("kept a copy of what was replaced at {}", p.display());
+            }
             println!("recorded generation {n}");
         }
     }
     if let Some(d) = out.try_deadline {
-        spawn_watcher(a, &env);
+        spawn_watcher(&env);
         println!(
             "--try: this goes back by itself at {} unless you run `flynnos keep`",
             store::iso(d)
@@ -393,14 +406,32 @@ fn change(a: &Args, target: Option<Option<u32>>) -> Res {
     Ok(0)
 }
 
+fn which(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH")?
+        .to_str()?
+        .split(':')
+        .map(|d| PathBuf::from(d).join(name))
+        .find(|p| p.is_file())
+}
+
 /// The deadman: a detached `flynnos try-watch` that survives the ssh session.
-fn spawn_watcher(a: &Args, env: &Env) {
+/// It runs under `setsid` where the box has it (its own session, so a hangup
+/// never reaches it) and in its own process group otherwise. Boot or a timer
+/// running `flynnos revert-due` covers a reboot (scripts/flynnos-revert-due.*).
+fn spawn_watcher(env: &Env) {
     use std::os::unix::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else {
         eprintln!("flynnos: cannot start the watcher; run `flynnos revert-due` from a timer");
         return;
     };
-    let mut c = std::process::Command::new(exe);
+    let mut c = match which("setsid") {
+        Some(setsid) => {
+            let mut c = std::process::Command::new(setsid);
+            c.arg(&exe);
+            c
+        }
+        None => std::process::Command::new(&exe),
+    };
     c.arg("try-watch")
         .arg("--config")
         .arg(&env.master)
@@ -416,7 +447,6 @@ fn spawn_watcher(a: &Args, env: &Env) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .process_group(0);
-    let _ = a;
     if c.spawn().is_err() {
         eprintln!("flynnos: cannot start the watcher; run `flynnos revert-due` from a timer");
     }
