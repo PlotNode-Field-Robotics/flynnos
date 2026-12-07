@@ -1,0 +1,33 @@
+# /etc/flynnos/eero-reader.toml  (root-owned, mode 0644 is fine: it holds no secret)
+
+# How often to ask eero's cloud. Not below 30. Errors back off to 30 minutes.
+poll_interval_s = 60
+
+# The session token. Owned by the service user, mode 0600. Never printed.
+session_file = "/etc/flynnos/keys/eero-session"
+
+# Network name or id when the account has several. Default: the first.
+# network = "Home"
+
+# Retained JSON with the whole graph (nodes, clients, edges).
+# topology_topic = "flynnos/network/topology"
+# topology_max_bytes = 262144
+
+# Reads only. The key exists so a future write is a separate, deliberate
+# change; true is refused today.
+allow_writes = false
+
+# Which clients get a device_tracker in Home Assistant.
+# "all", or "named" with a list of nicknames, hostnames or MAC addresses.
+# (The topology topic always has every connected client.)
+[clients]
+mode = "all"
+# mode = "named"
+# names = ["Living Room TV", "00:00:5e:00:53:10"]
+
+[mqtt]
+host = "127.0.0.1"
+port = 1883
+username = "flynnos"
+password_file = "/etc/flynnos/keys/eero-mqtt-password"
+discovery_prefix = "homeassistant"

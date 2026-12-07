@@ -1,0 +1,34 @@
+[Unit]
+Description=FlynnOS eero reader (read-only eero mesh to Home Assistant over MQTT)
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/blob/main/crates/eero-reader/README.md
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/flynnos/eero-reader.toml
+
+[Service]
+Type=simple
+User=eero-reader
+Group=eero-reader
+ExecStart=/usr/local/bin/eero-reader run --config /etc/flynnos/eero-reader.toml
+Restart=on-failure
+RestartSec=30
+
+# The session token file is the only thing this service writes.
+ReadWritePaths=/etc/flynnos/keys/eero-session
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

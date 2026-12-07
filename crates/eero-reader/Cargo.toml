@@ -1,0 +1,21 @@
+[package]
+name = "eero-reader"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Read-only eero mesh reader: polls eero's unofficial cloud API and publishes every eero node, the network and the clients to Home Assistant over MQTT discovery, plus a retained network-topology JSON topic. Runs as a systemd service on ARCADE; `eero-reader login` stores the session token."
+license.workspace = true
+
+[[bin]]
+name = "eero-reader"
+path = "src/main.rs"
+
+[dependencies]
+# MQTT client. Plain TCP only (the broker is on the LAN): no TLS stack, no ring.
+rumqttc = { version = "0.25", default-features = false }
+# Config (TOML), the eero JSON replies and the MQTT JSON payloads.
+serde_json = "1"
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# HTTPS to eero's cloud is done by driving the system `curl` (see src/http.rs),
+# so this crate needs no TLS stack of its own.
