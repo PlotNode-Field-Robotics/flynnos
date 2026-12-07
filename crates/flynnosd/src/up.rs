@@ -16,7 +16,9 @@
 
 use crate::logging;
 use flynnos_devices::Hub;
-use flynnos_devices::health::{Board, Checks, Effect, Monitor, Reach, TargetConfig, evaluate};
+use flynnos_devices::health::{
+    Board, Checks, Effect, Monitor, Reach, State, TargetConfig, evaluate,
+};
 use flynnos_items::ids::display;
 use flynnos_platform::Shutdown;
 use flynnos_tron::{ApplyErr, Done, Principal, Tron};
@@ -275,6 +277,12 @@ where
                 let Some(cfg) = targets.get(id) else {
                     return Ok(());
                 };
+                // Up again: close a question left open, also one raised before
+                // a restart (the new monitor never raised it, so it sends no
+                // Clear for it)
+                if *to == State::Up {
+                    self.close_question(id)?;
+                }
                 // the asset exists once the target has answered; a target that
                 // was never seen has no asset to record on (the log has it)
                 let Some(asset) = self.asset_of(cfg) else {
@@ -313,15 +321,20 @@ where
                 }}]))
                 .map(|_| ())
             }
-            Effect::Clear { id, .. } => match self.open_question(id) {
-                Some((q, v)) => self
-                    .run(
-                        json!([{"op": "close", "id": q, "expected_version": format!("v:{v}"),
-                        "status": "dropped", "reason": "it is Up again"}]),
-                    )
-                    .map(|_| ()),
-                None => Ok(()),
-            },
+            Effect::Clear { id, .. } => self.close_question(id),
+        }
+    }
+
+    /// Drop the open question raised for a target, if there is one.
+    fn close_question(&self, id: &str) -> Result<(), Fail> {
+        match self.open_question(id) {
+            Some((q, v)) => self
+                .run(
+                    json!([{"op": "close", "id": q, "expected_version": format!("v:{v}"),
+                    "status": "dropped", "reason": "it is Up again"}]),
+                )
+                .map(|_| ()),
+            None => Ok(()),
         }
     }
 }

@@ -230,3 +230,25 @@ fn an_updating_device_is_not_asked_about() {
     assert_eq!(r.state(), State::Updating);
     assert!(r.items("question").is_empty());
 }
+
+#[test]
+fn a_question_asked_before_a_restart_closes_when_it_is_up_after() {
+    let mut r = rig();
+    *r.reach.0.lock().unwrap() = Err("timed out".into());
+    r.step(1_000_000);
+    r.step(1_000_000 + 61_000);
+    assert_eq!(r.items("question").len(), 1);
+
+    // the service restarts and the target answers at once: the new monitor
+    // never raised, so only the Up transition can close the old question
+    let (up, raw) = parse_targets(CFG).unwrap();
+    let targets = resolve(&raw, &parse_devices(CFG).unwrap()).unwrap();
+    r.monitor = Monitor::new(up, targets, 5_000_000);
+    r.sink = LedgerSink::new(Arc::clone(&r.tron), "t2");
+    *r.reach.0.lock().unwrap() = Ok(7);
+    r.step(5_000_000);
+    assert_eq!(r.state(), State::Up);
+    let q = r.items("question");
+    assert_eq!(q.len(), 1);
+    assert!(q[0].2, "closed after the restart: {q:?}");
+}
