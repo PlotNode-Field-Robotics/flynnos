@@ -2,9 +2,13 @@
 id: tickets
 kind: ui-lens
 summary: UI lens `tickets`
-spec_hash: 5943dc57845d867b
+spec_hash: d28d9923c09b692d
 ---
 
 # tickets
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+The Tickets lens: the full tickets view (list, lanes, detail, and every dialog) with all of its actions.
+
+Example: Its actions are listed in the palette (`cmd-k`) when its pane is focused.
+
+Why: A lens is one pane's code; GEM lists what each one registers so none can add a key without a page.

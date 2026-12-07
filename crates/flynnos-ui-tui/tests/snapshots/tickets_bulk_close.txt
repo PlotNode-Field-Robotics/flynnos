@@ -20,9 +20,9 @@
  ┃  · FT-81   Gate opener replacement┃   duplicate → each kind's own                                            ┃                                   ┃
  ┃  ✦ FT-109  Idea: rain gauge on the┃   obsolete  → each kind's own                                            ┃                                   ┃
  ┃  ■ FT-77   LoRa antenna (ordered) ┃ 2 tickets close with the resolution; each kind picks its own status      ┃                                   ┃
- ┃  ■ FT-90   Battery bank capacity t┃                                                                          ┃                                   ┃
- ┃                                   ┃ j/k move · enter close · esc cancel                                      ┃                                   ┃
+ ┃  ■ FT-90   Battery bank capacity t┃ j/k move · enter close · esc cancel                                      ┃                                   ┃
  ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃                                                          │                                                                                       ┃
  ┃                                                          │                                                                                       ┃
  ┃                                                          │                                                                                       ┃
  ┃                                                          │                                                                                       ┃

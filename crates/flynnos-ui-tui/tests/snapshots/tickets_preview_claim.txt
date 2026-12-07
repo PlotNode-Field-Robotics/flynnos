@@ -19,9 +19,9 @@
  ┃  $ FT-58   Buy freezer thermometer┃   FT-88 priority: high → urgent                                          ┃                                   ┃
  ┃  · FT-81   Gate opener replacement┃   Also:                                                                  ┃                                   ┃
  ┃  ✦ FT-109  Idea: rain gauge on the┃     ends claude's claim on FT-88                                         ┃                                   ┃
- ┃  ■ FT-77   LoRa antenna (ordered) ┃                                                                          ┃                                   ┃
- ┃  ■ FT-90   Battery bank capacity t┃ enter apply · esc cancel                                                 ┃                                   ┃
- ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃  ■ FT-77   LoRa antenna (ordered) ┃ enter apply · esc cancel                                                 ┃                                   ┃
+ ┃  ■ FT-90   Battery bank capacity t┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃                                                          │                                                                                       ┃
  ┃                                                          │ ATTACHMENTS · o open                                                                  ┃
  ┃                                                          │ PDF manual-v1.4.pdf                                                                   ┃
  ┃                                                          │ IMG settings-before.jpg                                                               ┃

@@ -13,13 +13,13 @@
  ┃  · FT-55   Truck registration          todo       dec 14 │ Update the charge controller to firmware 1.4 for the new lithium profile.             ┃
  ┃  · FT-62   Water filter swap           todo       thu    │ Back up the current settings first; the update resets absorb voltage.                 ┃
  ┃  · FT-74   Replace Ring cam battery    todo       tue    │                                                                                       ┃
- ┃  · FT-91   Generator run test     ┏━ CLASH · YOU AND CLAUDE BOTH CHANGED PRIORITY ━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
- ┃  ? FT-97   Approve: freezer import┃ Nothing is saved until you pick.                                         ┃                                   ┃
- ┃  ? FT-99   Which LoRa antenna?    ┃   PRIORITY                                                               ┃                                   ┃
- ┃  $ FT-58   Buy freezer thermometer┃   original high                                                          ┃                                   ┃
- ┃  · FT-81   Gate opener replacement┃   yours    normal                                                        ┃                                   ┃
- ┃  ✦ FT-109  Idea: rain gauge on the┃   claude   urgent · 14:02 · "cable shipping delayed"                     ┃                                   ┃
- ┃  ■ FT-77   LoRa antenna (ordered) ┃                                                                          ┃                                   ┃
+ ┃  · FT-91   Generator run test          scheduled  today  │ PARTS                                                                                 ┃
+ ┃  ? FT-97   Approve: freezer import┏━ CLASH · YOU AND CLAUDE BOTH CHANGED PRIORITY ━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
+ ┃  ? FT-99   Which LoRa antenna?    ┃ Nothing is saved until you pick.                                         ┃                                   ┃
+ ┃  $ FT-58   Buy freezer thermometer┃   PRIORITY                                                               ┃                                   ┃
+ ┃  · FT-81   Gate opener replacement┃   original high                                                          ┃                                   ┃
+ ┃  ✦ FT-109  Idea: rain gauge on the┃   yours    normal                                                        ┃                                   ┃
+ ┃  ■ FT-77   LoRa antenna (ordered) ┃   claude   urgent · 14:02 · "cable shipping delayed"                     ┃                                   ┃
  ┃  ■ FT-90   Battery bank capacity t┃ 1 keep mine · 2 keep theirs · e edit again · esc cancel                  ┃                                   ┃
  ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
  ┃                                                          │ in project PJ-2 solar upgrade                                                         ┃

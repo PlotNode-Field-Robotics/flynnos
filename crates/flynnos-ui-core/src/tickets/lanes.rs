@@ -169,16 +169,42 @@ impl State {
         self.load_detail();
     }
 
-    /// Moves the focus to the next or previous lane.
-    pub(super) fn lane_step(&mut self, delta: i64) {
+    /// Moves the focus to the next or previous lane. In the list view the
+    /// same keys step between the list and the ticket's detail (the
+    /// narrow layout shows one at a time; the wide one shows both).
+    pub(super) fn lane_step(&mut self, delta: i64) -> LensOutcome {
         if self.mode != ViewMode::Lanes {
-            return;
+            if self.current_id().is_none() {
+                return LensOutcome::Message("no tickets listed".into());
+            }
+            let want = delta > 0;
+            if self.detail_open == want {
+                return LensOutcome::Message(if want {
+                    "already showing the ticket (h goes back to the list)".into()
+                } else {
+                    "already on the list (l shows the ticket)".into()
+                });
+            }
+            self.detail_open = want;
+            if want {
+                self.see_current();
+            }
+            return LensOutcome::None;
         }
         let max = Lane::ALL.len() as i64 - 1;
-        self.lane = (self.lane as i64 + delta).clamp(0, max) as usize;
+        let to = (self.lane as i64 + delta).clamp(0, max) as usize;
+        if to == self.lane {
+            return LensOutcome::Message(if delta < 0 {
+                "this is the first lane".into()
+            } else {
+                "this is the last lane".into()
+            });
+        }
+        self.lane = to;
         let n = self.lane_rows(self.lane).len();
         self.card = self.card.min(n.saturating_sub(1));
         self.load_detail();
+        LensOutcome::None
     }
 
     pub(super) fn toggle_view(&mut self) {

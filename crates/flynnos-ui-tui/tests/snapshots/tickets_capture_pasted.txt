@@ -12,15 +12,15 @@
  ┃  ◆ FT-70   Solar upgrade               active     —      │                                                                                       ┃
  ┃  · FT-55   Truck registration          todo       dec 14 │ PARTS                                                                                 ┃
  ┃  · FT-62   Water filter swap           todo       thu    │ USB-RS485 cable                                                                       ┃
- ┃  · FT-74   Replace Ring cam batter┏━ QUICK CAPTURE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
- ┃  · FT-91   Generator run test     ┃ One line = one idea. Paste many lines to make many ideas.                ┃                                   ┃
- ┃  ? FT-97   Approve: freezer import┃ 3 ideas ready (at most 200 per capture)                                  ┃                                   ┃
- ┃  ? FT-99   Which LoRa antenna?    ┃ idea › ▏                                                                 ┃                                   ┃
- ┃  $ FT-58   Buy freezer thermometer┃                                                                          ┃                                   ┃
- ┃  · FT-81   Gate opener replacement┃     1  Rain gauge on the mesh                                            ┃                                   ┃
- ┃  ✦ FT-109  Idea: rain gauge on the┃     2  Label printer for the shop                                        ┃                                   ┃
- ┃  ■ FT-77   LoRa antenna (ordered) ┃     3  Fix the gate latch                                                ┃                                   ┃
- ┃  ■ FT-90   Battery bank capacity t┃                                                                          ┃                                   ┃
+ ┃  · FT-74   Replace Ring cam battery    todo       tue    │                                                                                       ┃
+ ┃  · FT-91   Generator run test     ┏━ QUICK CAPTURE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
+ ┃  ? FT-97   Approve: freezer import┃ One line = one idea. Paste many lines to make many ideas.                ┃                                   ┃
+ ┃  ? FT-99   Which LoRa antenna?    ┃ 3 ideas ready (at most 200 per capture)                                  ┃                                   ┃
+ ┃  $ FT-58   Buy freezer thermometer┃ idea › ▏                                                                 ┃                                   ┃
+ ┃  · FT-81   Gate opener replacement┃                                                                          ┃                                   ┃
+ ┃  ✦ FT-109  Idea: rain gauge on the┃     1  Rain gauge on the mesh                                            ┃                                   ┃
+ ┃  ■ FT-77   LoRa antenna (ordered) ┃     2  Label printer for the shop                                        ┃                                   ┃
+ ┃  ■ FT-90   Battery bank capacity t┃     3  Fix the gate latch                                                ┃                                   ┃
  ┃                                   ┃ enter capture · esc cancel                                               ┃                                   ┃
  ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
  ┃                                                          │ PDF manual-v1.4.pdf                                                                   ┃

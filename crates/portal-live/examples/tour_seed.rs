@@ -76,6 +76,19 @@ impl Seeder {
         .expect("the comment is accepted");
     }
 
+    /// `agent` takes a one-hour lease on `ids`, so edits by anyone else show
+    /// the claim preview. The lease lives in the shared service's memory.
+    fn claim(&mut self, agent: &str, ids: &[&str], note: &str) {
+        let mut c = McpClient::connect(&self.spec(agent), T).expect("flynnos-mcp starts");
+        let key = self.key();
+        c.call(
+            "claim",
+            json!({"ids": ids, "ttl_s": 3600, "note": note, "idempotency_key": key}),
+            T,
+        )
+        .expect("the claim is accepted");
+    }
+
     /// Calls the server with arguments it refuses, so the log feed (I/O
     /// TOWER) has `mcp` warnings for the Logs step of the tour. The refusals
     /// are the point; the results are ignored.
@@ -129,6 +142,8 @@ fn main() {
         "FT-3",
         "Workaround in place: read the gauge from the inverter instead.",
     );
+    // Claude holds FT-6 while it labels the breakers
+    s.claim("claude", &["FT-6"], "labelling the breakers");
     s.refusals("codex");
     eprintln!(
         "tour_seed: seeded {}",

@@ -271,8 +271,10 @@ impl Lens for TicketsLens {
         self.s.modal_vm().map(|m| Body::Modal(Box::new(m)))
     }
 
-    fn overlay_alive(&self, _overlay: &str) -> bool {
-        self.s.modal_vm().is_some()
+    fn overlay_alive(&self, overlay: &str) -> bool {
+        // One dialog at a time: an overlay name still on the core's stack
+        // after another dialog replaced its dialog has nothing behind it.
+        self.s.modal_vm().is_some() && self.s.modal.overlay_name() == Some(overlay)
     }
 
     fn overlay_closed(&mut self, _overlay: &str) {
@@ -341,6 +343,19 @@ impl Lens for TicketsLens {
 
     fn run(&mut self, action: &ActionId) -> LensOutcome {
         let s = &mut self.s;
+        // Cursor and select keys on an empty list say so instead of nothing.
+        if matches!(
+            action.as_str(),
+            "tickets.down"
+                | "tickets.up"
+                | "tickets.top"
+                | "tickets.bottom"
+                | "tickets.mark"
+                | "tickets.mark.all"
+        ) && s.current_id().is_none()
+        {
+            return LensOutcome::Message("no tickets listed".into());
+        }
         match action.as_str() {
             "tickets.down" => s.move_sel(1),
             "tickets.up" => s.move_sel(-1),
@@ -361,8 +376,8 @@ impl Lens for TicketsLens {
             "tickets.kind" => s.cycle_kind(),
             "tickets.filter.clear" => s.clear_filters(),
             "tickets.view" => s.toggle_view(),
-            "tickets.lane.prev" => s.lane_step(-1),
-            "tickets.lane.next" => s.lane_step(1),
+            "tickets.lane.prev" => return s.lane_step(-1),
+            "tickets.lane.next" => return s.lane_step(1),
             "tickets.move.prev" => return s.move_step(-1),
             "tickets.move.next" => return s.move_step(1),
             "tickets.window" => s.cycle_window(),

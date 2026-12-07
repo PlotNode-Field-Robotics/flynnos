@@ -22,9 +22,9 @@
  ┃ │                           │ │ Replace Ring cam batte┃   waiting on agent:claude                                                ┃                  ┃ │ Old gate motor repair     │      ┃
  ┃ │                           │ │                       ┃   waiting on something else…                                             ┃                  ┃ │                           │      ┃
  ┃ │                           │ │ home.security         ┃   blocked by a ticket…                                                   ┃                  ┃ │ canceled · obsolete       │      ┃
- ┃ │                           │ │                       ┃                                                                          ┃                  ┃ │                           │      ┃
- ┃ │                           │ │ FT-91                t┃ j/k move · enter choose · esc cancel                                     ┃                  ┃ │ FT-79               3d ago│      ┃
- ┃ │                           │ │ Generator run test    ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                  ┃ │ Chicken coop door         │      ┃
+ ┃ │                           │ │                       ┃ j/k move · enter choose · esc cancel                                     ┃                  ┃ │                           │      ┃
+ ┃ │                           │ │ FT-91                t┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                  ┃ │ FT-79               3d ago│      ┃
+ ┃ │                           │ │ Generator run test        │ ┃                           ┃ │                           │ ┃                           ┃ │ Chicken coop door         │      ┃
  ┃ │                           │ │                           │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃
  ┃ │                           │ │ home.power                │ ┃                           ┃ │                           │ ┃                           ┃ │ home.yard                 │      ┃
  ┃ │                           │ │                           │ ┃                           ┃ │                           │ ┃                           ┃ │                           │      ┃

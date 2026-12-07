@@ -224,6 +224,34 @@ pub(super) enum Modal {
     Clash(Box<super::seen::ClashState>),
 }
 
+impl Modal {
+    /// The overlay name this dialog is shown under (`None` for no dialog).
+    pub(super) fn overlay_name(&self) -> Option<&'static str> {
+        use super::bulk::{OV_JUMP, OV_SAVEVIEW, OV_VIEWS};
+        use super::capture::{OV_CAPTURE, OV_QUESTION};
+        use super::seen::OV_CLASH;
+        Some(match self {
+            Modal::None => return None,
+            Modal::Filter { .. } => OV_FILTER,
+            Modal::Comment { .. } => OV_COMMENT,
+            Modal::Fields { .. } => OV_FIELDS,
+            Modal::Edit(_) => OV_EDIT,
+            Modal::Preview { .. } => OV_PREVIEW,
+            Modal::New(_) => OV_NEW,
+            Modal::Pick(_) => OV_PICK,
+            Modal::Close(_) => OV_CLOSE,
+            Modal::Choose(_) => OV_CHOOSE,
+            Modal::Reason(_) => OV_REASON,
+            Modal::Capture(_) => OV_CAPTURE,
+            Modal::Jump { .. } => OV_JUMP,
+            Modal::Views { .. } => OV_VIEWS,
+            Modal::SaveView { .. } => OV_SAVEVIEW,
+            Modal::Question(_) => OV_QUESTION,
+            Modal::Clash(_) => OV_CLASH,
+        })
+    }
+}
+
 /// What the view last did, for its status line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Last {
@@ -981,6 +1009,15 @@ impl State {
             return LensOutcome::None;
         };
         let (id, input) = (id.clone(), input.clone());
+        if input.trim().is_empty() {
+            // Refused here: the service never sees an empty comment.
+            self.modal = Modal::Comment {
+                id,
+                input,
+                error: Some("type a comment first".into()),
+            };
+            return LensOutcome::None;
+        }
         let key = self.new_key();
         match self.backend.comment(&id, input.trim(), &key) {
             Ok(rc) => {

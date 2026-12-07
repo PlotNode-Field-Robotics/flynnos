@@ -21,9 +21,9 @@
  ┃ │                           │ │ FT-62                 ┃ ▌ close FT-88                                                            ┃                  ┃ │ FT-80             canceled│      ┃
  ┃ │                           │ │ Water filter swap     ┃   remove the link from FT-88 (LK-1)                                      ┃                  ┃ │ Old gate motor repair     │      ┃
  ┃ │                           │ │                       ┃   cancel                                                                 ┃                  ┃ │                           │      ┃
- ┃ │                           │ │ home.water            ┃                                                                          ┃                  ┃ │ canceled · obsolete       │      ┃
- ┃ │                           │ │                       ┃ j/k move · enter choose · esc cancel                                     ┃                  ┃ │                           │      ┃
- ┃ │                           │ │ FT-74                 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                  ┃ │ FT-79               3d ago│      ┃
+ ┃ │                           │ │ home.water            ┃ j/k move · enter choose · esc cancel                                     ┃                  ┃ │ canceled · obsolete       │      ┃
+ ┃ │                           │ │                       ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                  ┃ │                           │      ┃
+ ┃ │                           │ │ FT-74                  tue│ │                           │ ┃                           ┃ ┃                           ┃ │ FT-79               3d ago│      ┃
  ┃ │                           │ │ Replace Ring cam battery  │ │                           │ ┃                           ┃ ┃                           ┃ │ Chicken coop door         │      ┃
  ┃ │                           │ │                           │ │                           │ ┃                           ┃ ┃                           ┃ │                           │      ┃
  ┃ │                           │ │ home.security             │ │                           │ ┃                           ┃ ┃                           ┃ │ home.yard                 │      ┃

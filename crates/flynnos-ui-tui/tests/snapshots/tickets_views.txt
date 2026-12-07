@@ -20,9 +20,9 @@
  ┃                                   ┃   overdue               built in                                         ┃                                   ┃
  ┃                                   ┃   waiting-on-owner      built in                                         ┃                                   ┃
  ┃                                   ┃ ▌ my-tasks              yours                                            ┃                                   ┃
- ┃                                   ┃                                                                          ┃                                   ┃
  ┃                                   ┃ j/k move · enter apply · d delete · esc cancel                           ┃                                   ┃
  ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃                                                          │                                                                                       ┃
  ┃                                                          │                                                                                       ┃
  ┃                                                          │                                                                                       ┃
  ┃                                                          │                                                                                       ┃

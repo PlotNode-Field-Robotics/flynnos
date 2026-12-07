@@ -508,52 +508,22 @@ fn frame_findings(model: &Model, vm: &ViewModel, theme: &Theme) -> BTreeSet<Find
                     ),
                 ));
             }
-            // the dialog is drawn this wide (render_modal): inner = w - 4
-            let w = usize::from(anchor.width.saturating_sub(4).clamp(20, 76));
-            let inner = w.saturating_sub(4);
-            let foot = m.footer.chars().count();
-            if foot > inner {
+            // render_modal wraps the prompt, note and footer, cuts rows with
+            // an ellipsis and scrolls long lists; a pane narrower than
+            // NARROW_DIALOG_PANE hands the dialog the whole screen. What is
+            // left to report is a dialog that cannot fit even so.
+            let shown_in = if anchor.width < flynnos_ui_tui::NARROW_DIALOG_PANE || anchor.height < 8
+            {
+                vm.cols
+            } else {
+                anchor.width
+            };
+            if shown_in < 24 {
                 out.push_finding(f(
                     "render-clipped",
                     format!(
-                        "dialog “{}”: footer is {foot} cells, the dialog fits {inner}: “{}”",
-                        squash_digits(&m.title),
-                        short(&m.footer, 90)
-                    ),
-                ));
-            }
-            let mut wide = 0usize;
-            let mut example = String::new();
-            let mut widest = 0usize;
-            for l in m.prompt.iter().chain(m.lines.iter()) {
-                let is_row = m.lines.iter().any(|x| std::ptr::eq(x, l));
-                let width: usize = l.iter().map(|s| s.text.chars().count()).sum::<usize>()
-                    + usize::from(is_row) * 2;
-                if width > inner {
-                    wide += 1;
-                    if width > widest && example.is_empty() {
-                        widest = width;
-                        example = short(&modal_text_line(l), 60);
-                    }
-                }
-            }
-            if wide > 0 {
-                out.push_finding(f(
-                    "render-clipped",
-                    format!(
-                        "dialog “{}”: line(s) wider than the dialog (it fits {inner} cells), e.g. {widest} cells: “{example}”",
+                        "dialog “{}”: the screen is only {shown_in} cells wide",
                         squash_digits(&m.title)
-                    ),
-                ));
-            }
-            let need = m.prompt.len() + usize::from(m.input.is_some()) * 2 + m.lines.len() + 4;
-            if need > usize::from(anchor.height) && m.lines.len() <= 12 {
-                out.push_finding(f(
-                    "render-clipped",
-                    format!(
-                        "dialog “{}” needs {need} rows, its pane has {}",
-                        squash_digits(&m.title),
-                        anchor.height
                     ),
                 ));
             }
@@ -606,8 +576,16 @@ fn frame_findings(model: &Model, vm: &ViewModel, theme: &Theme) -> BTreeSet<Find
             ),
         ));
     }
-    let plain_frame =
-        vm.hints.is_empty() && matches!(vm.overlay, None | Some(OverlayVm::Lens { .. }));
+    // a dialog that took the whole screen (its pane was too narrow) draws over
+    // the panes, so their borders are not checked then
+    let full_screen_dialog = matches!(
+        &vm.overlay,
+        Some(OverlayVm::Lens { body: Some(Body::Modal(_)), anchor, .. })
+            if anchor.width < flynnos_ui_tui::NARROW_DIALOG_PANE || anchor.height < 8
+    );
+    let plain_frame = vm.hints.is_empty()
+        && !full_screen_dialog
+        && matches!(vm.overlay, None | Some(OverlayVm::Lens { .. }));
     if let (Some(m), true) = (main_vm(vm), plain_frame) {
         let blank = |x: u16, y: u16| {
             buf.cell((x, y))
@@ -677,10 +655,6 @@ fn frame_findings(model: &Model, vm: &ViewModel, theme: &Theme) -> BTreeSet<Find
         }
     }
     out
-}
-
-fn modal_text_line(l: &[flynnos_ui_core::Span]) -> String {
-    l.iter().map(|s| s.text.as_str()).collect()
 }
 
 trait PushFinding {

@@ -1262,6 +1262,9 @@ impl flynnos_ui_core::Lens for LiveTicketsLens {
     fn overlay_body(&self, o: &str) -> Option<flynnos_ui_core::view::Body> {
         self.inner.overlay_body(o)
     }
+    fn overlay_alive(&self, o: &str) -> bool {
+        self.inner.overlay_alive(o)
+    }
     fn overlay_closed(&mut self, o: &str) {
         self.inner.overlay_closed(o);
     }
