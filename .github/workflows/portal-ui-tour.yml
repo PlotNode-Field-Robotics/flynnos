@@ -144,13 +144,13 @@ jobs:
           program = "$PWD/target/release/flynnos-mcp"
           args = ["--data", "$work/disc.seg", "--agent", "portal", "--read-only", "false", "--time-zone", "America/Phoenix", "--hub-idle", "900"]
           TOML
-      - name: Run the viewer tour (a 14-inch Retina window, 1512x982 at 2x)
+      - name: Run the viewer tour (a 14-inch Retina window: 1512x982 points at 2x)
         run: |
           mkdir -p "$VS_DIR/ppm"
           FLYNNOS_TIME_ZONE=America/Phoenix target/release/portal \
             --config "$VS_DIR/flynnos.toml" \
             --tour crates/portal/tour/viewer-sharp.txt --out "$VS_DIR/ppm" \
-            --size 3024x1964 --scale 2 2>&1 | tee "$VS_DIR/tour.log"
+            --size 1512x982 --scale 2 2>&1 | tee "$VS_DIR/tour.log"
       - name: Convert the frames to PNG
         if: always()
         run: |

@@ -150,7 +150,10 @@ fn tiny_pdf() -> Vec<u8> {
         let y = 700 - i * 18;
         content.push_str(&format!("BT /F1 9 Tf 54 {y} Td ({l}) Tj ET\n"));
     }
-    let stream = format!("<< /Length {} >>\nstream\n{content}endstream", content.len());
+    let stream = format!(
+        "<< /Length {} >>\nstream\n{content}endstream",
+        content.len()
+    );
     let objs = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),

@@ -157,9 +157,7 @@ pub struct ImageRef {
 /// shown match (the pixels are not compared).
 impl PartialEq for ImageRef {
     fn eq(&self, o: &Self) -> bool {
-        self.key == o.key
-            && (self.width, self.height) == (o.width, o.height)
-            && self.src == o.src
+        self.key == o.key && (self.width, self.height) == (o.width, o.height) && self.src == o.src
     }
 }
 impl Eq for ImageRef {}

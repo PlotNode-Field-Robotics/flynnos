@@ -863,4 +863,36 @@ mod tests {
             );
         }
     }
+
+    /// An image fills its cells' width; its height follows its aspect and
+    /// is cut at the last row (and the source with it).
+    #[test]
+    fn image_quads_fill_the_width_and_cut_at_the_last_row() {
+        let img = flynnos_ui_core::view::ImageRef {
+            key: 7,
+            width: 1000,
+            height: 2000,
+            rgba: std::sync::Arc::new(vec![0; 1000 * 2000 * 4]),
+            src: [0.0, 100.0, 1000.0, 2000.0],
+        };
+        let mut info = RenderInfo::default();
+        info.images.push(flynnos_ui_tui::ImageDraw {
+            image: img,
+            x: 2,
+            y: 3,
+            cols: 50,
+            rows: 10,
+        });
+        let q = image_quads(&info, [10.0, 20.0], [5.0, 6.0]);
+        assert_eq!(q.len(), 1);
+        let r = q[0].inst.rect;
+        assert_eq!(r, [25.0, 66.0, 500.0, 200.0]);
+        // 200 px of a 1000 px drawn height: a fifth of the source shown
+        let uv = q[0].inst.uv;
+        assert!(
+            (uv[1] - 0.05).abs() < 1e-4 && (uv[3] - (0.05 + 0.2)).abs() < 1e-4,
+            "{uv:?}"
+        );
+        assert_eq!((uv[0], uv[2]), (0.0, 1.0));
+    }
 }

@@ -1190,15 +1190,13 @@ impl Viewer {
                         let s = pic.width as f32 / self.target_cols() as f32;
                         let a = self.aspect();
                         c.image = Some(crate::view::ImageRef {
-                            key: fnv(
-                                format!(
-                                    "{}:{}:{}",
-                                    self.blob().unwrap_or(""),
-                                    self.page,
-                                    pic.width
-                                )
-                                .as_bytes(),
-                            ),
+                            key: fnv(format!(
+                                "{}:{}:{}",
+                                self.blob().unwrap_or(""),
+                                self.page,
+                                pic.width
+                            )
+                            .as_bytes()),
                             width: pic.width,
                             height: pic.height,
                             rgba: std::sync::Arc::clone(&pic.rgba),
@@ -1375,9 +1373,7 @@ fn cells(
             return p.px(xa, ya);
         }
         let xb = ((x0 + scale).ceil() as u32).max(xa + 1).min(p.width.max(1));
-        let yb = ((y0 + half).ceil() as u32)
-            .max(ya + 1)
-            .min(p.height.max(1));
+        let yb = ((y0 + half).ceil() as u32).max(ya + 1).min(p.height.max(1));
         let (mut sum, mut n) = ([0u32; 3], 0u32);
         for y in ya..yb.max(ya + 1) {
             for x in xa..xb.max(xa + 1) {
@@ -1605,5 +1601,72 @@ mod tests {
         // cut to the window
         let c = cells(&p, 4, 1, 2, 10, 10, 2.0, false);
         assert_eq!((c.cols, c.rows), (2, 1));
+    }
+
+    /// A shell that draws images gets the page at its real pixel width (at
+    /// most MAX_PAGE_WIDTH) and an image reference over the cells; rows
+    /// follow the font's cell ratio.
+    #[test]
+    fn a_gpu_shell_gets_the_page_at_its_pixel_width_as_an_image() {
+        struct Src(std::cell::Cell<u32>);
+        impl ViewSource for Src {
+            fn view_open(&mut self, _b: &str) -> Result<ViewDoc, String> {
+                Ok(ViewDoc {
+                    format: ViewFormat::Pdf,
+                    media: "application/pdf".into(),
+                    size: 1,
+                    pages: 1,
+                    text: Some("page text".into()),
+                    editable: false,
+                    note: None,
+                })
+            }
+            fn view_page(&mut self, _b: &str, _p: u32, width: u32) -> Result<Picture, String> {
+                self.0.set(width);
+                let h = width * 22 / 17;
+                Ok(Picture::from_rgb(
+                    width,
+                    h,
+                    &vec![255; (width * h * 3) as usize],
+                ))
+            }
+        }
+        let mut src = Src(std::cell::Cell::new(0));
+        let item = Item {
+            blob: "blob:sha256:aa".into(),
+            filename: "m.pdf".into(),
+            lk: "LK-1".into(),
+            owner: "FT-1".into(),
+        };
+        let mut v = Viewer::new(vec![item], 0);
+        v.load(&mut src);
+        assert!(v.text_mode, "a PDF opens as its text");
+        v.set_cell_px(8, 17);
+        v.run("text", &mut src);
+        v.sync(&mut src, 120, 40);
+        let (cols, _) = v.area();
+        assert_eq!(src.0.get(), u32::from(cols) * 8, "the window's pixel width");
+        let vm = v.vm();
+        let p = vm.picture.expect("a picture");
+        let im = p.image.expect("an image for the GPU");
+        assert_eq!(im.width, src.0.get());
+        assert_eq!(im.src[0], 0.0);
+        assert!((im.src[2] - im.width as f32).abs() < 1.0, "{:?}", im.src);
+        // one row covers 17/8 of a cell's width of the picture
+        assert!(
+            (im.src[3] / f32::from(p.rows) - 17.0).abs() < 0.5,
+            "{:?}",
+            im.src
+        );
+        // a cell-only shell (no pixel size): one pixel per cell, no image
+        v.set_cell_px(0, 0);
+        v.sync(&mut src, 120, 40);
+        assert_eq!(src.0.get(), u32::from(cols));
+        assert!(v.vm().picture.unwrap().image.is_none());
+        // wide windows are capped
+        v.set_cell_px(40, 80);
+        v.run("zoom.in", &mut src);
+        v.sync(&mut src, 120, 40);
+        assert_eq!(src.0.get(), MAX_PAGE_WIDTH);
     }
 }
