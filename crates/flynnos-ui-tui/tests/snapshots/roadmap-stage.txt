@@ -37,7 +37,7 @@
  ┃                  ┃                                                                            │                               ┃                  ┃
  ┃ ·   ·   ·   ·   ·┃ j k step · f jump to a stage · esc back to the chart                                                       ┃ ·   ·   ·   ·    ┃
  ┃ STATUS ▬▬ in desi┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛erred             ┃
- ┃ SHAPE ┌┐ software   ╱╲ hardware   ╭╮ firmware   READ IT coloured share of the border = progress · line weight = effort · x/y = steps done · f =  ┃
+ ┃ SHAPE ┌┐ software   ╱╲ hardware   ╭╮ firmware   f letters   border share = progress · line weight = effort · x/y = steps·   ·   ·   ·   ·   ·    ┃
  ┃ j k step · f jump to a stage · esc back to the chart                                                                                             ┃
  ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 

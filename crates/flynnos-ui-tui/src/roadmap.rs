@@ -144,7 +144,13 @@ fn draw_box(buf: &mut Buffer, x: u16, y: u16, b: &BoxVm, pulse: bool, theme: &Th
         if !inside(*cx, *cy) {
             continue;
         }
-        let r = if i < filled { lit } else { Role::LineStrong };
+        // the corners always show the status, so it reads at 0% too
+        let corner = (*cx == x || *cx == x + BOX_W - 1) && (*cy == y || *cy == y + BOX_H - 1);
+        let r = if i < filled || corner {
+            lit
+        } else {
+            Role::LineStrong
+        };
         set(buf, *cx, *cy, *ch, style(theme, r, Role::Pane));
     }
     // text: name, the goal's first words, status and steps
@@ -187,7 +193,7 @@ fn draw_box(buf: &mut Buffer, x: u16, y: u16, b: &BoxVm, pulse: bool, theme: &Th
         }
     }
     let count = format!("{}/{}", b.done, b.total);
-    let cx = x + BOX_W - 2 - count.chars().count() as u16;
+    let cx = (x + BOX_W - 2).saturating_sub(count.chars().count() as u16);
     if inside(cx, y + 3) {
         put(
             buf,
@@ -339,9 +345,10 @@ fn legend(buf: &mut Buffer, a: Rect, theme: &Theme) {
     let shape = vec![
         Span::bold("SHAPE ", Role::TextDim),
         Span::new("┌┐ software   ╱╲ hardware   ╭╮ firmware   ", Role::TextSoft),
-        Span::bold("READ IT ", Role::TextDim),
+        Span::bold("f ", Role::Warn),
+        Span::new("letters   ", Role::TextSoft),
         Span::new(
-            "coloured share of the border = progress · line weight = effort · x/y = steps done · f = letters",
+            "border share = progress · line weight = effort · x/y = steps",
             Role::TextDim,
         ),
     ];

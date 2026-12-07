@@ -37,7 +37,7 @@
  ┃                                                                                                                                                  ┃
  ┃ ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·    ┃
  ┃ STATUS ▬▬ in design   ▬▬ ready to build   ▬▬ in progress (pulses)   ▬▬ waiting on earlier stage   ▬▬ blocked   ▬▬ done   ▬▬ deferred             ┃
- ┃ SHAPE ┌┐ software   ╱╲ hardware   ╭╮ firmware   READ IT coloured share of the border = progress · line weight = effort · x/y = steps done · f =  ┃
+ ┃ SHAPE ┌┐ software   ╱╲ hardware   ╭╮ firmware   f letters   border share = progress · line weight = effort · x/y = steps·   ·   ·   ·   ·   ·    ┃
  ┃ h j k l move · enter open · f letters · [ ] project · r reload · q close                                                                         ┃
  ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
