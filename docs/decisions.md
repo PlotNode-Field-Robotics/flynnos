@@ -411,3 +411,10 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (11:54, 12:01)
 3. Main view, left under System: one line each, e.g. `● HA Yellow · Up · 18 ms · just now`; the word is **Up**; a failure line says why.
 4. The same check runs for every networked thing, plugin or not (ARCADE, Macs, NUC, Solar Pi, PiKVM); each asset gets a "last seen" time.
 5. Checks every 30–60 s, backing off while something is down; important things (EG4s, Home Assistant) down for a while are raised in "waiting on Flynn", later also by ntfy; a device being updated shows "updating", not broken.
+
+## F-047 (2026-12-07): our own EG4 3000EHV reader/writer replaces Solar Assistant; who may write
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (12:25, 12:41, 12:43). Findings: everything-app `docs/design/eg4-reader.md`.
+1. No bridge from Solar Assistant and no side-by-side run: the Pi 5 is being freed. The EG4 cables move to the HA Yellow.
+2. FlynnOS builds its own Rust EG4 3000EHV-48 Home Assistant add-on (Modbus RTU, 9600 baud, slave 1), "whatever it takes". It does full read **and** write of every register the map marks writable, and is published on GitHub so others can use it.
+3. Writes ship **off** (`allow_writes`). Remote on/off (reg 420) has its own separate switch (`allow_power_control`). Every write is range-checked, read back and logged.
+4. Claude and agents never write to the EG4s without Flynn's physical OK plus a cited safety case (the standing rule, reconfirmed). Flynn writes freely from Home Assistant.
