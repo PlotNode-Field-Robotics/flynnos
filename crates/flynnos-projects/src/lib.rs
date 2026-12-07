@@ -166,9 +166,11 @@ impl Schema for ProjectSchema {
     fn computed(&self, view: &View, it: &ItemState, _now: i64) -> FieldMap {
         computed::computed(view, it)
     }
-    /// Stages and steps are read through `@roadmap` (or `find` with kinds).
-    fn listed(&self, kind: &str) -> bool {
-        kind == PROJECT
+    /// Nothing here is listed: the ticket views list every listed kind and
+    /// know only tickets, so projects, stages and steps are read through
+    /// `@roadmap` (or `find` with the kind named).
+    fn listed(&self, _kind: &str) -> bool {
+        false
     }
     fn registries(&self) -> Vec<String> {
         REGISTRIES.iter().map(|(n, _)| (*n).to_string()).collect()

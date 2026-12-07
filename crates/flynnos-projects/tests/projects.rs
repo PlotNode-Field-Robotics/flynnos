@@ -499,11 +499,11 @@ fn the_roadmap_registry_has_everything_the_lens_draws() {
 }
 
 #[test]
-fn the_unlisted_kinds_stay_out_of_a_plain_find_but_projects_show() {
+fn the_roadmap_kinds_stay_out_of_the_ticket_lists() {
     let t = boot();
     roadmap(&t);
     let schema = t.tron.reader().schema().clone();
-    assert!(schema.listed("project"));
+    assert!(!schema.listed("project"));
     assert!(!schema.listed("stage"));
     assert!(!schema.listed("step"));
 }
