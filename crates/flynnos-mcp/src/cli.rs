@@ -36,6 +36,8 @@ pub struct Opts {
     pub blobs: Option<String>,
     /// Directories `upload {path}` may read from (repeatable).
     pub upload_roots: Vec<String>,
+    /// The blob store quota in bytes (`--blob-quota`).
+    pub blob_quota: Option<u64>,
 }
 
 /// What the command line asked for.
@@ -46,7 +48,7 @@ pub enum Parsed {
 }
 
 /// One-line usage, printed for `--help`.
-pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--blobs DIR] [--upload-root DIR]...";
+pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--blobs DIR] [--blob-quota BYTES] [--upload-root DIR]...";
 
 pub use crate::gem::FLAGS;
 pub use flynnos_auth::client::HUMAN_NAME;
@@ -96,6 +98,7 @@ where
         hub_idle: None,
         blobs: None,
         upload_roots: Vec::new(),
+        blob_quota: None,
     };
     if let Some(v) = env.read_only {
         o.read_only = parse_bool("FLYNNOS_READ_ONLY", &v)?;
@@ -153,12 +156,27 @@ where
             }
             "--blobs" => o.blobs = Some(val("--blobs")?),
             "--upload-root" => o.upload_roots.push(val("--upload-root")?),
+            "--blob-quota" => {
+                o.blob_quota = Some(
+                    val("--blob-quota")?
+                        .parse()
+                        .map_err(|_| "--blob-quota needs a number of bytes".to_string())?,
+                )
+            }
             "-h" | "--help" => return Ok(Parsed::Help),
             other => return Err(format!("unknown argument {other}; try --help")),
         }
     }
     if o.hub && (o.data.is_none() || o.http.is_some()) {
         return Err("--hub needs --data and cannot be used with --http".into());
+    }
+    // path uploads read this machine's files: only for a stdio server that
+    // serves one client itself (not over HTTP, not the shared service, which
+    // cannot tie roots to each client yet)
+    if !o.upload_roots.is_empty() && (o.http.is_some() || o.hub || o.data.is_some()) {
+        return Err(
+            "--upload-root is only for a stdio server without --data, --http or --hub for now; other clients upload base64".into(),
+        );
     }
     if o.human && (o.http.is_some() || o.hub) {
         return Err(
@@ -267,6 +285,23 @@ mod tests {
             Parsed::Run(o) => Ok(*o),
             Parsed::Help => panic!("unexpected help"),
         }
+    }
+
+    #[test]
+    fn upload_roots_only_for_a_plain_stdio_server() {
+        assert_eq!(run(&["--upload-root", "/x"]).unwrap().upload_roots, ["/x"]);
+        for bad in [
+            &["--upload-root", "/x", "--http", "127.0.0.1:1"][..],
+            &["--upload-root", "/x", "--data", "l"][..],
+            &["--upload-root", "/x", "--hub", "--data", "l"][..],
+        ] {
+            assert!(run(bad).unwrap_err().contains("--upload-root"), "{bad:?}");
+        }
+        assert_eq!(
+            run(&["--blob-quota", "1000"]).unwrap().blob_quota,
+            Some(1000)
+        );
+        assert!(run(&["--blob-quota", "lots"]).is_err());
     }
 
     fn opts_http(addr: &str) -> Opts {

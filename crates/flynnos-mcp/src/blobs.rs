@@ -19,7 +19,8 @@ use flynnos_items::store::BlobIn;
 use flynnos_tron::Done;
 use rmcp::model::{CallToolResult, ContentBlock, Resource};
 use serde_json::{Value, json};
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -38,39 +39,84 @@ pub fn blob_uri(hash: &str) -> String {
 /// Where uploads go and which local paths may be read.
 #[derive(Clone, Debug)]
 pub struct Uploads {
-    /// The blob store root (`<data_dir>/blobs`).
+    /// The blob store root (`<data_dir>/blobs`), canonical.
     pub dir: PathBuf,
-    /// Directories a `{path}` upload may read from, canonical. Empty: path
-    /// uploads are refused.
-    pub roots: Vec<PathBuf>,
+    /// Directories a `{path}` upload may read from: (as given, canonical).
+    /// Empty: path uploads are refused. Only a local stdio server without
+    /// the shared service has any (the binary refuses them elsewhere).
+    pub roots: Vec<(PathBuf, PathBuf)>,
     pub max_file: u64,
+    /// The store quota (`--blob-quota`).
     pub max_total: u64,
 }
 
+/// The default store quota: small enough for a CM4's disk.
+pub const DEFAULT_QUOTA: u64 = 8 * 1024 * 1024 * 1024;
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// The one answer for a path that may not be uploaded, whatever the reason
+/// (outside the roots, missing, a link, not a regular file): it says
+/// nothing about what is at the path and does not repeat it.
+const NOT_UPLOADABLE: &str = "that path is not a regular file this server may upload (it must be under an upload root, with no links or .. in the way)";
+
 impl Uploads {
-    /// `roots` are made canonical here; one that does not exist is an error.
-    pub fn new(dir: PathBuf, roots: &[PathBuf]) -> Result<Uploads, String> {
+    /// The blob store at `dir` (created if missing). Each root must exist
+    /// and is made canonical; a root that is `/` or that overlaps the blob
+    /// store or `data_dir` is refused.
+    pub fn new(
+        dir: PathBuf,
+        roots: &[PathBuf],
+        data_dir: Option<&Path>,
+        max_total: u64,
+    ) -> Result<Uploads, String> {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("blob store {}: {e}", dir.display()))?;
+        let dir = std::fs::canonicalize(&dir)
+            .map_err(|e| format!("blob store {}: {e}", dir.display()))?;
+        let data = match data_dir {
+            Some(d) => Some(
+                std::fs::canonicalize(d).map_err(|e| format!("data dir {}: {e}", d.display()))?,
+            ),
+            None => None,
+        };
         let mut out = Vec::new();
         for r in roots {
+            if !r.is_absolute() {
+                return Err(format!("upload root {} must be absolute", r.display()));
+            }
             let c = std::fs::canonicalize(r)
                 .map_err(|e| format!("upload root {}: {e}", r.display()))?;
             if !c.is_dir() {
                 return Err(format!("upload root {} is not a directory", r.display()));
             }
-            out.push(c);
+            if c.parent().is_none() {
+                return Err("an upload root cannot be /".into());
+            }
+            if overlaps(&c, &dir) || data.as_ref().is_some_and(|d| overlaps(&c, d)) {
+                return Err(format!(
+                    "upload root {} overlaps the data or blob directory",
+                    r.display()
+                ));
+            }
+            out.push((r.clone(), c));
         }
-        let d = flynnos_blobs::StoreConfig::default();
         Ok(Uploads {
             dir,
             roots: out,
-            max_file: d.max_file_bytes,
-            max_total: d.max_total_bytes,
+            max_file: flynnos_blobs::StoreConfig::default().max_file_bytes,
+            max_total,
         })
     }
 
-    /// The canonical file `p` names, if it is a regular file under a root.
-    /// Symlinks are followed first, so a link out of a root is refused.
-    fn allowed(&self, p: &str) -> Result<PathBuf, (&'static str, String)> {
+    /// Open the file `p` names for upload: checked against the roots as
+    /// written (no `.` or `..`), opened without following a final link and
+    /// without blocking (a FIFO cannot hang the call), required to be a
+    /// regular file, and its real path, read back from the open file,
+    /// checked against the roots again (a linked parent directory). Returns
+    /// the open file and the caller's own file name.
+    fn open_path(&self, p: &str) -> Result<(File, String), (&'static str, String)> {
         let path = Path::new(p);
         if !path.is_absolute() {
             return Err(("invalid_argument", "path must be absolute".into()));
@@ -78,21 +124,35 @@ impl Uploads {
         if self.roots.is_empty() {
             return Err((
                 "not_permitted",
-                "no upload roots are configured on this server (flynnos-mcp --upload-root DIR); send the file as base64 instead".into(),
+                "path uploads are off on this server; send the file as base64 instead".into(),
             ));
         }
-        let c = std::fs::canonicalize(path)
-            .map_err(|_| ("not_found", format!("{p} does not exist or cannot be read")))?;
-        if !self.roots.iter().any(|r| c.starts_with(r)) {
-            return Err((
-                "not_permitted",
-                format!("{p} is outside the configured upload roots"),
-            ));
+        let deny = || ("not_permitted", NOT_UPLOADABLE.to_owned());
+        use std::path::Component::{Normal, RootDir};
+        if !path.components().all(|c| matches!(c, RootDir | Normal(_))) {
+            return Err(deny());
         }
-        if !c.is_file() {
-            return Err(("invalid_argument", format!("{p} is not a regular file")));
+        if !self
+            .roots
+            .iter()
+            .any(|(given, canon)| path.starts_with(given) || path.starts_with(canon))
+        {
+            return Err(deny());
         }
-        Ok(c)
+        let f = open_nofollow(path).map_err(|_| deny())?;
+        let real = real_path(&f).ok_or_else(deny)?;
+        if !f.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(deny());
+        }
+        if !self.roots.iter().any(|(_, canon)| real.starts_with(canon)) {
+            return Err(deny());
+        }
+        blocking(&f).map_err(|_| deny())?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok((f, name))
     }
 
     /// Open the blob store, waiting a little for another process using it.
@@ -107,6 +167,92 @@ impl Uploads {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn open_nofollow(p: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(p)
+}
+
+#[cfg(not(unix))]
+fn open_nofollow(_: &Path) -> std::io::Result<File> {
+    Err(std::io::Error::other("path uploads need Unix"))
+}
+
+/// Where an open file really is.
+#[cfg(target_os = "linux")]
+fn real_path(f: &File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn real_path(f: &File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
+    // SAFETY: F_GETPATH writes at most MAXPATHLEN (PATH_MAX) bytes plus a
+    // NUL into the buffer, which is larger than that.
+    let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if r == -1 {
+        return None;
+    }
+    let n = buf.iter().position(|b| *b == 0)?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n])))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn real_path(_: &File) -> Option<PathBuf> {
+    None
+}
+
+/// Clear O_NONBLOCK again once the file is known to be a regular file.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn blocking(f: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = f.as_raw_fd();
+    // SAFETY: F_GETFL/F_SETFL on a descriptor this function borrows; only
+    // the O_NONBLOCK status flag changes.
+    let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if fl == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, fl & !libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn blocking(_: &File) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// SHA-256, size and first bytes of `r`, read up to `max + 1` bytes.
+fn digest(mut r: impl Read, max: u64) -> std::io::Result<(String, u64, Vec<u8>)> {
+    let mut h = disc_sha256::Sha256::new();
+    let mut head = Vec::new();
+    let mut size = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if head.len() < 512 {
+            let k = (512 - head.len()).min(n);
+            head.extend_from_slice(&buf[..k]);
+        }
+        h.update(&buf[..n]);
+        size += n as u64;
+        if size > max {
+            break;
+        }
+    }
+    Ok((flynnos_blobs::BlobId(h.finalize()).hex(), size, head))
 }
 
 /// Decode standard base64 (with or without padding; whitespace ignored).
@@ -143,7 +289,7 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
 
 /// One file of an `upload` call, checked and ready to store.
 enum Src {
-    Path(PathBuf, String),
+    File(File, String),
     Bytes(Vec<u8>, String),
 }
 
@@ -237,34 +383,44 @@ where
             );
         };
         let files = args["files"].as_array().cloned().unwrap_or_default();
+        // a remote caller never reads this machine's files
+        let paths_ok = who.scopes.is_none();
         let mut srcs = Vec::new();
         let mut errs = Vec::new();
         for (i, f) in files.iter().enumerate() {
             let at = format!("/files/{i}");
             match (f.get("path"), f.get("base64")) {
-                (Some(Value::String(p)), None) => match up.allowed(p) {
-                    Ok(c) => {
-                        let name = c
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "file".into());
-                        srcs.push(Src::Path(c, name));
+                (Some(Value::String(_)), None) if !paths_ok => errs.push(err(
+                    format!("{at}/path"),
+                    "not_permitted",
+                    "a remote connection cannot upload by path; send the file as base64".into(),
+                )),
+                (Some(Value::String(p)), None) => {
+                    if f.get("filename").is_some() {
+                        errs.push(err(format!("{at}/filename"), "invalid_argument", "filename goes with base64; a path upload is named by its path".into()));
+                        continue;
                     }
-                    Err((code, m)) => errs.push(err(format!("{at}/path"), code, m)),
-                },
+                    match up.open_path(p) {
+                        Ok((file, name)) => match flynnos_links::filename_ok(&name) {
+                            Ok(()) => srcs.push(Src::File(file, name)),
+                            Err(m) => errs.push(err(format!("{at}/path"), "invalid_argument", format!("the file's name cannot be shown: {m}"))),
+                        },
+                        Err((code, m)) => errs.push(err(format!("{at}/path"), code, m)),
+                    }
+                }
                 (None, Some(Value::String(b))) => {
                     let name = f["filename"].as_str().unwrap_or("").to_owned();
-                    if name.is_empty() {
+                    if let Err(m) = flynnos_links::filename_ok(&name) {
                         errs.push(err(
                             format!("{at}/filename"),
                             "invalid_argument",
-                            "filename is required with base64".into(),
+                            format!("filename is required with base64: {m}"),
                         ));
                         continue;
                     }
                     // 4 characters carry 3 bytes: refuse before decoding
                     if b.len() / 4 * 3 > MAX_INLINE + 3 {
-                        errs.push(err(format!("{at}/base64"), "payload_too_large", format!("inline files are at most {MAX_INLINE} bytes; put bigger ones under an upload root and send the path")));
+                        errs.push(err(format!("{at}/base64"), "payload_too_large", format!("inline files are at most {MAX_INLINE} bytes")));
                         continue;
                     }
                     match base64_decode(b) {
@@ -294,50 +450,76 @@ where
         if !errs.is_empty() {
             return arg_refused(self.def(op), &errs);
         }
-        // bytes first (content-addressed, so a retry stores nothing new),
-        // then one ledger batch for the hashes not yet recorded
-        let store = match up.open() {
-            Ok(s) => s,
-            Err(e) => return self.blob_error(op, e),
-        };
-        let mut stored = Vec::new();
-        for s in &srcs {
-            let (put, name) = match s {
-                Src::Path(p, name) => {
-                    let f = match std::fs::File::open(p) {
-                        Ok(f) => f,
-                        Err(e) => return self.blob_error(op, e.into()),
-                    };
-                    (store.put(f.take(up.max_file + 1)), name)
-                }
-                Src::Bytes(b, name) => (store.put_bytes(b), name),
+        // hash first, so a replayed or reused key stores nothing
+        let mut recs = Vec::with_capacity(srcs.len());
+        for s in &mut srcs {
+            let d = match s {
+                Src::File(f, _) => digest(&mut *f, up.max_file).and_then(|d| {
+                    f.rewind()?;
+                    Ok(d)
+                }),
+                Src::Bytes(b, _) => digest(b.as_slice(), up.max_file),
             };
-            match put {
-                Ok(o) => stored.push((o, name.clone())),
-                Err(e) => return self.blob_error(op, e),
+            match d {
+                Ok((_, size, _)) if size > up.max_file => {
+                    return self.blob_error(
+                        op,
+                        flynnos_blobs::Error::FileTooLarge { limit: up.max_file },
+                    );
+                }
+                Ok((hash, size, head)) => recs.push(BlobIn {
+                    hash,
+                    size,
+                    mime: flynnos_blobs::sniff_media_type(&head).to_owned(),
+                }),
+                Err(e) => return self.blob_error(op, e.into()),
             }
         }
-        drop(store);
-        let recs: Vec<BlobIn> = stored
+        let key = args["idempotency_key"].as_str().unwrap_or("").to_owned();
+        let principal = self.principal(&actor);
+        let names: Vec<String> = srcs
             .iter()
-            .map(|(o, _)| BlobIn {
-                hash: o.id.hex(),
-                size: o.size,
-                mime: flynnos_blobs::sniff_media_type(&o.head).to_owned(),
+            .map(|s| match s {
+                Src::File(_, n) | Src::Bytes(_, n) => n.clone(),
             })
             .collect();
-        let key = args["idempotency_key"].as_str().unwrap_or("").to_owned();
+        let early = self.tron.upload_seen(&principal, &recs, &key);
+        if early.is_none() {
+            // then the bytes (content-addressed: a retry stores nothing new),
+            // then one ledger batch for the hashes not yet recorded
+            let store = match up.open() {
+                Ok(s) => s,
+                Err(e) => return self.blob_error(op, e),
+            };
+            for (s, r) in srcs.into_iter().zip(&recs) {
+                let put = match s {
+                    Src::File(f, _) => store.put(f.take(up.max_file + 1)),
+                    Src::Bytes(b, _) => store.put_bytes(&b),
+                };
+                match put {
+                    Ok(o) if o.id.hex() == r.hash => {}
+                    Ok(_) => {
+                        return write_refused(op, "conflict", "a file changed while it was being uploaded; nothing was recorded, send it again".into(), json!({}), json!({}));
+                    }
+                    Err(e) => return self.blob_error(op, e),
+                }
+            }
+        }
         let rows = |existed: &[bool]| -> Vec<Value> {
             recs.iter()
-                .zip(&stored)
+                .zip(&names)
                 .zip(existed)
-                .map(|((r, (_, name)), ex)| {
+                .map(|((r, name), ex)| {
                     json!({"blob": format!("blob:sha256:{}", r.hash), "size": r.size, "mime": r.mime,
                         "filename": name, "existed": ex, "resource_link": blob_uri(&r.hash)})
                 })
                 .collect()
         };
-        match self.tron.record_blobs(&self.principal(&actor), &recs, &key) {
+        let done = match early {
+            Some(d) => Ok(d),
+            None => self.tron.record_blobs(&principal, &recs, &key),
+        };
+        match done {
             Ok(Done::Applied((existed, c))) => {
                 let blobs = rows(&existed);
                 let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": op,

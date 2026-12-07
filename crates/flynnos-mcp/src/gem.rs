@@ -63,8 +63,13 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
         "the blob store upload writes to; default blobs beside --data",
     ),
     (
+        "--blob-quota",
+        "BYTES",
+        "the most bytes the blob store may hold; default 8 GiB",
+    ),
+    (
         "--upload-root",
         "DIR",
-        "a directory upload may read local files from (repeatable)",
+        "a directory upload may read local files from (repeatable; stdio without --data only)",
     ),
 ];

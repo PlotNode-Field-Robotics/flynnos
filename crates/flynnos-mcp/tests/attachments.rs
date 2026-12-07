@@ -67,7 +67,15 @@ fn t_with(tag: &str, blobs: bool) -> T {
             time_zone: HomeZone::default(),
         },
     )
-    .with_uploads(Uploads::new(dir.join("blobs"), &[dir.join("root")]).unwrap());
+    .with_uploads(
+        Uploads::new(
+            dir.join("blobs"),
+            &[dir.join("root")],
+            None,
+            flynnos_mcp::blobs::DEFAULT_QUOTA,
+        )
+        .unwrap(),
+    );
     T { core, clock, dir }
 }
 
@@ -81,9 +89,27 @@ fn who() -> Ident {
     }
 }
 
+fn remote() -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: "remote-x".into(),
+            session: "r".into(),
+        }),
+        scopes: Some(flynnos_auth::ScopeSet::full_agent()),
+    }
+}
+
 impl T {
     fn call(&self, name: &str, args: Value) -> (Value, bool, rmcp::model::CallToolResult) {
-        let r = self.core.call(name, args.as_object().cloned(), &who());
+        self.call_as(name, args, &who())
+    }
+    fn call_as(
+        &self,
+        name: &str,
+        args: Value,
+        w: &Ident,
+    ) -> (Value, bool, rmcp::model::CallToolResult) {
+        let r = self.core.call(name, args.as_object().cloned(), w);
         let sc = r.structured_content.clone().unwrap_or(Value::Null);
         (sc, r.is_error.unwrap_or(false), r)
     }
@@ -355,4 +381,194 @@ fn inline_files_over_one_mebibyte_are_refused() {
     assert!(err);
     assert_eq!(sc["mws"]["code"], "payload_too_large", "{sc}");
     assert_eq!(t.core.store.read(|v, _| v.blobs.len()), 0);
+}
+
+fn up_path(t: &T, p: &std::path::Path, key: &str) -> (Value, bool) {
+    let (sc, err, _) = t.call(
+        "upload",
+        json!({"files": [{"path": p}], "idempotency_key": key}),
+    );
+    (sc, err)
+}
+
+/// The refusal for a path outside the roots is the same whatever is there,
+/// and never repeats the path.
+#[test]
+fn outside_paths_get_one_answer_that_tells_nothing() {
+    let t = t_with("oracle", true);
+    let exists = t.dir.join("outside").join("real.txt");
+    std::fs::write(&exists, b"x").unwrap();
+    let missing = t.dir.join("outside").join("nothing-here.txt");
+    let (a, ea) = up_path(&t, &exists, "key-up-000070");
+    let (b, eb) = up_path(&t, &missing, "key-up-000071");
+    assert!(ea && eb);
+    assert_eq!(a["error"], b["error"], "same answer for a file and no file");
+    assert!(!a.to_string().contains("real.txt"));
+    assert!(!a.to_string().contains("outside"));
+    // inside the roots, a missing file gets that same answer too
+    let (c, _) = up_path(&t, &t.dir.join("root").join("gone.txt"), "key-up-000072");
+    assert_eq!(c["error"], a["error"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_parent_directory_out_of_the_root_is_refused() {
+    let t = t_with("parentlink", true);
+    std::fs::write(t.dir.join("outside").join("secret.txt"), b"secret").unwrap();
+    std::os::unix::fs::symlink(t.dir.join("outside"), t.dir.join("root").join("door")).unwrap();
+    let (sc, err) = up_path(
+        &t,
+        &t.dir.join("root").join("door").join("secret.txt"),
+        "key-up-000080",
+    );
+    assert!(err);
+    assert_eq!(sc["mws"]["code"], "not_permitted", "{sc}");
+    // a linked directory that stays inside the root is fine
+    std::fs::create_dir(t.dir.join("root").join("sub")).unwrap();
+    std::fs::write(t.dir.join("root").join("sub").join("ok.txt"), b"fine").unwrap();
+    std::os::unix::fs::symlink(
+        t.dir.join("root").join("sub"),
+        t.dir.join("root").join("alias"),
+    )
+    .unwrap();
+    let (sc, err) = up_path(
+        &t,
+        &t.dir.join("root").join("alias").join("ok.txt"),
+        "key-up-000081",
+    );
+    assert!(!err, "{sc}");
+    assert_eq!(sc["data"]["blobs"][0]["filename"], "ok.txt");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_refused_without_hanging() {
+    let t = t_with("fifo", true);
+    let p = t.dir.join("root").join("pipe");
+    let ok = std::process::Command::new("mkfifo")
+        .arg(&p)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let start = std::time::Instant::now();
+    let (sc, err) = up_path(&t, &p, "key-up-000090");
+    assert!(err);
+    assert_eq!(sc["mws"]["code"], "not_permitted", "{sc}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// Best effort: a file swapped for a link to outside the root while uploads
+/// run is never stored from outside.
+#[cfg(unix)]
+#[test]
+fn a_file_swapped_for_a_link_mid_flight_never_leaks() {
+    let t = t_with("swap", true);
+    let secret = t.dir.join("outside").join("secret.txt");
+    std::fs::write(&secret, b"top secret bytes").unwrap();
+    let secret_hash = flynnos_blobs::BlobId::of(b"top secret bytes").hex();
+    let target = t.dir.join("root").join("swap.txt");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flip = {
+        let (stop, target, secret) = (stop.clone(), target.clone(), secret.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&target);
+                let _ = std::fs::write(&target, b"harmless");
+                let _ = std::fs::remove_file(&target);
+                let _ = std::os::unix::fs::symlink(&secret, &target);
+            }
+        })
+    };
+    for i in 0..200 {
+        let _ = up_path(&t, &target, &format!("key-swap-{i:06}"));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    flip.join().unwrap();
+    assert!(!t.core.store.read(|v, _| v.blobs.contains_key(&secret_hash)));
+    assert!(
+        !t.dir
+            .join("blobs")
+            .join("blobs")
+            .join("sha256")
+            .join(&secret_hash[..2])
+            .join(&secret_hash)
+            .exists()
+    );
+}
+
+#[test]
+fn a_remote_caller_cannot_upload_by_path_but_can_send_base64() {
+    let t = t_with("remote", true);
+    let f = t.dir.join("root").join("a.txt");
+    std::fs::write(&f, b"x").unwrap();
+    let (sc, err, _) = t.call_as(
+        "upload",
+        json!({"files": [{"path": f}], "idempotency_key": "key-up-000100"}),
+        &remote(),
+    );
+    assert!(err);
+    assert_eq!(sc["mws"]["code"], "not_permitted", "{sc}");
+    let (sc, err, _) = t.call_as("upload", json!({"files": [{"base64": PNG_1X1, "filename": "a.png"}], "idempotency_key": "key-up-000101"}), &remote());
+    assert!(!err, "{sc}");
+}
+
+#[test]
+fn roots_may_not_be_slash_or_overlap_the_stores() {
+    let d = std::env::temp_dir().join(format!("fmatt-roots-{}", std::process::id()));
+    std::fs::create_dir_all(d.join("data").join("blobs")).unwrap();
+    std::fs::create_dir_all(d.join("docs")).unwrap();
+    let q = flynnos_mcp::blobs::DEFAULT_QUOTA;
+    let blobs = d.join("data").join("blobs");
+    let data = d.join("data");
+    for bad in [PathBuf::from("/"), d.clone(), data.clone(), blobs.clone()] {
+        assert!(
+            Uploads::new(blobs.clone(), std::slice::from_ref(&bad), Some(&data), q).is_err(),
+            "{}",
+            bad.display()
+        );
+    }
+    assert!(Uploads::new(blobs.clone(), &[d.join("docs")], Some(&data), q).is_ok());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_reused_key_stores_no_bytes() {
+    let t = t_with("reuse", true);
+    upload_png(&t, "key-up-000110");
+    let other = "aGVsbG8gd29ybGQ=";
+    let (sc, err, _) = t.call("upload", json!({"files": [{"base64": other, "filename": "h.txt"}], "idempotency_key": "key-up-000110"}));
+    assert!(err);
+    assert_eq!(sc["mws"]["code"], "idempotency_key_reused", "{sc}");
+    let h = flynnos_blobs::BlobId::of(b"hello world").hex();
+    assert!(
+        !t.dir
+            .join("blobs")
+            .join("blobs")
+            .join("sha256")
+            .join(&h[..2])
+            .join(&h)
+            .exists()
+    );
+}
+
+#[test]
+fn hidden_characters_are_refused_in_names_and_captions() {
+    let t = t_with("hidden", true);
+    t.seed();
+    for name in [
+        "evil\u{202e}gnp.exe",
+        "a\u{1b}[31m.png",
+        "zw\u{200b}.png",
+        "a/b.png",
+    ] {
+        let (sc, err, _) = t.call("upload", json!({"files": [{"base64": PNG_1X1, "filename": name}], "idempotency_key": "key-up-000120"}));
+        assert!(err, "{name:?}");
+        assert_eq!(sc["error"]["code"], "invalid_argument", "{name:?} {sc}");
+    }
+    let blob = upload_png(&t, "key-up-000121")["data"]["blobs"][0]["blob"].clone();
+    let p = t.plan_err(json!([{"op":"attach","id":"FT-1","blob":blob,"filename":"ok.png","caption":"see \u{1b}[2J here"}]));
+    assert_eq!(p["path"], "/ops/0/filename");
+    let p = t.plan_err(json!([{"op":"link","from":"FT-1","type":"attachment","to":blob,"meta":{"filename":"x\u{2066}.png"}}]));
+    assert_eq!(p["path"], "/ops/0/meta");
 }

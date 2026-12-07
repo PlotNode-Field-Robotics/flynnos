@@ -76,3 +76,85 @@ impl LinkExtra {
 
 pub const MAX_NOTE: usize = 500;
 pub const MAX_FILENAME: usize = 255;
+/// Longest attachment caption, in characters.
+pub const MAX_CAPTION: usize = 500;
+
+/// Text shown to people (a file name, a caption): no control characters
+/// (so no terminal escapes or newlines), no bidi overrides or isolates, no
+/// zero-width or other invisible format characters.
+pub fn display_text_ok(s: &str) -> bool {
+    !s.chars().any(|c| c.is_control() || is_format(c))
+}
+
+/// An attachment's display name: one name (no `/` or `\\`, not `.` or
+/// `..`), 1 to [`MAX_FILENAME`] characters, [`display_text_ok`].
+pub fn filename_ok(f: &str) -> Result<(), String> {
+    if f.trim().is_empty() || f == "." || f == ".." {
+        return Err("a filename is not empty, . or ..".into());
+    }
+    if f.contains(['/', '\\']) {
+        return Err("a filename is one name, with no / or \\".into());
+    }
+    if f.chars().count() > MAX_FILENAME {
+        return Err(format!("a filename is at most {MAX_FILENAME} characters"));
+    }
+    if !display_text_ok(f) {
+        return Err("a filename has no control, bidi or invisible characters".into());
+    }
+    Ok(())
+}
+
+/// Unicode format characters (category Cf) and the soft hyphen.
+fn is_format(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD
+        | 0x0600..=0x0605
+        | 0x061C
+        | 0x06DD
+        | 0x070F
+        | 0x0890..=0x0891
+        | 0x08E2
+        | 0x180E
+        | 0x200B..=0x200F
+        | 0x202A..=0x202E
+        | 0x2060..=0x2064
+        | 0x2066..=0x206F
+        | 0xFEFF
+        | 0xFFF9..=0xFFFB
+        | 0x110BD
+        | 0x110CD
+        | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A
+        | 0xE0001
+        | 0xE0020..=0xE007F)
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    #[test]
+    fn filenames_and_captions_refuse_hidden_characters() {
+        assert!(filename_ok("wiring.jpg").is_ok());
+        assert!(filename_ok("Schaltplan ü.pdf").is_ok());
+        for bad in [
+            "",
+            " ",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a\u{1b}[31m",
+            "evil\u{202e}gpj.exe",
+            "a\u{200b}b",
+            "a\nb",
+        ] {
+            assert!(filename_ok(bad).is_err(), "{bad:?}");
+        }
+        assert!(filename_ok(&"x".repeat(256)).is_err());
+        assert!(display_text_ok("the panel, left side"));
+        assert!(!display_text_ok("x\u{2066}y"));
+        assert!(!display_text_ok("bell\u{7}"));
+    }
+}

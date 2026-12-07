@@ -700,23 +700,22 @@ impl<'a> Parser<'a> {
         if let Some(m) = o.get("meta") {
             let ok = m.as_object().is_some_and(|m| {
                 m.keys().all(|k| k == "filename" || k == "caption")
-                    && m.get("filename").is_some_and(Value::is_string)
-                    && m.get("filename").and_then(Value::as_str).is_some_and(|f| {
-                        !f.is_empty()
-                            && !f.contains(['/', '\\'])
-                            && !f.chars().any(|c| c.is_control())
-                            && f != "."
-                            && f != ".."
+                    && m.get("filename")
+                        .and_then(Value::as_str)
+                        .is_some_and(|f| flynnos_links::filename_ok(f).is_ok())
+                    && m.get("caption").is_none_or(|c| {
+                        c.as_str().is_some_and(|t| {
+                            t.chars().count() <= flynnos_links::MAX_CAPTION
+                                && flynnos_links::display_text_ok(t)
+                        })
                     })
-                    && m.get("caption")
-                        .is_none_or(|c| c.as_str().is_some_and(|t| t.chars().count() <= 500))
             });
             if ok {
                 x.meta = Some(m.clone());
             } else {
                 self.bad(
                     &format!("{path}/meta"),
-                    "meta is {\"filename\":\"...\",\"caption\":\"...\"} (caption is optional)",
+                    "meta is {\"filename\":\"...\",\"caption\":\"...\"} (caption is optional, at most 500 characters); neither may hold control, bidi or invisible characters",
                 );
             }
         }
@@ -1281,7 +1280,7 @@ impl<'a> Parser<'a> {
                 for p in &mut self.problems[n_meta..] {
                     if p.path == format!("{path}/meta") {
                         p.path = format!("{path}/filename");
-                        p.message = "filename is one name (no / or \\, no control characters); caption is at most 500 characters".into();
+                        p.message = "filename is one name (no / or \\, at most 255 characters); caption is at most 500 characters; neither may hold control, bidi or invisible characters".into();
                     }
                 }
                 if extra.meta.is_none() {

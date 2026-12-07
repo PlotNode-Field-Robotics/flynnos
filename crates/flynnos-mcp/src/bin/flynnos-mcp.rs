@@ -162,8 +162,19 @@ where
         })
     });
     let roots: Vec<std::path::PathBuf> = o.upload_roots.iter().map(Into::into).collect();
+    let data_dir = o.data.as_ref().and_then(|d| {
+        std::path::absolute(d)
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    });
+    let quota = o.blob_quota.unwrap_or(flynnos_mcp::blobs::DEFAULT_QUOTA);
     let core = match dir {
-        Some(d) => core.with_uploads(flynnos_mcp::blobs::Uploads::new(d, &roots)?),
+        Some(d) => core.with_uploads(flynnos_mcp::blobs::Uploads::new(
+            d,
+            &roots,
+            data_dir.as_deref(),
+            quota,
+        )?),
         None => core,
     };
     Ok(Arc::new(core))
@@ -306,12 +317,18 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
     ];
     // the service that starts first takes this client's blob store and
     // upload roots (they belong to the ledger's box, not to one window)
+    // the service that starts first takes this client's blob store (made
+    // absolute and canonical here, so the service's working directory does
+    // not matter); upload roots are never forwarded (path uploads are for a
+    // plain stdio server only)
     let mut args = args;
     if let Some(b) = &o.blobs {
-        args.extend(["--blobs".to_string(), b.clone()]);
+        let _ = std::fs::create_dir_all(b);
+        let c = std::fs::canonicalize(b).unwrap_or_else(|e| die(&format!("--blobs {b}: {e}")));
+        args.extend(["--blobs".to_string(), c.display().to_string()]);
     }
-    for r in &o.upload_roots {
-        args.extend(["--upload-root".to_string(), r.clone()]);
+    if let Some(q) = o.blob_quota {
+        args.extend(["--blob-quota".to_string(), q.to_string()]);
     }
     // one window, one session: the same --agent in many windows stays apart
     let session = if o.session_set {

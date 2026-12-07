@@ -230,6 +230,15 @@ impl Interim {
     }
 }
 
+/// The request hash of an upload: the blobs it names, in order.
+fn upload_hash(blobs: &[BlobIn]) -> String {
+    let list: Vec<Value> = blobs
+        .iter()
+        .map(|b| json!([b.hash, b.size, b.mime]))
+        .collect();
+    hash_value(&json!({"op": "upload", "blobs": list}))
+}
+
 /// The idempotency gate, through the kernel's one decision function: `None`
 /// when the call should write.
 fn gate<T>(im: &Interim, st: KeyState) -> Option<Done<T>> {
@@ -352,6 +361,19 @@ where
         Ok(Done::Applied(c))
     }
 
+    /// Has `who` already used `key`? Asked before any bytes are stored, so a
+    /// replayed or reused key leaves nothing behind. `None`: go ahead (the
+    /// write itself checks again under the lock).
+    pub fn upload_seen(
+        &self,
+        who: &Principal,
+        blobs: &[BlobIn],
+        key: &str,
+    ) -> Option<Done<(Vec<bool>, Committed)>> {
+        let im = self.im();
+        gate(&im, im.check(&who.actor().agent, key, &upload_hash(blobs)))
+    }
+
     /// Record uploaded blobs (tickets-spec §6, the `upload` tool): the bytes
     /// are already in the blob store; this writes one `BlobRecorded` ledger
     /// record per hash not yet recorded, in one batch under one key. Like a
@@ -371,11 +393,7 @@ where
             });
         }
         let actor = who.actor();
-        let list: Vec<Value> = blobs
-            .iter()
-            .map(|b| json!([b.hash, b.size, b.mime]))
-            .collect();
-        let hash = hash_value(&json!({"op": "upload", "blobs": list}));
+        let hash = upload_hash(blobs);
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
