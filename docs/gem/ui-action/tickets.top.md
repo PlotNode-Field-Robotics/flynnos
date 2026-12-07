@@ -2,6 +2,7 @@
 id: tickets.top
 kind: ui-action
 summary: First ticket (action tickets.top)
+group: move
 spec_hash: b664ba462d3839cd
 ---
 

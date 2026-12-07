@@ -2,6 +2,7 @@
 id: tickets.jump
 kind: ui-action
 summary: Jump to a ticket by number (action tickets.jump)
+group: move
 spec_hash: 40513db65041c143
 ---
 

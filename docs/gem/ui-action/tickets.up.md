@@ -2,6 +2,7 @@
 id: tickets.up
 kind: ui-action
 summary: Previous ticket (action tickets.up)
+group: move
 spec_hash: 34fae51fc141d5bd
 ---
 

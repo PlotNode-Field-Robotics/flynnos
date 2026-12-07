@@ -2,6 +2,7 @@
 id: tickets.open
 kind: ui-action
 summary: Open the ticket (narrow: show it full) (action tickets.open)
+group: open
 spec_hash: a5e869c8969a31bf
 ---
 

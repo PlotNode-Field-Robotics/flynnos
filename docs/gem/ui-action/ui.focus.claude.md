@@ -2,6 +2,7 @@
 id: ui.focus.claude
 kind: ui-action
 summary: Focus Claude · Live (action ui.focus.claude)
+group: move
 spec_hash: 2c164e1e150bfddc
 ---
 

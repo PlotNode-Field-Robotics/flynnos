@@ -2,6 +2,7 @@
 id: tickets.edit
 kind: ui-action
 summary: Edit a field of the ticket (action tickets.edit)
+group: change
 spec_hash: 4bf80e59f9923a26
 ---
 

@@ -2,6 +2,7 @@
 id: gem.next
 kind: ui-action
 summary: Next page in the list (action gem.next)
+group: move
 spec_hash: ff4047d2f70c141c
 ---
 

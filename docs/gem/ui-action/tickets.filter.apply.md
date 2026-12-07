@@ -2,6 +2,7 @@
 id: tickets.filter.apply
 kind: ui-action
 summary: Apply the filter (action tickets.filter.apply)
+group: filter
 spec_hash: bc1c8f4e2191ec5f
 ---
 

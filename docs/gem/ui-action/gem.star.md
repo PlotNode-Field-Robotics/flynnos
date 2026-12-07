@@ -2,6 +2,7 @@
 id: gem.star
 kind: ui-action
 summary: Star or unstar the page (action gem.star)
+group: change
 spec_hash: 18552bf9424b103d
 ---
 

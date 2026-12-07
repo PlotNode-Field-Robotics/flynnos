@@ -2,6 +2,7 @@
 id: ui.focus.up
 kind: ui-action
 summary: Focus the pane above (action ui.focus.up)
+group: move
 spec_hash: 29b4d3a1b1594fb4
 ---
 

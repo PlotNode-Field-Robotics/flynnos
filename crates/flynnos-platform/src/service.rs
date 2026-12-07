@@ -34,6 +34,11 @@ pub const PREVIEW_SERVICE_UNIT_PATH: &str = "/etc/systemd/system/flynnos-preview
 pub const PREVIEW_SOCKET: &str = "/run/flynnos-preview/preview.sock";
 /// Where the preview service looks for libpdfium (used when present).
 pub const PDFIUM_PATH: &str = "/usr/local/lib/flynnos/libpdfium.so";
+/// The one libpdfium build ARCADE may run: bblanchon/pdfium-binaries
+/// `chromium/8193`, `pdfium-linux-arm64.tgz`, its `lib/libpdfium.so`. The
+/// same pin is in arcade-build.yml and scripts/arcade-update.sh.
+pub const PDFIUM_BUILD: &str = "chromium/8193";
+pub const PDFIUM_SHA256: &str = "4ced453aed02683e722630a75d1d71d8cf41da509b6bfbf4c328526132016e74";
 
 /// Everything the unit/plist text depends on.
 #[derive(Clone, Debug)]
@@ -77,6 +82,9 @@ pub enum ServiceError {
     ExeNotReachable(PathBuf),
     /// A configured path the unit's ProtectHome would hide.
     PathHidden(PathBuf),
+    /// The libpdfium at [`PDFIUM_PATH`] is not the pinned build, or anyone
+    /// but root could change it.
+    BadPdfium(String),
     UnsupportedOs,
     NoHome,
 }
@@ -93,6 +101,10 @@ impl fmt::Display for ServiceError {
                 f,
                 "{} is under /home or /root, which the hardened unit hides; copy the binary to /usr/local/bin and run install from there",
                 p.display()
+            ),
+            ServiceError::BadPdfium(m) => write!(
+                f,
+                "{PDFIUM_PATH}: {m}; install the pinned build ({PDFIUM_BUILD}) with mode 0644, owned by root"
             ),
             ServiceError::PathHidden(p) => write!(
                 f,
@@ -282,6 +294,38 @@ LimitNOFILE=4096
 WantedBy=multi-user.target
 "
     )
+}
+
+/// Check a libpdfium before the preview service may load it: absent is fine
+/// (`Ok(false)`: PDFs are `deferred`); present, it must be a regular file
+/// (not a link), owned by `owner_uid`, mode exactly 0644, and its SHA-256
+/// must be [`PDFIUM_SHA256`].
+#[cfg(unix)]
+pub fn check_pdfium(path: &Path, owner_uid: u32) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !m.file_type().is_file() {
+        return Err("not a regular file".into());
+    }
+    if m.mode() & 0o7777 != 0o644 {
+        return Err(format!("mode is {:o}, not 644", m.mode() & 0o7777));
+    }
+    if m.uid() != owner_uid {
+        return Err(format!("owned by uid {}, not {owner_uid}", m.uid()));
+    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let hex: String = disc_sha256::sha256(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if hex != PDFIUM_SHA256 {
+        return Err(format!("sha256 is {hex}, not the pinned {PDFIUM_SHA256}"));
+    }
+    Ok(true)
 }
 
 /// The preview service's socket unit: root-owned, group `spec.user`, so
@@ -621,6 +665,7 @@ fn install_systemd(spec: &ServiceSpec, start: bool) -> Result<String, ServiceErr
     let dir = spec.exe.parent().unwrap_or(Path::new("/usr/local/bin"));
     let previews = dir.join("flynnos-previewd").is_file() && dir.join("flynnos-preview").is_file();
     if previews {
+        check_pdfium(Path::new(PDFIUM_PATH), 0).map_err(ServiceError::BadPdfium)?;
         fs::write(PREVIEW_SOCKET_UNIT_PATH, preview_socket_unit(spec))?;
         fs::write(PREVIEW_SERVICE_UNIT_PATH, preview_service_unit(spec))?;
     }
@@ -769,6 +814,32 @@ mod tests {
         assert!(!u.contains("ReadWritePaths"));
         let s = preview_socket_unit(&spec());
         assert!(s.contains("SocketGroup=flynnos") && s.contains("SocketMode=0660"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdfium_is_checked_for_mode_owner_and_hash() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = std::env::temp_dir().join(format!("fpdfium-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("libpdfium.so");
+        assert_eq!(check_pdfium(&p, 0), Ok(false), "absent is fine");
+        fs::write(&p, b"not the pinned build").unwrap();
+        let me = fs::metadata(&p).unwrap().uid();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(check_pdfium(&p, me).unwrap_err().contains("mode"));
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            check_pdfium(&p, me.wrapping_add(1))
+                .unwrap_err()
+                .contains("owned")
+        );
+        assert!(check_pdfium(&p, me).unwrap_err().contains("sha256"));
+        let l = d.join("link.so");
+        std::os::unix::fs::symlink(&p, &l).unwrap();
+        assert!(check_pdfium(&l, me).unwrap_err().contains("regular"));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

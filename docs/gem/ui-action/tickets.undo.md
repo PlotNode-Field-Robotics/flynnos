@@ -2,6 +2,7 @@
 id: tickets.undo
 kind: ui-action
 summary: Undo the last change (15 min) (action tickets.undo)
+group: change
 spec_hash: 65aad7946a6a92ce
 ---
 

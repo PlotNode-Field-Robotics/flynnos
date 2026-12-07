@@ -63,7 +63,24 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             for p in &r.problems {
                 println!("  FAIL {}: {}", p.key, p.text);
             }
-            Ok(if r.problems.is_empty() {
+            // the combined pages must match the template (F-042)
+            let mut stale = false;
+            match gem_check::combine::check(&root, &surface::ui_actions()) {
+                Ok(bad) => {
+                    for b in &bad {
+                        println!(
+                            "  FAIL combined page {b}. Run `cargo xtask gem-combine` and commit the result"
+                        );
+                    }
+                    stale = !bad.is_empty();
+                }
+                Err(e) if r.problems.is_empty() => {
+                    println!("  FAIL combined pages: {e}");
+                    stale = true;
+                }
+                Err(_) => {} // the page problems above say it already
+            }
+            Ok(if r.problems.is_empty() && !stale {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

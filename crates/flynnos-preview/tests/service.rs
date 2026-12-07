@@ -41,11 +41,14 @@ impl Drop for Service {
 fn start() -> Service {
     let dir = TempDir::new();
     let socket = dir.path().join("preview.sock");
+    // a relative --worker path, as CI's packaging check passes one
+    let worker = Path::new(env!("CARGO_BIN_EXE_flynnos-preview"));
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_flynnos-previewd"));
-    cmd.arg("--socket")
+    cmd.current_dir(worker.parent().unwrap())
+        .arg("--socket")
         .arg(&socket)
         .arg("--worker")
-        .arg(env!("CARGO_BIN_EXE_flynnos-preview"));
+        .arg(worker.file_name().unwrap());
     if let Some(p) = std::env::var_os("FLYNNOS_PDFIUM_LIB") {
         cmd.arg("--pdfium").arg(p);
     }
@@ -278,4 +281,43 @@ fn descriptors_must_be_one_read_only_regular_file() {
     );
     // the service is still fine
     assert_eq!(raw(&s.socket, req, &[ro.as_raw_fd()])["kind"], "image");
+}
+
+/// `flynnos-previewd --ask`: the smoke-test client ARCADE runs against the
+/// real unit.
+#[test]
+fn ask_mode_prints_the_checked_answer() {
+    let s = start();
+    let d = TempDir::new();
+    let p = d.path().join("pic.png");
+    std::fs::write(&p, data("pic.png")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_flynnos-previewd"))
+        .arg("--ask")
+        .arg(&s.socket)
+        .arg(&p)
+        .arg("image/png")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["kind"], "image");
+    assert_eq!(v["jail"]["seccomp"], "allowlist");
+    let out = Command::new(env!("CARGO_BIN_EXE_flynnos-previewd"))
+        .arg("--ask")
+        .arg(&s.socket)
+        .arg(&p)
+        .arg(JAIL_PROBE)
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["probe"]["open_file"], false, "{v}");
+    // no service: exit 1
+    let out = Command::new(env!("CARGO_BIN_EXE_flynnos-previewd"))
+        .arg("--ask")
+        .arg(d.path().join("none.sock"))
+        .arg(&p)
+        .arg("image/png")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
 }

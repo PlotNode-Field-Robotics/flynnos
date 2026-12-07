@@ -2,6 +2,7 @@
 id: ui.palette.open
 kind: ui-action
 summary: Command palette (action ui.palette.open)
+group: global
 spec_hash: fabda57513855101
 ---
 

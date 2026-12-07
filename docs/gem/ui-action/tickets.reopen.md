@@ -2,6 +2,7 @@
 id: tickets.reopen
 kind: ui-action
 summary: Reopen a closed ticket (action tickets.reopen)
+group: finish
 spec_hash: 0033bd45ce63f00a
 ---
 

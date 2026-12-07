@@ -2,6 +2,7 @@
 id: logs.level
 kind: ui-action
 summary: Logs: cycle the level floor (action logs.level)
+group: filter
 spec_hash: 74947432efcee326
 ---
 

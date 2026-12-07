@@ -61,16 +61,22 @@
 45-gem-back: backspace
 46-gem-star: *
 47-gem-favourites: F
-48-gem-closed: q
-# The shared viewer (F-024 phase 1), after the GEM viewer's steps. FT-1 has a PDF, a Markdown note and a picture. On the macOS runner
-# the jailed worker does not run (Linux only for now), so the PDF and the
+# The key pages: every screen's keys in one page, grouped. A letter jumps to
+# a group (`d` Finish, `v` Filter & views).
+48-gem-keys-search: F c / "tickets keys"
+49-gem-keys-page: enter l
+50-gem-keys-finish: d
+51-gem-keys-filter: v
+52-gem-closed: q
+# The shared viewer (F-024 phase 1), after the GEM viewer's steps.
+# FT-1 has a PDF, a Markdown note and a picture. On the macOS runner the jailed worker does not run (Linux only for now), so the PDF and the
 # picture show the honest fallback; the note is read, searched, edited with
 # its live preview and saved as a new version through upload + revise.
-49-viewer-open: t # "1" enter o wait=800
-50-viewer-pdf-text: t
-51-viewer-note: L
-52-viewer-search: / "breaker" enter
-53-viewer-edit: e j j o "- checked: the breaker is a 30 A double pole"
-54-viewer-saved: esc ctrl-s wait=900
-55-viewer-picture: L
-56-viewer-closed: esc
+53-viewer-open: t # "1" enter o wait=800
+54-viewer-pdf-text: t
+55-viewer-note: L
+56-viewer-search: / "breaker" enter
+57-viewer-edit: e j j o "- checked: the breaker is a 30 A double pole"
+58-viewer-saved: esc ctrl-s wait=900
+59-viewer-picture: L
+60-viewer-closed: esc

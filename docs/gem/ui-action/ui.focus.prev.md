@@ -2,6 +2,7 @@
 id: ui.focus.prev
 kind: ui-action
 summary: Focus the previous pane (action ui.focus.prev)
+group: move
 spec_hash: 0caffbd01e474c85
 ---
 

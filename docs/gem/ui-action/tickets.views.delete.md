@@ -2,6 +2,7 @@
 id: tickets.views.delete
 kind: ui-action
 summary: Delete the view (action tickets.views.delete)
+group: filter
 spec_hash: 34d6f05f5455bc4c
 ---
 

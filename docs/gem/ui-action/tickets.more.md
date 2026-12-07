@@ -2,6 +2,7 @@
 id: tickets.more
 kind: ui-action
 summary: Load the next page of the list (action tickets.more)
+group: open
 spec_hash: 27f95f54492c6baf
 ---
 

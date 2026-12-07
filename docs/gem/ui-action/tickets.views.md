@@ -2,6 +2,7 @@
 id: tickets.views
 kind: ui-action
 summary: Saved views (action tickets.views)
+group: filter
 spec_hash: a4bbfd7551542969
 ---
 

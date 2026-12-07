@@ -37,6 +37,15 @@ ELI5, examples, the why.
 
 `spec_hash` is the first 16 hex digits of the SHA-256 of the thing's spec, written out explicitly (never a `Debug` dump). `text_unchanged: <reason>` is the optional one-time exception below. A page containing `TODO: write` is a stub.
 
+## Combined pages for people (F-042)
+
+The per-thing pages are for CI checks and agent lookups. For people, `cargo xtask gem-combine` builds one page per screen from the ui-action pages, with one fixed template, into `docs/gem/screens/<screen>.md` (`tickets`, `logs`, `gem`, and `ui` for the keys that work everywhere). They are committed (readable on GitHub), embedded in the ARCADE build like every page (`cargo xtask gem-files`), and `get @gem` serves them as kind `screens`.
+
+- **Do not edit them.** Edit the ui-action pages and run `cargo xtask gem-combine`; `cargo xtask gem-combine --check` and `gem-check pr` (so CI) fail when one is stale.
+- **Every `ui-action` page needs a `group:` line** in its front matter: one of `move`, `open`, `create`, `change`, `filter`, `questions`, `finish`, `global` (shown as Move, Open & read, Create, Change, Filter & views, Questions, Finish, Global, in that order on every screen). `gem-check` fails a page without one. The list is `flynnos_ui_core::gem::groups`, shared with the viewer, where a letter on a key page jumps to the group.
+- **Page shape:** title, one-line purpose and the count; jump links to the groups with their counts; a cheat-sheet table of the whole screen; the details of each group (key, name, what, example, why) with back-to-top links; a key legend. Inside a group the first key sorts a-z, then Shift, then Ctrl, then leader sequences (`space t`), then everything else (symbols, `enter`, arrows); next/previous pairs stay together. Output is deterministic: no dates, fixed order.
+- **What a page needs to read well:** the action page's first paragraph is "what", then `Example:` and `Why:` paragraphs.
+
 ## What the hash covers, and what it does not
 
 | thing | spec |
@@ -68,10 +77,11 @@ Honest limits:
 ## Your workflow
 
 1. Add or change the thing. `cargo run -p gem-check -- list` shows the pages you owe.
-2. `cargo run -p gem-check -- seed` writes stubs for new things.
+2. `cargo run -p gem-check -- seed` writes stubs for new things. A new `ui-action` page also needs its `group:` line.
 3. Write the page (replace the `TODO: write` line).
 4. `cargo run -p gem-check -- --stamp <kind/id>` rewrites the `spec_hash` to match the code. It refuses a stub and a page whose text equals `origin/main`'s (use `--text-unchanged "why"` if the change truly needs no doc change). Do this after editing the text, never instead of it.
 5. A removed thing: delete its page (the nightly audit lists orphans).
+6. Changed a ui-action page or its group? `cargo xtask gem-combine`, then `cargo xtask gem-files` if pages were added or removed.
 
 ## Changing the checker needs Flynn's review
 
