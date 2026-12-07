@@ -34,8 +34,7 @@ fn uid() -> String {
 
 impl Box_ {
     fn new(name: &str) -> Box_ {
-        let root =
-            std::env::temp_dir().join(format!("flynnosd-owner-{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("fo-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("data")).unwrap();
         fs::create_dir_all(root.join("config")).unwrap();
@@ -66,6 +65,7 @@ impl Box_ {
         }
         c
     }
+    // keep the names short: a unix socket path may be at most 103 bytes on macOS
     fn start(&mut self, owner_uid: Option<&str>) {
         self.daemon = Some(
             self.cmd(&["run"], owner_uid)
@@ -129,7 +129,7 @@ fn the_service_refuses_a_peer_that_is_not_root() {
     if running_as_root() {
         return;
     }
-    let mut b = Box_::new("svcrefuses");
+    let mut b = Box_::new("refuse");
     // the service knows no test uid: the peer (this user) is not root
     b.start(None);
     let o = b.owner(&["add-category", "saw", "S.A.W."], Some(&uid()));
