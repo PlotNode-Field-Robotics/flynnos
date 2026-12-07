@@ -2,6 +2,7 @@
 id: tickets.answer
 kind: ui-action
 summary: Answer the question (owner only) (action tickets.answer)
+group: questions
 spec_hash: 60c7bfe3dd4cfc4c
 ---
 

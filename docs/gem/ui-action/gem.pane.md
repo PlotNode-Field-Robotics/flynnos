@@ -2,6 +2,7 @@
 id: gem.pane
 kind: ui-action
 summary: Switch between the list and the page (action gem.pane)
+group: move
 spec_hash: d1ae1c00f20f7e31
 ---
 

@@ -2,6 +2,7 @@
 id: tickets.capture
 kind: ui-action
 summary: Quick capture: one line = one idea (action tickets.capture)
+group: create
 spec_hash: 028a01c166c6e613
 ---
 

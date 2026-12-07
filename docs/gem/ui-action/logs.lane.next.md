@@ -2,6 +2,7 @@
 id: logs.lane.next
 kind: ui-action
 summary: Logs: next lane (action logs.lane.next)
+group: move
 spec_hash: 7a718192d25bcfc6
 ---
 

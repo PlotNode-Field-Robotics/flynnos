@@ -2,6 +2,7 @@
 id: gem.open
 kind: ui-action
 summary: Open the GEM viewer (all pages) (action gem.open)
+group: open
 spec_hash: 558c1170d5652946
 ---
 

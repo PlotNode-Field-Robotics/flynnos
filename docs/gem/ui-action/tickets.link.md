@@ -2,6 +2,7 @@
 id: tickets.link
 kind: ui-action
 summary: Link the ticket to another (action tickets.link)
+group: create
 spec_hash: f7eb8dba17a75b06
 ---
 

@@ -2,6 +2,7 @@
 id: tickets.group
 kind: ui-action
 summary: Group by the next column (action tickets.group)
+group: filter
 spec_hash: 8ac7860affb01bee
 ---
 

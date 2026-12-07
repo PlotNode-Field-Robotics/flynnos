@@ -2,6 +2,7 @@
 id: tickets.preview.apply
 kind: ui-action
 summary: Apply the previewed change (action tickets.preview.apply)
+group: change
 spec_hash: f5a6a757f867965d
 ---
 

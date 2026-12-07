@@ -2,6 +2,7 @@
 id: tickets.close
 kind: ui-action
 summary: Close the ticket (previews) (action tickets.close)
+group: finish
 spec_hash: eaa5287fbc913b1b
 ---
 

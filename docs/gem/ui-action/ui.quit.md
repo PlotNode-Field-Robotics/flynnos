@@ -2,6 +2,7 @@
 id: ui.quit
 kind: ui-action
 summary: Quit PORTAL (action ui.quit)
+group: finish
 spec_hash: 8f9a0bae8f7ac655
 ---
 

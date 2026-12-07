@@ -2,6 +2,7 @@
 id: ui.focus.logs
 kind: ui-action
 summary: Focus Logs (action ui.focus.logs)
+group: move
 spec_hash: 3337f96b9c390b47
 ---
 

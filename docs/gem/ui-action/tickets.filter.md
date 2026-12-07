@@ -2,6 +2,7 @@
 id: tickets.filter
 kind: ui-action
 summary: Filter: field:value, words, sort:, group: (action tickets.filter)
+group: filter
 spec_hash: c3a5d94f13bcbd5c
 ---
 

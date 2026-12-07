@@ -2,6 +2,7 @@
 id: ui.focus.system
 kind: ui-action
 summary: Focus System · ARCADE (action ui.focus.system)
+group: move
 spec_hash: 8a48cc1f3eb69888
 ---
 
