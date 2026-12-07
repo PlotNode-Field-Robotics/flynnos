@@ -71,14 +71,18 @@ pub fn make_preview(mut f: File, media_type: &str, cfg: &StoreConfig) -> Result<
     }
 }
 
-/// Counting semaphore for previews.
+/// Counting semaphore for previews (used by the in-process preview, a test
+/// feature).
+#[cfg_attr(not(any(test, feature = "in-process-preview")), allow(dead_code))]
 pub(crate) struct Gate {
     free: Mutex<usize>,
     cv: Condvar,
 }
 
+#[cfg_attr(not(any(test, feature = "in-process-preview")), allow(dead_code))]
 pub(crate) struct Permit<'a>(&'a Gate);
 
+#[cfg_attr(not(any(test, feature = "in-process-preview")), allow(dead_code))]
 impl Gate {
     pub(crate) fn new(n: usize) -> Gate {
         Gate {

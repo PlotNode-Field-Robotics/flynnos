@@ -1,6 +1,6 @@
 # FlynnOS tickets: design (v0, living document)
 
-Status: **built (stage 1), living document.** The ticket system is in use (it is called Sea of Possibilities, "Sea", F-037): `flynnos-items`, `-links`, `-tickets`, `-assets`, `-blobs`, `-mcp`, the tickets view in PORTAL and the MCP surface are on main. The build spec is `tickets-spec.md`; this document is the original wants and principles, and §7 below records the conventions for using Sea. Flynn approved the mockup and the tickets view (F-020 to F-022). Still ahead for tickets: saved views (WP-11), the preview worker in the viewer (WP-8b, #217), `resources/read` for blob links (pending #222) and the Projects link (WP-6).
+Status: **built (stage 1), living document.** The ticket system is in use (it is called Sea of Possibilities, "Sea", F-037): `flynnos-items`, `-links`, `-tickets`, `-assets`, `-blobs`, `-mcp`, the tickets view in PORTAL and the MCP surface are on main. The build spec is `tickets-spec.md`; this document is the original wants and principles, and §7 below records the conventions for using Sea. Flynn approved the mockup and the tickets view (F-020 to F-022). Still ahead for tickets: saved views (WP-11), `resources/read` for blob links (pending #222) and the Projects link (WP-6).
 
 Sources:
 - Flynn's words: everything-app `docs/source/2026-12-05-tickets-1.md` (batch 1).
@@ -224,6 +224,6 @@ Few general tools. Always loaded: `brief`, `find`, `get`, `plan`, `apply`. Plugi
 **Refusals and imports (F-036).**
 - A maintenance ticket must be `about` an asset: `TK-003` is a refusal now that assets exist (#216). Older tickets without one never block an unrelated edit.
 - An imported asset can be marked `ignore` with a reason (for example a guest's phone on the network); the reason is required unless the owner does it (rule `AS-006`, and the closed loophole of a blank reason; tickets-spec §5.4).
-- Attachments: a ticket row carries a `flynn://blob/sha256:` link; reading its bytes through MCP `resources/read` is pending #222. Previews come from the jailed preview worker (pending #217; `viewer.md`).
+- Attachments: a ticket row carries a `flynn://blob/sha256:` link; reading its bytes through MCP `resources/read` is pending #222. Previews come from the jailed preview worker (#217, merged; `viewer.md`; its own-user layer is #223).
 
 **Live view and logs.** The tickets view and the logs tail on real ARCADE data, with writes as Flynn the human, are described in `docs/portal-live.md` (#191, #200).

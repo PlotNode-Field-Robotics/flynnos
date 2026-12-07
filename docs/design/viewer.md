@@ -28,11 +28,11 @@ Later: Word paragraph edits, video on ARCADE, STL/3MF/KiCad/Gerber previews, STE
 - Licences: no AGPL engines (MuPDF, OnlyOffice). pdfium for PDF; LibreOffice only as a jailed converter.
 
 ## Build order and status (F-035)
-- **Order:** assets (#49, built) and attachments (#51: WP-8a built in #215; `resources/read` for blob bytes pending #222; the preview worker #55/#217 in review) come first. The **viewer/editor build (#209) follows them**, then the Knowledge Store (#207).
+- **Order:** assets (#49, built) and attachments (#51: WP-8a built in #215; `resources/read` for blob bytes pending #222; the preview worker #55/#217 merged, its own-user layer #223 pending) come first. The **viewer/editor build (#209) follows them**, then the Knowledge Store (#207).
 - **The Knowledge Store opens items in floating windows** like the ⌘T terminal, with a viewable attachment opening in the viewer on top (`ui.md` §6e).
 - **PDF:** real pdfium, pinned and checked by sha256, is downloaded in CI so the PDF preview path is really tested, not skipped (F-036 #3). Release `chromium/8193` on x86_64 and aarch64.
 
-## The preview worker (#217, WP-8b; in review, not merged)
+## The preview worker (#217, WP-8b; merged)
 Crate `flynnos-preview`: one job per process, the blob arrives as an open read-only file on stdin (never a path), one JSON answer comes back on stdout (at most 1 MiB, validated per media type: allowed kinds only, thumbnails must decode and be at most 256 px, text and listings capped, names cleaned of control, ANSI and bidi characters). Derivatives so far: image thumbnails (metadata dropped, GPS reported apart), zip/tar/tar.gz listings (never extracted), and PDF page count, first-page thumbnail and text of the first pages through pdfium. Results are cached by (blob hash, media type, deriver version, pdfium id); failures are not cached.
 
 **The jail** is built before the worker reads a byte, and it fails closed (the worker exits unless the policy is in force; on macOS previews are refused for now):

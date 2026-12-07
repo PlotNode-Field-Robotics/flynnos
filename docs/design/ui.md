@@ -180,7 +180,7 @@ Still open: the index lens and the landing view (held, §8). One config file, `f
 
 ## 7. Build order (UI)
 
-F-035 #1 sets the order, one right after the other: assets (#49, built, #216) and ticket attachments (#51, WP-8a built, #215; preview worker #55/#217 and `resources/read` #222 pending) → the shared viewer/editor (F-024, #209) → the Knowledge Store (#207) → a Projects roadmap skeleton (#50). Alongside only: real data in the system panel (#212, pending), the GEM docs viewer (#78) and the single config file (`flynnos.toml`, #84; phase 1 built, `docs/design/config.md`).
+F-035 #1 sets the order, one right after the other: assets (#49, built, #216) and ticket attachments (#51, WP-8a built, #215; preview worker #55/#217 merged; `resources/read` #222 pending) → the shared viewer/editor (F-024, #209) → the Knowledge Store (#207) → a Projects roadmap skeleton (#50). Alongside only: real data in the system panel (#212, pending), the GEM docs viewer (#78) and the single config file (`flynnos.toml`, #84; phase 1 built, `docs/design/config.md`).
 
 **Done:**
 - Main view: stats, logs, the Claude feed, the arcade toolkit, the pop-up terminal, the UI core and the Mac window (#88 to #95, #120).
