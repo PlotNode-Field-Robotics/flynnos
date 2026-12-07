@@ -22,5 +22,6 @@ pub mod grants;
 pub mod health;
 pub mod logging;
 pub mod owner;
+pub mod previews;
 pub mod secrets;
 pub mod store;

@@ -148,6 +148,22 @@ fn serve_mcp_socket(
         },
         None => core,
     };
+    // previews come from the preview service, when this box runs one
+    let core = match ledger.parent() {
+        Some(d) if std::path::Path::new(flynnos_preview::client::DEFAULT_SOCKET).exists() => {
+            match crate::previews::PreviewJobs::start(
+                d,
+                flynnos_preview::client::PreviewClient::system(),
+            ) {
+                Ok(p) => core.with_previews(p),
+                Err(e) => {
+                    crate::logging::warn("previews are off", &[("reason", &e)]);
+                    core
+                }
+            }
+        }
+        _ => core,
+    };
     let core = Arc::new(match &rt.devices {
         Some(h) => core.with_devices(Arc::clone(h)),
         None => core,

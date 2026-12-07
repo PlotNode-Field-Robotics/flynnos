@@ -12,7 +12,8 @@
 //!
 //! - **seccomp allow list** (the main wall; it needs no LSM, so it holds on
 //!   a kernel without landlock, such as ARCADE's): reads and seeks on fd 0
-//!   only, writes on fds 1 and 2 only, memory calls without `PROT_EXEC`,
+//!   only, writes on fds 1 and 2 only, memory calls without `PROT_EXEC`
+//!   (anonymous, or the blob mapped read-only and private),
 //!   futex, signals to itself only, clocks, `getrandom`, exit. Everything
 //!   else (every `open*`, `stat*`, socket, `clone`/`fork`, `exec`, `kill`
 //!   of another process, `pidfd_*`, `ptrace`, `setsid`/`setpgid`, `unlink`,
@@ -66,7 +67,7 @@ impl Applied {
     /// The caller's policy: rlimits and the seccomp allow list, always.
     /// Landlock is a second layer and may be missing (ARCADE has none).
     pub fn meets_policy(report: &Value) -> bool {
-        report["rlimits"] == true && report["seccomp"] == "allowlist"
+        crate::validate::jail_ok(report)
     }
 }
 
@@ -80,7 +81,7 @@ pub struct Options {
 }
 
 /// Apply every layer. An error means the worker must not go on.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "worker"))]
 pub fn apply(o: &Options) -> Result<Applied, String> {
     rlimits(&o.limits)?;
     let landlock = if o.no_landlock && cfg!(debug_assertions) {
@@ -97,7 +98,7 @@ pub fn apply(o: &Options) -> Result<Applied, String> {
 }
 
 /// Not Linux: refuse, until this OS has a sandbox of its own.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", feature = "worker")))]
 pub fn apply(_: &Options) -> Result<Applied, String> {
     Err("no sandbox for preview workers on this OS yet; previews are made on Linux".into())
 }
@@ -122,7 +123,7 @@ pub fn close_others() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "worker"))]
 #[allow(unsafe_code)]
 fn set(res: libc::__rlimit_resource_t, v: u64) -> Result<(), String> {
     let lim = libc::rlimit {
@@ -141,7 +142,7 @@ fn set(res: libc::__rlimit_resource_t, v: u64) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "worker"))]
 #[allow(unsafe_code)]
 fn rlimits(l: &Limits) -> Result<(), String> {
     // SAFETY: sets one signal's disposition to SIG_IGN; no handler runs and
@@ -157,7 +158,7 @@ fn rlimits(l: &Limits) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "worker"))]
 mod linux {
     use seccompiler::{
         SeccompAction, SeccompCmpArgLen as Len, SeccompCmpOp as Op, SeccompCondition as Cond,
@@ -209,7 +210,32 @@ mod linux {
             m.insert(n, vec![when(vec![arg_eq(0, 1)]), when(vec![arg_eq(0, 2)])]);
         }
         // memory, never executable
-        m.insert(libc::SYS_mmap, vec![when(vec![no_exec(2)])]);
+        // anonymous memory, never executable; a mapping of the blob (fd 0)
+        // only read-only and private
+        let anon = Cond::new(
+            3,
+            Len::Dword,
+            Op::MaskedEq(libc::MAP_ANONYMOUS as u64),
+            libc::MAP_ANONYMOUS as u64,
+        )
+        .expect("valid condition");
+        let blob_fd = Cond::new(4, Len::Dword, Op::Eq, 0).expect("valid condition");
+        let read_only = Cond::new(
+            2,
+            Len::Qword,
+            Op::MaskedEq((libc::PROT_WRITE | libc::PROT_EXEC) as u64),
+            0,
+        )
+        .expect("valid condition");
+        let private = Cond::new(3, Len::Dword, Op::MaskedEq(libc::MAP_SHARED as u64), 0)
+            .expect("valid condition");
+        m.insert(
+            libc::SYS_mmap,
+            vec![
+                when(vec![anon, no_exec(2)]),
+                when(vec![blob_fd, read_only, private]),
+            ],
+        );
         m.insert(libc::SYS_mprotect, vec![when(vec![no_exec(2)])]);
         // signals only to itself (an abort raises SIGABRT on itself)
         m.insert(libc::SYS_kill, vec![when(vec![arg_eq(0, me)])]);
