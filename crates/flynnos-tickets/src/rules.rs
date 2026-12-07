@@ -95,17 +95,18 @@ fn waiting_needs_waiting_on(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         .then(|| Witness::at("waiting_on"))
 }
 
-/// TK-003: maintenance is about an asset (§4.2). Shadow (a warning) until
-/// the assets plugin registers `AS-n`: before that no `about` link to an
-/// asset can be made, so enforcing it would refuse every maintenance ticket.
+/// TK-003: maintenance is about an asset (§4.2). Enforced since the assets
+/// plugin registers `AS-n` (Flynn, 2026-12-06, #216): a new or changed
+/// maintenance ticket needs an `about` link to an asset. Older tickets that
+/// break it never block unrelated edits (F-015 #7).
 pub const TK_003: Rule = Rule {
     id: "TK-003",
-    rev: 1,
+    rev: 2,
     says: "A maintenance ticket needs an about link to an asset",
-    fix: "link it: {\"op\":\"link\",\"from\":\"FT-n\",\"type\":\"about\",\"to\":\"AS-n\"}",
+    fix: "add the link in the same op: \"links\":[{\"type\":\"about\",\"to\":\"AS-n\"}] on create, or {\"op\":\"link\",\"from\":\"FT-n\",\"type\":\"about\",\"to\":\"AS-n\"} beside an update; find the asset with find {\"kinds\":[\"asset\"],\"text\":\"...\"}, or use another kind (task, chore)",
     gem: "rules/TK-003",
     code: RuleCode::IllegalState,
-    mode: Mode::Shadow,
+    mode: Mode::Enforce,
     watch: watch(&["maintenance"], &[]),
     check: Check::State(maintenance_about_asset),
 };
@@ -422,6 +423,7 @@ mod tests {
             role: Role::Agent,
             reason,
             created_kind: kind,
+            value: None,
         };
         assert!(unanswered_close_needs_reason(&c(None, Some("question"))).is_some());
         assert!(unanswered_close_needs_reason(&c(Some("why"), Some("question"))).is_none());

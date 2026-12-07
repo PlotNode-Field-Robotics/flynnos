@@ -10,6 +10,8 @@ license.workspace = true
 [dependencies]
 flynnos-items = { path = "../flynnos-items" }
 flynnos-links = { path = "../flynnos-links" }
+# The value a change rule sees (`Change::value`).
+serde_json = "1"
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

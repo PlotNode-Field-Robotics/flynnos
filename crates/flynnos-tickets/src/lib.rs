@@ -93,10 +93,24 @@ pub fn plugin(day: DayFn) -> flynnos_tron::Plugin {
     }
 }
 
-/// The plugin set a service boots with by default: tickets.
+/// The blob store plugin (tickets-spec §6): no kinds, no ops of its own;
+/// it opens the `blob:` link namespace so `attach` works.
+pub fn blobs_plugin() -> flynnos_tron::Plugin {
+    flynnos_tron::Plugin {
+        schema: Arc::new(flynnos_items::blobs::BlobSchema),
+        ops: Vec::new(),
+        rules: flynnos_tron::RulePack {
+            plugin: "blobs",
+            rules: Vec::new(),
+        },
+    }
+}
+
+/// The plugin set a service boots with by default: tickets, then blobs.
 pub fn default_plugins(day: DayFn) -> Result<flynnos_tron::Plugins, String> {
     let mut b = flynnos_tron::Plugins::builder();
     b.add(plugin(day))?;
+    b.add(blobs_plugin())?;
     Ok(b.build())
 }
 
@@ -377,6 +391,9 @@ impl Schema for TicketSchema {
     }
     fn computed_fields(&self) -> Vec<String> {
         computed::NAMES.iter().map(|s| (*s).to_owned()).collect()
+    }
+    fn computes(&self, kind: &str, field: &str) -> bool {
+        kinds::is_ticket(kind) && computed::NAMES.contains(&field)
     }
     fn computed(&self, view: &View, it: &ItemState, now: i64) -> FieldMap {
         if !kinds::is_ticket(&it.kind) {

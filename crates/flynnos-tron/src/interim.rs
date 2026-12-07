@@ -26,7 +26,7 @@ use flynnos_items::canon::hash_value;
 use flynnos_items::model::JournalRec;
 use flynnos_items::plan::{Planned, Presented, Refused};
 use flynnos_items::schema::Problem;
-use flynnos_items::store::{ClaimGrant, Committed, Failure, ItemReader, ReleaseAs};
+use flynnos_items::store::{BlobIn, ClaimGrant, Committed, Failure, ItemReader, ReleaseAs};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -230,6 +230,15 @@ impl Interim {
     }
 }
 
+/// The request hash of an upload: the blobs it names, in order.
+fn upload_hash(blobs: &[BlobIn]) -> String {
+    let list: Vec<Value> = blobs
+        .iter()
+        .map(|b| json!([b.hash, b.size, b.mime]))
+        .collect();
+    hash_value(&json!({"op": "upload", "blobs": list}))
+}
+
 /// The idempotency gate, through the kernel's one decision function: `None`
 /// when the call should write.
 fn gate<T>(im: &Interim, st: KeyState) -> Option<Done<T>> {
@@ -350,6 +359,52 @@ where
             .comment_many(&actor, &self.stamp(who), list, blob)?;
         im.bind(&actor.agent, key, &hash, c.no);
         Ok(Done::Applied(c))
+    }
+
+    /// Has `who` already used `key`? Asked before any bytes are stored, so a
+    /// replayed or reused key leaves nothing behind. `None`: go ahead (the
+    /// write itself checks again under the lock).
+    pub fn upload_seen(
+        &self,
+        who: &Principal,
+        blobs: &[BlobIn],
+        key: &str,
+    ) -> Option<Done<(Vec<bool>, Committed)>> {
+        let im = self.im();
+        gate(&im, im.check(&who.actor().agent, key, &upload_hash(blobs)))
+    }
+
+    /// Record uploaded blobs (tickets-spec §6, the `upload` tool): the bytes
+    /// are already in the blob store; this writes one `BlobRecorded` ledger
+    /// record per hash not yet recorded, in one batch under one key. Like a
+    /// comment it only appends, so it skips plan then apply (F-012 #1).
+    /// Returns, per blob, whether it was recorded before this call.
+    pub fn record_blobs(
+        &self,
+        who: &Principal,
+        blobs: &[BlobIn],
+        key: &str,
+    ) -> Result<Done<(Vec<bool>, Committed)>, Failure> {
+        if !self.plugins.schema().blobs() {
+            return Err(Failure {
+                code: "not_supported",
+                message: "the blob store plugin is not registered on this box".into(),
+                ..Default::default()
+            });
+        }
+        let actor = who.actor();
+        let hash = upload_hash(blobs);
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        let blob = json!({"interim": 1, "op": "upload", "key": key, "hash": hash,
+            "blobs": blobs.iter().map(|b| format!("blob:sha256:{}", b.hash)).collect::<Vec<_>>()});
+        let (existed, c) = self
+            .writer
+            .record_blobs(&actor, &self.stamp(who), blobs, blob)?;
+        im.bind(&actor.agent, key, &hash, c.no);
+        Ok(Done::Applied((existed, c)))
     }
 
     /// Lease items. The token is returned once (and again on a replay while
@@ -988,7 +1043,9 @@ where
             let ok = match name {
                 "capture" | "create" => true,
                 "tag" | "untag" => !has("expected_version") && !has("targets") && !has("where"),
-                _ => false,
+                // a plugin op on append-only kinds only (record_meter):
+                // what it stands for is checked again once parsed below
+                n => self.append_only_op(n),
             };
             // a reason belongs to a change of something that exists (a tag
             // on an owner-set list needs one, KR-001); a capture makes a new
@@ -1009,7 +1066,7 @@ where
                         format!("/ops/{i}/op"),
                         "not_supported",
                         format!(
-                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, tag and untag by id with no version, comment); {name:?} needs plan, then apply"
+                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, tag and untag by id with no version, comment); {name:?} needs plan, then apply"
                         ),
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
@@ -1024,8 +1081,9 @@ where
                 ..Default::default()
             }));
         }
-        // inline ops are capture, create, tag and untag only (checked
-        // above), so nothing expands into several ops and paths stay as sent
+        // inline ops are capture, create, tag, untag and plugin ops on
+        // append-only kinds, each one create (checked above and again once
+        // parsed), so nothing expands into several ops and paths stay as sent
         let Expanded {
             ops: expanded,
             reasons,
@@ -1041,7 +1099,7 @@ where
         for so in &parsed {
             let safe = match &so.op {
                 flynnos_items::plan::Op::Create { .. } => {
-                    flynnos_items::plan::is_capture(schema, &so.op)
+                    flynnos_items::plan::is_merge_safe_create(schema, &so.op)
                 }
                 flynnos_items::plan::Op::Tag { expected, .. } => expected.is_none(),
                 _ => false,
@@ -1051,7 +1109,7 @@ where
                     Problem::new(
                         so.src.clone(),
                         "not_supported",
-                        "apply without a plan takes a create only as a quick capture: the capture kind, its required fields only, no parent, links or handle",
+                        "apply without a plan takes a create only as a quick capture (the capture kind, its required fields only) or of an append-only kind (a reading), with no parent, links or handle",
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
                 );
@@ -1352,7 +1410,8 @@ where
                 out.push(op);
                 continue;
             }
-            match self.plugin_op(who, &name, &op, list, &path, schema) {
+            let reason = reasons.get(&i).map(String::as_str);
+            match self.plugin_op(who, &name, &op, list, &path, reason) {
                 Ok(core) => {
                     plugin_ops.insert(i, name);
                     out.push(core);
@@ -1382,6 +1441,15 @@ where
         }
     }
 
+    /// Whether `op` is a plugin op registered only for append-only kinds
+    /// (`record_meter`, `locate`): it stands for a create that cannot
+    /// conflict, so it may go to `apply` without a plan.
+    fn append_only_op(&self, op: &str) -> bool {
+        let schema = &**self.plugins.schema();
+        let mut specs = self.plugins.ops().iter().filter(|o| o.op == op).peekable();
+        specs.peek().is_some() && specs.all(|o| o.kinds.iter().all(|k| schema.append_only(k)))
+    }
+
     /// One plugin op: the kind it is about, the caps, then its handler.
     fn plugin_op(
         &self,
@@ -1390,8 +1458,9 @@ where
         op: &Value,
         all: &[Value],
         path: &str,
-        schema: &dyn flynnos_items::Schema,
+        reason: Option<&str>,
     ) -> Result<Value, Vec<Problem>> {
+        let schema = &**self.plugins.schema();
         for k in ["targets", "where"] {
             if op.get(k).is_some() {
                 return Err(vec![Problem::new(
@@ -1480,13 +1549,15 @@ where
                 .fix("ask the owner (op ask)"),
             ]);
         }
-        let core = self.reader.read(|v, _| {
+        let core = self.reader.read(|v, now| {
             let ctx = crate::plugin::OpCtx {
                 view: v,
                 schema,
                 who,
                 path,
                 kind: &kind,
+                reason,
+                now,
             };
             (spec.handler)(&ctx, op)
         })?;

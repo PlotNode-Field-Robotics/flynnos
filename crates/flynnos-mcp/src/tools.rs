@@ -184,5 +184,17 @@ pub fn catalog() -> Vec<ToolDef> {
                 "idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
         },
+        ToolDef {
+            name: "upload",
+            title: "Upload files (store attachments)",
+            description: "Upload (store, add) files as blobs to attach to tickets or other items; returns each blob id, size and sniffed type. Same bytes are stored once. Example, then attach with plan: {\"op\":\"attach\",\"id\":\"FT-12\",\"blob\":\"blob:sha256:...\",\"filename\":\"wiring.jpg\"}. A local file under the server's upload roots: {\"files\":[{\"path\":\"/home/me/scan.pdf\"}],\"idempotency_key\":\"k-up00001\"}. Inline, at most 1 MiB: {\"files\":[{\"base64\":\"iVBORw0...\",\"filename\":\"pic.png\"}],\"idempotency_key\":\"k-up00002\"}. Up to 20 files per call.".into(),
+            schema: obj(json!({
+                "files":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"properties":{
+                    "path":{"type":"string","maxLength":4096,"description":"Absolute path under an upload root."},
+                    "base64":{"type":"string","maxLength":1398104},
+                    "filename":{"type":"string","minLength":1,"maxLength":255,"description":"With base64."}}}},
+                "idempotency_key": key_prop()}), vec!["files","idempotency_key"]),
+            read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
+        },
     ]
 }

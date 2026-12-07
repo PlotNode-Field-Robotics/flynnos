@@ -33,8 +33,11 @@ pub mod kinds {
     /// A device action (docs/design/devices.md §5.2): the intent to run an op
     /// on a device, or what came of it.
     pub const DEVICE_ACTION: u16 = 31;
-    pub const ALL: [u16; 16] = [
-        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    /// A blob record (tickets-spec §6): stored bytes named by their hash,
+    /// with size, sniffed media type, who first sent them and when.
+    pub const BLOB_RECORDED: u16 = 32;
+    pub const ALL: [u16; 17] = [
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
     ];
 
     /// The payload version events of `kind` are written at now. `Created`
@@ -105,12 +108,18 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// The link type that attaches a blob to an item (tickets-spec §6).
+pub const ATTACHMENT: &str = "attachment";
+
 /// Stream number spaces, so an item's version counts only its own events.
 pub const CLAIM_BASE: u64 = 1 << 60;
 pub const COMMENT_BASE: u64 = 2 << 60;
 pub const JOURNAL_BASE: u64 = 3 << 60;
 /// The device-action records (`DA-n`), one stream each.
 pub const DEVICE_BASE: u64 = 4 << 60;
+/// The blob records, one stream each (numbered in upload order; the number
+/// is internal: a blob is named by its hash, `blob:sha256:<hex>`).
+pub const BLOB_BASE: u64 = 5 << 60;
 
 /// Who wrote. Self-asserted for now (from config or transport).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -230,6 +239,30 @@ pub enum Event {
         no: u64,
         rec: Box<DeviceActionRec>,
     },
+    /// A blob record (tickets-spec §6, a ledger event, not an item): the
+    /// bytes with this SHA-256 are in the blob store. `first_seen` and `by`
+    /// are the record's own stamp. Written once per hash; attaching it is
+    /// an `attachment` link to `blob:sha256:<hash>`.
+    BlobRecorded {
+        no: u64,
+        /// 64 lowercase hex digits
+        hash: String,
+        size: u64,
+        /// sniffed from the bytes, never from a file name
+        mime: String,
+    },
+}
+
+/// A blob record as the read model keeps it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlobState {
+    pub no: u64,
+    pub hash: String,
+    pub size: u64,
+    pub mime: String,
+    pub seq: u64,
+    /// who first sent the bytes and when (`first_seen` is `meta.t`)
+    pub meta: Meta,
 }
 
 /// What a device-action record says. Secrets are never in it: an R3 op
@@ -303,6 +336,7 @@ impl Event {
             Event::Commented { .. } => COMMENTED,
             Event::Journal { .. } => JOURNAL,
             Event::DeviceAction { .. } => DEVICE_ACTION,
+            Event::BlobRecorded { .. } => BLOB_RECORDED,
         }
     }
 
@@ -371,6 +405,7 @@ impl Event {
             Event::Commented { .. } => "comment",
             Event::Journal { .. } => "journal",
             Event::DeviceAction { .. } => "device",
+            Event::BlobRecorded { .. } => "upload",
         }
     }
 }
@@ -481,6 +516,10 @@ pub struct View {
     /// Device actions by number (`DA-n`).
     pub device_actions: BTreeMap<u64, DeviceActionState>,
     pub next_da: u64,
+    /// Blob records by hash (64 lowercase hex digits).
+    pub blobs: BTreeMap<String, BlobState>,
+    /// The next blob record number.
+    pub next_blob: u64,
     /// prefix code -> the next number to hand out (never lowered)
     pub next_num: BTreeMap<u64, u64>,
     pub next_claim: u64,
@@ -558,7 +597,11 @@ impl flynnos_links::Resolve for ViewResolver<'_> {
                 Some(_) => Exists,
                 None => Missing,
             },
-            None => Unverified,
+            None => match r {
+                Ref::Blob(h) if self.0.blobs.contains_key(h) => Exists,
+                Ref::Blob(_) => Missing,
+                _ => Unverified,
+            },
         }
     }
 }
@@ -587,6 +630,59 @@ impl View {
     /// listed here until someone unlinks it or reopens the item.
     pub fn dangling(&self) -> Vec<flynnos_links::Dangling> {
         self.links.dangling(&ViewResolver(self))
+    }
+
+    /// The live `attachment` links out of item `id`, in link order.
+    pub fn attachments_of(&self, id: u64) -> Vec<&LinkRecord> {
+        self.links_out(id)
+            .into_iter()
+            .filter(|r| r.ty == ATTACHMENT && matches!(r.to, Ref::Blob(_)))
+            .collect()
+    }
+
+    /// The live `attachment` links to blob `hash`.
+    pub fn blob_attachments(&self, hash: &str) -> Vec<&LinkRecord> {
+        self.links
+            .backlinks(&Ref::Blob(hash.to_owned()))
+            .into_iter()
+            .filter(|r| r.ty == ATTACHMENT)
+            .collect()
+    }
+
+    /// Every recorded blob with no live attachment link, with the time its
+    /// cleanup clock started: when its last attachment was removed, or when
+    /// it was first uploaded if it was never attached (tickets-spec §6: a
+    /// blob unattached for the grace period is removed by cleanup).
+    pub fn unattached_blobs(&self) -> Vec<(&BlobState, i64)> {
+        let mut since: BTreeMap<&str, i64> = BTreeMap::new();
+        let mut live: BTreeSet<&str> = BTreeSet::new();
+        for r in self.links.records() {
+            let Ref::Blob(h) = &r.to else { continue };
+            if r.ty != ATTACHMENT {
+                continue;
+            }
+            match &r.removed {
+                None => {
+                    live.insert(h.as_str());
+                }
+                Some(rm) => {
+                    let t = since.entry(h.as_str()).or_insert(rm.at);
+                    *t = (*t).max(rm.at);
+                }
+            }
+        }
+        self.blobs
+            .values()
+            .filter(|b| !live.contains(b.hash.as_str()))
+            .map(|b| {
+                let t = since
+                    .get(b.hash.as_str())
+                    .copied()
+                    .unwrap_or(b.meta.t)
+                    .max(b.meta.t);
+                (b, t)
+            })
+            .collect()
     }
 }
 
@@ -664,6 +760,7 @@ impl Projection for ItemsProjection {
             next_comment: 1,
             next_jn: 1,
             next_da: 1,
+            next_blob: 1,
             ..View::default()
         }
     }
@@ -1077,6 +1174,24 @@ impl Projection for ItemsProjection {
                     },
                 );
                 v.next_da = v.next_da.max(no + 1);
+            }
+            Event::BlobRecorded {
+                no,
+                hash,
+                size,
+                mime,
+            } => {
+                // one record per hash: a repeat (two writers racing past the
+                // check) keeps the first, so first_seen never moves
+                v.blobs.entry(hash.clone()).or_insert_with(|| BlobState {
+                    no: *no,
+                    hash: hash.clone(),
+                    size: *size,
+                    mime: mime.clone(),
+                    seq: e.seq,
+                    meta: m,
+                });
+                v.next_blob = v.next_blob.max(no + 1);
             }
         }
     }

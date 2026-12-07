@@ -1,0 +1,20 @@
+---
+id: upload
+kind: mcp-tool
+summary: Upload files (store attachments)
+spec_hash: 5e4ab60500953c98
+---
+
+# upload
+
+Store files so they can be attached to tickets and other items. Each file comes back as a blob id (`blob:sha256:<hex>`) with its size and its type, which is read from the bytes, never from the file name. Uploading does not attach: attach with a `plan` op afterwards.
+
+Examples:
+
+- A file the server may read (under an `--upload-root`): `{"files":[{"path":"/home/me/scans/manual.pdf"}],"idempotency_key":"k-up00001"}`
+- Inline, at most 1 MiB: `{"files":[{"base64":"iVBORw0...","filename":"panel.png"}],"idempotency_key":"k-up00002"}`
+- Then: `plan {"ops":[{"op":"attach","id":"FT-12","blob":"blob:sha256:...","filename":"panel.png"}]}` and `apply`.
+
+What you get back: per file `blob`, `size`, `mime`, `filename`, `existed` (the same bytes were uploaded before) and `resource_link` (`flynn://blob/sha256:<hex>`).
+
+Why: the same bytes are stored once however often they are uploaded, and every stored file has its own id, so any single file can be linked from a ticket, an asset or a knowledge article (F-034). Like `comment`, an upload only adds, so it writes at once with an idempotency key instead of plan then apply. Refusals: a path outside the roots is `not_permitted`; over 1 MiB inline or over 512 MiB per file is `payload_too_large`.

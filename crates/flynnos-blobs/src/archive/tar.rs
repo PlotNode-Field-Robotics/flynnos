@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::io::{self, Read};
 use std::rc::Rc;
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 
 use super::{
     ArchiveEntry, ArchiveError, ArchiveKind, ArchiveLimits, ArchiveListing, RATIO_FLOOR,
@@ -50,7 +50,8 @@ pub fn list_tar_gz<R: Read>(
         inner: src,
         n: comp.clone(),
     };
-    let dec = GzDecoder::new(counted);
+    // every member of a multi-member gzip, not just the first
+    let dec = MultiGzDecoder::new(counted);
     let max_ratio = limits.max_ratio;
     let c2 = comp.clone();
     let mut check = move |unc: u64| {

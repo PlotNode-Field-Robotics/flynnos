@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- `flynnos apply --try` safety net for the Mac (launchd).
+     Runs `flynnos revert-due` at login and every 30 seconds; it does nothing
+     unless a try has run out. Install:
+       cp com.flynnos.revert-due.plist ~/Library/LaunchAgents/
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.flynnos.revert-due.plist
+     Edit the program path (and add FLYNNOS_* variables) to match your setup. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.flynnos.revert-due</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/local/bin/flynnos</string><string>revert-due</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>30</integer>
+</dict>
+</plist>

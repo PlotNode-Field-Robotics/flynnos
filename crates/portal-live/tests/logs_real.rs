@@ -4,6 +4,8 @@
 //! ARCADE. Build both first (`cargo build -p flynnosd -p flynnos-mcp`;
 //! `cargo test --workspace` does).
 
+mod common;
+
 use portal_live::client::McpClient;
 use portal_live::config::CommandSpec;
 use portal_live::logs::{self, Level, LogsView};
@@ -13,18 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn bin(name: &str) -> PathBuf {
-    let exe = std::env::current_exe().expect("test exe");
-    let p = exe
-        .parent()
-        .and_then(|d| d.parent())
-        .expect("target dir")
-        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        p.exists(),
-        "{} is missing: run `cargo build -p {name}`",
-        p.display()
-    );
-    p
+    common::workspace_bin(name)
 }
 
 struct Daemon {

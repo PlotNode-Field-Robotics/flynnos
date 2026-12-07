@@ -104,7 +104,7 @@ pub fn group_for(tool: &str) -> &str {
     }
     match tool {
         "brief" => "system",
-        "find" | "get" | "history" | "plan" | "apply" | "comment" => "items",
+        "find" | "get" | "history" | "plan" | "apply" | "comment" | "upload" => "items",
         "claim" | "release" => "claims",
         _ => "other",
     }
@@ -298,7 +298,7 @@ impl<S: disc::Store> Core<S> {
 /// a digit-only pointer segment an index. Anywhere else (a key of
 /// `fields`, `filter`, `targets` or the top level) it is caller text.
 const ARRAY_ARGS: &[&str] = &[
-    "ops", "ids", "queries", "values", "comments", "claims", "kinds", "tags", "links",
+    "ops", "ids", "queries", "values", "comments", "claims", "kinds", "tags", "links", "files",
 ];
 
 /// Plan op keys the server defines (for pointer segments).

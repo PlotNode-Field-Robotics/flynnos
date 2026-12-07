@@ -26,7 +26,12 @@ where
     S::Error: std::fmt::Debug,
 {
     /// Identity and read-only checks shared by the write tools.
-    fn writer(&self, op: &str, who: &Ident, needs_write: bool) -> Result<Actor, CallToolResult> {
+    pub(crate) fn writer(
+        &self,
+        op: &str,
+        who: &Ident,
+        needs_write: bool,
+    ) -> Result<Actor, CallToolResult> {
         if let Some(need) = who.missing_scope(needs_write) {
             return Err(write_refused(
                 op,
@@ -58,7 +63,7 @@ where
     /// connection the server itself configured with `--human`, the owner as a
     /// person: role `human`, still never the owner. The name alone is not
     /// enough: it must also be the configured connection.
-    fn principal(&self, a: &Actor) -> Principal {
+    pub(crate) fn principal(&self, a: &Actor) -> Principal {
         if self.cfg.human && flynnos_auth::client::is_human_name(&a.agent) {
             Principal::human(a.agent.clone(), a.session.clone())
         } else {
