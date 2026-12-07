@@ -30,7 +30,9 @@
 
 pub mod b64;
 pub mod client;
+pub mod html;
 pub mod jail;
+pub mod job;
 #[cfg(feature = "worker")]
 pub mod pdf;
 #[cfg(feature = "worker")]
@@ -46,6 +48,9 @@ pub mod worker;
 /// use it to prove the jail holds, with and without landlock, in the worker
 /// and through the service.
 pub const JAIL_PROBE: &str = "application/x-flynnos-jail-probe";
+pub mod viewer;
+
+pub use job::Job;
 
 use serde_json::{Value, json};
 use std::fs::File;
@@ -56,9 +61,18 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// What a job that found no free worker slot in time answers.
+pub const BUSY: &str = "busy: too many previews are being made right now; ask again";
+
 /// The deriver id and version that key the cache.
 pub const DERIVER: &str = "flynnos-preview";
 pub const DERIVER_VERSION: u32 = 2;
+/// The viewer's jobs (pages, text) key their cache entries with this.
+pub const VIEW_DERIVER: &str = "flynnos-view";
+/// Version 2: HTML escaped to inert Markdown, page numbers checked first.
+pub const VIEW_DERIVER_VERSION: u32 = 2;
+/// The largest answer a viewer job may send (a page PNG in base64).
+pub const VIEW_MAX_OUTPUT: usize = 16 * 1024 * 1024;
 /// Wire format version of the worker's answer.
 pub const WIRE_VERSION: u64 = 1;
 
@@ -96,13 +110,19 @@ struct Gate {
 struct Permit<'a>(&'a Gate);
 
 impl Gate {
-    fn acquire(&self, max: usize) -> Permit<'_> {
+    /// A slot, waiting at most until `deadline`; `None` when none came free.
+    fn acquire(&self, max: usize, deadline: Instant) -> Option<Permit<'_>> {
         let mut b = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         while *b >= max.max(1) {
-            b = self.cv.wait(b).unwrap_or_else(|e| e.into_inner());
+            let left = deadline.checked_duration_since(Instant::now())?;
+            b = self
+                .cv
+                .wait_timeout(b, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         *b += 1;
-        Permit(self)
+        Some(Permit(self))
     }
 }
 
@@ -218,7 +238,7 @@ impl Outcome {
         o
     }
 
-    /// The PNG thumbnail, if the result has one.
+    /// The PNG thumbnail or page, if the result has one.
     pub fn thumbnail_png(&self) -> Option<Vec<u8>> {
         match self {
             Outcome::Done { result, .. } => b64::decode(result["png"].as_str()?),
@@ -257,21 +277,38 @@ impl Worker {
     /// Run one job: `blob` (an open stored blob) of `media` type. Waits for
     /// a free slot first.
     pub fn run(&self, blob: File, media: &str) -> Outcome {
-        let _permit = self.gate.acquire(self.limits.max_concurrent);
-        let (raw, jail) = match self.spawn_and_read(blob, media) {
+        self.run_job(blob, media, &Job::Preview)
+    }
+
+    /// Run one job (the preview, or a viewer page or text) on `blob`.
+    pub fn run_job(&self, blob: File, media: &str, job: &Job) -> Outcome {
+        // a job waits for a slot no longer than it may run; then it is
+        // refused as busy (not cached: it may work next time)
+        let Some(_permit) = self.gate.acquire(
+            self.limits.max_concurrent,
+            Instant::now() + self.limits.timeout,
+        ) else {
+            return failed(BUSY);
+        };
+        let (raw, jail) = match self.spawn_and_read(blob, media, job) {
             Ok(x) => x,
             Err(o) => return o,
         };
         if !jail::Applied::meets_policy(&jail) {
             return failed(format!("the worker's jail falls short of policy: {jail}"));
         }
-        match validate::result(media, &raw) {
+        match validate::job_result(media, job, &raw) {
             Ok(result) => Outcome::Done { result, jail },
             Err(m) => failed(format!("the worker's answer is not valid: {m}")),
         }
     }
 
-    fn spawn_and_read(&self, blob: File, media: &str) -> Result<(Value, Value), Outcome> {
+    fn spawn_and_read(
+        &self,
+        blob: File,
+        media: &str,
+        job: &Job,
+    ) -> Result<(Value, Value), Outcome> {
         let mut cmd = Command::new(&self.exe);
         cmd.env_clear()
             .current_dir("/")
@@ -281,6 +318,7 @@ impl Worker {
             .arg(self.limits.jail.mem_bytes.to_string())
             .arg("--cpu")
             .arg(self.limits.jail.cpu_secs.to_string())
+            .args(job.args())
             .stdin(Stdio::from(blob))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -297,7 +335,10 @@ impl Worker {
             .spawn()
             .map_err(|e| failed(format!("cannot start the worker: {e}")))?;
         let deadline = Instant::now() + self.limits.timeout;
-        let max = self.limits.max_output;
+        let max = match job {
+            Job::Preview => self.limits.max_output,
+            _ => self.limits.max_output.max(VIEW_MAX_OUTPUT),
+        };
         let (tx, rx) = mpsc::channel();
         if let Some(o) = child.stdout.take() {
             let tx = tx.clone();
@@ -473,21 +514,92 @@ fn signal_of(_: &std::process::ExitStatus) -> String {
 #[derive(Debug, Clone)]
 pub struct Cache {
     pub dir: PathBuf,
+    /// The most bytes the viewer's entries (pages, texts) may take; past it
+    /// the least recently used are removed. Previews are small and kept.
+    pub max_view_bytes: u64,
 }
+
+/// The default cap of the viewer's cache entries.
+pub const MAX_VIEW_CACHE: u64 = 512 * 1024 * 1024;
+
+/// The most a stored entry may be on disk: a full answer, with room for
+/// JSON escaping of its text.
+const MAX_ENTRY_BYTES: u64 = 4 * VIEW_MAX_OUTPUT as u64;
 
 impl Cache {
     pub fn new(dir: impl Into<PathBuf>) -> Cache {
-        Cache { dir: dir.into() }
+        Cache {
+            dir: dir.into(),
+            max_view_bytes: MAX_VIEW_CACHE,
+        }
     }
 
-    fn key(blob: &flynnos_blobs::BlobId, media: &str, pdfium: Option<&str>) -> String {
-        let k = json!([blob.hex(), media, DERIVER, DERIVER_VERSION, pdfium]).to_string();
+    /// Remove the least recently used viewer entries until they fit
+    /// [`Cache::max_view_bytes`]. Returns how many were removed.
+    pub fn trim_views(&self) -> usize {
+        let root = self
+            .dir
+            .join(format!("{VIEW_DERIVER}-v{VIEW_DERIVER_VERSION}"));
+        let mut files = Vec::new();
+        let mut total = 0u64;
+        for sub in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(sub.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let Ok(m) = f.metadata() else { continue };
+                if !m.is_file() {
+                    continue;
+                }
+                total += m.len();
+                let t = m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                files.push((t, m.len(), f.path()));
+            }
+        }
+        if total <= self.max_view_bytes {
+            return 0;
+        }
+        files.sort();
+        let mut n = 0;
+        for (_, len, p) in files {
+            if total <= self.max_view_bytes {
+                break;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(len);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// The preview's key is what it was before the viewer jobs (a cache made
+    /// by an older build stays valid); a viewer job adds its page, width or
+    /// format and is kept under the viewer's own deriver version.
+    fn key(blob: &flynnos_blobs::BlobId, media: &str, pdfium: Option<&str>, job: &Job) -> String {
+        let k = match job {
+            Job::Preview => json!([blob.hex(), media, DERIVER, DERIVER_VERSION, pdfium]),
+            j => json!([
+                blob.hex(),
+                media,
+                VIEW_DERIVER,
+                VIEW_DERIVER_VERSION,
+                pdfium,
+                j.key()
+            ]),
+        }
+        .to_string();
         flynnos_blobs::BlobId::of(k.as_bytes()).hex()
     }
 
-    fn path(&self, key: &str) -> PathBuf {
+    fn path(&self, key: &str, job: &Job) -> PathBuf {
+        let dir = match job {
+            Job::Preview => format!("{DERIVER}-v{DERIVER_VERSION}"),
+            _ => format!("{VIEW_DERIVER}-v{VIEW_DERIVER_VERSION}"),
+        };
         self.dir
-            .join(format!("{DERIVER}-v{DERIVER_VERSION}"))
+            .join(dir)
             .join(&key[..2])
             .join(format!("{key}.json"))
     }
@@ -498,15 +610,30 @@ impl Cache {
         media: &str,
         pdfium: Option<&str>,
     ) -> Option<Outcome> {
-        let f = open_nofollow(&self.path(&Self::key(blob, media, pdfium))).ok()?;
+        self.get_job(blob, media, pdfium, &Job::Preview)
+    }
+
+    /// The cached final result of `job`, validated again.
+    pub fn get_job(
+        &self,
+        blob: &flynnos_blobs::BlobId,
+        media: &str,
+        pdfium: Option<&str>,
+        job: &Job,
+    ) -> Option<Outcome> {
+        let f = open_nofollow(&self.path(&Self::key(blob, media, pdfium, job), job)).ok()?;
         let mut b = Vec::new();
-        f.take(4 * 1024 * 1024).read_to_end(&mut b).ok()?;
+        // a hit counts as a use for the least-recently-used trim
+        if !matches!(job, Job::Preview) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+        f.take(MAX_ENTRY_BYTES).read_to_end(&mut b).ok()?;
         let v: Value = serde_json::from_slice(&b).ok()?;
         // a stored answer must still meet today's jail policy
         if !jail::Applied::meets_policy(&v["jail"]) {
             return None;
         }
-        let result = validate::result(media, &v["result"]).ok()?;
+        let result = validate::job_result(media, job, &v["result"]).ok()?;
         Some(Outcome::Done {
             result,
             jail: v["jail"].clone(),
@@ -523,12 +650,30 @@ impl Cache {
         pdfium: Option<&str>,
         o: &Outcome,
     ) -> std::io::Result<()> {
+        self.put_job(blob, media, pdfium, &Job::Preview, o)
+    }
+
+    /// Store a final result of `job`; a failure is not stored.
+    pub fn put_job(
+        &self,
+        blob: &flynnos_blobs::BlobId,
+        media: &str,
+        pdfium: Option<&str>,
+        job: &Job,
+        o: &Outcome,
+    ) -> std::io::Result<()> {
         // only final answers: not a failure, not `deferred` (a later box may
-        // have pdfium), not `error` (may be a passing fault)
+        // have pdfium), not `error` (may be a passing fault, or a page that
+        // is not there)
         if matches!(o, Outcome::Failed { .. }) || matches!(o.kind(), "deferred" | "error") {
             return Ok(());
         }
-        let p = self.path(&Self::key(blob, media, pdfium));
+        // a page that is not there (or any other viewer error) is answered,
+        // not kept: the file's page count is checked before the worker runs
+        if !matches!(job, Job::Preview) && o.kind() == "error" {
+            return Ok(());
+        }
+        let p = self.path(&Self::key(blob, media, pdfium, job), job);
         let dir = p.parent().unwrap_or(&self.dir).to_path_buf();
         make_private_dirs(&dir)?;
         let mut rnd = [0u8; 8];
@@ -544,7 +689,11 @@ impl Cache {
         std::io::Write::write_all(&mut f, o.to_json().to_string().as_bytes())?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, &p)
+        std::fs::rename(&tmp, &p)?;
+        if !matches!(job, Job::Preview) {
+            self.trim_views();
+        }
+        Ok(())
     }
 
     /// The cached result, or run the worker once and cache a final result.
@@ -555,20 +704,33 @@ impl Cache {
         blob: &flynnos_blobs::BlobId,
         media: &str,
     ) -> Outcome {
+        match store.open_blob(blob) {
+            Ok(f) => self.job_or_run(w, f, blob, media, &Job::Preview),
+            Err(e) => failed(format!("blob unreadable: {e}")),
+        }
+    }
+
+    /// The cached result of `job`, or run the worker once on `file` (the
+    /// open blob) and cache a final result.
+    pub fn job_or_run(
+        &self,
+        w: &Worker,
+        file: File,
+        blob: &flynnos_blobs::BlobId,
+        media: &str,
+        job: &Job,
+    ) -> Outcome {
         // the pdfium build is part of the key: a worker with pdfium must say
         // which one, or its PDF results would be mixed with another's
         if w.pdfium.is_some() && w.pdfium_id.is_none() {
             return failed("a worker with pdfium needs a pdfium_id to use the cache");
         }
         let pid = w.pdfium_id.as_deref();
-        if let Some(o) = self.get(blob, media, pid) {
+        if let Some(o) = self.get_job(blob, media, pid, job) {
             return o;
         }
-        let o = match store.open_blob(blob) {
-            Ok(f) => w.run(f, media),
-            Err(e) => return failed(format!("blob unreadable: {e}")),
-        };
-        let _ = self.put(blob, media, pid, &o);
+        let o = w.run_job(file, media, job);
+        let _ = self.put_job(blob, media, pid, job, &o);
         o
     }
 }

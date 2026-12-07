@@ -960,6 +960,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-links",
  "flynnos-platform",
+ "flynnos-preview",
  "flynnos-tickets",
  "flynnos-tron",
  "http",

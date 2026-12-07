@@ -46,7 +46,7 @@ fn main() {
     };
     let result = match pdf_err {
         Some(e) => serde_json::json!({"kind": "deferred", "reason": e}),
-        None => worker::run(blob, &args.media, bound.as_ref()),
+        None => worker::run_job(blob, &args.media, &args.job, bound.as_ref()),
     };
     let out = serde_json::json!({"v": WIRE_VERSION, "jail": applied.to_json(), "result": result});
     let mut so = std::io::stdout().lock();

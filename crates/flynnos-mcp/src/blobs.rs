@@ -170,7 +170,7 @@ impl Uploads {
 }
 
 #[cfg(unix)]
-fn open_nofollow(p: &Path) -> std::io::Result<File> {
+pub(crate) fn open_nofollow(p: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
@@ -179,7 +179,7 @@ fn open_nofollow(p: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_nofollow(_: &Path) -> std::io::Result<File> {
+pub(crate) fn open_nofollow(_: &Path) -> std::io::Result<File> {
     Err(std::io::Error::other("path uploads need Unix"))
 }
 
@@ -232,7 +232,7 @@ fn blocking(_: &File) -> std::io::Result<()> {
 }
 
 /// SHA-256, size and first bytes of `r`, read up to `max + 1` bytes.
-fn digest(mut r: impl Read, max: u64) -> std::io::Result<(String, u64, Vec<u8>)> {
+pub(crate) fn digest(mut r: impl Read, max: u64) -> std::io::Result<(String, u64, Vec<u8>)> {
     let mut h = disc_sha256::Sha256::new();
     let mut head = Vec::new();
     let mut size = 0u64;

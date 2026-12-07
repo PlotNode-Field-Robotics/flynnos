@@ -123,6 +123,9 @@ pub struct Core<S: disc::Store> {
     /// The blob store and upload roots (`upload`, WP-8a). `None`: this
     /// server has no blob store and `upload` is `not_supported`.
     pub uploads: Option<Arc<crate::blobs::Uploads>>,
+    /// The shared viewer's renderer (F-024): set with the blob store,
+    /// caching beside it (`previews/`).
+    pub viewer: Option<Arc<flynnos_preview::viewer::Viewer>>,
     /// Where attachment previews come from (the host's preview service and
     /// cache). `None`: attachment rows carry no `preview`.
     pub previews: Option<Arc<dyn crate::blobs::PreviewSource>>,
@@ -200,6 +203,7 @@ where
             calls_in_flight: Default::default(),
             devices: None,
             uploads: None,
+            viewer: None,
             previews: None,
         }
     }
@@ -221,6 +225,7 @@ where
             calls_in_flight: Arc::clone(&self.calls_in_flight),
             devices: self.devices.clone(),
             uploads: self.uploads.clone(),
+            viewer: self.viewer.clone(),
             previews: self.previews.clone(),
         }
     }
@@ -246,8 +251,20 @@ where
     }
 
     /// Store uploads here (the `upload` tool).
+    /// The viewer (`get @view/...`, page pictures) comes with it: the
+    /// installed preview worker, caching in `previews` beside the store.
     pub fn with_uploads(mut self, up: crate::blobs::Uploads) -> Self {
+        if self.viewer.is_none() {
+            let cache = up.dir.with_file_name("previews");
+            self.viewer = Some(Arc::new(flynnos_preview::viewer::Viewer::discover(cache)));
+        }
         self.uploads = Some(Arc::new(up));
+        self
+    }
+
+    /// Use this viewer (tests: a worker built elsewhere, or none).
+    pub fn with_viewer(mut self, v: flynnos_preview::viewer::Viewer) -> Self {
+        self.viewer = Some(Arc::new(v));
         self
     }
 
@@ -456,6 +473,8 @@ where
                 }
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
+            // the shared viewer (F-024): `@view/sha256:<hex>[/page/N|/text]`
+            _ if id.starts_with("@view/") => self.view_registry(id, max_bytes),
             // the plugins' registries (`@kinds`, `@categories`, `@tags`)
             _ => self
                 .store

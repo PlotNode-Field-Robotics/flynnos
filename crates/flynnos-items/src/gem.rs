@@ -15,6 +15,7 @@ pub const OPS: &[(&str, u32)] = &[
     ("unlink", 1),
     ("attach", 1),
     ("detach", 1),
+    ("revise", 1),
     ("close", 1),
     ("reopen", 1),
     ("void", 1),
