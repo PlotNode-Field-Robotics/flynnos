@@ -3,7 +3,7 @@
 
 use crate::config::MqttCfg;
 use crate::device::Sink;
-use crate::discovery::{BRIDGE_STATUS, HA_STATUS, Topics};
+use crate::discovery::{BRIDGE_STATUS, Topics};
 use crate::log;
 use rumqttc::{Client, Event, LastWill, MqttOptions, Packet, QoS};
 use std::sync::Arc;
@@ -52,6 +52,8 @@ pub fn connect(
         QoS::AtLeastOnce,
         true,
     ));
+    // Home Assistant's birth topic follows its discovery prefix.
+    let ha_status = format!("{}/status", cfg.discovery_prefix);
     let (client, mut connection) = Client::new(opts, 64);
     let generation = Arc::new(AtomicU64::new(1));
     let gen2 = Arc::clone(&generation);
@@ -65,7 +67,7 @@ pub fn connect(
                     failing = false;
                     gen2.fetch_add(1, Ordering::SeqCst);
                     let _ = c2.try_publish(BRIDGE_STATUS, QoS::AtLeastOnce, true, "online");
-                    let _ = c2.try_subscribe(HA_STATUS, QoS::AtLeastOnce);
+                    let _ = c2.try_subscribe(ha_status.as_str(), QoS::AtLeastOnce);
                     if subscribe_commands {
                         for (t, _) in &routes {
                             let _ = c2.try_subscribe(t.command_filter(), QoS::AtLeastOnce);
@@ -77,7 +79,7 @@ pub fn connect(
                         continue;
                     }
                     let body = String::from_utf8_lossy(&p.payload).into_owned();
-                    if p.topic == HA_STATUS {
+                    if p.topic == ha_status {
                         if body.trim() == "online" {
                             gen2.fetch_add(1, Ordering::SeqCst);
                         }

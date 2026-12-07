@@ -11,8 +11,6 @@ use serde_json::{Map, Value, json};
 
 /// Birth/last-will topic of the whole add-on ("online" / "offline", retained).
 pub const BRIDGE_STATUS: &str = "eg4_reader/status";
-/// Home Assistant publishes "online" here when it starts; we re-send discovery.
-pub const HA_STATUS: &str = "homeassistant/status";
 
 pub struct Topics {
     pub state: String,
