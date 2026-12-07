@@ -1,0 +1,462 @@
+//! FlynnOS preview worker (WP-8b; tickets-spec §6, viewer design F-024).
+//!
+//! Every decoder runs in a **separate, short-lived, jailed process**
+//! (`flynnos-preview`), never in the store, the MCP server or the UI:
+//!
+//! - the blob is handed over as the worker's stdin (an open, read-only file:
+//!   the worker never gets a path), and one JSON answer comes back on
+//!   stdout, capped at [`Limits::max_output`];
+//! - before it reads a byte, the worker closes every other descriptor and
+//!   jails itself ([`jail`]): a seccomp allow list (no open, no socket, no
+//!   fork, no exec, no signal to anyone else), landlock where the kernel has
+//!   it, rlimits. It fails closed: no allow list, no preview;
+//! - the caller ([`Worker::run`]) clears the environment, runs at most
+//!   [`Limits::max_concurrent`] workers at once, reads the answer against
+//!   the wall-clock deadline, kills the worker's whole process group when it
+//!   is done or late, refuses any answer whose jail report falls short, and
+//!   checks the answer against what that media type may produce
+//!   ([`validate`]): thumbnails must decode and be at most 256 px, text and
+//!   listings are capped, names are cleaned, unknown fields are dropped.
+//!
+//! What it makes: image thumbnails (EXIF dropped; GPS reported, never kept
+//! here), zip / tar / tar.gz listings (the caps and refusals of
+//! `flynnos_blobs::archive`), and PDF page count, first-page thumbnail and
+//! first-pages text through pdfium when a libpdfium is configured (else
+//! `deferred`).
+//!
+//! Final results are cached ([`Cache`]) by (blob hash, media type, deriver
+//! version, pdfium id). A worker that could not finish (spawn error,
+//! timeout, killed, bad jail) is not cached: it may work next time.
+
+pub mod b64;
+pub mod jail;
+pub mod pdf;
+pub mod validate;
+pub mod worker;
+
+use serde_json::{Value, json};
+use std::fs::File;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// The deriver id and version that key the cache.
+pub const DERIVER: &str = "flynnos-preview";
+pub const DERIVER_VERSION: u32 = 2;
+/// Wire format version of the worker's answer.
+pub const WIRE_VERSION: u64 = 1;
+
+/// Per-job budget, enforced by the caller (timeout, output, concurrency)
+/// and by the worker on itself (memory, CPU).
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub jail: jail::Limits,
+    /// Wall-clock time before the worker is killed.
+    pub timeout: Duration,
+    /// Largest answer read back; more is a failure.
+    pub max_output: usize,
+    /// Workers running at once (each is memory-hungry; 1 on a CM4).
+    pub max_concurrent: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            jail: jail::Limits::default(),
+            timeout: Duration::from_secs(15),
+            max_output: 1024 * 1024,
+            max_concurrent: flynnos_blobs::StoreConfig::default().max_concurrent_previews,
+        }
+    }
+}
+
+/// A counting semaphore shared by every clone of a [`Worker`].
+#[derive(Debug, Default)]
+struct Gate {
+    busy: Mutex<usize>,
+    cv: Condvar,
+}
+
+struct Permit<'a>(&'a Gate);
+
+impl Gate {
+    fn acquire(&self, max: usize) -> Permit<'_> {
+        let mut b = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *b >= max.max(1) {
+            b = self.cv.wait(b).unwrap_or_else(|e| e.into_inner());
+        }
+        *b += 1;
+        Permit(self)
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.cv.notify_one();
+    }
+}
+
+/// How to start a worker. Clones share one concurrency gate.
+#[derive(Debug, Clone)]
+pub struct Worker {
+    /// The `flynnos-preview` binary.
+    pub exe: PathBuf,
+    /// libpdfium (`libpdfium.so`), if this box has one.
+    pub pdfium: Option<PathBuf>,
+    /// What identifies that pdfium build in the cache key (its version).
+    pub pdfium_id: Option<String>,
+    pub limits: Limits,
+    /// Test hook (debug builds of the worker only): run without landlock,
+    /// as on a kernel that has none.
+    #[doc(hidden)]
+    pub test_no_landlock: bool,
+    gate: Arc<Gate>,
+}
+
+/// What one job came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// The worker answered and the answer passed [`validate`]. `result.kind`
+    /// is one of `image`, `image_refused`, `archive`, `archive_refused`,
+    /// `pdf`, `pdf_refused`, `deferred`, `none`, `error`; `jail` says which
+    /// layers were in force.
+    Done { result: Value, jail: Value },
+    /// The worker did not answer properly. Not cached.
+    Failed { reason: String },
+}
+
+impl Outcome {
+    pub fn kind(&self) -> &str {
+        match self {
+            Outcome::Done { result, .. } => result["kind"].as_str().unwrap_or("error"),
+            Outcome::Failed { .. } => "failed",
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Outcome::Done { result, jail } => json!({"result": result, "jail": jail}),
+            Outcome::Failed { reason } => json!({"result": {"kind": "failed", "reason": reason}}),
+        }
+    }
+
+    /// The PNG thumbnail, if the result has one.
+    pub fn thumbnail_png(&self) -> Option<Vec<u8>> {
+        match self {
+            Outcome::Done { result, .. } => b64::decode(result["png"].as_str()?),
+            Outcome::Failed { .. } => None,
+        }
+    }
+}
+
+fn failed(reason: impl Into<String>) -> Outcome {
+    Outcome::Failed {
+        reason: reason.into(),
+    }
+}
+
+impl Worker {
+    pub fn new(exe: PathBuf, limits: Limits) -> Worker {
+        Worker {
+            exe,
+            pdfium: None,
+            pdfium_id: None,
+            limits,
+            test_no_landlock: false,
+            gate: Arc::default(),
+        }
+    }
+
+    /// The worker binary next to the running program (how flynnosd and the
+    /// MCP server find it once installed side by side).
+    pub fn beside_current_exe() -> Option<Worker> {
+        let exe = std::env::current_exe()
+            .ok()?
+            .with_file_name(format!("flynnos-preview{}", std::env::consts::EXE_SUFFIX));
+        exe.is_file().then(|| Worker::new(exe, Limits::default()))
+    }
+
+    /// Run one job: `blob` (an open stored blob) of `media` type. Waits for
+    /// a free slot first.
+    pub fn run(&self, blob: File, media: &str) -> Outcome {
+        let _permit = self.gate.acquire(self.limits.max_concurrent);
+        let (raw, jail) = match self.spawn_and_read(blob, media) {
+            Ok(x) => x,
+            Err(o) => return o,
+        };
+        if !jail::Applied::meets_policy(&jail) {
+            return failed(format!("the worker's jail falls short of policy: {jail}"));
+        }
+        match validate::result(media, &raw) {
+            Ok(result) => Outcome::Done { result, jail },
+            Err(m) => failed(format!("the worker's answer is not valid: {m}")),
+        }
+    }
+
+    fn spawn_and_read(&self, blob: File, media: &str) -> Result<(Value, Value), Outcome> {
+        let mut cmd = Command::new(&self.exe);
+        cmd.env_clear()
+            .current_dir("/")
+            .arg("--media")
+            .arg(media)
+            .arg("--mem")
+            .arg(self.limits.jail.mem_bytes.to_string())
+            .arg("--cpu")
+            .arg(self.limits.jail.cpu_secs.to_string())
+            .stdin(Stdio::from(blob))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // its own process group, so anything it might start dies with it
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        if let Some(p) = &self.pdfium {
+            cmd.arg("--pdfium").arg(p);
+        }
+        if self.test_no_landlock {
+            cmd.arg("--test-no-landlock");
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| failed(format!("cannot start the worker: {e}")))?;
+        let deadline = Instant::now() + self.limits.timeout;
+        let max = self.limits.max_output;
+        let (tx, rx) = mpsc::channel();
+        if let Some(o) = child.stdout.take() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = o.take(max as u64 + 1).read_to_end(&mut buf);
+                let _ = tx.send((true, buf));
+            });
+        }
+        if let Some(e) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = e.take(4096).read_to_end(&mut buf);
+                let _ = tx.send((false, buf));
+            });
+        }
+        // the answer, read against the deadline (never an unbounded wait)
+        let mut out = None;
+        let mut err = Vec::new();
+        let mut late = false;
+        while out.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok((true, b)) => out = Some(b),
+                Ok((false, b)) => err = b,
+                Err(_) => {
+                    late = true;
+                    break;
+                }
+            }
+        }
+        // then the exit status, against the same deadline
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break Some(s),
+                Ok(None) if Instant::now() >= deadline => {
+                    late = true;
+                    break None;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => break None,
+            }
+        };
+        // always: nothing the worker started outlives the job
+        kill_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        if err.is_empty()
+            && let Ok((false, b)) = rx.recv_timeout(Duration::from_millis(20))
+        {
+            err = b;
+        }
+        if late {
+            return Err(failed(format!(
+                "timed out after {} ms",
+                self.limits.timeout.as_millis()
+            )));
+        }
+        let buf = out.unwrap_or_default();
+        // checked first: a worker cut off at the cap dies of SIGPIPE
+        if buf.len() > max {
+            return Err(failed(format!("answer over {max} bytes")));
+        }
+        let status = status.ok_or_else(|| failed("lost the worker"))?;
+        if !status.success() {
+            let tail = String::from_utf8_lossy(&err);
+            let tail = validate::clean(tail.trim(), 300);
+            return Err(failed(match status.code() {
+                Some(c) => format!("worker exited with {c}: {tail}"),
+                None => format!("worker was killed ({}): {tail}", signal_of(&status)),
+            }));
+        }
+        match serde_json::from_slice::<Value>(&buf) {
+            Ok(v) if v["v"] == WIRE_VERSION && v["result"].is_object() => {
+                Ok((v["result"].clone(), v["jail"].clone()))
+            }
+            _ => Err(failed(
+                "the worker's answer is not valid JSON of this version",
+            )),
+        }
+    }
+}
+
+/// SIGKILL the worker's whole process group (it is the group leader).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn kill_group(pid: u32) {
+    if let Ok(p) = libc::pid_t::try_from(pid)
+        && p > 0
+    {
+        // SAFETY: kill(2) with a negative pid signals that process group;
+        // the group is the worker's own (process_group(0) at spawn).
+        unsafe {
+            libc::kill(-p, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_: u32) {}
+
+#[cfg(unix)]
+fn signal_of(s: &std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    s.signal()
+        .map(|n| format!("signal {n}"))
+        .unwrap_or_else(|| "no code".into())
+}
+
+#[cfg(not(unix))]
+fn signal_of(_: &std::process::ExitStatus) -> String {
+    "no code".into()
+}
+
+/// Final results on disk, one file per (blob hash, media type, deriver
+/// version, pdfium id): `<dir>/<deriver>-v<version>/ab/<key>.json`. The
+/// directories are 0700; a write goes to a fresh randomly named file
+/// (`O_EXCL`) and is renamed into place; reads never follow a link, and
+/// what is read is validated again.
+#[derive(Debug, Clone)]
+pub struct Cache {
+    pub dir: PathBuf,
+}
+
+impl Cache {
+    pub fn new(dir: impl Into<PathBuf>) -> Cache {
+        Cache { dir: dir.into() }
+    }
+
+    fn key(blob: &flynnos_blobs::BlobId, media: &str, pdfium: Option<&str>) -> String {
+        let k = json!([blob.hex(), media, DERIVER, DERIVER_VERSION, pdfium]).to_string();
+        flynnos_blobs::BlobId::of(k.as_bytes()).hex()
+    }
+
+    fn path(&self, key: &str) -> PathBuf {
+        self.dir
+            .join(format!("{DERIVER}-v{DERIVER_VERSION}"))
+            .join(&key[..2])
+            .join(format!("{key}.json"))
+    }
+
+    pub fn get(
+        &self,
+        blob: &flynnos_blobs::BlobId,
+        media: &str,
+        pdfium: Option<&str>,
+    ) -> Option<Outcome> {
+        let f = open_nofollow(&self.path(&Self::key(blob, media, pdfium))).ok()?;
+        let mut b = Vec::new();
+        f.take(4 * 1024 * 1024).read_to_end(&mut b).ok()?;
+        let v: Value = serde_json::from_slice(&b).ok()?;
+        let result = validate::result(media, &v["result"]).ok()?;
+        Some(Outcome::Done {
+            result,
+            jail: v["jail"].clone(),
+        })
+    }
+
+    /// Store a final result; a failure is not stored.
+    pub fn put(
+        &self,
+        blob: &flynnos_blobs::BlobId,
+        media: &str,
+        pdfium: Option<&str>,
+        o: &Outcome,
+    ) -> std::io::Result<()> {
+        if matches!(o, Outcome::Failed { .. }) {
+            return Ok(());
+        }
+        let p = self.path(&Self::key(blob, media, pdfium));
+        let dir = p.parent().unwrap_or(&self.dir).to_path_buf();
+        make_private_dirs(&dir)?;
+        let mut rnd = [0u8; 8];
+        File::open("/dev/urandom")?.read_exact(&mut rnd)?;
+        let tmp = dir.join(format!(
+            ".tmp-{}",
+            rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        std::io::Write::write_all(&mut f, o.to_json().to_string().as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &p)
+    }
+
+    /// The cached result, or run the worker once and cache a final result.
+    pub fn get_or_run(
+        &self,
+        w: &Worker,
+        store: &flynnos_blobs::BlobStore,
+        blob: &flynnos_blobs::BlobId,
+        media: &str,
+    ) -> Outcome {
+        let pid = w.pdfium_id.as_deref();
+        if let Some(o) = self.get(blob, media, pid) {
+            return o;
+        }
+        let o = match store.open_blob(blob) {
+            Ok(f) => w.run(f, media),
+            Err(e) => return failed(format!("blob unreadable: {e}")),
+        };
+        let _ = self.put(blob, media, pid, &o);
+        o
+    }
+}
+
+#[cfg(unix)]
+fn open_nofollow(p: &std::path::Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(p)
+}
+
+#[cfg(not(unix))]
+fn open_nofollow(p: &std::path::Path) -> std::io::Result<File> {
+    File::open(p)
+}
+
+#[cfg(unix)]
+fn make_private_dirs(d: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(d)
+}
+
+#[cfg(not(unix))]
+fn make_private_dirs(d: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(d)
+}
