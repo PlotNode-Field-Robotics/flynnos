@@ -25,3 +25,4 @@ pub mod owner;
 pub mod previews;
 pub mod secrets;
 pub mod store;
+pub mod up;
