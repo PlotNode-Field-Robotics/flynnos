@@ -255,6 +255,25 @@ fn digest(mut r: impl Read, max: u64) -> std::io::Result<(String, u64, Vec<u8>)>
     Ok((flynnos_blobs::BlobId(h.finalize()).hex(), size, head))
 }
 
+/// Standard base64 with padding.
+pub fn base64_encode(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            s.push(if i <= c.len() {
+                A[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    s
+}
+
 /// Decode standard base64 (with or without padding; whitespace ignored).
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
@@ -361,10 +380,115 @@ pub fn add_resource_links(r: &mut CallToolResult) {
     r.content.extend(links);
 }
 
+/// Largest blob `resources/read` returns (base64 in one JSON answer).
+pub const MAX_READ: u64 = 8 * 1024 * 1024;
+/// `resources/read` calls served at once (each can hold about 8 MiB of
+/// bytes plus their base64); the rest wait, up to [`READ_WAIT`].
+pub const MAX_CONCURRENT_READS: usize = 2;
+/// How long a read waits for a slot before it is refused as busy.
+pub const READ_WAIT: Duration = Duration::from_secs(10);
+
+/// The process-wide count of reads in progress.
+static READS: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// One read slot, given back on drop.
+pub struct ReadSlot(());
+
+impl ReadSlot {
+    /// Wait up to `wait` for a free slot.
+    pub fn acquire(wait: Duration) -> Option<ReadSlot> {
+        let (m, cv) = &READS;
+        let deadline = Instant::now() + wait;
+        let mut n = m.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= MAX_CONCURRENT_READS {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            n = cv
+                .wait_timeout(n, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *n += 1;
+        Some(ReadSlot(()))
+    }
+}
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        let (m, cv) = &READS;
+        *m.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        cv.notify_one();
+    }
+}
+
+/// Why a blob read was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadErr {
+    /// Not a blob this ledger recorded (or not a blob URI at all).
+    NotFound,
+    /// The caller's grant lacks the read scope.
+    NotPermitted,
+    /// Over [`MAX_READ`].
+    TooLarge(u64),
+    /// No blob store on this server, or the bytes are missing or damaged.
+    Unavailable(String),
+}
+
 impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// `resources/read` of `flynn://blob/sha256:<hex>`: the stored bytes of
+    /// a blob this ledger recorded, checked against the hash, with its
+    /// sniffed type. Needs the read scope; at most [`MAX_READ`] bytes; at
+    /// most [`MAX_CONCURRENT_READS`] at once in this process.
+    pub fn read_blob(&self, uri: &str, who: &Ident) -> Result<(String, Vec<u8>), ReadErr> {
+        if who.missing_scope(false).is_some() {
+            return Err(ReadErr::NotPermitted);
+        }
+        let hex = uri
+            .strip_prefix("flynn://blob/sha256:")
+            .filter(|h| {
+                h.len() == 64
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .ok_or(ReadErr::NotFound)?;
+        let rec = self
+            .store
+            .read(|v, _| v.blobs.get(hex).map(|b| (b.size, b.mime.clone())));
+        let (size, mime) = rec.ok_or(ReadErr::NotFound)?;
+        if size > MAX_READ {
+            return Err(ReadErr::TooLarge(size));
+        }
+        let up = self
+            .uploads
+            .as_ref()
+            .ok_or_else(|| ReadErr::Unavailable("this server has no blob store".into()))?;
+        let _slot = ReadSlot::acquire(READ_WAIT).ok_or_else(|| {
+            ReadErr::Unavailable("too many files are being read right now; try again".into())
+        })?;
+        let id: flynnos_blobs::BlobId = format!("sha256:{hex}")
+            .parse()
+            .map_err(|_| ReadErr::NotFound)?;
+        let p = flynnos_blobs::BlobStore::path_in(&up.dir, &id);
+        let f = open_nofollow(&p)
+            .map_err(|_| ReadErr::Unavailable("the stored bytes are missing".into()))?;
+        if !f.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(ReadErr::Unavailable("the stored bytes are missing".into()));
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        f.take(MAX_READ + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| ReadErr::Unavailable(format!("read failed: {e}")))?;
+        if bytes.len() as u64 != size || flynnos_blobs::BlobId::of(&bytes) != id {
+            return Err(ReadErr::Unavailable(
+                "the stored bytes do not match their hash".into(),
+            ));
+        }
+        Ok((mime, bytes))
+    }
+
     /// `upload {files:[{path} | {base64, filename}], idempotency_key}`.
     pub(crate) fn upload(&self, args: &Value, who: &Ident) -> CallToolResult {
         let op = "upload";
@@ -589,8 +713,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn read_slots_are_capped_and_given_back() {
+        let a = ReadSlot::acquire(READ_WAIT).unwrap();
+        let b = ReadSlot::acquire(READ_WAIT).unwrap();
+        assert!(ReadSlot::acquire(Duration::from_millis(50)).is_none());
+        drop(a);
+        let c = ReadSlot::acquire(Duration::from_millis(50)).unwrap();
+        drop((b, c));
+        let _d = ReadSlot::acquire(Duration::from_millis(50)).unwrap();
+    }
+
+    #[test]
     fn base64_round_trips_and_refuses_junk() {
         assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+        for n in 0..10u8 {
+            let b: Vec<u8> = (0..n).map(|i| i.wrapping_mul(91)).collect();
+            assert_eq!(base64_decode(&base64_encode(&b)).unwrap(), b);
+        }
         assert_eq!(base64_decode("aGVsbG8").unwrap(), b"hello");
         assert_eq!(base64_decode("aGVs\nbG8h").unwrap(), b"hello!");
         assert_eq!(base64_decode("").unwrap(), b"");
