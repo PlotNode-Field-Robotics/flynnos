@@ -1,9 +1,9 @@
 # FlynnOS tickets: design (v0, living document)
 
-Status: **draft.** Joshua is still giving his wants; this doc is updated after each batch. Nothing here is final until he agrees to the prototype mockup (D-175 #4, D-176 #2).
+Status: **built (stage 1), living document.** The ticket system is in use (it is called Sea of Possibilities, "Sea", F-037): `flynnos-items`, `-links`, `-tickets`, `-assets`, `-blobs`, `-mcp`, the tickets view in PORTAL and the MCP surface are on main. The build spec is `tickets-spec.md`; this document is the original wants and principles, and §7 below records the conventions for using Sea. Flynn approved the mockup and the tickets view (F-020 to F-022). Still ahead for tickets: saved views (WP-11), the preview worker in the viewer (WP-8b, #217), `resources/read` for blob links (pending #222) and the Projects link (WP-6).
 
 Sources:
-- Joshua's words: everything-app `docs/source/2026-12-05-tickets-1.md` (batch 1).
+- Flynn's words: everything-app `docs/source/2026-12-05-tickets-1.md` (batch 1).
 - Research for this draft:
   - `docs/research/tickets-repos.md` (sea-lite, MWS 0.9, S.A.W. Phase A/B);
   - `docs/research/tickets-mcp-web.md` (MCP 2026-07-28, Claude rendering, rmcp);
@@ -62,7 +62,7 @@ The core profile is these ~10 tools. Usage examples go in the tool definitions, 
 
 ### 2.4 Write safety: the MWS checklist the server must pass
 1. Patch semantics only. Whole-object replace needs `expected_version` plus a full read.
-2. Every read returns a version. Every update, delete or move takes one, and a stale write is refused with a `conflict` error. The error carries the current state as JSON, who changed it, and the read to run. Quoted or JSON state took overwrites of the other writer's change from 38/48 runs to 0/48 in Joshua's own research.
+2. Every read returns a version. Every update, delete or move takes one, and a stale write is refused with a `conflict` error. The error carries the current state as JSON, who changed it, and the read to run. Quoted or JSON state took overwrites of the other writer's change from 38/48 runs to 0/48 in Flynn's own research.
 3. No force or overwrite flag on by default.
 4. Batches are all or nothing in one ledger transaction. A refusal lists each problem with its location.
 5. `idempotency_key` on every write, bound to a canonical request hash.
@@ -107,7 +107,7 @@ Source: batch 2 (everything-app `docs/source/2026-12-05-tickets-2.md`). Still be
 - One system for everything, from "change the oil in the Kia" to "update firmware on solar charge controller #2" to "write a new plugin for feature X on FlynnOS".
 - It must handle messy, mixed, personal and technical work in one place.
 
-### 4.2 Minimum fields (Joshua's list)
+### 4.2 Minimum fields (Flynn's list)
 | Field | Notes (draft) |
 |---|---|
 | Ticket number | Short readable ID (`FT-21`), never reused. |
@@ -187,7 +187,7 @@ An asset is a first-class FlynnOS item for a physical or digital thing Flynn own
 ## 5. Standards we must build against
 - **MWS (MCP Write Safety, isokron.ai/mws), 0.9 or newer.** Applies to every write; see 2.4.
 - **MCP 2026-07-28, the newest spec.** Applies to everything.
-- **HWS, Hardware Write Safety 0.1.** Joshua's standard, in the S.A.W. repo (`standards/hws/0.1`). Required for any ticket action that drives hardware.
+- **HWS, Hardware Write Safety 0.1.** Flynn's standard, in the S.A.W. repo (`standards/hws/0.1`). Required for any ticket action that drives hardware.
 - **Anthropic's Model Hardware Standard (MHS).** A research preview, with no public spec or SDK yet. Required where FlynnOS exposes hardware to a model once MHS is published; check its status when the first hardware-driving feature starts (stage 7).
 
 ## 6. One MCP engine, shared with S.A.W.
@@ -205,3 +205,25 @@ Designed and approved in F-020 to F-022. Screens: `docs/design/mockups/tickets-v
 
 ## MCP tool surface (F-023)
 Few general tools. Always loaded: `brief`, `find`, `get`, `plan`, `apply`. Plugins add operation types and registries (`get @system`, `find` over logs), never new tools. Budget measured in tokens and checked in CI. Research: `docs/research/tool-budget/`.
+
+## 7. Sea of Possibilities: how we use it (F-037, F-038)
+
+**What Sea is.** The name of this ticket system on ARCADE (`FT-n` tickets, `get @categories`, and so on). All tickets go in Sea, the FlynnOS build included. GitHub stays the code tracker: Sea holds the plan, reasons, status and design, not code.
+
+**PR number on done (F-037 #4).** When a code ticket is moved to done, a comment on it names the PR number that did the work. Code and software tickets only, not life tickets. It answers "which ticket caused this change?" later. This is a convention, not enforced by a rule yet.
+
+**Who writes what.** Claude manages other agents' Sea tickets and keeps them current as they report back, until the internet MCP is live (F-030). Every write shows under its own name (`claude`, an agent's name); `flynn` is only Flynn's own writes through PORTAL (F-032), and the owner role is only through an owner proof.
+
+**Areas, tags and keywords (F-038).**
+- **Area** is the one category on a ticket, two levels (`area` or `area.sub`). The six top-level areas are `flynnos`, `saw`, `solar`, `home`, `vehicles` and `life`, created by the owner (`TK-010`); Claude adds sub-areas (for example `flynnos.qa`) when a group of tickets needs one.
+- **Tags** are free slugs for the cross-cutting detail (a part, a device, a stage, a person-visible theme), at least two per ticket; `plan` warns `similar_tag` on near-duplicates.
+- **Keywords** are not a separate field: they are tags. When a thing is a real, maintained thing (a vehicle, a charge controller) it is an **asset** linked by `about`, not a tag.
+- **Each ticket** also has a priority (`none|low|normal|high|urgent`, tickets-spec §4.1), a parent epic where it fits, and a body that says why it exists.
+- **Pilot, then retune.** Claude pilots this and backfills existing tickets; the rules are retuned from that data before other agents use Sea through the internet MCP, and warnings for missing detail come after that.
+
+**Refusals and imports (F-036).**
+- A maintenance ticket must be `about` an asset: `TK-003` is a refusal now that assets exist (#216). Older tickets without one never block an unrelated edit.
+- An imported asset can be marked `ignore` with a reason (for example a guest's phone on the network); the reason is required unless the owner does it (rule `AS-006`, and the closed loophole of a blank reason; tickets-spec §5.4).
+- Attachments: a ticket row carries a `flynn://blob/sha256:` link; reading its bytes through MCP `resources/read` is pending #222. Previews come from the jailed preview worker (pending #217; `viewer.md`).
+
+**Live view and logs.** The tickets view and the logs tail on real ARCADE data, with writes as Flynn the human, are described in `docs/portal-live.md` (#191, #200).

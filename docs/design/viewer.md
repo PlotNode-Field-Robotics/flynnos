@@ -26,3 +26,21 @@ Later: Word paragraph edits, video on ARCADE, STL/3MF/KiCad/Gerber previews, STE
 - **No approval bottleneck:** Claude's edits apply directly. A preview appears only when Flynn has the same file open; otherwise the change shows in "since you looked", with undo.
 - Claude never replaces a whole Office or PDF file; it makes typed edits tagged with the file's current hash, refused if the file changed.
 - Licences: no AGPL engines (MuPDF, OnlyOffice). pdfium for PDF; LibreOffice only as a jailed converter.
+
+## Build order and status (F-035)
+- **Order:** assets (#49, built) and attachments (#51: WP-8a built in #215; `resources/read` for blob bytes pending #222; the preview worker #55/#217 in review) come first. The **viewer/editor build (#209) follows them**, then the Knowledge Store (#207).
+- **The Knowledge Store opens items in floating windows** like the ⌘T terminal, with a viewable attachment opening in the viewer on top (`ui.md` §6e).
+- **PDF:** real pdfium, pinned and checked by sha256, is downloaded in CI so the PDF preview path is really tested, not skipped (F-036 #3). Release `chromium/8193` on x86_64 and aarch64.
+
+## The preview worker (#217, WP-8b; in review, not merged)
+Crate `flynnos-preview`: one job per process, the blob arrives as an open read-only file on stdin (never a path), one JSON answer comes back on stdout (at most 1 MiB, validated per media type: allowed kinds only, thumbnails must decode and be at most 256 px, text and listings capped, names cleaned of control, ANSI and bidi characters). Derivatives so far: image thumbnails (metadata dropped, GPS reported apart), zip/tar/tar.gz listings (never extracted), and PDF page count, first-page thumbnail and text of the first pages through pdfium. Results are cached by (blob hash, media type, deriver version, pdfium id); failures are not cached.
+
+**The jail** is built before the worker reads a byte, and it fails closed (the worker exits unless the policy is in force; on macOS previews are refused for now):
+- **rlimits:** address space, CPU time, file size 0, no core files, few file descriptors.
+- **Seccomp allow list** (default answer EPERM, applied to every thread): read, pread64 and lseek on fd 0 only; write and writev on fds 1 and 2 only; memory calls without `PROT_EXEC`; futex; signals to itself only; clocks; getrandom; exit. No open, stat, socket, clone/fork, exec, pidfd, setsid or setpgid. It is an allow list, not a deny list.
+- **Landlock** (file system, TCP, and the signal and abstract-socket scopes) is a second layer only **where the kernel has it. ARCADE's kernel has no Landlock and no Yama**, so the seccomp allow list is the main wall there; the jail probe runs on every Linux CI leg with Landlock off to cover ARCADE's case.
+- **Caller side:** clears the environment, runs the worker in its own process group and kills the group at the wall-clock timeout (and after a normal exit), runs at most a configured number of workers at once, and reads the answer against the deadline.
+- **Not traced on ARCADE itself:** the allow list was set by hand and checked on CI's x86_64 and aarch64 runners, not on the real box.
+
+**Next layer (#223):** run the worker under its own user: a small systemd service or transient unit on ARCADE with `DynamicUser=yes`, `PrivateNetwork=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `RestrictNamespaces=yes` and a `MemoryMax=` per job. systemd namespaces work without Landlock. The caller-side API stays the same.
+

@@ -13,3 +13,10 @@ How it works:
 Limit: anyone with root on the box, including an agent's sudo account, can act as the owner. This is accepted for now. FLYNN KEY replaces it; the verifier then becomes a pair (local-root off, key on) without changing the command's shape.
 
 Test hook: the `test-owner-uid` cargo feature (enabled only for this crate's own tests) lets `FLYNNOS_TEST_OWNER_UID` name one extra accepted uid so the real binaries can be tested without root. Release builds do not have it.
+
+## How this fits with the rest
+
+- **Interim, replaced by K-6 (#70).** The kernel spec describes the owner proof in `kernel.md` §2.2 (Owner is never inferred; `Tron::owner` checks an `OwnerProof`). This page is the stand-in verifier until FLYNN KEY exists. The owner-only ticket ops that need it are listed in `tickets-spec.md` (§4.5 rules `TK-010`, `TK-014`, `TK-015`; §8.2 `answer` and top-level `add_category`; F-025, F-026).
+- **PORTAL is human, not owner (F-032).** PORTAL's writes are Flynn's `human` role (`docs/portal-live.md`): no Touch ID for ordinary writes, and no owner powers. Answering a question, closing an unanswered one, releasing another's claim and creating a top-level category stay disabled in PORTAL. F-032 #2 plans one Touch ID per PORTAL session to unlock them; that is K-6 (#70), not built.
+- **Until then, Flynn's owner actions are CLI-only:** `sudo flynnosd owner add-category ...` and `sudo flynnosd owner apply ...` on ARCADE (GEM pages `cli/flynnosd_owner_add-category` and `cli/flynnosd_owner_apply`). The same root that proves "owner" here also covers Claude's own `claude` account, which has full sudo (F-031); that is the accepted risk named above, audited by the sudo log and the batch's actor.
+- **Replaced, not removed at once:** when K-6 lands the `LocalRoot` verifier is turned off and the Touch ID verifier turned on, and `flynnosd owner` keeps its shape.

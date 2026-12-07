@@ -1,6 +1,6 @@
 # FlynnOS UI: design (v0, living document)
 
-Status: **main view designed and approved (F-018), build started** (issues #88 to #95). All other UI stays on hold until it is designed. The rest of this document is the earlier direction (batch 1, Flynn's words in everything-app `docs/source/2026-12-05-ui-1.md`) and is not final until he agrees to each piece.
+Status: **main view and tickets view built; viewer and Knowledge Store UI next** (build order in §7, F-035). The main view was designed and approved in F-018 (issues #88 to #95); the tickets view in F-020 to F-022. Items on hold are listed in §8. The rest of this document is the earlier direction (batch 1, Flynn's words in everything-app `docs/source/2026-12-05-ui-1.md`) and is not final until he agrees to each piece.
 
 Names (F-019): see `docs/design/names/names-of-the-grid.pdf`. GRID (`gridd`, replaces `flynnosd`), TRON, DISC, TRAIL, CLU (was SARK/LASER), SENTRY (was USER RIGHTS), FLYNN KEY, I/O TOWER, RECOGNIZER, PORTAL (the shells), LIGHTCYCLE, DEREZ, OUTLANDS, ARCADE and GEM. The owner is "Flynn".
 
@@ -174,17 +174,24 @@ Approved in F-018; Flynn's words in everything-app `docs/source/2026-12-05-ui-2.
 - **Tickets:** "waiting on Flynn" comes first, in amber.
 - **Widgets are off by default.**
 
-Still open: the index lens and the landing view. One config file, `flynnos.toml`: see F-017.
+Still open: the index lens and the landing view (held, §8). One config file, `flynnos.toml`: `docs/design/config.md` (F-017, F-036).
+
+**As built:** the Logs panel follows the newest line at the bottom (#200); the panels run on live ARCADE data (`docs/portal-live.md`); the System panel still shows "not collected yet" for processes, updates, backup, devices and knowledge until #212 (pending) fills it with real data.
 
 ## 7. Build order (UI)
 
-Main view: #88–#95 (stats, logs, Claude feed merged or in review; UI core #120). Tickets view: #109–#119. Viewer: issues to be filed after the tickets view.
+F-035 #1 sets the order, one right after the other: assets (#49, built, #216) and ticket attachments (#51, WP-8a built, #215; preview worker #55/#217 and `resources/read` #222 pending) → the shared viewer/editor (F-024, #209) → the Knowledge Store (#207) → a Projects roadmap skeleton (#50). Alongside only: real data in the system panel (#212, pending), the GEM docs viewer (#78) and the single config file (`flynnos.toml`, #84; phase 1 built, `docs/design/config.md`).
 
-The main view is being built (F-018): U-0 and U-1 are superseded by **M-5, UI core and Mac window skeleton (#92)**, with M-1 system stats (#88), M-2 log feed (#89), M-3 LIGHTCYCLE feed (#90), M-4 arcade toolkit (#91), M-6 main view lenses (#93), M-7 pop-up terminal (#94) and M-8 snapshot tests (#95). Everything below stays on hold until designed.
+**Done:**
+- Main view: stats, logs, the Claude feed, the arcade toolkit, the pop-up terminal, the UI core and the Mac window (#88 to #95, #120).
+- Tickets view T-1 to T-5 (#109 to #119) and the live tickets view with writes (#191); logs follow the newest line (#200).
+- CI checks (F-040): the UI tour with a screenshot per step (#199) and the key sweep of every key in every reachable state (#213); the sweep's findings are being fixed in #219. Only a crash or ARCADE refusing something because of what the UI sent blocks a merge.
 
-1. **U-2, theme modules:** the three directions plus importers and the contrast check.
-2. **U-3, GEM:** the page format and generator, the CI check, the MCP resources, and the `?`/`K` pager.
-3. **Later:** the LAN web view, which needs sign-in first (F-007, F-015); then iPhone quick capture.
+**Next, in order:** viewer build (#209), then Knowledge Store UI (#207, design pending, §6e), then the Projects skeleton (#50).
+
+**Alongside:** system panel data (#212), GEM docs viewer (U-3, #78). U-2 theme modules are held (§8).
+
+**Later:** the LAN web view, which needs sign-in first (F-007, F-015); then iPhone quick capture.
 
 ## 6b. Tickets view (approved: F-020, F-021, F-022)
 Mockups: `docs/design/mockups/tickets-view-r1/` (8 screens). Spec: `tickets-spec.md` §11.
@@ -198,8 +205,27 @@ Mockups: `docs/design/mockups/viewer-r1/`. Design: `viewer.md`. One viewer/edito
 ## 6d. Keys (F-022, F-023 #6)
 `space` leader · `?` keys · ⌘T pop-up terminal (his own full login shell) · `K` GEM page · `x` select · `D` close/done · `<` `>` move a card · `J`/`K` viewer pages · `R` release a claim · `/` search · `#` jump. Keys are scoped (global → screen → panel → overlay); core keys (`space`, `?`, ⌘K, `:`, ⌘Q, `f`) can't be taken by a plugin.
 
-## 8. Next designs
-1. **Projects** (the visual playground plugin).
+## 6e. Knowledge Store: the human side (wants, design pending)
+Flynn's wants from 2026-12-06 18:04 (everything-app `docs/source/2026-12-05-bootstrap-1.md`), summarized. This is **not designed or decided**: Flynn wants to discuss the design before it is built (18:25), and the design doc comes after that discussion. Nothing here is a spec.
+- **Landing page:** a search box at the top (filters by the same granularity as tickets), a category index on the left, favourites on the right, a "most used" box and a "recently used" box (ten each) in the middle.
+- **Favourites:** he can star the items he uses most.
+- **Windows:** an article opens in a floating window like the ⌘T terminal; an attachment that can be viewed opens in the viewer as another floating window on top of it; adding or editing an entry opens a create/edit window (possibly reusing the tickets editors).
+- **Keys:** Vim-style scrolling, and link hints (the `f` pattern) so every link can be followed from the keyboard.
+- **History:** an article records when it was last updated, by whom and what changed, and keeps a few earlier versions (he suggested the last three to five) to roll back to.
+- **Who writes:** Claude creates and maintains almost everything; Flynn edits now and then.
+- **Claude's side:** the MCP can fill out a whole article in one call, with atomic and batch writes like tickets.
+Direction already decided: F-034 and F-035. Research: `docs/research/knowledge-store/`.
+
+## 8. Held for later (F-035 #3) and next designs
+Held, not built now (one epic with tickets in Sea):
+1. **Tron load screen.**
+2. **Index landing screen** (the index lens).
+3. **Widgets.**
+4. **Themes** (U-2, the theme modules).
+5. **Text size.**
+
+Next designs:
+1. **Projects** (the visual playground plugin), after the Knowledge Store.
 2. Widgets and the Index lens (landing view), when Flynn describes them.
 
 ## 9. Open questions for Flynn
