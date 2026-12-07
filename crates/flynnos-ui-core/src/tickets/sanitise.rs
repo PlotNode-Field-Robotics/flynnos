@@ -24,6 +24,8 @@ fn hostile(c: char) -> bool {
         | '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
         // Zero-width and invisible joiners, soft hyphen, BOM, word joiner.
         | '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{feff}'
+        // Hangul fillers and interlinear annotation marks: invisible too.
+        | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
         // Unicode tag characters.
         | '\u{e0000}'..='\u{e007f}')
 }
@@ -247,6 +249,16 @@ impl crate::viewer::ViewSource for Sanitised {
         self.inner
             .view_save(lk, from, filename, text, key)
             .map(|(b, l)| (clean_line(&b), clean_line(&l)))
+            .map_err(|e| clean_line(&e))
+    }
+    fn view_comment(
+        &mut self,
+        owner: &str,
+        text: &str,
+        key: &str,
+    ) -> std::result::Result<(), String> {
+        self.inner
+            .view_comment(owner, text, key)
             .map_err(|e| clean_line(&e))
     }
 }

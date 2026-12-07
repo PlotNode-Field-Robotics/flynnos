@@ -119,7 +119,9 @@ pub trait ViewSource {
     }
     /// Save `text` as a new version of the attachment `lk`, which held
     /// `from`: `upload`, then plan/apply `revise`. Returns the new blob and
-    /// the new attachment link.
+    /// the new attachment link (empty when it is not known: the host then
+    /// reloads). An error that starts with `conflict` means the file changed
+    /// first.
     fn view_save(
         &mut self,
         _lk: &str,
@@ -130,6 +132,11 @@ pub trait ViewSource {
     ) -> Result<(String, String), String> {
         Err("saving is not available here".into())
     }
+    /// Post `text` as a comment on `owner` (the item the file is attached
+    /// to): the way out when a save is refused because the file changed.
+    fn view_comment(&mut self, _owner: &str, _text: &str, _key: &str) -> Result<(), String> {
+        Err("comments are not available here".into())
+    }
 }
 
 /// One file the viewer can step to (a ticket's attachments).
@@ -138,6 +145,8 @@ pub struct Item {
     pub blob: String,
     pub filename: String,
     pub lk: String,
+    /// The item the file is attached to (`FT-12`).
+    pub owner: String,
 }
 
 /// The editor (text and Markdown, phase 1): a small modal vim.
@@ -150,6 +159,8 @@ pub struct Editor {
     pub insert: bool,
     pub dirty: bool,
     top: usize,
+    /// The first column shown (a long line scrolls sideways).
+    left: usize,
     /// The text ended with a newline.
     trailing_nl: bool,
     /// `esc` once more discards the unsaved changes.
@@ -167,6 +178,7 @@ impl Editor {
             insert: false,
             dirty: false,
             top: 0,
+            left: 0,
             trailing_nl,
             discard_armed: false,
         }
@@ -270,8 +282,10 @@ pub struct Viewer {
     pan: usize,
     /// A PDF shown as its text instead of its pictures.
     pub text_mode: bool,
-    pic: Option<(u32, u32, Picture)>,
-    /// The (page, width) whose picture failed, and why (not asked again).
+    /// The last pictures, newest last: (page, width, picture).
+    pics: Vec<(u32, u32, Picture)>,
+    /// The (page, width) whose picture failed, and why: not asked again
+    /// until the next key (a busy server may answer then).
     pic_err: Option<(u32, u32, String)>,
     texts: Option<Vec<String>>,
     pub search: String,
@@ -283,7 +297,27 @@ pub struct Viewer {
     pub preview: bool,
     screen: (u16, u16),
     status: Option<(String, Role)>,
+    /// This window's own number, in its saves' idempotency keys (a save in
+    /// another window, or after reopening, is a new request).
+    nonce: u64,
+    /// Bumped whenever the shown text changes (the layout cache's key).
+    version: u64,
+    /// The laid-out text for (width, search, version).
+    laid: std::cell::RefCell<Option<Laid>>,
+    /// The last save was refused because the file changed: `c` posts the
+    /// text as a comment instead.
+    conflict: bool,
+    /// A save went through but its new link is not known: the host reloads.
+    reload: bool,
 }
+
+/// Laid-out text and what it was laid out for: (width, search, version).
+type Laid = (usize, String, u64, std::rc::Rc<Vec<Line>>);
+
+/// The pictures a window keeps.
+const PICS_KEPT: usize = 4;
+
+static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Zoom steps, in percent of the window's width.
 pub const ZOOMS: [u32; 6] = [50, 75, 100, 150, 200, 300];
@@ -301,7 +335,7 @@ impl Viewer {
             scroll: 0,
             pan: 0,
             text_mode: false,
-            pic: None,
+            pics: Vec::new(),
             pic_err: None,
             texts: None,
             search: String::new(),
@@ -312,6 +346,11 @@ impl Viewer {
             preview: true,
             screen: (0, 0),
             status: None,
+            nonce: NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            version: 0,
+            laid: std::cell::RefCell::new(None),
+            conflict: false,
+            reload: false,
         }
     }
 
@@ -326,8 +365,10 @@ impl Viewer {
         self.page = 1;
         self.scroll = 0;
         self.pan = 0;
-        self.pic = None;
+        self.pics.clear();
         self.pic_err = None;
+        self.version += 1;
+        self.conflict = false;
         self.texts = None;
         self.hits.clear();
         self.edit = None;
@@ -376,18 +417,59 @@ impl Viewer {
             return;
         };
         let want = (self.page, self.want_width());
-        if self.pic.as_ref().is_some_and(|p| (p.0, p.1) == want)
-            || self.pic_err.as_ref().is_some_and(|e| (e.0, e.1) == want)
-        {
+        if let Some(i) = self.pics.iter().position(|p| (p.0, p.1) == want) {
+            // most recently used last
+            let p = self.pics.remove(i);
+            self.pics.push(p);
+            return;
+        }
+        if self.pic_err.as_ref().is_some_and(|e| (e.0, e.1) == want) {
             return;
         }
         match src.view_page(&blob, want.0, want.1) {
             Ok(p) => {
-                self.pic = Some((want.0, want.1, p));
+                if self.pics.len() >= PICS_KEPT {
+                    self.pics.remove(0);
+                }
+                self.pics.push((want.0, want.1, p));
                 self.pic_err = None;
             }
             Err(e) => self.pic_err = Some((want.0, want.1, e)),
         }
+    }
+
+    /// The picture for the page and width shown now.
+    fn cur_pic(&self) -> Option<&Picture> {
+        let want = (self.page, self.want_width());
+        self.pics.iter().find(|p| (p.0, p.1) == want).map(|p| &p.2)
+    }
+
+    /// A save went through but the new link is unknown: true once, and the
+    /// host should reload the item and [`Viewer::relink`].
+    pub fn take_reload(&mut self) -> bool {
+        std::mem::take(&mut self.reload)
+    }
+
+    /// The current file's link after a reload (found by its blob).
+    pub fn relink(&mut self, lk: &str) {
+        if let Some(i) = self.items.get_mut(self.at) {
+            i.lk = lk.to_owned();
+        }
+    }
+
+    /// The current file's blob.
+    pub fn blob(&self) -> Option<&str> {
+        self.item().map(|i| i.blob.as_str())
+    }
+
+    /// Whether an edit with unsaved changes is open.
+    pub fn has_unsaved_edit(&self) -> bool {
+        self.edit.as_ref().is_some_and(|e| e.dirty)
+    }
+
+    /// Say something in the window's bottom row.
+    pub fn notice(&mut self, m: impl Into<String>) {
+        self.status = Some((m.into(), Role::Warn));
     }
 
     fn say(&mut self, m: impl Into<String>, role: Role) -> LensOutcome {
@@ -399,8 +481,25 @@ impl Viewer {
         self.doc.as_ref().map_or(1, |d| d.pages.max(1))
     }
 
-    /// The text rows of what is shown, laid out for `width`.
-    fn text_rows(&self, width: usize) -> Vec<Line> {
+    /// The text rows of what is shown, laid out for `width` (kept until the
+    /// width, the search or the text changes).
+    fn text_rows(&self, width: usize) -> std::rc::Rc<Vec<Line>> {
+        let key = (
+            width,
+            self.search.clone(),
+            self.version ^ (u64::from(self.page) << 48),
+        );
+        if let Some((w, q, v, rows)) = &*self.laid.borrow()
+            && (*w, q, *v) == (key.0, &key.1, key.2)
+        {
+            return std::rc::Rc::clone(rows);
+        }
+        let rows = std::rc::Rc::new(self.layout_now(width));
+        *self.laid.borrow_mut() = Some((key.0, key.1, key.2, std::rc::Rc::clone(&rows)));
+        rows
+    }
+
+    fn layout_now(&self, width: usize) -> Vec<Line> {
         let Some(d) = &self.doc else {
             return Vec::new();
         };
@@ -425,7 +524,7 @@ impl Viewer {
             return e.lines.len();
         }
         if self.shows_picture() {
-            return self.pic.as_ref().map_or(0, |(_, _, p)| {
+            return self.cur_pic().map_or(0, |p| {
                 let scale = p.width as f32 / self.want_width() as f32;
                 ((p.height as f32 / scale.max(0.01)) / 2.0).ceil() as usize
             });
@@ -451,9 +550,18 @@ impl Viewer {
     /// ...). `src` is where files come from and edits go.
     pub fn run(&mut self, name: &str, src: &mut dyn ViewSource) -> LensOutcome {
         self.status = None;
+        // a page that failed (a busy server) is asked again after a key
+        self.pic_err = None;
         if self.edit.is_some() {
             return self.run_edit(name, src);
         }
+        let out = self.run_view(name, src);
+        let max_pan = (self.want_width() as usize).saturating_sub(usize::from(self.area().0));
+        self.pan = self.pan.min(max_pan);
+        out
+    }
+
+    fn run_view(&mut self, name: &str, src: &mut dyn ViewSource) -> LensOutcome {
         match name {
             "close" | "quit" => {
                 if self.searching {
@@ -468,12 +576,21 @@ impl Viewer {
             "half.up" => self.scroll_by(-self.half()),
             "top" => self.scroll = 0,
             "bottom" => self.scroll = self.max_scroll(),
+            "left" | "right" if !self.shows_picture() || self.zoom <= 100 => {
+                return self.say(
+                    "h / l pan a picture zoomed in past the width (+)",
+                    Role::TextDim,
+                );
+            }
             "left" => self.pan = self.pan.saturating_sub(8),
             "right" => self.pan += 8,
             "page.next" => return self.go_page(self.page + 1),
             "page.prev" => return self.go_page(self.page.saturating_sub(1)),
             "zoom.in" => return self.zoom_step(1),
             "zoom.out" => return self.zoom_step(-1),
+            "zoom.fit" if self.zoom == 100 => {
+                return self.say("the picture already fits the width", Role::TextDim);
+            }
             "zoom.fit" => {
                 self.zoom = 100;
                 self.pan = 0;
@@ -488,6 +605,13 @@ impl Viewer {
             "file.next" => return self.step_file(1, src),
             "file.prev" => return self.step_file(-1, src),
             "edit" => return self.start_edit(),
+            "insert" | "append" | "open.below" | "delete.char" | "delete.line" | "preview"
+            | "save" | "comment" => {
+                return self.say(
+                    "that key works in the editor: e edits text and Markdown",
+                    Role::TextDim,
+                );
+            }
             _ => {}
         }
         LensOutcome::None
@@ -693,19 +817,43 @@ impl Viewer {
             "delete.line" => e.delete_line(),
             "preview" => self.preview = !self.preview,
             "save" => return self.save(src),
+            "comment" if self.conflict => return self.comment_draft(src),
             _ => {
                 return self.say("editing: esc leaves the editor first", Role::TextDim);
             }
         }
         if let Some(e) = self.edit.as_mut() {
             e.clamp();
-            if e.row < e.top {
-                e.top = e.row;
-            } else if e.row >= e.top + rows {
-                e.top = e.row + 1 - rows;
-            }
         }
+        let _ = rows;
+        self.follow_cursor();
         LensOutcome::None
+    }
+
+    /// Whether the editor has its preview beside it, and its width.
+    fn edit_width(&self) -> (bool, usize) {
+        let w = usize::from(self.area().0);
+        let md = self.doc.as_ref().map(|d| d.format) == Some(ViewFormat::Markdown);
+        let split = md && self.preview && w >= 60;
+        (split, if split { w / 2 - 1 } else { w })
+    }
+
+    /// Keep the editor's cursor on screen: rows by `top`, columns by `left`.
+    fn follow_cursor(&mut self) {
+        let rows = usize::from(self.area().1);
+        let (_, ew) = self.edit_width();
+        let Some(e) = self.edit.as_mut() else { return };
+        if e.row < e.top {
+            e.top = e.row;
+        } else if e.row >= e.top + rows {
+            e.top = e.row + 1 - rows;
+        }
+        let x = width_of(e.lines[e.row].chars().take(e.col));
+        if x < e.left {
+            e.left = x;
+        } else if x >= e.left + ew.max(1) {
+            e.left = x + 1 - ew.max(1);
+        }
     }
 
     fn save(&mut self, src: &mut dyn ViewSource) -> LensOutcome {
@@ -716,17 +864,10 @@ impl Viewer {
             return self.say("nothing changed", Role::TextDim);
         }
         let text = e.text();
-        let key = format!(
-            "k-vsave-{}-{:016x}",
-            it.blob
-                .trim_start_matches("blob:sha256:")
-                .chars()
-                .take(12)
-                .collect::<String>(),
-            fnv(text.as_bytes())
-        );
+        let key = self.key("vsave", &it.blob, &text);
         match src.view_save(&it.lk, &it.blob, &it.filename, &text, &key) {
             Ok((blob, lk)) => {
+                let unknown = lk.is_empty();
                 if let Some(i) = self.items.get_mut(self.at) {
                     i.blob = blob;
                     i.lk = lk;
@@ -734,6 +875,13 @@ impl Viewer {
                 let preview = self.preview;
                 self.load(src);
                 self.preview = preview;
+                if unknown {
+                    self.reload = true;
+                    return self.say(
+                        "saved as a new version · reloading the ticket",
+                        Role::Accent,
+                    );
+                }
                 self.say(
                     "saved as a new version · the old one stays in the ticket's history",
                     Role::Accent,
@@ -743,9 +891,87 @@ impl Viewer {
                 if let Some(e) = self.edit.as_mut() {
                     e.discard_armed = false;
                 }
+                // a source says "conflict: ..." when the file changed first
+                self.conflict = m.starts_with("conflict");
+                if self.conflict {
+                    return self.say(
+                        "not saved: the file changed since you opened it · c posts your text as a comment · esc twice discards",
+                        Role::Danger,
+                    );
+                }
                 self.say(format!("not saved: {m}"), Role::Danger)
             }
         }
+    }
+
+    /// An idempotency key: this window's nonce, the file and the text, so a
+    /// retry of the same request repeats its key and nothing else does.
+    fn key(&self, what: &str, blob: &str, text: &str) -> String {
+        format!(
+            "k-{what}-{}-{:x}-{:016x}",
+            blob.trim_start_matches("blob:sha256:")
+                .chars()
+                .take(12)
+                .collect::<String>(),
+            self.nonce,
+            fnv(text.as_bytes())
+        )
+    }
+
+    /// After a refused save: the edited text as a comment on the item.
+    fn comment_draft(&mut self, src: &mut dyn ViewSource) -> LensOutcome {
+        let (Some(e), Some(it)) = (self.edit.as_ref(), self.item().cloned()) else {
+            return LensOutcome::None;
+        };
+        if it.owner.is_empty() {
+            return self.say(
+                "this file is not on an item: nothing to comment on",
+                Role::Warn,
+            );
+        }
+        let body = format!(
+            "My edit of {} could not be saved (the file changed first). The text I had:\n\n{}",
+            it.filename,
+            e.text()
+        );
+        let key = self.key("vcomment", &it.blob, &body);
+        match src.view_comment(&it.owner, &body, &key) {
+            Ok(()) => {
+                self.edit = None;
+                self.conflict = false;
+                self.say(
+                    format!("your text is a comment on {}", it.owner),
+                    Role::Accent,
+                )
+            }
+            Err(m) => self.say(format!("no comment either: {m}"), Role::Danger),
+        }
+    }
+
+    /// Pasted text: into the editor in insert mode, or the search line.
+    pub fn paste(&mut self, text: &str) -> Option<LensOutcome> {
+        if self.searching {
+            self.search
+                .extend(text.chars().filter(|c| !c.is_control()).take(200));
+            return Some(LensOutcome::None);
+        }
+        let e = self.edit.as_mut().filter(|e| e.insert)?;
+        for c in text.chars() {
+            match c {
+                '\n' => e.newline(),
+                '\r' => {}
+                '\t' => {
+                    for _ in 0..4 {
+                        e.type_char(' ');
+                    }
+                }
+                c if c.is_control() => {}
+                c => e.type_char(c),
+            }
+        }
+        e.clamp();
+        self.follow_cursor();
+        Some(LensOutcome::None)
     }
 
     /// Whether typed keys go to the viewer (search line, insert mode).
@@ -786,14 +1012,7 @@ impl Viewer {
             _ => return None,
         }
         e.clamp();
-        let rows = usize::from(self.area().1);
-        if let Some(e) = self.edit.as_mut() {
-            if e.row < e.top {
-                e.top = e.row;
-            } else if e.row >= e.top + rows {
-                e.top = e.row + 1 - rows;
-            }
-        }
+        self.follow_cursor();
         Some(LensOutcome::None)
     }
 
@@ -871,20 +1090,21 @@ impl Viewer {
         vm.right = right.join(" · ");
 
         if let Some(e) = &self.edit {
-            let split = d.format == ViewFormat::Markdown && self.preview && w >= 60;
-            let ew = if split { w / 2 - 1 } else { w };
+            let (split, ew) = self.edit_width();
             vm.lines = e
                 .lines
                 .iter()
                 .skip(e.top)
                 .take(h)
-                .map(|l| vec![Span::new(clip_chars(l, ew), Role::Text)])
+                .map(|l| vec![Span::new(cut_cells(l, e.left, ew), Role::Text)])
                 .collect();
-            let cx = e.col.min(ew.saturating_sub(1));
-            vm.cursor = Some((cx as u16, (e.row - e.top) as u16));
+            let cx = width_of(e.lines[e.row].chars().take(e.col)).saturating_sub(e.left);
+            vm.cursor = Some((cx.min(ew.saturating_sub(1)) as u16, (e.row - e.top) as u16));
             if split {
+                // the preview of what the editor shows, from the same line
+                let end = (e.top + h).min(e.lines.len());
                 vm.side = Some(
-                    layout(&e.text(), true, w - ew - 2, "")
+                    layout(&e.lines[e.top..end].join("\n"), true, w - ew - 2, "")
                         .into_iter()
                         .take(h)
                         .collect(),
@@ -900,8 +1120,8 @@ impl Viewer {
         }
 
         if self.shows_picture() {
-            match (&self.pic, &self.pic_err) {
-                (Some((p, wd, pic)), _) if *p == self.page && *wd == self.want_width() => {
+            match (self.cur_pic(), &self.pic_err) {
+                (Some(pic), _) => {
                     vm.picture = Some(cells(
                         pic,
                         self.want_width(),
@@ -945,6 +1165,7 @@ impl Viewer {
         }
 
         let rows_all = self.text_rows(w);
+        let rows_all: &Vec<Line> = &rows_all;
         if let Some(note) = d.note.as_ref().filter(|_| d.format == ViewFormat::Pdf) {
             vm.status
                 .get_or_insert_with(|| Span::new(format!("text only: {note}"), Role::Warn));
@@ -959,7 +1180,7 @@ impl Viewer {
             )]];
         } else {
             let s = self.scroll.min(rows_all.len().saturating_sub(1));
-            vm.lines = rows_all.into_iter().skip(s).take(h).collect();
+            vm.lines = rows_all.iter().skip(s).take(h).cloned().collect();
         }
         let mut keys = vec!["j k scroll"];
         if d.format.paged() {
@@ -998,8 +1219,46 @@ fn size_text(n: u64) -> String {
     }
 }
 
-fn clip_chars(s: &str, w: usize) -> String {
-    s.chars().take(w).collect()
+/// The cells a character takes: 2 for East Asian wide and fullwidth
+/// characters and emoji, 0 for combining marks, else 1 (an approximation of
+/// Unicode's East Asian Width; ui-core has no dependencies).
+pub fn cell_width(c: char) -> usize {
+    let u = c as u32;
+    if matches!(u, 0x0300..=0x036F | 0x200B..=0x200F | 0xFE00..=0xFE0F) {
+        return 0;
+    }
+    if matches!(u,
+        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD)
+    {
+        return 2;
+    }
+    1
+}
+
+fn width_of(it: impl Iterator<Item = char>) -> usize {
+    it.map(cell_width).sum()
+}
+
+/// The part of `s` from display column `left`, at most `w` cells wide.
+fn cut_cells(s: &str, left: usize, w: usize) -> String {
+    let mut out = String::new();
+    let (mut x, mut used) = (0, 0);
+    for c in s.chars() {
+        let cw = cell_width(c);
+        if x < left {
+            x += cw;
+            continue;
+        }
+        if used + cw > w {
+            break;
+        }
+        out.push(c);
+        used += cw;
+    }
+    out
 }
 
 /// A picture sampled to `target` cells wide, then cut to the window: rows
@@ -1010,12 +1269,33 @@ fn cells(p: &Picture, target: u32, scroll: usize, pan: usize, cols: u16, rows: u
     let w = (target as usize).saturating_sub(pan).min(usize::from(cols));
     let h = full_rows.saturating_sub(scroll).min(usize::from(rows));
     let mut out = Vec::with_capacity(w * h);
+    // each output pixel is the average of the source pixels it covers
+    // (a box filter), so thin lines and small text stay visible
+    let avg = |x0: f32, y0: f32| -> [u8; 3] {
+        let (xa, ya) = (x0 as u32, y0 as u32);
+        let xb = ((x0 + scale).ceil() as u32).max(xa + 1).min(p.width.max(1));
+        let yb = ((y0 + scale).ceil() as u32)
+            .max(ya + 1)
+            .min(p.height.max(1));
+        let (mut sum, mut n) = ([0u32; 3], 0u32);
+        for y in ya..yb.max(ya + 1) {
+            for x in xa..xb.max(xa + 1) {
+                let px = p.px(x, y);
+                for k in 0..3 {
+                    sum[k] += u32::from(px[k]);
+                }
+                n += 1;
+            }
+        }
+        let n = n.max(1);
+        [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8]
+    };
     for r in 0..h {
         for c in 0..w {
-            let x = ((c + pan) as f32 * scale) as u32;
-            let y0 = (((r + scroll) * 2) as f32 * scale) as u32;
-            let y1 = (((r + scroll) * 2 + 1) as f32 * scale) as u32;
-            out.push((p.px(x, y0), p.px(x, y1)));
+            let x = (c + pan) as f32 * scale;
+            let y0 = ((r + scroll) * 2) as f32 * scale;
+            let y1 = ((r + scroll) * 2 + 1) as f32 * scale;
+            out.push((avg(x, y0), avg(x, y1)));
         }
     }
     CellPicture {
@@ -1045,7 +1325,7 @@ pub fn layout(src: &str, md: bool, width: usize, find: &str) -> Vec<Line> {
                 false,
             )
         } else if let Some(h) = heading(raw) {
-            (h.to_owned(), Role::Accent, true)
+            (inline(h), Role::Accent, true)
         } else if let Some(b) = raw
             .trim_start()
             .strip_prefix("- ")
@@ -1073,9 +1353,20 @@ pub fn layout(src: &str, md: bool, width: usize, find: &str) -> Vec<Line> {
             out.push(Vec::new());
             continue;
         }
-        for chunk in chars.chunks(width) {
-            let s: String = chunk.iter().collect();
-            out.push(mark(&s, role, bold, find));
+        let mut row = String::new();
+        let mut used = 0;
+        for c in chars {
+            let cw = cell_width(c);
+            if used + cw > width && !row.is_empty() {
+                out.push(mark(&row, role, bold, find));
+                row.clear();
+                used = 0;
+            }
+            row.push(c);
+            used += cw;
+        }
+        if !row.is_empty() {
+            out.push(mark(&row, role, bold, find));
         }
     }
     while out.last().is_some_and(Vec::is_empty) {
@@ -1095,7 +1386,25 @@ fn heading(l: &str) -> Option<&str> {
 /// Markdown's inline marks dropped (`**`, `` ` ``); a link shows its text
 /// and target.
 fn inline(s: &str) -> String {
-    s.replace("**", "").replace('`', "")
+    // Markdown's escapes (`\*`, `\[`) and the entities the HTML converter
+    // makes are shown as the characters they stand for
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' if it.peek().is_some_and(|n| n.is_ascii_punctuation()) => {
+                out.push(it.next().unwrap_or('\\'));
+            }
+            '*' if it.peek() == Some(&'*') => {
+                it.next();
+            }
+            '`' => {}
+            c => out.push(c),
+        }
+    }
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 /// One row as spans, with each case-blind hit of `find` marked.

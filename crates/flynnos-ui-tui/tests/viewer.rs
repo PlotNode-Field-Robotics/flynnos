@@ -199,3 +199,94 @@ fn a_small_screen_does_not_break_the_viewer() {
         keys(&mut m, "j J + G");
     }
 }
+
+/// esc after a save closes the window and the ticket shows the new
+/// version: opening the file again shows the saved text.
+#[test]
+fn a_save_then_esc_shows_the_new_version_in_the_ticket() {
+    let (mut m, fake) = viewer(120, 36);
+    keys(&mut m, "H e o");
+    typed(&mut m, "- saved line");
+    keys(&mut m, "esc ctrl-s esc");
+    assert!(!screen_text(&m).contains("VIEWER"));
+    assert_eq!(fake.borrow().view_saves.len(), 1);
+    let new = fake.borrow().view_saves[0].2.clone();
+    // the ticket was reloaded: its attachment is the new version
+    assert!(
+        fake.borrow()
+            .calls
+            .iter()
+            .rev()
+            .take(10)
+            .any(|c| c.starts_with("get") || c.starts_with("find")),
+        "{:?}",
+        fake.borrow().calls
+    );
+    keys(&mut m, "o H");
+    let t = screen_text(&m);
+    assert!(t.contains("• saved line"), "{t}");
+    assert!(
+        fake.borrow()
+            .calls
+            .iter()
+            .any(|c| c == &format!("view_open {new}"))
+    );
+}
+
+/// Moving focus away (here to the System pane) closes the window; an
+/// unsaved edit is kept and comes back on the next `o`.
+#[test]
+fn an_unsaved_edit_survives_a_focus_change() {
+    let (mut m, fake) = viewer(120, 36);
+    keys(&mut m, "H e o");
+    typed(&mut m, "- draft line");
+    keys(&mut m, "esc s");
+    assert!(!screen_text(&m).contains("VIEWER"));
+    keys(&mut m, "t o");
+    let t = screen_text(&m);
+    assert!(t.contains("your unsaved edit is back"), "{t}");
+    assert!(t.contains("- draft line"), "{t}");
+    keys(&mut m, "ctrl-s");
+    assert_eq!(fake.borrow().view_saves.len(), 1);
+}
+
+/// A save refused because the file changed offers the text as a comment.
+#[test]
+fn a_refused_save_can_become_a_comment() {
+    let (mut m, fake) = viewer(120, 36);
+    keys(&mut m, "H e x");
+    // someone else saves first
+    {
+        let mut f = fake.borrow_mut();
+        flynnos_ui_core::viewer::ViewSource::view_save(
+            &mut *f,
+            "LK-903",
+            "b:3",
+            "firmware-notes.md",
+            "theirs\n",
+            "k-other",
+        )
+        .unwrap();
+    }
+    keys(&mut m, "ctrl-s");
+    let t = screen_text(&m);
+    assert!(t.contains("c posts your text as a comment"), "{t}");
+    keys(&mut m, "c");
+    let t = screen_text(&m);
+    assert!(t.contains("your text is a comment on FT-88"), "{t}");
+    assert!(
+        fake.borrow().calls.iter().any(|c| c.starts_with("comment")),
+        "{:?}",
+        fake.borrow().calls
+    );
+}
+
+/// Pasted text goes into the editor in insert mode.
+#[test]
+fn paste_goes_into_the_editor() {
+    let (mut m, _) = viewer(120, 36);
+    keys(&mut m, "H e o");
+    m.update(Event::Paste("pasted one\npasted two".into()));
+    let t = screen_text(&m);
+    assert!(t.contains("pasted one") && t.contains("pasted two"), "{t}");
+}

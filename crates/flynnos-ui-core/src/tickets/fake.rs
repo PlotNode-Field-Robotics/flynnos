@@ -1765,7 +1765,7 @@ impl crate::viewer::ViewSource for FakeBackend {
             .values_mut()
             .flat_map(|t| t.attachments.iter_mut())
             .find(|a| a.lk == lk)
-            .ok_or_else(|| format!("{lk} is not an attachment"))?;
+            .ok_or_else(|| format!("conflict: {lk} is no longer attached (someone saved first)"))?;
         if holder.blob != from {
             return Err(format!(
                 "conflict: {lk} now holds another version; read it again"
@@ -1779,6 +1779,17 @@ impl crate::viewer::ViewSource for FakeBackend {
         self.view_saves
             .push((lk.to_owned(), from.to_owned(), new.clone()));
         Ok((new, new_lk))
+    }
+
+    fn view_comment(
+        &mut self,
+        owner: &str,
+        text: &str,
+        key: &str,
+    ) -> std::result::Result<(), String> {
+        TicketsBackend::comment(self, owner, text, key)
+            .map(|_| ())
+            .map_err(|e| e.message)
     }
 }
 

@@ -21,6 +21,9 @@ pub struct TicketsLens {
     pub(super) s: State,
     /// The shared viewer, while it is open over an attachment.
     pub(super) viewer: Option<crate::viewer::Viewer>,
+    /// A viewer closed with an unsaved edit (focus moved away, not esc): it
+    /// comes back on the next `o` on the same ticket.
+    pub(super) parked: Option<(String, crate::viewer::Viewer)>,
 }
 
 /// The viewer window's overlay.
@@ -75,6 +78,11 @@ const VIEWER_KEYS: &[(&str, &str, &[&str])] = &[
         &["p"],
     ),
     ("save", "Editor: save a new version", &["ctrl-s"]),
+    (
+        "comment",
+        "Editor: after a refused save, post the text as a comment",
+        &["c"],
+    ),
 ];
 
 impl TicketsLens {
@@ -83,6 +91,7 @@ impl TicketsLens {
         TicketsLens {
             s: State::new(Box::new(super::sanitise::Sanitised::new(backend))),
             viewer: None,
+            parked: None,
         }
     }
 }
@@ -106,6 +115,15 @@ impl TicketsLens {
         let Some(t) = self.s.ticket.as_ref() else {
             return LensOutcome::Message("open a ticket first (enter)".into());
         };
+        // an unsaved edit parked when the window lost focus comes back
+        if let Some((id, mut v)) = self.parked.take() {
+            if id == t.row.id {
+                v.notice("your unsaved edit is back · ctrl-s saves · esc twice discards");
+                self.viewer = Some(v);
+                return LensOutcome::OpenOverlay(OV_VIEWER.into());
+            }
+            self.parked = Some((id, v));
+        }
         if t.attachments.is_empty() {
             return LensOutcome::Message(format!("{} has no attachments", t.row.id));
         }
@@ -116,12 +134,40 @@ impl TicketsLens {
                 blob: a.blob.clone(),
                 filename: a.filename.clone(),
                 lk: a.lk.clone(),
+                owner: t.row.id.clone(),
             })
             .collect();
         let mut v = crate::viewer::Viewer::new(items, 0);
         v.load(&mut *self.s.backend);
         self.viewer = Some(v);
         LensOutcome::OpenOverlay(OV_VIEWER.into())
+    }
+
+    /// Close the viewer: forget it and reload the ticket (a save made a new
+    /// version, and the attachment list shows it).
+    fn close_viewer(&mut self) {
+        self.viewer = None;
+        self.s.reload(None);
+    }
+
+    /// After a save whose new link was not known: reload the ticket and
+    /// take the link of the attachment that now holds the saved blob.
+    fn relink(&mut self) {
+        self.s.reload(None);
+        let Some(v) = self.viewer.as_mut() else {
+            return;
+        };
+        let Some(blob) = v.blob().map(str::to_owned) else {
+            return;
+        };
+        if let Some(a) = self
+            .s
+            .ticket
+            .as_ref()
+            .and_then(|t| t.attachments.iter().find(|a| a.blob == blob))
+        {
+            v.relink(&a.lk);
+        }
     }
 
     /// The open viewer, for tests and shells.
@@ -378,9 +424,17 @@ impl Lens for TicketsLens {
 
     fn overlay_closed(&mut self, overlay: &str) {
         if overlay == OV_VIEWER {
-            self.viewer = None;
-            // a save made a new version: show it in the ticket
-            self.s.reload(None);
+            // closed from outside (focus moved, the leader menu): an unsaved
+            // edit is parked and offered back on the next `o`
+            let Some(v) = self.viewer.take() else {
+                return;
+            };
+            if v.has_unsaved_edit()
+                && let Some(owner) = v.items.get(v.at).map(|i| i.owner.clone())
+            {
+                self.parked = Some((owner, v));
+            }
+            self.close_viewer();
             return;
         }
         self.s.modal = Modal::None;
@@ -393,6 +447,9 @@ impl Lens for TicketsLens {
     }
 
     fn paste(&mut self, overlay: Option<&str>, text: &str) -> Option<LensOutcome> {
+        if overlay == Some(OV_VIEWER) {
+            return self.viewer.as_mut().and_then(|v| v.paste(text));
+        }
         match overlay {
             Some(OV_CAPTURE) => Some(self.s.capture_paste(text, true)),
             // Free text into the question panel's own answer.
@@ -462,7 +519,16 @@ impl Lens for TicketsLens {
             let Some(v) = self.viewer.as_mut() else {
                 return LensOutcome::CloseOverlay;
             };
-            return v.run(name, &mut *self.s.backend);
+            let out = v.run(name, &mut *self.s.backend);
+            if v.take_reload() {
+                self.relink();
+            }
+            if out == LensOutcome::CloseOverlay {
+                // esc / q: the core does not call overlay_closed for a
+                // lens's own close, so the window is cleared here
+                self.close_viewer();
+            }
+            return out;
         }
         if action.as_str() == "tickets.attachment.open" {
             return self.open_viewer();

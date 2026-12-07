@@ -1084,9 +1084,26 @@ fn hex_of(blob: &str) -> Result<&str, String> {
 }
 
 fn msg(e: BackendError) -> String {
+    if e.code == "conflict" {
+        return format!("conflict: {}", e.message);
+    }
     match e.fix {
         Some(f) => format!("{} ({f})", e.message),
         None => e.message,
+    }
+}
+
+impl McpTickets {
+    /// A stored text file's bytes (`resources/read flynn://blob/...`, up to
+    /// 1 MiB), if they are UTF-8.
+    fn read_blob_text(&mut self, hex: &str) -> Option<String> {
+        let uri = format!("flynn://blob/sha256:{hex}");
+        let v = self.link().ok()?.read_resource(&uri, CALL).ok()?;
+        let b = b64_decode(v["contents"][0]["blob"].as_str()?)?;
+        if b.len() > 1024 * 1024 {
+            return None;
+        }
+        String::from_utf8(b).ok()
     }
 }
 
@@ -1111,6 +1128,17 @@ impl ViewSource for McpTickets {
         if v["kind"] == "failed" || v["kind"] == "error" || v["kind"] == "deferred" {
             note.get_or_insert_with(|| v["reason"].as_str().unwrap_or("not shown").to_owned());
         }
+        // get carries at most ~190 KB of text; an editable file (exact UTF-8
+        // up to 1 MiB, GRID says) is read whole from its bytes instead, so
+        // the editor never saves a cut copy
+        let mut text = f["text"].as_str().map(str::to_owned);
+        let mut editable = f["editable"] == true;
+        if editable && f["text_truncated"] == true {
+            match self.read_blob_text(hex) {
+                Some(t) => text = Some(t),
+                None => editable = false,
+            }
+        }
         Ok(ViewDoc {
             format,
             media: f["media"].as_str().unwrap_or("").to_owned(),
@@ -1119,10 +1147,16 @@ impl ViewSource for McpTickets {
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(1),
-            text: f["text"].as_str().map(str::to_owned),
-            editable: f["editable"] == true && f["text_truncated"].is_null(),
+            text,
+            editable,
             note,
         })
+    }
+
+    fn view_comment(&mut self, owner: &str, text: &str, key: &str) -> Result<(), String> {
+        TicketsBackend::comment(self, owner, text, key)
+            .map(|_| ())
+            .map_err(msg)
     }
 
     fn view_page(&mut self, blob: &str, page: u32, width: u32) -> Result<Picture, String> {
@@ -1159,7 +1193,7 @@ impl ViewSource for McpTickets {
         let body = self
             .call(
                 "get",
-                json!({"ids": [format!("@view/sha256:{hex}/text")], "max_bytes": 1_000_000}),
+                json!({"ids": [format!("@view/sha256:{hex}/text")], "max_bytes": 200_000}),
             )
             .map_err(msg)?;
         let f = &body["items"][0]["fields"];
@@ -1200,25 +1234,39 @@ impl ViewSource for McpTickets {
                 json!({"ops": [{"op": "revise", "link": lk, "from": from, "blob": new}]}),
             )
             .map_err(msg)?;
+        // a revise that would do nothing, or anything the plan warns about,
+        // is not applied unseen
+        if let Some(w) = plan["warnings"].as_array().and_then(|w| w.first()) {
+            return Err(format!(
+                "not saved: {}",
+                w["message"].as_str().unwrap_or("the plan has a warning")
+            ));
+        }
         let r = self
             .call(
                 "apply",
                 json!({"plan_id": plan["plan_id"], "idempotency_key": key}),
             )
             .map_err(msg)?;
-        let _ = r;
-        // the new attachment link, from the viewer's own read
-        let hex = hex_of(&new)?.to_owned();
-        let g = self
-            .call("get", json!({"ids": [format!("@view/sha256:{hex}")]}))
-            .map_err(msg)?;
-        let new_lk = g["items"][0]["fields"]["attached"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find_map(|a| a["lk"].as_str())
-            .unwrap_or("")
-            .to_owned();
+        let replayed = r["mws"]["replayed"] == true;
+        if !replayed && r["mws"]["applied_count"].as_u64().unwrap_or(0) == 0 {
+            return Err("not saved: the server applied nothing".into());
+        }
+        // the new attachment link: on the ticket this save touched only
+        let ticket = r["mws"]["items"][0]["id"].as_str().map(str::to_owned);
+        let new_lk = ticket
+            .and_then(|id| self.call("get", json!({"ids": [id], "view": "work"})).ok())
+            .and_then(|g| {
+                g["items"][0]["attachments"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|a| a["blob"] == new.as_str())
+                    .and_then(|a| a["lk"].as_str())
+                    .map(str::to_owned)
+            })
+            // saved; the window reloads the ticket to find it
+            .unwrap_or_default();
         Ok((new, new_lk))
     }
 }

@@ -61,6 +61,9 @@ impl<T: TicketsBackend> crate::viewer::ViewSource for Rc<RefCell<T>> {
     ) -> Result<(String, String), String> {
         self.borrow_mut().view_save(lk, from, filename, text, key)
     }
+    fn view_comment(&mut self, owner: &str, text: &str, key: &str) -> Result<(), String> {
+        self.borrow_mut().view_comment(owner, text, key)
+    }
 }
 
 /// Lets a test (or a shell) keep a handle on the service the lens uses.
