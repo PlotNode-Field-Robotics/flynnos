@@ -394,4 +394,4 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-07 07:14 and follow-ups).
 1. A step whose ticket is closed as won't-fix or duplicate (any non-done close) drops out of the progress math: it counts toward neither done nor total.
 2. A deferred stage still blocks the stages that need it: "waiting on an earlier stage" stays while the `needs` link exists. To let a later stage go ahead, remove its `needs` on the deferred stage, or split the deferred stage so the later stage needs only the finished part.
-3. The PORTAL owner unlock (one Touch ID per session for owner powers, F-032.2, GH #70, Sea FT-74) is built next. Its design comes to Flynn for a yes before the build.
+3. The PORTAL owner unlock (Touch ID, F-032.2, GH #70, Sea FT-74) is **parked** (Flynn, 07:39: skip the fingerprint work for now; the focus is getting the OS working). The design draft stays in PR #251, unmerged. Until it exists, owner powers (incl. Codex pinning) run as `sudo flynnosd owner ...` on ARCADE.
