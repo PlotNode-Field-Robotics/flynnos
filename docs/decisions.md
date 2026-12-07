@@ -447,3 +447,9 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (15:33–16:23
 3. The eero reader runs as a Home Assistant app on the Yellow (16:23 "Yes that makes more sense to me"). Its MQTT topics stay usable by ARCADE's network monitor later.
 4. Rule 4 wording: Flynn's R4 is "Rust first; other languages only when needed, and record why". The stricter "no C" text in CLAUDE.md was agents' own wording. Rustls (with `ring`) is allowed for HTTPS; shelling out to curl is dropped (16:23 "Yes please!"). Dependencies stay vetted, with a reason, passing `cargo deny`; still no openssl.
 5. The EG4 output currently feeds the **Caravan** (30A RV plug); dashboards show it there. It moves to the house later; Shelly meters may split it later.
+
+## F-052 (2026-12-07): EcoFlow over local Wi-Fi, full control, Bluetooth fallback
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (16:29, 16:33).
+1. The EcoFlow DELTA Pro's local Wi-Fi port 8055 (unencrypted, no login, found 16:30) is the primary path. FlynnOS builds its own Rust Home Assistant app for it.
+2. Full read **and** control: every field and every control the unit supports. Same pattern as the EG4 app: `allow_writes` ships off for people installing from GitHub, Flynn turns it on, every write range-checked, read back and logged, no other gating (F-047, F-049).
+3. Fallback: the ready-made Bluetooth integration (ha-ef-ble) takes over when the Wi-Fi app stops. Flynn enters his EcoFlow login for it himself.
