@@ -91,13 +91,19 @@ impl<T: Transport> Eero<T> {
             .map(|c| c as u16);
         let code = meta_code.unwrap_or(resp.status);
         if resp.status >= 300 || !(200..300).contains(&code) {
+            // eero's error keys look like `error.session.invalid`. Anything
+            // else (free text that could echo a phone, email or code) is
+            // dropped, so it never reaches a log; the status code stays.
             let error = v
                 .pointer("/meta/error")
                 .and_then(Value::as_str)
+                .filter(|e| {
+                    e.len() <= 80
+                        && e.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+                })
                 .unwrap_or("")
-                .chars()
-                .take(80)
-                .collect();
+                .to_string();
             return Err(ApiError::Status {
                 code: if resp.status >= 300 {
                     resp.status
@@ -364,6 +370,20 @@ mod tests {
         assert!(!e.to_string().contains("SYNTHETIC") && !format!("{e:?}").contains("SYNTHETIC"));
         assert!(!format!("{s:?}").contains("SYNTHETIC"));
         assert!(format!("{s:?}").contains("<hidden>"));
+    }
+
+    #[test]
+    fn eero_error_text_is_reduced_to_a_key() {
+        let f = Fake::default();
+        f.on(
+            "POST",
+            "/2.2/login",
+            400,
+            r#"{"meta":{"code":400,"error":"error.login.invalid: someone@example.test +15555550123"}}"#,
+        );
+        let e = Eero::new(f).login_start("x").unwrap_err().to_string();
+        assert!(!e.contains("someone") && !e.contains("5555"), "{e}");
+        assert!(e.contains("400"), "{e}");
     }
 
     #[test]

@@ -152,10 +152,12 @@ pub struct Network {
 
 pub fn parse_node(v: &Value) -> Option<Node> {
     let url = text(v, &["url"]);
-    let id = url
-        .as_deref()
-        .and_then(id_from_link)
-        .or_else(|| text(v, &["serial"]))?;
+    // The id goes into MQTT topics and unique ids: from the link only (never
+    // the serial, which is not published), and topic-safe characters only.
+    let id = url.as_deref().and_then(id_from_link).filter(|i| {
+        i.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    })?;
     let wired = flag(v, &["wired"]);
     let backhaul = match text(v, &["connection_type"]).map(|s| s.to_ascii_lowercase()) {
         Some(t) if t == "wired" || t == "wireless" => t,
@@ -446,6 +448,21 @@ mod tests {
         let n = network();
         let phone = &n.clients[3];
         assert!(!phone.connected && phone.ip.is_none());
+    }
+
+    #[test]
+    fn node_ids_come_from_the_link_only() {
+        let ok = serde_json::json!({"url": "/2.2/eeros/77", "serial": "SYNTH0077"});
+        assert_eq!(parse_node(&ok).unwrap().id, "77");
+        // no link: the serial is never used as the (published) id
+        assert!(parse_node(&serde_json::json!({"serial": "SYNTH0077"})).is_none());
+        // characters that would break an MQTT topic
+        for bad in ["/2.2/eeros/a+b", "/2.2/eeros/a#", "/2.2/eeros/a b"] {
+            assert!(
+                parse_node(&serde_json::json!({ "url": bad })).is_none(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
