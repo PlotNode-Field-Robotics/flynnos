@@ -453,3 +453,9 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (16:29, 16:33)
 1. The EcoFlow DELTA Pro's local Wi-Fi port 8055 (unencrypted, no login, found 16:30) is the primary path. FlynnOS builds its own Rust Home Assistant app for it.
 2. Full read **and** control: every field and every control the unit supports. Same pattern as the EG4 app: `allow_writes` ships off for people installing from GitHub, Flynn turns it on, every write range-checked, read back and logged, no other gating (F-047, F-049).
 3. Fallback: the ready-made Bluetooth integration (ha-ef-ble) takes over when the Wi-Fi app stops. Flynn enters his EcoFlow login for it himself.
+
+## F-053 (2026-12-07): HA app images built on GitHub; HA test bench in CI
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (16:45–16:53).
+1. FlynnOS Home Assistant app images (EG4, eero, EcoFlow, Dashboards) are built on GitHub runners (arm64 for the Yellow, amd64 too) and published to GitHub's container registry; the apps' `config.yaml` points at those images, so the Yellow pulls instead of compiling.
+2. A GitHub Actions job runs real Home Assistant Core and Mosquitto with fake devices (EG4 Modbus, EcoFlow port 8055 replay, eero API) and the dashboards in HA's real frontend. Every app passes it before it is installed on the Yellow. The Supervisor install step and real hardware stay on the property.
+3. Reminder (SO-4, R2a): every test GitHub can run runs there; the Mac fast path is only for queued macOS jobs; local runs only for real hardware.
