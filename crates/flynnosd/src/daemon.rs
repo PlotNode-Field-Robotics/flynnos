@@ -189,8 +189,8 @@ fn serve_mcp_socket(
         _ => core,
     };
     let core = Arc::new(match &rt.devices {
-        Some(h) => core.with_devices(Arc::clone(h)),
-        None => core,
+        Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
+        None => core.with_up(rt.up.clone()),
     });
 
     logging::info(
@@ -272,8 +272,8 @@ fn serve_remote(
     .with_logs(Arc::clone(&rt.logs))
     .with_system(system, true);
     let core = Arc::new(match &rt.devices {
-        Some(h) => core.with_devices(Arc::clone(h)),
-        None => core,
+        Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
+        None => core.with_up(rt.up.clone()),
     });
 
     let state = Arc::new(remote::Remote::new(

@@ -221,6 +221,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("registry", "devices", include_str!("../../../docs/gem/registry/devices.md")),
     ("registry", "gem", include_str!("../../../docs/gem/registry/gem.md")),
     ("registry", "gem_page", include_str!("../../../docs/gem/registry/gem_page.md")),
+    ("registry", "health", include_str!("../../../docs/gem/registry/health.md")),
     ("registry", "kinds", include_str!("../../../docs/gem/registry/kinds.md")),
     ("registry", "logs", include_str!("../../../docs/gem/registry/logs.md")),
     ("registry", "meters", include_str!("../../../docs/gem/registry/meters.md")),
