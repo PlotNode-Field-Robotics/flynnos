@@ -418,3 +418,9 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (12:25, 12:41,
 2. FlynnOS builds its own Rust EG4 3000EHV-48 Home Assistant add-on (Modbus RTU, 9600 baud, slave 1), "whatever it takes". It does full read **and** write of every register the map marks writable, and is published on GitHub so others can use it.
 3. Writes ship **off** (`allow_writes`). Remote on/off (reg 420) has its own separate switch (`allow_power_control`). Every write is range-checked, read back and logged.
 4. Claude and agents never write to the EG4s without Flynn's physical OK plus a cited safety case (the standing rule, reconfirmed). Flynn writes freely from Home Assistant.
+
+## F-048 (2026-12-07): temporary Home Assistant token until the vault exists
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (12:46, 12:55).
+1. Exception to "Flynn creates all tokens": Claude created one long-lived HA token, `claude-temp-delete-after-vault`. It is kept only on ARCADE at `/etc/flynnos/keys/ha-temp-token` (root, 0600). The value is never printed, logged or committed.
+2. It is used for HA API and MCP work until Vaultwarden is running. Then Flynn creates the real token, stores it in the vault, and watches Claude delete this one (in HA, plus the file on ARCADE).
+3. The public EG4 add-on moves to its own repo once it is verified working on the bench.
