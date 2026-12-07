@@ -177,6 +177,18 @@ impl<S: Sink> Publisher<S> {
             .collect();
         for t in gone {
             self.sink.publish(&t, "", true);
+            // a removed tracker's retained state and attributes (MAC, IP,
+            // name) would otherwise stay on the broker for good
+            if let Some(id) = t
+                .split('/')
+                .find_map(|part| part.strip_prefix("client_"))
+                .filter(|_| t.contains("/device_tracker/"))
+            {
+                self.sink
+                    .publish(&format!("flynnos/eero/client/{id}/state"), "", true);
+                self.sink
+                    .publish(&format!("flynnos/eero/client/{id}/attributes"), "", true);
+            }
             self.announced.remove(&t);
         }
         for (t, c) in keep {
@@ -377,7 +389,7 @@ impl<S: Sink> Publisher<S> {
         if let Some(m) = &c.maker {
             dev["manufacturer"] = json!(m);
         }
-        self.entity(
+        let mut e = self.entity(
             "device_tracker",
             &format!("client_{id}"),
             &c.name(),
@@ -390,7 +402,11 @@ impl<S: Sink> Publisher<S> {
                 "payload_not_home": "not_home",
                 "json_attributes_topic": format!("flynnos/eero/client/{id}/attributes"),
             }),
-        )
+        );
+        // The tracker is the device's main entity: `name: null` makes HA use
+        // the device name, instead of warning that the entity name repeats it.
+        e.1["name"] = Value::Null;
+        e
     }
 
     /// Everything one poll produces. `generation` changes when the broker
@@ -695,6 +711,8 @@ pub mod tests {
         )
         .unwrap();
         assert_eq!(cfg["source_type"], "router");
+        assert!(cfg["name"].is_null());
+        assert_eq!(cfg["device"]["name"], "Test Laptop");
         assert_eq!(cfg["device"]["connections"][0][1], "00:00:5e:00:53:01");
     }
 
@@ -737,6 +755,12 @@ pub mod tests {
             .collect();
         assert_eq!(removed.len(), 1);
         assert!(removed[0].0.contains("client_00005e005304"));
+        for t in [
+            "flynnos/eero/client/00005e005304/state",
+            "flynnos/eero/client/00005e005304/attributes",
+        ] {
+            assert_eq!(p.sink().find(t), Some(""), "{t} cleared");
+        }
     }
 
     #[test]
