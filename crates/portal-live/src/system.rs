@@ -11,7 +11,7 @@ use crate::client::{LinkError, McpClient};
 use crate::state::{Link, Shared};
 use crate::text::clean;
 use flynnos_ui_core::view::Line;
-use flynnos_ui_core::{Body, Lens, PanelId, Role, Span};
+use flynnos_ui_core::{Action, ActionId, Body, Lens, LensOutcome, PanelId, Role, Scope, Span};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,7 +52,57 @@ pub struct SystemView {
     pub devices: Option<u64>,
     /// Whether the Knowledge Store exists yet.
     pub knowledge_built: Option<bool>,
+    /// The Up list (`@system`'s `up`), worst first; `None`: not readable.
+    pub up: Option<Vec<UpTarget>>,
 }
+
+/// One line of the Up list (docs/design/plugins.md).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpTarget {
+    pub id: String,
+    pub name: String,
+    /// `up`, `down`, `key_failed`, `stale`, `updating`, `unknown`, `off`.
+    pub state: String,
+    pub word: String,
+    pub why: Option<String>,
+    pub failed_level: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub version: Option<String>,
+    pub important: bool,
+    pub checked_s_ago: Option<u64>,
+    pub seen_s_ago: Option<u64>,
+    pub changed_s_ago: Option<u64>,
+}
+
+fn up_targets(v: &Value) -> Option<Vec<UpTarget>> {
+    let list = v["targets"].as_array()?;
+    let text = |t: &Value, k: &str| t[k].as_str().map(clean);
+    Some(
+        list.iter()
+            .filter_map(|t| {
+                Some(UpTarget {
+                    id: text(t, "id")?,
+                    name: text(t, "name")?,
+                    state: text(t, "state")?,
+                    word: text(t, "word")?,
+                    why: text(t, "why"),
+                    failed_level: text(t, "failed_level"),
+                    latency_ms: t["latency_ms"].as_u64(),
+                    version: text(t, "version"),
+                    important: t["important"].as_bool().unwrap_or(false),
+                    checked_s_ago: t["checked_s_ago"].as_u64(),
+                    seen_s_ago: t["seen_s_ago"].as_u64(),
+                    changed_s_ago: t["changed_s_ago"].as_u64(),
+                })
+            })
+            .take(UP_LETTERS.len() * 2)
+            .collect(),
+    )
+}
+
+/// The keys that open a target's details, in list order (the plain letters
+/// are all taken by other panels and the global keys).
+pub const UP_LETTERS: [char; 8] = ['B', 'E', 'I', 'N', 'Q', 'T', 'U', 'Y'];
 
 /// One busy process.
 #[derive(Clone, Debug, PartialEq)]
@@ -159,6 +209,7 @@ impl SystemView {
             }),
             devices: fields["devices"]["configured"].as_u64(),
             knowledge_built: fields["knowledge"]["built"].as_bool(),
+            up: up_targets(&fields["up"]),
         }
     }
 }
@@ -344,6 +395,7 @@ pub fn lines(v: &SystemView) -> Vec<Line> {
     if let Some([a, b, c]) = v.load {
         out.push(kv("load", &format!("{a:.2} {b:.2} {c:.2}"), Role::Text));
     }
+    out.extend(up_lines(v));
     out.extend(inventory(v));
     if !v.not_collected.is_empty() {
         out.push(vec![]);
@@ -361,6 +413,120 @@ pub fn lines(v: &SystemView) -> Vec<Line> {
             Role::TextMuted,
         )]);
     }
+    out
+}
+
+fn state_role(state: &str) -> Role {
+    match state {
+        "up" => Role::Accent,
+        "down" | "key_failed" => Role::Danger,
+        "stale" | "updating" => Role::Warn,
+        _ => Role::TextMuted,
+    }
+}
+
+/// `just now`, `40s ago`, `4m ago`.
+fn when(s: u64) -> String {
+    if s < 10 {
+        "just now".to_string()
+    } else {
+        format!("{} ago", age(s * 1000))
+    }
+}
+
+/// The Up section: one line per target, worst first (F-046.3). A letter in
+/// front opens the target's details.
+fn up_lines(v: &SystemView) -> Vec<Line> {
+    let Some(list) = v.up.as_ref().filter(|l| !l.is_empty()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Line> = vec![vec![], vec![Span::new("Up", Role::TextDim)]];
+    for (i, t) in list.iter().enumerate() {
+        let role = state_role(&t.state);
+        let key = UP_LETTERS.get(i).map_or(' ', |c| *c);
+        let dot = match t.state.as_str() {
+            "off" => "○",
+            "unknown" => "…",
+            _ => "●",
+        };
+        let mut rest = vec![format!("{} · {}", t.name, t.word)];
+        match t.state.as_str() {
+            "up" => {
+                if let Some(ms) = t.latency_ms {
+                    rest.push(format!("{ms} ms"));
+                }
+                if let Some(s) = t.checked_s_ago {
+                    rest.push(when(s));
+                }
+            }
+            "off" | "unknown" => {}
+            _ => {
+                if let Some(w) = &t.why {
+                    rest.push(w.clone());
+                }
+                if let Some(s) = t.seen_s_ago {
+                    rest.push(format!("seen {}", when(s)));
+                }
+            }
+        }
+        out.push(vec![
+            Span::new(format!("{key} "), Role::TextDim),
+            Span::new(format!("{dot} "), role),
+            Span::new(
+                rest.join(" · "),
+                if role == Role::TextMuted {
+                    role
+                } else {
+                    Role::Text
+                },
+            ),
+        ]);
+    }
+    out
+}
+
+/// The details of one target, for its pop-up.
+fn up_details(t: &UpTarget) -> Vec<Line> {
+    let role = state_role(&t.state);
+    let mut out: Vec<Line> = vec![
+        vec![
+            Span::new(format!("{} ", t.name), Role::Text),
+            Span::new(format!("● {}", t.word), role),
+        ],
+        vec![],
+    ];
+    if let Some(w) = &t.why {
+        out.push(kv("why", w, role));
+    }
+    if let Some(l) = &t.failed_level {
+        out.push(kv("failed", &l.replace('_', " "), Role::Text));
+    }
+    if let Some(ms) = t.latency_ms {
+        out.push(kv("latency", &format!("{ms} ms"), Role::Text));
+    }
+    out.push(kv(
+        "version",
+        t.version.as_deref().unwrap_or("not reported"),
+        Role::Text,
+    ));
+    for (label, v) in [
+        ("checked", t.checked_s_ago),
+        ("seen", t.seen_s_ago),
+        ("changed", t.changed_s_ago),
+    ] {
+        out.push(kv(label, &v.map_or("never".to_string(), when), Role::Text));
+    }
+    out.push(kv(
+        "kind",
+        if t.important { "important" } else { "ordinary" },
+        Role::Text,
+    ));
+    out.push(vec![]);
+    out.push(vec![Span::new(
+        "GEM: registry/health · get @health/".to_string() + &t.id,
+        Role::TextMuted,
+    )]);
+    out.push(vec![Span::new("q closes", Role::TextMuted)]);
     out
 }
 
@@ -486,7 +652,11 @@ fn waiting(link: &Link) -> String {
 /// The System · ARCADE lens (RECOGNIZER).
 pub struct SystemLens {
     pub(crate) shared: Arc<Shared>,
+    /// The target whose details are open.
+    pub(crate) detail: Option<String>,
 }
+
+const OV_UP: &str = "system.up";
 
 impl Lens for SystemLens {
     fn id(&self) -> &'static str {
@@ -498,7 +668,76 @@ impl Lens for SystemLens {
         r: &mut flynnos_ui_core::Registrar<'_>,
     ) -> Result<(), flynnos_ui_core::RegistryError> {
         r.screen("arcade", "System · ARCADE");
-        Ok(())
+        for (i, c) in UP_LETTERS.iter().enumerate() {
+            r.action(
+                Action::new(
+                    &format!("system.up.{}", c.to_ascii_lowercase()),
+                    &format!("System: details of Up line {}", i + 1),
+                )
+                .key(&c.to_string())
+                .scope(Scope::panel("system")),
+            )?;
+        }
+        r.action(
+            Action::new("system.up.close", "System: close the Up details")
+                .key("q")
+                .scope(Scope::overlay(OV_UP)),
+        )
+    }
+
+    fn run(&mut self, action: &ActionId) -> LensOutcome {
+        let a = action.as_str();
+        if a == "system.up.close" {
+            return LensOutcome::CloseOverlay;
+        }
+        let Some(c) = a.strip_prefix("system.up.").and_then(|l| l.chars().next()) else {
+            return LensOutcome::None;
+        };
+        let Some(i) = UP_LETTERS.iter().position(|x| x.to_ascii_lowercase() == c) else {
+            return LensOutcome::None;
+        };
+        let id = self.shared.read(|s| {
+            s.system
+                .value
+                .as_ref()
+                .and_then(|v| v.up.as_ref())
+                .and_then(|l| l.get(i))
+                .map(|t| t.id.clone())
+        });
+        match id {
+            Some(id) => {
+                self.detail = Some(id);
+                LensOutcome::OpenOverlay(OV_UP.to_string())
+            }
+            None => LensOutcome::Message(format!("no Up line {}", i + 1)),
+        }
+    }
+
+    fn overlay_body(&self, overlay: &str) -> Option<Body> {
+        if overlay != OV_UP {
+            return None;
+        }
+        let id = self.detail.as_deref()?;
+        self.shared.read(|s| {
+            s.system
+                .value
+                .as_ref()?
+                .up
+                .as_ref()?
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| Body::Text(up_details(t)))
+        })
+    }
+
+    fn overlay_alive(&self, overlay: &str) -> bool {
+        overlay != OV_UP || self.overlay_body(overlay).is_some()
+    }
+
+    fn overlay_closed(&mut self, overlay: &str) {
+        if overlay == OV_UP {
+            self.detail = None;
+        }
     }
 
     fn panel_body(&self, panel: PanelId) -> Option<Body> {
@@ -613,6 +852,112 @@ mod tests {
             .unwrap();
         assert_eq!(b[1].text, "3d ago · 2026-12-05");
         assert_eq!(b[1].role, Role::Warn);
+    }
+
+    fn up_fields() -> Value {
+        json!({"worst": "down", "checked": 4, "off": 1, "targets": [
+            {"id": "nuc", "name": "NUC", "state": "down", "word": "Down", "important": false,
+             "why": "connection refused", "failed_level": "reachable", "seen_s_ago": 240, "checked_s_ago": 3},
+            {"id": "ha-yellow", "name": "HA Yellow", "state": "up", "word": "Up", "important": true,
+             "latency_ms": 18, "version": "2026.12.1", "checked_s_ago": 2, "seen_s_ago": 2, "changed_s_ago": 7200},
+            {"id": "solar", "name": "Solar Pi", "state": "key_failed", "word": "Key failed",
+             "why": "token refused", "seen_s_ago": 30},
+            {"id": "mac", "name": "MacBook A", "state": "stale", "word": "Stale",
+             "why": "last good reading 12m ago", "seen_s_ago": 5},
+            {"id": "pikvm", "name": "PiKVM", "state": "off", "word": "Off"}
+        ]})
+    }
+
+    #[test]
+    fn the_up_list_has_one_line_per_target_worst_first() {
+        let mut f = fixtures::system_fields();
+        f["up"] = up_fields();
+        let t = text_of(&SystemView::parse(&f));
+        for want in [
+            "B ● NUC · Down · connection refused · seen 4m ago",
+            "E ● HA Yellow · Up · 18 ms · just now",
+            "I ● Solar Pi · Key failed · token refused · seen 30s ago",
+            "N ● MacBook A · Stale · last good reading 12m ago · seen just now",
+            "Q ○ PiKVM · Off",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in:\n{t}");
+        }
+        // it sits under the status lines and above the updates row
+        let (up, upd) = (t.find("B ● NUC").unwrap(), t.find("updates").unwrap());
+        assert!(t.find("net").unwrap() < up && up < upd, "{t}");
+        // colours say the state
+        let l = lines(&SystemView::parse(&f));
+        let role = |name: &str| {
+            l.iter()
+                .find(|l| l.iter().any(|s| s.text.contains(name)))
+                .unwrap()[1]
+                .role
+        };
+        assert_eq!(role("NUC"), Role::Danger);
+        assert_eq!(role("HA Yellow"), Role::Accent);
+        assert_eq!(role("MacBook"), Role::Warn);
+        assert_eq!(role("PiKVM"), Role::TextMuted);
+    }
+
+    #[test]
+    fn no_up_list_draws_nothing_and_server_text_is_cleaned() {
+        let mut f = fixtures::system_fields();
+        assert!(SystemView::parse(&f).up.is_none());
+        assert!(!text_of(&SystemView::parse(&f)).contains("Up\n"));
+        f["up"] = json!({"targets": []});
+        assert!(!text_of(&SystemView::parse(&f)).contains("\nUp\n"));
+        f["up"] = json!({"targets": [{"id": "x", "name": "Ev\u{1b}[2Jil", "state": "down",
+            "word": "Down", "why": "bad\u{202e}text"}]});
+        let v = SystemView::parse(&f);
+        let t = &v.up.as_ref().unwrap()[0];
+        assert_eq!(
+            (t.name.as_str(), t.why.as_deref()),
+            ("Ev[2Jil", Some("badtext"))
+        );
+    }
+
+    #[test]
+    fn a_letter_opens_the_details_and_q_closes_them() {
+        let shared = Arc::new(Shared::new(Link::NotConfigured));
+        let mut f = fixtures::system_fields();
+        f["up"] = up_fields();
+        shared.update(|s| s.system.set(SystemView::parse(&f)));
+        let mut lens = SystemLens {
+            shared,
+            detail: None,
+        };
+        // letter e is the second line: HA Yellow
+        let out = lens.run(&ActionId::from("system.up.e"));
+        assert!(matches!(out, LensOutcome::OpenOverlay(ref o) if o == "system.up"));
+        let Some(Body::Text(body)) = lens.overlay_body("system.up") else {
+            panic!("no body")
+        };
+        let text: String = body
+            .iter()
+            .map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for want in [
+            "HA Yellow ● Up",
+            "version 2026.12.1",
+            "changed 2h ago",
+            "latency 18 ms",
+            "get @health/ha-yellow",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in:\n{text}");
+        }
+        assert!(lens.overlay_alive("system.up"));
+        assert!(matches!(
+            lens.run(&ActionId::from("system.up.close")),
+            LensOutcome::CloseOverlay
+        ));
+        lens.overlay_closed("system.up");
+        assert!(!lens.overlay_alive("system.up"));
+        // a letter past the end of the list says so
+        assert!(matches!(
+            lens.run(&ActionId::from("system.up.y")),
+            LensOutcome::Message(_)
+        ));
     }
 
     #[test]
