@@ -328,6 +328,9 @@ mod tests {
     #[test]
     fn missing_file_is_empty() {
         let p = std::env::temp_dir().join("portal-live-no-such-dir/flynnos.toml");
-        assert_eq!(load(&p).unwrap(), LiveConfig::default());
+        let c = load(&p).unwrap();
+        // only the directory (for local files such as favourites) is set
+        assert_eq!(c.dir.as_deref(), p.parent());
+        assert_eq!(LiveConfig { dir: None, ..c }, LiveConfig::default());
     }
 }
