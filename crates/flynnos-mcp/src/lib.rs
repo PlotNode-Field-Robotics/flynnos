@@ -35,8 +35,8 @@ pub use activity::CallMeta;
 pub use core::{Config, Core, Ident, server_instructions};
 pub use server::FlynnServer;
 
-/// The plugins a service boots with by default: tickets and assets, both
-/// reading dates in the home zone (F-013). `flynnos-mcp` and `flynnosd` both
+/// The plugins a service boots with by default: tickets, assets (both
+/// reading dates in the home zone, F-013) and the Codex. `flynnos-mcp` and `flynnosd` both
 /// register these, once, at start (kernel spec §2.4).
 pub fn default_plugins(zone: &flynnos_platform::HomeZone) -> Result<flynnos_tron::Plugins, String> {
     let (z1, z2) = (zone.clone(), zone.clone());
@@ -47,5 +47,6 @@ pub fn default_plugins(zone: &flynnos_platform::HomeZone) -> Result<flynnos_tron
     b.add(flynnos_assets::plugin(std::sync::Arc::new(move |ms| {
         z2.offset_seconds(ms)
     })))?;
+    b.add(flynnos_codex::plugin())?;
     Ok(b.build())
 }

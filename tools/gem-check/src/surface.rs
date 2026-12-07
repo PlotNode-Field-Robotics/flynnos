@@ -83,6 +83,7 @@ pub fn collect() -> Vec<Item> {
     let schema = flynnos_items::Registry::new()
         .with(std::sync::Arc::new(flynnos_tickets::TicketSchema::default()))
         .and_then(|r| r.with(std::sync::Arc::new(flynnos_assets::AssetSchema::default())))
+        .and_then(|r| r.with(std::sync::Arc::new(flynnos_codex::CodexSchema::default())))
         .expect("the default plugins register");
     registries(&mut v, &schema);
     kinds(&mut v, &schema);
@@ -135,6 +136,11 @@ fn plan_ops(v: &mut Vec<Item>) {
             flynnos_assets::ops::specs()
                 .into_iter()
                 .map(|o| (o, "assets")),
+        )
+        .chain(
+            flynnos_codex::ops::specs()
+                .into_iter()
+                .map(|o| (o, "codex")),
         );
     for (op, plugin) in plugin_ops {
         let roles: Vec<String> = op.roles.iter().map(|r| r.as_str().to_string()).collect();
@@ -157,17 +163,19 @@ fn registries(v: &mut Vec<Item>, schema: &dyn Schema) {
     let plugin_names: Vec<&str> = flynnos_tickets::REGISTRIES
         .iter()
         .chain(flynnos_assets::REGISTRIES)
+        .chain(flynnos_codex::REGISTRIES)
         .map(|(n, _)| *n)
         .collect();
     assert_eq!(
         schema.registries(),
         plugin_names,
-        "the tickets and assets REGISTRIES lists differ from Schema::registries"
+        "the tickets, assets and codex REGISTRIES lists differ from Schema::registries"
     );
     let all = flynnos_mcp::core::REGISTRIES
         .iter()
         .chain(flynnos_tickets::REGISTRIES)
-        .chain(flynnos_assets::REGISTRIES);
+        .chain(flynnos_assets::REGISTRIES)
+        .chain(flynnos_codex::REGISTRIES);
     for (n, version) in all {
         v.push(Item::new(
             "registry",

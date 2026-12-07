@@ -894,6 +894,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-codex"
+version = "0.1.0"
+dependencies = [
+ "disc",
+ "disc-store-file",
+ "flynnos-assets",
+ "flynnos-items",
+ "flynnos-links",
+ "flynnos-tickets",
+ "flynnos-tron",
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-config"
 version = "0.1.0"
 dependencies = [
@@ -956,6 +970,7 @@ dependencies = [
  "flynnos-assets",
  "flynnos-auth",
  "flynnos-blobs",
+ "flynnos-codex",
  "flynnos-devices",
  "flynnos-items",
  "flynnos-links",
@@ -1214,6 +1229,7 @@ version = "0.1.0"
 dependencies = [
  "disc-sha256",
  "flynnos-assets",
+ "flynnos-codex",
  "flynnos-config",
  "flynnos-items",
  "flynnos-mcp",
