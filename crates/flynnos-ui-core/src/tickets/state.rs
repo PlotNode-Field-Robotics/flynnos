@@ -543,6 +543,9 @@ impl State {
         match found {
             Ok(page) => {
                 self.rows = page.rows;
+                if self.mode == ViewMode::List {
+                    self.regroup();
+                }
                 self.count = page.count;
                 self.next_cursor = page.next_cursor;
                 self.truncated = page.truncated;
@@ -579,6 +582,7 @@ impl State {
         match self.backend.find(&q) {
             Ok(page) => {
                 self.rows.extend(page.rows);
+                self.regroup();
                 self.count = page.count;
                 self.next_cursor = page.next_cursor;
                 self.truncated = page.truncated;
@@ -670,6 +674,44 @@ impl State {
             k.desc = !k.desc;
         }
         self.reload(None);
+    }
+
+    /// The heading of the group a row falls in (`None` when not grouped).
+    pub(super) fn group_of(&self, r: &Row) -> Option<String> {
+        let g = self.query.group_by.as_deref()?;
+        Some(match g {
+            "kind" => r.kind.clone(),
+            "status" => r.status.clone(),
+            "category" => r.category.clone(),
+            "priority" => r.priority.clone(),
+            "lane" => r.lane.title().to_string(),
+            _ => return None,
+        })
+    }
+
+    /// Puts the rows of one group together (the order inside a group stays
+    /// the server's), so each group gets one heading.
+    pub(super) fn regroup(&mut self) {
+        if self.query.group_by.is_none() {
+            return;
+        }
+        let keys: Vec<Option<String>> = self.rows.iter().map(|r| self.group_of(r)).collect();
+        let mut idx: Vec<usize> = (0..self.rows.len()).collect();
+        let mut first: Vec<Option<String>> = Vec::new();
+        for k in &keys {
+            if !first.contains(k) {
+                first.push(k.clone());
+            }
+        }
+        idx.sort_by_key(|i| first.iter().position(|k| *k == keys[*i]).unwrap_or(0));
+        let sel = self.rows.get(self.selected).map(|r| r.id.clone());
+        let old = std::mem::take(&mut self.rows);
+        self.rows = idx.into_iter().map(|i| old[i].clone()).collect();
+        if let Some(id) = sel
+            && let Some(p) = self.rows.iter().position(|r| r.id == id)
+        {
+            self.selected = p;
+        }
     }
 
     pub(super) fn cycle_group(&mut self) {

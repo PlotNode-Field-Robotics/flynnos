@@ -94,6 +94,9 @@ impl State {
             marked: self.marked.contains(&r.id),
             unseen: r.unseen,
             dim: r.group == Group::Canceled,
+            heading: self.group_of(r).filter(|g| {
+                i == 0 || self.rows.get(i - 1).and_then(|p| self.group_of(p)).as_ref() != Some(g)
+            }),
         }
     }
 
