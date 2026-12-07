@@ -179,8 +179,8 @@ pub fn list_zip<R: Read + Seek>(
             });
         }
         // Unix mode lives in the high half of the external attributes when
-        // the archive was made on Unix (host byte 3).
-        if made_by >> 8 == 3 {
+        // the archive was made on Unix (host byte 3) or OS X (19).
+        if matches!(made_by >> 8, 3 | 19) {
             match (ext_attr >> 16) & 0o170000 {
                 0o120000 => return Err(ArchiveError::Link(name)),
                 0o020000 | 0o060000 | 0o010000 | 0o140000 => {
