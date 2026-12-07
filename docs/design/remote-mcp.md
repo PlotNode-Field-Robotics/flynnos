@@ -7,6 +7,18 @@ on the host `mcp.plotnode.io`. The Cloudflare side (DNS, tunnel, rules) is the
 owner's; this work only builds and tests code on localhost. Nothing here
 exposes anything to the internet.
 
+**Built (on main, localhost only):**
+- `flynnos-auth` (#159): scopes, client allowlist, tokens, PKCE, PIN hash, grant store, the OAuth state machine, rate limiter.
+- `flynnosd grants ...` and the `[remote]` config; `export` leaves `auth/` out (#160, #162).
+- The remote router in `flynnos-mcp` (#164): metadata, `/authorize` and consent page, `/token`, `/revoke`, bearer to grant identity, audit, rate limits.
+- The background check that compares pinned client metadata with the published documents (`client-metadata.yml`, §4).
+- The Claude app's restricted SSH key and the `--human` / reserved `flynn` identity rules (F-031 #3, #201).
+
+**Not built:**
+- Area scopes enforced in the MCP core (§10 step 7, #170, deferred until a client needs limited write).
+- I/O TOWER events for local grant changes (#161): the audit today is the grant store and the sudo log.
+- Turning it on: the PIN, the Cloudflare tunnel and rules, and adding the connector (§13 is the owner's checklist). The one-year cap (F-030 #7, `grant_max_days = 365`, §11) is built and takes effect only once a grant exists.
+
 Inputs: F-007 (agent identity is self-asserted until per-agent auth), F-015 §6
 (owner proof is never self-asserted; MCP never stamps owner level) and §8
 (audit under everything), F-017 (one TOML config), F-023 (few tools), F-029
@@ -65,6 +77,11 @@ Claude (Anthropic cloud) ──HTTPS──▶ Cloudflare edge ──tunnel──
   (`flynnos_mcp::remote`) that GRID (`flynnosd`, which owns the kernel) serves
   when the config has a `[remote]` section. It shares GRID's kernel, I/O TOWER
   bus and RECOGNIZER, like the hub socket does.
+- **The Claude app's key (F-031 #3).** The Claude app's MCP connection uses its
+  own key on the owner's account, and that key's `authorized_keys` line is
+  `restrict` plus a forced `command="/usr/local/bin/flynnos-mcp ..."`: no
+  shell, no forwarding, no pty. Anything beyond stdio MCP needs Claude's
+  separate `claude` account (sudo, audited).
 - **Users on ARCADE.** `auth/` is 0700 and its files 0600, owned by the user
   GRID runs as. Claude has its own account `claude` on ARCADE with full sudo
   (owner's decision, 2026-12-06); the Claude app's MCP transport uses a
@@ -130,6 +147,12 @@ Who can reach what:
 | Claude's own `claude` account on ARCADE (full sudo) | everything, as root | everything | **accepted risk**: Claude-as-root is trusted (below) |
 | Any other shell as root or as GRID's user | everything | — | out of scope: that is the whole machine |
 | Cloudflare | TLS plaintext at the edge | see traffic in transit, including tokens and a PIN typed on the consent page | tokens at rest (only hashes are stored) |
+
+**Key restriction (F-031 #3).** The Claude app's SSH key on the owner's
+account is limited in `authorized_keys` to `restrict` and a forced command
+that runs `flynnos-mcp` and nothing else, so a leaked copy of that key gives
+stdio MCP as that key's agent, never a shell. The same pattern holds for
+PORTAL's key (`docs/portal-live.md`), which also fixes the writer's identity.
 
 **Accepted risk: Claude with root on ARCADE** (owner's decision, 2026-12-06).
 Claude's `claude` account has full sudo, so a shell-level Claude can read the
@@ -493,7 +516,7 @@ last PR.
 
 ## 10. Code plan
 
-Small PRs, each green before the next:
+Small PRs, each green before the next. **Status:** steps 1 to 6 are built (#159, #160, #164 and the client-metadata job); step 7 is not (#170).
 
 1. `flynnos-auth` crate: scopes registry, client config and redirect matching,
    tokens and hashing, PKCE, PIN hashing (Argon2id), the grant store
