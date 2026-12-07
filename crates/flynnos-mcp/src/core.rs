@@ -123,6 +123,9 @@ pub struct Core<S: disc::Store> {
     /// The blob store and upload roots (`upload`, WP-8a). `None`: this
     /// server has no blob store and `upload` is `not_supported`.
     pub uploads: Option<Arc<crate::blobs::Uploads>>,
+    /// Where attachment previews come from (the host's preview service and
+    /// cache). `None`: attachment rows carry no `preview`.
+    pub previews: Option<Arc<dyn crate::blobs::PreviewSource>>,
 }
 
 /// Counts one call in flight until dropped.
@@ -197,6 +200,7 @@ where
             calls_in_flight: Default::default(),
             devices: None,
             uploads: None,
+            previews: None,
         }
     }
 
@@ -217,6 +221,7 @@ where
             calls_in_flight: Arc::clone(&self.calls_in_flight),
             devices: self.devices.clone(),
             uploads: self.uploads.clone(),
+            previews: self.previews.clone(),
         }
     }
 
@@ -231,6 +236,12 @@ where
     pub fn with_system(mut self, system: Arc<recognizer::SystemStatus>, shared: bool) -> Self {
         self.system = system;
         self.system_shared = shared;
+        self
+    }
+
+    /// Show previews on attachment rows and ask for them on upload.
+    pub fn with_previews(mut self, p: Arc<dyn crate::blobs::PreviewSource>) -> Self {
+        self.previews = Some(p);
         self
     }
 
@@ -662,7 +673,7 @@ where
             })
             .collect();
         o.insert("linked_from".into(), json!(inbound));
-        let att = crate::blobs::attachment_rows(v, it.id);
+        let att = crate::blobs::attachment_rows(v, it.id, self.previews.as_deref(), view == "full");
         if !att.is_empty() || view == "full" {
             o.insert("attachments".into(), json!(att));
         }

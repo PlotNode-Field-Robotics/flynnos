@@ -83,10 +83,7 @@ pub fn run(blob: File, media: &str, pdf: Option<&crate::pdf::Bound>) -> Value {
     }
 }
 
-/// A media type no blob ever has (sniffing never returns it): the worker
-/// then tries what the jail must stop and reports each attempt. The tests
-/// use it to prove the jail holds, with and without landlock.
-pub const JAIL_PROBE: &str = "application/x-flynnos-jail-probe";
+pub use crate::JAIL_PROBE;
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]

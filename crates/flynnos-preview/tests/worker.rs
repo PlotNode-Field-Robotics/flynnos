@@ -17,7 +17,7 @@ fn data(name: &str) -> Vec<u8> {
     )
     .unwrap()
 }
-use flynnos_preview::{Cache, Limits, Outcome, Worker, worker::JAIL_PROBE};
+use flynnos_preview::{Cache, JAIL_PROBE, Limits, Outcome, Worker};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -163,7 +163,13 @@ fn hostile_archives_are_refused_within_the_time_limit() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_jail_holds_with_and_without_landlock() {
-    for no_landlock in [false, true] {
+    // the no-landlock hook exists in debug builds only (the twins run release)
+    let modes: &[bool] = if cfg!(debug_assertions) {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for &no_landlock in modes {
         let d = TempDir::new();
         let mut w = worker();
         w.test_no_landlock = no_landlock;

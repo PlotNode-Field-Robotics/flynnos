@@ -106,6 +106,22 @@ fn thumb(v: &Value, out: &mut Map<String, Value>) -> Result<(), String> {
     Ok(())
 }
 
+/// The jail policy every answer must meet: rlimits and the seccomp allow
+/// list, always (landlock is a second layer and may be missing).
+pub fn jail_ok(report: &Value) -> bool {
+    report["rlimits"] == true && report["seccomp"] == "allowlist"
+}
+
+/// A jail report rebuilt from known fields only.
+pub fn jail_report(report: &Value) -> Value {
+    let landlock = report["landlock"]
+        .as_str()
+        .filter(|l| matches!(*l, "full" | "partial" | "none" | "off"))
+        .unwrap_or("unknown");
+    json!({"rlimits": report["rlimits"] == true, "landlock": landlock,
+        "seccomp": if jail_ok(report) { "allowlist" } else { "none" }})
+}
+
 /// The kinds a media type may produce.
 fn allowed(media: &str) -> &'static [&'static str] {
     match media {
@@ -116,7 +132,7 @@ fn allowed(media: &str) -> &'static [&'static str] {
             &["archive", "archive_refused", "none", "error"]
         }
         "application/pdf" => &["pdf", "pdf_refused", "deferred", "error"],
-        crate::worker::JAIL_PROBE => &["probe"],
+        crate::JAIL_PROBE => &["probe"],
         _ => &["none", "error"],
     }
 }

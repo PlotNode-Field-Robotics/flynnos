@@ -45,6 +45,14 @@ fn plugins(blobs: bool) -> Plugins {
 }
 
 fn t_with(tag: &str, blobs: bool) -> T {
+    t_full(tag, blobs, None)
+}
+
+fn t_full(
+    tag: &str,
+    blobs: bool,
+    previews: Option<Arc<dyn flynnos_mcp::blobs::PreviewSource>>,
+) -> T {
     let dir = std::env::temp_dir().join(format!("fmatt-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("root")).unwrap();
@@ -76,6 +84,10 @@ fn t_with(tag: &str, blobs: bool) -> T {
         )
         .unwrap(),
     );
+    let core = match previews {
+        Some(p) => core.with_previews(p),
+        None => core,
+    };
     T { core, clock, dir }
 }
 
@@ -655,4 +667,70 @@ fn resources_read_refuses_files_over_the_cap() {
         t.core.read_blob(&uri, &who()),
         Err(ReadErr::TooLarge(MAX_READ + 1))
     );
+}
+
+/// A preview source standing in for flynnosd's (cache + preview service).
+#[derive(Default)]
+struct FakePreviews {
+    asked: std::sync::Mutex<Vec<(String, String)>>,
+    ready: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl flynnos_mcp::blobs::PreviewSource for FakePreviews {
+    fn cached(&self, hash: &str, _mime: &str, full: bool) -> Option<Value> {
+        self.ready.lock().unwrap().contains(hash).then(|| {
+            let mut v = json!({"state": "ready", "kind": "image", "width": 1, "height": 1});
+            if full {
+                v["png"] = json!("iVBOR");
+            }
+            v
+        })
+    }
+    fn request(&self, hash: &str, mime: &str) {
+        self.asked.lock().unwrap().push((hash.into(), mime.into()));
+    }
+}
+
+#[test]
+fn upload_asks_for_previews_and_get_shows_them() {
+    let fake = Arc::new(FakePreviews::default());
+    let t = t_full("previews", true, Some(fake.clone()));
+    t.seed();
+    let r = upload_png(&t, "key-up-000150");
+    let blob = r["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned();
+    let hash = blob.trim_start_matches("blob:sha256:").to_owned();
+    // ingest: the upload asked for its preview
+    assert_eq!(
+        fake.asked.lock().unwrap().as_slice(),
+        &[(hash.clone(), "image/png".to_owned())]
+    );
+    t.apply(
+        json!([{"op":"attach","id":"FT-1","blob":blob,"filename":"a.png"}]),
+        "key-att-000150",
+    );
+    // not ready yet: pending, and asked again
+    let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
+    assert_eq!(
+        g["items"][0]["attachments"][0]["preview"]["state"],
+        "pending"
+    );
+    assert_eq!(fake.asked.lock().unwrap().len(), 2);
+    // ready: the summary, the thumbnail only in view full
+    fake.ready.lock().unwrap().insert(hash);
+    let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
+    let p = &g["items"][0]["attachments"][0]["preview"];
+    assert_eq!(p["state"], "ready");
+    assert!(p.get("png").is_none());
+    let g = t.ok("get", json!({"ids": ["FT-1"], "view": "full"}));
+    assert!(g["items"][0]["attachments"][0]["preview"]["png"].is_string());
+    // without a source there is no preview field
+    let t2 = t_with("nopreviews", true);
+    t2.seed();
+    let b2 = upload_png(&t2, "key-up-000151")["data"]["blobs"][0]["blob"].clone();
+    t2.apply(
+        json!([{"op":"attach","id":"FT-1","blob":b2,"filename":"a.png"}]),
+        "key-att-000151",
+    );
+    let g = t2.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
+    assert!(g["items"][0]["attachments"][0].get("preview").is_none());
 }

@@ -66,7 +66,7 @@ impl Applied {
     /// The caller's policy: rlimits and the seccomp allow list, always.
     /// Landlock is a second layer and may be missing (ARCADE has none).
     pub fn meets_policy(report: &Value) -> bool {
-        report["rlimits"] == true && report["seccomp"] == "allowlist"
+        crate::validate::jail_ok(report)
     }
 }
 
@@ -80,7 +80,7 @@ pub struct Options {
 }
 
 /// Apply every layer. An error means the worker must not go on.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "worker"))]
 pub fn apply(o: &Options) -> Result<Applied, String> {
     rlimits(&o.limits)?;
     let landlock = if o.no_landlock && cfg!(debug_assertions) {
@@ -97,7 +97,7 @@ pub fn apply(o: &Options) -> Result<Applied, String> {
 }
 
 /// Not Linux: refuse, until this OS has a sandbox of its own.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", feature = "worker")))]
 pub fn apply(_: &Options) -> Result<Applied, String> {
     Err("no sandbox for preview workers on this OS yet; previews are made on Linux".into())
 }
@@ -122,7 +122,7 @@ pub fn close_others() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "worker"))]
 #[allow(unsafe_code)]
 fn set(res: libc::__rlimit_resource_t, v: u64) -> Result<(), String> {
     let lim = libc::rlimit {
@@ -141,7 +141,7 @@ fn set(res: libc::__rlimit_resource_t, v: u64) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "worker"))]
 #[allow(unsafe_code)]
 fn rlimits(l: &Limits) -> Result<(), String> {
     // SAFETY: sets one signal's disposition to SIG_IGN; no handler runs and
@@ -157,7 +157,7 @@ fn rlimits(l: &Limits) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "worker"))]
 mod linux {
     use seccompiler::{
         SeccompAction, SeccompCmpArgLen as Len, SeccompCmpOp as Op, SeccompCondition as Cond,

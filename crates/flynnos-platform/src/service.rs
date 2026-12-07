@@ -25,6 +25,15 @@ pub const SYSTEMD_UNIT: &str = "flynnosd.service";
 pub const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/flynnosd.service";
 /// The default Linux service account.
 pub const DEFAULT_SERVICE_USER: &str = "flynnos";
+/// The preview service (#223): a socket unit and the service it starts.
+pub const PREVIEW_SOCKET_UNIT: &str = "flynnos-preview.socket";
+pub const PREVIEW_SERVICE_UNIT: &str = "flynnos-preview.service";
+pub const PREVIEW_SOCKET_UNIT_PATH: &str = "/etc/systemd/system/flynnos-preview.socket";
+pub const PREVIEW_SERVICE_UNIT_PATH: &str = "/etc/systemd/system/flynnos-preview.service";
+/// Where the preview service listens (`flynnos_preview::client::DEFAULT_SOCKET`).
+pub const PREVIEW_SOCKET: &str = "/run/flynnos-preview/preview.sock";
+/// Where the preview service looks for libpdfium (used when present).
+pub const PDFIUM_PATH: &str = "/usr/local/lib/flynnos/libpdfium.so";
 
 /// Everything the unit/plist text depends on.
 #[derive(Clone, Debug)]
@@ -212,7 +221,10 @@ pub fn systemd_unit(spec: &ServiceSpec) -> String {
 [Unit]
 Description=FlynnOS service (flynnosd)
 Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
-After=local-fs.target network.target
+After=local-fs.target network.target flynnos-preview.socket
+# Previews (thumbnails, listings, PDF) are made by the preview service, as
+# its own user; flynnosd only talks to its socket. Absent: no previews.
+Wants=flynnos-preview.socket
 
 [Service]
 Type=notify
@@ -268,6 +280,91 @@ LimitNOFILE=4096
 
 [Install]
 WantedBy=multi-user.target
+"
+    )
+}
+
+/// The preview service's socket unit: root-owned, group `spec.user`, so
+/// only flynnosd's user (and root) can ask for previews. Pure.
+pub fn preview_socket_unit(spec: &ServiceSpec) -> String {
+    let user = &spec.user;
+    format!(
+        "\
+[Unit]
+Description=FlynnOS preview service socket
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
+
+[Socket]
+ListenStream={PREVIEW_SOCKET}
+SocketUser=root
+SocketGroup={user}
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+
+[Install]
+WantedBy=sockets.target
+"
+    )
+}
+
+/// The preview service (#223): a fresh transient user (`DynamicUser=yes`),
+/// no network at all, nothing writable, no home, a private /tmp, no new
+/// privileges, no namespaces, small memory and task limits. Each job is a
+/// jailed `flynnos-preview` worker it starts; flynnosd keeps the cache. The
+/// binaries sit beside flynnosd. Pure.
+pub fn preview_service_unit(spec: &ServiceSpec) -> String {
+    let dir = spec.exe.parent().unwrap_or(Path::new("/usr/local/bin"));
+    let daemon = systemd_word(&dir.join("flynnos-previewd").display().to_string());
+    let worker = systemd_word(&dir.join("flynnos-preview").display().to_string());
+    format!(
+        "\
+[Unit]
+Description=FlynnOS preview service (flynnos-previewd)
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
+Requires={PREVIEW_SOCKET_UNIT}
+After={PREVIEW_SOCKET_UNIT}
+
+[Service]
+ExecStart={daemon} --worker {worker} --pdfium {PDFIUM_PATH}
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+
+# Its own user, made up at start and gone at stop.
+DynamicUser=yes
+# No network: not even loopback.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+# Nothing to write, nothing of anyone's to read.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+NoNewPrivileges=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# One worker at a time on a 2 GB box: throttle at 512 MB, stop at 640 MB.
+MemoryHigh=512M
+MemoryMax=640M
+TasksMax=32
+LimitNOFILE=256
 "
     )
 }
@@ -514,7 +611,17 @@ fn install_systemd(spec: &ServiceSpec, start: bool) -> Result<String, ServiceErr
         &["-R", &owner, &spec.data_dir.display().to_string()],
     )?;
     fs::write(SYSTEMD_UNIT_PATH, systemd_unit(spec))?;
+    // the preview service, when its binaries are beside flynnosd
+    let dir = spec.exe.parent().unwrap_or(Path::new("/usr/local/bin"));
+    let previews = dir.join("flynnos-previewd").is_file() && dir.join("flynnos-preview").is_file();
+    if previews {
+        fs::write(PREVIEW_SOCKET_UNIT_PATH, preview_socket_unit(spec))?;
+        fs::write(PREVIEW_SERVICE_UNIT_PATH, preview_service_unit(spec))?;
+    }
     run_ok("systemctl", &["daemon-reload"])?;
+    if previews {
+        run_ok("systemctl", &["enable", "--now", PREVIEW_SOCKET_UNIT])?;
+    }
     if start {
         run_ok("systemctl", &["enable", "--now", SYSTEMD_UNIT])?;
         Ok(format!("installed, enabled and started {SYSTEMD_UNIT}"))
@@ -531,6 +638,18 @@ fn uninstall_systemd() -> Result<String, ServiceError> {
         return Err(ServiceError::NeedsRoot);
     }
     let _ = run("systemctl", &["disable", "--now", SYSTEMD_UNIT]);
+    let _ = run(
+        "systemctl",
+        &[
+            "disable",
+            "--now",
+            PREVIEW_SOCKET_UNIT,
+            PREVIEW_SERVICE_UNIT,
+        ],
+    );
+    for p in [PREVIEW_SOCKET_UNIT_PATH, PREVIEW_SERVICE_UNIT_PATH] {
+        let _ = fs::remove_file(p);
+    }
     match fs::remove_file(SYSTEMD_UNIT_PATH) {
         Ok(()) => {
             run_ok("systemctl", &["daemon-reload"])?;
@@ -613,6 +732,34 @@ mod tests {
     #[test]
     fn systemd_unit_matches_golden() {
         golden("flynnosd.service", &systemd_unit(&spec()));
+    }
+
+    #[test]
+    fn preview_units_match_golden() {
+        golden("flynnos-preview.socket", &preview_socket_unit(&spec()));
+        golden("flynnos-preview.service", &preview_service_unit(&spec()));
+    }
+
+    #[test]
+    fn the_preview_service_is_its_own_user_with_no_network() {
+        let u = preview_service_unit(&spec());
+        for line in [
+            "DynamicUser=yes",
+            "PrivateNetwork=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "PrivateTmp=yes",
+            "NoNewPrivileges=yes",
+            "RestrictNamespaces=yes",
+            "MemoryMax=640M",
+            "TasksMax=32",
+        ] {
+            assert!(u.lines().any(|l| l == line), "{line}");
+        }
+        assert!(!u.contains("User=flynnos"));
+        assert!(!u.contains("ReadWritePaths"));
+        let s = preview_socket_unit(&spec());
+        assert!(s.contains("SocketGroup=flynnos") && s.contains("SocketMode=0660"));
     }
 
     #[test]

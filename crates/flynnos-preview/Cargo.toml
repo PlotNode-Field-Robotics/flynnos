@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "FlynnOS preview worker (WP-8b): makes bounded previews of untrusted blobs in a short-lived jailed process (no network, landlock/seccomp on Linux, rlimits, wall-clock timeout), plus the caller side and a cache keyed by blob hash."
+description = "FlynnOS previews: the jailed preview worker (WP-8b), the preview service that runs it under its own user (flynnos-previewd, #223), and the client and cache that ingest and the viewer call."
 license.workspace = true
 
 [lib]
@@ -13,6 +13,20 @@ name = "flynnos_preview"
 [[bin]]
 name = "flynnos-preview"
 path = "src/bin/flynnos-preview.rs"
+required-features = ["worker"]
+
+# The preview service: a socket (systemd socket activation on ARCADE), one
+# job per connection, each run by a fresh jailed flynnos-preview worker.
+[[bin]]
+name = "flynnos-previewd"
+path = "src/bin/flynnos-previewd.rs"
+required-features = ["worker"]
+
+[features]
+default = ["worker"]
+# The worker and the service (decoders, pdfium, the jail). Without it the
+# crate is the client side only: flynnos_preview::client, Cache, validate.
+worker = ["dep:pdfium-render", "dep:landlock", "dep:seccompiler"]
 
 [dependencies]
 # The decoders themselves (thumbnails, archive listing) and the blob id.
@@ -23,15 +37,15 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # PDF (F-024: pdfium, never MuPDF/AGPL). Binds a prebuilt libpdfium at run
 # time (libloading); nothing is compiled from C. 0.9 has no chrono
 # (RUSTSEC-2026-0543); no image feature, we encode the PNG ourselves.
-pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_latest", "thread_safe"] }
-# setrlimit(2) and the syscall numbers for the seccomp filter.
+pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_latest", "thread_safe"], optional = true }
+# setrlimit(2), the seccomp syscall numbers, and SCM_RIGHTS fd passing.
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The worker's file-system and TCP jail (Linux 5.13+; best effort on older kernels).
-landlock = { version = "0.4", default-features = false }
+landlock = { version = "0.4", default-features = false, optional = true }
 # The worker's syscall filter: no sockets, no exec, no ptrace.
-seccompiler = { version = "0.5", default-features = false }
+seccompiler = { version = "0.5", default-features = false, optional = true }
 
 [dev-dependencies]
 # The shared archive fixture builders (flynnos-blobs/tests/common) gzip with it.
