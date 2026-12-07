@@ -1,0 +1,24 @@
+[package]
+name = "eg4-reader"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Read-only EG4 3000EHV-48 inverter reader: Modbus RTU over a serial cable, published to MQTT with Home Assistant discovery. Packaged as the addons/eg4-reader Home Assistant add-on."
+license.workspace = true
+
+[[bin]]
+name = "eg4-reader"
+path = "src/main.rs"
+
+[dependencies]
+# Serial port setup (termios, poll). The only unsafe code is in src/serial.rs.
+# Already in the workspace (recognizer). The serialport and tokio-serial crates
+# are MPL-2.0, which deny.toml does not allow.
+libc = "0.2"
+# MQTT client. Plain TCP only: no TLS stack (the broker is the local Mosquitto
+# add-on), so no ring or rustls.
+rumqttc = { version = "0.25", default-features = false }
+# Config (options.json from Home Assistant, or TOML) and the MQTT JSON payloads.
+serde_json = "1"
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }

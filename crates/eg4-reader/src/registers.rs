@@ -1,0 +1,776 @@
+//! The settings registers the map marks R/W (or W), their allowed values, and the
+//! checks every write goes through before a frame is built.
+//!
+//! Enums come from the HotNoob map (Apache-2.0; see NOTICE). Ranges the map
+//! gives (335 and 336: 0 to 900 min, 337: 1 to 90 days) are used as given. The
+//! map gives NO range for the voltage, current and frequency registers, so
+//! those bounds are conservative limits chosen for a 48 V system, marked
+//! `assumed` below, and must be checked against the EG4 manual.
+
+use crate::modbus::{Client, Transport};
+
+#[derive(Debug, PartialEq)]
+pub enum Kind {
+    /// Only the listed raw values are accepted.
+    Enum(&'static [(u16, &'static str)]),
+    /// A number in engineering units; the register holds `value / step`.
+    Number {
+        min: f64,
+        max: f64,
+        step: f64,
+        unit: &'static str,
+        device_class: Option<&'static str>,
+        /// Where the bounds come from.
+        bounds: Bounds,
+    },
+    /// Write-only trigger: the only accepted value is `1`.
+    Action,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bounds {
+    /// Stated in the register map.
+    Map,
+    /// A conservative limit we chose; verify against the manual.
+    Assumed,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Reg {
+    pub reg: u16,
+    /// Stable key, used in MQTT topics and entity ids.
+    pub key: &'static str,
+    pub name: &'static str,
+    pub kind: Kind,
+    /// Needs `allow_power_control` as well: it can switch the inverter off.
+    pub power: bool,
+}
+
+const OUTPUT_MODE: &[(u16, &str)] = &[
+    (0, "Single"),
+    (1, "Parallel"),
+    (2, "3 Phase P1"),
+    (3, "3 Phase P2"),
+    (4, "3 Phase P3"),
+    (5, "Split Phase P1"),
+    (6, "Split Phase P2"),
+];
+const OUTPUT_PRIORITY: &[(u16, &str)] = &[
+    (0, "Utility-PV-Battery"),
+    (1, "PV-Utility-Battery"),
+    (2, "PV-Battery-Utility"),
+];
+const INPUT_RANGE: &[(u16, &str)] = &[(0, "Wide range"), (1, "Narrow range")];
+const BUZZER: &[(u16, &str)] = &[
+    (0, "Mute"),
+    (1, "Source change, warning or fault"),
+    (2, "Warning or fault"),
+    (3, "Fault only"),
+];
+const BACKLIGHT: &[(u16, &str)] = &[(0, "Timed off"), (1, "Always on")];
+const AUTO_HOME: &[(u16, &str)] = &[(0, "Stay"), (1, "Return after 1 minute")];
+const OFF_ON: &[(u16, &str)] = &[(0, "Off"), (1, "On")];
+const RESTART: &[(u16, &str)] = &[(0, "No restart"), (1, "Automatic restart")];
+const DISABLE_ENABLE: &[(u16, &str)] = &[(0, "Disable"), (1, "Enable")];
+const FREQUENCY: &[(u16, &str)] = &[(5000, "50 Hz"), (6000, "60 Hz")];
+const CHARGE_PRIORITY: &[(u16, &str)] = &[
+    (0, "Utility priority"),
+    (1, "PV priority"),
+    (2, "PV and utility equal"),
+    (3, "PV only"),
+];
+const TURN_ON_MODE: &[(u16, &str)] = &[
+    (0, "Local or remote"),
+    (1, "Local only"),
+    (2, "Remote only"),
+];
+const REMOTE_SWITCH: &[(u16, &str)] = &[(0, "Remote shutdown"), (1, "Remote turn-on")];
+
+const fn volts(min: f64, max: f64) -> Kind {
+    Kind::Number {
+        min,
+        max,
+        step: 0.1,
+        unit: "V",
+        device_class: Some("voltage"),
+        bounds: Bounds::Assumed,
+    }
+}
+const fn amps(min: f64, max: f64) -> Kind {
+    Kind::Number {
+        min,
+        max,
+        step: 0.1,
+        unit: "A",
+        device_class: Some("current"),
+        bounds: Bounds::Assumed,
+    }
+}
+const fn minutes(min: f64, max: f64) -> Kind {
+    Kind::Number {
+        min,
+        max,
+        step: 1.0,
+        unit: "min",
+        device_class: None,
+        bounds: Bounds::Map,
+    }
+}
+
+const fn reg(reg: u16, key: &'static str, name: &'static str, kind: Kind) -> Reg {
+    Reg {
+        reg,
+        key,
+        name,
+        kind,
+        power: false,
+    }
+}
+
+/// Every R/W register in 300..337 and 406..426 of the map, except the warning
+/// flags at 108..109 (see [`is_writable`]).
+pub static REGISTERS: &[Reg] = &[
+    reg(300, "output_mode", "Output mode", Kind::Enum(OUTPUT_MODE)),
+    reg(
+        301,
+        "output_priority",
+        "Output priority",
+        Kind::Enum(OUTPUT_PRIORITY),
+    ),
+    reg(
+        302,
+        "input_voltage_range",
+        "Input voltage range",
+        Kind::Enum(INPUT_RANGE),
+    ),
+    reg(303, "buzzer_mode", "Buzzer mode", Kind::Enum(BUZZER)),
+    reg(305, "lcd_backlight", "LCD backlight", Kind::Enum(BACKLIGHT)),
+    reg(
+        306,
+        "lcd_auto_home",
+        "LCD returns to home page",
+        Kind::Enum(AUTO_HOME),
+    ),
+    reg(
+        307,
+        "energy_saving",
+        "Energy saving mode",
+        Kind::Enum(OFF_ON),
+    ),
+    reg(
+        308,
+        "overload_restart",
+        "Overload restart",
+        Kind::Enum(RESTART),
+    ),
+    reg(
+        309,
+        "overtemp_restart",
+        "Over temperature restart",
+        Kind::Enum(RESTART),
+    ),
+    reg(
+        310,
+        "overload_bypass",
+        "Overload transfer to bypass",
+        Kind::Enum(DISABLE_ENABLE),
+    ),
+    reg(
+        313,
+        "eq_mode",
+        "Battery equalization",
+        Kind::Enum(DISABLE_ENABLE),
+    ),
+    reg(
+        320,
+        "output_voltage",
+        "Output voltage setting",
+        volts(100.0, 127.0),
+    ),
+    reg(
+        321,
+        "output_frequency",
+        "Output frequency setting",
+        Kind::Enum(FREQUENCY),
+    ),
+    reg(
+        323,
+        "battery_ovp",
+        "Battery overvoltage protection",
+        volts(44.0, 64.0),
+    ),
+    reg(
+        324,
+        "max_charging_voltage",
+        "Max charging voltage",
+        volts(44.0, 60.0),
+    ),
+    reg(
+        325,
+        "floating_voltage",
+        "Floating charging voltage",
+        volts(44.0, 60.0),
+    ),
+    reg(
+        326,
+        "discharge_recovery",
+        "Battery discharge recovery (mains)",
+        volts(40.0, 60.0),
+    ),
+    reg(
+        327,
+        "low_protection_mains",
+        "Battery low protection (mains)",
+        volts(40.0, 60.0),
+    ),
+    reg(
+        329,
+        "low_protection_offgrid",
+        "Battery low protection (off-grid)",
+        volts(40.0, 60.0),
+    ),
+    reg(
+        331,
+        "charging_priority",
+        "Charging priority",
+        Kind::Enum(CHARGE_PRIORITY),
+    ),
+    reg(
+        332,
+        "max_charging_current",
+        "Max charging current",
+        amps(0.0, 100.0),
+    ),
+    reg(
+        333,
+        "max_mains_charging_current",
+        "Max mains charging current",
+        amps(0.0, 100.0),
+    ),
+    reg(
+        334,
+        "eq_voltage",
+        "Equalization charging voltage",
+        volts(44.0, 64.0),
+    ),
+    reg(335, "eq_time", "Equalization time", minutes(0.0, 900.0)),
+    reg(
+        336,
+        "eq_timeout",
+        "Equalization timeout exit",
+        minutes(0.0, 900.0),
+    ),
+    reg(
+        337,
+        "eq_interval",
+        "Equalization interval",
+        Kind::Number {
+            min: 1.0,
+            max: 90.0,
+            step: 1.0,
+            unit: "d",
+            device_class: None,
+            bounds: Bounds::Map,
+        },
+    ),
+    reg(
+        406,
+        "turn_on_mode",
+        "Turn-on mode",
+        Kind::Enum(TURN_ON_MODE),
+    ),
+    Reg {
+        reg: 420,
+        key: "remote_switch",
+        name: "Remote switch",
+        kind: Kind::Enum(REMOTE_SWITCH),
+        power: true,
+    },
+    reg(426, "exit_fault", "Exit fault mode", Kind::Action),
+];
+
+pub fn by_reg(r: u16) -> Option<&'static Reg> {
+    REGISTERS.iter().find(|x| x.reg == r)
+}
+
+pub fn by_key(k: &str) -> Option<&'static Reg> {
+    REGISTERS.iter().find(|x| x.key == k)
+}
+
+/// Registers 108..109 are marked R/W in the map, but they are the warning
+/// flags the inverter itself sets. Writing them has no meaning, so they are
+/// deliberately not in the table and every write to them is refused.
+pub fn is_writable(r: u16) -> bool {
+    by_reg(r).is_some()
+}
+
+/// Which writes the operator has allowed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Policy {
+    pub allow_writes: bool,
+    /// Also allow registers that can cut power (420).
+    pub allow_power_control: bool,
+}
+
+/// Why a write was refused before any frame was built.
+#[derive(Debug, PartialEq)]
+pub enum Refusal {
+    WritesDisabled,
+    PowerControlDisabled,
+    UnknownRegister(u16),
+    Invalid(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::WritesDisabled => write!(f, "writes are disabled (set allow_writes)"),
+            Refusal::PowerControlDisabled => {
+                write!(f, "this register can cut power (set allow_power_control)")
+            }
+            Refusal::UnknownRegister(r) => write!(f, "register {r} is not a writable setting"),
+            Refusal::Invalid(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl Reg {
+    /// The label for a raw value, or the number in engineering units.
+    pub fn display(&self, raw: u16) -> String {
+        match &self.kind {
+            Kind::Enum(opts) => opts
+                .iter()
+                .find(|(v, _)| *v == raw)
+                .map(|(_, n)| (*n).to_string())
+                .unwrap_or_else(|| format!("unknown ({raw})")),
+            Kind::Number { step, .. } => format_number(f64::from(raw) * step, *step),
+            Kind::Action => raw.to_string(),
+        }
+    }
+
+    /// Turn user text into the raw register value, or say why not.
+    ///
+    /// Enums take the label (any case) or the raw number. Numbers take the value
+    /// in engineering units (`56.4` for 56.4 V) and must sit on the step and
+    /// inside the bounds. Actions take `1`.
+    pub fn parse(&self, text: &str) -> Result<u16, String> {
+        let t = text.trim();
+        match &self.kind {
+            Kind::Enum(opts) => {
+                if let Some((v, _)) = opts.iter().find(|(_, n)| n.eq_ignore_ascii_case(t)) {
+                    return Ok(*v);
+                }
+                let raw: u16 = t
+                    .parse()
+                    .map_err(|_| format!("`{t}` is not one of: {}", labels(opts)))?;
+                if opts.iter().any(|(v, _)| *v == raw) {
+                    Ok(raw)
+                } else {
+                    Err(format!("{raw} is not allowed; allowed: {}", labels(opts)))
+                }
+            }
+            Kind::Number {
+                min,
+                max,
+                step,
+                unit,
+                ..
+            } => {
+                let v: f64 = t.parse().map_err(|_| format!("`{t}` is not a number"))?;
+                if !v.is_finite() {
+                    return Err("value is not finite".into());
+                }
+                if v < *min || v > *max {
+                    return Err(format!("{v} {unit} is outside {min} to {max} {unit}"));
+                }
+                let raw = (v / step).round();
+                if (raw * step - v).abs() > step * 1e-6 {
+                    return Err(format!("{v} is not a multiple of {step} {unit}"));
+                }
+                if !(0.0..=f64::from(u16::MAX)).contains(&raw) {
+                    return Err("value does not fit the register".into());
+                }
+                Ok(raw as u16)
+            }
+            Kind::Action => match t {
+                "1" => Ok(1),
+                _ => Err("only 1 is accepted".into()),
+            },
+        }
+    }
+}
+
+fn labels(opts: &[(u16, &str)]) -> String {
+    opts.iter()
+        .map(|(v, n)| format!("{v}={n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_number(v: f64, step: f64) -> String {
+    if step >= 1.0 {
+        format!("{v:.0}")
+    } else if step >= 0.1 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+/// Check policy and value for a write of `text` to register `r`. This is the
+/// only way to get a raw value to send.
+pub fn check_write(policy: Policy, r: u16, text: &str) -> Result<(&'static Reg, u16), Refusal> {
+    if !policy.allow_writes {
+        return Err(Refusal::WritesDisabled);
+    }
+    let reg = by_reg(r).ok_or(Refusal::UnknownRegister(r))?;
+    if reg.power && !policy.allow_power_control {
+        return Err(Refusal::PowerControlDisabled);
+    }
+    let raw = reg.parse(text).map_err(Refusal::Invalid)?;
+    Ok((reg, raw))
+}
+
+/// The result of a write that went out.
+#[derive(Debug, PartialEq)]
+pub enum WriteOutcome {
+    /// Written and the read-back matched.
+    Ok { old: Option<u16>, new: u16 },
+    /// Written but the read-back differs (or could not be read).
+    Mismatch {
+        old: Option<u16>,
+        wrote: u16,
+        read_back: Option<u16>,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum WriteError {
+    Refused(Refusal),
+    /// The frame failed on the line (nothing may have been written).
+    Line(String),
+}
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WriteError::Refused(r) => write!(f, "refused: {r}"),
+            WriteError::Line(m) => write!(f, "write failed: {m}"),
+        }
+    }
+}
+
+/// Validate, read the old value, write, read back and compare. One log line per
+/// write goes to `log` (register, old, new, source, result); no device
+/// identifiers are in it. The client must have `allow_writes` set too.
+pub fn perform_write<T: Transport>(
+    client: &mut Client<T>,
+    policy: Policy,
+    device: &str,
+    r: u16,
+    text: &str,
+    source: &str,
+    log: &mut dyn FnMut(String),
+) -> Result<WriteOutcome, WriteError> {
+    let (reg, raw) = match check_write(policy, r, text) {
+        Ok(x) => x,
+        Err(e) => {
+            log(format!(
+                "write refused device={device} reg={r} value={text:?} source={source}: {e}"
+            ));
+            return Err(WriteError::Refused(e));
+        }
+    };
+    // Action registers (426) are write-only triggers: no old value, no read-back.
+    let readable = !matches!(reg.kind, Kind::Action);
+    let old = if readable {
+        client
+            .read_holding(r, 1)
+            .ok()
+            .and_then(|v| v.first().copied())
+    } else {
+        None
+    };
+    if let Err(e) = client.write_register(r, raw) {
+        log(format!(
+            "write failed device={device} reg={r} old={old:?} new={raw} source={source}: {e}"
+        ));
+        return Err(WriteError::Line(e.to_string()));
+    }
+    if !readable {
+        log(format!(
+            "write ok device={device} reg={r} old=n/a new={raw} source={source} (no read-back for a trigger)"
+        ));
+        return Ok(WriteOutcome::Ok {
+            old: None,
+            new: raw,
+        });
+    }
+    let read_back = client
+        .read_holding(r, 1)
+        .ok()
+        .and_then(|v| v.first().copied());
+    if read_back == Some(raw) {
+        log(format!(
+            "write ok device={device} reg={r} old={old:?} new={raw} source={source}"
+        ));
+        Ok(WriteOutcome::Ok { old, new: raw })
+    } else {
+        log(format!(
+            "write MISMATCH device={device} reg={r} old={old:?} wrote={raw} read_back={read_back:?} source={source}"
+        ));
+        Ok(WriteOutcome::Mismatch {
+            old,
+            wrote: raw,
+            read_back,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modbus::mock::{Mock, reply};
+    use crate::modbus::{ClientOptions, build_write_single};
+    use std::time::Duration;
+
+    const ON: Policy = Policy {
+        allow_writes: true,
+        allow_power_control: false,
+    };
+
+    fn opts() -> ClientOptions {
+        ClientOptions {
+            allow_writes: true,
+            backoff: Duration::from_millis(1),
+            timeout: Duration::from_millis(50),
+            attempts: 1,
+            ..ClientOptions::default()
+        }
+    }
+
+    #[test]
+    fn table_is_sane() {
+        let mut seen = std::collections::HashSet::new();
+        for r in REGISTERS {
+            assert!(seen.insert(r.reg), "duplicate register {}", r.reg);
+            assert!(by_key(r.key).is_some());
+            match &r.kind {
+                Kind::Enum(o) => assert!(!o.is_empty()),
+                Kind::Number { min, max, step, .. } => {
+                    assert!(min <= max && *step > 0.0);
+                    assert!(*max / step <= f64::from(u16::MAX));
+                }
+                Kind::Action => {}
+            }
+        }
+        // 420 is the only register behind allow_power_control.
+        let power: Vec<u16> = REGISTERS
+            .iter()
+            .filter(|r| r.power)
+            .map(|r| r.reg)
+            .collect();
+        assert_eq!(power, vec![420]);
+        // The map's R/W registers are all present, and 108..109 deliberately are not.
+        for r in [
+            300, 301, 302, 303, 305, 306, 307, 308, 309, 310, 313, 320, 321, 323, 324, 325, 326,
+            327, 329, 331, 332, 333, 334, 335, 336, 337, 406, 420, 426,
+        ] {
+            assert!(is_writable(r), "{r}");
+        }
+        assert!(!is_writable(108) && !is_writable(109) && !is_writable(215));
+    }
+
+    #[test]
+    fn map_ranges() {
+        assert_eq!(check_write(ON, 335, "0").unwrap().1, 0);
+        assert_eq!(check_write(ON, 335, "900").unwrap().1, 900);
+        assert!(check_write(ON, 335, "901").is_err());
+        assert!(check_write(ON, 335, "-1").is_err());
+        assert!(check_write(ON, 335, "1.5").is_err());
+        assert_eq!(check_write(ON, 336, "900").unwrap().1, 900);
+        assert!(check_write(ON, 336, "901").is_err());
+        assert_eq!(check_write(ON, 337, "1").unwrap().1, 1);
+        assert_eq!(check_write(ON, 337, "90").unwrap().1, 90);
+        assert!(check_write(ON, 337, "0").is_err());
+        assert!(check_write(ON, 337, "91").is_err());
+    }
+
+    #[test]
+    fn enums_accept_only_listed_values() {
+        assert_eq!(check_write(ON, 301, "2").unwrap().1, 2);
+        assert_eq!(check_write(ON, 301, "pv-battery-utility").unwrap().1, 2);
+        assert!(check_write(ON, 301, "3").is_err());
+        assert!(check_write(ON, 301, "banana").is_err());
+        assert!(check_write(ON, 331, "4").is_err());
+        assert_eq!(check_write(ON, 321, "60 Hz").unwrap().1, 6000);
+        assert_eq!(check_write(ON, 321, "5000").unwrap().1, 5000);
+        assert!(check_write(ON, 321, "5500").is_err());
+        assert!(check_write(ON, 406, "3").is_err());
+    }
+
+    #[test]
+    fn numbers_scale_and_bound() {
+        assert_eq!(check_write(ON, 324, "56.4").unwrap().1, 564);
+        assert_eq!(check_write(ON, 332, "60").unwrap().1, 600);
+        assert!(check_write(ON, 324, "70").is_err());
+        assert!(check_write(ON, 324, "30").is_err());
+        assert!(check_write(ON, 324, "56.45").is_err());
+        assert!(check_write(ON, 324, "NaN").is_err());
+        assert!(check_write(ON, 324, "inf").is_err());
+        assert!(check_write(ON, 332, "1000").is_err());
+        assert_eq!(check_write(ON, 320, "120").unwrap().1, 1200);
+    }
+
+    #[test]
+    fn unknown_and_trigger_registers() {
+        assert_eq!(
+            check_write(ON, 108, "0"),
+            Err(Refusal::UnknownRegister(108))
+        );
+        assert_eq!(
+            check_write(ON, 215, "0"),
+            Err(Refusal::UnknownRegister(215))
+        );
+        assert_eq!(check_write(ON, 426, "1").unwrap().1, 1);
+        assert!(check_write(ON, 426, "0").is_err());
+    }
+
+    #[test]
+    fn policy_gates() {
+        let off = Policy::default();
+        assert_eq!(check_write(off, 335, "10"), Err(Refusal::WritesDisabled));
+        assert_eq!(
+            check_write(ON, 420, "0"),
+            Err(Refusal::PowerControlDisabled)
+        );
+        let pc = Policy {
+            allow_writes: true,
+            allow_power_control: true,
+        };
+        assert_eq!(check_write(pc, 420, "Remote shutdown").unwrap().1, 0);
+        // allow_power_control alone does nothing.
+        let only_pc = Policy {
+            allow_writes: false,
+            allow_power_control: true,
+        };
+        assert_eq!(check_write(only_pc, 420, "0"), Err(Refusal::WritesDisabled));
+    }
+
+    fn echo(reg: u16, v: u16) -> Vec<u8> {
+        build_write_single(1, reg, v, true).unwrap().to_vec()
+    }
+
+    #[test]
+    fn write_with_good_readback() {
+        let mock = Mock::new(vec![
+            reply(1, 3, &[300]),
+            echo(335, 600),
+            reply(1, 3, &[600]),
+        ]);
+        let mut c = Client::new(mock, opts());
+        let mut lines = Vec::new();
+        let out = perform_write(&mut c, ON, "inv", 335, "600", "test", &mut |l| {
+            lines.push(l)
+        });
+        assert_eq!(
+            out,
+            Ok(WriteOutcome::Ok {
+                old: Some(300),
+                new: 600
+            })
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("reg=335")
+                && lines[0].contains("old=Some(300)")
+                && lines[0].contains("new=600")
+        );
+        assert!(lines[0].contains("source=test"));
+        let w = c.into_transport().written;
+        assert_eq!(w.len(), 3);
+        assert_eq!(w[1], echo(335, 600));
+    }
+
+    #[test]
+    fn write_with_readback_mismatch_is_reported() {
+        let mock = Mock::new(vec![
+            reply(1, 3, &[300]),
+            echo(335, 600),
+            reply(1, 3, &[300]),
+        ]);
+        let mut c = Client::new(mock, opts());
+        let mut lines = Vec::new();
+        let out = perform_write(&mut c, ON, "inv", 335, "600", "mqtt", &mut |l| {
+            lines.push(l)
+        });
+        assert_eq!(
+            out,
+            Ok(WriteOutcome::Mismatch {
+                old: Some(300),
+                wrote: 600,
+                read_back: Some(300)
+            })
+        );
+        assert!(lines[0].contains("MISMATCH"));
+    }
+
+    #[test]
+    fn readback_that_cannot_be_read_is_a_mismatch() {
+        let mock = Mock::new(vec![reply(1, 3, &[300]), echo(335, 600)]);
+        let mut c = Client::new(mock, opts());
+        let out = perform_write(&mut c, ON, "inv", 335, "600", "cli", &mut |_| {});
+        assert!(matches!(
+            out,
+            Ok(WriteOutcome::Mismatch {
+                read_back: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn refused_writes_send_nothing() {
+        let mut c = Client::new(Mock::new(vec![]), opts());
+        let mut lines = Vec::new();
+        let out = perform_write(&mut c, ON, "inv", 335, "901", "cli", &mut |l| lines.push(l));
+        assert!(matches!(out, Err(WriteError::Refused(Refusal::Invalid(_)))));
+        let out = perform_write(
+            &mut c,
+            Policy::default(),
+            "inv",
+            335,
+            "5",
+            "cli",
+            &mut |l| lines.push(l),
+        );
+        assert_eq!(out, Err(WriteError::Refused(Refusal::WritesDisabled)));
+        assert_eq!(lines.len(), 2);
+        assert!(c.into_transport().written.is_empty());
+    }
+
+    #[test]
+    fn line_failure_is_an_error_not_a_panic() {
+        let mock = Mock::new(vec![reply(1, 3, &[300])]);
+        let mut c = Client::new(mock, opts());
+        let out = perform_write(&mut c, ON, "inv", 335, "600", "cli", &mut |_| {});
+        assert!(matches!(out, Err(WriteError::Line(_))));
+    }
+
+    #[test]
+    fn trigger_has_no_readback() {
+        let mock = Mock::new(vec![echo(426, 1)]);
+        let mut c = Client::new(mock, opts());
+        let out = perform_write(&mut c, ON, "inv", 426, "1", "cli", &mut |_| {});
+        assert_eq!(out, Ok(WriteOutcome::Ok { old: None, new: 1 }));
+        assert_eq!(c.into_transport().written.len(), 1);
+    }
+
+    #[test]
+    fn display() {
+        assert_eq!(by_reg(321).unwrap().display(6000), "60 Hz");
+        assert_eq!(by_reg(324).unwrap().display(564), "56.4");
+        assert_eq!(by_reg(335).unwrap().display(30), "30");
+        assert_eq!(by_reg(301).unwrap().display(9), "unknown (9)");
+    }
+}
