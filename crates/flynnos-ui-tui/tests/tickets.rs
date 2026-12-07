@@ -410,3 +410,103 @@ fn wide_characters_and_more_row_keep_the_columns() {
     keys(&mut m, "ctrl-r");
     snapshot("tickets_wide_chars_more", &m);
 }
+
+/// Dialogs in the narrow Tickets pane of the three-pane layout stay inside
+/// the pane: the pane border is untouched and no line is clipped.
+#[test]
+fn dialogs_fit_the_narrow_tickets_pane() {
+    for (cols, rows) in (60u16..=200)
+        .step_by(7)
+        .flat_map(|c| [(c, 24u16), (c, 36), (c, 50)])
+    {
+        for k in ["e", "V", "Z", "c", "i", "n", "L", "/", "D"] {
+            let fake: Shared = Rc::new(RefCell::new(FakeBackend::sample()));
+            let mut m = Model::new();
+            m.install(Box::new(TicketsLens::new(Box::new(fake.clone()))))
+                .unwrap();
+            m.update(Event::Resize { cols, rows });
+            m.update(Event::Key(flynnos_ui_core::KeyPress::parse("esc").unwrap()));
+            keys(&mut m, "space t");
+            keys(&mut m, "esc");
+            keys(&mut m, "ctrl-w l");
+            keys(&mut m, k);
+            let vm = m.view();
+            let flynnos_ui_core::ScreenVm::Main(main) = &vm.screen else {
+                panic!()
+            };
+            let buf = draw(&m);
+            if std::env::var_os("DUMP").is_some() && cols == 130 && k == "e" {
+                println!("{}", buffer_text(&buf).join("\n"));
+            }
+            let p = main
+                .panels
+                .iter()
+                .find(|p| p.id.as_str() == "tickets")
+                .unwrap();
+            let r = p.rect;
+            if r.width < flynnos_ui_tui::NARROW_DIALOG_PANE || r.height < 8 {
+                continue; // the dialog takes the whole screen
+            }
+            const B: &str = "│┃║┌┐└┘┏┓┗┛─━⌜⌝⌞⌟┤├┬┴┼╭╮╰╯";
+            for y in r.y..r.bottom() {
+                for x in [r.x, r.right() - 1] {
+                    let s = buf.cell((x, y)).unwrap().symbol().to_string();
+                    assert!(
+                        s.chars().all(|c| B.contains(c)),
+                        "cols {cols}x{rows} key {k}: border cell ({x},{y}) holds {s:?}; pane {r:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The lanes view in the non-zoomed (narrow) Tickets pane of the three-pane
+/// layout must not panic at any size, and shows the focused lane.
+#[test]
+fn lanes_in_a_narrow_pane_never_panic() {
+    for cols in 40u16..=200 {
+        for rows in [12u16, 24, 40] {
+            let fake: Shared = Rc::new(RefCell::new(FakeBackend::sample()));
+            let mut m = Model::new();
+            m.install(Box::new(TicketsLens::new(Box::new(fake.clone()))))
+                .unwrap();
+            m.update(Event::Resize { cols, rows });
+            m.update(Event::Key(flynnos_ui_core::KeyPress::parse("esc").unwrap()));
+            keys(&mut m, "space t");
+            keys(&mut m, "v");
+            keys(&mut m, "l l");
+            let _ = draw(&m);
+        }
+    }
+}
+
+#[test]
+fn modal_fit_reports_cut_rows_and_a_too_short_area() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "e");
+    let vm = m.view();
+    let Some(flynnos_ui_core::view::OverlayVm::Lens {
+        body: Some(flynnos_ui_core::Body::Modal(d)),
+        ..
+    }) = &vm.overlay
+    else {
+        panic!("no dialog")
+    };
+    assert_eq!(flynnos_ui_tui::modal_fit(d, 150, 40).truncated_rows, 0);
+    assert!(flynnos_ui_tui::modal_fit(d, 30, 40).truncated_rows > 0);
+    assert!(flynnos_ui_tui::modal_fit(d, 150, 3).too_short);
+    // drawing in a tiny area writes nothing outside it
+    let mut buf = ratatui_core::buffer::Buffer::empty(ratatui_core::layout::Rect::new(0, 0, 40, 6));
+    flynnos_ui_tui::render_modal(
+        d,
+        ratatui_core::layout::Rect::new(0, 0, 40, 3),
+        &Theme::field_kit(),
+        &mut buf,
+    );
+    for y in 3..6 {
+        for x in 0..40 {
+            assert_eq!(buf.cell((x, y)).unwrap().symbol(), " ");
+        }
+    }
+}

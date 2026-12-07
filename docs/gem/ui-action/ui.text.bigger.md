@@ -7,4 +7,8 @@ spec_hash: 575c6eba08186c2a
 
 # ui.text.bigger
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Makes the text bigger on this screen.
+
+Example: Press `cmd-+` twice for two steps bigger; the size shows at the bottom right of the status bar.
+
+Why: Readable text matters more than fitting more on the screen.

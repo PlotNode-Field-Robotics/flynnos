@@ -32,3 +32,24 @@ pub(crate) fn lenses_over(
         Box::new(crate::claude::ClaudeLens { shared }),
     ]
 }
+
+/// What GEM enumerates: the lenses the app installs once the link is up, so
+/// the full tickets view (list, lanes, edits, dialogs) stands in for the
+/// summary panel, as `Live::take_full_tickets` swaps it at run time. Its
+/// backend is an inert in-memory one: only what the lens registers is read.
+pub(crate) fn lenses_as_installed(
+    shared: std::sync::Arc<crate::state::Shared>,
+) -> Vec<Box<dyn flynnos_ui_core::Lens>> {
+    lenses_over(shared)
+        .into_iter()
+        .map(|l| {
+            if l.id() == "tickets" {
+                Box::new(flynnos_ui_core::tickets::TicketsLens::new(Box::new(
+                    flynnos_ui_core::tickets::FakeBackend::sample(),
+                ))) as Box<dyn flynnos_ui_core::Lens>
+            } else {
+                l
+            }
+        })
+        .collect()
+}

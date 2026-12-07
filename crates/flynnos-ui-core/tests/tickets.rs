@@ -2091,3 +2091,48 @@ fn pop_ups_are_anchored_to_the_tickets_view_and_none_is_left_empty() {
     assert!(m.overlays().is_empty(), "left over: {:?}", m.overlays());
     assert!(m.view().overlay.is_none());
 }
+
+#[test]
+fn an_empty_comment_or_view_name_is_refused_in_the_dialog() {
+    let (mut m, fake) = setup();
+    keys(&mut m, "c enter");
+    let v = modal(&m).expect("the comment box stays open");
+    assert!(v.note.unwrap().text.contains("comment first"));
+    keys(&mut m, "esc Z enter");
+    let v = modal(&m).expect("the save box stays open");
+    assert!(v.note.unwrap().text.contains("name"));
+    assert!(fake.borrow().applied.is_empty());
+}
+
+#[test]
+fn capture_opens_over_tickets_and_m_closes_a_tickets_dialog() {
+    let (mut m, _) = setup();
+    keys(&mut m, "esc space c"); // Claude has focus
+    assert_ne!(m.focus(), PanelId::TICKETS);
+    keys(&mut m, "i");
+    assert_eq!(m.focus(), PanelId::TICKETS);
+    assert_eq!(m.overlays(), ["tickets.capture"]);
+    keys(&mut m, "esc");
+    keys(&mut m, "V m"); // a dialog, then Claude full screen
+    assert!(m.overlays().is_empty(), "m parks the dialog");
+}
+
+#[test]
+fn a_second_dialog_replaces_the_first_and_leaves_nothing_behind() {
+    let (mut m, _) = setup();
+    keys(&mut m, "/");
+    keys(&mut m, "cmd-k");
+    typed(&mut m, "jump to a ticket");
+    keys(&mut m, "enter");
+    keys(&mut m, "esc");
+    assert!(m.overlays().is_empty(), "no empty pop-up is left");
+}
+
+#[test]
+fn h_and_l_in_the_list_step_between_the_list_and_the_ticket() {
+    let (mut m, _) = setup();
+    keys(&mut m, "l");
+    assert!(list(&m).detail_open);
+    keys(&mut m, "h");
+    assert!(!list(&m).detail_open);
+}

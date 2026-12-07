@@ -7,4 +7,8 @@ spec_hash: 9bd962d65728d6b3
 
 # ui.text.smaller
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Makes the text smaller on this screen.
+
+Example: Press `cmd--` to fit more rows.
+
+Why: The other half of bigger text.
