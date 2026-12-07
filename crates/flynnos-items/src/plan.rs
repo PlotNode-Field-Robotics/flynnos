@@ -466,6 +466,19 @@ pub fn is_capture(schema: &dyn Schema, op: &Op) -> bool {
             .all(|k| ks.field(k).is_some_and(|f| f.required))
 }
 
+/// Is `op` a merge-safe create: a quick capture ([`is_capture`]), or a
+/// plain create of an append-only kind ([`Schema::append_only`], such as a
+/// meter reading) with no parent, links or handle? Neither can conflict with
+/// any other writer, so both may go to `apply` without a plan and neither
+/// counts against the create limit.
+pub fn is_merge_safe_create(schema: &dyn Schema, op: &Op) -> bool {
+    if is_capture(schema, op) {
+        return true;
+    }
+    matches!(op, Op::Create { kind, parent, links, handle, .. }
+        if schema.append_only(kind) && parent.is_none() && links.is_empty() && handle.is_none())
+}
+
 // ---------------------------------------------------------------- parsing
 
 struct Parser<'a> {
@@ -1621,13 +1634,13 @@ fn parse_ops_scoped(
             break;
         }
     }
-    // quick captures (the capture kind with only its required fields, no
-    // parent, no links) are cheap and cannot conflict: they count only
-    // against the op limit
+    // quick captures and readings (merge-safe creates: no parent, no links)
+    // are cheap and cannot conflict: they count only against the op limit
     let creates = out
         .iter()
         .filter(|o| {
-            matches!(o.op, Op::Create { .. } | Op::Ask { .. }) && !is_capture(schema, &o.op)
+            matches!(o.op, Op::Create { .. } | Op::Ask { .. })
+                && !is_merge_safe_create(schema, &o.op)
         })
         .count();
     let links: usize = out
@@ -2517,6 +2530,12 @@ impl<'a> Sim<'a> {
             self.schema
                 .create_warnings(&ks, fields, &format!("{path}/fields")),
         );
+        self.warnings.extend(self.schema.view_warnings(
+            self.view,
+            &ks,
+            fields,
+            &format!("{path}/fields"),
+        ));
         let new_tags = tag_list(fields.get("tags"));
         if !new_tags.is_empty() {
             let tw = self

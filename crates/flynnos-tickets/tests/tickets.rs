@@ -34,7 +34,12 @@ struct T {
 
 fn boot() -> T {
     let clock = Arc::new(ManualClock::new(noon()));
-    let plugins = flynnos_tickets::default_plugins(computed::utc_day()).unwrap();
+    let mut b = flynnos_tron::Plugins::builder();
+    b.add(flynnos_tickets::plugin(computed::utc_day())).unwrap();
+    // maintenance tickets are about assets (TK-003)
+    b.add(flynnos_assets::plugin(flynnos_assets::computed::utc()))
+        .unwrap();
+    let plugins = b.build();
     let tron = Tron::boot(
         MemStore::new(),
         plugins,
@@ -101,8 +106,29 @@ impl T {
     }
 
     fn create(&self, who: &Principal, kind: &str, fields: Value) -> String {
-        let c = self.run(who, json!([{"op":"create","kind":kind,"fields":fields}]));
+        let mut op = json!({"op":"create","kind":kind,"fields":fields});
+        if kind == "maintenance" {
+            op["links"] = json!([{"type":"about","to": self.asset()}]);
+        }
+        let c = self.run(who, json!([op]));
         flynnos_items::ids::display(c.created[0].0)
+    }
+
+    /// A test asset for maintenance tickets to be about (made once).
+    fn asset(&self) -> String {
+        let have = self.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .find(|i| i.kind == "asset")
+                .map(|i| flynnos_items::ids::display(i.id))
+        });
+        have.unwrap_or_else(|| {
+            let c = self.run(
+                &agent(),
+                json!([{"op":"create","kind":"asset","fields":{"name":"Test pump"}}]),
+            );
+            flynnos_items::ids::display(c.created[0].0)
+        })
     }
 
     fn item(&self, id: &str) -> ItemState {
@@ -297,27 +323,41 @@ fn waiting_needs_waiting_on() {
 }
 
 #[test]
-fn maintenance_without_an_asset_warns_until_assets_land() {
+fn maintenance_needs_an_asset() {
     let t = boot();
-    let p = t
-        .tron
-        .plan(
-            &agent(),
-            &json!([{"op":"create","kind":"maintenance","fields":{"subject":"oil change"}}]),
-            None,
-        )
-        .unwrap();
-    let w: Vec<String> = p
-        .planned
-        .warnings
-        .iter()
-        .map(|w| format!("{} {}", w.code, w.message))
-        .collect();
-    assert!(
-        w.iter()
-            .any(|x| x.contains("TK-003") || x.contains("asset")),
-        "{w:?}"
+    let a = agent();
+    // TK-003 is enforced: refused, with the fix
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"maintenance","fields":{"subject":"oil change"}}]),
     );
+    assert!(has_rule(&r, "TK-003"), "{:?}", r.problems);
+    assert!(format!("{:?}", r.problems).contains("about"));
+    // a kind change into maintenance needs the link in the same batch
+    let task = t.create(&a, "task", json!({"subject":"pump noise"}));
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":task,"expected_version":t.v(&task),"set":{"kind":"maintenance"}}]),
+    );
+    assert!(has_rule(&r, "TK-003"), "{:?}", r.problems);
+    let asset = t.asset();
+    t.run(
+        &a,
+        json!([
+            {"op":"update","id":task,"expected_version":t.v(&task),"set":{"kind":"maintenance"}},
+            {"op":"link","from":task,"type":"about","to":asset}
+        ]),
+    );
+    // with the link it is fine, and the asset's log lists it
+    let m = t.create(&a, "maintenance", json!({"subject":"oil change"}));
+    assert_eq!(t.item(&m).kind, "maintenance");
+    // a link to something that is not an asset does not count
+    let pl = t.create(&a, "place", json!({"name":"Test shed"}));
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"maintenance","fields":{"subject":"roof"},"links":[{"type":"about","to":pl}]}]),
+    );
+    assert!(has_rule(&r, "TK-003"), "{:?}", r.problems);
 }
 
 #[test]

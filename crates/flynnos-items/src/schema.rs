@@ -58,6 +58,20 @@ pub enum FieldType {
     },
     /// Any other type, flagged: kept out of logs and masked in text mirrors.
     Sensitive(Box<FieldType>),
+    /// A JSON number between `min` and `max`. An integer is written as one
+    /// (`104230`, never `104230.0`); a fraction (`13.2`) only between 1e-5
+    /// and 1e15 in size, so its text is the same in every canonical form.
+    Number {
+        min: f64,
+        max: f64,
+    },
+    /// A list of at most `max_items` values, each checked as `item`.
+    List {
+        item: Box<FieldType>,
+        max_items: usize,
+    },
+    /// A value of any one of these types (the first that fits).
+    OneOf(Vec<FieldType>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -197,6 +211,39 @@ pub trait Schema: Send + Sync {
     fn create_warnings(&self, _kind: &KindSpec, _fields: &FieldMap, _path: &str) -> Vec<Warning> {
         Vec::new()
     }
+    /// Warnings for a created item judged against the live state (a meter
+    /// reading lower than the last one: `meter_went_backwards`). Default
+    /// none.
+    fn view_warnings(
+        &self,
+        _view: &View,
+        _kind: &KindSpec,
+        _fields: &FieldMap,
+        _path: &str,
+    ) -> Vec<Warning> {
+        Vec::new()
+    }
+    /// The fields a compact row of an item of `kind` shows when a read names
+    /// none. Default: [`Schema::summary_fields`].
+    fn summary_fields_of(&self, _kind: &str) -> Vec<String> {
+        self.summary_fields()
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    }
+    /// An item reads that name no filter on the returned field leave out
+    /// (an unconfirmed import is hidden until a query asks for
+    /// `confirm`). Default: nothing is hidden.
+    fn hidden_unless(&self, _it: &ItemState) -> Option<String> {
+        None
+    }
+    /// Whether `kind` is append-only: its items are never changed after they
+    /// are written, so a plain create of one (no parent, links or handle)
+    /// cannot conflict with anything and is merge-safe, like a capture.
+    /// Default false.
+    fn append_only(&self, _kind: &str) -> bool {
+        false
+    }
 
     fn kind(&self, name: &str) -> Option<&KindSpec> {
         self.kinds().iter().find(|k| k.name == name)
@@ -278,6 +325,12 @@ pub trait Schema: Send + Sync {
     /// can be filtered, shown and ordered like stored fields.
     fn computed_fields(&self) -> Vec<String> {
         Vec::new()
+    }
+    /// Whether this schema computes `field` for items of `kind`, so a read
+    /// that needs one computed field (the brief's urgency) asks only the
+    /// kinds that have it. Default: any of [`Schema::computed_fields`].
+    fn computes(&self, _kind: &str, field: &str) -> bool {
+        self.computed_fields().iter().any(|f| f == field)
     }
     /// The computed fields of one item at `now` (ms since 1970 UTC).
     fn computed(&self, _view: &View, _it: &ItemState, _now: i64) -> FieldMap {
@@ -404,6 +457,11 @@ pub fn type_name(t: &FieldType) -> String {
                 .join(",")
         ),
         FieldType::Sensitive(t) => format!("sensitive {}", type_name(t)),
+        FieldType::Number { min, max } => format!("number {min}..{max}"),
+        FieldType::List { item, max_items } => {
+            format!("list<={max_items} of {}", type_name(item))
+        }
+        FieldType::OneOf(v) => v.iter().map(type_name).collect::<Vec<_>>().join(" or "),
     }
 }
 
@@ -794,7 +852,65 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
         }),
         FieldType::Object { fields } => check_object(fields, v, path, name),
         FieldType::Sensitive(inner) => check_type(name, inner, v, path),
+        FieldType::Number { min, max } => one(number_problem(v, *min, *max).map(|m| {
+            Problem::new(path, "invalid_argument", format!("{name} {m}"))
+                .fix("a plain number such as 104230 or 13.2")
+        })),
+        FieldType::List { item, max_items } => {
+            let Some(a) = v.as_array() else {
+                return one(bad(format!("{name} must be a list")));
+            };
+            if a.len() > *max_items {
+                return one(bad(format!("{name} must have at most {max_items} entries")));
+            }
+            a.iter()
+                .enumerate()
+                .flat_map(|(i, x)| check_type(name, item, x, &format!("{path}/{i}")))
+                .collect()
+        }
+        FieldType::OneOf(types) => {
+            if types
+                .iter()
+                .any(|t| check_type(name, t, v, path).is_empty())
+            {
+                Vec::new()
+            } else {
+                one(bad(format!(
+                    "{name} must be {}",
+                    types.iter().map(type_name).collect::<Vec<_>>().join(" or ")
+                )))
+            }
+        }
     }
+}
+
+/// Why `v` is not a number in `min..=max`, if it is not. Integers are kept
+/// as integers; a fraction must lie between 1e-5 and 1e15 in size so that
+/// serde's shortest form and the RFC 8785 (ES6) form print the same text.
+fn number_problem(v: &Value, min: f64, max: f64) -> Option<String> {
+    let Value::Number(n) = v else {
+        return Some("must be a number".into());
+    };
+    let x = if let Some(i) = n.as_i64() {
+        i as f64
+    } else if let Some(u) = n.as_u64() {
+        u as f64
+    } else {
+        let f = n.as_f64()?;
+        if !f.is_finite() {
+            return Some("must be a finite number".into());
+        }
+        if f.fract() == 0.0 {
+            return Some(
+                "is a whole number: write it without a fraction (104230, not 104230.0)".into(),
+            );
+        }
+        if !(1e-5..1e15).contains(&f.abs()) {
+            return Some("must be between 1e-5 and 1e15 in size when it has a fraction".into());
+        }
+        f
+    };
+    (x < min || x > max).then(|| format!("must be between {min} and {max}"))
 }
 
 /// Built-in checks of a whole field map: unknown fields, types, required
@@ -1247,6 +1363,37 @@ mod tests {
             }),
             "ref AS|PL"
         );
+    }
+
+    #[test]
+    fn numbers_lists_and_one_of() {
+        let num = FieldType::Number {
+            min: -90.0,
+            max: 90.0,
+        };
+        assert!(ok(num.clone(), json!(12)));
+        assert!(ok(num.clone(), json!(-31.5)));
+        assert!(!ok(num.clone(), json!(91)));
+        assert!(!ok(num.clone(), json!("12")));
+        // a whole float is refused: integers are written as integers
+        assert!(!ok(num.clone(), json!(12.0)));
+        // fractions outside 1e-5..1e15 would print differently in JCS
+        assert!(!ok(num.clone(), json!(0.000001)));
+        let list = FieldType::List {
+            item: Box::new(FieldType::Slug),
+            max_items: 2,
+        };
+        assert!(ok(list.clone(), json!(["a", "b"])));
+        assert!(!ok(list.clone(), json!(["a", "b", "c"])));
+        assert!(!ok(list.clone(), json!(["A"])));
+        let spec = FieldSpec::new("l", list, false, "");
+        let p = check_value(&spec, &json!(["ok", "NO"]), "/f/l");
+        assert_eq!(p[0].path, "/f/l/1");
+        let any = FieldType::OneOf(vec![num, FieldType::Text { max: 5 }]);
+        assert!(ok(any.clone(), json!(7.5)));
+        assert!(ok(any.clone(), json!("1.4.2")));
+        assert!(!ok(any.clone(), json!(true)));
+        assert_eq!(type_name(&any), "number -90..90 or text<=5");
     }
 
     #[test]

@@ -162,6 +162,37 @@ impl Schema for Registry {
             .map(|p| p.create_warnings(kind, fields, path))
             .unwrap_or_default()
     }
+    fn view_warnings(
+        &self,
+        view: &View,
+        kind: &KindSpec,
+        fields: &FieldMap,
+        path: &str,
+    ) -> Vec<Warning> {
+        self.plugin_of(kind)
+            .map(|p| p.view_warnings(view, kind, fields, path))
+            .unwrap_or_default()
+    }
+    /// The owning plugin's row fields for `kind`; the first plugin's for a
+    /// kind nobody owns.
+    fn summary_fields_of(&self, kind: &str) -> Vec<String> {
+        match self.owner.get(kind) {
+            Some(i) => self.plugins[*i].summary_fields_of(kind),
+            None => self
+                .summary_fields()
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        }
+    }
+    fn hidden_unless(&self, it: &ItemState) -> Option<String> {
+        self.plugins[*self.owner.get(&it.kind)?].hidden_unless(it)
+    }
+    fn append_only(&self, kind: &str) -> bool {
+        self.owner
+            .get(kind)
+            .is_some_and(|i| self.plugins[*i].append_only(kind))
+    }
     /// Every plugin's prefixes, each under its own plugin's name.
     fn namespaces(&self) -> flynnos_links::Namespaces {
         let mut n = flynnos_links::Namespaces::new();
@@ -229,6 +260,11 @@ impl Schema for Registry {
             }
         }
         out
+    }
+    fn computes(&self, kind: &str, field: &str) -> bool {
+        self.owner
+            .get(kind)
+            .is_some_and(|i| self.plugins[*i].computes(kind, field))
     }
     fn computed(&self, view: &View, it: &ItemState, now: i64) -> FieldMap {
         match self.owner.get(&it.kind) {
