@@ -16,3 +16,9 @@ crates/portal/assets/fonts holds IBM Plex Mono (Regular and Bold), Copyright
 2017 IBM Corp., with Reserved Font Name "Plex", under the SIL Open Font License
 1.1 (crates/portal/assets/fonts/OFL.txt). It is embedded unmodified in the
 portal binary.
+
+crates/eg4-reader (and its Home Assistant add-on in addons/eg4-reader) uses the
+EG4 3000EHV-48 register map from HotNoob's PythonProtocolGateway (Apache-2.0,
+protocols/eg4/eg4_3000ehv_v1.holding_registry_map.csv): register numbers, names,
+scales, enumerations and fault and warning bits, reworded in places. The
+license text is crates/eg4-reader/LICENSE-HotNoob-Apache-2.0.
