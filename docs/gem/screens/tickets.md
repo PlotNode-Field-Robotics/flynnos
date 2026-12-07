@@ -863,7 +863,7 @@ Why: A preview tells you who else is touched before anything changes.
 
 ### b - Group by the next column
 
-Groups the list by the next column (kind, status, category, priority, lane, then none).
+Groups the list by the next column (kind, status, category, priority, lane, then none). The rows of one group sit together under a heading line.
 
 Example: Press `b` to group by kind.
 
@@ -943,7 +943,7 @@ Why: Done grows forever; the window keeps the lane readable.
 
 ### Z - Save the filter as a view
 
-Saves the current filter, sort and grouping under a name.
+Saves the current filter, sort and grouping under a name. Views are kept on this Mac in `saved-views.json` beside `flynnos.toml` (the service has no saved-view ops yet, GH #54), so they work with the link up or down; saving a name again replaces that view. They appear under `V`.
 
 Example: Press `Z`, type `my bugs`, press enter. An empty name is refused in the box, without asking the service.
 
