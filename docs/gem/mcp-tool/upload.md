@@ -15,6 +15,6 @@ Examples:
 - Inline, at most 1 MiB: `{"files":[{"base64":"iVBORw0...","filename":"panel.png"}],"idempotency_key":"k-up00002"}`
 - Then: `plan {"ops":[{"op":"attach","id":"FT-12","blob":"blob:sha256:...","filename":"panel.png"}]}` and `apply`.
 
-What you get back: per file `blob`, `size`, `mime`, `filename`, `existed` (the same bytes were uploaded before) and `resource_link` (`flynn://blob/sha256:<hex>`). A client reads the bytes back with MCP `resources/read` on that URI: only blobs this ledger recorded, with the read scope, up to 8 MiB, checked against the hash.
+What you get back: per file `blob`, `size`, `mime`, `filename`, `existed` (the same bytes were uploaded before) and `resource_link` (`flynn://blob/sha256:<hex>`). On a box with the preview service (ARCADE), each upload also asks for a preview in the background; `get` (view work or full) then shows it on the attachment row as `preview` (`pending` until it is made; view full adds the thumbnail). A client reads the bytes back with MCP `resources/read` on that URI: only blobs this ledger recorded, with the read scope, up to 8 MiB, checked against the hash.
 
 Why: the same bytes are stored once however often they are uploaded, and every stored file has its own id, so any single file can be linked from a ticket, an asset or a knowledge article (F-034). Like `comment`, an upload only adds, so it writes at once with an idempotency key instead of plan then apply. Refusals: a path outside the roots is `not_permitted`; over 1 MiB inline or over 512 MiB per file is `payload_too_large`.

@@ -126,6 +126,9 @@ pub struct Core<S: disc::Store> {
     /// The shared viewer's renderer (F-024): set with the blob store,
     /// caching beside it (`previews/`).
     pub viewer: Option<Arc<flynnos_preview::viewer::Viewer>>,
+    /// Where attachment previews come from (the host's preview service and
+    /// cache). `None`: attachment rows carry no `preview`.
+    pub previews: Option<Arc<dyn crate::blobs::PreviewSource>>,
 }
 
 /// Counts one call in flight until dropped.
@@ -201,6 +204,7 @@ where
             devices: None,
             uploads: None,
             viewer: None,
+            previews: None,
         }
     }
 
@@ -222,6 +226,7 @@ where
             devices: self.devices.clone(),
             uploads: self.uploads.clone(),
             viewer: self.viewer.clone(),
+            previews: self.previews.clone(),
         }
     }
 
@@ -236,6 +241,12 @@ where
     pub fn with_system(mut self, system: Arc<recognizer::SystemStatus>, shared: bool) -> Self {
         self.system = system;
         self.system_shared = shared;
+        self
+    }
+
+    /// Show previews on attachment rows and ask for them on upload.
+    pub fn with_previews(mut self, p: Arc<dyn crate::blobs::PreviewSource>) -> Self {
+        self.previews = Some(p);
         self
     }
 
@@ -434,6 +445,21 @@ where
             crate::logs::REGISTRY => Some(self.logs_registry()),
             "@activity" => {
                 let mut f = self.activity_registry(who, max_bytes);
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            // GEM pages, embedded in this binary (read-only, no store)
+            crate::gem_pages::INDEX => {
+                let mut f = crate::gem_pages::index();
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            _ if id.starts_with(crate::gem_pages::PAGE_PREFIX) => {
+                let mut f = crate::gem_pages::page(id)?;
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -689,7 +715,7 @@ where
             })
             .collect();
         o.insert("linked_from".into(), json!(inbound));
-        let att = crate::blobs::attachment_rows(v, it.id);
+        let att = crate::blobs::attachment_rows(v, it.id, self.previews.as_deref(), view == "full");
         if !att.is_empty() || view == "full" {
             o.insert("attachments".into(), json!(att));
         }

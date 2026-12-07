@@ -1,0 +1,36 @@
+ ⌜FLYNNOS⌟  INDEX  • arcade  gridd …                                                                              Flynn
+
+ ┏━ GEM · Guide, Examples, Manual ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+ ┃ [ALL]    ★ FAVOURITES                                                                                5 pages · ★ 0 ┃
+ ┃ search › registr▏                                                                                                  ┃
+ ┃     @system           registry │ui-lens · system                                                                   ┃
+ ┃ ▌   system             ui-lens │The System · ARCADE panel                                                          ┃
+ ┃     get               mcp-tool │                                                                                   ┃
+ ┃                                │system                                                                             ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │The System panel is a health check of the box FlynnOS runs on: CPU, memory, disk   ┃
+ ┃                                │and temperature, the busiest processes, pending updates and the newest backup. Its ┃
+ ┃                                │data is @system.                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │• s focuses it, z gives it the whole screen                                        ┃
+ ┃                                │• every reading is read-only                                                       ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │See also the registry and get.                                                     ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃                                │                                                                                   ┃
+ ┃ type to search · enter keep · esc cancel · ↑↓ move                                                                 ┃
+ ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+
+ NORMAL  main › system · arcade › gem.viewer   ⌘K command   f hints   ⌘T terminal   t tickets            ? keys    14pt

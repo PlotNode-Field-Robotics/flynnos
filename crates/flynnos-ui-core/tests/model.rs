@@ -677,7 +677,7 @@ fn viewer_pages_with_j_k_and_k_is_gem_again_once_it_closes() {
     keys(&mut m, "esc");
     assert!(m.overlays().is_empty());
     keys(&mut m, "K");
-    assert!(toast(&m).starts_with("GEM ui/7/panel.tickets"));
+    assert!(toast(&m).starts_with("GEM ui-lens/tickets"));
 }
 
 #[test]

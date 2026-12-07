@@ -13,6 +13,9 @@ pub enum HintTarget {
     Panel(PanelId),
     /// A link inside a panel (a ticket, a file, a record), filled by lenses.
     Link { panel: PanelId, id: String },
+    /// A link the open overlay's lens draws its own label for (the lens
+    /// knows where the link is in its text); the shell draws nothing.
+    Inline { lens: String, id: String },
 }
 
 /// A labelled target and the cell where the shell draws the label.

@@ -29,14 +29,28 @@
 //! timeout, killed, bad jail) is not cached: it may work next time.
 
 pub mod b64;
+pub mod client;
 pub mod html;
 pub mod jail;
+pub mod job;
+#[cfg(feature = "worker")]
 pub mod pdf;
+#[cfg(feature = "worker")]
+pub mod service;
 pub mod validate;
-pub mod viewer;
+#[cfg(unix)]
+pub mod wire;
+#[cfg(feature = "worker")]
 pub mod worker;
 
-pub use worker::Job;
+/// A media type no blob ever has (sniffing never returns it): the worker
+/// then tries what the jail must stop and reports each attempt. The tests
+/// use it to prove the jail holds, with and without landlock, in the worker
+/// and through the service.
+pub const JAIL_PROBE: &str = "application/x-flynnos-jail-probe";
+pub mod viewer;
+
+pub use job::Job;
 
 use serde_json::{Value, json};
 use std::fs::File;
@@ -161,6 +175,67 @@ impl Outcome {
             Outcome::Done { result, jail } => json!({"result": result, "jail": jail}),
             Outcome::Failed { reason } => json!({"result": {"kind": "failed", "reason": reason}}),
         }
+    }
+
+    /// The small, stable form shown on an attachment row (`get`): what it
+    /// is and its size. `full` adds the thumbnail (base64 PNG, at most 256
+    /// px) and, for archives, the first 20 entry paths. Text is never
+    /// included beyond a 300-character excerpt.
+    pub fn summary(&self, full: bool) -> Value {
+        let r = match self {
+            Outcome::Failed { reason } => {
+                return json!({"state": "failed", "reason": validate::clean(reason, validate::MAX_REASON)});
+            }
+            Outcome::Done { result, .. } => result,
+        };
+        let kind = r["kind"].as_str().unwrap_or("none");
+        let mut o = json!({"state": "ready", "kind": kind});
+        let mut copy = |k: &str| {
+            if !r[k].is_null() {
+                o[k] = r[k].clone();
+            }
+        };
+        match kind {
+            "image" => {
+                for k in ["width", "height", "orig_width", "orig_height"] {
+                    copy(k);
+                }
+            }
+            "pdf" => {
+                for k in ["pages", "width", "height"] {
+                    copy(k);
+                }
+            }
+            "archive" => {
+                for k in ["archive", "total_uncompressed"] {
+                    copy(k);
+                }
+            }
+            _ => copy("reason"),
+        }
+        if kind == "archive" {
+            let e = r["entries"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            o["entries"] = json!(e.len());
+            if full {
+                o["first_paths"] = json!(
+                    e.iter()
+                        .take(20)
+                        .map(|x| x["path"].clone())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        if let Some(t) = r["text"].as_str() {
+            o["text_chars"] = json!(t.chars().count());
+            o["text_excerpt"] = json!(t.chars().take(300).collect::<String>());
+        }
+        if full && r["png"].is_string() {
+            o["png"] = r["png"].clone();
+        }
+        o
     }
 
     /// The PNG thumbnail or page, if the result has one.
@@ -566,7 +641,8 @@ impl Cache {
     }
 
     /// Store a final result. A failure is not stored, nor is `deferred`
-    /// (it means "not possible here yet": a later box may have pdfium).
+    /// (it means "not possible here yet": a later box may have pdfium) or
+    /// `error`.
     pub fn put(
         &self,
         blob: &flynnos_blobs::BlobId,
@@ -586,7 +662,10 @@ impl Cache {
         job: &Job,
         o: &Outcome,
     ) -> std::io::Result<()> {
-        if matches!(o, Outcome::Failed { .. }) || o.kind() == "deferred" {
+        // only final answers: not a failure, not `deferred` (a later box may
+        // have pdfium), not `error` (may be a passing fault, or a page that
+        // is not there)
+        if matches!(o, Outcome::Failed { .. }) || matches!(o.kind(), "deferred" | "error") {
             return Ok(());
         }
         // a page that is not there (or any other viewer error) is answered,

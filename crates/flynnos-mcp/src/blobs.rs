@@ -320,8 +320,29 @@ fn err(argument: String, code: &'static str, message: String) -> ArgError {
     }
 }
 
+/// Where previews come from. The MCP server never decodes a file and does
+/// not link the preview worker: the host (flynnosd) plugs in a source that
+/// reads its cache and asks the preview service (`flynnos_preview::client`)
+/// for missing ones in the background.
+pub trait PreviewSource: Send + Sync {
+    /// The ready preview of blob `hash` (64 hex) as shown on an attachment
+    /// row, if one is cached; `full` adds the thumbnail. Never waits for a
+    /// worker.
+    fn cached(&self, hash: &str, mime: &str, full: bool) -> Option<Value>;
+    /// Ask for a preview to be made in the background (deduplicated by the
+    /// source; returns at once).
+    fn request(&self, hash: &str, mime: &str);
+}
+
 /// The attachment rows of item `id` (live `attachment` links, link order).
-pub fn attachment_rows(v: &View, id: u64) -> Vec<Value> {
+/// With a preview source, each row has `preview`: the cached one, or
+/// `{"state":"pending"}` after asking for it.
+pub fn attachment_rows(
+    v: &View,
+    id: u64,
+    previews: Option<&dyn PreviewSource>,
+    full: bool,
+) -> Vec<Value> {
     v.attachments_of(id)
         .into_iter()
         .filter_map(|r| {
@@ -340,6 +361,12 @@ pub fn attachment_rows(v: &View, id: u64) -> Vec<Value> {
             });
             if let Some(c) = meta.and_then(|m| m.get("caption")) {
                 j["caption"] = c.clone();
+            }
+            if let (Some(p), Some(b)) = (previews, b) {
+                j["preview"] = p.cached(h, &b.mime, full).unwrap_or_else(|| {
+                    p.request(h, &b.mime);
+                    json!({"state": "pending"})
+                });
             }
             Some(j)
         })
@@ -645,6 +672,12 @@ where
         };
         match done {
             Ok(Done::Applied((existed, c))) => {
+                // ingest: previews are made in the background, by the host
+                if let Some(p) = &self.previews {
+                    for r in &recs {
+                        p.request(&r.hash, &r.mime);
+                    }
+                }
                 let blobs = rows(&existed);
                 let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": op,
                     "applied_count": blobs.len(), "changed": ["/blobs"],

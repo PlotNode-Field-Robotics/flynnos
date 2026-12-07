@@ -13,7 +13,7 @@ use crate::text_size::TextSize;
 use crate::theme::Role;
 use crate::view::{
     Body, BootCheck, BootVm, CheckState, MainVm, OverlayVm, PanelVm, ScreenVm, Span, StatusVm,
-    TerminalVm, TopBarVm, ViewModel,
+    TerminalVm, TopBarVm, ViewModel, doc_viewport,
 };
 
 /// The owner's name inside FlynnOS (F-018 #8).
@@ -372,7 +372,16 @@ impl Model {
         // Whatever the event was (a key, a tick that settled a request), no
         // dead lens overlay is left on the stack.
         self.prune_dead_overlays();
+        self.sync_viewports();
         effects
+    }
+
+    /// Tells the lenses how big a full-body overlay's text area is.
+    fn sync_viewports(&mut self) {
+        let (c, r) = doc_viewport(self.cols, self.rows);
+        for l in &mut self.lenses {
+            l.viewport(c, r);
+        }
     }
 
     fn update_event(&mut self, event: Event) -> Vec<Effect> {
@@ -387,6 +396,7 @@ impl Model {
                     if self.hints.is_empty() {
                         self.mode = Mode::Normal;
                     }
+                    self.label_inline();
                 }
                 Vec::new()
             }
@@ -609,29 +619,54 @@ impl Model {
     fn hint_key(&mut self, key: KeyPress) {
         match key.key {
             Key::Esc => {
-                self.mode = Mode::Normal;
-                self.hints.clear();
-                self.hint_typed.clear();
+                self.end_hints();
             }
             Key::Backspace => {
                 self.hint_typed.pop();
+                self.label_inline();
             }
             Key::Char(c) if key.mods.is_empty() => {
                 self.hint_typed.push(c);
                 let typed = self.hint_typed.clone();
                 if let Some(h) = self.hints.iter().find(|h| h.label == typed).cloned() {
-                    self.mode = Mode::Normal;
-                    self.hints.clear();
-                    self.hint_typed.clear();
+                    self.end_hints();
                     self.follow(&h.target);
                 } else if !self.hints.iter().any(|h| h.label.starts_with(&typed)) {
-                    self.mode = Mode::Normal;
-                    self.hints.clear();
-                    self.hint_typed.clear();
+                    self.end_hints();
                     self.say(format!("no hint {typed}"));
+                } else {
+                    self.label_inline();
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Leaves hint mode and takes down any labels a lens drew.
+    fn end_hints(&mut self) {
+        self.mode = Mode::Normal;
+        self.hint_typed.clear();
+        self.hints.clear();
+        self.label_inline();
+    }
+
+    /// Shows the lens that owns the open overlay the labels of its own
+    /// links and what has been typed (or takes them down: no hints).
+    fn label_inline(&mut self) {
+        let Some((owner, overlay)) = self.overlay_owner() else {
+            return;
+        };
+        let labels: Vec<(String, String)> = self
+            .hints
+            .iter()
+            .filter_map(|h| match &h.target {
+                HintTarget::Inline { id, .. } => Some((id.clone(), h.label.clone())),
+                _ => None,
+            })
+            .collect();
+        let typed = self.hint_typed.clone();
+        if let Some(l) = self.lenses.iter_mut().find(|l| l.id() == owner) {
+            l.link_labels(&overlay, &labels, &typed);
         }
     }
 
@@ -641,6 +676,17 @@ impl Model {
             HintTarget::Link { panel, id } => {
                 self.set_focus(*panel);
                 self.say(format!("open {id}"));
+            }
+            HintTarget::Inline { lens, id } => {
+                let overlay = self.overlays.last().cloned().unwrap_or_default();
+                let outcome = self
+                    .lenses
+                    .iter_mut()
+                    .find(|l| l.id() == lens.as_str())
+                    .map(|l| l.follow_link(&overlay, id));
+                if let Some(o) = outcome {
+                    self.apply_lens(&lens.clone(), o);
+                }
             }
         }
     }
@@ -755,6 +801,7 @@ impl Model {
                 self.help_open = false;
                 if !self.hints.is_empty() {
                     self.mode = Mode::Hints;
+                    self.label_inline();
                 }
             }
             "ui.terminal" => {
@@ -802,8 +849,16 @@ impl Model {
             }
             "ui.widgets" => self.say("no widgets are on (none by default)"),
             "ui.gem" => {
-                let page = format!("ui/7/panel.{}", self.focus.as_str());
-                self.say(format!("GEM {page}: the pager arrives with GEM (U-3)"));
+                // the page for what is focused: the lens of that panel
+                let page = format!("ui-lens/{}", self.focus.as_str());
+                let outcome = self
+                    .lenses
+                    .iter_mut()
+                    .find_map(|l| l.show_page(&page).map(|o| (l.id().to_string(), o)));
+                match outcome {
+                    Some((lens, o)) => self.apply_lens(&lens, o),
+                    None => self.say(format!("GEM {page}: no GEM viewer is installed")),
+                }
             }
             "ui.help" => self.help_open = !self.help_open,
             "ui.text.bigger" => self.text_size.bigger(screen),
@@ -871,7 +926,30 @@ impl Model {
         }
     }
 
-    fn compute_hints(&self) -> Vec<Hint> {
+    fn compute_hints(&mut self) -> Vec<Hint> {
+        // An overlay that reads text (the GEM viewer) labels its own links.
+        if let Some((owner, overlay)) = self.overlay_owner()
+            && let Some(l) = self.lenses.iter_mut().find(|l| l.id() == owner)
+            && l.overlay_fullscreen(&overlay)
+        {
+            let ids = l.link_targets(&overlay);
+            if ids.is_empty() {
+                self.say("no links on this screen");
+            }
+            return hints::labels(ids.len())
+                .into_iter()
+                .zip(ids)
+                .map(|(label, id)| Hint {
+                    label,
+                    target: HintTarget::Inline {
+                        lens: owner.clone(),
+                        id,
+                    },
+                    x: 0,
+                    y: 0,
+                })
+                .collect();
+        }
         let targets = self
             .panel_rects()
             .into_iter()
@@ -923,7 +1001,12 @@ impl Model {
             screen,
             overlay: self.overlay_vm(),
             hints: if self.mode == Mode::Hints {
-                self.hints.clone()
+                // labels a lens draws itself are not the shell's to place
+                self.hints
+                    .iter()
+                    .filter(|h| !matches!(h.target, HintTarget::Inline { .. }))
+                    .cloned()
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -1057,13 +1140,22 @@ impl Model {
                 .iter()
                 .find(|l| l.id() == owner)
                 .and_then(|l| l.overlay_body(o));
-            // The pop-up sits over the pane that opened it.
-            let anchor = self
-                .panel_rects()
-                .into_iter()
-                .find(|(p, _)| *p == self.focus)
-                .map(|(_, r)| r)
-                .unwrap_or_else(|| self.body_area());
+            // The pop-up sits over the pane that opened it, or over the whole
+            // body when the lens says it needs the room (a document reader).
+            let fullscreen = self
+                .lenses
+                .iter()
+                .find(|l| l.id() == owner)
+                .is_some_and(|l| l.overlay_fullscreen(o));
+            let anchor = if fullscreen {
+                self.body_area()
+            } else {
+                self.panel_rects()
+                    .into_iter()
+                    .find(|(p, _)| *p == self.focus)
+                    .map(|(_, r)| r)
+                    .unwrap_or_else(|| self.body_area())
+            };
             return Some(OverlayVm::Lens {
                 name: o.clone(),
                 body,

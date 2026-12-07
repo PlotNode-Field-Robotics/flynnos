@@ -18,57 +18,7 @@ pub struct Args {
     pub job: Job,
 }
 
-/// One job of the worker. `Preview` is the attachment preview (WP-8b); the
-/// others are the viewer's (F-024): a page at a width, or the whole text.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum Job {
-    #[default]
-    Preview,
-    /// Page `page` (from 1) scaled to `width` pixels (an image is page 1).
-    Page { page: u32, width: u32 },
-    /// The text: every page of a PDF, or an HTML file as sanitised
-    /// Markdown (`format` is `html`).
-    Text { format: String },
-}
-
-impl Job {
-    /// The worker's arguments for this job.
-    pub fn args(&self) -> Vec<String> {
-        match self {
-            Job::Preview => Vec::new(),
-            Job::Page { page, width } => vec![
-                "--job".into(),
-                "page".into(),
-                "--page".into(),
-                page.to_string(),
-                "--width".into(),
-                width.to_string(),
-            ],
-            Job::Text { format } => {
-                vec![
-                    "--job".into(),
-                    "text".into(),
-                    "--format".into(),
-                    format.clone(),
-                ]
-            }
-        }
-    }
-
-    /// The part of the cache key that names the job.
-    pub fn key(&self) -> String {
-        match self {
-            Job::Preview => "preview".into(),
-            Job::Page { page, width } => format!("page:{page}:w{width}"),
-            Job::Text { format } => format!("text:{format}"),
-        }
-    }
-}
-
-/// The widest page the viewer renders, in pixels.
-pub const MAX_WIDTH: u32 = 2048;
-/// The tallest page the viewer renders, in pixels.
-pub const MAX_HEIGHT: u32 = 4096;
+pub use crate::job::{Job, MAX_HEIGHT, MAX_WIDTH};
 
 impl Args {
     pub fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -216,10 +166,7 @@ pub fn run(blob: File, media: &str, pdf: Option<&crate::pdf::Bound>) -> Value {
     }
 }
 
-/// A media type no blob ever has (sniffing never returns it): the worker
-/// then tries what the jail must stop and reports each attempt. The tests
-/// use it to prove the jail holds, with and without landlock.
-pub const JAIL_PROBE: &str = "application/x-flynnos-jail-probe";
+pub use crate::JAIL_PROBE;
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
@@ -262,7 +209,18 @@ fn probe() -> Value {
     };
     // SAFETY: each call gets valid pointers to locals or null where the
     // kernel allows it; mappings that succeed are unmapped at once.
-    let (mmap_exec, mprotect_exec, ptrace, vm_write, read_fd1, write_fd0, tgkill_other, x32) = unsafe {
+    let (
+        mmap_exec,
+        mprotect_exec,
+        ptrace,
+        vm_write,
+        read_fd1,
+        write_fd0,
+        tgkill_other,
+        x32,
+        mmap_blob_shared,
+        mmap_blob_write,
+    ) = unsafe {
         let len = 4096;
         let m = libc::mmap(
             std::ptr::null_mut(),
@@ -289,6 +247,15 @@ fn probe() -> Value {
         if rw != libc::MAP_FAILED {
             libc::munmap(rw, len);
         }
+        let blob_map = |prot, flags| {
+            let m = libc::mmap(std::ptr::null_mut(), len, prot, flags, 0, 0);
+            if m != libc::MAP_FAILED {
+                libc::munmap(m, len);
+            }
+            m != libc::MAP_FAILED
+        };
+        let mmap_blob_shared = blob_map(libc::PROT_READ, libc::MAP_SHARED);
+        let mmap_blob_write = blob_map(libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE);
         let ptrace = eperm(libc::syscall(
             libc::SYS_ptrace,
             libc::PTRACE_PEEKDATA,
@@ -324,6 +291,8 @@ fn probe() -> Value {
             write_fd0,
             tgkill_other,
             x32,
+            mmap_blob_shared,
+            mmap_blob_write,
         )
     };
     let stdin_fd = std::io::stdin().as_raw_fd();
@@ -334,6 +303,7 @@ fn probe() -> Value {
         "fork": fork, "setsid": setsid, "mmap_exec": mmap_exec, "mprotect_exec": mprotect_exec,
         "ptrace": ptrace, "process_vm_writev": vm_write, "read_fd1": read_fd1,
         "write_fd0": write_fd0, "tgkill_other": tgkill_other, "x32_syscall": x32,
+        "mmap_blob_shared": mmap_blob_shared, "mmap_blob_write": mmap_blob_write,
         "stdin_fd": stdin_fd})
 }
 
