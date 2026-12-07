@@ -1,0 +1,138 @@
+//! Lists `gem-check` reads (docs/gem/README.md). Flynn reviews changes to this
+//! file (.github/CODEOWNERS). A test keeps them in step with the parser.
+
+/// Every `flynnos` command: name, synopsis, help.
+pub const COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "check",
+        "check",
+        "check flynnos.toml for every machine against the real config types",
+    ),
+    (
+        "show",
+        "show [--machine NAME]",
+        "print the files flynnos.toml generates for one machine",
+    ),
+    (
+        "apply",
+        "apply [--dry-run] [--yes] [--try SECS] [--expect HASH] [--why TEXT]",
+        "preview the change, then write the generated files and record a generation",
+    ),
+    (
+        "rollback",
+        "rollback [N] [--yes] [--try SECS] [--why TEXT]",
+        "put generation N (default: the one before) back as a new generation",
+    ),
+    (
+        "gen list",
+        "gen list",
+        "every generation: number, time, kind, who, why",
+    ),
+    (
+        "gen show",
+        "gen show N",
+        "one generation: its details and the files it wrote",
+    ),
+    ("keep", "keep", "keep a --try before its time runs out"),
+    (
+        "revert-due",
+        "revert-due",
+        "go back now if a --try has run out (the watcher and boot scripts call this)",
+    ),
+    (
+        "try-watch",
+        "try-watch",
+        "wait for a --try's deadline and revert it (started by --try itself)",
+    ),
+    (
+        "migrate",
+        "migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]",
+        "read today's flynnosd.toml and PORTAL flynnos.toml into a starting flynnos.toml",
+    ),
+    ("version", "version", "print the version"),
+    ("help", "help", "print the usage"),
+];
+
+/// Every `flynnos` flag with its value and meaning.
+pub const FLAGS: &[(&str, &str)] = &[
+    (
+        "--config",
+        "FILE: the flynnos.toml (default: $FLYNNOS_CONFIG, else ~/.config/flynnos/flynnos.toml)",
+    ),
+    (
+        "--machine",
+        "NAME: which machine to resolve for (default: $FLYNNOS_MACHINE, else mac on macOS and arcade on Linux)",
+    ),
+    (
+        "--state-dir",
+        "DIR: where generations are kept (default: $FLYNNOS_STATE_DIR, else the user's state dir)",
+    ),
+    (
+        "--flynnosd-target",
+        "FILE: where the generated flynnosd.toml goes (default: the config dir's flynnosd.toml)",
+    ),
+    (
+        "--portal-target",
+        "FILE: where the generated portal.toml goes (default: beside flynnos.toml)",
+    ),
+    (
+        "--dry-run",
+        ": apply or rollback, show the preview and change nothing",
+    ),
+    (
+        "--yes",
+        ": apply or rollback, do not ask; also says yes to NEEDS-YES lines",
+    ),
+    (
+        "--try",
+        "SECS: apply or rollback, go back by itself unless `flynnos keep` comes within SECS seconds",
+    ),
+    (
+        "--expect",
+        "HASH: apply only if the plan hash is exactly this (the one a preview printed)",
+    ),
+    ("--why", "TEXT: the reason, recorded with the generation"),
+    ("--flynnosd", "FILE: migrate, the flynnosd.toml to read"),
+    ("--portal", "FILE: migrate, the PORTAL flynnos.toml to read"),
+    (
+        "--out",
+        "FILE: migrate, where to write the new flynnos.toml (default: print it)",
+    ),
+    ("--force", ": migrate, overwrite an existing --out file"),
+];
+
+/// Every key `flynnos.toml` adds or documents as a section (`machine.NAME`
+/// stands for any machine). The keys inside `[service]`, `[[device]]`,
+/// `[connectors.arcade]` and `[portal.terminal]` are the ones documented for
+/// flynnosd.toml and PORTAL.
+pub const KEYS: &[(&str, &str)] = &[
+    ("schema", "integer, required: 1"),
+    (
+        "home.time_zone",
+        "IANA zone name, default America/Phoenix; the home time zone for everything",
+    ),
+    (
+        "service",
+        "table: flynnosd.toml's keys (data_dir, log, health, store, remote, ssh) except time_zone and device",
+    ),
+    (
+        "device",
+        "list of [[device]] tables: the devices the hub serves, as in flynnosd.toml",
+    ),
+    (
+        "connectors",
+        "table: [connectors.arcade], how PORTAL reaches ARCADE",
+    ),
+    (
+        "portal",
+        "table: [portal.terminal], the pop-up terminal's host",
+    ),
+    (
+        "machine.NAME",
+        "table: overrides for one machine; tables merge, scalars and lists replace",
+    ),
+    (
+        "machine.NAME.runs",
+        "list of flynnosd and portal: which files this machine generates, default both",
+    ),
+];

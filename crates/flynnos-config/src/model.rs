@@ -1,0 +1,444 @@
+//! `flynnos.toml`: parse, check, per-machine merge, and the generated files.
+//!
+//! ```toml
+//! schema = 1
+//!
+//! [home]
+//! time_zone = "America/Phoenix"
+//!
+//! [service]                 # flynnosd.toml, minus time_zone and [[device]]
+//! data_dir = "/var/lib/flynnos"
+//! [service.log]
+//! level = "info"
+//!
+//! [[device]]                # flynnosd.toml's [[device]]
+//! id = "ha"
+//! plugin = "home-assistant"
+//!
+//! [connectors.arcade]       # PORTAL (portal-live)
+//! host = "flynnos@arcade"
+//!
+//! [portal.terminal]
+//! host = "arcade"
+//!
+//! [machine.arcade]          # overrides for one machine
+//! runs = ["flynnosd"]
+//! [machine.arcade.service.log]
+//! level = "debug"
+//! ```
+//!
+//! Merge rule, one for every key: base, then `[machine.NAME]`. Tables merge
+//! deeply; a scalar or a list in the machine section replaces the base value
+//! (so `[[machine.NAME.device]]` replaces the whole device list). No
+//! conditionals, no templates, no computed values.
+
+use std::fmt;
+
+pub use toml::Table;
+use toml::Value;
+
+/// The only schema version so far.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// The files a machine can generate, in the order they are written.
+pub const COMPONENTS: &[&str] = &["flynnosd", "portal"];
+
+const TOP_KEYS: &[&str] = &[
+    "schema",
+    "home",
+    "service",
+    "device",
+    "connectors",
+    "portal",
+    "machine",
+];
+const OVERLAY_KEYS: &[&str] = &["runs", "home", "service", "device", "connectors", "portal"];
+const SERVICE_KEYS: &[&str] = &["data_dir", "log", "health", "store", "remote", "ssh"];
+
+/// Why a file was refused: where, and what is wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub at: String,
+    pub message: String,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.at, self.message)
+    }
+}
+
+impl std::error::Error for Problem {}
+
+pub(crate) fn problem(at: impl Into<String>, message: impl Into<String>) -> Problem {
+    Problem {
+        at: at.into(),
+        message: message.into(),
+    }
+}
+
+/// A machine name: lower-case letters, digits and `-`, starting with a letter.
+pub fn valid_machine(s: &str) -> bool {
+    let mut c = s.chars();
+    s.len() <= 32
+        && c.next().is_some_and(|x| x.is_ascii_lowercase())
+        && c.all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || x == '-')
+}
+
+/// One generated file for one machine.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Component {
+    /// `flynnosd` or `portal`.
+    pub name: &'static str,
+    /// The content as a table: what plans compare.
+    pub table: Table,
+    /// The text written to disk: a header, then the table.
+    pub text: String,
+}
+
+/// `flynnos.toml` resolved for one machine.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resolved {
+    pub machine: String,
+    pub components: Vec<Component>,
+}
+
+/// A parsed `flynnos.toml` that passed the structure checks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    root: Table,
+}
+
+fn table_of<'a>(v: &'a Value, at: &str) -> Result<&'a Table, Problem> {
+    v.as_table().ok_or_else(|| problem(at, "must be a table"))
+}
+
+fn only_keys(t: &Table, allowed: &[&str], at: &str) -> Result<(), Problem> {
+    match t.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(k) => Err(problem(
+            format!("{at}{}{k}", if at.is_empty() { "" } else { "." }),
+            format!("unknown key (known here: {})", allowed.join(", ")),
+        )),
+        None => Ok(()),
+    }
+}
+
+impl Config {
+    /// Parse and check the structure: TOML syntax, `schema`, known sections,
+    /// machine names, and no secret-looking strings. The generated files are
+    /// checked against the real types in [`Config::resolve`] and
+    /// [`Config::check`].
+    pub fn parse(text: &str) -> Result<Config, Problem> {
+        let root: Table = text.parse().map_err(|e: toml::de::Error| {
+            problem("flynnos.toml", format!("not valid TOML: {e}"))
+        })?;
+        match root.get("schema") {
+            Some(Value::Integer(SCHEMA_VERSION)) => {}
+            Some(_) => {
+                return Err(problem(
+                    "schema",
+                    format!("must be {SCHEMA_VERSION} (the only version this build knows)"),
+                ));
+            }
+            None => {
+                return Err(problem(
+                    "schema",
+                    format!("is required: start the file with `schema = {SCHEMA_VERSION}`"),
+                ));
+            }
+        }
+        only_keys(&root, TOP_KEYS, "")?;
+        check_section_shapes(&root, "")?;
+        if let Some(m) = root.get("machine") {
+            for (name, v) in table_of(m, "machine")? {
+                let at = format!("machine.{name}");
+                if !valid_machine(name) {
+                    return Err(problem(
+                        at,
+                        "a machine name is lower-case letters, digits and `-`, starting with a letter",
+                    ));
+                }
+                let t = table_of(v, &at)?;
+                only_keys(t, OVERLAY_KEYS, &at)?;
+                check_section_shapes(t, &at)?;
+                if let Some(r) = t.get("runs") {
+                    check_runs(r, &format!("{at}.runs"))?;
+                }
+            }
+        }
+        scan_secrets(&Value::Table(root.clone()), "")?;
+        Ok(Config { root })
+    }
+
+    /// The machines named in `[machine.*]`.
+    pub fn machines(&self) -> Vec<String> {
+        match self.root.get("machine") {
+            Some(Value::Table(m)) => m.keys().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Resolve for `machine` and check every generated file against the real
+    /// type that reads it. A name that no `[machine.*]` section declares
+    /// is refused when the file declares any (a typo must not quietly give
+    /// the base); with none declared, every machine gets the base.
+    pub fn resolve(&self, machine: &str) -> Result<Resolved, Problem> {
+        let declared = self.machines();
+        if !valid_machine(machine) {
+            return Err(problem(
+                "machine",
+                format!("`{machine}` is not a machine name"),
+            ));
+        }
+        if !declared.is_empty() && !declared.iter().any(|m| m == machine) {
+            return Err(problem(
+                "machine",
+                format!(
+                    "`{machine}` has no [machine.{machine}] section (known: {})",
+                    declared.join(", ")
+                ),
+            ));
+        }
+        let mut merged = self.root.clone();
+        merged.remove("machine");
+        merged.remove("schema");
+        let mut runs: Vec<String> = COMPONENTS.iter().map(|s| (*s).to_string()).collect();
+        if let Some(Value::Table(m)) = self.root.get("machine")
+            && let Some(Value::Table(overlay)) = m.get(machine)
+        {
+            let mut overlay = overlay.clone();
+            if let Some(Value::Array(r)) = overlay.remove("runs") {
+                runs = r
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+            }
+            merge(&mut merged, &overlay);
+        }
+        let mut components = Vec::new();
+        for name in COMPONENTS {
+            if runs.iter().any(|r| r == name) {
+                components.push(render(name, &merged, machine)?);
+            }
+        }
+        Ok(Resolved {
+            machine: machine.to_string(),
+            components,
+        })
+    }
+
+    /// Check the whole file: the base alone (when no machine is declared) and
+    /// every declared machine.
+    pub fn check(&self) -> Result<(), Problem> {
+        let machines = self.machines();
+        if machines.is_empty() {
+            self.resolve("base")?;
+        }
+        for m in machines {
+            self.resolve(&m)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_runs(v: &Value, at: &str) -> Result<(), Problem> {
+    let Value::Array(a) = v else {
+        return Err(problem(
+            at,
+            "must be a list like [\"flynnosd\", \"portal\"]",
+        ));
+    };
+    for x in a {
+        match x.as_str() {
+            Some(s) if COMPONENTS.contains(&s) => {}
+            _ => {
+                return Err(problem(
+                    at,
+                    format!("every entry must be one of: {}", COMPONENTS.join(", ")),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The shape of each known section (table or list of tables), base and overlay.
+fn check_section_shapes(t: &Table, at: &str) -> Result<(), Problem> {
+    let p = |k: &str| {
+        if at.is_empty() {
+            k.to_string()
+        } else {
+            format!("{at}.{k}")
+        }
+    };
+    if let Some(h) = t.get("home") {
+        let ht = table_of(h, &p("home"))?;
+        only_keys(ht, &["time_zone"], &p("home"))?;
+        if let Some(z) = ht.get("time_zone")
+            && !z.is_str()
+        {
+            return Err(problem(p("home.time_zone"), "must be a string"));
+        }
+    }
+    if let Some(s) = t.get("service") {
+        only_keys(table_of(s, &p("service"))?, SERVICE_KEYS, &p("service")).map_err(|mut e| {
+            if e.at.ends_with(".time_zone") {
+                e.message = "the time zone lives in [home]".into();
+            } else if e.at.ends_with(".device") {
+                e.message = "devices are [[device]], not part of [service]".into();
+            }
+            e
+        })?;
+    }
+    match t.get("device") {
+        None => {}
+        Some(Value::Array(a)) if a.iter().all(Value::is_table) => {}
+        Some(_) => return Err(problem(p("device"), "must be [[device]] tables")),
+    }
+    for k in ["connectors", "portal"] {
+        if let Some(v) = t.get(k) {
+            table_of(v, &p(k))?;
+        }
+    }
+    Ok(())
+}
+
+/// Deep merge: tables merge, anything else in `over` replaces.
+pub fn merge(base: &mut Table, over: &Table) {
+    for (k, v) in over {
+        match (base.get_mut(k), v) {
+            (Some(Value::Table(b)), Value::Table(o)) => merge(b, o),
+            _ => {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+const SECRET_WORDS: &[&str] = &[
+    "token",
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "private_key",
+    "api_key",
+    "apikey",
+];
+const SECRET_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "github_pat_",
+    "sk-",
+    "xoxb-",
+    "xoxp-",
+    "akia",
+    "eyj",
+    "-----begin",
+];
+
+/// F-017 #6: secrets by name only. A value under a key that sounds like a
+/// secret, a string shaped like a known token, and a long run of letters and
+/// digits are all refused. A credential is named with `credential = "name"`.
+fn scan_secrets(v: &Value, at: &str) -> Result<(), Problem> {
+    match v {
+        Value::Table(t) => {
+            for (k, x) in t {
+                let p = if at.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{at}.{k}")
+                };
+                if x.is_str() {
+                    let lk = k.to_ascii_lowercase();
+                    if k != "credential" && SECRET_WORDS.iter().any(|w| lk.contains(w)) {
+                        return Err(problem(
+                            p,
+                            "looks like a secret value; name the secret (credential = \"name\") and keep the value in the secret store",
+                        ));
+                    }
+                }
+                scan_secrets(x, &p)?;
+            }
+            Ok(())
+        }
+        Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                scan_secrets(x, &format!("{at}[{i}]"))?;
+            }
+            Ok(())
+        }
+        Value::String(s) => {
+            let l = s.to_ascii_lowercase();
+            let long_run = s.len() >= 32
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '='))
+                && s.chars().any(|c| c.is_ascii_digit())
+                && s.chars().any(|c| c.is_ascii_alphabetic());
+            if SECRET_PREFIXES.iter().any(|p| l.starts_with(p)) || long_run {
+                return Err(problem(
+                    at,
+                    "looks like a secret value; secrets are named here, never written (the value stays in the Keychain or the ARCADE secret store)",
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+const HINT: &str = "(key names are flynnosd.toml's; in flynnos.toml they sit under [service], the time zone under [home], devices as [[device]])";
+
+fn render(name: &'static str, merged: &Table, machine: &str) -> Result<Component, Problem> {
+    let mut t = Table::new();
+    match name {
+        "flynnosd" => {
+            if let Some(Value::Table(h)) = merged.get("home")
+                && let Some(z) = h.get("time_zone")
+            {
+                t.insert("time_zone".into(), z.clone());
+            }
+            if let Some(Value::Table(s)) = merged.get("service") {
+                for (k, v) in s {
+                    t.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(d) = merged.get("device") {
+                t.insert("device".into(), d.clone());
+            }
+        }
+        _ => {
+            for k in ["connectors", "portal"] {
+                if let Some(v) = merged.get(k) {
+                    t.insert(k.into(), v.clone());
+                }
+            }
+        }
+    }
+    let body = toml::to_string(&t)
+        .map_err(|e| problem(format!("{name}.toml"), format!("cannot be written: {e}")))?;
+    let text = format!(
+        "# Generated by `flynnos apply` from flynnos.toml for the machine `{machine}`.\n# Do not edit this file: edit flynnos.toml and apply again.\n\n{body}"
+    );
+    // The real type that reads the file has the last word.
+    match name {
+        "flynnosd" => {
+            flynnosd::config::Config::parse(&text).map_err(|e| {
+                problem(
+                    format!("flynnosd.toml for machine `{machine}`"),
+                    format!("{e} {HINT}"),
+                )
+            })?;
+        }
+        _ => {
+            portal_live::config::parse(&text, None)
+                .map_err(|e| problem(format!("portal.toml for machine `{machine}`"), e))?;
+        }
+    }
+    Ok(Component {
+        name,
+        table: t,
+        text,
+    })
+}
