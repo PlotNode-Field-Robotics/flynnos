@@ -1116,7 +1116,12 @@ impl State {
         let cur = t.show_field(def.name);
         let editor = match (def.name, def.ty) {
             ("status", _) => {
-                let info = kind_info(&t.row.kind).expect("kind");
+                let Some(info) = kind_info(&t.row.kind) else {
+                    return msg(format!(
+                        "“{}” is a kind the tickets view cannot change here",
+                        t.row.kind
+                    ));
+                };
                 let items: Vec<String> = info
                     .statuses
                     .iter()
@@ -1643,7 +1648,12 @@ impl State {
         if t.row.group.finished() {
             return msg(format!("{} is already closed", t.row.id));
         }
-        let info = kind_info(&t.row.kind).expect("kind");
+        let Some(info) = kind_info(&t.row.kind) else {
+            return msg(format!(
+                "“{}” is a kind the tickets view cannot change here",
+                t.row.kind
+            ));
+        };
         let mut options = Vec::new();
         let mut note = None;
         for r in RESOLUTIONS {
