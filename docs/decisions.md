@@ -439,3 +439,11 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (14:45–15:23
 5. Import Solar Assistant's 21-month archive (CDX-2) into HA long-term statistics.
 6. Batteries: a round-robin reader (connect, read, disconnect) instead of one held connection per pack; the EcoFlow over BLE (no developer keys).
 7. Later: a LAN traffic monitor; a local weather station and forecast tie-in; the pump-house Victron and gate systems.
+
+## F-051 (2026-12-07): batteries stopgap, EcoFlow model, eero as an HA app, rustls, caravan load
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (15:33–16:23).
+1. Batteries: batmon-ha (third-party) is the stopgap round-robin reader for the 6 packs on the Yellow (15:33 "YEp"). The own reader comes later on an ESP32 Bluetooth-to-network bridge that Flynn builds once S.A.W. is on the bench (Sea FT-111). RS485 to the packs is dropped for now.
+2. The EcoFlow is the **original DELTA Pro** (3.6 kWh) with one extra battery, not a Delta Pro 3 (16:05). This corrects the model named in F-049.2. Whether to write an own Rust BLE reader is still open.
+3. The eero reader runs as a Home Assistant app on the Yellow (16:23 "Yes that makes more sense to me"). Its MQTT topics stay usable by ARCADE's network monitor later.
+4. Rule 4 wording: Flynn's R4 is "Rust first; other languages only when needed, and record why". The stricter "no C" text in CLAUDE.md was agents' own wording. Rustls (with `ring`) is allowed for HTTPS; shelling out to curl is dropped (16:23 "Yes please!"). Dependencies stay vetted, with a reason, passing `cargo deny`; still no openssl.
+5. The EG4 output currently feeds the **Caravan** (30A RV plug); dashboards show it there. It moves to the house later; Shelly meters may split it later.
