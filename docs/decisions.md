@@ -395,3 +395,11 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 1. A step whose ticket is closed as won't-fix or duplicate (any non-done close) drops out of the progress math: it counts toward neither done nor total.
 2. A deferred stage still blocks the stages that need it: "waiting on an earlier stage" stays while the `needs` link exists. To let a later stage go ahead, remove its `needs` on the deferred stage, or split the deferred stage so the later stage needs only the finished part.
 3. The PORTAL owner unlock (Touch ID, F-032.2, GH #70, Sea FT-74) is **parked** (Flynn, 07:39: skip the fingerprint work for now; the focus is getting the OS working). The design draft stays in PR #251, unmerged. Until it exists, owner powers (incl. Codex pinning) run as `sudo flynnosd owner ...` on ARCADE.
+
+## F-045 (2026-12-07): the real HA Yellow replaces Solar Assistant; Home Assistant plugin first
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-07 11:38–11:45).
+1. The freshly installed Home Assistant Yellow replaces Solar Assistant. Its first job is reading Flynn's two EG4 3000EHV 48 V charge controllers (today wired to the Solar Assistant Pi 5). No Solar Assistant plugin is built; the Pi 5 gets a new role later.
+2. The Home Assistant plugin is built now, ahead of other device plugins (changes the devices.md order, which had Solar Assistant first). Main door: Home Assistant's own MCP server, reached through FlynnOS with the token kept only on ARCADE; Home Assistant's admin API (same token) for setup work MCP does not cover.
+3. Claude also gets direct SSH to the Yellow for OS and hardware maintenance.
+4. First setup is done by Claude in Flynn's Chrome after Flynn creates the owner account.
+5. Before building, Claude writes down clearly what a FlynnOS plugin / connector is (Flynn: "we should think clearly about this").
