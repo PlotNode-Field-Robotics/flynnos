@@ -19,6 +19,7 @@
 mod glyphs;
 mod gpu;
 mod keys;
+#[cfg(feature = "sweep")]
 mod sweep;
 
 use std::sync::Arc;
@@ -739,7 +740,13 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--sweep") {
+        #[cfg(feature = "sweep")]
         std::process::exit(sweep::run(&args));
+        #[cfg(not(feature = "sweep"))]
+        {
+            eprintln!("portal: --sweep is a CI test tool, not part of this build");
+            std::process::exit(2);
+        }
     }
     if args.iter().any(|a| a == "--screenshot" || a == "--tour") {
         if let Err(e) = screenshot(&args) {

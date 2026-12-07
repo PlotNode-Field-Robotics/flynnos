@@ -118,7 +118,11 @@ jobs:
           # underflow in a renderer is a crash the sweep sees, as in a debug build
           CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
         run: |
-          cargo build --release --locked -p portal -p flynnos-mcp
+          # only this job builds the sweep (feature `sweep`); the product binary has none
+          cargo clippy --locked -p portal --features sweep --all-targets -- -D warnings
+          cargo test --locked -p portal --features sweep
+          cargo build --release --locked -p portal --features sweep
+          cargo build --release --locked -p flynnos-mcp
           cargo build --release --locked -p portal-live --example tour_seed
       - name: Seed a temporary ledger
         run: |

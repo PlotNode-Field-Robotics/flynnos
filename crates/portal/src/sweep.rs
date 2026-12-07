@@ -2151,6 +2151,50 @@ fn try_gpu() -> Option<Gpu> {
     })
 }
 
+/// Refuses a connector whose `--data` ledger is not under a temp dir.
+fn ensure_temp_ledger(args: &[String]) -> Result<(), String> {
+    let data = args
+        .iter()
+        .position(|a| a == "--data")
+        .and_then(|i| args.get(i + 1))
+        .ok_or("the connector has no --data PATH: the sweep only runs on a temporary ledger")?;
+    let mut roots = vec![std::env::temp_dir()];
+    if let Ok(r) = std::env::var("RUNNER_TEMP")
+        && !r.is_empty()
+    {
+        roots.push(PathBuf::from(r));
+    }
+    if ledger_under(Path::new(data), &roots) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the ledger {data} is not under the temp dir or $RUNNER_TEMP: the sweep writes to it, so it refuses"
+        ))
+    }
+}
+
+/// True when `data` (a file that may not exist yet) is inside one of `roots`,
+/// after resolving links and `..`.
+fn ledger_under(data: &Path, roots: &[PathBuf]) -> bool {
+    let resolve = |p: &Path| -> Option<PathBuf> {
+        // the file's folder must exist; the file itself may not
+        let dir = p.parent()?;
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        Some(dir.canonicalize().ok()?.join(p.file_name()?))
+    };
+    let Some(d) = resolve(data) else {
+        return false;
+    };
+    roots
+        .iter()
+        .filter_map(|r| r.canonicalize().ok())
+        .any(|r| d.starts_with(&r) && d != r)
+}
+
 /// Runs the sweep. The exit code: 0 clean, 1 crashes or UI-caused server
 /// errors, 2 could not run.
 pub fn run(args: &[String]) -> i32 {
@@ -2169,7 +2213,17 @@ fn run_inner(args: &[String]) -> Result<i32, String> {
     std::fs::create_dir_all(&opts.out).map_err(|e| format!("{}: {e}", opts.out.display()))?;
     tap::enable();
 
+    // The sweep presses Enter on commit, comment, close and save: it may only
+    // ever talk to a throwaway ledger. No --config means no sweep (the default
+    // would be the user's real config), and the connector's --data file must
+    // sit under the OS temp dir or $RUNNER_TEMP.
+    if !args.iter().any(|a| a == "--config") {
+        return Err("--sweep needs an explicit --config pointing at a temporary ledger".into());
+    }
     let cfg = crate::load_live_config(args);
+    if let Some(c) = &cfg.arcade {
+        ensure_temp_ledger(&c.spawn.args)?;
+    }
     let Some(arcade) = cfg.arcade.clone() else {
         return Err(
             "no [connectors.arcade] in the config: the sweep needs a real flynnos-mcp".into(),
@@ -2310,6 +2364,20 @@ mod tests {
             gem_key_tokens(page),
             vec!["j".to_string(), "ctrl-w h".to_string()]
         );
+    }
+
+    #[test]
+    fn only_a_temp_ledger_is_allowed() {
+        let tmp = std::env::temp_dir();
+        let roots = vec![tmp.clone()];
+        assert!(ledger_under(&tmp.join("x.seg"), &roots));
+        assert!(!ledger_under(Path::new("/etc/hosts"), &roots));
+        assert!(!ledger_under(&tmp.join("..").join("x.seg"), &roots));
+        assert!(
+            !ledger_under(Path::new("disc.seg"), &roots)
+                || std::env::current_dir().is_ok_and(|c| c.starts_with(&tmp))
+        );
+        assert!(ensure_temp_ledger(&["--agent".into(), "portal".into()]).is_err());
     }
 
     #[test]

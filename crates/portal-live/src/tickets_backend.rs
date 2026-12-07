@@ -84,7 +84,9 @@ fn outcome_unknown(why: &str) -> BackendError {
 /// A tap on the tickets link's tool calls, for the key sweep
 /// (`portal --sweep`): when switched on it counts every call and keeps each
 /// refusal (tool, code, message) until drained. Off by default, so the app
-/// never collects anything.
+/// never collects anything, and without the `sweep` feature it is not even
+/// compiled in.
+#[cfg(feature = "sweep")]
 pub mod tap {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -124,6 +126,16 @@ pub mod tap {
         }
         CALLS.fetch_add(1, Ordering::AcqRel);
         if let Some(e) = err {
+            fault(tool, e);
+        }
+    }
+
+    /// A refusal inside a call that already counted (a per-query error).
+    pub(super) fn fault(tool: &str, e: &BackendError) {
+        if !ON.load(Ordering::Acquire) {
+            return;
+        }
+        {
             FAULTS
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -134,6 +146,14 @@ pub mod tap {
                 });
         }
     }
+}
+
+#[cfg(not(feature = "sweep"))]
+mod tap {
+    use flynnos_ui_core::tickets::BackendError;
+
+    pub(super) fn note(_tool: &str, _err: Option<&BackendError>) {}
+    pub(super) fn fault(_tool: &str, _e: &BackendError) {}
 }
 
 pub struct McpTickets {
@@ -239,7 +259,7 @@ impl McpTickets {
         }
         if r.get("error").is_some() {
             let e = refusal(&json!({"error": r["error"]}));
-            tap::note("find", Some(&e));
+            tap::fault("find", &e);
             return Err(e);
         }
         Ok(r)
@@ -1171,11 +1191,13 @@ impl TicketsBackend for McpTickets {
 
 /// Fresh full tickets views over one shared link: the key sweep starts every
 /// probe from a new view (a new model) without a new child process each time.
+#[cfg(feature = "sweep")]
 pub struct TicketsFactory {
     backend: std::rc::Rc<std::cell::RefCell<McpTickets>>,
     read_only: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "sweep")]
 impl TicketsFactory {
     pub fn new(spec: CommandSpec) -> TicketsFactory {
         let backend = McpTickets::new(spec);
