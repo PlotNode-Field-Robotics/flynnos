@@ -216,16 +216,35 @@ function notices(h, cfg) {
   return out.sort((a, c) => rank[a.lvl] - rank[c.lvl]);
 }
 
-/* ---------- history: Home Assistant websocket, cached ---------- */
+/* ---------- history: Home Assistant websocket, cached and incremental ----------
+ * One cache entry per entity set. The first call fetches the whole window;
+ * later calls fetch only what changed since the last fetch and append it, so a
+ * 24 h chart costs the recorder (SQLite on the Yellow's eMMC) a few rows per
+ * refresh instead of the whole day. Calls within 60 s share one result. */
 const HC = new Map();
+const histWS = (h, ids, a, b, first) => Promise.resolve(h.callWS({ type: 'history/history_during_period', start_time: new Date(a).toISOString(), end_time: new Date(b).toISOString(),
+  entity_ids: ids, include_start_time_state: first, significant_changes_only: false, minimal_response: true, no_attributes: true }));
 function history(h, ids, startMs, endMs) {
-  const key = ids.join(',') + '|' + Math.floor(startMs / 300000);
-  const hit = HC.get(key);
-  if (hit && Date.now() - hit.t < 60000) return hit.p;
-  const p = Promise.resolve(h.callWS({ type: 'history/history_during_period', start_time: new Date(startMs).toISOString(), end_time: new Date(endMs).toISOString(),
-    entity_ids: ids, include_start_time_state: true, significant_changes_only: false, minimal_response: true, no_attributes: true }))
-    .then((r) => r || {}).catch(() => ({}));
-  HC.set(key, { t: Date.now(), p });
+  const key = ids.join(',');
+  const e = HC.get(key);
+  if (e && e.p && Date.now() - e.t < 60000 && e.from <= startMs) return e.p;
+  const fresh = !e || !e.data || e.from > startMs || endMs - e.to > 6 * 3600e3;
+  const a = fresh ? startMs : e.to;
+  const p = histWS(h, ids, a, endMs, fresh).then((r) => {
+    r = r || {}; const data = fresh ? {} : e.data;
+    for (const id of ids) {
+      const add = (r[id] || []).filter((x) => x && (x.lu != null || x.last_updated));
+      let arr = (data[id] || []).concat(add);
+      /* keep the last point at or before the window start (it is the start state) */
+      const t = (x) => (x.lu != null ? x.lu * 1000 : Date.parse(x.last_updated));
+      let k = 0; while (k + 1 < arr.length && t(arr[k + 1]) <= startMs) k++;
+      if (k) arr = arr.slice(k);
+      data[id] = arr;
+    }
+    HC.set(key, { from: startMs, to: endMs, data, t: Date.now(), p });
+    return data;
+  }).catch(() => { if (HC.get(key) && HC.get(key).p === p) HC.delete(key); return e && e.data ? e.data : {}; });
+  HC.set(key, { ...(e || {}), t: Date.now(), p, from: e && e.data ? e.from : startMs });
   return p;
 }
 const pts = (arr) => (arr || []).map((e) => ({ t: (e.lu != null ? e.lu * 1000 : e.last_updated ? Date.parse(e.last_updated) : null), v: e.s != null ? e.s : e.state })).filter((e) => e.t != null);
@@ -325,20 +344,31 @@ class FO extends HTMLElement {
     this._cfg = { ...(this.constructor.defaults || {}), ...c }; this._sig = null; this._ready = true;
     if (this._hass) this._paint();
   }
+  /* Repaint only when a watched entity's state changes, at most once per
+   * PAINT_MS (trailing edge, so the last value always shows), and never while
+   * the card is detached (HA detaches cards of views that are not shown). */
   set hass(h) {
     this._hass = h; if (!this._ready) return;
-    const s = this.ids(h, this._cfg).map((i) => { const e = h.states[i]; return e ? e.state : '-'; }).join('|') + this._x;
-    if (s !== this._sig) { this._sig = s; this._paint(); }
+    const s = this.ids(h, this._cfg).map((i) => { const e = h.states[i]; return e ? e.state : '-'; }).join('|') + (this.sigx ? this.sigx(h, this._cfg) : '') + this._x;
+    if (s !== this._sig) { this._sig = s; this._schedule(); }
   }
   get hass() { return this._hass; }
   ids() { return []; }
   getCardSize() { return 4; }
   getGridOptions() { return { columns: 'full' }; }
-  connectedCallback() { if (this.onConnect) this.onConnect(); }
-  disconnectedCallback() { clearInterval(this._timer); if (this.onDisconnect) this.onDisconnect(); }
+  connectedCallback() { if (this.onConnect) this.onConnect(); if (this._dirty && this._hass) this._paint(); }
+  disconnectedCallback() { clearInterval(this._timer); clearTimeout(this._pt); this._pt = null; if (this.onDisconnect) this.onDisconnect(); }
   repaint(x) { this._x = x; this._sig = null; if (this._hass) this._paint(); }
+  _schedule() {
+    if (!this.isConnected) { this._dirty = true; return; }
+    if (this._pt) return;
+    const wait = (this._last || 0) + PAINT_MS - Date.now();
+    if (wait <= 0) this._paint(); else this._pt = setTimeout(() => { this._pt = null; this._paint(); }, wait);
+  }
   _paint() {
     if (!this._hass) return;
+    if (!this.isConnected) { this._dirty = true; return; }
+    this._dirty = false; this._last = Date.now(); if (this._pt) { clearTimeout(this._pt); this._pt = null; }
     try {
       this.shadowRoot.innerHTML = `<style>${CSS}${this.constructor.css || ''}</style>${this.render(this._hass, this._cfg)}`;
       if (this.afterPaint) this.afterPaint(this._hass, this._cfg);
@@ -356,6 +386,7 @@ class FO extends HTMLElement {
     return `<section class="panel ${o.cls || ''}">${head}${inner}</section>`;
   }
 }
+const PAINT_MS = 2000;
 const define = (name, cls) => { if (!customElements.get(name)) customElements.define(name, cls); };
 const REG = [];
 const reg = (name, cls, desc) => { define(name, cls); REG.push({ type: name.replace('flynnos-', ''), name, description: desc }); };
@@ -849,7 +880,7 @@ class HeaderCard extends FO {
     return `<div class="row"><div><h1>${g}${name ? ', ' + esc(name) : ''}. <span class="${head[0]}">${head[1]}</span></h1><p>${esc(bits.join(' · '))}</p></div>
 <div class="chips">${mode ? `<span class="chip">${esc(String(mode).toUpperCase())}</span>` : ''}${wan ? `<span class="chip ${wan.state === 'on' ? 'info' : 'bad'}">${wan.state === 'on' ? 'ONLINE' : 'WAN DOWN'}</span>` : ''}${warn + bad ? `<span class="chip warn">${warn + bad} NOTICE${warn + bad > 1 ? 'S' : ''}</span>` : ''}</div></div>`;
   }
-  getGridOptions() { return { columns: 'full', rows: 2 }; }
+  getGridOptions() { return { columns: 'full' }; }
 }
 reg('flynnos-header', HeaderCard, 'Greeting and one-line state of the house');
 
@@ -889,12 +920,12 @@ class WeatherCard extends FO {
   static css = `.big{display:flex;align-items:center;gap:18px}.big .ico{width:56px;height:56px;color:var(--amber);filter:drop-shadow(0 0 8px rgba(255,194,71,.6))}.big .num{font-size:60px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}.grid>div{border:1px solid var(--line-2);padding:10px 12px;background:rgba(57,230,240,.03)}.grid .num{font-size:22px;margin-top:6px;display:block}
 .fc{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:14px;border:1px solid var(--line-2)}.fc>div{text-align:center;padding:10px 4px;border-right:1px solid var(--line-2)}.fc>div:last-child{border-right:0}.fc .ico{width:20px;height:20px;margin:6px auto;color:var(--amber);display:block}.fc .num{font-size:18px}.fc small{display:block;font:500 10px var(--mono);color:var(--mute);margin-top:4px}`;
-  onConnect() { this._sub = null; }
+  onConnect() { this._dirty = true; /* repaint on re-attach, which re-subscribes to the forecast */ }
   onDisconnect() { if (this._unsub) { try { this._unsub(); } catch (e) { /* closed */ } this._unsub = null; this._subd = false; } }
   afterPaint(h, c) {
     if (this._subd || !h.connection || !h.connection.subscribeMessage || !S(h, c.entity)) return; this._subd = true;
     Promise.resolve(h.connection.subscribeMessage((ev) => { this._fc = (ev && ev.forecast) || []; this.repaint('fc' + this._fc.length + (this._fc[0] ? this._fc[0].datetime : '')); }, { type: 'weather/subscribe_forecast', forecast_type: 'daily', entity_id: c.entity }))
-      .then((u) => { this._unsub = u; }).catch(() => { this._subd = false; });
+      .then((u) => { if (this.isConnected) this._unsub = u; else { try { u(); } catch (e) { /* closed */ } this._subd = false; } }).catch(() => { this._subd = false; });
   }
   render(h, c) {
     const w = S(h, c.entity); if (gone(w)) return this.frame(`<div class="empty">weather entity unavailable<br>${esc(c.entity)}</div>`);
@@ -912,6 +943,8 @@ reg('flynnos-weather', WeatherCard, 'Weather entity with 5-day forecast (daily f
 /* ================= flynnos-cameras / favorites ================= */
 class CamerasCard extends FO {
   static defaults = { code: 'SE·04', title: 'Security', limit: 6 };
+  /* the camera proxy token in entity_picture rotates every few minutes: repaint then, which also refreshes the stills */
+  sigx(h, c) { return Object.keys(h.states).filter((k) => k.startsWith('camera.')).slice(0, c.limit).map((k) => (h.states[k].attributes || {}).entity_picture || '').join('|'); }
   ids(h, c) { return Object.keys(h.states).filter((k) => k.startsWith('camera.') || (k.startsWith('event.') && /(motion|ding)/.test(k))).concat(c.gate_entity ? [c.gate_entity] : []); }
   static css = `.top3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:14px}.top3>div{border:1px solid var(--line-2);padding:12px 14px;background:rgba(57,230,240,.03)}.top3 .num{font-size:26px;margin:8px 0 4px;display:block}.top3 .ghost{border-style:dashed;opacity:.7}
 .cams{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.cam{position:relative;aspect-ratio:16/10;border:1px solid var(--line);background:linear-gradient(180deg,#0a1217,#060a0d);overflow:hidden}.cam img{width:100%;height:100%;object-fit:cover;display:block;opacity:.9}
@@ -952,11 +985,18 @@ reg('flynnos-favorites', FavoritesCard, 'Tap tiles for lights and switches');
 class BuildingsCard extends FO {
   static defaults = { from_areas: true, buildings: [] };
   ids(h, c) { return c.buildings.flatMap((b) => [b.temperature, b.humidity, b.power, b.status].concat(b.power_sum || []).filter(Boolean)).concat(this._tempIds || []); }
+  areasFromHass(h) {
+    if (this._am && this._am.a === h.areas && this._am.e === h.entities && this._am.d === h.devices) return this._am.v;
+    const map = {}; const dv = h.devices || {};
+    for (const e of Object.values(h.entities)) { const a = e.area_id || (e.device_id && dv[e.device_id] ? dv[e.device_id].area_id : null); if (a) (map[a] = map[a] || []).push(e.entity_id); }
+    const v = Object.values(h.areas).map((a) => ({ name: a.name, ents: map[a.area_id] || [] }));
+    this._am = { a: h.areas, e: h.entities, d: h.devices, v }; return v;
+  }
   static css = `.strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}.b{position:relative;border:1px solid var(--line);padding:14px 16px;background:linear-gradient(180deg,rgba(13,19,25,.94),rgba(9,13,17,.94));min-height:118px}
 .b.ghost{border-style:dashed;border-color:var(--faint);background:rgba(10,15,20,.5)}.b .hd{display:flex;align-items:center;gap:10px;font:600 14px var(--display);letter-spacing:.14em;text-transform:uppercase}.b .hd .ico{color:var(--cyan);width:20px;height:20px}.b.ghost .hd,.b.ghost .hd .ico{color:var(--mute)}
 .b .vals{display:flex;justify-content:space-between;align-items:baseline;margin-top:16px}.b .num{font-size:30px}.b .sub{margin-top:12px;display:block;text-transform:uppercase;letter-spacing:.12em}`;
   render(h, c) {
-    const areas = c.from_areas ? this.need('areas', async () => { try { const [ar, er, dr] = await Promise.all([h.callWS({ type: 'config/area_registry/list' }), h.callWS({ type: 'config/entity_registry/list' }), h.callWS({ type: 'config/device_registry/list' })]); const dev = {}; dr.forEach((d) => { dev[d.id] = d.area_id; }); const map = {}; er.forEach((e) => { const a = e.area_id || dev[e.device_id]; if (a) (map[a] = map[a] || []).push(e.entity_id); }); return ar.map((a) => ({ name: a.name, ents: map[a.area_id] || [] })); } catch (e) { return []; } }, 600000) : [];
+    const areas = !c.from_areas ? [] : h.areas && h.entities ? this.areasFromHass(h) : this.need('areas', async () => { try { const [ar, er, dr] = await Promise.all([h.callWS({ type: 'config/area_registry/list' }), h.callWS({ type: 'config/entity_registry/list' }), h.callWS({ type: 'config/device_registry/list' })]); const dev = {}; dr.forEach((d) => { dev[d.id] = d.area_id; }); const map = {}; er.forEach((e) => { const a = e.area_id || dev[e.device_id]; if (a) (map[a] = map[a] || []).push(e.entity_id); }); return ar.map((a) => ({ name: a.name, ents: map[a.area_id] || [] })); } catch (e) { return []; } }, 600000);
     const tiles = [];
     for (const a of areas || []) {
       const te = a.ents.find((e) => /^sensor\./.test(e) && S(h, e) && S(h, e).attributes.device_class === 'temperature' && !gone(S(h, e)));
@@ -1075,6 +1115,7 @@ class StatCard extends FO {
   ids(h, c) { return (c.stats || [c]).flatMap((t) => [t.entity, t.sub_entity].filter(Boolean)).concat((c.stats || [c]).some((t) => t.source) ? Object.keys(h.states).filter((k) => k.startsWith('device_tracker.') || /topology$/.test(k) || k === 'binary_sensor.eero_wan_status') : []); }
   static css = `.sg{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px}.st{padding:16px 18px;position:relative;border:1px solid var(--line);background:linear-gradient(180deg,rgba(13,19,25,.94),rgba(9,13,17,.94))}.st::before,.st::after{content:"";position:absolute;width:10px;height:10px;border:1px solid var(--cyan)}.st::before{top:-1px;left:-1px;border-right:0;border-bottom:0}.st::after{bottom:-1px;right:-1px;border-left:0;border-top:0}
 .st.amber{border-color:rgba(255,194,71,.22)}.st.amber::before,.st.amber::after{border-color:var(--amber)}.st.ghost{border-style:dashed;border-color:var(--faint)}.st.ghost::before,.st.ghost::after{display:none}.st .num{font-size:34px;margin:12px 0 8px;display:block}.st .num small{font:500 12px var(--mono);color:var(--dim);margin-left:4px}.st .sub{text-transform:uppercase;letter-spacing:.12em}`;
+  sigx(h, c) { return (c.stats || [c]).some((t) => t.source) ? netSig(h, c) : ''; }
   render(h, c) { return c.stats ? `<div class="sg">${c.stats.map((t) => this.tile(h, { ...StatCard.defaults, ...t })).join('')}</div>` : this.tile(h, c); }
   tile(h, c) {
     let val = null; let unit = c.unit || ''; let sub = c.sub || ''; let wait = false;
@@ -1126,6 +1167,8 @@ function netModel(h, c) {
   const clients = (Array.isArray(a.clients) ? a.clients : []).map((cl) => { const e = eb[cl.id] || {}; return { id: cl.id, name: str(cl.name, cl.id), type: cl.type, hub: cl.node, sig: num(e.signal_dbm), band: e.band, tr: (num(e.down_mbps) || 0) + (num(e.up_mbps) || 0), conn: cl.connection, ip: cl.ip, maker: cl.maker, bars: num(e.bars) }; });
   return { live: true, nodes, clients, edges: a.edges || [], updated: a.updated };
 }
+/* the topology sensor's state is only a count: watch last_updated so signal and traffic changes repaint too */
+const netSig = (h, c) => { const te = (c && c.topology_entity) || Object.keys(h.states).find((k) => k.startsWith('sensor.') && /topology$/.test(k)); const s = te && h.states[te]; return s ? '|' + s.last_updated : ''; };
 const sigCol = (s) => (s == null ? COL.bone : s >= -60 ? COL.cyan : s >= -70 ? COL.amber : COL.ember);
 const rng = (seed) => () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; };
 function simulate(W, H, net, hubPos, devs, opt) {
@@ -1163,6 +1206,7 @@ class NetworkMap extends FO {
 .maplegend{display:flex;flex-wrap:wrap;gap:8px 22px;padding-top:12px;margin-top:6px;border-top:1px solid var(--line-2);font:500 10px var(--mono);letter-spacing:.14em;color:var(--mute);text-transform:uppercase}.maplegend span{display:inline-flex;align-items:center;gap:8px}.maplegend i{display:inline-block;width:18px;height:2px;background:currentColor;box-shadow:0 0 6px currentColor}
 .wait{margin:0 0 10px;padding:9px 12px;border:1px dashed rgba(255,194,71,.4);color:var(--amber);font:500 10.5px var(--mono);letter-spacing:.14em;text-transform:uppercase;background:rgba(255,194,71,.04)}
 @media (prefers-reduced-motion:reduce){.pulse{display:none}}`;
+  sigx(h, c) { return netSig(h, c); }
   layers() { return this._layers || { wifi: true, ble: true }; }
   afterPaint() { this.shadowRoot.querySelectorAll('.tg').forEach((b) => b.addEventListener('click', () => { const l = { ...this.layers() }; l[b.dataset.l] = !l[b.dataset.l]; this._layers = l; this.repaint(JSON.stringify(l)); })); }
   model(h, c) {
@@ -1238,6 +1282,7 @@ reg('flynnos-network-map', NetworkMap, 'Network map from the eero reader topolog
 /* ================= flynnos-device-table ================= */
 class DeviceTable extends FO {
   static defaults = { code: 'NET·02', title: 'Device inventory' };
+  sigx(h, c) { return netSig(h, c); }
   ids(h, c) { return Object.keys(h.states).filter((k) => /topology$/.test(k) || k.startsWith('device_tracker.')); }
   static css = `.tw{overflow-x:auto}table{width:100%;border-collapse:collapse;font:12.5px/1.3 var(--mono)}th{font:500 9.5px var(--mono);letter-spacing:.18em;text-transform:uppercase;color:var(--mute);text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
 td{padding:8px 10px;border-bottom:1px solid rgba(30,44,54,.6);color:var(--soft);white-space:nowrap}td.nm{color:var(--bone);font-family:var(--sans);font-weight:500;display:flex;align-items:center;gap:10px}td.nm .ico{color:var(--dim);width:16px;height:16px}
