@@ -229,6 +229,9 @@ fn the_worker_refuses_to_run_without_a_sandbox() {
 #[test]
 fn an_answer_from_an_unjailed_worker_is_refused() {
     let d = TempDir::new();
+    if !exec_ok(&d) {
+        return;
+    }
     let w = fake(
         script(
             &d,
@@ -261,6 +264,9 @@ fn an_answer_from_an_unjailed_worker_is_refused() {
 #[test]
 fn a_worker_that_leaves_a_child_behind_does_not_hang_the_caller() {
     let d = TempDir::new();
+    if !exec_ok(&d) {
+        return;
+    }
     let w = fake(
         script(&d, "(sleep 30) & echo done"),
         Limits {
@@ -285,6 +291,26 @@ fn walk_files(p: &std::path::Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Can a script in the temp dir run? Not where /tmp is mounted noexec (the
+/// virtual-arcade twins): the fake-worker tests then skip, saying so.
+fn exec_ok(d: &TempDir) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let p = d.path().join("exec-check.sh");
+    std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..100 {
+        match std::process::Command::new(&p).status() {
+            Ok(s) => return s.success(),
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                eprintln!("skipped: scripts cannot run in the temp dir here ({e})");
+                return false;
+            }
+        }
+    }
+    false
 }
 
 fn script(d: &TempDir, body: &str) -> PathBuf {
@@ -315,6 +341,9 @@ fn run_fake(w: &Worker, d: &TempDir) -> Outcome {
 #[test]
 fn a_hung_worker_is_killed_at_the_timeout() {
     let d = TempDir::new();
+    if !exec_ok(&d) {
+        return;
+    }
     let w = fake(
         script(&d, "sleep 30"),
         Limits {
@@ -334,6 +363,9 @@ fn a_hung_worker_is_killed_at_the_timeout() {
 #[test]
 fn garbage_crashes_and_floods_are_failures_not_results() {
     let d = TempDir::new();
+    if !exec_ok(&d) {
+        return;
+    }
     for (body, word) in [
         ("echo not json", "not valid"),
         ("echo boom >&2; exit 7", "exited with 7"),
@@ -437,6 +469,9 @@ fn final_results_are_cached_failures_are_not() {
 #[test]
 fn the_concurrency_gate_runs_one_at_a_time() {
     let d = TempDir::new();
+    if !exec_ok(&d) {
+        return;
+    }
     // each fake job sleeps 0.3 s then answers garbage; two in parallel on a
     // gate of one take at least 0.6 s
     let w = fake(
