@@ -50,3 +50,5 @@ seccompiler = { version = "0.5", default-features = false, optional = true }
 [dev-dependencies]
 # The shared archive fixture builders (flynnos-blobs/tests/common) gzip with it.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# statvfs (is /tmp noexec?) in the fake-worker tests.
+libc = "0.2"

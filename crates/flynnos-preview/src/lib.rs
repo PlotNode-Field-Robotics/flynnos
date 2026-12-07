@@ -514,7 +514,8 @@ impl Cache {
     }
 
     /// Store a final result. A failure is not stored, nor is `deferred`
-    /// (it means "not possible here yet": a later box may have pdfium).
+    /// (it means "not possible here yet": a later box may have pdfium) or
+    /// `error`.
     pub fn put(
         &self,
         blob: &flynnos_blobs::BlobId,
@@ -522,7 +523,9 @@ impl Cache {
         pdfium: Option<&str>,
         o: &Outcome,
     ) -> std::io::Result<()> {
-        if matches!(o, Outcome::Failed { .. }) || o.kind() == "deferred" {
+        // only final answers: not a failure, not `deferred` (a later box may
+        // have pdfium), not `error` (may be a passing fault)
+        if matches!(o, Outcome::Failed { .. }) || matches!(o.kind(), "deferred" | "error") {
             return Ok(());
         }
         let p = self.path(&Self::key(blob, media, pdfium));

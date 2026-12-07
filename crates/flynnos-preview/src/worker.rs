@@ -126,7 +126,18 @@ fn probe() -> Value {
     };
     // SAFETY: each call gets valid pointers to locals or null where the
     // kernel allows it; mappings that succeed are unmapped at once.
-    let (mmap_exec, mprotect_exec, ptrace, vm_write, read_fd1, write_fd0, tgkill_other, x32) = unsafe {
+    let (
+        mmap_exec,
+        mprotect_exec,
+        ptrace,
+        vm_write,
+        read_fd1,
+        write_fd0,
+        tgkill_other,
+        x32,
+        mmap_blob_shared,
+        mmap_blob_write,
+    ) = unsafe {
         let len = 4096;
         let m = libc::mmap(
             std::ptr::null_mut(),
@@ -153,6 +164,15 @@ fn probe() -> Value {
         if rw != libc::MAP_FAILED {
             libc::munmap(rw, len);
         }
+        let blob_map = |prot, flags| {
+            let m = libc::mmap(std::ptr::null_mut(), len, prot, flags, 0, 0);
+            if m != libc::MAP_FAILED {
+                libc::munmap(m, len);
+            }
+            m != libc::MAP_FAILED
+        };
+        let mmap_blob_shared = blob_map(libc::PROT_READ, libc::MAP_SHARED);
+        let mmap_blob_write = blob_map(libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE);
         let ptrace = eperm(libc::syscall(
             libc::SYS_ptrace,
             libc::PTRACE_PEEKDATA,
@@ -188,6 +208,8 @@ fn probe() -> Value {
             write_fd0,
             tgkill_other,
             x32,
+            mmap_blob_shared,
+            mmap_blob_write,
         )
     };
     let stdin_fd = std::io::stdin().as_raw_fd();
@@ -198,6 +220,7 @@ fn probe() -> Value {
         "fork": fork, "setsid": setsid, "mmap_exec": mmap_exec, "mprotect_exec": mprotect_exec,
         "ptrace": ptrace, "process_vm_writev": vm_write, "read_fd1": read_fd1,
         "write_fd0": write_fd0, "tgkill_other": tgkill_other, "x32_syscall": x32,
+        "mmap_blob_shared": mmap_blob_shared, "mmap_blob_write": mmap_blob_write,
         "stdin_fd": stdin_fd})
 }
 

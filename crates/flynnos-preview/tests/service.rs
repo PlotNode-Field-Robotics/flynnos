@@ -145,6 +145,8 @@ fn the_jail_holds_inside_the_service() {
         "write_fd0",
         "tgkill_other",
         "x32_syscall",
+        "mmap_blob_shared",
+        "mmap_blob_write",
     ] {
         assert_eq!(r[k], false, "{k}: {r}");
     }
@@ -216,4 +218,64 @@ fn the_client_checks_the_service_answer() {
         assert_eq!(o.kind(), "failed", "{o:?}");
     }
     t.join().unwrap();
+}
+
+/// Send a raw request with these descriptors; the answer's result.
+fn raw(sock: &Path, line: &str, fds: &[std::os::fd::RawFd]) -> serde_json::Value {
+    let c = UnixStream::connect(sock).unwrap();
+    flynnos_preview::wire::send(&c, format!("{line}\n").as_bytes(), fds).unwrap();
+    c.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut b = String::new();
+    (&c).read_to_string(&mut b).unwrap();
+    serde_json::from_str::<serde_json::Value>(b.trim()).unwrap()["result"].clone()
+}
+
+#[test]
+fn descriptors_must_be_one_read_only_regular_file() {
+    use std::os::fd::AsRawFd;
+    let s = start();
+    let d = TempDir::new();
+    let req = r#"{"v":1,"op":"preview","media":"image/png"}"#;
+    let p = d.path().join("pic");
+    std::fs::write(&p, data("pic.png")).unwrap();
+    // the right one works
+    let ro = std::fs::File::open(&p).unwrap();
+    assert_eq!(raw(&s.socket, req, &[ro.as_raw_fd()])["kind"], "image");
+    // open for writing too: refused
+    let rw = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&p)
+        .unwrap();
+    let r = raw(&s.socket, req, &[rw.as_raw_fd()]);
+    assert_eq!(r["kind"], "failed");
+    assert!(r["reason"].as_str().unwrap().contains("read-only"), "{r}");
+    // an O_PATH descriptor: refused
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let op = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0o10000000) // O_PATH
+            .open(&p)
+            .unwrap();
+        assert_eq!(raw(&s.socket, req, &[op.as_raw_fd()])["kind"], "failed");
+    }
+    // two descriptors: refused
+    let r = raw(&s.socket, req, &[ro.as_raw_fd(), ro.as_raw_fd()]);
+    assert!(
+        r["reason"].as_str().unwrap().contains("one descriptor"),
+        "{r}"
+    );
+    // more than the service reads at once (truncated control data): refused
+    let many: Vec<_> = (0..8).map(|_| ro.as_raw_fd()).collect();
+    assert_eq!(raw(&s.socket, req, &many)["kind"], "failed");
+    // not a regular file
+    let dir = std::fs::File::open(d.path()).unwrap();
+    let r = raw(&s.socket, req, &[dir.as_raw_fd()]);
+    assert!(
+        r["reason"].as_str().unwrap().contains("regular file"),
+        "{r}"
+    );
+    // the service is still fine
+    assert_eq!(raw(&s.socket, req, &[ro.as_raw_fd()])["kind"], "image");
 }

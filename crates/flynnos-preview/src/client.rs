@@ -77,8 +77,12 @@ impl PreviewClient {
         s.set_write_timeout(Some(self.timeout)).ok();
         let mut line = req.to_string().into_bytes();
         line.push(b'\n');
-        wire::send(&s, &line, fd.map(|f| f.as_raw_fd()))
-            .map_err(|e| format!("send to the preview service: {e}"))?;
+        wire::send(
+            &s,
+            &line,
+            &fd.map(|f| f.as_raw_fd()).into_iter().collect::<Vec<_>>(),
+        )
+        .map_err(|e| format!("send to the preview service: {e}"))?;
         let _ = s.shutdown(std::net::Shutdown::Write);
         let b = wire::read_answer(&s, MAX_ANSWER)
             .map_err(|e| format!("answer from the preview service: {e}"))?;

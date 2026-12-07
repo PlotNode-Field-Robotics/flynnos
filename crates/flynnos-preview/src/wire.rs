@@ -24,32 +24,36 @@ pub const V: u64 = 1;
 /// Longest request line.
 pub const MAX_REQUEST: usize = 4096;
 
-/// Send `line` (with its newline) and, if given, one descriptor, in one
-/// `sendmsg`.
-pub fn send(s: &UnixStream, line: &[u8], fd: Option<RawFd>) -> io::Result<()> {
+/// Send `line` (with its newline) and the descriptors (a request carries
+/// one at most; more is for tests), in one `sendmsg`.
+pub fn send(s: &UnixStream, line: &[u8], fds: &[RawFd]) -> io::Result<()> {
     let mut iov = libc::iovec {
         iov_base: line.as_ptr() as *mut libc::c_void,
         iov_len: line.len(),
     };
-    // room for one int, aligned as the kernel wants
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+    // room for the ints, aligned as the kernel wants
+    let bytes = std::mem::size_of_val(fds) as u32;
+    let space = unsafe { libc::CMSG_SPACE(bytes) } as usize;
     let mut cbuf = vec![0u8; space];
     // SAFETY: msghdr is plain data; every pointer in it points at a live
     // local (iov, cbuf) for the duration of the sendmsg call.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    if let Some(fd) = fd {
+    if !fds.is_empty() {
         msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
         msg.msg_controllen = space as _;
         // SAFETY: msg_control points at `space` bytes, enough for one
-        // header carrying one int (CMSG_SPACE above).
+        // header carrying the ints (CMSG_SPACE above).
         unsafe {
             let c = libc::CMSG_FIRSTHDR(&msg);
             (*c).cmsg_level = libc::SOL_SOCKET;
             (*c).cmsg_type = libc::SCM_RIGHTS;
-            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
-            std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut RawFd, fd);
+            (*c).cmsg_len = libc::CMSG_LEN(bytes) as _;
+            let d = libc::CMSG_DATA(c) as *mut RawFd;
+            for (i, fd) in fds.iter().enumerate() {
+                std::ptr::write_unaligned(d.add(i), *fd);
+            }
         }
     }
     let mut sent = 0;
@@ -73,14 +77,31 @@ pub fn send(s: &UnixStream, line: &[u8], fd: Option<RawFd>) -> io::Result<()> {
     Ok(())
 }
 
+/// What came with a request.
+pub struct Request {
+    pub line: Vec<u8>,
+    /// The one descriptor sent, if any.
+    pub fd: Option<OwnedFd>,
+    /// More than one descriptor was sent (all were closed but the first,
+    /// and the request must be refused).
+    pub extra_fds: bool,
+}
+
 /// Read one request line (at most [`MAX_REQUEST`] bytes) and the descriptor
-/// that came with it, if any. Any extra descriptors are closed.
-pub fn recv(s: &UnixStream) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
+/// that came with it, by `deadline` at the latest. Extra descriptors are
+/// closed and reported; truncated control data is an error.
+pub fn recv(s: &UnixStream, deadline: std::time::Instant) -> io::Result<Request> {
     let mut buf = vec![0u8; MAX_REQUEST];
     let mut got = 0usize;
     let mut fd: Option<OwnedFd> = None;
+    let mut extra_fds = false;
     let space = unsafe { libc::CMSG_SPACE((4 * std::mem::size_of::<RawFd>()) as u32) } as usize;
     while got < buf.len() && !buf[..got].contains(&b'\n') {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "request too slow"));
+        }
+        s.set_read_timeout(Some(left))?;
         let mut cbuf = vec![0u8; space];
         let mut iov = libc::iovec {
             iov_base: buf[got..].as_mut_ptr() as *mut libc::c_void,
@@ -121,7 +142,11 @@ pub fn recv(s: &UnixStream) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
                         let f = OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i)));
                         if fd.is_none() {
                             fd = Some(f);
-                        } // any further one is dropped (closed) here
+                        } else {
+                            // closed here, and the request refused
+                            extra_fds = true;
+                            drop(f);
+                        }
                     }
                 }
                 c = libc::CMSG_NXTHDR(&msg, c);
@@ -136,7 +161,11 @@ pub fn recv(s: &UnixStream) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
         .position(|b| *b == b'\n')
         .ok_or_else(|| io::Error::other("request too long or not a line"))?;
     buf.truncate(end);
-    Ok((buf, fd))
+    Ok(Request {
+        line: buf,
+        fd,
+        extra_fds,
+    })
 }
 
 /// Read one answer line, at most `max` bytes.

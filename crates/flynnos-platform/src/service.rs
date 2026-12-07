@@ -342,6 +342,8 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+PrivateIPC=yes
+PrivateUsers=yes
 ProtectProc=invisible
 ProcSubset=pid
 NoNewPrivileges=yes
@@ -357,6 +359,10 @@ ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
 SystemCallArchitectures=native
+# The service's own filter; each worker then installs its much narrower
+# allow list (it needs seccomp, landlock and close_range for that).
+SystemCallFilter=@system-service seccomp landlock_create_ruleset landlock_add_rule landlock_restrict_self close_range
+SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=
 AmbientCapabilities=
 
@@ -753,6 +759,9 @@ mod tests {
             "RestrictNamespaces=yes",
             "MemoryMax=640M",
             "TasksMax=32",
+            "PrivateIPC=yes",
+            "PrivateUsers=yes",
+            "SystemCallErrorNumber=EPERM",
         ] {
             assert!(u.lines().any(|l| l == line), "{line}");
         }

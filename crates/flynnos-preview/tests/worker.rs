@@ -206,6 +206,8 @@ fn the_jail_holds_with_and_without_landlock() {
             "write_fd0",
             "tgkill_other",
             "x32_syscall",
+            "mmap_blob_shared",
+            "mmap_blob_write",
         ] {
             assert_eq!(r[k], false, "{k} (landlock off: {no_landlock}): {r}");
         }
@@ -294,7 +296,9 @@ fn walk_files(p: &std::path::Path) -> Vec<PathBuf> {
 }
 
 /// Can a script in the temp dir run? Not where /tmp is mounted noexec (the
-/// virtual-arcade twins): the fake-worker tests then skip, saying so.
+/// virtual-arcade twins): only then (EACCES on a noexec mount) do the
+/// fake-worker tests skip, saying so; anything else fails. With
+/// FLYNNOS_REQUIRE_EXEC set (CI), they never skip.
 fn exec_ok(d: &TempDir) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let p = d.path().join("exec-check.sh");
@@ -304,12 +308,33 @@ fn exec_ok(d: &TempDir) -> bool {
         match std::process::Command::new(&p).status() {
             Ok(s) => return s.success(),
             Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => {
-                eprintln!("skipped: scripts cannot run in the temp dir here ({e})");
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) && noexec(d.path()) => {
+                assert!(
+                    std::env::var_os("FLYNNOS_REQUIRE_EXEC").is_none(),
+                    "FLYNNOS_REQUIRE_EXEC is set but the temp dir is noexec"
+                );
+                eprintln!("skipped: the temp dir is on a noexec mount");
                 return false;
             }
+            Err(e) => panic!("cannot run a script in the temp dir: {e}"),
         }
     }
+    panic!("the exec check script stayed busy")
+}
+
+/// Is `p` on a file system mounted noexec?
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn noexec(p: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+    // SAFETY: statvfs writes one struct into a zeroed local.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0) && (st.f_flag & libc::ST_NOEXEC) != 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn noexec(_: &std::path::Path) -> bool {
     false
 }
 

@@ -83,11 +83,25 @@ pub fn serve(l: UnixListener, cfg: Arc<Config>) -> std::io::Result<()> {
             answer(&s, &busy_answer());
             continue;
         }
-        let (cfg, busy) = (cfg.clone(), busy.clone());
-        std::thread::spawn(move || {
-            handle(&s, &cfg);
+        let (cfg, b2) = (cfg.clone(), busy.clone());
+        let s2 = match s.try_clone() {
+            Ok(x) => x,
+            Err(_) => {
+                busy.fetch_sub(1, Ordering::SeqCst);
+                answer(&s, &busy_answer());
+                continue;
+            }
+        };
+        let spawned = std::thread::Builder::new()
+            .name("preview-conn".into())
+            .spawn(move || {
+                handle(&s2, &cfg);
+                b2.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
             busy.fetch_sub(1, Ordering::SeqCst);
-        });
+            answer(&s, &busy_answer());
+        }
     }
     Ok(())
 }
@@ -106,6 +120,25 @@ fn refuse(reason: &str) -> Value {
     json!({"v": wire::V, "result": {"kind": "failed", "reason": reason}})
 }
 
+/// The longest a client may take to send its request.
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Open for reading only, and a real open file (not `O_PATH`).
+#[allow(unsafe_code)]
+fn read_only_fd(fd: &std::os::fd::OwnedFd) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: F_GETFL on a descriptor this function borrows.
+    let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if fl < 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if fl & libc::O_PATH != 0 {
+        return false;
+    }
+    fl & libc::O_ACCMODE == libc::O_RDONLY
+}
+
 /// A media type as the blob record has it: `type/subtype`, short, printable.
 fn media_ok(m: &str) -> bool {
     !m.is_empty() && m.len() <= 100 && m.contains('/') && m.bytes().all(|b| b.is_ascii_graphic())
@@ -113,12 +146,17 @@ fn media_ok(m: &str) -> bool {
 
 /// One connection: one request, one answer.
 pub fn handle(s: &UnixStream, cfg: &Config) {
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    // one deadline for reading the whole request
+    let deadline = std::time::Instant::now() + REQUEST_DEADLINE;
     s.set_write_timeout(Some(Duration::from_secs(5))).ok();
-    let (line, fd) = match wire::recv(s) {
+    let req = match wire::recv(s, deadline) {
         Ok(x) => x,
         Err(_) => return answer(s, &refuse("bad request")),
     };
+    if req.extra_fds {
+        return answer(s, &refuse("a request carries one descriptor at most"));
+    }
+    let (line, fd) = (req.line, req.fd);
     let Ok(req) = serde_json::from_slice::<Value>(&line) else {
         return answer(s, &refuse("the request is not JSON"));
     };
@@ -142,6 +180,9 @@ pub fn handle(s: &UnixStream, cfg: &Config) {
                     &refuse("a preview request carries the blob's descriptor"),
                 );
             };
+            if !read_only_fd(&fd) {
+                return answer(s, &refuse("the descriptor must be open read-only"));
+            }
             let f = std::fs::File::from(fd);
             if !f.metadata().is_ok_and(|m| m.is_file()) {
                 return answer(s, &refuse("the descriptor is not a regular file"));
