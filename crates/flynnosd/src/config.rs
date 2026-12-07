@@ -105,6 +105,18 @@ verify_on_start = true     # replay the whole hash chain at start
 # agent = \"claude\"                   # grants write as remote-claude[-label]
 # redirect_uris = [\"https://...\"]
 # scopes = [\"flynnos:read\", \"flynnos:write\"]
+
+# Publish FlynnOS status to Home Assistant over MQTT (off while enabled is
+# false). Read-only: it publishes and subscribes to nothing. The password is
+# never written here: password_file names a root-only file that holds it.
+# [ha_export]
+# enabled = false
+# host = \"mqtt.example\"             # the broker (plain MQTT, LAN only)
+# port = 1883
+# username = \"flynnos\"
+# password_file = \"/etc/flynnos/mqtt-password\"   # chmod 600
+# topic_prefix = \"flynnos/arcade\"
+# discovery_prefix = \"homeassistant\"
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +136,8 @@ pub struct Config {
     pub devices: Vec<flynnos_devices::DeviceConfig>,
     /// `[ssh]`: how this box reaches devices over ssh (the CA's certs).
     pub ssh: SshSettings,
+    /// `[ha_export]`: the Home Assistant status publisher. Off by default.
+    pub ha_export: flynnos_ha_export::HaExport,
 }
 
 /// `[ssh]`. Paths default under `<data dir>/secrets/`.
@@ -159,6 +173,7 @@ impl Default for Config {
             remote: None,
             devices: Vec::new(),
             ssh: SshSettings::default(),
+            ha_export: flynnos_ha_export::HaExport::default(),
         }
     }
 }
@@ -428,6 +443,15 @@ impl Config {
         }
         no_leftovers(&ssh, "ssh.")?;
 
+        if root.contains_key("ha_export") {
+            use flynnos_ha_export::config::ConfigError as E;
+            c.ha_export = flynnos_ha_export::config::parse(section(&mut root, "ha_export")?)
+                .map_err(|e| match e {
+                    E::Unknown(k) => ConfigError::Unknown(k),
+                    E::Invalid { key, want } => ConfigError::Invalid { key, want },
+                })?;
+        }
+
         // [[device]] is the device hub's own section; it checks its own keys
         if root.remove("device").is_some() {
             c.devices =
@@ -510,6 +534,44 @@ mod tests {
         assert!(unknown(
             "[remote]\npublic_url = \"https://m.example\"\nno_such_key = 1"
         ));
+    }
+
+    #[test]
+    fn ha_export_is_off_by_default_and_parsed_when_present() {
+        let c = Config::parse("").unwrap();
+        assert!(!c.ha_export.enabled);
+        let c = Config::parse(
+            "[ha_export]\nenabled = true\nhost = \"mqtt.example\"\nusername = \"u\"\npassword_file = \"/etc/p\"\n",
+        )
+        .unwrap();
+        assert!(c.ha_export.enabled);
+        assert_eq!(c.ha_export.host, "mqtt.example");
+        assert_eq!(c.ha_export.port, 1883);
+        // errors keep their full key names
+        assert_eq!(
+            Config::parse("[ha_export]\nnope = 1"),
+            Err(ConfigError::Unknown("ha_export.nope".into()))
+        );
+        assert!(matches!(
+            Config::parse("[ha_export]\nport = 0"),
+            Err(ConfigError::Invalid { key, .. }) if key == "ha_export.port"
+        ));
+        assert!(Config::parse("ha_export = 1").is_err());
+        // the password itself has no key here, and no value is ever kept
+        assert!(matches!(
+            Config::parse("[ha_export]\npassword = \"x\""),
+            Err(ConfigError::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn ha_export_keys_are_listed_for_gem() {
+        for (k, help) in flynnos_ha_export::config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
     }
 
     #[test]

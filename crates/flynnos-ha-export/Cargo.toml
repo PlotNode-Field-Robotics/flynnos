@@ -1,0 +1,18 @@
+[package]
+name = "flynnos-ha-export"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS to Home Assistant status publisher: MQTT with HA discovery, read-only, one device (ARCADE FlynnOS). Pure mapping and discovery code plus a thin MQTT runner."
+license.workspace = true
+
+[dependencies]
+# Plain-text MQTT client (LAN broker, no TLS, so the default rustls feature is
+# off). Its sync Client runs on its own thread; nothing else of tokio leaks here.
+rumqttc = { version = "0.25", default-features = false }
+serde_json = "1"
+# Config parser, as in flynnosd: a generic table, no derive macros.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# The injectable command runner (systemctl), shared with RECOGNIZER.
+recognizer = { path = "../recognizer" }

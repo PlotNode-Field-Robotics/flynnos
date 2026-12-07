@@ -51,6 +51,12 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     let system = Arc::new(recognizer::SystemStatus::platform());
     rt.status.attach_system(Arc::clone(&system));
     handles.push(poll_system(Arc::clone(&system), rt.shutdown.clone()));
+    // Home Assistant status export: off unless `[ha_export] enabled = true`.
+    // The service runs on without it if it cannot start (the reason is logged).
+    match crate::ha_export::start(rt, Arc::clone(&system)) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("home assistant export off", &[("error", &e)]),
+    }
     match serve_mcp_socket(rt, Arc::clone(&system)) {
         Ok(h) => handles.push(h),
         // the service runs on without it; stdio clients then say why

@@ -55,6 +55,11 @@ impl Status {
         self.system.get().map(|s| s.json(true).to_string())
     }
 
+    /// Seconds since this process made its status.
+    pub fn uptime_s(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::SeqCst);
     }
@@ -73,7 +78,7 @@ impl Status {
                 "starting"
             },
             env!("CARGO_PKG_VERSION"),
-            self.started.elapsed().as_secs(),
+            self.uptime_s(),
             self.records.load(Ordering::SeqCst),
         )
     }

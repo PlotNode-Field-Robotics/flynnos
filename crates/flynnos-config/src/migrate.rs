@@ -20,7 +20,15 @@ pub struct Sources {
     pub portal: Option<String>,
 }
 
-const MOVED: &[&str] = &["data_dir", "log", "health", "store", "remote", "ssh"];
+const MOVED: &[&str] = &[
+    "data_dir",
+    "log",
+    "health",
+    "store",
+    "remote",
+    "ssh",
+    "ha_export",
+];
 
 pub fn migrate(src: &Sources) -> Result<String, Problem> {
     if src.flynnosd.is_none() && src.portal.is_none() {

@@ -1,0 +1,234 @@
+//! The MQTT side: plain TCP (a LAN broker, no TLS), a last will on the
+//! availability topic, retained configs, and two small threads.
+//!
+//! - the **link** thread drives the connection (keep-alives, reconnects) and
+//!   never does slow work, so a slow `systemctl` cannot drop the link;
+//! - the **publisher** thread collects and publishes on its schedule.
+//!
+//! It publishes only. It sends no SUBSCRIBE, so no command topic can reach it.
+
+use crate::collect::Collector;
+use crate::config::{Connection, HaExport};
+use crate::entities::{SERVICES_EVERY_S, STATUS_EVERY_S, availability};
+use crate::publish::{Exporter, OFFLINE, Sink};
+use rumqttc::{Client, Event, LastWill, MqttOptions, Outgoing, Packet, QoS};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+/// What the daemon gives the publisher: its shutdown and its log. Log
+/// messages never carry a password.
+pub trait Host: Send + Sync {
+    /// Sleep up to `d`; true when shutdown was requested meanwhile.
+    fn sleep(&self, d: Duration) -> bool;
+    fn log(&self, level: Level, msg: &str);
+}
+
+struct MqttSink(Client);
+
+impl Sink for MqttSink {
+    fn publish(&mut self, topic: &str, payload: &str, retain: bool) -> bool {
+        self.0
+            .try_publish(topic, QoS::AtLeastOnce, retain, payload.as_bytes())
+            .is_ok()
+    }
+}
+
+/// The client options, last will included. The password is handed to the
+/// client here and nowhere else.
+fn options(cfg: &HaExport, conn: &Connection) -> MqttOptions {
+    let mut o = MqttOptions::new(conn.client_id.clone(), conn.host.clone(), conn.port);
+    o.set_keep_alive(Duration::from_secs(30));
+    o.set_clean_session(true);
+    if let Some(u) = &conn.username {
+        o.set_credentials(u.clone(), conn.password.as_ref().map_or("", |p| p.expose()));
+    }
+    o.set_last_will(LastWill::new(
+        availability(cfg),
+        OFFLINE,
+        QoS::AtLeastOnce,
+        true,
+    ));
+    o
+}
+
+/// A short, secret-free reason for a connection error.
+fn why(e: &rumqttc::ConnectionError) -> String {
+    use rumqttc::ConnectionError as E;
+    match e {
+        E::Io(e) => format!("network error ({:?})", e.kind()),
+        E::ConnectionRefused(code) => format!("the broker refused the login ({code:?})"),
+        E::NetworkTimeout | E::FlushTimeout => "timed out".into(),
+        _ => "connection problem".into(),
+    }
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Start the publisher. Returns the threads to join once shutdown is
+/// requested (they stop by themselves then). Nothing connects unless
+/// `cfg.enabled`; the caller checks that first.
+pub fn start(
+    cfg: HaExport,
+    collector: Collector,
+    version: &'static str,
+    host: Arc<dyn Host>,
+) -> Result<Vec<JoinHandle<()>>, String> {
+    let conn = cfg.connection()?;
+    let (client, mut link) = Client::new(options(&cfg, &conn), 512);
+    drop(conn); // the password lives on only inside the client now
+    let connected = Arc::new(AtomicBool::new(false));
+    let announce = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+
+    let link_thread = {
+        let (connected, announce, finished, host) = (
+            connected.clone(),
+            announce.clone(),
+            finished.clone(),
+            host.clone(),
+        );
+        std::thread::Builder::new()
+            .name("ha-export-link".into())
+            .spawn(move || {
+                let mut down = false;
+                while !finished.load(Ordering::SeqCst) {
+                    match link.recv_timeout(Duration::from_millis(500)) {
+                        Ok(Ok(Event::Incoming(Packet::ConnAck(_)))) => {
+                            connected.store(true, Ordering::SeqCst);
+                            announce.store(true, Ordering::SeqCst);
+                            if down {
+                                host.log(Level::Info, "home assistant export: connected");
+                            }
+                            down = false;
+                        }
+                        Ok(Ok(Event::Outgoing(Outgoing::Disconnect))) => break,
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            connected.store(false, Ordering::SeqCst);
+                            if !down {
+                                host.log(
+                                    Level::Warn,
+                                    &format!(
+                                        "home assistant export: not connected: {}; retrying",
+                                        why(&e)
+                                    ),
+                                );
+                            }
+                            down = true;
+                            // the client retries on the next poll; wait first
+                            for _ in 0..50 {
+                                if finished.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                        Err(rumqttc::RecvTimeoutError::Timeout) => {}
+                        Err(rumqttc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start the export link thread: {e}"))?
+    };
+
+    let publisher = std::thread::Builder::new()
+        .name("ha-export".into())
+        .spawn(move || {
+            let disconnect = client.clone();
+            let mut ex = Exporter::new(cfg, MqttSink(client), collector, version);
+            let (mut next_status, mut next_services) = (Instant::now(), Instant::now());
+            loop {
+                if connected.load(Ordering::SeqCst) {
+                    let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let now = Instant::now();
+                        if announce.swap(false, Ordering::SeqCst) {
+                            ex.on_connect(now_epoch());
+                            next_status = now + Duration::from_secs(STATUS_EVERY_S);
+                            next_services = now + Duration::from_secs(SERVICES_EVERY_S);
+                            return;
+                        }
+                        if now >= next_services {
+                            ex.tick_services();
+                            next_services = now + Duration::from_secs(SERVICES_EVERY_S);
+                        }
+                        if now >= next_status {
+                            ex.tick_status(now_epoch());
+                            next_status = now + Duration::from_secs(STATUS_EVERY_S);
+                        }
+                    }));
+                    if tick.is_err() {
+                        host.log(
+                            Level::Error,
+                            "home assistant export: a tick panicked; continuing",
+                        );
+                    }
+                }
+                if host.sleep(Duration::from_secs(1)) {
+                    break;
+                }
+            }
+            if connected.load(Ordering::SeqCst) {
+                ex.goodbye();
+                let _ = disconnect.try_disconnect();
+                // give the link thread a moment to flush the goodbye
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            finished.store(true, Ordering::SeqCst);
+        })
+        .map_err(|e| format!("cannot start the export thread: {e}"))?;
+
+    Ok(vec![link_thread, publisher])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Password;
+
+    #[test]
+    fn options_carry_the_last_will_and_no_tls() {
+        let cfg = HaExport {
+            enabled: true,
+            host: "mqtt.example".into(),
+            username: Some("u".into()),
+            ..HaExport::default()
+        };
+        let conn = Connection {
+            host: cfg.host.clone(),
+            port: cfg.port,
+            client_id: "flynnosd-ha-export".into(),
+            username: Some("u".into()),
+            password: Some(Password::new("hunter2-secret")),
+        };
+        let o = options(&cfg, &conn);
+        let will = o.last_will().unwrap();
+        assert_eq!(will.topic, "flynnos/arcade/availability");
+        assert_eq!(&will.message[..], b"offline");
+        assert!(will.retain);
+        assert!(matches!(o.transport(), rumqttc::Transport::Tcp));
+        assert_eq!(o.broker_address(), ("mqtt.example".to_string(), 1883));
+    }
+
+    #[test]
+    fn error_reasons_carry_no_text_from_the_broker_or_the_login() {
+        let e = rumqttc::ConnectionError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "secret-detail",
+        ));
+        let w = why(&e);
+        assert!(w.contains("ConnectionRefused") && !w.contains("secret-detail"));
+    }
+}

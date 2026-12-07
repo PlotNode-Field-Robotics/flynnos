@@ -53,7 +53,15 @@ const TOP_KEYS: &[&str] = &[
     "machine",
 ];
 const OVERLAY_KEYS: &[&str] = &["runs", "home", "service", "device", "connectors", "portal"];
-const SERVICE_KEYS: &[&str] = &["data_dir", "log", "health", "store", "remote", "ssh"];
+const SERVICE_KEYS: &[&str] = &[
+    "data_dir",
+    "log",
+    "health",
+    "store",
+    "remote",
+    "ssh",
+    "ha_export",
+];
 
 /// Why a file was refused: where, and what is wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
