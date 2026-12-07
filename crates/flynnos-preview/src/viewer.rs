@@ -83,12 +83,12 @@ pub fn format_of(media: &str, filename: Option<&str>) -> Format {
 }
 
 /// A requested width rounded up to [`WIDTH_STEP`], within
-/// 1..=[`crate::worker::MAX_WIDTH`].
+/// 1..=[`crate::job::MAX_WIDTH`].
 pub fn bucket_width(w: u32) -> u32 {
-    w.clamp(1, crate::worker::MAX_WIDTH)
+    w.clamp(1, crate::job::MAX_WIDTH)
         .div_ceil(WIDTH_STEP)
         .saturating_mul(WIDTH_STEP)
-        .min(crate::worker::MAX_WIDTH)
+        .min(crate::job::MAX_WIDTH)
 }
 
 /// The viewer service: the worker (when this box has one that can run) and
@@ -324,7 +324,7 @@ mod tests {
         assert_eq!(bucket_width(0), 64);
         assert_eq!(bucket_width(65), 128);
         assert_eq!(bucket_width(128), 128);
-        assert_eq!(bucket_width(99_999), crate::worker::MAX_WIDTH);
+        assert_eq!(bucket_width(99_999), crate::job::MAX_WIDTH);
     }
 
     fn file(bytes: &[u8]) -> File {

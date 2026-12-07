@@ -1,0 +1,14 @@
+[Unit]
+Description=FlynnOS preview service socket
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
+
+[Socket]
+ListenStream=/run/flynnos-preview/preview.sock
+SocketUser=root
+SocketGroup=flynnos
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+
+[Install]
+WantedBy=sockets.target

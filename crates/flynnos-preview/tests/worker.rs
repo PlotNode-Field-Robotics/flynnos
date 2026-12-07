@@ -17,7 +17,7 @@ fn data(name: &str) -> Vec<u8> {
     )
     .unwrap()
 }
-use flynnos_preview::{Cache, Limits, Outcome, Worker, worker::JAIL_PROBE};
+use flynnos_preview::{Cache, JAIL_PROBE, Limits, Outcome, Worker};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -163,7 +163,13 @@ fn hostile_archives_are_refused_within_the_time_limit() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_jail_holds_with_and_without_landlock() {
-    for no_landlock in [false, true] {
+    // the no-landlock hook exists in debug builds only (the twins run release)
+    let modes: &[bool] = if cfg!(debug_assertions) {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for &no_landlock in modes {
         let d = TempDir::new();
         let mut w = worker();
         w.test_no_landlock = no_landlock;
@@ -200,6 +206,8 @@ fn the_jail_holds_with_and_without_landlock() {
             "write_fd0",
             "tgkill_other",
             "x32_syscall",
+            "mmap_blob_shared",
+            "mmap_blob_write",
         ] {
             assert_eq!(r[k], false, "{k} (landlock off: {no_landlock}): {r}");
         }
@@ -223,6 +231,9 @@ fn the_worker_refuses_to_run_without_a_sandbox() {
 #[test]
 fn an_answer_from_an_unjailed_worker_is_refused() {
     let d = TempDir::new();
+    if !exec_ok(&d) {
+        return;
+    }
     let w = fake(
         script(
             &d,
@@ -255,6 +266,9 @@ fn an_answer_from_an_unjailed_worker_is_refused() {
 #[test]
 fn a_worker_that_leaves_a_child_behind_does_not_hang_the_caller() {
     let d = TempDir::new();
+    if !exec_ok(&d) {
+        return;
+    }
     let w = fake(
         script(&d, "(sleep 30) & echo done"),
         Limits {
@@ -279,6 +293,49 @@ fn walk_files(p: &std::path::Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Can a script in the temp dir run? Not where /tmp is mounted noexec (the
+/// virtual-arcade twins): only then (EACCES on a noexec mount) do the
+/// fake-worker tests skip, saying so; anything else fails. With
+/// FLYNNOS_REQUIRE_EXEC set (CI), they never skip.
+fn exec_ok(d: &TempDir) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let p = d.path().join("exec-check.sh");
+    std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..100 {
+        match std::process::Command::new(&p).status() {
+            Ok(s) => return s.success(),
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) && noexec(d.path()) => {
+                assert!(
+                    std::env::var_os("FLYNNOS_REQUIRE_EXEC").is_none(),
+                    "FLYNNOS_REQUIRE_EXEC is set but the temp dir is noexec"
+                );
+                eprintln!("skipped: the temp dir is on a noexec mount");
+                return false;
+            }
+            Err(e) => panic!("cannot run a script in the temp dir: {e}"),
+        }
+    }
+    panic!("the exec check script stayed busy")
+}
+
+/// Is `p` on a file system mounted noexec?
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn noexec(p: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+    // SAFETY: statvfs writes one struct into a zeroed local.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0) && (st.f_flag & libc::ST_NOEXEC) != 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn noexec(_: &std::path::Path) -> bool {
+    false
 }
 
 fn script(d: &TempDir, body: &str) -> PathBuf {
@@ -309,6 +366,9 @@ fn run_fake(w: &Worker, d: &TempDir) -> Outcome {
 #[test]
 fn a_hung_worker_is_killed_at_the_timeout() {
     let d = TempDir::new();
+    if !exec_ok(&d) {
+        return;
+    }
     let w = fake(
         script(&d, "sleep 30"),
         Limits {
@@ -328,6 +388,9 @@ fn a_hung_worker_is_killed_at_the_timeout() {
 #[test]
 fn garbage_crashes_and_floods_are_failures_not_results() {
     let d = TempDir::new();
+    if !exec_ok(&d) {
+        return;
+    }
     for (body, word) in [
         ("echo not json", "not valid"),
         ("echo boom >&2; exit 7", "exited with 7"),
@@ -431,6 +494,9 @@ fn final_results_are_cached_failures_are_not() {
 #[test]
 fn the_concurrency_gate_runs_one_at_a_time() {
     let d = TempDir::new();
+    if !exec_ok(&d) {
+        return;
+    }
     // each fake job sleeps 0.3 s then answers garbage; two in parallel on a
     // gate of one take at least 0.6 s
     let w = fake(

@@ -48,6 +48,9 @@ pub struct TerminalConfig {
 pub struct LiveConfig {
     pub arcade: Option<Connector>,
     pub terminal: Option<TerminalConfig>,
+    /// The folder the config file is in: PORTAL keeps its own small files
+    /// there (the GEM favourites).
+    pub dir: Option<PathBuf>,
 }
 
 /// Where the config file lives: `$FLYNNOS_CONFIG`, else
@@ -83,9 +86,13 @@ fn prefer_generated(master: PathBuf) -> PathBuf {
 /// Reads the file. A missing file is an empty config, not an error: PORTAL
 /// then says on the load screen that no connector is set.
 pub fn load(path: &Path) -> Result<LiveConfig, String> {
+    let dir = path.parent().map(Path::to_path_buf);
     match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text, home().as_deref()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LiveConfig::default()),
+        Ok(text) => parse(&text, home().as_deref()).map(|c| LiveConfig { dir, ..c }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LiveConfig {
+            dir,
+            ..LiveConfig::default()
+        }),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
 }
@@ -348,6 +355,9 @@ mod tests {
     #[test]
     fn missing_file_is_empty() {
         let p = std::env::temp_dir().join("portal-live-no-such-dir/flynnos.toml");
-        assert_eq!(load(&p).unwrap(), LiveConfig::default());
+        let c = load(&p).unwrap();
+        // only the directory (for local files such as favourites) is set
+        assert_eq!(c.dir.as_deref(), p.parent());
+        assert_eq!(LiveConfig { dir: None, ..c }, LiveConfig::default());
     }
 }

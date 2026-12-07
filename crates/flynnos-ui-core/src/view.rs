@@ -60,6 +60,65 @@ pub enum Body {
     /// The shared viewer/editor (F-024): a floating window like ⌘T's,
     /// drawn over the middle of the screen whatever opened it.
     Viewer(Box<ViewerVm>),
+    /// A document reader: a page list beside a page (the GEM viewer).
+    Doc(Box<DocVm>),
+}
+
+/// One row of a document reader's list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocRow {
+    /// A favourite.
+    pub star: bool,
+    /// What the row is called.
+    pub label: String,
+    /// What kind of page it is, quietly, at the row's right end.
+    pub tag: String,
+    /// A placeholder page nobody has written yet (drawn dimmed).
+    pub dim: bool,
+}
+
+/// What a document reader draws. The lens has already laid the text out for
+/// the size [`doc_viewport`] gives it: `lines` are exactly the visible rows
+/// of the page, so the shell only draws.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocVm {
+    /// `GEM`.
+    pub title: String,
+    /// The right end of the title row: `228 pages · ★ 3`.
+    pub right: String,
+    /// The tabs and which one is up (`ALL`, `★ FAVOURITES`).
+    pub tabs: Vec<(String, bool)>,
+    /// The search line: its text and whether it is being typed.
+    pub search: Option<(String, bool)>,
+    /// The list, and the row that is current.
+    pub list: Vec<DocRow>,
+    pub selected: Option<usize>,
+    /// The list's width in cells; the page gets the rest.
+    pub list_w: u16,
+    /// Which pane the movement keys drive.
+    pub list_focused: bool,
+    /// The page's heading lines (kept on screen while the page scrolls).
+    pub head: Vec<Line>,
+    /// The visible rows of the page.
+    pub lines: Vec<Line>,
+    /// `34%`, or empty when the page fits.
+    pub scroll: String,
+    /// The last result or an error, above the footer.
+    pub status: Option<Span>,
+    /// Shown instead of the panes when there is nothing to read.
+    pub empty: String,
+    /// The keys, as hints.
+    pub footer: String,
+}
+
+/// The cells a document reader's text area has, for a screen of `cols` x
+/// `rows`: the pop-up covers the body area and keeps a two-cell margin left
+/// and right and one row top and bottom inside its border. The lens lays
+/// the page out for this; the shell draws it there.
+pub fn doc_viewport(cols: u16, rows: u16) -> (u16, u16) {
+    // the body area is the screen without the bars and the outer gap
+    let (w, h) = (cols.saturating_sub(2), rows.saturating_sub(4));
+    (w.saturating_sub(4), h.saturating_sub(2))
 }
 
 /// A picture as half-block cells: each cell is two pixels stacked (the top

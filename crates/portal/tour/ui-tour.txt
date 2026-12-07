@@ -45,16 +45,32 @@
 34-bulk-edit: e
 35-bulk-closed: esc ctrl-x
 36-main-again: esc
-# The shared viewer (F-024 phase 1), last so it never renumbers the steps
-# above. FT-1 has a PDF, a Markdown note and a picture. On the macOS runner
+# The GEM viewer, last so it never renumbers the steps above. `space c s` focuses the
+# System panel and `K` opens its GEM page; the pages load from ARCADE in the
+# background, so the first frame waits and the second shows the loaded list.
+# Then read, search offline, label the links with `f`, follow one, go back,
+# star the page and show only the favourites.
+37-gem-open: space c s K wait=3500
+38-gem-list: wait=1500
+39-gem-read: l
+40-gem-search-typed: / "gem"
+41-gem-search-applied: enter
+42-gem-read-links: l
+43-gem-hints: f
+44-gem-link-followed: a
+45-gem-back: backspace
+46-gem-star: *
+47-gem-favourites: F
+48-gem-closed: q
+# The shared viewer (F-024 phase 1), after the GEM viewer's steps. FT-1 has a PDF, a Markdown note and a picture. On the macOS runner
 # the jailed worker does not run (Linux only for now), so the PDF and the
 # picture show the honest fallback; the note is read, searched, edited with
 # its live preview and saved as a new version through upload + revise.
-37-viewer-open: t # "1" enter o wait=800
-38-viewer-pdf-text: t
-39-viewer-note: L
-40-viewer-search: / "breaker" enter
-41-viewer-edit: e j j o "- checked: the breaker is a 30 A double pole"
-42-viewer-saved: esc ctrl-s wait=900
-43-viewer-picture: L
-44-viewer-closed: esc
+49-viewer-open: t # "1" enter o wait=800
+50-viewer-pdf-text: t
+51-viewer-note: L
+52-viewer-search: / "breaker" enter
+53-viewer-edit: e j j o "- checked: the breaker is a 30 A double pole"
+54-viewer-saved: esc ctrl-s wait=900
+55-viewer-picture: L
+56-viewer-closed: esc

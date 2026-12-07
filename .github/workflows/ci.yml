@@ -49,6 +49,10 @@ jobs:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      # The preview worker's fake-worker tests may skip only where /tmp is
+      # noexec (the virtual-arcade twins); here they must run.
+      FLYNNOS_REQUIRE_EXEC: "1"
     strategy:
       fail-fast: false
       matrix:

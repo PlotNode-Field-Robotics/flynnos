@@ -112,6 +112,22 @@ fn png_of(v: &Value, out: &mut Map<String, Value>, max_w: u64, max_h: u64) -> Re
     Ok(())
 }
 
+/// The jail policy every answer must meet: rlimits and the seccomp allow
+/// list, always (landlock is a second layer and may be missing).
+pub fn jail_ok(report: &Value) -> bool {
+    report["rlimits"] == true && report["seccomp"] == "allowlist"
+}
+
+/// A jail report rebuilt from known fields only.
+pub fn jail_report(report: &Value) -> Value {
+    let landlock = report["landlock"]
+        .as_str()
+        .filter(|l| matches!(*l, "full" | "partial" | "none" | "off"))
+        .unwrap_or("unknown");
+    json!({"rlimits": report["rlimits"] == true, "landlock": landlock,
+        "seccomp": if jail_ok(report) { "allowlist" } else { "none" }})
+}
+
 /// The kinds a media type may produce.
 fn allowed(media: &str) -> &'static [&'static str] {
     match media {
@@ -122,7 +138,7 @@ fn allowed(media: &str) -> &'static [&'static str] {
             &["archive", "archive_refused", "none", "error"]
         }
         "application/pdf" => &["pdf", "pdf_refused", "deferred", "error"],
-        crate::worker::JAIL_PROBE => &["probe"],
+        crate::JAIL_PROBE => &["probe"],
         _ => &["none", "error"],
     }
 }
@@ -131,8 +147,8 @@ fn allowed(media: &str) -> &'static [&'static str] {
 pub const MAX_DOC_TEXT: usize = 1024 * 1024;
 
 /// The kinds a viewer job may produce for a media type.
-fn allowed_view(media: &str, job: &crate::worker::Job) -> &'static [&'static str] {
-    use crate::worker::Job;
+fn allowed_view(media: &str, job: &crate::job::Job) -> &'static [&'static str] {
+    use crate::job::Job;
     let image = matches!(
         media,
         "image/jpeg" | "image/png" | "image/gif" | "image/webp"
@@ -147,9 +163,9 @@ fn allowed_view(media: &str, job: &crate::worker::Job) -> &'static [&'static str
 }
 
 /// Check and rebuild one answer of `job` for `media`: the preview's rules
-/// for [`crate::worker::Job::Preview`], the viewer's for the others.
-pub fn job_result(media: &str, job: &crate::worker::Job, v: &Value) -> Result<Value, String> {
-    use crate::worker::{Job, MAX_HEIGHT, MAX_WIDTH};
+/// for [`crate::job::Job::Preview`], the viewer's for the others.
+pub fn job_result(media: &str, job: &crate::job::Job, v: &Value) -> Result<Value, String> {
+    use crate::job::{Job, MAX_HEIGHT, MAX_WIDTH};
     if *job == Job::Preview {
         return result(media, v);
     }

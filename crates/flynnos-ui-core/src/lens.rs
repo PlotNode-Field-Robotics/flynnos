@@ -86,6 +86,37 @@ pub trait Lens {
     /// Time passes (milliseconds since the shell started); a lens may poll.
     fn tick(&mut self, _elapsed_ms: u64) {}
 
+    /// The cells a full-body overlay's text area has ([`crate::doc_viewport`]),
+    /// told after every event so the lens can lay its text out.
+    fn viewport(&mut self, _cols: u16, _rows: u16) {}
+
+    /// True when this overlay covers the whole body, not just the pane that
+    /// opened it.
+    fn overlay_fullscreen(&self, _overlay: &str) -> bool {
+        false
+    }
+
+    /// `K`: show the GEM page `kind/slug` the core suggests for what is
+    /// focused. `None`: this lens does not show pages.
+    fn show_page(&mut self, _page: &str) -> Option<LensOutcome> {
+        None
+    }
+
+    /// `f` inside this overlay: the ids of the links on screen, in reading
+    /// order. Empty: nothing to label.
+    fn link_targets(&mut self, _overlay: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The labels the core gave those links (all of them, empty to clear)
+    /// and what has been typed so far; the lens draws them in its text.
+    fn link_labels(&mut self, _overlay: &str, _labels: &[(String, String)], _typed: &str) {}
+
+    /// A link label was completed: follow the link.
+    fn follow_link(&mut self, _overlay: &str, _id: &str) -> LensOutcome {
+        LensOutcome::None
+    }
+
     /// The screen's size in cells, told after every event (the viewer lays
     /// its window out from it, [`crate::view::terminal_grid`]).
     fn screen_size(&mut self, _cols: u16, _rows: u16) {}

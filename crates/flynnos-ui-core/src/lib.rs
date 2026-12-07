@@ -20,6 +20,7 @@
 
 pub mod actions;
 pub mod app;
+pub mod gem;
 pub mod hints;
 pub mod keys;
 pub mod layout;
@@ -40,6 +41,6 @@ pub use layout::{Direction, Layout, PanelId, Rect};
 pub use lens::{Lens, LensOutcome, Registrar, StubLens};
 pub use theme::{Rgb, Role, Theme};
 pub use view::{
-    Body, BootCheck, BootVm, CellPicture, CheckState, MainVm, OverlayVm, PanelVm, ScreenVm, Span,
-    TerminalVm, ViewModel, ViewerVm, terminal_grid, terminal_rect,
+    Body, BootCheck, BootVm, CellPicture, CheckState, DocRow, DocVm, MainVm, OverlayVm, PanelVm,
+    ScreenVm, Span, TerminalVm, ViewModel, ViewerVm, doc_viewport, terminal_grid, terminal_rect,
 };

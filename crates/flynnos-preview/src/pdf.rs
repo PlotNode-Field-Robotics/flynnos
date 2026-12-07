@@ -148,7 +148,7 @@ fn cut(text: &mut String, max: usize) -> bool {
 }
 
 /// The viewer's page job: page `n` (from 1) rendered `width` pixels wide
-/// (at most [`crate::worker::MAX_HEIGHT`] tall), with that page's text.
+/// (at most [`crate::job::MAX_HEIGHT`] tall), with that page's text.
 pub fn page(b: &Bound, blob: File, n: u32, width: u32) -> Value {
     let bytes = match read_all(blob) {
         Ok(x) => x,
@@ -168,11 +168,11 @@ pub fn page(b: &Bound, blob: File, n: u32, width: u32) -> Value {
         Ok(p) => p,
         Err(e) => return refused(format!("page {n}: {e}")),
     };
-    let w = i32::try_from(width.min(crate::worker::MAX_WIDTH)).unwrap_or(256);
+    let w = i32::try_from(width.min(crate::job::MAX_WIDTH)).unwrap_or(256);
     let cfg = PdfRenderConfig::new()
         .set_target_width(w)
         .set_maximum_width(w)
-        .set_maximum_height(crate::worker::MAX_HEIGHT as i32);
+        .set_maximum_height(crate::job::MAX_HEIGHT as i32);
     let mut out = json!({"kind": "page", "page": n, "pages": count});
     match p.render_with_config(&cfg) {
         Ok(bm) => {

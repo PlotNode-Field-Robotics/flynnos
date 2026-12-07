@@ -70,6 +70,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct Live {
     /// How to start the ARCADE link again, for the full tickets view's own.
     spawn: Option<crate::config::CommandSpec>,
+    /// Where PORTAL keeps its own small files (the GEM favourites).
+    data_dir: Option<std::path::PathBuf>,
     full_tickets_given: AtomicBool,
     shared: Arc<Shared>,
     events: Receiver<UiEvent>,
@@ -112,6 +114,7 @@ impl Live {
             let _ = tx.send(UiEvent::Gridd(GriddStatus::NotConnected));
             return Live {
                 spawn: None,
+                data_dir: None,
                 full_tickets_given: AtomicBool::new(false),
                 shared,
                 events,
@@ -141,6 +144,7 @@ impl Live {
             .ok();
         Live {
             spawn,
+            data_dir: None,
             full_tickets_given: AtomicBool::new(false),
             shared,
             events,
@@ -163,6 +167,13 @@ impl Live {
         Some(Box::new(crate::tickets_backend::LiveTicketsLens::new(spec)))
     }
 
+    /// The folder PORTAL keeps its own files in (beside `flynnos.toml`).
+    #[must_use]
+    pub fn with_data_dir(mut self, dir: Option<std::path::PathBuf>) -> Live {
+        self.data_dir = dir;
+        self
+    }
+
     pub fn shared(&self) -> Arc<Shared> {
         Arc::clone(&self.shared)
     }
@@ -179,7 +190,8 @@ impl Live {
 
     /// The lenses for the main view, reading this worker's data.
     pub fn lenses(&self) -> Vec<Box<dyn flynnos_ui_core::Lens>> {
-        crate::gem::lenses_over(self.shared())
+        let gem = crate::gem_backend::McpGem::new(self.spawn.clone(), self.data_dir.clone());
+        crate::gem::lenses_over(self.shared(), Box::new(gem))
     }
 }
 
