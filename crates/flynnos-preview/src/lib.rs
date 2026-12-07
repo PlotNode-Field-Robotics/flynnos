@@ -255,22 +255,25 @@ impl Worker {
                 }
             }
         }
-        // then the exit status, against the same deadline
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break Some(s),
-                Ok(None) if Instant::now() >= deadline => {
+        // then the exit, against the same deadline, without reaping it: an
+        // exited but unreaped leader keeps its pid and process group, so the
+        // group kill below can never hit a reused group
+        let pid = child.id();
+        loop {
+            match exited_unreaped(pid) {
+                Ok(true) => break,
+                Ok(false) if Instant::now() >= deadline => {
                     late = true;
-                    break None;
+                    break;
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
-                Err(_) => break None,
+                Ok(false) => std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => break,
             }
-        };
-        // always: nothing the worker started outlives the job
-        kill_group(child.id());
+        }
+        // always, before reaping: nothing the worker started outlives the job
+        kill_group(pid);
         let _ = child.kill();
-        let _ = child.wait();
+        let status = child.wait().ok();
         if err.is_empty()
             && let Ok((false, b)) = rx.recv_timeout(Duration::from_millis(20))
         {
@@ -307,7 +310,57 @@ impl Worker {
     }
 }
 
-/// SIGKILL the worker's whole process group (it is the group leader).
+/// Has `pid` (our child) exited? Checked with `waitid(WEXITED | WNOWAIT |
+/// WNOHANG)`, which leaves it unreaped.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    let p = libc::id_t::from(pid);
+    // SAFETY: waitid writes one siginfo_t into a zeroed local; with WNOWAIT
+    // the child stays a zombie for the reaping wait() below.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let r = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            p,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: si_pid is valid to read after a successful waitid.
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[allow(unsafe_code)]
+fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    let p = libc::id_t::from(pid);
+    // SAFETY: as on Linux; macOS has waitid with WNOWAIT too.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let r = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            p,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.si_pid != 0)
+}
+
+#[cfg(not(unix))]
+fn exited_unreaped(_: u32) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+/// SIGKILL the worker's whole process group (it is the group leader, not
+/// yet reaped).
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn kill_group(pid: u32) {
@@ -375,6 +428,10 @@ impl Cache {
         let mut b = Vec::new();
         f.take(4 * 1024 * 1024).read_to_end(&mut b).ok()?;
         let v: Value = serde_json::from_slice(&b).ok()?;
+        // a stored answer must still meet today's jail policy
+        if !jail::Applied::meets_policy(&v["jail"]) {
+            return None;
+        }
         let result = validate::result(media, &v["result"]).ok()?;
         Some(Outcome::Done {
             result,
@@ -382,7 +439,8 @@ impl Cache {
         })
     }
 
-    /// Store a final result; a failure is not stored.
+    /// Store a final result. A failure is not stored, nor is `deferred`
+    /// (it means "not possible here yet": a later box may have pdfium).
     pub fn put(
         &self,
         blob: &flynnos_blobs::BlobId,
@@ -390,7 +448,7 @@ impl Cache {
         pdfium: Option<&str>,
         o: &Outcome,
     ) -> std::io::Result<()> {
-        if matches!(o, Outcome::Failed { .. }) {
+        if matches!(o, Outcome::Failed { .. }) || o.kind() == "deferred" {
             return Ok(());
         }
         let p = self.path(&Self::key(blob, media, pdfium));
@@ -420,6 +478,11 @@ impl Cache {
         blob: &flynnos_blobs::BlobId,
         media: &str,
     ) -> Outcome {
+        // the pdfium build is part of the key: a worker with pdfium must say
+        // which one, or its PDF results would be mixed with another's
+        if w.pdfium.is_some() && w.pdfium_id.is_none() {
+            return failed("a worker with pdfium needs a pdfium_id to use the cache");
+        }
         let pid = w.pdfium_id.as_deref();
         if let Some(o) = self.get(blob, media, pid) {
             return o;

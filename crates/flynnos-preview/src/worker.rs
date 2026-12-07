@@ -122,12 +122,86 @@ fn probe() -> Value {
         let setsid = libc::setsid() >= 0;
         (kill_parent, kill_all, pidfd, pid > 0, setsid)
     };
+    // the next ones are refused by the allow list itself: each is true
+    // unless the call failed with EPERM
+    let eperm = |r: i64| -> bool {
+        !(r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+    };
+    // SAFETY: each call gets valid pointers to locals or null where the
+    // kernel allows it; mappings that succeed are unmapped at once.
+    let (mmap_exec, mprotect_exec, ptrace, vm_write, read_fd1, write_fd0, tgkill_other, x32) = unsafe {
+        let len = 4096;
+        let m = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        let mmap_exec = m != libc::MAP_FAILED;
+        if mmap_exec {
+            libc::munmap(m, len);
+        }
+        let rw = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        let mprotect_exec = rw != libc::MAP_FAILED
+            && libc::mprotect(rw, len, libc::PROT_READ | libc::PROT_EXEC) == 0;
+        if rw != libc::MAP_FAILED {
+            libc::munmap(rw, len);
+        }
+        let ptrace = eperm(libc::syscall(
+            libc::SYS_ptrace,
+            libc::PTRACE_PEEKDATA,
+            ppid,
+            0,
+            0,
+        ));
+        let vm_write = eperm(libc::syscall(
+            libc::SYS_process_vm_writev,
+            ppid,
+            std::ptr::null::<libc::iovec>(),
+            0,
+            std::ptr::null::<libc::iovec>(),
+            0,
+            0,
+        ));
+        let mut b = [0u8; 1];
+        let read_fd1 = eperm(libc::syscall(libc::SYS_read, 1, b.as_mut_ptr(), 1));
+        let write_fd0 = eperm(libc::syscall(libc::SYS_write, 0, b.as_ptr(), 1));
+        let tgkill_other = eperm(libc::syscall(libc::SYS_tgkill, ppid, ppid, 0));
+        // an x32-numbered call (x86_64 only): never allowed, even for a
+        // call whose plain number is (getpid)
+        #[cfg(target_arch = "x86_64")]
+        let x32 = eperm(libc::syscall(0x4000_0000 | libc::SYS_getpid));
+        #[cfg(not(target_arch = "x86_64"))]
+        let x32 = false;
+        (
+            mmap_exec,
+            mprotect_exec,
+            ptrace,
+            vm_write,
+            read_fd1,
+            write_fd0,
+            tgkill_other,
+            x32,
+        )
+    };
     let stdin_fd = std::io::stdin().as_raw_fd();
     json!({"kind": "probe", "open_file": open_file, "open_proc_mem": open_proc_mem,
         "list_dir": list_dir, "stat_path": stat_path, "write_file": write_file,
         "unlink": unlink, "rename": rename, "tcp_socket": tcp_socket, "udp_socket": udp_socket,
         "exec": exec, "kill_parent": kill_parent, "kill_all": kill_all, "pidfd_open": pidfd,
-        "fork": fork, "setsid": setsid, "stdin_fd": stdin_fd})
+        "fork": fork, "setsid": setsid, "mmap_exec": mmap_exec, "mprotect_exec": mprotect_exec,
+        "ptrace": ptrace, "process_vm_writev": vm_write, "read_fd1": read_fd1,
+        "write_fd0": write_fd0, "tgkill_other": tgkill_other, "x32_syscall": x32,
+        "stdin_fd": stdin_fd})
 }
 
 #[cfg(not(target_os = "linux"))]
