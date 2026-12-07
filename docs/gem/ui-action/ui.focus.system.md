@@ -7,4 +7,8 @@ spec_hash: 8a48cc1f3eb69888
 
 # ui.focus.system
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Focuses the System · ARCADE pane.
+
+Example: Press `s` from Logs: the System pane takes the focus. (In the Tickets pane `s` sorts, so use the palette there.)
+
+Why: One key per pane gets you anywhere in one press.

@@ -7,4 +7,8 @@ spec_hash: 8f9a0bae8f7ac655
 
 # ui.quit
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Quits PORTAL. It works from every state, including the palette and the hint labels.
+
+Example: Press `cmd-q`.
+
+Why: Leaving must never depend on where you are.

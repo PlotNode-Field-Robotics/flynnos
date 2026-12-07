@@ -7,4 +7,8 @@ spec_hash: 1db115951e40f62a
 
 # ui.text.reset
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Puts the text size back to its default for this screen.
+
+Example: After pressing `cmd-+` a few times, press `cmd-0` to be back at the normal size. At the default size it does nothing.
+
+Why: One key to undo any amount of zooming.
