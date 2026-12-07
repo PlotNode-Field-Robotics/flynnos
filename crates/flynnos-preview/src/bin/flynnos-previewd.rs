@@ -8,7 +8,8 @@
 //!
 //! Under systemd it takes its socket from socket activation; otherwise it
 //! binds `--socket`. `--worker` defaults to `flynnos-preview` beside this
-//! program. `--pdfium` is used when the file is there (else PDFs come back
+//! program. `--pdfium` must be a pinned, root-owned build (else the service refuses to
+//! start); without one (or no file there) PDFs come back
 //! `deferred`). Linux only: elsewhere it exits 3.
 
 use flynnos_preview::{Limits, Worker, service};
@@ -74,10 +75,21 @@ fn main() {
         .filter(|p| p.is_file())
         .unwrap_or_else(|| die(2, &format!("no worker at {}", exe.display())));
     let mut w = Worker::new(exe, Limits::default());
-    let pdfium = pdfium
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .filter(|p| p.is_file());
-    let pdfium_id = pdfium.as_deref().and_then(service::pdfium_id_of);
+    // a libpdfium must pass the pin and ownership checks, or the service
+    // does not start (fail closed); none given: PDFs come back `deferred`
+    let (pdfium, pdfium_id) = match pdfium {
+        None => (None, None),
+        // the unit always names the standard path; no library there is fine
+        Some(p) if !p.exists() => (None, None),
+        Some(p) => {
+            let p = std::fs::canonicalize(&p)
+                .unwrap_or_else(|e| die(2, &format!("--pdfium {}: {e}", p.display())));
+            match service::check_pdfium(&p) {
+                Ok(id) => (Some(p), Some(id)),
+                Err(e) => die(2, &format!("--pdfium {}: {e}", p.display())),
+            }
+        }
+    };
     w.pdfium = pdfium;
     w.pdfium_id = pdfium_id.clone();
     let l = service::listener(socket.as_deref()).unwrap_or_else(|e| die(2, &e.to_string()));

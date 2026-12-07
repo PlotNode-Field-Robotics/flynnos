@@ -297,17 +297,37 @@ WantedBy=multi-user.target
 }
 
 /// Check a libpdfium before the preview service may load it: absent is fine
-/// (`Ok(false)`: PDFs are `deferred`); present, it must be a regular file
-/// (not a link), owned by `owner_uid`, mode exactly 0644, and its SHA-256
-/// must be [`PDFIUM_SHA256`].
+/// (`Ok(false)`: PDFs are `deferred`); present, its directory must be owned
+/// by `owner_uid` and not group/other writable, and the file, opened once
+/// without following a link and checked through that descriptor, must be a
+/// regular file owned by `owner_uid`, mode exactly 0644, with SHA-256
+/// [`PDFIUM_SHA256`].
 #[cfg(unix)]
 pub fn check_pdfium(path: &Path, owner_uid: u32) -> Result<bool, String> {
-    use std::os::unix::fs::MetadataExt;
-    let m = match fs::symlink_metadata(path) {
-        Ok(m) => m,
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let mut f = match f {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err("not a regular file (a link)".into());
+        }
         Err(e) => return Err(e.to_string()),
     };
+    if let Some(dir) = path.parent() {
+        let d = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+        if !d.is_dir() || d.uid() != owner_uid || d.mode() & 0o022 != 0 {
+            return Err(format!(
+                "its directory {} must be owned by uid {owner_uid} and not group/other writable",
+                dir.display()
+            ));
+        }
+    }
+    let m = f.metadata().map_err(|e| e.to_string())?;
     if !m.file_type().is_file() {
         return Err("not a regular file".into());
     }
@@ -317,7 +337,8 @@ pub fn check_pdfium(path: &Path, owner_uid: u32) -> Result<bool, String> {
     if m.uid() != owner_uid {
         return Err(format!("owned by uid {}, not {owner_uid}", m.uid()));
     }
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     let hex: String = disc_sha256::sha256(&bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -823,6 +844,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("fpdfium-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
         let p = d.join("libpdfium.so");
         assert_eq!(check_pdfium(&p, 0), Ok(false), "absent is fine");
         fs::write(&p, b"not the pinned build").unwrap();
@@ -839,6 +861,9 @@ mod tests {
         let l = d.join("link.so");
         std::os::unix::fs::symlink(&p, &l).unwrap();
         assert!(check_pdfium(&l, me).unwrap_err().contains("regular"));
+        // a group-writable directory is refused before the hash is read
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(check_pdfium(&p, me).unwrap_err().contains("directory"));
         let _ = fs::remove_dir_all(&d);
     }
 

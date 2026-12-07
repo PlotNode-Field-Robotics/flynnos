@@ -77,7 +77,7 @@ jobs:
           esac
           d="$RUNNER_TEMP/pdfium"
           mkdir -p "$d"
-          curl -fsSL --retry 3 -o "$d/pdfium.tgz" "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8193/pdfium-$a.tgz"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$d/pdfium.tgz" "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8193/pdfium-$a.tgz"
           echo "$sum  $d/pdfium.tgz" | sha256sum -c -
           tar -xzf "$d/pdfium.tgz" -C "$d"
           echo "FLYNNOS_PDFIUM_LIB=$d/lib/libpdfium.so" >> "$GITHUB_ENV"
