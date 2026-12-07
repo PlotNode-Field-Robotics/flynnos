@@ -422,17 +422,40 @@ pub trait Reach: Send + Sync {
     fn reach(&self, host: &str, port: u16, timeout: Duration) -> Result<u64, String>;
 }
 
+/// Name lookups running now (see [`lookup_within`]).
+static LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The most name lookups left running at once.
+const LOOKUPS_MAX: usize = 8;
+
 /// Run a name lookup, waiting for it no longer than `timeout`. The system
 /// resolver has no deadline of its own, so it runs on a thread; one still
 /// stuck inside the resolver is left to finish alone.
+///
+/// At most [`LOOKUPS_MAX`] lookups run at once: a resolver that never returns
+/// must not pile up one thread per check on a small box. Past that the check
+/// fails ("name lookup busy") until one of them ends.
 fn lookup_within<F>(f: F, timeout: Duration) -> Result<Vec<std::net::SocketAddr>, String>
 where
     F: FnOnce() -> std::io::Result<Vec<std::net::SocketAddr>> + Send + 'static,
 {
+    use std::sync::atomic::Ordering;
+    if LOOKUPS.fetch_add(1, Ordering::SeqCst) >= LOOKUPS_MAX {
+        LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+        return Err("name lookup busy".into());
+    }
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
+    let spawned = std::thread::Builder::new()
+        .name("up-lookup".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let r = f();
+            LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+            let _ = tx.send(r);
+        });
+    if spawned.is_err() {
+        LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+        return Err("name lookup could not start".into());
+    }
     match rx.recv_timeout(timeout) {
         Ok(Ok(a)) => Ok(a),
         Ok(Err(_)) => Err("name not found".into()),
@@ -446,11 +469,17 @@ pub struct TcpReach;
 
 impl Reach for TcpReach {
     fn reach(&self, host: &str, port: u16, timeout: Duration) -> Result<u64, String> {
-        let name = host.to_string();
-        let addrs = lookup_within(
-            move || (name.as_str(), port).to_socket_addrs().map(|a| a.collect()),
-            timeout,
-        )?;
+        // an address needs no lookup (and no thread)
+        let addrs = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => vec![std::net::SocketAddr::new(ip, port)],
+            Err(_) => {
+                let name = host.to_string();
+                lookup_within(
+                    move || (name.as_str(), port).to_socket_addrs().map(|a| a.collect()),
+                    timeout,
+                )?
+            }
+        };
         if addrs.is_empty() {
             return Err("name not found".into());
         }
@@ -666,6 +695,8 @@ struct Tracker {
     alerted: bool,
     updating_since_ms: Option<i64>,
     reading_written_ms: Option<i64>,
+    /// The state the last ledger reading left it in (Unknown before any).
+    recorded: State,
 }
 
 /// What one target looks like right now, for `get @health` and PORTAL.
@@ -769,6 +800,7 @@ impl Monitor {
                     alerted: false,
                     updating_since_ms: None,
                     reading_written_ms: None,
+                    recorded: State::Unknown,
                 })
                 .collect(),
             up,
@@ -871,6 +903,9 @@ impl Monitor {
             if record && from != State::Unknown {
                 t.reading_written_ms = Some(now_ms);
             }
+            if record {
+                t.recorded = r.state;
+            }
             t.state = r.state;
             t.last_change_ms = Some(now_ms);
             fx.push(Effect::Transition {
@@ -883,6 +918,26 @@ impl Monitor {
                 at_ms: now_ms,
                 record,
             });
+        } else if t.recorded != State::Unknown
+            && t.recorded != t.state
+            && t.reading_written_ms
+                .is_none_or(|w| now_ms - w >= (READING_EVERY_S * 1000) as i64)
+        {
+            // a flap left the ledger on a state it is no longer in (say the
+            // last change written was Down -> Up, and it is Down again): once
+            // the window is over, write where it settled
+            fx.push(Effect::Transition {
+                id: t.cfg.id.clone(),
+                name: t.cfg.name.clone(),
+                asset: t.cfg.asset.clone(),
+                from: t.recorded,
+                to: t.state,
+                why: t.why.clone(),
+                at_ms: now_ms,
+                record: true,
+            });
+            t.reading_written_ms = Some(now_ms);
+            t.recorded = t.state;
         }
         // "Updating" for too long is a problem too (for the alert only: the
         // state stays Updating, and the checks keep their normal rhythm)
@@ -1596,6 +1651,46 @@ port = 445
         m.record(0, down(), 400_000);
         let fx = m.record(0, down(), 405_000);
         assert_eq!(rec(&fx), Some(true));
+    }
+
+    #[test]
+    fn a_flap_that_settles_down_gets_its_reading_after_the_window() {
+        let mut m = mon(false);
+        m.record(0, up(), 0);
+        let written = |fx: &[Effect]| {
+            fx.iter()
+                .filter_map(|e| match e {
+                    Effect::Transition {
+                        from,
+                        to,
+                        record: true,
+                        ..
+                    } => Some((*from, *to)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // up -> down (written), down -> up (held back), up -> down (held back)
+        m.record(0, down(), 60_000);
+        assert_eq!(
+            written(&m.record(0, down(), 65_000)),
+            [(State::Up, State::Down)]
+        );
+        assert!(written(&m.record(0, up(), 70_000)).is_empty());
+        m.record(0, down(), 75_000);
+        assert!(written(&m.record(0, down(), 80_000)).is_empty());
+        // still down inside the window: nothing yet (the ledger says Down,
+        // which is where it is)
+        assert!(written(&m.record(0, down(), 200_000)).is_empty());
+        // a flap that ends Up: held back, then written once the window is over
+        assert!(written(&m.record(0, up(), 210_000)).is_empty());
+        assert!(written(&m.record(0, up(), 300_000)).is_empty());
+        assert_eq!(
+            written(&m.record(0, up(), 366_000)),
+            [(State::Down, State::Up)]
+        );
+        // and only once
+        assert!(written(&m.record(0, up(), 400_000)).is_empty());
     }
 
     #[test]

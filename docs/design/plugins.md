@@ -81,7 +81,8 @@ then Off, and within a state the important targets come first.
 - **Transitions** (Up to Down and so on) go in the ledger as a text reading on
   the target's asset; a probe that changes nothing is not recorded. A target
   that flaps gets at most one such reading every 5 minutes (a Down to Up after
-  an alert is always recorded); every change still goes in the daemon log.
+  an alert is always recorded, and where a flap settled is written once the 5
+  minutes are over); every change still goes in the daemon log.
 - Each asset gets a **last seen** time: the last moment a check passed.
 - **Important** targets (the EG4s, Home Assistant) that stay bad for longer than
   `down_alert_s` (default 5 minutes) put a question in **waiting on Flynn**. It
