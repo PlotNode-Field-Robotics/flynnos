@@ -158,6 +158,7 @@ fn write_once(args: &Args, cfg: &Config, policy: Policy, assign: &str) -> Result
             Err(e) => println!("current value: unreadable ({e})"),
         }
     }
+    registers::check_links(&mut client, reg, raw).map_err(|e| format!("refused: {e}"))?;
     if !args.yes {
         println!("dry run: nothing was sent. Add --yes to write it.");
         return Ok(());

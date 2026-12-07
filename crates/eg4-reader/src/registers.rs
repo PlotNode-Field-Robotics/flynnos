@@ -1,11 +1,18 @@
 //! The settings registers the map marks R/W (or W), their allowed values, and the
 //! checks every write goes through before a frame is built.
 //!
-//! Enums come from the HotNoob map (Apache-2.0; see NOTICE). Ranges the map
-//! gives (335 and 336: 0 to 900 min, 337: 1 to 90 days) are used as given. The
-//! map gives NO range for the voltage, current and frequency registers, so
-//! those bounds are conservative limits chosen for a 48 V system, marked
-//! `assumed` below, and must be checked against the EG4 manual.
+//! Enums come from the HotNoob map (Apache-2.0; see NOTICE). The map gives no
+//! range for the voltage, current and time registers, so those come from the
+//! EG4 3000EHV-48 user manual's LCD setting programs (`Bounds::Manual`, with the
+//! program number and page next to each). Page numbers are the printed page
+//! numbers of manual rev 1.0.5; V2 manual 1.3.6 has the same options. Only
+//! battery overvoltage protection (323) has no LCD program; its bound is
+//! `Bounds::Assumed`, capped at the spec sheet's 63 V overcharge protection.
+//!
+//! The manual also ties some settings to each other (bulk >= float, "back to
+//! battery" above "back to utility", cut-off below "back to utility"). Those
+//! rules are in [`LINKS`] and are checked against the inverter's current values
+//! before a write goes out.
 
 use crate::modbus::{Client, Transport};
 
@@ -17,7 +24,11 @@ pub enum Kind {
     Number {
         min: f64,
         max: f64,
+        /// The register's unit (0.1 for a 0.1 V register).
         step: f64,
+        /// The smallest change the setting accepts, a multiple of `step`
+        /// (5 min for the equalization times). Also the HA number's step.
+        increment: f64,
         unit: &'static str,
         device_class: Option<&'static str>,
         /// Where the bounds come from.
@@ -31,7 +42,9 @@ pub enum Kind {
 pub enum Bounds {
     /// Stated in the register map.
     Map,
-    /// A conservative limit we chose; verify against the manual.
+    /// Stated in the EG4 3000EHV-48 user manual (setting programs).
+    Manual,
+    /// A conservative limit we chose; not stated in the manual.
     Assumed,
 }
 
@@ -85,35 +98,53 @@ const TURN_ON_MODE: &[(u16, &str)] = &[
     (2, "Remote only"),
 ];
 const REMOTE_SWITCH: &[(u16, &str)] = &[(0, "Remote shutdown"), (1, "Remote turn-on")];
+/// 320 (0.1 V): manual program 08, p. 20: 110, 115 or 120 V only.
+const OUTPUT_VOLTAGE: &[(u16, &str)] = &[(1100, "110 V"), (1150, "115 V"), (1200, "120 V")];
+/// 332 (0.1 A): manual program 02, p. 19: 10 to 80 A in 10 A steps.
+const MAX_CHARGING_CURRENT: &[(u16, &str)] = &[
+    (100, "10 A"),
+    (200, "20 A"),
+    (300, "30 A"),
+    (400, "40 A"),
+    (500, "50 A"),
+    (600, "60 A"),
+    (700, "70 A"),
+    (800, "80 A"),
+];
+/// 333 (0.1 A): manual program 11, p. 20: 2 A, then 10 to 80 A in 10 A steps.
+const MAX_MAINS_CHARGING_CURRENT: &[(u16, &str)] = &[
+    (20, "2 A"),
+    (100, "10 A"),
+    (200, "20 A"),
+    (300, "30 A"),
+    (400, "40 A"),
+    (500, "50 A"),
+    (600, "60 A"),
+    (700, "70 A"),
+    (800, "80 A"),
+];
 
-const fn volts(min: f64, max: f64) -> Kind {
+const fn volts(min: f64, max: f64, bounds: Bounds) -> Kind {
     Kind::Number {
         min,
         max,
         step: 0.1,
+        increment: 0.1,
         unit: "V",
         device_class: Some("voltage"),
-        bounds: Bounds::Assumed,
+        bounds,
     }
 }
-const fn amps(min: f64, max: f64) -> Kind {
-    Kind::Number {
-        min,
-        max,
-        step: 0.1,
-        unit: "A",
-        device_class: Some("current"),
-        bounds: Bounds::Assumed,
-    }
-}
+/// Manual programs 35 and 36: 5 to 900 min in 5 min steps (the map says 0 to 900).
 const fn minutes(min: f64, max: f64) -> Kind {
     Kind::Number {
         min,
         max,
         step: 1.0,
+        increment: 5.0,
         unit: "min",
         device_class: None,
-        bounds: Bounds::Map,
+        bounds: Bounds::Manual,
     }
 }
 
@@ -185,7 +216,7 @@ pub static REGISTERS: &[Reg] = &[
         320,
         "output_voltage",
         "Output voltage setting",
-        volts(100.0, 127.0),
+        Kind::Enum(OUTPUT_VOLTAGE),
     ),
     reg(
         321,
@@ -197,37 +228,45 @@ pub static REGISTERS: &[Reg] = &[
         323,
         "battery_ovp",
         "Battery overvoltage protection",
-        volts(44.0, 64.0),
+        // No LCD program; spec sheet: overcharge protection 63 V. Must stay
+        // above the bulk voltage (LINKS).
+        volts(48.0, 63.0, Bounds::Assumed),
     ),
     reg(
         324,
         "max_charging_voltage",
         "Max charging voltage",
-        volts(44.0, 60.0),
+        // Program 26, p. 23: 48.0 to 62.0 V; kept at 60.0 V (LiFePO4 safe).
+        volts(48.0, 60.0, Bounds::Manual),
     ),
     reg(
         325,
         "floating_voltage",
         "Floating charging voltage",
-        volts(44.0, 60.0),
+        // Program 27, p. 23: 48.0 V up to program 26.
+        volts(48.0, 60.0, Bounds::Manual),
     ),
     reg(
         326,
         "discharge_recovery",
         "Battery discharge recovery (mains)",
-        volts(40.0, 60.0),
+        // Program 13 ("back to battery"), p. 21: 48 to 62 V, at most program
+        // 26 - 0.4 V and above program 12.
+        volts(48.0, 62.0, Bounds::Manual),
     ),
     reg(
         327,
         "low_protection_mains",
         "Battery low protection (mains)",
-        volts(40.0, 60.0),
+        // Program 12 ("back to utility"), p. 21: 44.0 to 57.2 V, below program 13.
+        volts(44.0, 57.2, Bounds::Manual),
     ),
     reg(
         329,
         "low_protection_offgrid",
         "Battery low protection (off-grid)",
-        volts(40.0, 60.0),
+        // Program 29 (low DC cut-off), p. 24: 40.0 to 54.0 V, below program 12.
+        volts(40.0, 54.0, Bounds::Manual),
     ),
     reg(
         331,
@@ -239,35 +278,38 @@ pub static REGISTERS: &[Reg] = &[
         332,
         "max_charging_current",
         "Max charging current",
-        amps(0.0, 100.0),
+        Kind::Enum(MAX_CHARGING_CURRENT),
     ),
     reg(
         333,
         "max_mains_charging_current",
         "Max mains charging current",
-        amps(0.0, 100.0),
+        Kind::Enum(MAX_MAINS_CHARGING_CURRENT),
     ),
     reg(
         334,
         "eq_voltage",
         "Equalization charging voltage",
-        volts(44.0, 64.0),
+        // Program 34, p. 25: 48 to 64 V.
+        volts(48.0, 64.0, Bounds::Manual),
     ),
-    reg(335, "eq_time", "Equalization time", minutes(0.0, 900.0)),
+    reg(335, "eq_time", "Equalization time", minutes(5.0, 900.0)),
     reg(
         336,
         "eq_timeout",
         "Equalization timeout exit",
-        minutes(0.0, 900.0),
+        minutes(5.0, 900.0),
     ),
     reg(
         337,
         "eq_interval",
         "Equalization interval",
         Kind::Number {
+            // Map: 1 to 90 days (program 37, p. 25, allows 0; 0 is not used).
             min: 1.0,
             max: 90.0,
             step: 1.0,
+            increment: 1.0,
             unit: "d",
             device_class: None,
             bounds: Bounds::Map,
@@ -373,6 +415,7 @@ impl Reg {
                 min,
                 max,
                 step,
+                increment,
                 unit,
                 ..
             } => {
@@ -386,6 +429,10 @@ impl Reg {
                 let raw = (v / step).round();
                 if (raw * step - v).abs() > step * 1e-6 {
                     return Err(format!("{v} is not a multiple of {step} {unit}"));
+                }
+                let k = v / increment;
+                if (k - k.round()).abs() > 1e-6 {
+                    return Err(format!("{v} is not a multiple of {increment} {unit}"));
                 }
                 if !(0.0..=f64::from(u16::MAX)).contains(&raw) {
                     return Err("value does not fit the register".into());
@@ -431,6 +478,155 @@ pub fn check_write(policy: Policy, r: u16, text: &str) -> Result<(&'static Reg, 
     Ok((reg, raw))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rel {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// A rule between two settings: the new raw value of `reg` must be `rel` the
+/// current raw value of `other` plus `offset` (raw units).
+#[derive(Debug, PartialEq)]
+pub struct Link {
+    pub reg: u16,
+    pub rel: Rel,
+    pub other: u16,
+    pub offset: i32,
+    pub why: &'static str,
+}
+
+const fn link(reg: u16, rel: Rel, other: u16, offset: i32, why: &'static str) -> Link {
+    Link {
+        reg,
+        rel,
+        other,
+        offset,
+        why,
+    }
+}
+
+/// Cross-setting rules from the manual (and one assumed: overvoltage protection
+/// above bulk). Each rule is listed from both sides, so writing either register
+/// checks it. Raw units are 0.1 V.
+pub static LINKS: &[Link] = &[
+    // Program 26 >= program 27 (p. 23).
+    link(
+        324,
+        Rel::Ge,
+        325,
+        0,
+        "bulk must be at least float (manual program 26)",
+    ),
+    link(
+        325,
+        Rel::Le,
+        324,
+        0,
+        "float must be at most bulk (manual program 26)",
+    ),
+    // Program 13 <= program 26 - 0.4 V (p. 21).
+    link(
+        324,
+        Rel::Ge,
+        326,
+        4,
+        "bulk must be at least back-to-battery + 0.4 V (manual program 13)",
+    ),
+    link(
+        326,
+        Rel::Le,
+        324,
+        -4,
+        "back-to-battery must be at most bulk - 0.4 V (manual program 13)",
+    ),
+    // Program 13 > program 12 (p. 21).
+    link(
+        326,
+        Rel::Gt,
+        327,
+        0,
+        "back-to-battery must be above back-to-utility (manual program 13)",
+    ),
+    link(
+        327,
+        Rel::Lt,
+        326,
+        0,
+        "back-to-utility must be below back-to-battery (manual program 12)",
+    ),
+    // Program 29 < program 12 (p. 24).
+    link(
+        327,
+        Rel::Gt,
+        329,
+        0,
+        "back-to-utility must be above low DC cut-off (manual program 29)",
+    ),
+    link(
+        329,
+        Rel::Lt,
+        327,
+        0,
+        "low DC cut-off must be below back-to-utility (manual program 29)",
+    ),
+    // Assumed: overvoltage protection above the bulk voltage, or charging faults.
+    link(
+        323,
+        Rel::Gt,
+        324,
+        0,
+        "overvoltage protection must be above bulk (assumed)",
+    ),
+    link(
+        324,
+        Rel::Lt,
+        323,
+        0,
+        "bulk must be below overvoltage protection (assumed)",
+    ),
+];
+
+impl Link {
+    /// Does `raw` (the new value of `reg`) satisfy the rule, given `other`'s value?
+    pub fn holds(&self, raw: u16, other: u16) -> bool {
+        let a = i32::from(raw);
+        let b = i32::from(other) + self.offset;
+        match self.rel {
+            Rel::Lt => a < b,
+            Rel::Le => a <= b,
+            Rel::Gt => a > b,
+            Rel::Ge => a >= b,
+        }
+    }
+}
+
+/// Check the [`LINKS`] rules for writing `raw` to `r`, reading the related
+/// registers from the inverter. A related register that cannot be read refuses
+/// the write (it cannot be checked).
+pub fn check_links<T: Transport>(client: &mut Client<T>, r: u16, raw: u16) -> Result<(), Refusal> {
+    for l in LINKS.iter().filter(|l| l.reg == r) {
+        let other = client
+            .read_holding(l.other, 1)
+            .ok()
+            .and_then(|v| v.first().copied())
+            .ok_or_else(|| {
+                Refusal::Invalid(format!(
+                    "cannot read register {} to check: {}",
+                    l.other, l.why
+                ))
+            })?;
+        if !l.holds(raw, other) {
+            return Err(Refusal::Invalid(format!(
+                "{} (register {} is {other} raw, new value {raw} raw)",
+                l.why, l.other
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The result of a write that went out.
 #[derive(Debug, PartialEq)]
 pub enum WriteOutcome {
@@ -472,7 +668,9 @@ pub fn perform_write<T: Transport>(
     source: &str,
     log: &mut dyn FnMut(String),
 ) -> Result<WriteOutcome, WriteError> {
-    let (reg, raw) = match check_write(policy, r, text) {
+    let checked = check_write(policy, r, text)
+        .and_then(|(reg, raw)| check_links(client, r, raw).map(|()| (reg, raw)));
+    let (reg, raw) = match checked {
         Ok(x) => x,
         Err(e) => {
             log(format!(
@@ -557,9 +755,17 @@ mod tests {
             assert!(by_key(r.key).is_some());
             match &r.kind {
                 Kind::Enum(o) => assert!(!o.is_empty()),
-                Kind::Number { min, max, step, .. } => {
+                Kind::Number {
+                    min,
+                    max,
+                    step,
+                    increment,
+                    ..
+                } => {
                     assert!(min <= max && *step > 0.0);
                     assert!(*max / step <= f64::from(u16::MAX));
+                    let k = increment / step;
+                    assert!((k - k.round()).abs() < 1e-9 && k >= 1.0);
                 }
                 Kind::Action => {}
             }
@@ -582,12 +788,16 @@ mod tests {
     }
 
     #[test]
-    fn map_ranges() {
-        assert_eq!(check_write(ON, 335, "0").unwrap().1, 0);
+    fn map_and_manual_ranges() {
+        // Programs 35/36: 5 to 900 min in 5 min steps.
+        assert!(check_write(ON, 335, "0").is_err());
+        assert_eq!(check_write(ON, 335, "5").unwrap().1, 5);
         assert_eq!(check_write(ON, 335, "900").unwrap().1, 900);
         assert!(check_write(ON, 335, "901").is_err());
         assert!(check_write(ON, 335, "-1").is_err());
         assert!(check_write(ON, 335, "1.5").is_err());
+        assert!(check_write(ON, 335, "62").is_err());
+        assert!(check_write(ON, 336, "0").is_err());
         assert_eq!(check_write(ON, 336, "900").unwrap().1, 900);
         assert!(check_write(ON, 336, "901").is_err());
         assert_eq!(check_write(ON, 337, "1").unwrap().1, 1);
@@ -612,14 +822,96 @@ mod tests {
     #[test]
     fn numbers_scale_and_bound() {
         assert_eq!(check_write(ON, 324, "56.4").unwrap().1, 564);
-        assert_eq!(check_write(ON, 332, "60").unwrap().1, 600);
+        assert_eq!(check_write(ON, 332, "600").unwrap().1, 600);
         assert!(check_write(ON, 324, "70").is_err());
         assert!(check_write(ON, 324, "30").is_err());
         assert!(check_write(ON, 324, "56.45").is_err());
         assert!(check_write(ON, 324, "NaN").is_err());
         assert!(check_write(ON, 324, "inf").is_err());
         assert!(check_write(ON, 332, "1000").is_err());
-        assert_eq!(check_write(ON, 320, "120").unwrap().1, 1200);
+        assert_eq!(check_write(ON, 320, "120 V").unwrap().1, 1200);
+        assert!(check_write(ON, 320, "118").is_err());
+        assert!(check_write(ON, 320, "1180").is_err());
+    }
+
+    #[test]
+    fn manual_bounds() {
+        // Program 26/27/34: from 48 V.
+        for r in [324, 325, 334, 326] {
+            assert!(check_write(ON, r, "47.9").is_err(), "{r}");
+            assert!(check_write(ON, r, "48").is_ok(), "{r}");
+        }
+        assert!(check_write(ON, 324, "60.1").is_err());
+        assert!(check_write(ON, 334, "64.1").is_err());
+        assert!(check_write(ON, 326, "62.1").is_err());
+        // Program 12: 44.0 to 57.2 V.
+        assert!(check_write(ON, 327, "43.9").is_err());
+        assert!(check_write(ON, 327, "57.3").is_err());
+        assert!(check_write(ON, 327, "57.2").is_ok());
+        // Program 29: 40.0 to 54.0 V.
+        assert!(check_write(ON, 329, "54.1").is_err());
+        assert!(check_write(ON, 329, "40").is_ok());
+        // 323: capped at the spec's 63 V overcharge protection.
+        assert!(check_write(ON, 323, "63.1").is_err());
+        // Program 02: 10..80 A in 10 A steps; program 11 adds 2 A.
+        assert_eq!(check_write(ON, 332, "60 A").unwrap().1, 600);
+        assert!(check_write(ON, 332, "1000").is_err());
+        assert!(check_write(ON, 332, "550").is_err());
+        assert!(check_write(ON, 332, "2 A").is_err());
+        assert_eq!(check_write(ON, 333, "2 A").unwrap().1, 20);
+        assert!(check_write(ON, 333, "90 A").is_err());
+    }
+
+    #[test]
+    fn links_hold_both_ways() {
+        let l = |r: u16, o: u16| LINKS.iter().find(|l| l.reg == r && l.other == o).unwrap();
+        assert!(l(324, 325).holds(564, 540));
+        assert!(!l(324, 325).holds(530, 540));
+        assert!(l(325, 324).holds(564, 564));
+        assert!(!l(326, 324).holds(562, 564));
+        assert!(l(326, 324).holds(560, 564));
+        assert!(!l(327, 326).holds(520, 520));
+        assert!(!l(329, 327).holds(460, 460));
+        assert!(!l(323, 324).holds(564, 564));
+        // Every rule has its mirror.
+        for a in LINKS {
+            assert!(
+                LINKS.iter().any(|b| b.reg == a.other && b.other == a.reg),
+                "{a:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn linked_write_reads_the_other_register_first() {
+        // Float 55.0 V while bulk reads 54.0 V: refused, nothing written.
+        let mut c = Client::new(Mock::new(vec![reply(1, 3, &[540])]), opts());
+        let out = perform_write(&mut c, ON, "inv", 325, "55", "cli", &mut |_| {});
+        assert!(matches!(out, Err(WriteError::Refused(Refusal::Invalid(_)))));
+        let w = c.into_transport().written;
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0][1], 3);
+        // Unreadable related register: refused too.
+        let mut c = Client::new(Mock::new(vec![]), opts());
+        let out = perform_write(&mut c, ON, "inv", 325, "54", "cli", &mut |_| {});
+        assert!(matches!(out, Err(WriteError::Refused(_))));
+        assert!(c.into_transport().written.iter().all(|w| w[1] == 3));
+        // Float 54.0 V under bulk 56.4 V: read bulk, old, write, read back.
+        let mock = Mock::new(vec![
+            reply(1, 3, &[564]),
+            reply(1, 3, &[540]),
+            echo(325, 540),
+            reply(1, 3, &[540]),
+        ]);
+        let mut c = Client::new(mock, opts());
+        let out = perform_write(&mut c, ON, "inv", 325, "54", "cli", &mut |_| {});
+        assert_eq!(
+            out,
+            Ok(WriteOutcome::Ok {
+                old: Some(540),
+                new: 540
+            })
+        );
     }
 
     #[test]
@@ -770,6 +1062,7 @@ mod tests {
     fn display() {
         assert_eq!(by_reg(321).unwrap().display(6000), "60 Hz");
         assert_eq!(by_reg(324).unwrap().display(564), "56.4");
+        assert_eq!(by_reg(332).unwrap().display(600), "60 A");
         assert_eq!(by_reg(335).unwrap().display(30), "30");
         assert_eq!(by_reg(301).unwrap().display(9), "unknown (9)");
     }

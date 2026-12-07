@@ -110,8 +110,10 @@ Two switches, both **off** by default:
 Every write, from a control, the command line or an MQTT message:
 
 - is checked against the register's allowed values first (enum members only;
-  numbers in range and on the step; the map's own ranges for 335, 336 and 337),
-  and refused with a log line otherwise;
+  numbers in range and on the step), and against the manual's rules between
+  settings (bulk >= float, back-to-battery above back-to-utility, cut-off below
+  back-to-utility; the related register is read from the inverter first), and
+  refused with a log line otherwise;
 - reads the old value, writes it (Modbus function 06), reads it back and
   compares; a mismatch or an unreadable read-back is logged as an error;
 - is logged in the add-on log with register, old value, new value and source
@@ -120,12 +122,15 @@ Every write, from a control, the command line or an MQTT message:
 Warning flags (108 and 109) are marked R/W in the register map, but they are
 status flags the inverter sets itself, so they are never writable here.
 
-**Limits are partly assumed.** The register map gives ranges only for 335, 336
-and 337. Voltage, current and output-frequency limits are conservative
-bounds chosen for a 48 V system (see `crates/eg4-reader/src/registers.rs`), not
-values from the manual. Compare them with your inverter manual and battery
-specification before enabling writes. A wrong charge voltage can damage a
-battery. You use writes at your own risk.
+**Where the limits come from.** Ranges and option lists follow the setting
+programs of the EG4 3000EHV-48 user manual (output voltage 110/115/120 V,
+charging current 10 to 80 A, mains charging current 2 or 10 to 80 A, bulk and
+float from 48 V, back-to-utility 44.0 to 57.2 V, cut-off 40.0 to 54.0 V,
+equalization 48 to 64 V and 5 to 900 min in 5 min steps). Bulk is capped at
+60.0 V, below the manual's 62.0 V. Battery overvoltage protection (323) has no
+manual program; it is capped at the spec sheet's 63 V and must stay above bulk.
+Check the values against your battery specification before enabling writes. A
+wrong charge voltage can damage a battery. You use writes at your own risk.
 
 ## Command line (bench testing)
 

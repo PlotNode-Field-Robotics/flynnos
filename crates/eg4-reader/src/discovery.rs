@@ -364,7 +364,7 @@ pub fn messages(dev: &DeviceInfo<'_>, opts: &Options<'_>) -> Vec<(String, String
                     Kind::Number {
                         min,
                         max,
-                        step,
+                        increment,
                         unit,
                         device_class,
                         ..
@@ -375,7 +375,7 @@ pub fn messages(dev: &DeviceInfo<'_>, opts: &Options<'_>) -> Vec<(String, String
                     p.insert("command_topic".into(), json!(topics.command(reg.key)));
                     p.insert("min".into(), json!(min));
                     p.insert("max".into(), json!(max));
-                    p.insert("step".into(), json!(step));
+                    p.insert("step".into(), json!(increment));
                     p.insert("mode".into(), json!("box"));
                     p.insert("unit_of_measurement".into(), json!(unit));
                     if let Some(d) = device_class {
