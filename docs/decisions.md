@@ -429,3 +429,13 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (12:46, 12:55)
 Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (13:41).
 1. The EG4 add-on keeps exactly two switches: `allow_writes`, and `allow_power_control` for reg 420 only. No other settings get extra gating ("I know what I am doing with it and what can break"). Don't propose more safety add-ons for his own use of the write side.
 2. The EcoFlow Delta Pro 3 (plus extra battery) joins Home Assistant through EcoFlow's official developer API keys (cloud), not Bluetooth, because the unit moves between the house build, the caravan and the shed. Flynn creates the keys.
+
+## F-050 (2026-12-07): Home Assistant dashboards, locations and own code
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (14:45–15:23). Design notes: everything-app `docs/design/ha-dashboards-sme.md` and `ha-theme-plotnode.md`.
+1. Claude may install third-party code (Marketplace integrations, cards, add-ons) for this work (14:45).
+2. Locations: HA floors = buildings (House, Utilities Shed, Pole Barn, Pump House, Caravan, …), areas = spots inside, labels = systems. Build them in HA now; once FlynnOS has places, sync HA → FlynnOS once, then FlynnOS → HA from then on.
+3. Views: Overview, Live Power, Batteries, Solar Charts, Totals (Energy dashboard), Security (Ring), Systems (ARCADE, Up status, network). Visually rich: icons and colors; the look is plotnode.io's gritty 80s Tron (Sawbones palette), more than PORTAL.
+4. Own code where the community falls short: a FlynnOS power-flow card (two EG4s, each inverter's AC output to the house, bank with BMS SOC, EcoFlow, charge rate, full at / lasts until, PV vs forecast, inverter temps and status); a live force-directed network map (all radios); a FlynnOS eero plugin in Rust (nodes, clients, which eero, band and signal, usage).
+5. Import Solar Assistant's 21-month archive (CDX-2) into HA long-term statistics.
+6. Batteries: a round-robin reader (connect, read, disconnect) instead of one held connection per pack; the EcoFlow over BLE (no developer keys).
+7. Later: a LAN traffic monitor; a local weather station and forecast tie-in; the pump-house Victron and gate systems.
