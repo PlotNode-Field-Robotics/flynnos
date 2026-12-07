@@ -980,6 +980,7 @@ dependencies = [
 name = "flynnos-platform"
 version = "0.1.0"
 dependencies = [
+ "disc-sha256",
  "jiff",
  "signal-hook",
 ]

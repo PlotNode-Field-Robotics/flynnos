@@ -72,15 +72,20 @@ binaries for macOS arm64/x86_64 and Linux arm64/x86_64 with `SHA256SUMS` and a
 build provenance attestation (`gh attestation verify <file> --repo
 PlotNode-Field-Robotics/flynnos`).
 
-Every push to `main` also builds the ARCADE binaries (`flynnosd`, `flynnos-mcp`, linux arm64,
-glibc 2.36 floor) on a free arm64 runner and publishes them to the rolling prerelease
+Every push to `main` also builds the ARCADE binaries (`flynnosd`, `flynnos-mcp`, the preview
+worker `flynnos-preview` and service `flynnos-previewd`, linux arm64, glibc 2.36 floor, plus the
+pinned libpdfium, sha256- and ELF-checked) on a free arm64 runner and publishes them to the rolling prerelease
 `arcade-latest`. On ARCADE, `scripts/arcade-update.sh` installs them, restarts
 `flynnosd`, and rolls back if the daemon does not come up on the new binary. It
 checks the build attestation (signed by `arcade-build.yml` on `main`) and refuses to
 install without it, so ARCADE needs `gh` (`sudo apt install gh` on Raspberry Pi OS
 trixie). `gh attestation verify` needs a GitHub token even for this public repo: run
 `gh auth login` once, or export `GH_TOKEN` (no scopes needed). Open `flynnos-mcp`
-sessions keep the old binary until they restart.
+sessions keep the old binary until they restart. libpdfium goes to
+`/usr/local/lib/flynnos/libpdfium.so` (0644, root). The first time, `sudo flynnosd install`
+adds the preview units (it refuses a libpdfium that is not the pinned build or not 0644
+root-owned); `scripts/arcade-preview-smoke.sh --unit` then checks a PDF preview and the jail
+probe through the real unit.
 
 ### Time zone
 
