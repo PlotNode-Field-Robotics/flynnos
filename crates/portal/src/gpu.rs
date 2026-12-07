@@ -303,6 +303,9 @@ pub fn build_frame(
     }
 }
 
+/// The most image textures kept on the GPU.
+const MAX_TEXTURES: usize = 4;
+
 /// A texture of one image, kept while frames keep drawing it.
 struct ImageTex {
     bind: wgpu::BindGroup,
@@ -647,10 +650,22 @@ impl Renderer {
                 },
             );
         }
-        // a page not drawn for a few frames is let go (zoom and paging make
-        // new keys; their pixels stay cached in the viewer)
+        // At most MAX_TEXTURES (each can be ~21 MB): window drags and zoom
+        // make new width keys, so textures this frame does not draw go first,
+        // least recently used first; their pixels stay cached in the viewer.
         let now = self.frame_no;
-        self.textures.retain(|_, t| now - t.used < 120);
+        while self.textures.len() > MAX_TEXTURES {
+            let Some(old) = self
+                .textures
+                .iter()
+                .filter(|(_, t)| t.used < now)
+                .min_by_key(|(_, t)| t.used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            self.textures.remove(&old);
+        }
         let n = frame.images.len() as u64;
         if n > self.image_cap {
             self.image_cap = n.next_power_of_two();

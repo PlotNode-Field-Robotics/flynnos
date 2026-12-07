@@ -109,7 +109,7 @@ impl Picture {
         if x >= self.width || y >= self.height {
             return [0, 0, 0];
         }
-        let i = ((y * self.width + x) * 4) as usize;
+        let i = (y as usize * self.width as usize + x as usize) * 4;
         match self.rgba.get(i..i + 3) {
             Some(p) => [p[0], p[1], p[2]],
             None => [0, 0, 0],
@@ -403,11 +403,9 @@ impl Viewer {
                 let pdf = d.format == ViewFormat::Pdf;
                 self.text_mode = pdf;
                 self.doc = Some(d);
-                if pdf {
-                    // every page's text, so J/K and search have it; without it
-                    // page 1's text from the open is still shown
-                    let _ = self.ensure_texts(src);
-                }
+                // the other pages' text is fetched when it is first needed
+                // (J/K, search), not here: opening a big PDF stays quick
+                let _ = pdf;
             }
             Err(e) => self.err = Some(e),
         }
@@ -637,8 +635,8 @@ impl Viewer {
             }
             "left" => self.pan = self.pan.saturating_sub(8),
             "right" => self.pan += 8,
-            "page.next" => return self.go_page(self.page + 1),
-            "page.prev" => return self.go_page(self.page.saturating_sub(1)),
+            "page.next" => return self.go_page(self.page + 1, src),
+            "page.prev" => return self.go_page(self.page.saturating_sub(1), src),
             "zoom.in" => return self.zoom_step(1),
             "zoom.out" => return self.zoom_step(-1),
             "zoom.fit" if self.zoom == 100 => {
@@ -670,7 +668,7 @@ impl Viewer {
         LensOutcome::None
     }
 
-    fn go_page(&mut self, p: u32) -> LensOutcome {
+    fn go_page(&mut self, p: u32, src: &mut dyn ViewSource) -> LensOutcome {
         let pages = self.pages();
         if p == 0 || p > pages {
             return self.say(
@@ -680,6 +678,10 @@ impl Viewer {
         }
         self.page = p;
         self.scroll = 0;
+        // a PDF's other pages in its text view: their text, once
+        if self.text_mode && p > 1 {
+            let _ = self.ensure_texts(src);
+        }
         LensOutcome::None
     }
 
