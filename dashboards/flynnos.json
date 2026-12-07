@@ -1,0 +1,478 @@
+{
+ "title": "FlynnOS",
+ "views": [
+  {
+   "title": "Overview",
+   "path": "overview",
+   "type": "sections",
+   "max_columns": 4,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-header",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-buildings",
+       "from_areas": true,
+       "buildings": [
+        {
+         "name": "Caravan",
+         "icon": "caravan",
+         "power_sum": [
+          "sensor.eg4_1_output_power",
+          "sensor.eg4_2_output_power"
+         ],
+         "note": "EG4 output feeds this today (configurable)"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:flynnos-energy",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 1,
+     "cards": [
+      {
+       "type": "custom:flynnos-notices",
+       "limit": 6,
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 1,
+     "cards": [
+      {
+       "type": "custom:flynnos-weather",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:flynnos-cameras",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:flynnos-favorites",
+       "entities": [
+        {
+         "entity": "light.first_light",
+         "icon": "bulb"
+        },
+        {
+         "entity": "light.second_light",
+         "icon": "bulb"
+        },
+        {
+         "entity": "sensor.arcade_cpu_usage",
+         "name": "ARCADE",
+         "icon": "server",
+         "label": "CPU"
+        }
+       ],
+       "placeholders": [
+        {
+         "name": "Gate",
+         "icon": "gate"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Power",
+   "path": "power",
+   "type": "sections",
+   "max_columns": 4,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 3,
+     "cards": [
+      {
+       "type": "custom:flynnos-power-flow",
+       "others": [
+        {
+         "title": "EcoFlow",
+         "sub": "Portable battery",
+         "icon": "eco"
+        },
+        {
+         "title": "Pump house",
+         "sub": "Victron · BLE",
+         "icon": "pump"
+        },
+        {
+         "title": "Gate",
+         "sub": "100 W system",
+         "icon": "gate"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "custom:flynnos-history",
+       "mode": "battery",
+       "hours": 24,
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 1,
+     "cards": [
+      {
+       "type": "custom:flynnos-bank",
+       "variant": "compact",
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "custom:flynnos-solar-today",
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "custom:flynnos-inverter",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Batteries",
+   "path": "batteries",
+   "type": "sections",
+   "max_columns": 4,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-bank",
+       "variant": "full",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-pack-grid",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 3,
+     "cards": [
+      {
+       "type": "custom:flynnos-cell-map",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 1,
+     "cards": [
+      {
+       "type": "custom:flynnos-notices",
+       "title": "Watch list",
+       "code": "BAT·09",
+       "categories": [
+        "battery"
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Network",
+   "path": "network",
+   "type": "sections",
+   "max_columns": 4,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-stat",
+       "stats": [
+        {
+         "label": "Devices online",
+         "source": "clients"
+        },
+        {
+         "label": "WAN",
+         "source": "wan"
+        },
+        {
+         "label": "Busiest now",
+         "source": "busiest"
+        },
+        {
+         "label": "Weak signal",
+         "source": "weak",
+         "accent": "amber"
+        },
+        {
+         "label": "Mesh backhaul",
+         "source": "backhaul"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-network-map",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-device-table",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Systems",
+   "path": "systems",
+   "type": "sections",
+   "max_columns": 4,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-vitals",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-status-tile",
+       "code": "SYS·02",
+       "title": "Up status",
+       "tiles": [
+        {
+         "name": "ARCADE",
+         "sub": "FlynnOS hub",
+         "icon": "server",
+         "entity": "sensor.arcade_cpu_usage",
+         "metric": {
+          "entity": "sensor.arcade_cpu_usage",
+          "label": "CPU",
+          "unit": "%"
+         },
+         "detail": "Reported by Glances"
+        },
+        {
+         "name": "Home Assistant",
+         "sub": "Yellow",
+         "icon": "ha",
+         "entity": "sensor.sun_next_dawn",
+         "updating_entity": "update.home_assistant_core_update",
+         "detail": "Core update available shows as Info"
+        },
+        {
+         "name": "EG4 · 1",
+         "sub": "Inverter · Modbus RTU",
+         "icon": "inverter",
+         "entity": "binary_sensor.eg4_1_up",
+         "metric": {
+          "entity": "sensor.eg4_1_output_power",
+          "label": "AC out",
+          "format": "power"
+         }
+        },
+        {
+         "name": "EG4 · 2",
+         "sub": "Inverter · Modbus RTU",
+         "icon": "inverter",
+         "entity": "binary_sensor.eg4_2_up",
+         "metric": {
+          "entity": "sensor.eg4_2_output_power",
+          "label": "AC out",
+          "format": "power"
+         }
+        },
+        {
+         "name": "Bank reader",
+         "sub": "JBD BMS · BLE (batmon)",
+         "icon": "battery",
+         "autodiscover": "packs",
+         "detail": "Degraded when a pack stops reporting"
+        },
+        {
+         "name": "eero",
+         "sub": "Gateway WAN",
+         "icon": "eero",
+         "entity": "binary_sensor.eero_wan_status"
+        },
+        {
+         "name": "Other systems",
+         "sub": "NUC, Solar Pi, laptops, PiKVM",
+         "icon": "laptop",
+         "placeholder": true,
+         "note": "not linked yet (needs ping or FlynnOS export)"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 3,
+     "cards": [
+      {
+       "type": "custom:flynnos-history",
+       "mode": "lines",
+       "hours": 6,
+       "code": "SYS·03",
+       "title": "ARCADE · CPU & temp · last 6 h",
+       "series": [
+        {
+         "entity": "sensor.arcade_cpu_usage",
+         "label": "CPU %",
+         "color": "cyan"
+        },
+        {
+         "entity": "sensor.arcade_cpu_thermal_0_temperature",
+         "label": "Temp",
+         "color": "amber",
+         "kind": "temp"
+        }
+       ],
+       "height": 200,
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 1,
+     "cards": [
+      {
+       "type": "custom:flynnos-notices",
+       "title": "System notices",
+       "code": "SYS·04",
+       "categories": [
+        "system",
+        "network",
+        "power"
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
