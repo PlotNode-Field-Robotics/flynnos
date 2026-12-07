@@ -360,3 +360,106 @@ fn the_service_refuses_an_unpinned_or_loose_libpdfium() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+/// A one-page PDF saying "Hello FlynnOS" (as in tests/worker.rs).
+fn tiny_pdf() -> Vec<u8> {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        "<< /Length 44 >>\nstream\nBT /F1 18 Tf 10 40 Td (Hello FlynnOS) Tj ET\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// The viewer (PORTAL's pages and text) goes through the service when it is
+/// told to, as `Viewer::discover` does on a box with the socket (ARCADE,
+/// #255): pages and text come from the service's workers and pdfium, and
+/// the viewer's own (absent) worker is never needed.
+#[test]
+fn the_viewer_renders_through_the_service() {
+    use flynnos_preview::viewer::{Format, Viewer, outcome_json};
+    let s = start();
+    let d = TempDir::new();
+    let mut v = Viewer::new(None, d.path().join("cache"));
+    assert!(!v.can_run());
+    v.use_service(PreviewClient::new(&s.socket)).unwrap();
+    assert!(v.can_run() && v.no_worker.is_empty());
+    let open = |name: &str, b: &[u8]| {
+        let p = d.path().join(name);
+        std::fs::write(&p, b).unwrap();
+        move || std::fs::File::open(&p)
+    };
+    let png = data("pic.png");
+    let id = flynnos_blobs::BlobId::of(&png);
+    let o = v.page(&open("i.png", &png), &id, "image/png", 1, 40);
+    let r = outcome_json(&o);
+    assert_eq!(r["kind"], "page", "{r}");
+    assert!(o.thumbnail_png().unwrap().starts_with(b"\x89PNG"));
+    let html = b"<h1>Pump</h1><p>Turn the <b>valve</b>.</p>";
+    let o = v.text(
+        &open("p.html", html),
+        &flynnos_blobs::BlobId::of(html),
+        "text/plain",
+        Format::Html,
+    );
+    assert_eq!(outcome_json(&o)["text"], "# Pump\n\nTurn the **valve**.");
+    let pdf = tiny_pdf();
+    let pid = flynnos_blobs::BlobId::of(&pdf);
+    let o = v.page(&open("d.pdf", &pdf), &pid, "application/pdf", 1, 300);
+    let r = outcome_json(&o);
+    if std::env::var_os("FLYNNOS_PDFIUM_LIB").is_none() {
+        assert_eq!(r["kind"], "deferred", "{r}");
+        return;
+    }
+    assert_eq!(r["kind"], "page", "{r}");
+    assert!(r["text"].as_str().unwrap().contains("Hello FlynnOS"), "{r}");
+    let o = v.text(&open("d.pdf", &pdf), &pid, "application/pdf", Format::Pdf);
+    let r = outcome_json(&o);
+    assert_eq!(r["kind"], "pdf_text", "{r}");
+    assert!(
+        r["texts"][0].as_str().unwrap().contains("Hello FlynnOS"),
+        "{r}"
+    );
+    // page 2 of 1 is refused before anything renders
+    let o = v.page(&open("d.pdf", &pdf), &pid, "application/pdf", 2, 300);
+    assert_eq!(outcome_json(&o)["kind"], "error");
+}
+
+/// The service refuses a job it does not know.
+#[test]
+fn the_service_refuses_a_bad_job() {
+    use std::os::fd::AsRawFd;
+    let s = start();
+    let d = TempDir::new();
+    let f = file(&d, "x", b"x");
+    for job in [
+        r#"{"kind":"page","page":0,"width":100}"#,
+        r#"{"kind":"page","page":1,"width":99999}"#,
+        r#"{"kind":"text","format":"rtf"}"#,
+        r#"{"kind":"format_disk"}"#,
+    ] {
+        let line = format!(r#"{{"v":1,"op":"job","media":"image/png","job":{job}}}"#);
+        let r = raw(&s.socket, &line, &[f.as_raw_fd()]);
+        assert_eq!(r["kind"], "failed", "{job}: {r}");
+    }
+}

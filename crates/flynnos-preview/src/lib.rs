@@ -710,6 +710,24 @@ impl Cache {
         }
     }
 
+    /// The cached result of `job`, or `make` it (once) and cache a final
+    /// result; `pdfium` is the build that makes it (part of the key).
+    pub fn job_or_with(
+        &self,
+        blob: &flynnos_blobs::BlobId,
+        media: &str,
+        pdfium: Option<&str>,
+        job: &Job,
+        make: impl FnOnce() -> Outcome,
+    ) -> Outcome {
+        if let Some(o) = self.get_job(blob, media, pdfium, job) {
+            return o;
+        }
+        let o = make();
+        let _ = self.put_job(blob, media, pdfium, job, &o);
+        o
+    }
+
     /// The cached result of `job`, or run the worker once on `file` (the
     /// open blob) and cache a final result.
     pub fn job_or_run(

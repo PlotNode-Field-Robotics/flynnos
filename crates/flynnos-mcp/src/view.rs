@@ -223,15 +223,9 @@ where
         match (ask, format) {
             (Ask::Info, Format::Pdf) => {
                 // the preview job: page count and the first pages' text
-                let o = self.view_outcome(&hex, |vw, open, id| match (&vw.worker, open()) {
-                    (Some(w), Ok(file)) => {
-                        vw.cache
-                            .job_or_run(w, file, id, &media, &flynnos_preview::Job::Preview)
-                    }
-                    (None, _) => Outcome::Failed {
-                        reason: vw.no_worker.clone(),
-                    },
-                    (_, Err(e)) => Outcome::Failed {
+                let o = self.view_outcome(&hex, |vw, open, id| match open() {
+                    Ok(file) => vw.job(file, id, &media, &flynnos_preview::Job::Preview),
+                    Err(e) => Outcome::Failed {
                         reason: format!("blob unreadable: {e}"),
                     },
                 });
