@@ -110,7 +110,7 @@ jobs:
           file "$so" | grep -q 'ELF 64-bit LSB shared object, ARM aarch64'
           # no text relocations, and a stack that is not executable
           if readelf -dW "$so" | grep -q TEXTREL; then echo "libpdfium has TEXTREL" >&2; exit 1; fi
-          stack=$(readelf -lW "$so" | awk '$1 == "GNU_STACK" {print $NF}')
+          stack=$(readelf -lW "$so" | awk '$1 == "GNU_STACK" {print $7}')
           echo "GNU_STACK flags: $stack"
           [ "$stack" = RW ] || { echo "libpdfium's stack is not RW only" >&2; exit 1; }
 
