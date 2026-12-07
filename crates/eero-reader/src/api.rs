@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
-    /// Could not reach eero (curl failed, timeout, TLS).
+    /// Could not reach eero (timeout, DNS, TLS).
     Net(String),
     /// eero answered with an error. `error` is eero's `meta.error` text.
     Status { code: u16, error: String },

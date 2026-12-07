@@ -4,6 +4,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod addon;
 pub mod api;
 pub mod app;
 pub mod cli;

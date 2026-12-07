@@ -3,7 +3,7 @@
 use crate::api::{Eero, Session};
 use crate::cli::{self, Command};
 use crate::config::Config;
-use crate::http::Curl;
+use crate::http::Https;
 use crate::log;
 use crate::login;
 use crate::model::Network;
@@ -19,7 +19,9 @@ fn load_config(path: Option<&str>) -> Result<Config, String> {
         Some(p) => {
             let text = std::fs::read_to_string(p)
                 .map_err(|e| format!("cannot read config {p}: {:?}", e.kind()))?;
-            Config::parse(&text)
+            let mut c = Config::parse(&text)?;
+            c.apply_env(|k| std::env::var(k).ok())?;
+            Ok(c)
         }
     }
 }
@@ -153,7 +155,7 @@ fn run(args: cli::Args) -> Result<(), String> {
             let path = args
                 .session_file
                 .map_or(cfg.session_file.clone(), Into::into);
-            let api = Eero::new(Curl::new(&cfg.api_base, &cfg.curl, 25)?);
+            let api = Eero::new(Https::new(&cfg.api_base, 25)?);
             let store = FileStore::new(&path);
             let stdin = io::stdin();
             let mut err = io::stderr();
@@ -165,14 +167,31 @@ fn run(args: cli::Args) -> Result<(), String> {
                 &mut err,
             )
         }
+        Command::LoginStep => {
+            let path = args.config.ok_or("login-step needs --config FILE")?;
+            let cfg = load_config(Some(&path))?;
+            let options: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&path)
+                    .map_err(|e| format!("cannot read {path}: {:?}", e.kind()))?,
+            )
+            .map_err(|_| "login-step needs the add-on's options.json".to_string())?;
+            let api = Eero::new(Https::new(&cfg.api_base, 25)?);
+            let session = FileStore::new(&cfg.session_file);
+            let mut pending_path = cfg.session_file.clone().into_os_string();
+            pending_path.push(".pending");
+            let pending = FileStore::new(pending_path);
+            let step =
+                crate::addon::login_step(&options, &api, &session, &pending, &mut |m| log::info(m));
+            println!("{}", step.word());
+            Ok(())
+        }
         Command::Once => {
             let cfg = load_config(args.config.as_deref())?;
             let store = FileStore::new(
                 args.session_file
                     .map_or(cfg.session_file.clone(), Into::into),
             );
-            let session =
-                Session::open(Eero::new(Curl::new(&cfg.api_base, &cfg.curl, 25)?), store)?;
+            let session = Session::open(Eero::new(Https::new(&cfg.api_base, 25)?), store)?;
             let net = Poller::new(session, cfg.network.clone())
                 .poll()
                 .map_err(|e| e.to_string())?;

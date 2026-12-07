@@ -6,6 +6,8 @@ pub enum Command {
     Run,
     /// Log in (interactive) and store the session token.
     Login,
+    /// Home Assistant add-on: act on the login options, print one word.
+    LoginStep,
     /// Poll once and print a summary (no MQTT).
     Once,
     Help,
@@ -28,6 +30,9 @@ usage:
   eero-reader login [--config FILE] [--session-file PATH]
       ask for your phone or email, then the code eero sends; stores the
       session token in the session file (mode 0600). Run it as the service user.
+  eero-reader login-step --config FILE
+      (add-on) act on the login_identity / login_code options; prints one
+      word for the run script: none, waiting, code_sent, logged_in, failed
   eero-reader run --config FILE         run the service (systemd does this)
   eero-reader once --config FILE [--topology]
       poll eero once and print a summary (counts, no MACs); --topology also
@@ -56,6 +61,7 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
             "login" if first => a.command = Command::Login,
             "run" if first => a.command = Command::Run,
             "once" if first => a.command = Command::Once,
+            "login-step" if first => a.command = Command::LoginStep,
             "--config" => a.config = Some(value("--config", &mut it)?),
             "--session-file" => a.session_file = Some(value("--session-file", &mut it)?),
             "--topology" => a.topology = true,

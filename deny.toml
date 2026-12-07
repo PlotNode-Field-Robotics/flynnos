@@ -26,6 +26,9 @@ allow = [
     "ISC",          # permissive, MIT-equivalent
     "Unicode-3.0",  # unicode-ident data tables; permissive
     "Zlib",         # permissive, common for small utility crates
+    # webpki-roots (the Mozilla root certificate list compiled into eero-reader's
+    # HTTPS client, via ureq): data licence, permissive, attribution only.
+    "CDLA-Permissive-2.0",
 ]
 
 [bans]

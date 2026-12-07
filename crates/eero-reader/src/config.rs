@@ -1,4 +1,5 @@
-//! Configuration (TOML). Example: `dist/eero-reader.toml.example`.
+//! Configuration: TOML (ARCADE, `dist/eero-reader.toml.example`) or the Home
+//! Assistant add-on's `/data/options.json`, chosen by the first character.
 
 use crate::secret::Secret;
 use crate::session::DEFAULT_PATH;
@@ -25,6 +26,8 @@ pub struct MqttCfg {
     pub username: Option<String>,
     /// Read from `password_file` when the service starts.
     pub password_file: Option<PathBuf>,
+    /// From the environment (the add-on's Supervisor MQTT service). Wins over the file.
+    pub password_env: Option<Secret>,
     pub discovery_prefix: String,
     pub client_id: String,
 }
@@ -36,6 +39,10 @@ impl fmt::Debug for MqttCfg {
             .field("port", &self.port)
             .field("username", &self.username)
             .field("password_file", &self.password_file)
+            .field(
+                "password_env",
+                &self.password_env.as_ref().map(|_| "<hidden>"),
+            )
             .field("discovery_prefix", &self.discovery_prefix)
             .finish()
     }
@@ -44,6 +51,9 @@ impl fmt::Debug for MqttCfg {
 impl MqttCfg {
     /// The broker password, read from its file. Never logged.
     pub fn password(&self) -> Result<Option<Secret>, String> {
+        if let Some(p) = &self.password_env {
+            return Ok(Some(p.clone()));
+        }
         let Some(p) = &self.password_file else {
             return Ok(None);
         };
@@ -59,7 +69,6 @@ pub struct Config {
     pub poll_interval: Duration,
     pub session_file: PathBuf,
     pub api_base: String,
-    pub curl: String,
     /// Network name or id; the first network when empty.
     pub network: Option<String>,
     pub clients: ClientMode,
@@ -99,8 +108,45 @@ fn absolute(key: &str, p: String) -> Result<PathBuf, String> {
 
 impl Config {
     pub fn parse(src: &str) -> Result<Config, String> {
-        let v: Value = toml::from_str(src).map_err(|e| format!("config is not valid TOML: {e}"))?;
+        let v: Value = if src.trim_start().starts_with('{') {
+            serde_json::from_str(src).map_err(|e| format!("config is not valid JSON: {e}"))?
+        } else {
+            toml::from_str(src).map_err(|e| format!("config is not valid TOML: {e}"))?
+        };
         Config::from_value(&v)
+    }
+
+    /// Environment overrides, used by the add-on's run script:
+    /// `EERO_SESSION_FILE`, and the Supervisor's broker as `EERO_MQTT_HOST`,
+    /// `_PORT`, `_USER`, `_PASSWORD`. A set `EERO_MQTT_HOST` replaces the file's
+    /// `mqtt` host, port and login (the discovery prefix is kept).
+    pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+        let set = |k: &str| get(k).filter(|x| !x.is_empty());
+        if let Some(p) = set("EERO_SESSION_FILE") {
+            self.session_file = absolute("EERO_SESSION_FILE", p)?;
+        }
+        let Some(host) = set("EERO_MQTT_HOST") else {
+            return Ok(());
+        };
+        let port = match set("EERO_MQTT_PORT") {
+            None => 1883,
+            Some(p) => p
+                .parse::<u16>()
+                .map_err(|_| "EERO_MQTT_PORT is not a port number".to_string())?,
+        };
+        let old = self.mqtt.take();
+        self.mqtt = Some(MqttCfg {
+            host,
+            port,
+            username: set("EERO_MQTT_USER"),
+            password_file: None,
+            password_env: set("EERO_MQTT_PASSWORD").map(Secret::new),
+            discovery_prefix: old
+                .as_ref()
+                .map_or_else(|| "homeassistant".into(), |m| m.discovery_prefix.clone()),
+            client_id: old.map_or_else(|| "flynnos-eero-reader".into(), |m| m.client_id),
+        });
+        Ok(())
     }
 
     pub fn from_value(v: &Value) -> Result<Config, String> {
@@ -133,7 +179,20 @@ impl Config {
             return Err("`topology_topic` must be a plain topic name".into());
         }
 
-        let clients = match v.get("clients") {
+        // The add-on's options are flat (`track_clients`, `client_names`); they
+        // are the same thing as the `[clients]` table.
+        let flat;
+        let clients_v = match (v.get("clients"), v.get("track_clients")) {
+            (None | Some(Value::Null), Some(Value::String(m))) => {
+                flat = serde_json::json!({
+                    "mode": m,
+                    "names": v.get("client_names").cloned().unwrap_or(Value::Null),
+                });
+                Some(&flat)
+            }
+            (c, _) => c,
+        };
+        let clients = match clients_v {
             None | Some(Value::Null) => ClientMode::All,
             Some(c @ Value::Object(_)) => match text(c, "mode")?.as_deref().unwrap_or("all") {
                 "all" => ClientMode::All,
@@ -182,6 +241,7 @@ impl Config {
                         port: port as u16,
                         username,
                         password_file,
+                        password_env: None,
                         discovery_prefix: text(m, "discovery_prefix")?
                             .unwrap_or_else(|| "homeassistant".into()),
                         client_id: text(m, "client_id")?
@@ -196,7 +256,6 @@ impl Config {
             poll_interval: Duration::from_secs(poll),
             session_file,
             api_base,
-            curl: text(v, "curl")?.unwrap_or_else(|| "curl".into()),
             network: text(v, "network")?,
             clients,
             topology_topic,
@@ -277,6 +336,31 @@ password_file = "/etc/flynnos/keys/mqtt-password"
     }
 
     #[test]
+    fn addon_options_json_and_env() {
+        let mut c = Config::parse(
+            r#"{"poll_interval_s": 90, "track_clients": "named",
+                "client_names": ["Test Laptop"], "log_level": "warning",
+                "login_identity": "x@example.test", "login_code": ""}"#,
+        )
+        .unwrap();
+        assert_eq!(c.poll_interval.as_secs(), 90);
+        assert_eq!(c.clients, ClientMode::Named(vec!["Test Laptop".into()]));
+        let env = |k: &str| match k {
+            "EERO_SESSION_FILE" => Some("/data/eero-session".to_string()),
+            "EERO_MQTT_HOST" => Some("core-mosquitto".to_string()),
+            "EERO_MQTT_USER" => Some("u".to_string()),
+            "EERO_MQTT_PASSWORD" => Some("pw-SYNTHETIC".to_string()),
+            _ => None,
+        };
+        c.apply_env(env).unwrap();
+        assert_eq!(c.session_file, PathBuf::from("/data/eero-session"));
+        let m = c.mqtt.clone().unwrap();
+        assert_eq!((m.host.as_str(), m.port), ("core-mosquitto", 1883));
+        assert_eq!(m.password().unwrap().unwrap().expose(), "pw-SYNTHETIC");
+        assert!(!format!("{c:?}").contains("SYNTHETIC"));
+    }
+
+    #[test]
     fn mqtt_debug_has_no_password_and_file_is_read_trimmed() {
         let p = std::env::temp_dir().join(format!("eero-reader-pw-{}", std::process::id()));
         std::fs::write(&p, "pw-SYNTHETIC\n").unwrap();
@@ -285,6 +369,7 @@ password_file = "/etc/flynnos/keys/mqtt-password"
             port: 1883,
             username: Some("u".into()),
             password_file: Some(p.clone()),
+            password_env: None,
             discovery_prefix: "homeassistant".into(),
             client_id: "c".into(),
         };

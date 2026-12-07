@@ -7,7 +7,8 @@ because the eero session token must live only on ARCADE.
 
 - API notes, sources and which fields are confirmed: `docs/design/eero-api.md`
 - Reads only. No pausing, no reboot, no speed-test trigger. `allow_writes = true` is refused.
-- Plain-text MQTT on the LAN, no TLS stack in this crate. HTTPS to eero is done by the system `curl`, with the token passed on curl's stdin (never on a command line).
+- HTTPS to eero uses `ureq` with rustls (ring provider, Mozilla roots compiled in via webpki-roots, no openssl, no system certificate store needed). MQTT is plain TCP to a LAN broker.
+- Two ways to run it: the Home Assistant add-on (`addons/eero-reader`, login through the `login_identity` / `login_code` options, token in the add-on's `/data`), or a systemd service on ARCADE (below). Run only one.
 
 ## What it publishes
 
@@ -27,7 +28,7 @@ hangs off, so it is drawn to the gateway.
 ## Install on ARCADE (once)
 
 ```sh
-# 1. the binary (from a CI build or `cargo build --release -p eero-reader`)
+# 1. the binary (from `cargo build --release -p eero-reader`)
 sudo install -m 0755 eero-reader /usr/local/bin/eero-reader
 
 # 2. a user with no login, and the session file it owns (empty, mode 0600)

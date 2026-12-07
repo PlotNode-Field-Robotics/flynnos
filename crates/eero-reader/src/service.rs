@@ -2,7 +2,7 @@
 
 use crate::api::{ApiError, Eero, Session, id_from_link};
 use crate::config::Config;
-use crate::http::{Curl, Transport};
+use crate::http::{Https, Transport};
 use crate::log;
 use crate::model::{Network, parse_network};
 use crate::mqtt;
@@ -134,7 +134,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
         cfg.topology_max_bytes,
         cfg.clients.clone(),
     );
-    let mut poller: Option<Poller<Curl, FileStore>> = None;
+    let mut poller: Option<Poller<Https, FileStore>> = None;
     let mut last: Option<Network> = None;
     let mut last_poll: Option<String> = None;
     let mut state = ReaderState::LoginRequired;
@@ -151,7 +151,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
         // poll
         if poller.is_none() {
             match Session::open(
-                Eero::new(Curl::new(&cfg.api_base, &cfg.curl, 25)?),
+                Eero::new(Https::new(&cfg.api_base, 25)?),
                 FileStore::new(&cfg.session_file),
             ) {
                 Ok(s) => poller = Some(Poller::new(s, cfg.network.clone())),
