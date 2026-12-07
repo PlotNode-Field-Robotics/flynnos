@@ -9,6 +9,7 @@
 // Failure carries the refusal as data (problems, conflicts); it is the rare path.
 #![allow(clippy::result_large_err)]
 
+pub mod blobs;
 pub mod canon;
 pub mod engine;
 pub mod gem;

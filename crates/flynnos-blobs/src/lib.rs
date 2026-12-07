@@ -14,8 +14,11 @@
 //! * [`AttachmentStore`]: blob store plus records, reference counting and
 //!   grace-period garbage collection (default 30 days, injected [`Clock`], no
 //!   deletions while the clock is below a sane floor, as on a CM4 with no RTC),
-//!   size limits, and previews. Records are files for now; the spec makes them
-//!   ledger events (WP-8a), and the encoded bytes are meant to move unchanged.
+//!   size limits, and previews. Records are files here. On a FlynnOS box
+//!   the ledger is the record (WP-8a): `upload` stores bytes with
+//!   [`BlobStore`] and writes a `BlobRecorded` event, and an attachment is an
+//!   `attachment` link (`flynnos-items`); this file-record layer remains for
+//!   stand-alone use and as a migration source.
 //!
 //! # Previews
 //!

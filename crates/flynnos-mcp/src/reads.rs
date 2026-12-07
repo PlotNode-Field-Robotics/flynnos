@@ -716,7 +716,9 @@ where
                 &[],
             );
         }
-        read_ok(out)
+        let mut r = read_ok(out);
+        crate::blobs::add_resource_links(&mut r);
+        r
     }
 
     /// The history of many items in one call and one shared byte budget.

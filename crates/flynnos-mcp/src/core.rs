@@ -120,6 +120,9 @@ pub struct Core<S: disc::Store> {
     /// The device hub (devices.md): `get @devices` and `get @device/<id>`,
     /// and `device` ops in `plan`/`apply`. `None`: this box has no devices.
     pub devices: Option<Arc<flynnos_devices::Hub>>,
+    /// The blob store and upload roots (`upload`, WP-8a). `None`: this
+    /// server has no blob store and `upload` is `not_supported`.
+    pub uploads: Option<Arc<crate::blobs::Uploads>>,
 }
 
 /// Counts one call in flight until dropped.
@@ -193,6 +196,7 @@ where
             logs: Arc::new(iotower::LogBus::system()),
             calls_in_flight: Default::default(),
             devices: None,
+            uploads: None,
         }
     }
 
@@ -212,6 +216,7 @@ where
             logs: Arc::clone(&self.logs),
             calls_in_flight: Arc::clone(&self.calls_in_flight),
             devices: self.devices.clone(),
+            uploads: self.uploads.clone(),
         }
     }
 
@@ -226,6 +231,12 @@ where
     pub fn with_system(mut self, system: Arc<recognizer::SystemStatus>, shared: bool) -> Self {
         self.system = system;
         self.system_shared = shared;
+        self
+    }
+
+    /// Store uploads here (the `upload` tool).
+    pub fn with_uploads(mut self, up: crate::blobs::Uploads) -> Self {
+        self.uploads = Some(Arc::new(up));
         self
     }
 
@@ -326,6 +337,7 @@ where
             "claim" => self.claim(&args, who),
             "release" => self.release(&args, who),
             "comment" => self.comment(&args, who),
+            "upload" => self.upload(&args, who),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         }
     }
@@ -650,6 +662,10 @@ where
             })
             .collect();
         o.insert("linked_from".into(), json!(inbound));
+        let att = crate::blobs::attachment_rows(v, it.id);
+        if !att.is_empty() || view == "full" {
+            o.insert("attachments".into(), json!(att));
+        }
         o.insert("claim".into(), self.claim_json(v, it.id, now));
         let kids: Vec<Value> = v.children.get(&it.id).map(|s| s.iter().filter_map(|c| v.items.get(c)).filter(|c| !c.voided).map(|c| json!({"id": id_str(self, v, c.id), "v": vtok(c.version), "title": title_of(c), "state": if c.closed.is_some() {"closed"} else {"open"}})).collect()).unwrap_or_default();
         if !kids.is_empty() || view == "full" {

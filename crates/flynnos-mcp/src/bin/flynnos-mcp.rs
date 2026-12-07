@@ -141,7 +141,7 @@ where
         agent: a.clone(),
         session: o.session.clone(),
     });
-    Ok(Arc::new(Core::new(
+    let core = Core::new(
         tron,
         Config {
             read_only: o.read_only,
@@ -149,7 +149,35 @@ where
             default_actor,
             time_zone: o.time_zone.clone(),
         },
-    )))
+    );
+    // the blob store: --blobs, else `blobs` beside the ledger; none for an
+    // in-memory ledger without --blobs
+    let dir = o.blobs.as_ref().map(std::path::PathBuf::from).or_else(|| {
+        o.data.as_ref().map(|d| {
+            match std::path::Path::new(d).parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => std::path::PathBuf::from("."),
+            }
+            .join("blobs")
+        })
+    });
+    let roots: Vec<std::path::PathBuf> = o.upload_roots.iter().map(Into::into).collect();
+    let data_dir = o.data.as_ref().and_then(|d| {
+        std::path::absolute(d)
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    });
+    let quota = o.blob_quota.unwrap_or(flynnos_mcp::blobs::DEFAULT_QUOTA);
+    let core = match dir {
+        Some(d) => core.with_uploads(flynnos_mcp::blobs::Uploads::new(
+            d,
+            &roots,
+            data_dir.as_deref(),
+            quota,
+        )?),
+        None => core,
+    };
+    Ok(Arc::new(core))
 }
 
 async fn serve<S>(store: S, o: &Opts) -> Result<(), Box<dyn std::error::Error>>
@@ -287,6 +315,21 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
         "--read-only".to_string(),
         "false".to_string(),
     ];
+    // the service that starts first takes this client's blob store and
+    // upload roots (they belong to the ledger's box, not to one window)
+    // the service that starts first takes this client's blob store (made
+    // absolute and canonical here, so the service's working directory does
+    // not matter); upload roots are never forwarded (path uploads are for a
+    // plain stdio server only)
+    let mut args = args;
+    if let Some(b) = &o.blobs {
+        let _ = std::fs::create_dir_all(b);
+        let c = std::fs::canonicalize(b).unwrap_or_else(|e| die(&format!("--blobs {b}: {e}")));
+        args.extend(["--blobs".to_string(), c.display().to_string()]);
+    }
+    if let Some(q) = o.blob_quota {
+        args.extend(["--blob-quota".to_string(), q.to_string()]);
+    }
     // one window, one session: the same --agent in many windows stays apart
     let session = if o.session_set {
         o.session.clone()

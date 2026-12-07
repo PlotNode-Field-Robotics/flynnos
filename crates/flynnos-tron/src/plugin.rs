@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 /// The op names the item planner handles itself; a plugin op may not reuse them.
 pub const CORE_OPS: &[&str] = &[
-    "create", "update", "move", "link", "unlink", "close", "reopen", "void", "tag", "untag",
-    "for_each",
+    "create", "update", "move", "link", "unlink", "attach", "detach", "close", "reopen", "void",
+    "tag", "untag", "for_each",
 ];
 
 /// The op names TRON itself handles before the planner (`undo`); a plugin

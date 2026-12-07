@@ -26,7 +26,7 @@ use flynnos_items::canon::hash_value;
 use flynnos_items::model::JournalRec;
 use flynnos_items::plan::{Planned, Presented, Refused};
 use flynnos_items::schema::Problem;
-use flynnos_items::store::{ClaimGrant, Committed, Failure, ItemReader, ReleaseAs};
+use flynnos_items::store::{BlobIn, ClaimGrant, Committed, Failure, ItemReader, ReleaseAs};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -230,6 +230,15 @@ impl Interim {
     }
 }
 
+/// The request hash of an upload: the blobs it names, in order.
+fn upload_hash(blobs: &[BlobIn]) -> String {
+    let list: Vec<Value> = blobs
+        .iter()
+        .map(|b| json!([b.hash, b.size, b.mime]))
+        .collect();
+    hash_value(&json!({"op": "upload", "blobs": list}))
+}
+
 /// The idempotency gate, through the kernel's one decision function: `None`
 /// when the call should write.
 fn gate<T>(im: &Interim, st: KeyState) -> Option<Done<T>> {
@@ -350,6 +359,52 @@ where
             .comment_many(&actor, &self.stamp(who), list, blob)?;
         im.bind(&actor.agent, key, &hash, c.no);
         Ok(Done::Applied(c))
+    }
+
+    /// Has `who` already used `key`? Asked before any bytes are stored, so a
+    /// replayed or reused key leaves nothing behind. `None`: go ahead (the
+    /// write itself checks again under the lock).
+    pub fn upload_seen(
+        &self,
+        who: &Principal,
+        blobs: &[BlobIn],
+        key: &str,
+    ) -> Option<Done<(Vec<bool>, Committed)>> {
+        let im = self.im();
+        gate(&im, im.check(&who.actor().agent, key, &upload_hash(blobs)))
+    }
+
+    /// Record uploaded blobs (tickets-spec §6, the `upload` tool): the bytes
+    /// are already in the blob store; this writes one `BlobRecorded` ledger
+    /// record per hash not yet recorded, in one batch under one key. Like a
+    /// comment it only appends, so it skips plan then apply (F-012 #1).
+    /// Returns, per blob, whether it was recorded before this call.
+    pub fn record_blobs(
+        &self,
+        who: &Principal,
+        blobs: &[BlobIn],
+        key: &str,
+    ) -> Result<Done<(Vec<bool>, Committed)>, Failure> {
+        if !self.plugins.schema().blobs() {
+            return Err(Failure {
+                code: "not_supported",
+                message: "the blob store plugin is not registered on this box".into(),
+                ..Default::default()
+            });
+        }
+        let actor = who.actor();
+        let hash = upload_hash(blobs);
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        let blob = json!({"interim": 1, "op": "upload", "key": key, "hash": hash,
+            "blobs": blobs.iter().map(|b| format!("blob:sha256:{}", b.hash)).collect::<Vec<_>>()});
+        let (existed, c) = self
+            .writer
+            .record_blobs(&actor, &self.stamp(who), blobs, blob)?;
+        im.bind(&actor.agent, key, &hash, c.no);
+        Ok(Done::Applied((existed, c)))
     }
 
     /// Lease items. The token is returned once (and again on a replay while

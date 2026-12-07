@@ -12,6 +12,7 @@
 //! the reserved `remote-` agent prefix.
 
 pub mod activity;
+pub mod blobs;
 pub mod budget;
 pub mod cli;
 pub mod core;

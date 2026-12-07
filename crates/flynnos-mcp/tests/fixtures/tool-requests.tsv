@@ -80,3 +80,8 @@ claim	I am starting on this, mark it as mine
 release	I am done working on this, hand it back
 comment	note a decision on the ticket
 comment	reply to a ticket with an update
+upload	upload a photo of the wiring so I can attach it to a ticket
+upload	store this PDF manual as a file
+upload	add the scan in my downloads folder as an attachment
+upload	upload these three files
+plan	attach the uploaded file to FT-12
