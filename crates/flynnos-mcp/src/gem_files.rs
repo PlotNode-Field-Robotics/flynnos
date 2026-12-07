@@ -62,6 +62,141 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ),
     (
         "cli",
+        "flynnos_--config",
+        include_str!("../../../docs/gem/cli/flynnos_--config.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--dry-run",
+        include_str!("../../../docs/gem/cli/flynnos_--dry-run.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--expect",
+        include_str!("../../../docs/gem/cli/flynnos_--expect.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--flynnosd",
+        include_str!("../../../docs/gem/cli/flynnos_--flynnosd.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--flynnosd-target",
+        include_str!("../../../docs/gem/cli/flynnos_--flynnosd-target.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--force",
+        include_str!("../../../docs/gem/cli/flynnos_--force.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--machine",
+        include_str!("../../../docs/gem/cli/flynnos_--machine.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--out",
+        include_str!("../../../docs/gem/cli/flynnos_--out.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--portal",
+        include_str!("../../../docs/gem/cli/flynnos_--portal.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--portal-target",
+        include_str!("../../../docs/gem/cli/flynnos_--portal-target.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--state-dir",
+        include_str!("../../../docs/gem/cli/flynnos_--state-dir.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--try",
+        include_str!("../../../docs/gem/cli/flynnos_--try.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--why",
+        include_str!("../../../docs/gem/cli/flynnos_--why.md"),
+    ),
+    (
+        "cli",
+        "flynnos_--yes",
+        include_str!("../../../docs/gem/cli/flynnos_--yes.md"),
+    ),
+    (
+        "cli",
+        "flynnos_apply",
+        include_str!("../../../docs/gem/cli/flynnos_apply.md"),
+    ),
+    (
+        "cli",
+        "flynnos_check",
+        include_str!("../../../docs/gem/cli/flynnos_check.md"),
+    ),
+    (
+        "cli",
+        "flynnos_gen_list",
+        include_str!("../../../docs/gem/cli/flynnos_gen_list.md"),
+    ),
+    (
+        "cli",
+        "flynnos_gen_show",
+        include_str!("../../../docs/gem/cli/flynnos_gen_show.md"),
+    ),
+    (
+        "cli",
+        "flynnos_help",
+        include_str!("../../../docs/gem/cli/flynnos_help.md"),
+    ),
+    (
+        "cli",
+        "flynnos_keep",
+        include_str!("../../../docs/gem/cli/flynnos_keep.md"),
+    ),
+    (
+        "cli",
+        "flynnos_migrate",
+        include_str!("../../../docs/gem/cli/flynnos_migrate.md"),
+    ),
+    (
+        "cli",
+        "flynnos_revert-due",
+        include_str!("../../../docs/gem/cli/flynnos_revert-due.md"),
+    ),
+    (
+        "cli",
+        "flynnos_revert-now",
+        include_str!("../../../docs/gem/cli/flynnos_revert-now.md"),
+    ),
+    (
+        "cli",
+        "flynnos_rollback",
+        include_str!("../../../docs/gem/cli/flynnos_rollback.md"),
+    ),
+    (
+        "cli",
+        "flynnos_show",
+        include_str!("../../../docs/gem/cli/flynnos_show.md"),
+    ),
+    (
+        "cli",
+        "flynnos_try-watch",
+        include_str!("../../../docs/gem/cli/flynnos_try-watch.md"),
+    ),
+    (
+        "cli",
+        "flynnos_version",
+        include_str!("../../../docs/gem/cli/flynnos_version.md"),
+    ),
+    (
+        "cli",
         "flynnosd_--all",
         include_str!("../../../docs/gem/cli/flynnosd_--all.md"),
     ),
@@ -252,6 +387,11 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ),
     (
         "config-key",
+        "flynnos.connectors",
+        include_str!("../../../docs/gem/config-key/flynnos.connectors.md"),
+    ),
+    (
+        "config-key",
         "flynnos.connectors.arcade.args",
         include_str!("../../../docs/gem/config-key/flynnos.connectors.arcade.args.md"),
     ),
@@ -282,8 +422,43 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ),
     (
         "config-key",
+        "flynnos.device",
+        include_str!("../../../docs/gem/config-key/flynnos.device.md"),
+    ),
+    (
+        "config-key",
+        "flynnos.home.time_zone",
+        include_str!("../../../docs/gem/config-key/flynnos.home.time_zone.md"),
+    ),
+    (
+        "config-key",
+        "flynnos.machine.NAME",
+        include_str!("../../../docs/gem/config-key/flynnos.machine.NAME.md"),
+    ),
+    (
+        "config-key",
+        "flynnos.machine.NAME.runs",
+        include_str!("../../../docs/gem/config-key/flynnos.machine.NAME.runs.md"),
+    ),
+    (
+        "config-key",
+        "flynnos.portal",
+        include_str!("../../../docs/gem/config-key/flynnos.portal.md"),
+    ),
+    (
+        "config-key",
         "flynnos.portal.terminal.host",
         include_str!("../../../docs/gem/config-key/flynnos.portal.terminal.host.md"),
+    ),
+    (
+        "config-key",
+        "flynnos.schema",
+        include_str!("../../../docs/gem/config-key/flynnos.schema.md"),
+    ),
+    (
+        "config-key",
+        "flynnos.service",
+        include_str!("../../../docs/gem/config-key/flynnos.service.md"),
     ),
     (
         "config-key",
