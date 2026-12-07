@@ -17,3 +17,5 @@ serde_json = "1"
 [dev-dependencies]
 disc = { path = "../disc" }
 disc-store-file = { path = "../disc-store-file" }
+# TK-003 needs assets (AS-n) for maintenance tickets: the tests boot both.
+flynnos-assets = { path = "../flynnos-assets" }

@@ -412,6 +412,14 @@ where
                 if kinds.is_none() && !schema.listed(&it.kind) {
                     continue;
                 }
+                // hidden until the query filters on the field that hides it
+                // (an unconfirmed import: filter confirm)
+                if schema
+                    .hidden_unless(it)
+                    .is_some_and(|f| !filter.contains_key(&f))
+                {
+                    continue;
+                }
                 match state {
                     "open" if it.closed.is_some() => continue,
                     "closed" if it.closed.is_none() => continue,
@@ -501,13 +509,7 @@ where
                 r.insert("v".into(), json!(vtok(it.version)));
                 let names: Vec<String> = match &sel {
                     Some(s) => s.clone(),
-                    None => self
-                        .store
-                        .schema()
-                        .summary_fields()
-                        .iter()
-                        .map(|s| (*s).to_owned())
-                        .collect(),
+                    None => self.store.schema().summary_fields_of(&it.kind),
                 };
                 for f in names {
                     let val = if PSEUDO.contains(&f.as_str()) {

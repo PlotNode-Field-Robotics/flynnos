@@ -157,6 +157,7 @@ pub(crate) fn title_of(it: &ItemState) -> Value {
     it.fields
         .get("title")
         .or_else(|| it.fields.get("subject"))
+        .or_else(|| it.fields.get("name"))
         .cloned()
         .unwrap_or(Value::Null)
 }
@@ -496,9 +497,9 @@ where
             }
             None if all_default => m = it.fields.clone(),
             None => {
-                for f in self.store.schema().summary_fields() {
-                    if let Some(v) = it.fields.get(*f) {
-                        m.insert((*f).to_owned(), v.clone());
+                for f in self.store.schema().summary_fields_of(&it.kind) {
+                    if let Some(v) = it.fields.get(&f) {
+                        m.insert(f, v.clone());
                     }
                 }
             }
@@ -805,9 +806,12 @@ where
         let schema = self.store.schema().clone();
         let out = self.store.read(|v, now| {
             // registry kinds (categories) are read through their registry
-            let open = |it: &&ItemState| it.closed.is_none() && !it.voided && schema.listed(&it.kind);
+            // what a plain read shows: listed kinds, nothing hidden (an
+            // unconfirmed import)
+            let shown = |it: &ItemState| !it.voided && schema.listed(&it.kind) && schema.hidden_unless(it).is_none();
+            let open = |it: &&ItemState| it.closed.is_none() && shown(it);
             let mut by_kind: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-            for it in v.items.values().filter(|i| !i.voided && schema.listed(&i.kind)) {
+            for it in v.items.values().filter(|i| shown(i)) {
                 let e = by_kind.entry(it.kind.as_str()).or_default();
                 if it.closed.is_some() { e.1 += 1 } else { e.0 += 1 }
             }
@@ -839,7 +843,9 @@ where
             let mut cands: Vec<(f64, &ItemState)> = v.items.values().filter(open)
                 .filter(|it| v.open_blockers(it.id).is_empty() && v.live_claim(it.id, now).is_none())
                 .filter(|it| !v.children.get(&it.id).is_some_and(|c| c.iter().any(|k| v.is_open(*k))))
-                .map(|it| (if by_urgency { schema.computed(v, it, now).get("urgency").and_then(Value::as_f64).unwrap_or(0.0) } else { 0.0 }, it))
+                // with urgency, only kinds that compute one (tickets): no
+                // other kind's computed fields are worked out here
+                .filter_map(|it| if !by_urgency { Some((0.0, it)) } else if schema.computes(&it.kind, "urgency") { schema.computed(v, it, now).get("urgency").and_then(Value::as_f64).map(|u| (u, it)) } else { None })
                 .collect();
             if by_urgency {
                 cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));

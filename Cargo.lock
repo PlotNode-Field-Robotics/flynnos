@@ -817,6 +817,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-assets"
+version = "0.1.0"
+dependencies = [
+ "disc",
+ "disc-store-file",
+ "flynnos-items",
+ "flynnos-tickets",
+ "flynnos-tron",
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-auth"
 version = "0.1.0"
 dependencies = [
@@ -832,6 +844,18 @@ dependencies = [
  "disc-sha256",
  "flate2",
  "image",
+]
+
+[[package]]
+name = "flynnos-config"
+version = "0.1.0"
+dependencies = [
+ "disc-sha256",
+ "flynnos-platform",
+ "flynnosd",
+ "libc",
+ "portal-live",
+ "toml",
 ]
 
 [[package]]
@@ -882,6 +906,7 @@ dependencies = [
  "disc",
  "disc-sha256",
  "disc-store-file",
+ "flynnos-assets",
  "flynnos-auth",
  "flynnos-blobs",
  "flynnos-devices",
@@ -928,6 +953,7 @@ version = "0.1.0"
 dependencies = [
  "disc",
  "disc-store-file",
+ "flynnos-assets",
  "flynnos-items",
  "flynnos-tron",
  "serde_json",
@@ -1123,6 +1149,8 @@ name = "gem-check"
 version = "0.1.0"
 dependencies = [
  "disc-sha256",
+ "flynnos-assets",
+ "flynnos-config",
  "flynnos-items",
  "flynnos-mcp",
  "flynnos-tickets",
@@ -2350,6 +2378,7 @@ dependencies = [
  "pollster",
  "portal-live",
  "ratatui-core",
+ "serde_json",
  "swash",
  "wgpu",
  "winit",

@@ -1043,7 +1043,9 @@ where
             let ok = match name {
                 "capture" | "create" => true,
                 "tag" | "untag" => !has("expected_version") && !has("targets") && !has("where"),
-                _ => false,
+                // a plugin op on append-only kinds only (record_meter):
+                // what it stands for is checked again once parsed below
+                n => self.append_only_op(n),
             };
             // a reason belongs to a change of something that exists (a tag
             // on an owner-set list needs one, KR-001); a capture makes a new
@@ -1064,7 +1066,7 @@ where
                         format!("/ops/{i}/op"),
                         "not_supported",
                         format!(
-                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, tag and untag by id with no version, comment); {name:?} needs plan, then apply"
+                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, tag and untag by id with no version, comment); {name:?} needs plan, then apply"
                         ),
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
@@ -1079,8 +1081,9 @@ where
                 ..Default::default()
             }));
         }
-        // inline ops are capture, create, tag and untag only (checked
-        // above), so nothing expands into several ops and paths stay as sent
+        // inline ops are capture, create, tag, untag and plugin ops on
+        // append-only kinds, each one create (checked above and again once
+        // parsed), so nothing expands into several ops and paths stay as sent
         let Expanded {
             ops: expanded,
             reasons,
@@ -1096,7 +1099,7 @@ where
         for so in &parsed {
             let safe = match &so.op {
                 flynnos_items::plan::Op::Create { .. } => {
-                    flynnos_items::plan::is_capture(schema, &so.op)
+                    flynnos_items::plan::is_merge_safe_create(schema, &so.op)
                 }
                 flynnos_items::plan::Op::Tag { expected, .. } => expected.is_none(),
                 _ => false,
@@ -1106,7 +1109,7 @@ where
                     Problem::new(
                         so.src.clone(),
                         "not_supported",
-                        "apply without a plan takes a create only as a quick capture: the capture kind, its required fields only, no parent, links or handle",
+                        "apply without a plan takes a create only as a quick capture (the capture kind, its required fields only) or of an append-only kind (a reading), with no parent, links or handle",
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
                 );
@@ -1407,7 +1410,8 @@ where
                 out.push(op);
                 continue;
             }
-            match self.plugin_op(who, &name, &op, list, &path, schema) {
+            let reason = reasons.get(&i).map(String::as_str);
+            match self.plugin_op(who, &name, &op, list, &path, reason) {
                 Ok(core) => {
                     plugin_ops.insert(i, name);
                     out.push(core);
@@ -1437,6 +1441,15 @@ where
         }
     }
 
+    /// Whether `op` is a plugin op registered only for append-only kinds
+    /// (`record_meter`, `locate`): it stands for a create that cannot
+    /// conflict, so it may go to `apply` without a plan.
+    fn append_only_op(&self, op: &str) -> bool {
+        let schema = &**self.plugins.schema();
+        let mut specs = self.plugins.ops().iter().filter(|o| o.op == op).peekable();
+        specs.peek().is_some() && specs.all(|o| o.kinds.iter().all(|k| schema.append_only(k)))
+    }
+
     /// One plugin op: the kind it is about, the caps, then its handler.
     fn plugin_op(
         &self,
@@ -1445,8 +1458,9 @@ where
         op: &Value,
         all: &[Value],
         path: &str,
-        schema: &dyn flynnos_items::Schema,
+        reason: Option<&str>,
     ) -> Result<Value, Vec<Problem>> {
+        let schema = &**self.plugins.schema();
         for k in ["targets", "where"] {
             if op.get(k).is_some() {
                 return Err(vec![Problem::new(
@@ -1535,13 +1549,15 @@ where
                 .fix("ask the owner (op ask)"),
             ]);
         }
-        let core = self.reader.read(|v, _| {
+        let core = self.reader.read(|v, now| {
             let ctx = crate::plugin::OpCtx {
                 view: v,
                 schema,
                 who,
                 path,
                 kind: &kind,
+                reason,
+                now,
             };
             (spec.handler)(&ctx, op)
         })?;

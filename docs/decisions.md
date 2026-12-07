@@ -321,3 +321,17 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 3. **The Knowledge Store is its own system** beside tickets, assets and GEM, linked to all of them (not merged with GEM).
 4. **A file is not the knowledge.** Source documents, what a source says, what Flynn saw, tested procedures and disputes are recorded separately, each claim marked as source says / Flynn saw / tested / disputed, and each says which model, hardware revision or firmware it applies to.
 5. **Storage:** rarely used files (e.g. ROMs) may be stored compressed and unpacked on use. Moving heavy files to a NAS and linking them from the article is a later upgrade, only if space becomes a problem.
+
+## F-035 (2026-12-06): Build order through the Knowledge Store
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 18:04 and 18:16).
+1. **Order, one right after the other:** assets (#49) and ticket attachments (#51, with the preview worker #55) → the shared viewer/editor (F-024, #209) → the Knowledge Store (#207) → a Projects roadmap skeleton inside FlynnOS (#50).
+2. **Alongside only:** real data in the main view's system panel, the GEM docs viewer (#78) and the single config file (`flynnos.toml`, #84).
+3. **Held for later** (epic + tickets, not built now): Tron load screen, Index landing screen, widgets, themes and text size.
+4. **Tracking:** until the Projects skeleton exists, GitHub Project #3 holds the big picture and Sea holds the detail.
+
+## F-036 (2026-12-06): Config, assets and attachments answers
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 19:03 and 19:06).
+1. **Config (`flynnos.toml`):** Claude applies config changes itself. Only these wait for Flynn's yes: opening remote access, changing a device's credential, moving the data dir or changing store recovery, and the PORTAL terminal host. The split lives in one table (`plan::RULES`).
+2. **Assets:** a maintenance ticket must be `about` an asset (TK-003 becomes a refusal). Agents may `ignore` an imported asset if they give a reason.
+3. **Attachments:** real pdfium (pinned, sha256-verified) is downloaded in CI so the PDF preview path is tested. MCP `resources/read` serves blob bytes for `flynn://blob/sha256:…` ("it should have always been this way").
+4. **Docs check:** the GEM list entries for config, assets, attach/detach and upload are approved.

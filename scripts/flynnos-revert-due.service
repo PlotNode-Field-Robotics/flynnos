@@ -1,0 +1,22 @@
+# `flynnos apply --try` safety net for ARCADE (systemd).
+#
+# A --try goes back by itself, but its watcher dies with a reboot or a crash.
+# This unit runs `flynnos revert-due` at boot and (with the timer) every 30
+# seconds: it does nothing unless a try has run out, then it goes back to the
+# generation before it.
+#
+# Install:
+#   sudo install -m 0644 flynnos-revert-due.service flynnos-revert-due.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now flynnos-revert-due.timer
+#
+# Put FLYNNOS_CONFIG, FLYNNOS_MACHINE and FLYNNOS_STATE_DIR (and the target
+# paths, as flags in ExecStart) in /etc/flynnos/flynnos.env to match what you
+# pass to `flynnos apply`.
+[Unit]
+Description=FlynnOS: go back if an apply --try ran out
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/flynnos/flynnos.env
+ExecStart=/usr/local/bin/flynnos revert-due
