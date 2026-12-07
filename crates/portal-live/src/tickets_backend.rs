@@ -1018,11 +1018,11 @@ fn decode_png(png: &[u8]) -> Result<Picture, String> {
     let img = r
         .decode()
         .map_err(|e| format!("the page picture does not decode: {e}"))?
-        .to_rgb8();
+        .to_rgba8();
     Ok(Picture {
         width: img.width(),
         height: img.height(),
-        rgb: img.into_raw(),
+        rgba: std::sync::Arc::new(img.into_raw()),
     })
 }
 
@@ -1604,6 +1604,9 @@ impl flynnos_ui_core::Lens for LiveTicketsLens {
     }
     fn tick(&mut self, ms: u64) {
         self.inner.tick(ms);
+    }
+    fn cell_px(&mut self, w: u16, h: u16) {
+        self.inner.cell_px(w, h);
     }
     fn screen_size(&mut self, cols: u16, rows: u16) {
         self.inner.screen_size(cols, rows);

@@ -441,6 +441,12 @@ impl Lens for TicketsLens {
         self.s.modal = Modal::None;
     }
 
+    fn cell_px(&mut self, w: u16, h: u16) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.set_cell_px(w, h);
+        }
+    }
+
     fn screen_size(&mut self, cols: u16, rows: u16) {
         if let Some(v) = self.viewer.as_mut() {
             v.sync(&mut *self.s.backend, cols, rows);

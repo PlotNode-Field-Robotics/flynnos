@@ -131,14 +131,32 @@ impl Seeder {
 /// The Markdown note the tour opens, edits and saves.
 const NOTES: &str = "# Shed wiring\n\nRun 6 AWG from the main panel to the shed.\n\n- breaker: 30 A (see the question)\n- conduit: 1 inch, buried 18 inches\n- ground rod at the shed\n\n## Before pulling wire\n\nCheck the conduit is clear end to end.\n";
 
-/// A one-page PDF with the text "Shed wiring plan", xref offsets exact.
+/// A one-page manual (US Letter) with a heading and 9-point body text, as a
+/// datasheet or a scanned page has: the viewer's picture must make it
+/// readable at fit-width. Offsets in the xref are exact.
 fn tiny_pdf() -> Vec<u8> {
+    let mut content = String::from("BT /F1 18 Tf 54 740 Td (Shed wiring plan) Tj ET\n");
+    let lines = [
+        "1  Run 6 AWG THHN from the main panel to the shed sub-panel, in 1 inch conduit.",
+        "2  Bury the conduit 18 inches deep; mark the trench with warning tape at 12 inches.",
+        "3  Breaker: 30 A double pole at the main panel (see the question on FT-2).",
+        "4  Drive a ground rod at the shed; bond it to the sub-panel ground bar only.",
+        "5  Keep neutral and ground separate in the sub-panel (remove the bonding screw).",
+        "6  Torque the lugs to the values printed on the panel label (in-lb, not N m).",
+        "7  Test: continuity of every conductor, insulation resistance, then polarity.",
+        "8  Label the breaker SHED and note the date and the circuit in the panel log.",
+    ];
+    for (i, l) in lines.iter().cycle().take(32).enumerate() {
+        let y = 700 - i * 18;
+        content.push_str(&format!("BT /F1 9 Tf 54 {y} Td ({l}) Tj ET\n"));
+    }
+    let stream = format!("<< /Length {} >>\nstream\n{content}endstream", content.len());
     let objs = [
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-        "<< /Length 47 >>\nstream\nBT /F1 18 Tf 10 40 Td (Shed wiring plan) Tj ET\nendstream",
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+        stream,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
     ];
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offs = Vec::new();
