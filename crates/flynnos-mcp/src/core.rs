@@ -401,6 +401,14 @@ where
                         .is_some_and(|l| l.iter().any(|f| f == "history"));
                 let mut snap = self.system.json(history);
                 snap["collector"] = json!(if self.system_shared { "gridd" } else { "own" });
+                // the device hub's head count (configured devices only: the
+                // hub reads configuration and never contacts a device); null
+                // when this connection may not read devices
+                snap["devices"] = if who.devices_grant().read {
+                    json!({"configured": self.devices.as_ref().map_or(0, |h| h.device_ids().count())})
+                } else {
+                    Value::Null
+                };
                 if let (Some(l), Some(m)) = (sel, snap.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|f| f == k));
                 }

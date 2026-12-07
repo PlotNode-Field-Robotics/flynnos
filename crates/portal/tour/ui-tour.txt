@@ -18,6 +18,10 @@
 12-claude-live: m
 13-claude-live-closed: esc
 14-system: s
+# `z` gives the System panel the whole body: the busiest processes, pending
+# updates, the newest backup, devices and the Knowledge Store row.
+14a-system-full: z
+14b-system-closed: esc
 # `t` opens Tickets full screen; esc at the top level comes back to the main view.
 15-tickets: t
 16-list-down: j j

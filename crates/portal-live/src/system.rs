@@ -1,9 +1,11 @@
 //! The System · ARCADE panel (RECOGNIZER): `get {ids:["@system"], view:"full"}`
 //! parsed into a [`SystemView`] and drawn as lines of themed spans.
 //!
-//! The panel shows only what RECOGNIZER collected. Fields it does not collect
-//! yet (`not_collected`: updates, top processes, devices, knowledge, backup,
-//! plugins) are named in one quiet line, never faked.
+//! The panel shows only what RECOGNIZER collected: the gauges, the busiest
+//! processes, pending OS updates, the device count, the newest Sea backup and
+//! whether the Knowledge Store exists. A reading the box cannot give (a null)
+//! is drawn as `…`, never as a made-up value. Fields it does not collect yet
+//! (`not_collected`) are named in one quiet line.
 
 use crate::client::{LinkError, McpClient};
 use crate::state::{Link, Shared};
@@ -38,6 +40,51 @@ pub struct SystemView {
     pub clock_synced: Option<bool>,
     pub cpu_hist: Vec<f64>,
     pub not_collected: Vec<String>,
+    /// The server's clock at the reading (ms since the epoch): ages are
+    /// measured against it, never against this Mac's clock.
+    pub at_ms: Option<u64>,
+    /// Packages the OS could upgrade.
+    pub updates: Option<u64>,
+    pub top_cpu: Vec<Proc>,
+    pub top_mem: Vec<Proc>,
+    pub backup: Option<BackupView>,
+    /// Devices configured on the box (`None`: not allowed to read them).
+    pub devices: Option<u64>,
+    /// Whether the Knowledge Store exists yet.
+    pub knowledge_built: Option<bool>,
+}
+
+/// One busy process.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proc {
+    pub name: String,
+    pub cpu_pct: f64,
+    pub rss_bytes: u64,
+}
+
+/// The newest Sea backup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupView {
+    /// `YYYY-MM-DD` from the file name; `None`: the folder holds no backup.
+    pub date: Option<String>,
+    pub modified_ms: Option<u64>,
+}
+
+fn procs(v: &Value) -> Vec<Proc> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| {
+                    Some(Proc {
+                        name: clean(p["name"].as_str()?),
+                        cpu_pct: p["cpu_pct"].as_f64().unwrap_or(0.0),
+                        rss_bytes: p["rss_bytes"].as_u64().unwrap_or(0),
+                    })
+                })
+                .take(5)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn f(v: &Value) -> Option<f64> {
@@ -98,6 +145,20 @@ impl SystemView {
                         .collect()
                 })
                 .unwrap_or_default(),
+            at_ms: fields["at_ms"].as_u64(),
+            updates: fields["updates"]["pending"].as_u64(),
+            top_cpu: procs(&fields["top_processes"]["by_cpu"]),
+            top_mem: procs(&fields["top_processes"]["by_mem"]),
+            backup: fields["backup"].as_object().map(|b| BackupView {
+                date: b
+                    .get("date")
+                    .and_then(Value::as_str)
+                    .map(clean)
+                    .filter(|d| d.len() == 10),
+                modified_ms: b.get("modified_ms").and_then(Value::as_u64),
+            }),
+            devices: fields["devices"]["configured"].as_u64(),
+            knowledge_built: fields["knowledge"]["built"].as_bool(),
         }
     }
 }
@@ -283,6 +344,7 @@ pub fn lines(v: &SystemView) -> Vec<Line> {
     if let Some([a, b, c]) = v.load {
         out.push(kv("load", &format!("{a:.2} {b:.2} {c:.2}"), Role::Text));
     }
+    out.extend(inventory(v));
     if !v.not_collected.is_empty() {
         out.push(vec![]);
         // Short lines: the panel is narrow and a clipped line hides names.
@@ -298,6 +360,115 @@ pub fn lines(v: &SystemView) -> Vec<Line> {
             cur.trim_end_matches(',').to_string(),
             Role::TextMuted,
         )]);
+    }
+    out
+}
+
+/// `37s`, `14m`, `5h`, `3d`: an age, one unit.
+pub fn age(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..=89 => format!("{s}s"),
+        90..=5_399 => format!("{}m", (s + 30) / 60),
+        5_400..=129_599 => format!("{}h", (s + 1_800) / 3_600),
+        _ => format!("{}d", (s + 43_200) / 86_400),
+    }
+}
+
+/// `180M`, `1.2G`, `900K`.
+fn size(b: u64) -> String {
+    const M: u64 = 1 << 20;
+    if b >= 1 << 30 {
+        format!("{:.1}G", b as f64 / (1u64 << 30) as f64)
+    } else if b >= 10 * M {
+        format!("{}M", b / M)
+    } else if b >= M {
+        format!("{:.1}M", b as f64 / M as f64)
+    } else {
+        format!("{}K", b / 1024)
+    }
+}
+
+/// A process row for a narrow panel: name, CPU, memory.
+fn proc_row(p: &Proc, with_cpu: bool) -> Line {
+    let name: String = p.name.chars().take(13).collect();
+    let mut l = vec![Span::new(format!("  {name:<13}"), Role::Text)];
+    if with_cpu {
+        let role = if p.cpu_pct >= 80.0 {
+            Role::Warn
+        } else {
+            Role::Text
+        };
+        l.push(Span::new(format!(" {:>4.0}%", p.cpu_pct), role));
+    }
+    l.push(Span::new(
+        format!(" {:>5}", size(p.rss_bytes)),
+        Role::TextDim,
+    ));
+    l
+}
+
+/// Updates, devices, backup, knowledge and the busiest processes.
+fn inventory(v: &SystemView) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    let unknown = || Span::new("…", Role::TextMuted);
+    out.push(vec![]);
+    out.push(row(
+        "updates",
+        vec![match v.updates {
+            Some(0) => Span::new("up to date", Role::Accent),
+            Some(n) => Span::new(format!("{n} pending"), Role::Warn),
+            None => unknown(),
+        }],
+    ));
+    out.push(row(
+        "backup",
+        vec![match (&v.backup, v.at_ms) {
+            (None, _) => unknown(),
+            (Some(BackupView { date: None, .. }), _) => Span::new("none yet", Role::Warn),
+            (Some(b), at) => {
+                let date = b.date.clone().unwrap_or_default();
+                match (b.modified_ms, at) {
+                    (Some(m), Some(at)) if at >= m => {
+                        let ms = at - m;
+                        // the nightly job runs once a day: over 36 h is late
+                        let role = if ms > 36 * 3_600_000 {
+                            Role::Warn
+                        } else {
+                            Role::Accent
+                        };
+                        Span::new(format!("{} ago · {date}", age(ms)), role)
+                    }
+                    _ => Span::new(date, Role::Text),
+                }
+            }
+        }],
+    ));
+    out.push(row(
+        "devices",
+        vec![match v.devices {
+            None => unknown(),
+            Some(0) => Span::new("none configured", Role::TextMuted),
+            Some(n) => Span::new(format!("{n} configured"), Role::Text),
+        }],
+    ));
+    out.push(row(
+        "know",
+        vec![match v.knowledge_built {
+            None => unknown(),
+            Some(false) => Span::new("not built yet", Role::TextMuted),
+            Some(true) => Span::new("built", Role::Accent),
+        }],
+    ));
+    if !v.top_cpu.is_empty() || !v.top_mem.is_empty() {
+        out.push(vec![]);
+        out.push(vec![Span::new("top by CPU", Role::TextDim)]);
+        if v.top_cpu.is_empty() {
+            out.push(vec![Span::new("  measuring…", Role::TextMuted)]);
+        }
+        out.extend(v.top_cpu.iter().take(3).map(|p| proc_row(p, true)));
+        out.push(vec![Span::new("top by RAM", Role::TextDim)]);
+        out.extend(v.top_mem.iter().take(2).map(|p| proc_row(p, false)));
     }
     out
 }
@@ -374,5 +545,81 @@ mod tests {
         let v = SystemView::parse(&f);
         assert_eq!(v.os.as_deref(), Some("Evil[2JOS · aarch64"));
         assert_eq!(v.net[0].0, "eth0");
+    }
+
+    fn text_of(v: &SystemView) -> String {
+        lines(v)
+            .iter()
+            .map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn real_data_fills_the_rows() {
+        let t = text_of(&SystemView::parse(&fixtures::system_fields()));
+        for want in [
+            "updates 7 pending",
+            "backup  14h ago · 2026-12-05",
+            "devices 2 configured",
+            "know    not built yet",
+            "top by CPU",
+            "  flynnos-mcp     12%  180M",
+            "top by RAM",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in:\n{t}");
+        }
+    }
+
+    #[test]
+    fn empty_states_are_honest() {
+        let mut f = fixtures::system_fields();
+        f["updates"] = json!({"pending": 0});
+        f["backup"] = json!({"date": null, "modified_ms": null});
+        f["devices"] = json!({"configured": 0});
+        f["top_processes"] = json!({"total": 5, "by_cpu": [], "by_mem": [
+            {"name": "x", "cpu_pct": 0.0, "rss_bytes": 2048}]});
+        let t = text_of(&SystemView::parse(&f));
+        for want in [
+            "up to date",
+            "none yet",
+            "none configured",
+            "measuring…",
+            "  x                2K",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in:\n{t}");
+        }
+        // nothing readable on this box: dots, not zeros
+        for k in ["updates", "backup", "devices", "top_processes"] {
+            f[k] = Value::Null;
+        }
+        let t = text_of(&SystemView::parse(&f));
+        for want in ["updates …", "backup  …", "devices …"] {
+            assert!(t.contains(want), "missing {want:?} in:\n{t}");
+        }
+        assert!(!t.contains("top by"), "{t}");
+    }
+
+    #[test]
+    fn an_old_backup_is_flagged_and_text_is_cleaned() {
+        let mut f = fixtures::system_fields();
+        f["backup"]["modified_ms"] = json!(1_800_000_000_000u64 - 3 * 86_400_000);
+        f["top_processes"]["by_cpu"][0]["name"] = json!("bad\u{1b}[2J\u{202e}name");
+        let v = SystemView::parse(&f);
+        assert_eq!(v.top_cpu[0].name, "bad[2Jname");
+        let b = lines(&v)
+            .into_iter()
+            .find(|l| l.first().is_some_and(|s| s.text.starts_with("backup")))
+            .unwrap();
+        assert_eq!(b[1].text, "3d ago · 2026-12-05");
+        assert_eq!(b[1].role, Role::Warn);
+    }
+
+    #[test]
+    fn ages_use_one_unit() {
+        assert_eq!(age(5_000), "5s");
+        assert_eq!(age(10 * 60_000), "10m");
+        assert_eq!(age(14 * 3_600_000), "14h");
+        assert_eq!(age(3 * 86_400_000), "3d");
     }
 }

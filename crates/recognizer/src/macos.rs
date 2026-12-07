@@ -5,7 +5,7 @@
 //! units and clock sync are not collected here and report None; load average
 //! stands in for CPU.
 
-use crate::model::{CpuTimes, Disk, Memory, NetIf, OsInfo};
+use crate::model::{CpuTimes, Disk, Memory, NetIf, OsInfo, TopProcs};
 use crate::parse;
 use crate::source::{Cmd, Runner, Source, disk_usage};
 use crate::throttle::Throttle;
@@ -23,6 +23,7 @@ pub struct MacSource {
     loadavg: Cmd,
     sw_vers: Cmd,
     osrelease: Cmd,
+    ps: Cmd,
     /// Set by `begin`: the wall clock of the tick, for uptime.
     now_ms: u64,
 }
@@ -40,6 +41,7 @@ impl MacSource {
             loadavg: Cmd::new(SYSCTL, &["-n", "vm.loadavg"]),
             sw_vers: Cmd::new(&["/usr/bin/sw_vers"], &["-productVersion"]),
             osrelease: Cmd::new(SYSCTL, &["-n", "kern.osrelease"]),
+            ps: Cmd::new(&["/bin/ps"], &["-Ao", "pcpu=,rss=,comm="]),
             now_ms: 0,
         }
     }
@@ -56,6 +58,12 @@ impl Source for MacSource {
 
     fn cpu_times(&mut self) -> Option<CpuTimes> {
         None
+    }
+
+    /// `ps` gives each process's recent CPU share and resident size.
+    fn top_processes(&mut self) -> Option<TopProcs> {
+        let rows = parse::mac_ps(&self.ps.run(&*self.runner)?);
+        (!rows.is_empty()).then(|| parse::top_procs(rows, true))
     }
 
     fn load(&mut self) -> Option<[f64; 3]> {

@@ -53,6 +53,13 @@ fn arcade_twin_fills_the_panel() {
     assert_eq!(j["failed_units"], json!({"count": 0, "names": []}));
     assert_eq!(j["clock"]["synced"], true);
     assert_eq!(j["not_collected"], json!(NOT_COLLECTED));
+    assert_eq!(j["updates"], json!({"pending": 7}));
+    assert_eq!(j["top_processes"]["total"], 143);
+    assert_eq!(j["top_processes"]["by_cpu"][0]["name"], "flynnos-mcp");
+    assert_eq!(j["top_processes"]["by_mem"][0]["rss_bytes"], 180u64 << 20);
+    assert_eq!(j["backup"]["date"], "2026-12-05");
+    assert_eq!(j["backup"]["modified_ms"], T0 + 12_000 - 14 * 3_600_000);
+    assert_eq!(j["knowledge"], json!({"built": false}));
     assert_eq!(j["collected_ms"]["os"], T0 + 12_000);
     // 12 CPU samples (the first tick has no baseline), 13 memory samples.
     let h = &j["history"];
