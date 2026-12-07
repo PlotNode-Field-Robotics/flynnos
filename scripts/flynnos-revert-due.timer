@@ -1,0 +1,11 @@
+# Runs flynnos-revert-due.service at boot and every 30 seconds.
+[Unit]
+Description=FlynnOS: check for an apply --try that ran out
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

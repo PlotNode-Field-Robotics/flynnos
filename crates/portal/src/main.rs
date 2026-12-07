@@ -115,7 +115,7 @@ fn load_live_config(args: &[String]) -> LiveConfig {
             }
         }
     });
-    let path = explicit.or_else(portal_live::config::default_path);
+    let path = explicit.or_else(portal_live::config::portal_path);
     let Some(path) = path else {
         return LiveConfig::default();
     };
