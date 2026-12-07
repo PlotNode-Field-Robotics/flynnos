@@ -99,6 +99,13 @@ verify_on_start = true     # replay the whole hash chain at start
 # public_url = \"https://mcp.example\"
 # grant_max_days = 365
 #
+# [up]                               # the Up checker (docs/design/plugins.md)
+# interval_s = 30                    # 30..60
+#
+# [[target]]                         # examples ship switched off: arcade, ha-yellow,
+# id = \"ha-yellow\"                 #   macbook-a, macbook-b, nuc, solar-pi, pikvm
+# enabled = true                     # same id as an example: this replaces it
+#
 # [[remote.client]]
 # client_id = \"https://...\"          # the app's exact client id URL
 # name = \"Claude\"
@@ -122,6 +129,10 @@ pub struct Config {
     pub remote: Option<Remote>,
     /// `[[device]]`: the devices the hub serves (docs/design/devices.md).
     pub devices: Vec<flynnos_devices::DeviceConfig>,
+    /// `[up]`: how often targets are checked (docs/design/plugins.md).
+    pub up: flynnos_devices::health::UpConfig,
+    /// `[[target]]` over the built-in (switched off) examples: what "Up" checks.
+    pub targets: Vec<flynnos_devices::health::TargetConfig>,
     /// `[ssh]`: how this box reaches devices over ssh (the CA's certs).
     pub ssh: SshSettings,
 }
@@ -158,6 +169,8 @@ impl Default for Config {
             verify_on_start: true,
             remote: None,
             devices: Vec::new(),
+            up: flynnos_devices::health::UpConfig::default(),
+            targets: flynnos_devices::health::seed_targets(),
             ssh: SshSettings::default(),
         }
     }
@@ -434,6 +447,17 @@ impl Config {
                 flynnos_devices::parse_devices(text).map_err(|e| invalid(&e.at, &e.message))?;
         }
 
+        // [up] and [[target]] belong to the health checker, which checks them
+        let has_up = root.remove("up").is_some();
+        let has_target = root.remove("target").is_some();
+        if has_up || has_target {
+            let (up, raw) = flynnos_devices::health::parse_targets(text)
+                .map_err(|e| invalid(&e.at, &e.message))?;
+            c.targets = flynnos_devices::health::resolve(&raw, &c.devices)
+                .map_err(|e| invalid(&e.at, &e.message))?;
+            c.up = up;
+        }
+
         no_leftovers(&root, "")?;
         Ok(c)
     }
@@ -476,6 +500,9 @@ mod tests {
                 } else {
                     format!("[[device]]\n[device.{door}]\n{key} = 0.5")
                 }
+            } else if let Some(key) = k.strip_prefix("target[].") {
+                // checked by flynnos-devices (names the place, never `Unknown`)
+                format!("[[target]]\n{key} = 0.5")
             } else if let Some(key) = k.strip_prefix("remote.") {
                 format!("[remote]\npublic_url = \"https://m.example\"\n{key} = 0.5")
             } else {
@@ -510,6 +537,23 @@ mod tests {
         assert!(unknown(
             "[remote]\npublic_url = \"https://m.example\"\nno_such_key = 1"
         ));
+    }
+
+    #[test]
+    fn up_and_targets_parse_and_the_examples_ship_off() {
+        let c = Config::parse("").unwrap();
+        assert!(c.targets.len() >= 7 && c.targets.iter().all(|t| !t.enabled));
+        let c = Config::parse(
+            "[up]\ninterval_s = 40\n[[target]]\nid = \"nuc\"\nenabled = true\n[[target]]\nid = \"nas\"\nhost = \"nas.example\"\nport = 445\n",
+        )
+        .unwrap();
+        assert_eq!(c.up.interval_s, 40);
+        assert!(c.targets.iter().find(|t| t.id == "nuc").unwrap().enabled);
+        assert!(c.targets.iter().any(|t| t.id == "nas"));
+        let e =
+            Config::parse("[[target]]\nid = \"x\"\ndevice = \"nope\"\nhost = \"h\"\nport = 1\n");
+        assert!(matches!(e, Err(ConfigError::Invalid { .. })), "{e:?}");
+        assert!(Config::parse("[up]\ninterval_s = 5").is_err());
     }
 
     #[test]
