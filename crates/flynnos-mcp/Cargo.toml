@@ -31,6 +31,8 @@ flynnos-items = { path = "../flynnos-items" }
 flynnos-tron = { path = "../flynnos-tron" }
 # The tickets plugin, registered by default.
 flynnos-tickets = { path = "../flynnos-tickets" }
+# The assets plugin (assets, places, meters, readings), registered by default.
+flynnos-assets = { path = "../flynnos-assets" }
 disc = { path = "../disc" }
 disc-store-file = { path = "../disc-store-file" }
 # The snapshot's surface hash (std only).

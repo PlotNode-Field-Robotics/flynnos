@@ -240,6 +240,12 @@ impl Where {
         if self.kinds.is_none() && schema.is_some_and(|s| !s.listed(&it.kind)) {
             return false;
         }
+        // hidden until the selector filters on the field that hides it
+        if let Some(f) = schema.and_then(|s| s.hidden_unless(it))
+            && !self.filter.contains_key(&f)
+        {
+            return false;
+        }
         let computed = match schema {
             Some(s) if !self.computed.is_empty() => s.computed(v, it, now),
             _ => Map::new(),

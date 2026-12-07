@@ -437,9 +437,9 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     }
     let opened = store::open(data, &ctx.config).map_err(|e| e.to_string())?;
     // The plugins register here, once, at start (kernel spec §2.4): tickets
-    // by default, with today's date in the home zone (F-013).
+    // and assets by default, with today's date in the home zone (F-013).
     let zone = ctx.config.time_zone.clone();
-    let plugins = flynnos_tickets::default_plugins(Arc::new(move |ms| zone.date(ms)))?;
+    let plugins = flynnos_mcp::default_plugins(Arc::new(move |ms| zone.date(ms)))?;
     let devices = crate::devices::build(&ctx.config, data)?;
     let local_root = crate::owner::LocalRoot::new();
     let tron = Tron::boot(

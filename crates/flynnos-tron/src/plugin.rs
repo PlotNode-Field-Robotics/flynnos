@@ -39,6 +39,13 @@ pub struct OpCtx<'a> {
     pub path: &'a str,
     /// The kind of the item the op is about.
     pub kind: &'a str,
+    /// The op's `reason`, which TRON takes off the op and records with the
+    /// change (F-015 #5); a handler may also store it (an assessment's
+    /// reason).
+    pub reason: Option<&'a str>,
+    /// The time the op is planned (ms since 1970 UTC), from the kernel's
+    /// clock: a handler stamps with it, never with its own.
+    pub now: i64,
 }
 
 /// An op handler: the plugin op in, the one core op it stands for out (same

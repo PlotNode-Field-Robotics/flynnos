@@ -1028,7 +1028,10 @@ impl TicketsBackend for McpTickets {
         let mut q = json!({"state": "any", "limit": 20, "fields": ["id", "subject"]});
         match kind {
             PickKind::Ticket => {}
-            PickKind::Asset => q["kinds"] = json!(["asset"]),
+            PickKind::Asset => {
+                q["kinds"] = json!(["asset"]);
+                q["fields"] = json!(["id", "name"]);
+            }
         }
         if !text.trim().is_empty() {
             q["text"] = json!(text.trim());
@@ -1043,6 +1046,8 @@ impl TicketsBackend for McpTickets {
                         label: x["subject"]
                             .as_str()
                             .or_else(|| x["fields"]["subject"].as_str())
+                            // an asset's label is its name
+                            .or_else(|| x["name"].as_str())
                             .unwrap_or("")
                             .to_string(),
                     })

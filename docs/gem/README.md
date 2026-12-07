@@ -11,8 +11,8 @@ GEM is FlynnOS's help system (design: `docs/design/ui.md` section 6). This folde
 | folder | one page per | read from |
 |---|---|---|
 | `mcp-tool` | MCP tool | `flynnos_mcp::tools::catalog()` |
-| `plan-op` | plan/apply op type | `flynnos_items::plan::OPS` (name and spec version), plugin `OpSpec`s |
-| `registry` | `get @...` registry | `flynnos_mcp::core::REGISTRIES`, `flynnos_tickets::REGISTRIES` (name and spec version) |
+| `plan-op` | plan/apply op type | `flynnos_items::plan::OPS` (name and spec version), plugin `OpSpec`s (tickets, assets) |
+| `registry` | `get @...` registry | `flynnos_mcp::core::REGISTRIES`, `flynnos_tickets::REGISTRIES`, `flynnos_assets::REGISTRIES` (name and spec version) |
 | `item-kind`, `status`, `link-type` | item kind, each of its statuses, link type | `Schema::kinds()`, `flynnos_tickets::kinds::KINDS`, `Schema::link_types()` |
 | `cli` | `flynnosd` command and flag, `flynnos-mcp` flag | `flynnosd::cli::{COMMANDS, FLAGS}`, `flynnos_mcp::cli::FLAGS` (each with its help text) |
 | `ui-action`, `ui-screen`, `ui-lens` | UI action (with its keys), screen, lens | `flynnos_ui_core::Model` registry plus the installed lenses |

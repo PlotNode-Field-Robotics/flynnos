@@ -80,7 +80,10 @@ pub fn collect() -> Vec<Item> {
     let mut v = Vec::new();
     mcp_tools(&mut v);
     plan_ops(&mut v);
-    let schema = flynnos_tickets::TicketSchema::default();
+    let schema = flynnos_items::Registry::new()
+        .with(std::sync::Arc::new(flynnos_tickets::TicketSchema::default()))
+        .and_then(|r| r.with(std::sync::Arc::new(flynnos_assets::AssetSchema::default())))
+        .expect("the default plugins register");
     registries(&mut v, &schema);
     kinds(&mut v, &schema);
     cli(&mut v);
@@ -125,7 +128,15 @@ fn plan_ops(v: &mut Vec<Item>) {
             format!("core op {op} spec_version={version}"),
         ));
     }
-    for op in flynnos_tickets::ops::specs() {
+    let plugin_ops = flynnos_tickets::ops::specs()
+        .into_iter()
+        .map(|o| (o, "tickets"))
+        .chain(
+            flynnos_assets::ops::specs()
+                .into_iter()
+                .map(|o| (o, "assets")),
+        );
+    for (op, plugin) in plugin_ops {
         let roles: Vec<String> = op.roles.iter().map(|r| r.as_str().to_string()).collect();
         let spec = format!(
             "plugin op {} kinds={} roles={}",
@@ -136,7 +147,7 @@ fn plan_ops(v: &mut Vec<Item>) {
         v.push(Item::new(
             "plan-op",
             op.op,
-            format!("plan/apply op `{}` (tickets plugin)", op.op),
+            format!("plan/apply op `{}` ({plugin} plugin)", op.op),
             spec,
         ));
     }
@@ -145,16 +156,18 @@ fn plan_ops(v: &mut Vec<Item>) {
 fn registries(v: &mut Vec<Item>, schema: &dyn Schema) {
     let plugin_names: Vec<&str> = flynnos_tickets::REGISTRIES
         .iter()
+        .chain(flynnos_assets::REGISTRIES)
         .map(|(n, _)| *n)
         .collect();
     assert_eq!(
         schema.registries(),
         plugin_names,
-        "the tickets REGISTRIES list differs from Schema::registries"
+        "the tickets and assets REGISTRIES lists differ from Schema::registries"
     );
     let all = flynnos_mcp::core::REGISTRIES
         .iter()
-        .chain(flynnos_tickets::REGISTRIES);
+        .chain(flynnos_tickets::REGISTRIES)
+        .chain(flynnos_assets::REGISTRIES);
     for (n, version) in all {
         v.push(Item::new(
             "registry",
