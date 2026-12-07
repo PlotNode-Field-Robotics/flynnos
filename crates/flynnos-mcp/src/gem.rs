@@ -4,7 +4,7 @@
 /// The built-in `get` registries and each one's spec version, for GEM
 /// (`gem-check`): bump a number when what the registry returns changes.
 pub const REGISTRIES: &[(&str, u32)] = &[
-    (crate::core::SYSTEM_REGISTRY, 1),
+    (crate::core::SYSTEM_REGISTRY, 2),
     (crate::logs::REGISTRY, 1),
     ("@devices", 1),
     ("@device", 1),

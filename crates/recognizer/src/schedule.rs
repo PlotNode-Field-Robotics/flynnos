@@ -36,6 +36,9 @@ impl Default for Schedule {
             (Metric::FailedUnits, 60_000, 29_000),
             (Metric::Clock, 60_000, 43_000),
             (Metric::Os, 3_600_000, 17_000),
+            (Metric::TopProcs, 5_000, 4_000),
+            (Metric::Updates, 3_600_000, 23_000),
+            (Metric::Backup, 300_000, 31_000),
         ])
     }
 }
@@ -146,6 +149,9 @@ mod tests {
         assert_eq!(counts[&Metric::Disk], 120);
         assert_eq!(counts[&Metric::FailedUnits], 60);
         assert_eq!(counts[&Metric::Os], 1);
+        assert_eq!(counts[&Metric::TopProcs], 720);
+        assert_eq!(counts[&Metric::Updates], 1);
+        assert_eq!(counts[&Metric::Backup], 12);
     }
 
     #[test]
