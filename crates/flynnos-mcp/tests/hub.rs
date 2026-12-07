@@ -503,3 +503,51 @@ fn the_same_agent_in_two_windows_gets_two_sessions() {
     b.close();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// #255: a client started a hub on flynnosd's data dir while flynnosd was
+/// restarting. flynnosd takes the dir over (the hub is asked to stop and
+/// hands it over), no new hub takes it while flynnosd is starting, and the
+/// client's session survives and is served again afterwards.
+#[cfg(target_os = "linux")]
+#[test]
+fn flynnosd_takes_its_data_dir_over_from_a_hub_and_sessions_survive() {
+    use flynnos_platform::DataLock;
+    use flynnos_platform::lock::STARTING_FILE;
+    let d = dir("takeover");
+    // a flynnosd data dir: the ledger is disc.seg in it
+    let ledger = d.join("disc.seg");
+    let _hubs = Hubs(ledger.clone());
+    let mut a = Client::start(&ledger, "alpha", 30);
+    a.create("before", "key-take-0001");
+    let hub = hub_pids(&ledger)[0];
+    // flynnosd starts: the hub is asked to stop and the dir is handed over
+    let mut told = None;
+    let t = Instant::now();
+    let lock = DataLock::acquire_taking_over(&d, Duration::from_secs(20), |p| told = Some(p))
+        .expect("flynnosd gets the data dir");
+    assert_eq!(told, Some(hub as u32));
+    assert!(t.elapsed() < Duration::from_secs(15));
+    assert!(d.join(STARTING_FILE).exists());
+    // while flynnosd is starting, a new hub stays off the dir (exit 4)
+    let st = Command::new(BIN)
+        .args([
+            "--hub",
+            "--data",
+            ledger.to_str().unwrap(),
+            "--hub-idle",
+            "5",
+        ])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(st.code(), Some(flynnos_mcp::hub::EXIT_FLYNNOSD));
+    // "flynnosd" is up and gone again (here: it lets go); the client's
+    // session was waiting for it and is served again, data intact
+    std::thread::sleep(Duration::from_secs(1));
+    let _ = std::fs::remove_file(d.join(STARTING_FILE));
+    drop(lock);
+    a.settle();
+    assert_eq!(a.total(), 1);
+    a.close();
+    let _ = std::fs::remove_dir_all(&d);
+}

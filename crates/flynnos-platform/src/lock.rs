@@ -13,6 +13,46 @@ use std::path::{Path, PathBuf};
 
 /// Name of the lock file inside the data dir. Never exported or imported.
 pub const LOCK_FILE: &str = "flynnosd.lock";
+/// Written by a starting flynnosd before it takes the data dir over from a
+/// `flynnos-mcp --hub` (and removed once it holds the lock): while it is
+/// fresh, no new hub takes the data dir.
+pub const STARTING_FILE: &str = "flynnosd.starting";
+/// How long a [`STARTING_FILE`] counts.
+pub const STARTING_FRESH: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Is `pid` a `flynnos-mcp --hub`? (Linux, from /proc; elsewhere: no.)
+fn is_hub(pid: u32) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|b| {
+        let args: Vec<&[u8]> = b.split(|c| *c == 0).collect();
+        args.first()
+            .is_some_and(|a| a.rsplit(|c| *c == b'/').next() == Some(b"flynnos-mcp".as_slice()))
+            && args.iter().any(|a| *a == b"--hub")
+    })
+}
+
+/// Is a flynnosd starting on this data dir (a fresh [`STARTING_FILE`])?
+pub fn flynnosd_starting(data_dir: &Path) -> bool {
+    std::fs::metadata(data_dir.join(STARTING_FILE))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < STARTING_FRESH)
+}
+
+/// Should a `flynnos-mcp --hub` stay off this flynnosd data dir? Yes while
+/// a flynnosd is starting on it, or when it is the data dir of the
+/// installed flynnosd system service (that service serves it; between its
+/// restarts clients wait for it instead).
+pub fn hub_must_wait(data_dir: &Path) -> bool {
+    if flynnosd_starting(data_dir) {
+        return true;
+    }
+    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    match crate::service::installed_data_dir() {
+        Some(d) => canon(&d).is_some() && canon(&d) == canon(data_dir),
+        None => false,
+    }
+}
 
 /// Why the lock could not be taken.
 #[derive(Debug)]
@@ -56,6 +96,55 @@ pub struct DataLock {
 impl DataLock {
     /// Take the lock on `data_dir`, creating the dir (mode 0700) and the lock
     /// file if needed. Does not wait: fails at once with [`LockError::Held`].
+    /// [`DataLock::acquire`], taking the dir over from a
+    /// `flynnos-mcp --hub` that holds it (as one started by a client while
+    /// flynnosd was restarting does): write [`STARTING_FILE`] (so no new hub
+    /// takes it), ask that hub to stop with SIGTERM (it drains its calls;
+    /// its clients reconnect to flynnosd), and retry for up to `wait`.
+    /// `told` hears the hub's pid once. Anything else holding the dir is an
+    /// error at once. On success the caller removes [`STARTING_FILE`] once
+    /// it also holds the ledger's own lock.
+    pub fn acquire_taking_over(
+        data_dir: &Path,
+        wait: std::time::Duration,
+        mut told: impl FnMut(u32),
+    ) -> Result<DataLock, String> {
+        let marker = data_dir.join(STARTING_FILE);
+        let deadline = std::time::Instant::now() + wait;
+        let mut asked = None;
+        let r = loop {
+            match DataLock::acquire(data_dir) {
+                Ok(l) => break Ok(l),
+                Err(LockError::Held { pid: Some(p) }) if is_hub(p) => {
+                    if asked != Some(p) {
+                        let _ = fs::write(&marker, b"");
+                        told(p);
+                        let _ = std::process::Command::new("kill")
+                            .args(["-TERM", &p.to_string()])
+                            .status();
+                        asked = Some(p);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break Err(format!(
+                            "the data dir is held by a flynnos-mcp ledger service (pid {p}) that did not hand it over within {} s",
+                            wait.as_secs()
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Err(e) => {
+                    break Err(format!(
+                        "{e} (a flynnos-mcp ledger service also holds it while it serves clients; it exits after 60 s with none)"
+                    ));
+                }
+            }
+        };
+        if r.is_err() {
+            let _ = fs::remove_file(&marker);
+        }
+        r
+    }
+
     pub fn acquire(data_dir: &Path) -> Result<DataLock, LockError> {
         create_private_dir(data_dir)?;
         let path = data_dir.join(LOCK_FILE);
