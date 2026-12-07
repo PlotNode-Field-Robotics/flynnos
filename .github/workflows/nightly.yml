@@ -69,8 +69,11 @@ jobs:
           SHARD: ${{ matrix.k }}
         run: |
           set +e
+          # --test-package flynnos-mcp: portal-live's gem_real test spawns the real
+          # flynnos-mcp binary, which a shard that does not mutate flynnos-mcp
+          # would not build (the unmutated baseline then failed, exit 4).
           timeout 6000 cargo mutants --workspace --shard "$SHARD/4" --jobs 2 \
-            --minimum-test-timeout 30 --exclude '**/examples/**' --exclude 'crates/flynnos-junk/**' \
+            --minimum-test-timeout 30 --test-package flynnos-mcp --exclude '**/examples/**' --exclude 'crates/flynnos-junk/**' \
             --cargo-arg=--locked --colors never --no-shuffle
           rc=$?
           set -e
