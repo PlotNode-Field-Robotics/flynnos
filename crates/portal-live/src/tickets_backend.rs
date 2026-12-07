@@ -1330,14 +1330,25 @@ impl TicketsBackend for McpTickets {
             q["cursor"] = json!(c);
         }
         let r = self.find_one(q)?;
+        // only tickets: the ledger also holds Codex articles, projects and
+        // steps (their own views; no lanes, no ticket links). `find` takes
+        // at most 10 kinds, fewer than the tickets plugin has, so the rest
+        // are dropped here.
+        let all = r["rows"].as_array().map_or(0, Vec::len);
         let rows: Vec<Row> = r["rows"]
             .as_array()
-            .map(|a| a.iter().map(row_of).collect())
+            .map(|a| {
+                a.iter()
+                    .map(row_of)
+                    .filter(|row| data::kind_info(&row.kind).is_some())
+                    .collect()
+            })
             .unwrap_or_default();
+        let dropped = all - rows.len();
         Ok(Page {
             count: r["counts"]["total"]
                 .as_u64()
-                .map_or(rows.len(), |n| n as usize),
+                .map_or(rows.len(), |n| (n as usize).saturating_sub(dropped)),
             next_cursor: if windowed { None } else { s(&r["next_cursor"]) },
             truncated: r["truncated"].as_bool().unwrap_or(false),
             rows,
