@@ -382,6 +382,44 @@ pub fn add_resource_links(r: &mut CallToolResult) {
 
 /// Largest blob `resources/read` returns (base64 in one JSON answer).
 pub const MAX_READ: u64 = 8 * 1024 * 1024;
+/// `resources/read` calls served at once (each can hold about 8 MiB of
+/// bytes plus their base64); the rest wait, up to [`READ_WAIT`].
+pub const MAX_CONCURRENT_READS: usize = 2;
+/// How long a read waits for a slot before it is refused as busy.
+pub const READ_WAIT: Duration = Duration::from_secs(10);
+
+/// The process-wide count of reads in progress.
+static READS: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// One read slot, given back on drop.
+pub struct ReadSlot(());
+
+impl ReadSlot {
+    /// Wait up to `wait` for a free slot.
+    pub fn acquire(wait: Duration) -> Option<ReadSlot> {
+        let (m, cv) = &READS;
+        let deadline = Instant::now() + wait;
+        let mut n = m.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= MAX_CONCURRENT_READS {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            n = cv
+                .wait_timeout(n, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *n += 1;
+        Some(ReadSlot(()))
+    }
+}
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        let (m, cv) = &READS;
+        *m.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        cv.notify_one();
+    }
+}
 
 /// Why a blob read was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,7 +440,8 @@ where
 {
     /// `resources/read` of `flynn://blob/sha256:<hex>`: the stored bytes of
     /// a blob this ledger recorded, checked against the hash, with its
-    /// sniffed type. Needs the read scope; at most [`MAX_READ`] bytes.
+    /// sniffed type. Needs the read scope; at most [`MAX_READ`] bytes; at
+    /// most [`MAX_CONCURRENT_READS`] at once in this process.
     pub fn read_blob(&self, uri: &str, who: &Ident) -> Result<(String, Vec<u8>), ReadErr> {
         if who.missing_scope(false).is_some() {
             return Err(ReadErr::NotPermitted);
@@ -426,6 +465,9 @@ where
             .uploads
             .as_ref()
             .ok_or_else(|| ReadErr::Unavailable("this server has no blob store".into()))?;
+        let _slot = ReadSlot::acquire(READ_WAIT).ok_or_else(|| {
+            ReadErr::Unavailable("too many files are being read right now; try again".into())
+        })?;
         let id: flynnos_blobs::BlobId = format!("sha256:{hex}")
             .parse()
             .map_err(|_| ReadErr::NotFound)?;
@@ -669,6 +711,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_slots_are_capped_and_given_back() {
+        let a = ReadSlot::acquire(READ_WAIT).unwrap();
+        let b = ReadSlot::acquire(READ_WAIT).unwrap();
+        assert!(ReadSlot::acquire(Duration::from_millis(50)).is_none());
+        drop(a);
+        let c = ReadSlot::acquire(Duration::from_millis(50)).unwrap();
+        drop((b, c));
+        let _d = ReadSlot::acquire(Duration::from_millis(50)).unwrap();
+    }
 
     #[test]
     fn base64_round_trips_and_refuses_junk() {
