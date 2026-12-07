@@ -545,11 +545,15 @@ pub fn uninstall() -> Result<String, ServiceError> {
 
 /// The data dir of the installed system unit (its `ReadWritePaths=`), if a
 /// unit is installed.
+///
+/// Only the unit `flynnosd install` writes is read: a `ReadWritePaths=` set
+/// in a drop-in (`flynnosd.service.d/`) is not seen.
 pub fn installed_data_dir() -> Option<PathBuf> {
     let text = fs::read_to_string(SYSTEMD_UNIT_PATH).ok()?;
     text.lines()
-        .find_map(|l| l.strip_prefix("ReadWritePaths="))
+        .find_map(|l| l.trim().strip_prefix("ReadWritePaths="))
         .map(|v| PathBuf::from(systemd_unword(v.trim())))
+        .filter(|p| !p.as_os_str().is_empty())
 }
 
 /// Undo [`systemd_word`]: strip the quotes and the escapes it added.

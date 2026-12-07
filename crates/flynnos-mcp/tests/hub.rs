@@ -523,8 +523,11 @@ fn flynnosd_takes_its_data_dir_over_from_a_hub_and_sessions_survive() {
     // flynnosd starts: the hub is asked to stop and the dir is handed over
     let mut told = None;
     let t = Instant::now();
-    let lock = DataLock::acquire_taking_over(&d, Duration::from_secs(20), |p| told = Some(p))
-        .expect("flynnosd gets the data dir");
+    let lock = DataLock::acquire_taking_over(&d, Duration::from_secs(20), |p, r| {
+        assert!(r.is_ok(), "{r:?}");
+        told = Some(p)
+    })
+    .expect("flynnosd gets the data dir");
     assert_eq!(told, Some(hub as u32));
     assert!(t.elapsed() < Duration::from_secs(15));
     assert!(d.join(STARTING_FILE).exists());

@@ -460,12 +460,20 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
             ("config", &ctx.config_file.display().to_string()),
         ],
     );
-    let lock = DataLock::acquire_taking_over(data, HANDOFF_WAIT, |pid| {
-        logging::info(
-            "taking the data dir over from a flynnos-mcp ledger service",
-            &[("pid", &pid.to_string())],
-        )
-    })?;
+    let lock = DataLock::acquire_taking_over(
+        data,
+        HANDOFF_WAIT,
+        |pid, signalled| match signalled {
+            Ok(()) => logging::info(
+                "taking the data dir over from a flynnos-mcp ledger service",
+                &[("pid", &pid.to_string())],
+            ),
+            Err(e) => logging::warn(
+                "cannot ask the flynnos-mcp ledger service holding the data dir to stop; waiting for it",
+                &[("pid", &pid.to_string()), ("reason", &e.to_string())],
+            ),
+        },
+    )?;
     // The ledger's own lock, the one flynnos-mcp takes: while this service
     // starts, a client's `flynnos-mcp --hub` finds it held and waits for
     // the socket instead of failing.

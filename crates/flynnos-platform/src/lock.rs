@@ -21,13 +21,80 @@ pub const STARTING_FILE: &str = "flynnosd.starting";
 pub const STARTING_FRESH: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Is `pid` a `flynnos-mcp --hub`? (Linux, from /proc; elsewhere: no.)
-fn is_hub(pid: u32) -> bool {
-    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|b| {
-        let args: Vec<&[u8]> = b.split(|c| *c == 0).collect();
-        args.first()
-            .is_some_and(|a| a.rsplit(|c| *c == b'/').next() == Some(b"flynnos-mcp".as_slice()))
-            && args.iter().any(|a| *a == b"--hub")
-    })
+fn is_hub(pid: u32, data_dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let Ok(b) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let args: Vec<&[u8]> = b.split(|c| *c == 0).collect();
+    let named = args
+        .first()
+        .is_some_and(|a| a.rsplit(|c| *c == b'/').next() == Some(b"flynnos-mcp".as_slice()))
+        && args.iter().any(|a| *a == b"--hub");
+    if !named {
+        return false;
+    }
+    // its --data must be a ledger in this data dir (relative to its cwd)
+    let Some(data) = args
+        .iter()
+        .position(|a| *a == b"--data")
+        .and_then(|i| args.get(i + 1))
+    else {
+        return false;
+    };
+    let ledger = Path::new(std::ffi::OsStr::from_bytes(data));
+    let ledger = if ledger.is_absolute() {
+        ledger.to_path_buf()
+    } else {
+        match fs::read_link(format!("/proc/{pid}/cwd")) {
+            Ok(cwd) => cwd.join(ledger),
+            Err(_) => return false,
+        }
+    };
+    let canon = |p: &Path| fs::canonicalize(p).ok();
+    let inside = ledger
+        .parent()
+        .and_then(canon)
+        .is_some_and(|d| Some(d) == canon(data_dir));
+    // and it must run as the data dir's owner
+    let owner = fs::metadata(data_dir).map(|m| m.uid()).ok();
+    let uid = fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|st| {
+            st.lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|r| r.split_whitespace().next()?.parse::<u32>().ok())
+        });
+    inside && owner.is_some() && uid == owner
+}
+
+/// Ask `pid` to stop (SIGTERM).
+#[allow(unsafe_code)]
+fn sigterm(pid: u32) -> io::Result<()> {
+    let p = libc::pid_t::try_from(pid).map_err(|_| io::Error::other("pid out of range"))?;
+    if p <= 0 {
+        return Err(io::Error::other("not a process id"));
+    }
+    // SAFETY: kill(2) with a positive pid and SIGTERM; no memory is touched.
+    if unsafe { libc::kill(p, libc::SIGTERM) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Write (or refresh) the starting marker: never through a link, 0600,
+/// an existing file kept as it is apart from its time.
+fn mark_starting(marker: &Path) -> io::Result<()> {
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(marker)?;
+    f.set_modified(std::time::SystemTime::now())
 }
 
 /// Is a flynnosd starting on this data dir (a fresh [`STARTING_FILE`])?
@@ -101,13 +168,15 @@ impl DataLock {
     /// flynnosd was restarting does): write [`STARTING_FILE`] (so no new hub
     /// takes it), ask that hub to stop with SIGTERM (it drains its calls;
     /// its clients reconnect to flynnosd), and retry for up to `wait`.
-    /// `told` hears the hub's pid once. Anything else holding the dir is an
+    /// `told` hears the hub's pid once, with how the signal went. Only a
+    /// hub whose `--data` is in this dir and that runs as the dir's owner
+    /// is asked. Anything else holding the dir is an
     /// error at once. On success the caller removes [`STARTING_FILE`] once
     /// it also holds the ledger's own lock.
     pub fn acquire_taking_over(
         data_dir: &Path,
         wait: std::time::Duration,
-        mut told: impl FnMut(u32),
+        mut told: impl FnMut(u32, io::Result<()>),
     ) -> Result<DataLock, String> {
         let marker = data_dir.join(STARTING_FILE);
         let deadline = std::time::Instant::now() + wait;
@@ -115,13 +184,12 @@ impl DataLock {
         let r = loop {
             match DataLock::acquire(data_dir) {
                 Ok(l) => break Ok(l),
-                Err(LockError::Held { pid: Some(p) }) if is_hub(p) => {
+                Err(LockError::Held { pid: Some(p) }) if is_hub(p, data_dir) => {
                     if asked != Some(p) {
-                        let _ = fs::write(&marker, b"");
-                        told(p);
-                        let _ = std::process::Command::new("kill")
-                            .args(["-TERM", &p.to_string()])
-                            .status();
+                        if let Err(e) = mark_starting(&marker) {
+                            break Err(format!("cannot write {}: {e}", marker.display()));
+                        }
+                        told(p, sigterm(p));
                         asked = Some(p);
                     }
                     if std::time::Instant::now() >= deadline {
