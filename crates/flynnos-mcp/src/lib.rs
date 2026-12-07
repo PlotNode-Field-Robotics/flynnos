@@ -35,7 +35,9 @@ pub use core::{Config, Core, Ident, server_instructions};
 pub use server::FlynnServer;
 
 /// The plugins a service boots with by default: tickets and assets, both
-/// reading dates in the home zone (F-013). `flynnos-mcp` and `flynnosd` both
+/// reading dates in the home zone (F-013), and the blob store's (it opens the
+/// `blob:` link namespace, so `upload`, `attach` and the viewer's `revise`
+/// work; without it they answer `not_supported`). `flynnos-mcp` and `flynnosd` both
 /// register these, once, at start (kernel spec §2.4).
 pub fn default_plugins(zone: &flynnos_platform::HomeZone) -> Result<flynnos_tron::Plugins, String> {
     let (z1, z2) = (zone.clone(), zone.clone());
@@ -46,5 +48,6 @@ pub fn default_plugins(zone: &flynnos_platform::HomeZone) -> Result<flynnos_tron
     b.add(flynnos_assets::plugin(std::sync::Arc::new(move |ms| {
         z2.offset_seconds(ms)
     })))?;
+    b.add(flynnos_tickets::blobs_plugin())?;
     Ok(b.build())
 }
