@@ -1,7 +1,10 @@
 [Unit]
 Description=FlynnOS service (flynnosd)
 Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
-After=local-fs.target network.target
+After=local-fs.target network.target flynnos-preview.socket
+# Previews (thumbnails, listings, PDF) are made by the preview service, as
+# its own user; flynnosd only talks to its socket. Absent: no previews.
+Wants=flynnos-preview.socket
 
 [Service]
 Type=notify

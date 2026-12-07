@@ -264,7 +264,8 @@ pub struct GemLens {
     list_top: usize,
     list_focus: bool,
     scroll: usize,
-    history: Vec<String>,
+    /// Pages left behind, with where they were scrolled to.
+    history: Vec<(String, usize)>,
     cols: u16,
     rows: u16,
     cache: RefCell<Option<(usize, u16, Rendered)>>,
@@ -381,6 +382,12 @@ impl GemLens {
         self.visible.get(self.sel).copied()
     }
 
+    /// The page on show is one of the generated key pages (kind `screens`).
+    fn on_key_page(&self) -> bool {
+        self.current()
+            .is_some_and(|i| self.lib.pages[i].kind == "screens")
+    }
+
     fn current_key(&self) -> Option<String> {
         self.current().map(|i| self.lib.pages[i].key.clone())
     }
@@ -415,7 +422,7 @@ impl GemLens {
             && let Some(cur) = self.current_key()
             && cur != key
         {
-            self.history.push(cur);
+            self.history.push((cur, self.scroll));
         }
         if !self.visible.contains(&idx) {
             self.only_favs = false;
@@ -542,6 +549,10 @@ impl GemLens {
             .and_then(|(_, _, r)| r.anchors.iter().find(|(a, _)| a == anchor).map(|(_, l)| *l));
         match line {
             Some(l) => {
+                // so backspace comes back to where you were reading
+                if let Some(cur) = self.current_key() {
+                    self.history.push((cur, self.scroll));
+                }
                 self.list_focus = false;
                 self.scroll = l.min(self.max_scroll());
                 LensOutcome::None
@@ -552,7 +563,10 @@ impl GemLens {
 
     fn back(&mut self) -> LensOutcome {
         match self.history.pop() {
-            Some(k) if self.goto(&k, false) => LensOutcome::None,
+            Some((k, at)) if self.goto(&k, false) => {
+                self.scroll = at.min(self.max_scroll());
+                LensOutcome::None
+            }
             _ => LensOutcome::Message("nothing to go back to".into()),
         }
     }
@@ -983,10 +997,10 @@ impl Lens for GemLens {
             "gem.down" => self.scroll_by(1),
             "gem.up" if self.list_focus => self.step(-1),
             "gem.up" => self.scroll_by(-1),
-            "gem.half.down" => self.scroll_by(text / 2),
-            "gem.half.up" => self.scroll_by(-(text / 2)),
-            "gem.page.down" => self.scroll_by(text - 1),
-            "gem.page.up" => self.scroll_by(-(text - 1)),
+            "gem.half.down" => self.scroll_by((text / 2).max(1)),
+            "gem.half.up" => self.scroll_by(-(text / 2).max(1)),
+            "gem.page.down" => self.scroll_by((text - 1).max(1)),
+            "gem.page.up" => self.scroll_by(-(text - 1).max(1)),
             "gem.top" if self.list_focus => self.select(0),
             "gem.top" => self.scroll = 0,
             "gem.bottom" if self.list_focus => self.select(usize::MAX),
@@ -1013,6 +1027,8 @@ impl Lens for GemLens {
             "gem.back" => return self.back(),
             "gem.retry" => self.start_load(),
             "gem.close" => return LensOutcome::CloseOverlay,
+            // the letters only mean something on the combined key pages
+            a if a.starts_with("gem.group.") && !self.on_key_page() => {}
             a if a.starts_with("gem.group.") => {
                 let heading =
                     groups::group(&a["gem.group.".len()..]).map(|g| groups::anchor(g.label));

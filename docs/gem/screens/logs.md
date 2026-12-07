@@ -44,7 +44,7 @@ Why: Logs come from several sources; lanes let you read one source at a time wit
 
 ## Filter & views
 
-1 keys. [back to top](#logs-keys)
+1 key. [back to top](#logs-keys)
 
 ### e - Logs: cycle the level floor
 

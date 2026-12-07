@@ -63,7 +63,8 @@ fn title(owner: &str) -> String {
 }
 
 /// The key's sort class: lower-case letters, then capitals (Shift), then
-/// Ctrl, then everything else; then the text.
+/// Ctrl, then leader sequences (`space t`), then everything else; then the
+/// text.
 fn key_rank(key: &str) -> (u8, String) {
     let lower = key.to_lowercase();
     let mut chars = key.chars();
@@ -71,63 +72,31 @@ fn key_rank(key: &str) -> (u8, String) {
         (Some(c), None) if c.is_ascii_lowercase() => (0, lower),
         (Some(c), None) if c.is_ascii_uppercase() => (1, lower),
         (Some('^'), _) => (2, lower),
+        _ if key.starts_with("space ") => (3, lower),
         _ if key
             .split(' ')
             .all(|k| k.len() == 1 && k.chars().all(|c| c.is_ascii_lowercase())) =>
         {
             (0, lower)
         }
-        _ => (3, lower),
+        _ => (4, lower),
     }
 }
 
-/// What a page says about its action.
-struct Details {
-    what: String,
-    example: Option<String>,
-    why: Option<String>,
-}
-
-fn details(body: &str) -> Details {
-    // paragraphs after the `# id` heading
-    let mut paras: Vec<String> = Vec::new();
-    let mut cur: Vec<&str> = Vec::new();
-    for l in body.lines() {
-        if l.starts_with("# ") {
-            continue;
-        }
-        if l.trim().is_empty() {
-            if !cur.is_empty() {
-                paras.push(cur.join(" "));
-                cur.clear();
-            }
-        } else {
-            cur.push(l.trim());
-        }
-    }
-    if !cur.is_empty() {
-        paras.push(cur.join(" "));
-    }
-    let mut what = Vec::new();
-    let (mut example, mut why) = (None, None);
-    for p in paras {
-        if let Some(e) = p.strip_prefix("Example:") {
-            example = Some(e.trim().to_string());
-        } else if let Some(w) = p.strip_prefix("Why:") {
-            why = Some(w.trim().to_string());
-        } else if why.is_none() && example.is_none() {
-            what.push(p);
-        }
-    }
-    let what = what.join(" ");
-    Details {
-        what: if what.is_empty() || what.contains(TODO_MARK) {
-            "Not written yet.".into()
-        } else {
-            what
-        },
-        example,
-        why,
+/// What a page says about its action: everything under its `# id` heading,
+/// as written (the "what", then `Example:` and `Why:` paragraphs, and
+/// anything else the page has), so nothing a page says is dropped.
+fn details(body: &str) -> String {
+    let text: String = body
+        .lines()
+        .skip_while(|l| l.trim().is_empty() || l.starts_with("# "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim();
+    if text.is_empty() || text.contains(TODO_MARK) {
+        "Not written yet.".into()
+    } else {
+        text.to_string()
     }
 }
 
@@ -135,6 +104,7 @@ fn where_(scope: &str) -> String {
     match scope.split_once(' ') {
         None => "everywhere".into(),
         Some(("panel", _)) => "in the pane".into(),
+        Some((_, "gem.viewer")) => "in the viewer".into(),
         Some((_, o)) => format!("in the {} dialog", o.rsplit('.').next().unwrap_or(o)),
     }
 }
@@ -156,7 +126,7 @@ fn first_sentence(body: &str) -> String {
 struct Row<'a> {
     a: &'a UiAction,
     group: &'static str,
-    d: Details,
+    d: String,
 }
 
 fn count(n: usize, what: &str) -> String {
@@ -269,20 +239,15 @@ fn page_text(owner: &str, purpose: &str, rows: &[Row<'_>]) -> String {
     o.push('\n');
     for (g, n) in &used {
         o.push_str(&format!(
-            "## {}\n\n{n} keys. [back to top](#{top})\n\n",
-            g.label
+            "## {}\n\n{}. [back to top](#{top})\n\n",
+            g.label,
+            count(*n, "key")
         ));
         let in_group: Vec<&Row<'_>> = rows.iter().filter(|r| r.group == g.id).collect();
         let sorted = ordered(&in_group);
         for r in sorted {
             o.push_str(&format!("### {} - {}\n\n", keys(r.a), r.a.title));
-            o.push_str(&format!("{}\n\n", r.d.what));
-            if let Some(e) = &r.d.example {
-                o.push_str(&format!("Example: {e}\n\n"));
-            }
-            if let Some(w) = &r.d.why {
-                o.push_str(&format!("Why: {w}\n\n"));
-            }
+            o.push_str(&format!("{}\n\n", r.d));
         }
         o.push_str(&format!("[back to top](#{top})\n\n"));
     }
@@ -335,8 +300,7 @@ pub fn generate(root: &Path, actions: &[UiAction]) -> Result<BTreeMap<String, St
     Ok(out)
 }
 
-/// Writes the combined pages, removing any in the folder that no screen has
-/// any more. Returns how many it wrote.
+/// Writes the combined pages, removing anything else in the folder. Returns how many it wrote.
 pub fn write(root: &Path, actions: &[UiAction]) -> Result<usize, String> {
     let pages = generate(root, actions)?;
     let dir = root.join(DIR);
@@ -345,17 +309,26 @@ pub fn write(root: &Path, actions: &[UiAction]) -> Result<usize, String> {
         std::fs::write(root.join(path), text).map_err(|e| format!("{path}: {e}"))?;
     }
     for p in stale_files(root, &pages) {
-        std::fs::remove_file(root.join(&p)).map_err(|e| format!("{p}: {e}"))?;
+        let path = root.join(&p);
+        let gone = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        gone.map_err(|e| format!("{p}: {e}"))?;
     }
     Ok(pages.len())
 }
 
+/// Everything in the folder that is not one of the generated pages: other
+/// files, sub-folders, pages no screen has. The folder holds nothing else, so
+/// `gem-check`'s page list can skip it without losing coverage.
 fn stale_files(root: &Path, pages: &BTreeMap<String, String>) -> Vec<String> {
     let mut v = Vec::new();
     if let Ok(rd) = std::fs::read_dir(root.join(DIR)) {
         for f in rd.flatten() {
             let rel = format!("{DIR}/{}", f.file_name().to_string_lossy());
-            if rel.ends_with(".md") && !pages.contains_key(&rel) {
+            if !pages.contains_key(&rel) {
                 v.push(rel);
             }
         }
@@ -377,7 +350,7 @@ pub fn check(root: &Path, actions: &[UiAction]) -> Result<Vec<String>, String> {
         }
     }
     for p in stale_files(root, &pages) {
-        bad.push(format!("{p}: no screen has it any more"));
+        bad.push(format!("{p}: not a combined page (remove it)"));
     }
     Ok(bad)
 }
@@ -388,20 +361,32 @@ mod tests {
 
     #[test]
     fn keys_sort_letters_then_shift_then_ctrl_then_symbols() {
-        let mut v = vec!["^d", "/", "G", "j", "enter", "J", "a", "g g"];
+        let mut v = vec![
+            "space t", "^d", "/", "G", "j", "enter", "J", "a", "g g", "space c",
+        ];
         v.sort_by_key(|k| key_rank(k));
-        assert_eq!(v, ["a", "g g", "j", "G", "J", "^d", "/", "enter"]);
+        assert_eq!(
+            v,
+            [
+                "a", "g g", "j", "G", "J", "^d", "space c", "space t", "/", "enter"
+            ]
+        );
     }
 
     #[test]
-    fn details_split_what_example_and_why() {
+    fn details_keep_every_paragraph_in_order() {
         let d = details(
-            "\n# x\n\nDoes a thing\nover two lines.\n\nExample: Press `a`.\n\nWhy: because.\n",
+            "\n# x\n\nDoes a thing\nover two lines.\n\nExample: Press `a`.\n\nExample: Or `b`.\n\nWhy: because.\n\nMore.\n",
         );
-        assert_eq!(d.what, "Does a thing over two lines.");
-        assert_eq!(d.example.as_deref(), Some("Press `a`."));
-        assert_eq!(d.why.as_deref(), Some("because."));
-        assert_eq!(details("# x\n\nTODO: write: x\n").what, "Not written yet.");
+        assert_eq!(
+            d,
+            "Does a thing\nover two lines.\n\nExample: Press `a`.\n\nExample: Or `b`.\n\nWhy: because.\n\nMore."
+        );
+        assert_eq!(details("# x\n\nTODO: write: x\n"), "Not written yet.");
+        assert_eq!(count(1, "key"), "1 key");
+        assert_eq!(count(2, "key"), "2 keys");
+        assert_eq!(where_("overlay gem.viewer"), "in the viewer");
+        assert_eq!(where_("overlay tickets.close"), "in the close dialog");
     }
 
     #[test]
@@ -436,7 +421,7 @@ mod tests {
             .map(|a| Row {
                 a,
                 group: "move",
-                d: details(""),
+                d: String::new(),
             })
             .collect();
         let refs: Vec<&Row<'_>> = rows.iter().collect();

@@ -43,7 +43,7 @@ The per-thing pages are for CI checks and agent lookups. For people, `cargo xtas
 
 - **Do not edit them.** Edit the ui-action pages and run `cargo xtask gem-combine`; `cargo xtask gem-combine --check` and `gem-check pr` (so CI) fail when one is stale.
 - **Every `ui-action` page needs a `group:` line** in its front matter: one of `move`, `open`, `create`, `change`, `filter`, `questions`, `finish`, `global` (shown as Move, Open & read, Create, Change, Filter & views, Questions, Finish, Global, in that order on every screen). `gem-check` fails a page without one. The list is `flynnos_ui_core::gem::groups`, shared with the viewer, where a letter on a key page jumps to the group.
-- **Page shape:** title, one-line purpose and the count; jump links to the groups with their counts; a cheat-sheet table of the whole screen; the details of each group (key, name, what, example, why) with back-to-top links; a key legend. Inside a group: keys a-z, then Shift, then Ctrl, then symbols; next/previous pairs stay together. Output is deterministic: no dates, fixed order.
+- **Page shape:** title, one-line purpose and the count; jump links to the groups with their counts; a cheat-sheet table of the whole screen; the details of each group (key, name, what, example, why) with back-to-top links; a key legend. Inside a group the first key sorts a-z, then Shift, then Ctrl, then leader sequences (`space t`), then everything else (symbols, `enter`, arrows); next/previous pairs stay together. Output is deterministic: no dates, fixed order.
 - **What a page needs to read well:** the action page's first paragraph is "what", then `Example:` and `Why:` paragraphs.
 
 ## What the hash covers, and what it does not

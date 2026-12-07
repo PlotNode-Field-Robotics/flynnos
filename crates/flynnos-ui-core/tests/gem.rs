@@ -443,3 +443,30 @@ fn an_anchor_link_scrolls_to_the_heading() {
     let text = page_text(&doc(&mut m));
     assert!(text.starts_with("Finish"), "{text}");
 }
+
+#[test]
+fn group_letters_do_nothing_off_the_key_pages() {
+    let mut m = model();
+    open(&mut m);
+    keys(&mut m, "G");
+    keys(&mut m, "k");
+    keys(&mut m, "l"); // the long page
+    keys(&mut m, "j");
+    let before = doc(&mut m).scroll;
+    for k in ["d", "m", "a"] {
+        keys(&mut m, k);
+    }
+    let d = doc(&mut m);
+    assert_eq!(d.scroll, before);
+    assert!(m.view().toast.is_none_or(|t| t.is_empty()));
+}
+
+#[test]
+fn backspace_after_a_jump_returns_to_where_you_were() {
+    let mut m = key_page_model();
+    let top = page_text(&doc(&mut m));
+    keys(&mut m, "d");
+    assert!(page_text(&doc(&mut m)).starts_with("Finish"));
+    keys(&mut m, "backspace");
+    assert_eq!(page_text(&doc(&mut m)), top);
+}

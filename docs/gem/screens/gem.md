@@ -16,35 +16,35 @@ Jump to: [m Move (19)](#move) · [o Open & read (5)](#open--read) · [e Change (
 
 | Key | Does | Where | Group |
 |---|---|---|---|
-| `a` | Jump to Questions on the page | in the viewer dialog | Move |
-| `d` | Jump to Finish on the page | in the viewer dialog | Move |
-| `e` | Jump to Change on the page | in the viewer dialog | Move |
-| `g g` | Top of the page or list | in the viewer dialog | Move |
-| `G` | End of the page or list | in the viewer dialog | Move |
-| `j` · `↓` | Next page, or scroll down | in the viewer dialog | Move |
-| `k` · `↑` | Previous page, or scroll up | in the viewer dialog | Move |
-| `m` | Jump to Move on the page | in the viewer dialog | Move |
-| `n` | Jump to Create on the page | in the viewer dialog | Move |
-| `o` | Jump to Open & read on the page | in the viewer dialog | Move |
-| `v` | Jump to Filter & views on the page | in the viewer dialog | Move |
-| `w` | Jump to Global on the page | in the viewer dialog | Move |
-| `J` | Next page in the list | in the viewer dialog | Move |
-| `K` | Previous page in the list | in the viewer dialog | Move |
-| `^F` | Scroll a page down | in the viewer dialog | Move |
-| `^B` | Scroll a page up | in the viewer dialog | Move |
-| `^D` | Scroll half a page down | in the viewer dialog | Move |
-| `^U` | Scroll half a page up | in the viewer dialog | Move |
-| `tab` | Switch between the list and the page | in the viewer dialog | Move |
-| `h` · `←` | Back to the page list | in the viewer dialog | Open & read |
-| `l` · `enter` · `→` | Read the page (move to it) | in the viewer dialog | Open & read |
-| `r` | Try loading the pages again | in the viewer dialog | Open & read |
-| `bksp` · `^O` | Back to the page you came from | in the viewer dialog | Open & read |
+| `a` | Jump to Questions on the page | in the viewer | Move |
+| `d` | Jump to Finish on the page | in the viewer | Move |
+| `e` | Jump to Change on the page | in the viewer | Move |
+| `g g` | Top of the page or list | in the viewer | Move |
+| `G` | End of the page or list | in the viewer | Move |
+| `j` · `↓` | Next page, or scroll down | in the viewer | Move |
+| `k` · `↑` | Previous page, or scroll up | in the viewer | Move |
+| `m` | Jump to Move on the page | in the viewer | Move |
+| `n` | Jump to Create on the page | in the viewer | Move |
+| `o` | Jump to Open & read on the page | in the viewer | Move |
+| `v` | Jump to Filter & views on the page | in the viewer | Move |
+| `w` | Jump to Global on the page | in the viewer | Move |
+| `J` | Next page in the list | in the viewer | Move |
+| `K` | Previous page in the list | in the viewer | Move |
+| `^F` | Scroll a page down | in the viewer | Move |
+| `^B` | Scroll a page up | in the viewer | Move |
+| `^D` | Scroll half a page down | in the viewer | Move |
+| `^U` | Scroll half a page up | in the viewer | Move |
+| `tab` | Switch between the list and the page | in the viewer | Move |
+| `h` · `←` | Back to the page list | in the viewer | Open & read |
+| `l` · `enter` · `→` | Read the page (move to it) | in the viewer | Open & read |
+| `r` | Try loading the pages again | in the viewer | Open & read |
+| `bksp` · `^O` | Back to the page you came from | in the viewer | Open & read |
 | (palette) | Open the GEM viewer (all pages) | everywhere | Open & read |
-| `*` | Star or unstar the page | in the viewer dialog | Change |
-| `c` | Clear the search | in the viewer dialog | Filter & views |
-| `F` | Show all pages or only favourites | in the viewer dialog | Filter & views |
-| `/` | Search every page (offline) | in the viewer dialog | Filter & views |
-| `q` | Close the viewer | in the viewer dialog | Finish |
+| `*` | Star or unstar the page | in the viewer | Change |
+| `c` | Clear the search | in the viewer | Filter & views |
+| `F` | Show all pages or only favourites | in the viewer | Filter & views |
+| `/` | Search every page (offline) | in the viewer | Filter & views |
+| `q` | Close the viewer | in the viewer | Finish |
 
 ## Move
 
@@ -220,7 +220,7 @@ Why: the palette finds every action by name, so the documentation is one search 
 
 ## Change
 
-1 keys. [back to top](#gem-viewer-keys)
+1 key. [back to top](#gem-viewer-keys)
 
 ### * - Star or unstar the page
 
@@ -248,7 +248,14 @@ Why: your own short index.
 
 ### / - Search every page (offline)
 
-`/` opens the search line. Type words: a page must contain every word, and its id counts for more than its summary, which counts for more than its text. The list narrows as you type; `enter` keeps the search, `esc` puts the old one back. The words are marked on the page. ``` / devices          the pages about devices / get registry     pages that mention both ``` It searches the pages already loaded, so it works with ARCADE out of reach. A page nobody has written yet is found by its name only.
+`/` opens the search line. Type words: a page must contain every word, and its id counts for more than its summary, which counts for more than its text. The list narrows as you type; `enter` keeps the search, `esc` puts the old one back. The words are marked on the page.
+
+```
+/ devices          the pages about devices
+/ get registry     pages that mention both
+```
+
+It searches the pages already loaded, so it works with ARCADE out of reach. A page nobody has written yet is found by its name only.
 
 Why: the answer to "what was that key called" should be four keystrokes away.
 
@@ -256,7 +263,7 @@ Why: the answer to "what was that key called" should be four keystrokes away.
 
 ## Finish
 
-1 keys. [back to top](#gem-viewer-keys)
+1 key. [back to top](#gem-viewer-keys)
 
 ### q - Close the viewer
 

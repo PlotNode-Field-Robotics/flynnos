@@ -1,0 +1,52 @@
+[Unit]
+Description=FlynnOS preview service (flynnos-previewd)
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
+Requires=flynnos-preview.socket
+After=flynnos-preview.socket
+
+[Service]
+ExecStart=/usr/local/bin/flynnos-previewd --worker /usr/local/bin/flynnos-preview --pdfium /usr/local/lib/flynnos/libpdfium.so
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+
+# Its own user, made up at start and gone at stop.
+DynamicUser=yes
+# No network: not even loopback.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+# Nothing to write, nothing of anyone's to read.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+PrivateUsers=yes
+ProtectProc=invisible
+ProcSubset=pid
+NoNewPrivileges=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+# The service's own filter; each worker then installs its much narrower
+# allow list (it needs seccomp, landlock and close_range for that).
+SystemCallFilter=@system-service seccomp landlock_create_ruleset landlock_add_rule landlock_restrict_self close_range
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# One worker at a time on a 2 GB box: throttle at 512 MB, stop at 640 MB.
+MemoryHigh=512M
+MemoryMax=640M
+TasksMax=32
+LimitNOFILE=256

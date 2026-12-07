@@ -22,10 +22,10 @@ Jump to: [m Move (10)](#move) · [o Open & read (5)](#open--read) · [d Finish (
 | `^W j` | Focus the pane below | everywhere | Move |
 | `^W k` | Focus the pane above | everywhere | Move |
 | `^W l` | Focus the pane to the right | everywhere | Move |
-| `tab` | Focus the next pane | everywhere | Move |
-| `shift-tab` | Focus the previous pane | everywhere | Move |
 | `space c` | Focus Claude · Live | everywhere | Move |
 | `space t` | Focus Tickets | everywhere | Move |
+| `tab` | Focus the next pane | everywhere | Move |
+| `shift-tab` | Focus the previous pane | everywhere | Move |
 | `m` | Claude · Live full screen | everywhere | Open & read |
 | `t` | Tickets full screen | everywhere | Open & read |
 | `z` · `space z` | Zoom the focused pane (and back) | everywhere | Open & read |
@@ -93,6 +93,23 @@ Example: From System press `ctrl-w l` to land on Claude · Live.
 
 Why: The grid arrows, like a vim window.
 
+### space c - Focus Claude · Live
+
+Focuses the Claude · Live pane.
+
+Example: Press `space c`: Claude · Live takes the focus.
+
+Why: One key per pane gets you anywhere in one press.
+
+### space t - Focus Tickets
+
+`space t` moves focus to the small Tickets panel without enlarging it.
+
+- `space t` from Logs: Tickets is focused in the main view.
+- `t` is the full-screen key now (see `ui.tickets.full`); this action used to own it.
+
+Why: focus and full screen are different needs, and the plain `t` is the one pressed most.
+
 ### tab - Focus the next pane
 
 Moves focus to the next pane in reading order.
@@ -108,20 +125,6 @@ Moves focus to the previous pane in reading order.
 Example: Press `shift-tab` (backtab): focus goes from Logs back to Tickets.
 
 Why: Tab and shift-tab walk every pane in a loop when you do not want to think about where the panes are.
-
-### space c - Focus Claude · Live
-
-Focuses the Claude · Live pane.
-
-Example: Press `space c`: Claude · Live takes the focus.
-
-Why: One key per pane gets you anywhere in one press.
-
-### space t - Focus Tickets
-
-`space t` moves focus to the small Tickets panel without enlarging it. - `space t` from Logs: Tickets is focused in the main view. - `t` is the full-screen key now (see `ui.tickets.full`); this action used to own it.
-
-Why: focus and full screen are different needs, and the plain `t` is the one pressed most.
 
 [back to top](#global-keys)
 
@@ -139,7 +142,11 @@ Why: The Claude pane is the one you read at length; it gets the whole screen wit
 
 ### t - Tickets full screen
 
-`t` opens the Tickets view full screen, the way `m` does for Claude · Live; `esc` returns to the main view. - `t` from anywhere: the list, lanes, a ticket and every pop-up (edit, comment, capture, filter, move) get the whole body, so subjects and lane names are not cut short. - `t` again, or `esc` with no pop-up open: back to the four panels. - `space t` still just moves focus to the small Tickets panel (see `ui.focus.tickets`).
+`t` opens the Tickets view full screen, the way `m` does for Claude · Live; `esc` returns to the main view.
+
+- `t` from anywhere: the list, lanes, a ticket and every pop-up (edit, comment, capture, filter, move) get the whole body, so subjects and lane names are not cut short.
+- `t` again, or `esc` with no pop-up open: back to the four panels.
+- `space t` still just moves focus to the small Tickets panel (see `ui.focus.tickets`).
 
 Why: the panel in the corner is for a glance; working on tickets needs room.
 
@@ -153,7 +160,11 @@ Why: Read one pane at length without closing the others.
 
 ### K - GEM page for what is focused
 
-`K` opens the GEM viewer on the page for what you are looking at: with the System panel focused it shows the System panel's page, with Tickets focused the Tickets panel's page, and so on. Inside the viewer `K` instead means "previous page" (see `gem.prev`). - `s` then `K`: read about the System panel. - `:` then `gem`: open the viewer without picking a page (`gem.open`). - If a page is missing the viewer opens on the list.
+`K` opens the GEM viewer on the page for what you are looking at: with the System panel focused it shows the System panel's page, with Tickets focused the Tickets panel's page, and so on. Inside the viewer `K` instead means "previous page" (see `gem.prev`).
+
+- `s` then `K`: read about the System panel.
+- `:` then `gem`: open the viewer without picking a page (`gem.open`).
+- If a page is missing the viewer opens on the list.
 
 Why: help should be one key away from the thing that confuses you. Without the viewer installed, `K` says so in one line.
 
