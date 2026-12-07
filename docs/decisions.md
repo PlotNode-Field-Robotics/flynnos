@@ -368,3 +368,18 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 1. **What runs:** the PORTAL UI tour (#199, screenshots) and the key sweep (#213: every key in every reachable state) run on every pull request that changes PORTAL or the UI core.
 2. **What blocks a merge:** only a crash, or ARCADE refusing something because of what the UI sent. Everything else is reported to Flynn and turned into fixes (the first batch is #219).
 3. **Revisit** once we see how noisy the reports are; more may be made blocking then (Flynn's call).
+
+## F-041 (2026-12-06): Knowledge Store design answers, roadmap rules, viewer shipping
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 20:22 and 20:42).
+1. **Knowledge Store:** each article gets a `KS-n` number and every stored file comes with an article; text search first (SQLite FTS5), meaning-based search added later in the background only if text search misses; keep every article text version and the last 5 versions of each large file; Claude keeps a starter tag list and proposes new tags rather than inventing them freely; Flynn's preferences article is pinned and read by Claude on every first connect.
+2. **KB article pop-up** also shows "possibly related" articles based on shared tags, keywords and assets.
+3. **Projects roadmap:** the unit is a **stage**; progress is calculated from its steps weighted by effort (each step links to a ticket or epic; done = closed); "waiting on an earlier stage" is set automatically from dependencies; dependency chips jump to that stage; a "path to done" highlight comes later. Flynn will discuss the rest of the design before it is built.
+4. **Viewer:** the `@view` read path and the `revise` op join the GEM lists; ARCADE's build also ships the jailed preview service and a pinned, sha256-verified libpdfium.
+
+## F-042 (2026-12-06): combined GEM pages for humans
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 20:49, 20:54).
+1. Per-item GEM pages stay (CI checks and agent lookups). For people, a program builds one combined page per screen/lens from them, using one fixed template, deterministically (no dates, fixed order, byte-identical output).
+2. Page shape: title + one-line purpose + count; jump links to groups (single-letter jumps in PORTAL); a cheat-sheet table of the whole screen; then details per group (key, name, what, example, dimmed why) with back-to-top links; key-notation legend at the bottom.
+3. Order: groups in one fixed order on every screen: Move, Open & read, Create, Change, Filter & views, Questions, Finish, Global. Inside a group: sorted by key (a–z, then Shift, then Ctrl, then symbols), next/previous pairs kept together.
+4. Combined pages are committed in the repo (readable on GitHub); gem-check on free GitHub Actions fails if any is stale. They are also embedded in the ARCADE build so they can be read locally with no internet.
+5. Every ui-action GEM page gets a required `group` field from the fixed list, enforced by gem-check (GEM rules change, approved).
