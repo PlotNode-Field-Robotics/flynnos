@@ -338,7 +338,13 @@ pub fn read_base(root: &Path, base: &str) -> Result<Base, String> {
     };
     let paths: Vec<String> = listing
         .lines()
-        .filter(|l| l.ends_with(".md") && !l.ends_with("README.md"))
+        // `screens/` holds the generated combined pages (F-042), checked by
+        // `combine::check`, not pages of things: skip it here as `pages::list` does.
+        .filter(|l| {
+            l.ends_with(".md")
+                && !l.ends_with("README.md")
+                && !l.starts_with(&format!("{DIR}/screens/"))
+        })
         .map(str::to_owned)
         .collect();
     if paths.is_empty() {
