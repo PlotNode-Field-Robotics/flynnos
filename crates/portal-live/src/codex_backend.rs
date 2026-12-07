@@ -78,18 +78,15 @@ impl McpCodex {
         format!("portal-codex-{what}-{t}-{}", self.seq)
     }
 
+    /// `plan`, then `apply` the plan: an inline `apply` of ops takes only
+    /// quick captures (it refuses an article create as `not_supported`).
     fn apply(&mut self, what: &str, ops: Vec<Value>) -> Result<Value> {
+        let plan = self.call("plan", json!({"ops": ops}))?;
+        let Some(id) = plan["plan_id"].as_str().map(str::to_owned) else {
+            return Err(CodexError::new("unexpected", "the server made no plan"));
+        };
         let key = self.key(what);
-        let mut r = self.call("apply", json!({"ops": ops, "idempotency_key": key}))?;
-        // a plan the server wants confirmed is not a change yet
-        if r["applied"].as_bool() == Some(false) && r["plan_id"].is_string() {
-            let key = self.key(what);
-            r = self.call(
-                "apply",
-                json!({"plan_id": r["plan_id"], "idempotency_key": key}),
-            )?;
-        }
-        Ok(r)
+        self.call("apply", json!({"plan_id": id, "idempotency_key": key}))
     }
 }
 
@@ -360,7 +357,11 @@ impl CodexBackend for McpCodex {
             .unwrap_or_default();
         Ok(Article {
             id: me,
-            version: version(&it["version"]),
+            version: version(if it["v"].is_null() {
+                &it["version"]
+            } else {
+                &it["v"]
+            }),
             title: s(&f["title"]),
             kind: s(&f["type"]),
             area: s(&f["area"]),
@@ -488,7 +489,11 @@ impl CodexBackend for McpCodex {
             }
         }
         let r = self.apply("save", ops)?;
-        let items = r["items"].as_array().cloned().unwrap_or_default();
+        let items = r["mws"]["items"]
+            .as_array()
+            .or_else(|| r["items"].as_array())
+            .cloned()
+            .unwrap_or_default();
         let it = items
             .iter()
             .find(|i| s(&i["id"]).starts_with("CDX-"))
@@ -501,7 +506,11 @@ impl CodexBackend for McpCodex {
                 "the server did not say which article it saved",
             ));
         }
-        let v = version(&it["version"]);
+        let v = version(if it["version"].is_null() {
+            &it["v"]
+        } else {
+            &it["version"]
+        });
         Ok((
             id,
             if v == 0 {

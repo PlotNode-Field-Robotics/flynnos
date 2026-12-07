@@ -310,6 +310,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("ui-action", "codex.history.down", include_str!("../../../docs/gem/ui-action/codex.history.down.md")),
     ("ui-action", "codex.history.rollback", include_str!("../../../docs/gem/ui-action/codex.history.rollback.md")),
     ("ui-action", "codex.history.up", include_str!("../../../docs/gem/ui-action/codex.history.up.md")),
+    ("ui-action", "codex.leave", include_str!("../../../docs/gem/ui-action/codex.leave.md")),
     ("ui-action", "codex.new", include_str!("../../../docs/gem/ui-action/codex.new.md")),
     ("ui-action", "codex.open", include_str!("../../../docs/gem/ui-action/codex.open.md")),
     ("ui-action", "codex.open.article", include_str!("../../../docs/gem/ui-action/codex.open.article.md")),
