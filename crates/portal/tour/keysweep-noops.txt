@@ -18,5 +18,5 @@ ui.help | ▸ help | the palette closes help, then running it opens it again
 ui.help | terminal | a live terminal owns the keyboard: ? goes to the shell, and the palette row cannot show help over it
 tickets.capture | tickets.capture | the capture box is already open; the palette row finds it open
 tickets.mark.all | marked | every listed ticket is already selected
-tickets.lane.prev | tickets list | in the wide layout the ticket is always beside the list: nothing to step back to
-tickets.lane.next | tickets list | in the wide layout the ticket is always beside the list: nothing to step to
+tickets.lane.prev | list | in the wide layout the ticket is always beside the list: nothing to step back to
+tickets.lane.next | list | in the wide layout the ticket is always beside the list: nothing to step to
