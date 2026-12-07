@@ -1,0 +1,310 @@
+//! The viewer service (F-024, phase 1): what GRID renders on demand for the
+//! shared viewer. Every decoder runs in the jailed worker; results are cached
+//! by (blob hash, media type, page, width, deriver version, pdfium id), like
+//! the preview cache.
+//!
+//! - **PDF:** page N at a width (pdfium), with that page's text; the text of
+//!   every page, for search.
+//! - **Images:** the image scaled to a width (EXIF and other metadata gone).
+//! - **Text and Markdown:** read here without the worker: the bytes are only
+//!   checked to be UTF-8 and cleaned of control, bidi and invisible
+//!   characters (no decoder runs on them).
+//! - **HTML:** turned into sanitised Markdown in the worker
+//!   ([`crate::html`]); it is never shown live.
+//!
+//! The sniffed media type decides what a file is; the attachment's filename
+//! only tells plain text from Markdown and HTML (sniffing calls all three
+//! `text/plain`).
+
+use crate::{Cache, Job, Outcome, Worker, validate};
+use serde_json::{Value, json};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// The most text the viewer shows or edits, in bytes.
+pub const MAX_TEXT: usize = 1024 * 1024;
+/// Widths are rounded up to a multiple of this (so the cache stays small).
+pub const WIDTH_STEP: u32 = 64;
+
+/// What the viewer makes of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Pdf,
+    Image,
+    Text,
+    Markdown,
+    Html,
+    /// Nothing to show but the facts (size, type).
+    Other,
+}
+
+impl Format {
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::Pdf => "pdf",
+            Format::Image => "image",
+            Format::Text => "text",
+            Format::Markdown => "markdown",
+            Format::Html => "html",
+            Format::Other => "other",
+        }
+    }
+
+    /// Whether the viewer can save an edit of it (phase 1: text only).
+    pub fn editable(self) -> bool {
+        matches!(self, Format::Text | Format::Markdown)
+    }
+}
+
+/// The format of a blob of sniffed type `media`, attached as `filename`.
+pub fn format_of(media: &str, filename: Option<&str>) -> Format {
+    match media {
+        "application/pdf" => Format::Pdf,
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp" => Format::Image,
+        "text/plain" => {
+            let ext = filename
+                .and_then(|f| f.rsplit_once('.'))
+                .map(|(_, e)| e.to_ascii_lowercase());
+            match ext.as_deref() {
+                Some("md" | "markdown" | "mdown" | "mkd") => Format::Markdown,
+                Some("html" | "htm" | "xhtml") => Format::Html,
+                _ => Format::Text,
+            }
+        }
+        _ => Format::Other,
+    }
+}
+
+/// A requested width rounded up to [`WIDTH_STEP`], within
+/// 1..=[`crate::worker::MAX_WIDTH`].
+pub fn bucket_width(w: u32) -> u32 {
+    w.clamp(1, crate::worker::MAX_WIDTH)
+        .div_ceil(WIDTH_STEP)
+        .saturating_mul(WIDTH_STEP)
+        .min(crate::worker::MAX_WIDTH)
+}
+
+/// The viewer service: the worker (when this box has one that can run) and
+/// the cache.
+#[derive(Debug, Clone)]
+pub struct Viewer {
+    pub worker: Option<Worker>,
+    /// Why there is no worker, for the "can't render here" message.
+    pub no_worker: String,
+    pub cache: Cache,
+}
+
+fn failed(m: impl Into<String>) -> Outcome {
+    Outcome::Failed { reason: m.into() }
+}
+
+impl Viewer {
+    /// A viewer with this worker (or none) caching under `cache_dir`.
+    pub fn new(worker: Option<Worker>, cache_dir: impl Into<PathBuf>) -> Viewer {
+        Viewer {
+            no_worker: if worker.is_some() {
+                String::new()
+            } else {
+                "no preview worker is installed beside this server".into()
+            },
+            worker,
+            cache: Cache::new(cache_dir),
+        }
+    }
+
+    /// The installed viewer: the `flynnos-preview` worker beside the running
+    /// program, and pdfium from `FLYNNOS_PDFIUM_LIB` or beside the program
+    /// (`libpdfium.so`, `libpdfium.dylib`). Off on an OS where the worker
+    /// cannot jail itself (it fails closed there): pages are then not
+    /// rendered on this box, and say so.
+    pub fn discover(cache_dir: impl Into<PathBuf>) -> Viewer {
+        let mut v = Viewer::new(None, cache_dir);
+        if !cfg!(target_os = "linux") {
+            v.no_worker =
+                "pages are rendered on Linux only for now (the worker's jail); open it on ARCADE"
+                    .into();
+            return v;
+        }
+        let Some(mut w) = Worker::beside_current_exe() else {
+            return v;
+        };
+        let lib = std::env::var_os("FLYNNOS_PDFIUM_LIB")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                ["libpdfium.so", "libpdfium.dylib"]
+                    .iter()
+                    .map(|n| exe.with_file_name(n))
+                    .find(|p| p.is_file())
+            });
+        if let Some(l) = lib {
+            w.pdfium_id = pdfium_id(&l);
+            w.pdfium = Some(l);
+        }
+        v.worker = Some(w);
+        v.no_worker.clear();
+        v
+    }
+
+    /// Page `page` (from 1) of a PDF or image, `width` pixels wide (rounded
+    /// up to [`WIDTH_STEP`]).
+    pub fn page(
+        &self,
+        file: File,
+        blob: &flynnos_blobs::BlobId,
+        media: &str,
+        page: u32,
+        width: u32,
+    ) -> Outcome {
+        if !matches!(format_of(media, None), Format::Pdf | Format::Image) {
+            return failed(format!("{media} has no pages to render"));
+        }
+        let Some(w) = &self.worker else {
+            return failed(self.no_worker.clone());
+        };
+        let job = Job::Page {
+            page: page.max(1),
+            width: bucket_width(width),
+        };
+        self.cache.job_or_run(w, file, blob, media, &job)
+    }
+
+    /// The text: a PDF's pages (worker), HTML as sanitised Markdown
+    /// (worker), plain text and Markdown as they are (here).
+    pub fn text(
+        &self,
+        file: File,
+        blob: &flynnos_blobs::BlobId,
+        media: &str,
+        format: Format,
+    ) -> Outcome {
+        match format {
+            Format::Text | Format::Markdown => read_text(file, format),
+            Format::Pdf | Format::Html => {
+                let Some(w) = &self.worker else {
+                    return failed(self.no_worker.clone());
+                };
+                let job = Job::Text {
+                    format: if format == Format::Html {
+                        "html".into()
+                    } else {
+                        "plain".into()
+                    },
+                };
+                self.cache.job_or_run(w, file, blob, media, &job)
+            }
+            _ => failed(format!("{media} has no text to show")),
+        }
+    }
+}
+
+/// A text file as the viewer shows and edits it: UTF-8 (anything else is
+/// refused, so a save never mangles it), cleaned for display, at most
+/// [`MAX_TEXT`] bytes. `exact` says whether the text shown is byte for byte
+/// the file (no character was replaced, nothing was cut): only then may it
+/// be edited and saved.
+pub fn read_text(file: File, format: Format) -> Outcome {
+    let mut b = Vec::new();
+    if let Err(e) = file.take(MAX_TEXT as u64 + 1).read_to_end(&mut b) {
+        return failed(format!("read failed: {e}"));
+    }
+    let over = b.len() > MAX_TEXT;
+    b.truncate(MAX_TEXT);
+    let s = match std::str::from_utf8(&b) {
+        Ok(s) => s,
+        // a cut in the middle of a character is the cap's fault, not the file's
+        Err(e) if over && e.error_len().is_none() => {
+            std::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or("")
+        }
+        Err(_) => {
+            return Outcome::Done {
+                result: json!({"kind": "error", "reason": "not UTF-8 text"}),
+                jail: json!({"in_process": true}),
+            };
+        }
+    };
+    let (text, cut) = validate::clean_body(s, MAX_TEXT);
+    let exact = !over && !cut && text == s;
+    Outcome::Done {
+        result: json!({"kind": "text", "format": format.name(), "text": text,
+            "truncated": over || cut, "exact": exact}),
+        jail: json!({"in_process": true}),
+    }
+}
+
+/// What identifies a pdfium build in the cache key: the first 16 hex digits
+/// of the library's SHA-256.
+pub fn pdfium_id(lib: &Path) -> Option<String> {
+    let b = std::fs::read(lib).ok()?;
+    Some(format!(
+        "pdfium-{}",
+        &flynnos_blobs::BlobId::of(&b).hex()[..16]
+    ))
+}
+
+/// The JSON a client sees for an outcome: the result, or `failed` with the
+/// reason. Never the jail report (it is the server's business).
+pub fn outcome_json(o: &Outcome) -> Value {
+    match o {
+        Outcome::Done { result, .. } => {
+            let mut r = result.clone();
+            if let Some(m) = r.as_object_mut() {
+                m.remove("png");
+            }
+            r
+        }
+        Outcome::Failed { reason } => json!({"kind": "failed", "reason": reason}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_come_from_the_sniffed_type_and_the_name_only_splits_text() {
+        assert_eq!(format_of("application/pdf", Some("x.md")), Format::Pdf);
+        assert_eq!(format_of("text/plain", Some("Notes.MD")), Format::Markdown);
+        assert_eq!(format_of("text/plain", Some("page.htm")), Format::Html);
+        assert_eq!(format_of("text/plain", Some("log")), Format::Text);
+        assert_eq!(format_of("application/zip", Some("a.md")), Format::Other);
+        assert_eq!(format_of("image/webp", None), Format::Image);
+    }
+
+    #[test]
+    fn widths_are_bucketed_and_capped() {
+        assert_eq!(bucket_width(0), 64);
+        assert_eq!(bucket_width(65), 128);
+        assert_eq!(bucket_width(128), 128);
+        assert_eq!(bucket_width(99_999), crate::worker::MAX_WIDTH);
+    }
+
+    fn file(bytes: &[u8]) -> File {
+        let d = std::env::temp_dir().join(format!(
+            "flynnos-view-test-{}-{}",
+            std::process::id(),
+            bytes.len()
+        ));
+        std::fs::write(&d, bytes).unwrap();
+        let f = File::open(&d).unwrap();
+        let _ = std::fs::remove_file(&d);
+        f
+    }
+
+    #[test]
+    fn text_is_shown_cleaned_and_only_exact_text_is_editable() {
+        let o = read_text(file(b"# Pump\n\nTurn it.\n"), Format::Markdown);
+        let r = outcome_json(&o);
+        assert_eq!(r["text"], "# Pump\n\nTurn it.\n");
+        assert_eq!(r["exact"], true);
+        let r = outcome_json(&read_text(
+            file("a\u{202e}b\x1b[31m".as_bytes()),
+            Format::Text,
+        ));
+        assert_eq!(r["text"], "a\u{fffd}b\u{fffd}[31m");
+        assert_eq!(r["exact"], false);
+        let r = outcome_json(&read_text(file(b"\xff\xfe bad"), Format::Text));
+        assert_eq!(r["kind"], "error");
+    }
+}

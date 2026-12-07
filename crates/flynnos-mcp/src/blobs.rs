@@ -170,7 +170,7 @@ impl Uploads {
 }
 
 #[cfg(unix)]
-fn open_nofollow(p: &Path) -> std::io::Result<File> {
+pub(crate) fn open_nofollow(p: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
@@ -179,7 +179,7 @@ fn open_nofollow(p: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_nofollow(_: &Path) -> std::io::Result<File> {
+pub(crate) fn open_nofollow(_: &Path) -> std::io::Result<File> {
     Err(std::io::Error::other("path uploads need Unix"))
 }
 

@@ -154,8 +154,15 @@ where
             "The bytes of a file uploaded to FlynnOS, by its SHA-256 (the resource_link on an attachment row of get)."
                 .into(),
         );
+        let mut v = ResourceTemplate::new(crate::view::PAGE_TEMPLATE, "view-page");
+        v.title = Some("A page of a stored file, as a picture".into());
+        v.description = Some(
+            "Page N of a stored PDF or image as a PNG, width pixels wide (rounded up to 64, at most 2048), made in the jailed preview worker (get @view/sha256:<hex> says how many pages)."
+                .into(),
+        );
+        v.mime_type = Some("image/png".into());
         std::future::ready(Ok(ListResourceTemplatesResult {
-            resource_templates: vec![t],
+            resource_templates: vec![t, v],
             ..Default::default()
         }))
     }
@@ -172,11 +179,15 @@ where
         let core = self.core.clone();
         async move {
             let uri = request.uri.clone();
-            let r = tokio::task::spawn_blocking(move || core.read_blob(&request.uri, &who))
-                .await
-                .map_err(|_| {
-                    ErrorData::internal_error("the read failed inside the server", None)
-                })?;
+            let r = tokio::task::spawn_blocking(move || {
+                if request.uri.starts_with("flynn://view/") {
+                    core.read_view_page(&request.uri, &who)
+                } else {
+                    core.read_blob(&request.uri, &who)
+                }
+            })
+            .await
+            .map_err(|_| ErrorData::internal_error("the read failed inside the server", None))?;
             match r {
                 Ok((mime, bytes)) => {
                     Ok(

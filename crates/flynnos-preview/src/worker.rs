@@ -14,11 +14,66 @@ pub struct Args {
     /// libpdfium to bind before the jail closes (PDF only).
     pub pdfium: Option<String>,
     pub jail: crate::jail::Options,
+    /// What to make: the preview (default), one page, or the text.
+    pub job: Job,
 }
+
+/// One job of the worker. `Preview` is the attachment preview (WP-8b); the
+/// others are the viewer's (F-024): a page at a width, or the whole text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Job {
+    #[default]
+    Preview,
+    /// Page `page` (from 1) scaled to `width` pixels (an image is page 1).
+    Page { page: u32, width: u32 },
+    /// The text: every page of a PDF, or an HTML file as sanitised
+    /// Markdown (`format` is `html`).
+    Text { format: String },
+}
+
+impl Job {
+    /// The worker's arguments for this job.
+    pub fn args(&self) -> Vec<String> {
+        match self {
+            Job::Preview => Vec::new(),
+            Job::Page { page, width } => vec![
+                "--job".into(),
+                "page".into(),
+                "--page".into(),
+                page.to_string(),
+                "--width".into(),
+                width.to_string(),
+            ],
+            Job::Text { format } => {
+                vec![
+                    "--job".into(),
+                    "text".into(),
+                    "--format".into(),
+                    format.clone(),
+                ]
+            }
+        }
+    }
+
+    /// The part of the cache key that names the job.
+    pub fn key(&self) -> String {
+        match self {
+            Job::Preview => "preview".into(),
+            Job::Page { page, width } => format!("page:{page}:w{width}"),
+            Job::Text { format } => format!("text:{format}"),
+        }
+    }
+}
+
+/// The widest page the viewer renders, in pixels.
+pub const MAX_WIDTH: u32 = 2048;
+/// The tallest page the viewer renders, in pixels.
+pub const MAX_HEIGHT: u32 = 4096;
 
 impl Args {
     pub fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         let mut a = Args::default();
+        let (mut job, mut page, mut width, mut format) = (None, 1u32, 0u32, String::new());
         while let Some(f) = it.next() {
             let mut val = || it.next().ok_or_else(|| format!("{f} needs a value"));
             match f.as_str() {
@@ -26,6 +81,10 @@ impl Args {
                 "--pdfium" => a.pdfium = Some(val()?),
                 "--mem" => a.jail.limits.mem_bytes = val()?.parse().map_err(|_| "--mem BYTES")?,
                 "--cpu" => a.jail.limits.cpu_secs = val()?.parse().map_err(|_| "--cpu SECS")?,
+                "--job" => job = Some(val()?),
+                "--page" => page = val()?.parse().map_err(|_| "--page N")?,
+                "--width" => width = val()?.parse().map_err(|_| "--width PX")?,
+                "--format" => format = val()?,
                 // a test hook: debug builds only, never in a release build
                 "--test-no-landlock" if cfg!(debug_assertions) => a.jail.no_landlock = true,
                 other => return Err(format!("unknown argument {other}")),
@@ -34,6 +93,22 @@ impl Args {
         if a.media.is_empty() {
             return Err("--media TYPE is required".into());
         }
+        a.job = match job.as_deref() {
+            None | Some("preview") => Job::Preview,
+            Some("page") => {
+                if page == 0 || width == 0 || width > MAX_WIDTH {
+                    return Err(format!("--page from 1 and --width 1..={MAX_WIDTH}"));
+                }
+                Job::Page { page, width }
+            }
+            Some("text") => {
+                if !["plain", "markdown", "html"].contains(&format.as_str()) {
+                    return Err("--format plain, markdown or html".into());
+                }
+                Job::Text { format }
+            }
+            Some(o) => return Err(format!("unknown job {o}")),
+        };
         Ok(a)
     }
 }
@@ -60,6 +135,47 @@ pub fn preview_json(p: &Preview) -> Value {
         Preview::ArchiveRefused(e) => json!({"kind": "archive_refused", "reason": e.to_string()}),
         Preview::Deferred(m) => json!({"kind": "deferred", "reason": m}),
         Preview::None => json!({"kind": "none"}),
+    }
+}
+
+/// Run `job` on `blob` (already jailed, apart from `pdf`, which was bound
+/// before the jail).
+pub fn run_job(blob: File, media: &str, job: &Job, pdf: Option<&crate::pdf::Bound>) -> Value {
+    let no_pdfium =
+        || json!({"kind": "deferred", "reason": "no pdfium library is configured on this box"});
+    match job {
+        Job::Preview => run(blob, media, pdf),
+        Job::Page { page, width } if media == "application/pdf" => match pdf {
+            Some(b) => crate::pdf::page(b, blob, *page, *width),
+            None => no_pdfium(),
+        },
+        Job::Page { page, width } => {
+            if *page != 1 {
+                return json!({"kind": "error", "reason": format!("an image has one page, not {page}")});
+            }
+            let cfg = StoreConfig {
+                thumb_max_dim: (*width).min(MAX_WIDTH),
+                ..StoreConfig::default()
+            };
+            match make_preview(blob, media, &cfg) {
+                Ok(Preview::Image { thumbnail: t, .. }) => json!({
+                    "kind": "page", "page": 1, "pages": 1, "width": t.width, "height": t.height,
+                    "orig_width": t.orig_width, "orig_height": t.orig_height,
+                    "png": b64::encode(&t.png),
+                }),
+                Ok(Preview::ImageRefused(m)) => json!({"kind": "image_refused", "reason": m}),
+                Ok(_) => json!({"kind": "error", "reason": "not an image"}),
+                Err(e) => json!({"kind": "error", "reason": e.to_string()}),
+            }
+        }
+        Job::Text { .. } if media == "application/pdf" => match pdf {
+            Some(b) => crate::pdf::text(b, blob),
+            None => no_pdfium(),
+        },
+        Job::Text { format } if format == "html" => crate::html::to_markdown(blob),
+        Job::Text { .. } => {
+            json!({"kind": "error", "reason": "plain text and Markdown are read without the worker"})
+        }
     }
 }
 

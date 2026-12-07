@@ -27,6 +27,7 @@ pub mod seen;
 pub mod server;
 pub mod tools;
 pub mod validate;
+pub mod view;
 pub mod writes;
 
 pub use activity::CallMeta;

@@ -459,3 +459,89 @@ fn pdf_is_deferred_without_pdfium_and_previewed_with_it() {
     let (o, _) = run("bad.pdf", b"%PDF-1.4\n garbage", "application/pdf");
     assert_eq!(result(&o)["kind"], "pdf_refused");
 }
+
+/// The viewer's jobs (F-024 phase 1) through the real jailed worker: a PDF
+/// page at a width with its text, every page's text, an image at a width,
+/// HTML as sanitised Markdown; each final result is cached.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_viewer_renders_pages_and_text_in_the_jail() {
+    use flynnos_preview::viewer::{Format, Viewer, outcome_json};
+    let d = TempDir::new();
+    let v = Viewer::new(Some(worker()), d.path().join("cache"));
+    let id = |b: &[u8]| flynnos_blobs::BlobId::of(b);
+
+    // an image at a width (a page of one)
+    let png = data("pic.png");
+    let o = v.page(blob(&d, "i.png", &png), &id(&png), "image/png", 1, 40);
+    let r = result(&o);
+    assert_eq!(r["kind"], "page", "{r}");
+    assert_eq!(r["pages"], 1);
+    assert!(r["width"].as_u64().unwrap() <= 64, "{r}");
+    assert!(o.thumbnail_png().unwrap().starts_with(b"\x89PNG"));
+    // an image has no page 2
+    let o = v.page(blob(&d, "i.png", &png), &id(&png), "image/png", 2, 40);
+    assert_eq!(result(&o)["kind"], "error");
+
+    // HTML as Markdown, made in the jail
+    let html = b"<h1>Pump</h1><script>alert(1)</script><p>Turn the <b>valve</b>.</p>";
+    let o = v.text(
+        blob(&d, "p.html", html),
+        &id(html),
+        "text/plain",
+        Format::Html,
+    );
+    let r = outcome_json(&o);
+    assert_eq!(r["kind"], "text", "{r}");
+    assert_eq!(r["text"], "# Pump\n\nTurn the **valve**.");
+
+    // a PDF page, and the text of every page
+    let pdf = tiny_pdf();
+    let o = v.page(
+        blob(&d, "d.pdf", &pdf),
+        &id(&pdf),
+        "application/pdf",
+        1,
+        300,
+    );
+    let r = result(&o).clone();
+    if std::env::var_os("FLYNNOS_PDFIUM_LIB").is_none() {
+        assert_eq!(r["kind"], "deferred", "{r}");
+        eprintln!("FLYNNOS_PDFIUM_LIB is not set: the pdfium half of this test did not run");
+        return;
+    }
+    assert_eq!(r["kind"], "page", "{r}");
+    // 300 is rounded up to 320; a 200 x 100 pt page
+    assert_eq!(r["width"], 320, "{r}");
+    assert_eq!(r["height"], 160, "{r}");
+    assert!(r["text"].as_str().unwrap().contains("Hello FlynnOS"));
+    // cached: the same answer without a worker
+    let cached = Viewer::new(None, d.path().join("cache"));
+    let again = cached.cache.get_job(
+        &id(&pdf),
+        "application/pdf",
+        worker().pdfium_id.as_deref(),
+        &flynnos_preview::Job::Page {
+            page: 1,
+            width: 320,
+        },
+    );
+    assert_eq!(again.map(|o| result(&o).clone()), Some(r));
+    let o = v.page(
+        blob(&d, "d.pdf", &pdf),
+        &id(&pdf),
+        "application/pdf",
+        2,
+        300,
+    );
+    assert_eq!(result(&o)["kind"], "error");
+    let o = v.text(
+        blob(&d, "d.pdf", &pdf),
+        &id(&pdf),
+        "application/pdf",
+        Format::Pdf,
+    );
+    let r = result(&o);
+    assert_eq!(r["kind"], "pdf_text", "{r}");
+    assert!(r["texts"][0].as_str().unwrap().contains("Hello FlynnOS"));
+}
