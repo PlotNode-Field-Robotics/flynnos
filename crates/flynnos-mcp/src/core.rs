@@ -120,6 +120,9 @@ pub struct Core<S: disc::Store> {
     /// The device hub (devices.md): `get @devices` and `get @device/<id>`,
     /// and `device` ops in `plan`/`apply`. `None`: this box has no devices.
     pub devices: Option<Arc<flynnos_devices::Hub>>,
+    /// The "Up" results (docs/design/plugins.md): `get @health`, and the
+    /// `up` field of `@system`. `None`: no checker runs here.
+    pub up: Option<flynnos_devices::health::Board>,
     /// The blob store and upload roots (`upload`, WP-8a). `None`: this
     /// server has no blob store and `upload` is `not_supported`.
     pub uploads: Option<Arc<crate::blobs::Uploads>>,
@@ -202,6 +205,7 @@ where
             logs: Arc::new(iotower::LogBus::system()),
             calls_in_flight: Default::default(),
             devices: None,
+            up: None,
             uploads: None,
             viewer: None,
             previews: None,
@@ -224,6 +228,7 @@ where
             logs: Arc::clone(&self.logs),
             calls_in_flight: Arc::clone(&self.calls_in_flight),
             devices: self.devices.clone(),
+            up: self.up.clone(),
             uploads: self.uploads.clone(),
             viewer: self.viewer.clone(),
             previews: self.previews.clone(),
@@ -271,6 +276,12 @@ where
     /// Serve this device hub (`get @devices`, `get @device/<id>`).
     pub fn with_devices(mut self, hub: Arc<flynnos_devices::Hub>) -> Self {
         self.devices = Some(hub);
+        self
+    }
+
+    /// Serve the "Up" results (`get @health`, `@system`'s `up`).
+    pub fn with_up(mut self, board: flynnos_devices::health::Board) -> Self {
+        self.up = Some(board);
         self
     }
 
@@ -343,9 +354,12 @@ where
         if name == "get"
             && !who.devices_grant().read
             && args["ids"].as_array().is_some_and(|l| {
-                l.iter()
-                    .filter_map(Value::as_str)
-                    .any(|i| i == "@devices" || i.starts_with("@device/"))
+                l.iter().filter_map(Value::as_str).any(|i| {
+                    i == "@devices"
+                        || i.starts_with("@device/")
+                        || i == "@health"
+                        || i.starts_with("@health/")
+                })
             })
         {
             return error(
@@ -437,6 +451,12 @@ where
                 } else {
                     Value::Null
                 };
+                // the Up list (the same as `get @health`); null when this
+                // connection may not read devices or no checker runs
+                snap["up"] = match (&self.up, who.devices_grant().read) {
+                    (Some(b), true) => b.read("@health", now_ms()).unwrap_or(Value::Null),
+                    _ => Value::Null,
+                };
                 if let (Some(l), Some(m)) = (sel, snap.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|f| f == k));
                 }
@@ -468,6 +488,20 @@ where
             // the device hub's registries (devices.md §5.1)
             _ if id == "@devices" || id.starts_with("@device/") => {
                 let mut f = self.devices.as_ref()?.read(id)?;
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            // "Up": the health of every target (docs/design/plugins.md)
+            _ if id == "@health" || id.starts_with("@health/") => {
+                let mut f = match &self.up {
+                    Some(b) => b.read(id, now_ms())?,
+                    None if id == "@health" => {
+                        json!({"targets": [], "worst": null, "checked": 0, "off": 0})
+                    }
+                    None => return None,
+                };
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
@@ -1005,4 +1039,11 @@ pub(crate) fn size_of(v: &Value) -> usize {
 /// The server instructions (sent at initialize; counted in the token budget).
 pub fn server_instructions() -> String {
     "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. plan and apply are INTERIM until the shared write engine lands. find: queries is a list of 1-10 (one is fine); text needs all words; count_only returns counts. filters: {field: value} or {field: {op: value}}; fields are item fields plus lane, ready, urgency, kind, parent, closed, claimed, blocked, has_children; ops eq ne in lt lte gt gte exists contains. plan: where {...} selects items (\"all\":true selects all; over 200 is too_many); for_each {values, template} repeats a template per value ({i}, {value}, {prev}); undo takes a receipt (\"rc-12\", within 15 min); max_bytes (default 24000) caps a read response. Errors carry legal_next. Agent identity is self-asserted (the --agent flag or x-flynnos-agent header) until per-agent auth exists, so plan and key binding to an agent is nominal.".into()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }

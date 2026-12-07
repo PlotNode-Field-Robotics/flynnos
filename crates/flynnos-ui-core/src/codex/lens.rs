@@ -1089,6 +1089,12 @@ impl Lens for CodexLens {
         matches!(overlay, OV_LANDING | OV_ARTICLE | OV_EDITOR | OV_HISTORY)
     }
 
+    fn cell_px(&mut self, w: u16, h: u16) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.set_cell_px(w, h);
+        }
+    }
+
     fn screen_size(&mut self, cols: u16, rows: u16) {
         if let Some(v) = self.viewer.as_mut() {
             v.sync(&mut *self.backend, cols, rows);

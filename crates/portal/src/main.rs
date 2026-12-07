@@ -161,6 +161,8 @@ fn compose(
     let px = f32::from(model.text_size_pt()) * scale;
     glyphs.set_px(px);
     let (cols, rows, origin) = fit(size, glyphs);
+    // this window draws images: pages are asked for at its real pixel density
+    model.set_cell_px(glyphs.cell.w.round() as u16, glyphs.cell.h.round() as u16);
     model.update(Event::Resize { cols, rows });
     let vm = model.view();
     let mut buf = Buffer::empty(Rect::new(0, 0, vm.cols, vm.rows));

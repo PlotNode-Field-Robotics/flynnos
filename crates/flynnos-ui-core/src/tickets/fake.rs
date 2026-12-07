@@ -1702,11 +1702,7 @@ fn fake_picture(photo: bool, page: u32, width: u32) -> crate::viewer::Picture {
             rgb.extend_from_slice(&px);
         }
     }
-    crate::viewer::Picture {
-        width: w,
-        height: h,
-        rgb,
-    }
+    crate::viewer::Picture::from_rgb(w, h, &rgb)
 }
 
 impl crate::viewer::ViewSource for FakeBackend {

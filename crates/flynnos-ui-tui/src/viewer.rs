@@ -14,15 +14,26 @@ use super::{popup, put, style};
 
 /// Draws the viewer over `screen` (the whole buffer area).
 pub fn render_viewer(vm: &ViewerVm, screen: Rect, theme: &Theme, buf: &mut Buffer) {
+    let _ = render_viewer_image(vm, screen, theme, buf);
+}
+
+/// As [`render_viewer`], and returns where the real image goes, for a shell
+/// that draws images over the half-block cells.
+pub fn render_viewer_image(
+    vm: &ViewerVm,
+    screen: Rect,
+    theme: &Theme,
+    buf: &mut Buffer,
+) -> Option<crate::ImageDraw> {
     let screen = screen.intersection(buf.area);
     if screen.width < 20 || screen.height < 6 {
-        return;
+        return None;
     }
     let r = flynnos_ui_core::terminal_rect(screen.width, screen.height);
     let r = Rect::new(screen.x + r.x, screen.y + r.y, r.width, r.height).intersection(screen);
     let a = popup(r, &vm.title, theme, buf);
     if a.width < 8 || a.height < 3 {
-        return;
+        return None;
     }
     // top row: what it is (or the search line), and where you are
     put(buf, a.x, a.y, a.right(), &vm.top, theme, Role::Pane);
@@ -48,7 +59,7 @@ pub fn render_viewer(vm: &ViewerVm, screen: Rect, theme: &Theme, buf: &mut Buffe
 
     let body = Rect::new(a.x, a.y + 1, a.width, foot.saturating_sub(a.y + 1));
     if body.height == 0 {
-        return;
+        return None;
     }
     if let Some(p) = &vm.picture {
         // centred when narrower than the window
@@ -72,7 +83,13 @@ pub fn render_viewer(vm: &ViewerVm, screen: Rect, theme: &Theme, buf: &mut Buffe
                 }
             }
         }
-        return;
+        return p.image.as_ref().map(|im| crate::ImageDraw {
+            image: im.clone(),
+            x: x0,
+            y: body.y,
+            cols: p.cols.min(body.width),
+            rows: p.rows.min(body.height),
+        });
     }
     let left_w = match &vm.side {
         Some(_) => body.width / 2,
@@ -124,4 +141,5 @@ pub fn render_viewer(vm: &ViewerVm, screen: Rect, theme: &Theme, buf: &mut Buffe
         }
         cell.set_style(style(theme, Role::Bg, Role::Accent));
     }
+    None
 }

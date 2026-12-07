@@ -3,7 +3,9 @@
 //! padded with read ops to size the catalogue (the token-budget snapshot
 //! uses a fake with 100 ops).
 
-use crate::plugin::{Ctx, DevicePlugin, Door, DoorSpec, OpSpec, Outcome, Preview, Problem, Risk};
+use crate::plugin::{
+    Ctx, DevicePlugin, Door, DoorSpec, OpSpec, Outcome, Preview, Problem, Risk, Step,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -18,6 +20,18 @@ pub struct FakeDevice {
     config: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
     /// what ran, in order: `<device> <op>`
     ran: Mutex<Vec<String>>,
+    /// device id -> what its health checks answer (tests)
+    health: Mutex<BTreeMap<String, FakeHealth>>,
+}
+
+/// What a fake device answers to the health checks.
+#[derive(Clone, Debug, Default)]
+pub struct FakeHealth {
+    pub auth: Option<String>,
+    pub read: Option<String>,
+    pub age_ms: Option<u64>,
+    pub updating: Option<String>,
+    pub version: Option<String>,
 }
 
 const DOORS: &[DoorSpec] = &[
@@ -62,6 +76,7 @@ impl FakeDevice {
             ops,
             config: Mutex::new(BTreeMap::new()),
             ran: Mutex::new(Vec::new()),
+            health: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -76,6 +91,20 @@ impl FakeDevice {
             ));
         }
         self
+    }
+
+    /// Script the health checks of one device (a `Some` message fails it).
+    pub fn set_health(&self, device: &str, h: FakeHealth) {
+        self.health.lock().unwrap().insert(device.to_owned(), h);
+    }
+
+    fn health_of(&self, device: &str) -> FakeHealth {
+        self.health
+            .lock()
+            .unwrap()
+            .get(device)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// What ran so far, as `<device> <op>` lines.
@@ -115,6 +144,32 @@ impl DevicePlugin for FakeDevice {
             Some(k) => Err(format!("unknown section [device.{k}]")),
             None => Ok(()),
         }
+    }
+
+    fn check_auth(&self, cx: &Ctx<'_>) -> Step {
+        match self.health_of(&cx.device.id).auth {
+            Some(m) => Step::Failed(m),
+            None => Step::Ok,
+        }
+    }
+
+    fn check_read(&self, cx: &Ctx<'_>) -> Step {
+        match self.health_of(&cx.device.id).read {
+            Some(m) => Step::Failed(m),
+            None => Step::Ok,
+        }
+    }
+
+    fn last_good_age_ms(&self, cx: &Ctx<'_>) -> Option<u64> {
+        self.health_of(&cx.device.id).age_ms
+    }
+
+    fn updating(&self, cx: &Ctx<'_>) -> Option<String> {
+        self.health_of(&cx.device.id).updating
+    }
+
+    fn health_version(&self, cx: &Ctx<'_>) -> Option<String> {
+        self.health_of(&cx.device.id).version
     }
 
     fn classify(&self, op: &str, _args: &Value) -> Risk {

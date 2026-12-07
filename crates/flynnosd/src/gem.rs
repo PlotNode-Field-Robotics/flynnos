@@ -240,6 +240,56 @@ pub const KEYS: &[(&str, &str)] = &[
         "login name the certs log in as, default flynnos",
     ),
     (
+        "up.interval_s",
+        "30..60 seconds between checks of a healthy target, default 30",
+    ),
+    (
+        "up.backoff_max_s",
+        "30..900, default 300: the longest gap while a target is down",
+    ),
+    (
+        "up.down_alert_s",
+        "30..86400, default 300: an important target bad this long goes to waiting on Flynn",
+    ),
+    (
+        "up.timeout_ms",
+        "200..10000, default 2000: how long a connect may take",
+    ),
+    (
+        "target[].id",
+        "string, required: the target's id (lower-case words); the same id as a built-in example replaces it",
+    ),
+    ("target[].name", "short name shown in the Up list"),
+    (
+        "target[].host",
+        "host name or address; default from its device or the example",
+    ),
+    (
+        "target[].port",
+        "1..65535; default from its device or the example",
+    ),
+    (
+        "target[].device",
+        "a [[device]] id whose plugin answers logged in, doing its job and fresh",
+    ),
+    ("target[].enabled", "bool, default true; false shows Off"),
+    (
+        "target[].important",
+        "bool, default false: down for long goes to waiting on Flynn",
+    ),
+    (
+        "target[].stale_after_s",
+        "30..604800: data older than this is Stale (plugin targets)",
+    ),
+    (
+        "target[].down_alert_s",
+        "30..86400: this target's own alert delay",
+    ),
+    (
+        "target[].asset",
+        "asset id like AS-12 that gets last seen and the change record",
+    ),
+    (
         "ha_export.enabled",
         "true or false, default false; publish FlynnOS status to Home Assistant over MQTT",
     ),
