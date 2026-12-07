@@ -434,11 +434,11 @@ fn the_viewer_renders_through_the_service() {
     assert_eq!(r["kind"], "page", "{r}");
     assert!(r["text"].as_str().unwrap().contains("Hello FlynnOS"), "{r}");
     let o = v.text(&open("d.pdf", &pdf), &pid, "application/pdf", Format::Pdf);
+    let r = outcome_json(&o);
+    assert_eq!(r["kind"], "pdf_text", "{r}");
     assert!(
-        outcome_json(&o)["text"]
-            .as_str()
-            .unwrap()
-            .contains("Hello FlynnOS")
+        r["texts"][0].as_str().unwrap().contains("Hello FlynnOS"),
+        "{r}"
     );
     // page 2 of 1 is refused before anything renders
     let o = v.page(&open("d.pdf", &pdf), &pid, "application/pdf", 2, 300);
