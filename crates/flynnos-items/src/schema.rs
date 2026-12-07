@@ -326,6 +326,12 @@ pub trait Schema: Send + Sync {
     fn computed_fields(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Whether this schema computes `field` for items of `kind`, so a read
+    /// that needs one computed field (the brief's urgency) asks only the
+    /// kinds that have it. Default: any of [`Schema::computed_fields`].
+    fn computes(&self, _kind: &str, field: &str) -> bool {
+        self.computed_fields().iter().any(|f| f == field)
+    }
     /// The computed fields of one item at `now` (ms since 1970 UTC).
     fn computed(&self, _view: &View, _it: &ItemState, _now: i64) -> FieldMap {
         FieldMap::new()

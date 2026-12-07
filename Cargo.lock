@@ -939,6 +939,7 @@ version = "0.1.0"
 dependencies = [
  "disc",
  "disc-store-file",
+ "flynnos-assets",
  "flynnos-items",
  "flynnos-tron",
  "serde_json",

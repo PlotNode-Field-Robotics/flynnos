@@ -129,8 +129,7 @@ where
     // reads and calls the kernel to write.
     // The tickets and assets plugins by default, with today's date in the
     // home zone.
-    let zone = o.time_zone.clone();
-    let plugins = flynnos_mcp::default_plugins(Arc::new(move |ms| zone.date(ms)))?;
+    let plugins = flynnos_mcp::default_plugins(&o.time_zone)?;
     let tron = Arc::new(Tron::boot(
         store,
         plugins,

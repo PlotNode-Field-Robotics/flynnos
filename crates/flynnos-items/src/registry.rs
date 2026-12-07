@@ -261,6 +261,11 @@ impl Schema for Registry {
         }
         out
     }
+    fn computes(&self, kind: &str, field: &str) -> bool {
+        self.owner
+            .get(kind)
+            .is_some_and(|i| self.plugins[*i].computes(kind, field))
+    }
     fn computed(&self, view: &View, it: &ItemState, now: i64) -> FieldMap {
         match self.owner.get(&it.kind) {
             Some(i) => self.plugins[*i].computed(view, it, now),

@@ -24,7 +24,7 @@ pub mod kinds;
 pub mod ops;
 pub mod rules;
 
-use computed::{latest, meter_defs, text};
+use computed::{OffsetFn, latest, meter_defs, text};
 use flynnos_items::ids::display;
 use flynnos_items::model::{ItemState, View};
 use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
@@ -40,23 +40,38 @@ pub use gem::REGISTRIES;
 /// The assets model as the item store sees it.
 pub struct AssetSchema {
     kinds: Vec<KindSpec>,
+    off: OffsetFn,
 }
 
 impl Default for AssetSchema {
     fn default() -> Self {
+        AssetSchema::new(computed::utc())
+    }
+}
+
+impl AssetSchema {
+    /// The model, with bare dates read in the home zone `off` gives (F-013).
+    pub fn new(off: OffsetFn) -> Self {
         AssetSchema {
             kinds: kinds::kind_specs(),
+            off,
         }
     }
 }
 
-/// The assets plugin, ready for `PluginsBuilder::add`.
-pub fn plugin() -> flynnos_tron::Plugin {
+/// The assets plugin, ready for `PluginsBuilder::add`; `off` is the home
+/// zone's UTC offset (F-013).
+pub fn plugin(off: OffsetFn) -> flynnos_tron::Plugin {
     flynnos_tron::Plugin {
-        schema: Arc::new(AssetSchema::default()),
+        schema: Arc::new(AssetSchema::new(off)),
         ops: ops::specs(),
         rules: rules::pack(),
     }
+}
+
+/// Assets a plain read shows: confirmed ones (`hidden_unless`).
+fn shown_assets(view: &View) -> impl Iterator<Item = &ItemState> {
+    range(view, ASSET_PREFIX).filter(|a| text(a, "confirm") == Some("confirmed"))
 }
 
 fn range<'v>(view: &'v View, prefix: &str) -> impl Iterator<Item = &'v ItemState> {
@@ -218,7 +233,7 @@ impl Schema for AssetSchema {
         if meter_defs(asset).get(m).map(|d| d.1.as_str()) != Some("counter") {
             return Vec::new();
         }
-        match latest(view, asset.id, m).and_then(|r| {
+        match latest(view, asset.id, m, &self.off).and_then(|r| {
             r.fields
                 .get("value")
                 .and_then(Value::as_f64)
@@ -248,8 +263,15 @@ impl Schema for AssetSchema {
     fn computed_fields(&self) -> Vec<String> {
         computed::NAMES.iter().map(|s| (*s).to_owned()).collect()
     }
+    fn computes(&self, kind: &str, field: &str) -> bool {
+        match kind {
+            ASSET => ["meters", "location", "log"].contains(&field),
+            READING => field == "corrected_by",
+            _ => false,
+        }
+    }
     fn computed(&self, view: &View, it: &ItemState, _now: i64) -> FieldMap {
-        computed::computed(view, it)
+        computed::computed(view, it, &self.off)
     }
     /// Places are read through `@places` (or `find` with kinds), readings
     /// through `get` of an asset (or `find` with kinds).
@@ -271,11 +293,15 @@ impl Schema for AssetSchema {
     fn registry(&self, view: &View, _now: i64, name: &str) -> Option<Value> {
         match name {
             "@places" => {
-                // where each confirmed asset is now
+                // where each confirmed asset is now, in one pass over readings
+                let by = computed::readings_by_asset(view, &self.off);
                 let mut here: BTreeMap<String, usize> = BTreeMap::new();
-                for a in range(view, ASSET_PREFIX) {
-                    if let Some(p) = computed::computed(view, a)
-                        .get("location")
+                for a in shown_assets(view) {
+                    let Some(rs) = by.get(&display(a.id)) else {
+                        continue;
+                    };
+                    if let Some(p) = computed::location(rs, &self.off)
+                        .as_ref()
                         .and_then(|l| l.get("place"))
                         .and_then(Value::as_str)
                     {
@@ -304,12 +330,14 @@ impl Schema for AssetSchema {
                 }))
             }
             "@meters" => {
+                let by = computed::readings_by_asset(view, &self.off);
                 let mut meters = Vec::new();
-                for a in range(view, ASSET_PREFIX) {
+                for a in shown_assets(view) {
+                    let rs = by.get(&display(a.id));
                     for (n, (unit, kind)) in meter_defs(a) {
                         let mut j =
                             json!({"asset": display(a.id), "name": n, "unit": unit, "kind": kind});
-                        if let Some(r) = latest(view, a.id, &n)
+                        if let Some(r) = rs.and_then(|rs| rs.latest(&n))
                             && let Some(v) = r.fields.get("value")
                         {
                             j["latest"] = v.clone();

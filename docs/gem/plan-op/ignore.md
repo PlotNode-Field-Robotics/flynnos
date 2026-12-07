@@ -11,6 +11,6 @@ Marks an asset as ignored: not something to track (a guest's phone seen once on 
 
 `{"op":"ignore","id":"AS-20","reason":"a guest device, seen once"}`
 
-An agent must give a reason; the owner need not. Bring one back with `{"op":"update","id":"AS-20","expected_version":"v:3","set":{"confirm":"unconfirmed"}}`.
+An agent must give a reason; the owner need not. CLU `AS-006` holds this for every op, so a plain `update` setting `confirm` to `ignored` needs the reason too. Bring one back with `{"op":"update","id":"AS-20","expected_version":"v:3","set":{"confirm":"unconfirmed"}}`.
 
 Why: imports bring in noise. Ignoring keeps the record (so a re-import does not make it again) without cluttering lists.

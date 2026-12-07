@@ -378,6 +378,9 @@ impl Schema for TicketSchema {
     fn computed_fields(&self) -> Vec<String> {
         computed::NAMES.iter().map(|s| (*s).to_owned()).collect()
     }
+    fn computes(&self, kind: &str, field: &str) -> bool {
+        kinds::is_ticket(kind) && computed::NAMES.contains(&field)
+    }
     fn computed(&self, view: &View, it: &ItemState, now: i64) -> FieldMap {
         if !kinds::is_ticket(&it.kind) {
             return FieldMap::new();

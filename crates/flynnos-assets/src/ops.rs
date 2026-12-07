@@ -239,9 +239,11 @@ fn record_meter(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     );
     f.insert(
         "source".into(),
-        o.get("source")
-            .cloned()
-            .unwrap_or_else(|| json!({"type": "manual"})),
+        // by default a person's or an agent's reading is manual; a
+        // connector's comes from its device (AS-004 keeps manual for people)
+        o.get("source").cloned().unwrap_or_else(
+            || json!({"type": if ctx.who.role() == Role::Connector { "device" } else { "manual" }}),
+        ),
     );
     if let Some(r) = o.get("reset") {
         f.insert("reset".into(), r.clone());
@@ -309,6 +311,19 @@ fn record_location(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
                 "source is required: where the fix came from",
             )
             .fix("{\"type\":\"radio\",\"receiver\":\"AS-3\",\"rssi_dbm\":-87}"),
+        );
+    }
+    if o.get("source")
+        .and_then(|x| x.get("type"))
+        .and_then(Value::as_str)
+        == Some("manual")
+    {
+        errs.push(
+            bad(
+                format!("{path}/source/type"),
+                "a manual location is recorded with locate",
+            )
+            .fix("{\"op\":\"locate\",\"asset\":\"AS-7\",\"place\":\"PL-2\"}"),
         );
     }
     if !o.contains_key("place") && !o.contains_key("gps") {
@@ -460,19 +475,42 @@ fn import_asset(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
         .cloned()
         .unwrap_or_else(|| json!(when_text(ctx.now)));
     let import = json!({"source": source, "external_id": ext, "seen_at": seen});
-    // seen before: refresh seen_at only, never a second asset (§5.3)
+    // seen before: refresh seen_at only, never a second asset (§5.3). The
+    // same import identity first; else an asset whose external_ids already
+    // hold this id for this source (made by hand, then imported). AS-009
+    // keeps it to one under the writer lock.
     let lo = flynnos_items::ids::make_id(ASSET_PREFIX, 1);
     let hi = flynnos_items::ids::make_id(ASSET_PREFIX, flynnos_items::ids::MAX_NUM);
-    if let (Some(lo), Some(hi)) = (lo, hi)
-        && let Some(a) = ctx.view.items.range(lo..=hi).map(|(_, a)| a).find(|a| {
-            !a.voided
-                && a.fields.get("import").is_some_and(|i| {
-                    i.get("source").and_then(Value::as_str) == Some(source)
-                        && i.get("external_id").and_then(Value::as_str) == Some(ext)
+    if let (Some(lo), Some(hi)) = (lo, hi) {
+        let live = || {
+            ctx.view
+                .items
+                .range(lo..=hi)
+                .map(|(_, a)| a)
+                .filter(|a| !a.voided)
+        };
+        let same_import = live().find(|a| {
+            a.fields.get("import").is_some_and(|i| {
+                i.get("source").and_then(Value::as_str) == Some(source)
+                    && i.get("external_id").and_then(Value::as_str) == Some(ext)
+            })
+        });
+        let key = crate::kinds::external_key(source);
+        let same_external = || {
+            key.and_then(|k| {
+                live().find(|a| {
+                    !a.fields.contains_key("import")
+                        && a.fields
+                            .get("external_ids")
+                            .and_then(|e| e.get(k))
+                            .and_then(Value::as_str)
+                            == Some(ext)
                 })
-        })
-    {
-        return Ok(update(&o, a, json!({"import": import})));
+            })
+        };
+        if let Some(a) = same_import.or_else(same_external) {
+            return Ok(update(&o, a, json!({"import": import})));
+        }
     }
     if !fields.contains_key("name") {
         return Err(vec![bad(

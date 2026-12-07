@@ -19,8 +19,7 @@ use std::sync::Arc;
 
 fn core() -> Core<MemStore> {
     let zone = HomeZone::default();
-    let z = zone.clone();
-    let plugins = flynnos_mcp::default_plugins(Arc::new(move |ms| z.date(ms))).unwrap();
+    let plugins = flynnos_mcp::default_plugins(&zone).unwrap();
     let tron = Tron::boot(
         MemStore::new(),
         plugins,

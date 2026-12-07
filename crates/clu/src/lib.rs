@@ -203,6 +203,9 @@ pub struct Change<'a> {
     pub reason: Option<&'a str>,
     /// The item's kind when this batch creates it (it is not in `before`).
     pub created_kind: Option<&'a str>,
+    /// The value the batch writes into the field (a create or a set); `None`
+    /// for an unset, a pseudo-field or a link removal.
+    pub value: Option<&'a serde_json::Value>,
 }
 
 impl Change<'_> {
@@ -556,7 +559,7 @@ impl RuleSet {
             .collect();
         // change rules: each changed field of each record
         for (i, r) in b.recs.iter().enumerate() {
-            for (item, field, link) in changed_fields(b.before, r) {
+            for (item, field, link, value) in changed_fields(b.before, r) {
                 let mut kinds = kinds_of(b.before, item, r);
                 let created_kind = created.get(&item).copied();
                 kinds.extend(created_kind.map(str::to_owned));
@@ -577,6 +580,7 @@ impl RuleSet {
                         role: b.role,
                         reason: b.steps.get(i).and_then(|s| s.reason.as_deref()),
                         created_kind,
+                        value,
                     };
                     let (witness, panicked) = guarded(|| f(&c));
                     if panicked {
@@ -1065,6 +1069,12 @@ impl<'a> Look<'a> {
         self.prev.items.get(&id)
     }
 
+    /// The whole state before the batch (its history and journal: who wrote
+    /// what).
+    pub fn prev(&self) -> &'a View {
+        self.prev
+    }
+
     pub fn parent(&self, id: ItemId) -> Option<&'a ItemState> {
         self.item(id)
             .and_then(|i| i.parent)
@@ -1207,31 +1217,31 @@ fn kinds_of(before: &View, item: ItemId, r: &WriteRec) -> BTreeSet<String> {
     k
 }
 
-/// What a record changes, for change rules: field names; the item's own
-/// state as the pseudo-fields `kind`, `parent`, `closed` (a close or a
-/// reopen) and `voided`; and `links` for a link removal, with the record it
-/// takes away (on the link's source item).
-fn changed_fields<'r>(before: &View, r: &'r WriteRec) -> Vec<(ItemId, &'r str, Option<u64>)> {
-    let plain = |id: ItemId, fs: Vec<&'r str>| fs.into_iter().map(|f| (id, f, None)).collect();
+/// What a record changes, for change rules: field names (with the value
+/// written, when one is); the fields a create sets; the item's own state as
+/// the pseudo-fields `kind`, `parent`, `closed` (a close or a reopen) and
+/// `voided`; and `links` for a link removal, with the record it takes away
+/// (on the link's source item).
+type Changed<'r> = (ItemId, &'r str, Option<u64>, Option<&'r serde_json::Value>);
+
+fn changed_fields<'r>(before: &View, r: &'r WriteRec) -> Vec<Changed<'r>> {
+    let valued = |id: ItemId, set: &'r flynnos_items::schema::FieldMap, unset: &'r [String]| {
+        set.iter()
+            .map(move |(k, v)| (id, k.as_str(), None, Some(v)))
+            .chain(unset.iter().map(move |k| (id, k.as_str(), None, None)))
+    };
     match r {
-        WriteRec::Patch { id, set, unset } => plain(
-            *id,
-            set.keys()
-                .map(String::as_str)
-                .chain(unset.iter().map(String::as_str))
-                .collect(),
-        ),
-        WriteRec::KindChange { id, set, unset, .. } => plain(
-            *id,
-            std::iter::once("kind")
-                .chain(set.keys().map(String::as_str))
-                .chain(unset.iter().map(String::as_str))
-                .collect(),
-        ),
-        WriteRec::Tag { id, .. } => vec![(*id, "tags", None)],
-        WriteRec::Move { id, .. } => vec![(*id, "parent", None)],
-        WriteRec::Close { id, .. } | WriteRec::Reopen { id } => vec![(*id, "closed", None)],
-        WriteRec::Void { id } => vec![(*id, "voided", None)],
+        // a create is judged by the kind it is made with (`created_kind`);
+        // nothing it sets was set by anyone before
+        WriteRec::Create { id, fields, .. } => valued(*id, fields, &[]).collect(),
+        WriteRec::Patch { id, set, unset } => valued(*id, set, unset).collect(),
+        WriteRec::KindChange { id, set, unset, .. } => std::iter::once((*id, "kind", None, None))
+            .chain(valued(*id, set, unset))
+            .collect(),
+        WriteRec::Tag { id, .. } => vec![(*id, "tags", None, None)],
+        WriteRec::Move { id, .. } => vec![(*id, "parent", None, None)],
+        WriteRec::Close { id, .. } | WriteRec::Reopen { id } => vec![(*id, "closed", None, None)],
+        WriteRec::Void { id } => vec![(*id, "voided", None, None)],
         WriteRec::Unlink { id, ty, to, lk } => {
             let rec = match lk {
                 Some(l) => before.links.get(flynnos_items::ids::num_of(*l)),
@@ -1252,7 +1262,7 @@ fn changed_fields<'r>(before: &View, r: &'r WriteRec) -> Vec<(ItemId, &'r str, O
             match rec.filter(|r| r.live()) {
                 Some(r) => {
                     let src = flynnos_items::model::id_of_ref(&r.from).unwrap_or(*id);
-                    vec![(src, "links", Some(r.no))]
+                    vec![(src, "links", Some(r.no), None)]
                 }
                 None => Vec::new(),
             }

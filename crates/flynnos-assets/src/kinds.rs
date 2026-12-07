@@ -62,6 +62,17 @@ pub const EXTERNAL_IDS: &[&str] = &[
     "vin",
     "eero",
 ];
+/// The `external_ids` key an import source's ids are kept under, if any.
+pub fn external_key(source: &str) -> Option<&'static str> {
+    match source {
+        "ha" => Some("ha_device"),
+        "victron" => Some("victron"),
+        "saw" => Some("saw_instrument"),
+        "eero" => Some("eero"),
+        _ => None,
+    }
+}
+
 /// Fields only a vehicle has.
 pub const VEHICLE_FIELDS: &[&str] = &["plate", "tire_size", "fuel"];
 /// Fields only a power asset has.

@@ -31,7 +31,8 @@ fn boot() -> T {
     let mut b = flynnos_tron::Plugins::builder();
     b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
         .unwrap();
-    b.add(flynnos_assets::plugin()).unwrap();
+    b.add(flynnos_assets::plugin(flynnos_assets::computed::utc()))
+        .unwrap();
     let tron = Tron::boot(
         MemStore::new(),
         b.build(),
@@ -52,6 +53,10 @@ fn boot() -> T {
 
 fn agent() -> Principal {
     Principal::mcp("claude", "s1")
+}
+
+fn connector() -> Principal {
+    Principal::connector("ha-import", "c1")
 }
 
 fn codes(r: &Refused) -> Vec<&'static str> {
@@ -615,4 +620,268 @@ fn tickets_link_to_assets_and_the_asset_log_lists_them() {
     );
     let m = t.registry("@meters");
     assert_eq!(m["meters"][0]["latest"], json!(42));
+}
+
+// ------------------------------------------------------- review fixes
+
+#[test]
+fn ignoring_by_any_op_needs_a_reason_from_a_non_owner() {
+    let t = boot();
+    let c = t.run(
+        &agent(),
+        json!([{"op":"import_asset","source":"eero","external_id":"cl-1","fields":{"name":"Test guest phone"}}]),
+    );
+    let a = t.created(&c);
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":{"confirm":"ignored"}}]),
+    );
+    assert!(mentions(&r, "AS-006"), "{:?}", r.problems);
+    // a create straight into ignored is the same
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"create","kind":"asset","fields":{"name":"x","confirm":"ignored"}}]),
+    );
+    assert!(mentions(&r, "AS-006"), "{:?}", r.problems);
+    t.run(
+        &agent(),
+        json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":{"confirm":"ignored"},"reason":"a guest device"}]),
+    );
+    // the owner needs none
+    t.run(
+        &t.owner(),
+        json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":{"confirm":"unconfirmed"}}]),
+    );
+    t.run(
+        &t.owner(),
+        json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":{"confirm":"ignored"}}]),
+    );
+}
+
+#[test]
+fn a_connector_cannot_review_or_confirm_and_never_writes_manual_readings() {
+    let t = boot();
+    // a connector's own create, confirmed with its own review: refused
+    let r = t.refused(
+        &connector(),
+        json!([{"op":"create","kind":"asset","fields":{"name":"x","confirm":"confirmed",
+            "review":{"confidence":0.99,"reason":"trust me","by":"claude"}}}]),
+    );
+    assert!(mentions(&r, "AS-007"), "{:?}", r.problems);
+    // its import is fine, and so is a re-import
+    let c = t.run(
+        &connector(),
+        json!([{"op":"import_asset","source":"ha","external_id":"dev-7","fields":{"name":"Test sensor"}}]),
+    );
+    let a = t.created(&c);
+    t.run(
+        &connector(),
+        json!([{"op":"import_asset","source":"ha","external_id":"dev-7","fields":{"name":"Test sensor"}}]),
+    );
+    // but not a review or a confirm by update
+    for set in [
+        json!({"review":{"confidence":0.99,"reason":"x"}}),
+        json!({"confirm":"confirmed"}),
+    ] {
+        let r = t.refused(
+            &connector(),
+            json!([{"op":"update","id":a,"expected_version":t.v(&a),"set":set}]),
+        );
+        assert!(mentions(&r, "AS-007"), "{set}: {:?}", r.problems);
+    }
+    // nor move its import identity onto another asset
+    let b = t.create(&agent(), "asset", json!({"name":"Other"}));
+    let r = t.refused(
+        &connector(),
+        json!([{"op":"update","id":a,"expected_version":t.v(&a),
+            "set":{"import":{"source":"ha","external_id":"dev-8","seen_at":"2026-12-06"}}}]),
+    );
+    assert!(mentions(&r, "AS-007"), "{:?}", r.problems);
+    // a review written by the owner is trusted for an agent's confirm
+    t.run(
+        &t.owner(),
+        json!([{"op":"update","id":b,"expected_version":t.v(&b),"set":{"review":{"confidence":0.95,"reason":"seen it"}}}]),
+    );
+    t.run(&agent(), json!([{"op":"confirm","id":b}]));
+    // readings: a connector's default source is device, never manual
+    t.run(
+        &t.owner(),
+        json!([{"op":"add_meter","id":a,"name":"temp","unit":"°C","kind":"gauge"}]),
+    );
+    let ids = t
+        .inline(
+            &connector(),
+            json!([{"op":"record_meter","asset":a,"meter":"temp","value":21.5}]),
+        )
+        .unwrap();
+    assert_eq!(t.item(&ids[0]).fields["source"]["type"], json!("device"));
+    let r = t.refused(
+        &connector(),
+        json!([{"op":"record_meter","asset":a,"meter":"temp","value":21.5,"source":{"type":"manual"}}]),
+    );
+    assert!(mentions(&r, "AS-004"), "{:?}", r.problems);
+    let pl = t.place("Test room");
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"record_location","asset":a,"place":pl,"source":{"type":"manual"}}]),
+    );
+    assert_eq!(codes(&r), vec!["invalid_argument"]);
+}
+
+#[test]
+fn correcting_an_owner_reading_needs_a_reason() {
+    let t = boot();
+    let a = t.kia();
+    let c = t.run(
+        &t.owner(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":900}]),
+    );
+    let old = t.created(&c);
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":9000,"corrects":old}]),
+    );
+    assert!(mentions(&r, "AS-008"), "{:?}", r.problems);
+    t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":9000,"corrects":old,"reason":"photo of the dash shows 9000"}]),
+    );
+}
+
+#[test]
+fn imports_cannot_duplicate_even_when_planned_together() {
+    let t = boot();
+    let imp = json!([{"op":"import_asset","source":"ha","external_id":"dev-1","fields":{"name":"Test plug"}}]);
+    // two plans made before either applies: the second apply is refused
+    let p1 = t.tron.plan(&agent(), &imp, None).unwrap();
+    let p2 = t.tron.plan(&agent(), &imp, None).unwrap();
+    assert!(matches!(
+        t.tron.apply(&agent(), p1.n, &t.key()),
+        Ok(Done::Applied(_))
+    ));
+    match t.tron.apply(&agent(), p2.n, &t.key()) {
+        Err(ApplyErr::Failed { failure, .. }) => {
+            assert!(
+                format!("{:?}", failure.problems).contains("AS-009"),
+                "{failure:?}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    // two in one batch too
+    let r = t.refused(
+        &agent(),
+        json!([
+            {"op":"import_asset","source":"ha","external_id":"dev-2","fields":{"name":"a"}},
+            {"op":"import_asset","source":"ha","external_id":"dev-2","fields":{"name":"b"}}
+        ]),
+    );
+    assert!(mentions(&r, "AS-009"), "{:?}", r.problems);
+    // an asset made by hand with that id is matched, not duplicated
+    let o = t.owner();
+    let hand = t.create(
+        &o,
+        "asset",
+        json!({"name":"Test fridge","confirm":"confirmed","external_ids":{"ha_device":"dev-3"}}),
+    );
+    let c = t.run(
+        &connector(),
+        json!([{"op":"import_asset","source":"ha","external_id":"dev-3","fields":{"name":"Fridge"}}]),
+    );
+    assert!(c.created.is_empty(), "{:?}", c.created);
+    assert_eq!(
+        t.item(&hand).fields["import"]["external_id"],
+        json!("dev-3")
+    );
+    assert_eq!(t.item(&hand).fields["confirm"], json!("confirmed"));
+}
+
+#[test]
+fn readings_are_not_from_the_future_and_hidden_assets_stay_out_of_registries() {
+    let t = boot();
+    let a = t.kia();
+    let r = t.refused(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":1,"at":"2026-12-06T13:00:00Z"}]),
+    );
+    assert!(mentions(&r, "AS-004"), "{:?}", r.problems);
+    t.run(
+        &agent(),
+        json!([{"op":"record_meter","asset":a,"meter":"odometer","value":1,"at":"2026-12-06T12:03:00Z"}]),
+    );
+    // an unconfirmed import's meters do not show in @meters
+    let c = t.run(
+        &agent(),
+        json!([{"op":"import_asset","source":"ha","external_id":"dev-9",
+            "fields":{"name":"Hidden","meter_defs":[{"name":"temp","unit":"°C","kind":"gauge"}]}}]),
+    );
+    let h = t.created(&c);
+    let m = t.registry("@meters");
+    assert!(
+        m["meters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["asset"] != json!(h)),
+        "{m}"
+    );
+}
+
+#[test]
+fn the_location_window_slides() {
+    let t = boot();
+    let a = t.kia();
+    let (garage, shed) = (t.place("Garage"), t.place("Shed"));
+    t.run(
+        &agent(),
+        json!([
+            {"op":"locate","asset":a,"place":garage,"at":"2026-12-06T08:00:00Z"},
+            radio(&a, &shed, "2026-12-06T08:10:00Z", 0.3),
+            radio(&a, &shed, "2026-12-06T08:35:00Z", 0.3),
+            radio(&a, &shed, "2026-12-06T08:50:00Z", 0.3)
+        ]),
+    );
+    // 08:10 fell out of the window at 08:50: two in it, no move
+    assert_eq!(t.computed(&a)["location"]["place"], json!(garage));
+    t.run(
+        &agent(),
+        json!([radio(&a, &shed, "2026-12-06T08:55:00Z", 0.3)]),
+    );
+    // 08:35, 08:50, 08:55: three within 30 minutes
+    assert_eq!(t.computed(&a)["location"]["place"], json!(shed));
+}
+
+#[test]
+fn bare_dates_are_read_in_the_home_zone() {
+    // UTC-7 all year (no daylight saving)
+    let mut b = flynnos_tron::Plugins::builder();
+    b.add(flynnos_assets::plugin(Arc::new(|_| -7 * 3600)))
+        .unwrap();
+    let tron = Tron::boot(
+        MemStore::new(),
+        b.build(),
+        TronConfig {
+            owner_verifier: Some(Arc::new(TestVerifier)),
+            exporter: None,
+            devices: None,
+        },
+        Arc::new(ManualClock::new(NOON)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let t = T {
+        tron,
+        keys: std::cell::Cell::new(0),
+    };
+    let a = t.kia();
+    // 03:00Z on the 6th is the evening of the 5th at home, so the bare
+    // date "2026-12-06" (07:00Z) is the later reading
+    t.run(
+        &agent(),
+        json!([
+            {"op":"record_meter","asset":a,"meter":"odometer","value":200,"at":"2026-12-06"},
+            {"op":"record_meter","asset":a,"meter":"odometer","value":100,"at":"2026-12-06T03:00:00Z"}
+        ]),
+    );
+    assert_eq!(t.computed(&a)["meters"]["odometer"]["value"], json!(200));
 }
