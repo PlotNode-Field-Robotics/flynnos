@@ -82,7 +82,7 @@ const ICONS={
 })();
 
 /* ---------- small helpers ---------- */
-const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const ico = (name, cls) => `<svg class="ico ${cls || ''}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 const S = (h, id) => (h && h.states ? h.states[id] : undefined);
@@ -128,11 +128,15 @@ const ent = (cfg, key, def) => (cfg[key] === undefined ? def : cfg[key]);
 
 /* ---------- house model: where this house's data lives (all overridable) ---------- */
 const INV = (n) => ({ pre: `sensor.eg4_${n}_`, up: `binary_sensor.eg4_${n}_up` });
+/* memoised per states object: HA replaces hass.states on every change, so every card shares one scan per update */
+const PACKS = new WeakMap();
 function packIds(h, cfg) {
   if (cfg && Array.isArray(cfg.packs) && cfg.packs.length) return cfg.packs;
+  const hit = h.states && PACKS.get(h.states); if (hit) return hit;
   const out = [];
-  for (const k in h.states) { const m = /^sensor\.pack_([0-9a-f]+)_pack_\1_soc$/.exec(k); if (m) out.push(m[1]); }
-  return out.sort();
+  for (const k in h.states) { if (!k.startsWith('sensor.pack_')) continue; const m = /^sensor\.pack_([0-9a-f]+)_pack_\1_soc$/.exec(k); if (m) out.push(m[1]); }
+  out.sort(); if (h.states) PACKS.set(h.states, out);
+  return out;
 }
 const pk = (h, p, k) => N(h, `sensor.pack_${p}_pack_${p}_${k}`);
 const pkS = (h, p, k) => S(h, `sensor.pack_${p}_pack_${p}_${k}`);
@@ -1114,9 +1118,12 @@ function netModel(h, c) {
   const te = (c && c.topology_entity) || Object.keys(h.states).find((k) => k.startsWith('sensor.') && /topology$/.test(k) && h.states[k].attributes && Array.isArray(h.states[k].attributes.nodes));
   const a = te && S(h, te) && S(h, te).attributes;
   if (!a || !Array.isArray(a.nodes)) return { live: false, nodes: [], clients: [] };
-  const eb = {}; (a.edges || []).forEach((e) => { eb[e.from] = e; });
-  const nodes = a.nodes.map((n) => ({ id: n.id, name: n.name || n.id, gw: !!n.gateway, bh: n.backhaul, bars: n.mesh_bars, status: n.status, n: n.clients }));
-  const clients = (a.clients || []).map((cl) => { const e = eb[cl.id] || {}; return { id: cl.id, name: cl.name || cl.id, type: cl.type, hub: cl.node, sig: e.signal_dbm == null ? null : e.signal_dbm, band: e.band, tr: (e.down_mbps || 0) + (e.up_mbps || 0), conn: cl.connection, ip: cl.ip, maker: cl.maker, bars: e.bars }; });
+  const eb = {}; (Array.isArray(a.edges) ? a.edges : []).forEach((e) => { if (e) eb[e.from] = e; });
+  /* topology values come from the eero cloud and from client-chosen hostnames: coerce numbers, stringify names */
+  const num = (v) => { const x = Number(v); return v == null || v === '' || !Number.isFinite(x) ? null : x; };
+  const str = (v, d) => String(v == null || v === '' ? (d == null ? '' : d) : v);
+  const nodes = a.nodes.map((n) => ({ id: n.id, name: str(n.name, n.id), gw: !!n.gateway, bh: n.backhaul, bars: num(n.mesh_bars), status: n.status, n: num(n.clients) }));
+  const clients = (Array.isArray(a.clients) ? a.clients : []).map((cl) => { const e = eb[cl.id] || {}; return { id: cl.id, name: str(cl.name, cl.id), type: cl.type, hub: cl.node, sig: num(e.signal_dbm), band: e.band, tr: (num(e.down_mbps) || 0) + (num(e.up_mbps) || 0), conn: cl.connection, ip: cl.ip, maker: cl.maker, bars: num(e.bars) }; });
   return { live: true, nodes, clients, edges: a.edges || [], updated: a.updated };
 }
 const sigCol = (s) => (s == null ? COL.bone : s >= -60 ? COL.cyan : s >= -70 ? COL.amber : COL.ember);
