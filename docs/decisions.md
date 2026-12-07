@@ -424,3 +424,8 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (12:46, 12:55)
 1. Exception to "Flynn creates all tokens": Claude created one long-lived HA token, `claude-temp-delete-after-vault`. It is kept only on ARCADE at `/etc/flynnos/keys/ha-temp-token` (root, 0600). The value is never printed, logged or committed.
 2. It is used for HA API and MCP work until Vaultwarden is running. Then Flynn creates the real token, stores it in the vault, and watches Claude delete this one (in HA, plus the file on ARCADE).
 3. The public EG4 add-on moves to its own repo once it is verified working on the bench.
+
+## F-049 (2026-12-07): no extra gating on EG4 settings; EcoFlow via developer keys
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (13:41).
+1. The EG4 add-on keeps exactly two switches: `allow_writes`, and `allow_power_control` for reg 420 only. No other settings get extra gating ("I know what I am doing with it and what can break"). Don't propose more safety add-ons for his own use of the write side.
+2. The EcoFlow Delta Pro 3 (plus extra battery) joins Home Assistant through EcoFlow's official developer API keys (cloud), not Bluetooth, because the unit moves between the house build, the caravan and the shed. Flynn creates the keys.
