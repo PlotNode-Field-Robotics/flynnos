@@ -1,0 +1,17 @@
+# Bound keys that may do nothing in a state, for the key sweep (portal --sweep).
+# Format: action-glob | state | why. The state is empty (any), a substring of the
+# state's name, or `^prefix` (the name starts with it).
+ui.cancel | | esc with nothing open closes nothing
+ui.text.reset | | the sweep starts at the default text size, so reset has nothing to undo
+ui.focus.claude | ^claude | that pane is already focused
+ui.focus.logs | ^logs | that pane is already focused
+ui.focus.system | ^system | that pane is already focused
+ui.focus.tickets | ^tickets | that pane is already focused
+ui.focus.left | | at the edge of the layout there is no pane that way
+ui.focus.right | | at the edge of the layout there is no pane that way
+ui.focus.up | | at the edge of the layout there is no pane that way
+ui.focus.down | | at the edge of the layout there is no pane that way
+tickets.mark.clear | | nothing is selected to clear
+tickets.seen.all | | nothing unseen to mark
+tickets.seen | | the ticket has nothing unseen
+ui.help | ▸ help | the palette closes help, then running it opens it again
