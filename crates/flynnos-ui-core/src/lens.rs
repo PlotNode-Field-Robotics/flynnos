@@ -116,6 +116,10 @@ pub trait Lens {
     fn follow_link(&mut self, _overlay: &str, _id: &str) -> LensOutcome {
         LensOutcome::None
     }
+
+    /// The screen's size in cells, told after every event (the viewer lays
+    /// its window out from it, [`crate::view::terminal_grid`]).
+    fn screen_size(&mut self, _cols: u16, _rows: u16) {}
 }
 
 /// Keys no lens may ever bind, in any scope: the leader (`space` and every

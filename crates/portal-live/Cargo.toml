@@ -20,6 +20,9 @@ serde_json = "1"
 vt100 = { version = "0.18", default-features = false }
 # HH:MM in the home zone for "feed restarted at".
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# The viewer's page pictures arrive as PNG (decoded under size caps; png only,
+# already in the tree through flynnos-blobs).
+image = { version = "0.25", default-features = false, features = ["png"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
 [features]

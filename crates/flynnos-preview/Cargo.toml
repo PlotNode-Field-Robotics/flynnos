@@ -33,7 +33,9 @@ worker = ["dep:pdfium-render", "dep:landlock", "dep:seccompiler"]
 flynnos-blobs = { path = "../flynnos-blobs" }
 serde_json = "1"
 # PNG encoding of the PDF first-page render (already in the tree through flynnos-blobs).
-image = { version = "0.25", default-features = false, features = ["png"] }
+# jpeg, gif and webp only to read an image's size (the viewer's portrait
+# pages); the decoding itself is flynnos-blobs'.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # PDF (F-024: pdfium, never MuPDF/AGPL). Binds a prebuilt libpdfium at run
 # time (libloading); nothing is compiled from C. 0.9 has no chrono
 # (RUSTSEC-2026-0543); no image feature, we encode the PNG ourselves.

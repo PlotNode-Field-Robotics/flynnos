@@ -400,7 +400,9 @@ pub struct PickItem {
 }
 
 /// The tickets service as the view sees it.
-pub trait TicketsBackend {
+/// Every tickets service also serves the shared viewer (attachments open in
+/// it); [`crate::viewer::ViewSource`]'s methods all have defaults.
+pub trait TicketsBackend: crate::viewer::ViewSource {
     /// Whether this connection is the verified owner. Only the owner may
     /// write an `answer` (F-025), release a claim without its token (8.2.2)
     /// or close an unanswered question (F-026).

@@ -21,20 +21,62 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub worker: Worker,
-    /// What identifies the worker's pdfium build ([`pdfium_id_of`]).
+    /// What identifies the worker's pdfium build ([`check_pdfium`]).
     pub pdfium_id: Option<String>,
     /// Connections served at once; more are answered "busy" at once (the
     /// worker gate inside limits the jobs themselves).
     pub max_connections: usize,
 }
 
-/// `pdfium-sha256:<first 16 hex of the library's SHA-256>`.
-pub fn pdfium_id_of(lib: &Path) -> Option<String> {
-    let b = std::fs::read(lib).ok()?;
-    Some(format!(
-        "pdfium-sha256:{}",
-        &flynnos_blobs::BlobId::of(&b).hex()[..16]
-    ))
+/// The libpdfium builds a preview service may load: bblanchon/pdfium-binaries
+/// `chromium/8193`, `lib/libpdfium.so` of the linux-arm64 (ARCADE) and
+/// linux-x64 archives. The arm64 one is also `PDFIUM_SHA256` in
+/// flynnos-platform (checked by `flynnosd install`).
+pub const PDFIUM_PINNED_SHA256: &[&str] = &[
+    "4ced453aed02683e722630a75d1d71d8cf41da509b6bfbf4c328526132016e74",
+    "1142a56ba73b59095b561a3e77748a7be9bf07fdf4b33cc1038b58e2f0c30120",
+];
+
+/// Check `lib` before the service hands it to workers, and give its id
+/// (`pdfium-sha256:<first 16 hex>`). The file is opened once, without
+/// following a link, and checked through that descriptor: a regular file,
+/// not group- or other-writable, owned by root (or by this service's own
+/// user, as in tests), in a directory with the same owner rule, and its full
+/// SHA-256 one of [`PDFIUM_PINNED_SHA256`].
+#[allow(unsafe_code)]
+pub fn check_pdfium(lib: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let owner_ok = |uid: u32, mode: u32| (uid == 0 || uid == me) && mode & 0o022 == 0;
+    let dir = lib.parent().ok_or("no directory")?;
+    let dm = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !dm.is_dir() || !owner_ok(dm.uid(), dm.mode()) {
+        return Err(format!(
+            "{} must be a directory owned by root and not group/other writable",
+            dir.display()
+        ));
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(lib)
+        .map_err(|e| format!("{}: {e} (a link is refused)", lib.display()))?;
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    if !m.is_file() {
+        return Err("not a regular file".into());
+    }
+    if !owner_ok(m.uid(), m.mode()) {
+        return Err("must be owned by root and not group/other writable".into());
+    }
+    let mut b = Vec::new();
+    f.read_to_end(&mut b).map_err(|e| e.to_string())?;
+    let hex = flynnos_blobs::BlobId::of(&b).hex();
+    if !PDFIUM_PINNED_SHA256.contains(&hex.as_str()) {
+        return Err(format!("sha256 {hex} is not a pinned libpdfium build"));
+    }
+    Ok(format!("pdfium-sha256:{}", &hex[..16]))
 }
 
 /// The listening socket: the one systemd passed (socket activation,

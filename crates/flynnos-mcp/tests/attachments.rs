@@ -669,6 +669,247 @@ fn resources_read_refuses_files_over_the_cap() {
     );
 }
 
+/// Upload `text` as `name` and attach it to `id`; returns (blob, LK).
+fn attach_text(t: &T, id: &str, name: &str, text: &str, n: u32) -> (String, String) {
+    let b64 = flynnos_mcp::blobs::base64_encode(text.as_bytes());
+    let up = t.ok(
+        "upload",
+        json!({"files": [{"base64": b64, "filename": name}], "idempotency_key": format!("key-vup-{n:06}")}),
+    );
+    let blob = up["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned();
+    t.apply(
+        json!([{"op":"attach","id":id,"blob":blob,"filename":name}]),
+        &format!("key-vat-{n:06}"),
+    );
+    let g = t.ok("get", json!({"ids": [id], "view": "work"}));
+    let lk = g["items"][0]["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["blob"] == blob.as_str())
+        .unwrap()["lk"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (blob, lk)
+}
+
+fn view(t: &T, id: &str) -> Value {
+    let g = t.ok("get", json!({"ids": [id]}));
+    assert!(g["not_found"].is_null(), "{g}");
+    g["items"][0]["fields"].clone()
+}
+
+/// The viewer's text side (F-024 phase 1): `get @view/...` shows a Markdown
+/// attachment as it is; a save is `upload` + `revise`, tagged with the hash
+/// it started from, and refused once the file has changed; undo puts the
+/// old version back.
+#[test]
+fn a_markdown_attachment_is_viewed_and_revised_through_plan_apply() {
+    let t = t_with("viewmd", true);
+    t.seed();
+    let (old, lk) = attach_text(&t, "FT-1", "notes.md", "# Pump\n\nCheck the valve.\n", 1);
+    let hex = old.trim_start_matches("blob:sha256:");
+    let f = view(&t, &format!("@view/sha256:{hex}"));
+    assert_eq!(f["format"], "markdown");
+    assert_eq!(f["text"], "# Pump\n\nCheck the valve.\n");
+    assert_eq!(f["editable"], true);
+    assert_eq!(f["attached"][0]["id"], "FT-1");
+    assert_eq!(f["attached"][0]["lk"], lk);
+    // a blob nobody recorded, or a bad id: not found
+    let (g, err, _) = t.call(
+        "get",
+        json!({"ids": [format!("@view/sha256:{}", "0".repeat(64)), "@view/x"]}),
+    );
+    assert!(err);
+    assert_eq!(g["error"]["not_found"].as_array().unwrap().len(), 2, "{g}");
+    // a text file has no pages
+    let f = view(&t, &format!("@view/sha256:{hex}/page/1"));
+    assert_eq!(f["view"]["kind"], "error");
+
+    // the save: upload the new text, then revise
+    let b64 = flynnos_mcp::blobs::base64_encode(b"# Pump\n\nCheck the valve. Done.\n");
+    let up = t.ok(
+        "upload",
+        json!({"files": [{"base64": b64, "filename": "notes.md"}], "idempotency_key": "key-vup-000002"}),
+    );
+    let new = up["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned();
+    let r = t.apply(
+        json!([{"op":"revise","link":lk,"from":old,"blob":new}]),
+        "key-rev-000001",
+    );
+    let receipt = r["data"]["ledger"]["receipt"].as_str().unwrap().to_owned();
+    let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
+    let a = &g["items"][0]["attachments"];
+    assert_eq!(a.as_array().unwrap().len(), 1, "{g}");
+    assert_eq!(a[0]["blob"], new.as_str());
+    assert_eq!(a[0]["filename"], "notes.md");
+    let new_lk = a[0]["lk"].as_str().unwrap().to_owned();
+    // the same save again, from the old hash: the file changed, refused
+    let p = t.plan_err(json!([{"op":"revise","link":lk,"from":old,"blob":new}]));
+    assert_eq!(p["code"], "conflict", "{p}");
+    // the live link, but tagged with a hash it no longer holds
+    let (other, _) = attach_text(&t, "FT-3", "other.md", "x\n", 3);
+    let p = t.plan_err(json!([{"op":"revise","link":new_lk,"from":old,"blob":other}]));
+    assert_eq!(p["code"], "conflict", "{p}");
+    assert!(p["message"].as_str().unwrap().contains("changed"), "{p}");
+    // nothing to save, and not a blob
+    let p = t.plan_err(json!([{"op":"revise","link":new_lk,"from":new,"blob":new}]));
+    assert_eq!(p["code"], "invalid_argument");
+    let p = t.plan_err(json!([{"op":"revise","link":new_lk,"from":new,"blob":"FT-2"}]));
+    assert_eq!(p["path"], "/ops/0/blob");
+    // a link that is not an attachment
+    let blk =
+        t.ok("get", json!({"ids": ["FT-1"], "view": "work"}))["items"][0]["links"][0]["lk"].clone();
+    let p = t.plan_err(json!([{"op":"revise","link":blk,"from":new,"blob":other}]));
+    assert_eq!(p["code"], "invalid_argument");
+    // undo: the old version is attached again
+    t.apply(json!([{"op":"undo","receipt":receipt}]), "key-und-000070");
+    let g = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}));
+    assert_eq!(g["items"][0]["attachments"][0]["blob"], old.as_str(), "{g}");
+}
+
+/// HTML is shown as sanitised Markdown, never as it is, and never editable
+/// in phase 1. Without a worker (or on macOS) the view says why.
+#[test]
+fn html_is_sanitised_in_the_worker_or_not_shown() {
+    let t = t_with("viewhtml", true);
+    t.seed();
+    let (b, _) = attach_text(
+        &t,
+        "FT-2",
+        "manual.html",
+        "<h1>Pump</h1><script>alert(1)</script><p>Turn it.</p>",
+        4,
+    );
+    let hex = b.trim_start_matches("blob:sha256:");
+    let f = view(&t, &format!("@view/sha256:{hex}"));
+    assert_eq!(f["format"], "html");
+    assert!(f["editable"].is_null());
+    let text = f["text"].as_str().unwrap_or("");
+    assert!(!text.contains("alert") && !text.contains("<h1>"), "{f}");
+    if f["view"]["kind"] == "failed" {
+        assert_eq!(f["renders"], false, "{f}");
+        eprintln!("no preview worker here: {}", f["view"]["reason"]);
+    } else {
+        assert_eq!(text, "# Pump\n\nTurn it.", "{f}");
+    }
+}
+
+/// The built `flynnos-preview` worker, if the workspace built it (it sits
+/// beside the test's `deps` directory).
+fn built_worker() -> Option<flynnos_preview::Worker> {
+    let exe = std::env::current_exe().ok()?;
+    let w = exe.parent()?.parent()?.join("flynnos-preview");
+    if !cfg!(target_os = "linux") || !w.is_file() {
+        return None;
+    }
+    let mut w = flynnos_preview::Worker::new(w, flynnos_preview::Limits::default());
+    if let Some(l) = std::env::var_os("FLYNNOS_PDFIUM_LIB") {
+        let l = PathBuf::from(l);
+        w.pdfium_id = flynnos_preview::viewer::pdfium_id(&l);
+        w.pdfium = Some(l);
+    }
+    Some(w)
+}
+
+/// An image's page picture through `resources/read` of a `flynn://view`
+/// URI: a PNG from the jailed worker, only for recorded blobs, with read.
+#[test]
+fn a_page_picture_is_read_as_a_resource() {
+    use flynnos_mcp::blobs::ReadErr;
+    let Some(w) = built_worker() else {
+        eprintln!("no built flynnos-preview worker on this OS: skipped");
+        return;
+    };
+    let mut t = t_with("viewpng", true);
+    t.core.viewer = Some(Arc::new(flynnos_preview::viewer::Viewer::new(
+        Some(w),
+        t.dir.join("previews"),
+    )));
+    t.seed();
+    let blob = upload_png(&t, "key-up-000140")["data"]["blobs"][0]["blob"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hex = blob.trim_start_matches("blob:sha256:").to_owned();
+    t.apply(
+        json!([{"op":"attach","id":"FT-1","blob":blob,"filename":"dot.png"}]),
+        "key-att-000140",
+    );
+    let f = view(&t, &format!("@view/sha256:{hex}"));
+    assert_eq!(f["format"], "image");
+    assert_eq!(f["pages"], 1);
+    let uri = f["page"].as_str().unwrap().to_owned();
+    assert_eq!(uri, format!("flynn://view/sha256:{hex}/page/1?width=1024"));
+    let (mime, png) = t.core.read_view_page(&uri, &who()).unwrap();
+    assert_eq!(mime, "image/png");
+    assert!(png.starts_with(b"\x89PNG"));
+    // page 2 of an image, an unknown blob, no read scope
+    assert!(matches!(
+        t.core
+            .read_view_page(&format!("flynn://view/sha256:{hex}/page/2"), &who()),
+        Err(ReadErr::Unavailable(_))
+    ));
+    assert_eq!(
+        t.core.read_view_page(
+            &format!("flynn://view/sha256:{}/page/1", "0".repeat(64)),
+            &who()
+        ),
+        Err(ReadErr::NotFound)
+    );
+    assert_eq!(
+        t.core
+            .read_view_page(&uri, &with_scopes(flynnos_auth::ScopeSet::new())),
+        Err(ReadErr::NotPermitted)
+    );
+}
+
+/// One get reads at most three @view ids (each may start a worker); the
+/// rest answer busy. revise replaces text with text only (phase 1).
+#[test]
+fn view_reads_are_capped_and_revise_keeps_the_kind() {
+    let t = t_with("viewcap", true);
+    t.seed();
+    let mut ids = Vec::new();
+    for n in 0..4 {
+        let (b, _) = attach_text(
+            &t,
+            "FT-1",
+            &format!("n{n}.md"),
+            &format!("note {n}\n"),
+            10 + n,
+        );
+        ids.push(format!(
+            "@view/sha256:{}",
+            b.trim_start_matches("blob:sha256:")
+        ));
+    }
+    let g = t.ok("get", json!({"ids": ids}));
+    let items = g["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4, "{g}");
+    assert_eq!(
+        items.iter().filter(|i| i["fields"]["busy"] == true).count(),
+        1,
+        "{g}"
+    );
+    assert!(
+        items[3]["fields"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("ask again")
+    );
+    // a picture cannot replace a note
+    let (old, lk) = attach_text(&t, "FT-2", "a.md", "x\n", 20);
+    let png = upload_png(&t, "key-up-000150")["data"]["blobs"][0]["blob"].clone();
+    let p = t.plan_err(json!([{"op":"revise","link":lk,"from":old,"blob":png}]));
+    assert_eq!(p["code"], "invalid_argument", "{p}");
+    assert!(
+        p["message"].as_str().unwrap().contains("text with text"),
+        "{p}"
+    );
+}
+
 /// A preview source standing in for flynnosd's (cache + preview service).
 #[derive(Default)]
 struct FakePreviews {
