@@ -60,6 +60,24 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Real pdfium for the preview worker's PDF tests (Flynn, 2026-12-06):
+      # a pinned bblanchon/pdfium-binaries release, checked by sha256. Linux
+      # only: the worker refuses to run on macOS until it has a sandbox there.
+      - name: Fetch pinned pdfium (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          case "$(uname -m)" in
+            x86_64)  a=linux-x64;   sum=36c4e0662cd8189e43a67632dc39ed895ff80d68d51213058f17cc2d186845d3 ;;
+            aarch64) a=linux-arm64; sum=b1277515589da87eff56325f56cbd2cf1c7e5a0cf9ab5ef82af46f3690d36792 ;;
+            *) echo "no pinned pdfium for $(uname -m)"; exit 1 ;;
+          esac
+          d="$RUNNER_TEMP/pdfium"
+          mkdir -p "$d"
+          curl -fsSL --retry 3 -o "$d/pdfium.tgz" "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8193/pdfium-$a.tgz"
+          echo "$sum  $d/pdfium.tgz" | sha256sum -c -
+          tar -xzf "$d/pdfium.tgz" -C "$d"
+          echo "FLYNNOS_PDFIUM_LIB=$d/lib/libpdfium.so" >> "$GITHUB_ENV"
+          echo "FLYNNOS_REQUIRE_PDFIUM=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
 
       # GEM CHECK, pull requests only: the things this PR adds or changes need

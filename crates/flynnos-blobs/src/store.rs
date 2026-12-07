@@ -17,7 +17,9 @@ use crate::config::StoreConfig;
 use crate::error::{Error, Result};
 use crate::exif::gps_from_jpeg;
 use crate::id::BlobId;
-use crate::preview::{Gate, Preview, make_preview};
+use crate::preview::Gate;
+#[cfg(any(test, feature = "in-process-preview"))]
+use crate::preview::{Preview, make_preview};
 use crate::record::{Attachment, AttachmentId, MAGIC, VERSION, check_text, clean_filename};
 use crate::sniff::sniff_media_type;
 
@@ -74,6 +76,7 @@ pub struct AttachmentStore {
     cfg: StoreConfig,
     clock: Arc<dyn Clock>,
     state: Mutex<State>,
+    #[cfg_attr(not(any(test, feature = "in-process-preview")), allow(dead_code))]
     previews: Gate,
     quarantined: Vec<Quarantined>,
     /// Blobs named by quarantined records whose header was readable. They
@@ -524,9 +527,12 @@ impl AttachmentStore {
         Ok(done)
     }
 
-    /// Preview of an attachment's blob. Waits for a preview slot first, then
+    /// Preview of an attachment's blob, in this process: for tests only
+    /// (feature `in-process-preview`); real previews run in the jailed
+    /// `flynnos-preview` worker. Waits for a preview slot first, then
     /// checks the record is not forgotten, then opens the file, so a forget
     /// that lands while waiting is honoured.
+    #[cfg(any(test, feature = "in-process-preview"))]
     pub fn preview(&self, id: AttachmentId) -> Result<Preview> {
         let _permit = self.previews.acquire();
         let rec = self
@@ -540,6 +546,7 @@ impl AttachmentStore {
 
     /// Preview of a stored blob of the given (sniffed) media type. At most
     /// `max_concurrent_previews` run at once; others wait.
+    #[cfg(any(test, feature = "in-process-preview"))]
     pub fn preview_blob(&self, blob: &BlobId, media_type: &str) -> Result<Preview> {
         let _permit = self.previews.acquire();
         make_preview(self.blobs.open_blob(blob)?, media_type, &self.cfg)

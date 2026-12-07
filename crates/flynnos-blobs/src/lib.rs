@@ -32,17 +32,14 @@
 //!   tickets).
 //! * Archives (zip, tar, tar.gz): listing only, never extraction. See
 //!   [`archive`] for the caps and refusals.
-//! * PDF: **deferred.** `lopdf` pulls roughly 40 crates (crypto, brotli, nom)
-//!   and parses whole documents into memory; `pdf-extract` is heavier still.
-//!   That is too much attack surface and RAM for the core on a 2 GB CM4, so
-//!   PDF page count and text extraction are to run in a sandboxed helper
-//!   process with time and memory limits. Until then [`Preview::Deferred`] is
-//!   returned for PDFs.
+//! * PDF: not here. PDF page count, first-page render and text run in the
+//!   jailed `flynnos-preview` worker with pdfium (WP-8b); in-process,
+//!   [`Preview::Deferred`] is returned for PDFs.
 //!
 //! Previews are memory-hungry, so the store runs at most
 //! `max_concurrent_previews` (default 1) at a time. [`make_preview`] is a pure
-//! function of an open file and the config, so it can move into a worker
-//! process later (WP-8b) without changing callers.
+//! function of an open file and the config; `flynnos-preview` runs it in a
+//! jailed worker process (WP-8b).
 //!
 //! macOS note: directory and file syncs use `sync_all` (fsync), which on macOS
 //! does not force the drive cache; the platform layer decides whether to use
