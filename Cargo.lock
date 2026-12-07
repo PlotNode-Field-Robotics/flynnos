@@ -977,6 +977,7 @@ dependencies = [
  "flynnos-platform",
  "flynnos-tickets",
  "flynnos-tron",
+ "flynnosd",
  "iotower",
  "recognizer",
  "serde_json",

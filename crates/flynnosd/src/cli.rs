@@ -37,6 +37,10 @@ commands:
     init                make the CA key (once)
     status              fingerprint and the settings in force
     trust-bundle        the line a device puts in TrustedUserCAKeys
+  owner <what>        owner-only ticket ops from this box (local root only, via sudo;
+                      the running service applies them as the owner on the CLI channel):
+    add-category <code> <label>   add a top-level category, e.g. saw \"S.A.W.\"
+    apply <file>                  plan and apply a JSON list of ops as the owner
   version | help
 
 flags:
@@ -76,6 +80,7 @@ pub enum Command {
     Grants(Grants),
     Secrets(Secrets),
     Ca(CaCmd),
+    Owner(OwnerCmd),
     Version,
     Help,
 }
@@ -104,6 +109,12 @@ pub enum Secrets {
     Edit { name: String },
     Rotate { name: String, generate: bool },
     Remove { name: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OwnerCmd {
+    AddCategory { code: String, label: String },
+    Apply { file: PathBuf },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -347,6 +358,29 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 other => return Err(format!("unknown `ca {other}` (try `flynnosd help`)")),
             })
         }
+        "owner" => {
+            let sub = rest
+                .first()
+                .ok_or("`owner` needs one of: add-category, apply")?;
+            let args = &rest[1..];
+            flags_ok(&[])?;
+            match (sub.as_str(), args) {
+                ("add-category", [code, label]) => Command::Owner(OwnerCmd::AddCategory {
+                    code: code.clone(),
+                    label: label.clone(),
+                }),
+                ("add-category", _) => {
+                    return Err("`owner add-category` takes a code and a label".into());
+                }
+                ("apply", [file]) => Command::Owner(OwnerCmd::Apply {
+                    file: PathBuf::from(file),
+                }),
+                ("apply", _) => {
+                    return Err("`owner apply` takes one argument: the ops file".into());
+                }
+                (other, _) => return Err(format!("unknown `owner {other}` (try `flynnosd help`)")),
+            }
+        }
         "version" => Command::Version,
         "help" => Command::Help,
         other => return Err(format!("unknown command `{other}` (try `flynnosd help`)")),
@@ -450,6 +484,29 @@ mod tests {
                 .unwrap_err()
                 .contains("does not apply")
         );
+    }
+
+    #[test]
+    fn owner_commands() {
+        assert_eq!(
+            p(&["owner", "add-category", "saw", "S.A.W."])
+                .unwrap()
+                .command,
+            Command::Owner(OwnerCmd::AddCategory {
+                code: "saw".into(),
+                label: "S.A.W.".into()
+            })
+        );
+        assert_eq!(
+            p(&["owner", "apply", "o.json"]).unwrap().command,
+            Command::Owner(OwnerCmd::Apply {
+                file: "o.json".into()
+            })
+        );
+        assert!(p(&["owner"]).is_err());
+        assert!(p(&["owner", "add-category", "x"]).is_err());
+        assert!(p(&["owner", "apply"]).is_err());
+        assert!(p(&["owner", "nope"]).unwrap_err().contains("unknown"));
     }
 
     #[test]

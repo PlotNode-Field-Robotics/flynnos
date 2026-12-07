@@ -1,0 +1,416 @@
+//! `flynnosd owner …`: owner-only ticket ops from the box itself, until
+//! FLYNN KEY (Touch ID, K-6) exists.
+//!
+//! The owner proof for now is **local root**: whoever is root on this box may
+//! act as the owner, on the CLI channel. Nothing else changes: TRON still
+//! plans and applies every op, CLU still judges it, and the running service
+//! stays the ledger's only writer. This command is a thin client: it sends
+//! the ops over a Unix socket to the service, which checks the peer's uid
+//! (kernel-reported, `SO_PEERCRED`) and only then asks TRON for an owner
+//! principal.
+//!
+//! ```text
+//! <data>/disc.seg.mcp/owner.sock   mode 0600, in the 0700 run directory
+//! ```
+//!
+//! The socket is not on the network and is not the MCP socket: MCP clients
+//! are always agents, and no MCP or HTTP request can reach this one.
+//!
+//! In the ledger the batch is stamped with the principal's session,
+//! `cli:local-root:<random>`, and the agent `owner`: the channel and the kind
+//! of proof show in every record, apart from a future Touch ID proof (a
+//! different `key_id`, a different session prefix).
+//!
+//! Limit: anyone who is root on the box (including a sudo account used by an
+//! agent) can act as the owner. That is the accepted cost of this interim
+//! proof (docs/design/owner-local-root.md).
+
+use crate::cli::OwnerCmd;
+use crate::commands::Ctx;
+use crate::logging;
+use crate::store::MCP_RUN_DIR;
+use disc_store_file::FileStore;
+use flynnos_items::ids::display;
+use flynnos_items::store::{OsRng, Rng};
+use flynnos_platform::Shutdown;
+use flynnos_tron::interim::{ApplyErr, Done};
+use flynnos_tron::{OwnerProof, OwnerVerifier, Principal, Tron};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// The proof kind written into the session of every batch made this way.
+pub const KEY_ID: &str = "local-root";
+/// The agent name of the owner on the CLI channel.
+pub const OWNER_AGENT: &str = "owner";
+/// The socket's file name inside the run directory.
+pub const SOCKET_FILE: &str = "owner.sock";
+/// The longest answer the client reads.
+const MAX_REPLY: u64 = 1 << 20;
+/// The longest request line the service reads.
+const MAX_REQUEST: u64 = 1 << 20;
+/// How long the service waits for a request and a client for the answer.
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The socket of the service whose data dir is `data`.
+pub fn socket_path(data: &Path) -> PathBuf {
+    data.join(MCP_RUN_DIR).join(SOCKET_FILE)
+}
+
+/// Whether `uid` may act as the owner: root. The `test-owner-uid` feature
+/// (tests only, never in a release build) adds one uid named by
+/// `FLYNNOS_TEST_OWNER_UID`, so the real binaries can be tested without root.
+fn is_owner_uid(uid: u32) -> bool {
+    uid == 0 || test_uid() == Some(uid)
+}
+
+#[cfg(feature = "test-owner-uid")]
+fn test_uid() -> Option<u32> {
+    std::env::var("FLYNNOS_TEST_OWNER_UID").ok()?.parse().ok()
+}
+
+#[cfg(not(feature = "test-owner-uid"))]
+fn test_uid() -> Option<u32> {
+    None
+}
+
+/// The service's check of an owner proof. The proof carries a secret that is
+/// made at start-up and lives only in the service's memory; the only code
+/// that can present it is the socket handler below, after it has seen a
+/// root peer. Never configured for MCP or HTTP: [`Tron::owner`] already
+/// refuses those channels.
+pub struct LocalRoot {
+    secret: [u8; 32],
+}
+
+impl LocalRoot {
+    pub fn new() -> Arc<LocalRoot> {
+        let mut secret = [0u8; 32];
+        OsRng.fill(&mut secret);
+        Arc::new(LocalRoot { secret })
+    }
+
+    fn proof(&self, session: &str) -> OwnerProof {
+        OwnerProof {
+            key_id: KEY_ID.into(),
+            signed: session.as_bytes().to_vec(),
+            signature: self.secret.to_vec(),
+        }
+    }
+}
+
+impl OwnerVerifier for LocalRoot {
+    fn verify(&self, session: &str, proof: &OwnerProof) -> bool {
+        // fold every byte, no early exit
+        let same = proof.signature.len() == self.secret.len()
+            && proof
+                .signature
+                .iter()
+                .zip(self.secret.iter())
+                .fold(0u8, |a, (x, y)| a | (x ^ y))
+                == 0;
+        proof.key_id == KEY_ID && proof.signed == session.as_bytes() && same
+    }
+}
+
+/// Run the owner socket on its own thread. Returns when `shutdown` is
+/// requested and the socket is gone.
+pub fn serve(
+    tron: Arc<Tron<FileStore>>,
+    verifier: Arc<LocalRoot>,
+    data: &Path,
+    shutdown: Shutdown,
+) -> Result<JoinHandle<()>, String> {
+    let path = socket_path(data);
+    let dir = path.parent().expect("the socket has a directory");
+    flynnos_mcp::hub::ensure_run_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // a socket left by a crash; the data lock says nobody else is serving
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path)
+        .map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    logging::info(
+        "owner socket up",
+        &[("socket", &path.display().to_string())],
+    );
+    std::thread::Builder::new()
+        .name("owner-socket".into())
+        .spawn(move || {
+            while !shutdown.sleep(Duration::from_millis(100)) {
+                while let Ok((stream, _)) = listener.accept() {
+                    // accepted sockets can inherit O_NONBLOCK (macOS/BSD):
+                    // the timeouts below only work on a blocking socket
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    // one at a time: a person at a prompt, and a peer that
+                    // is not root is turned away before anything is read
+                    handle(stream, &tron, &verifier);
+                }
+            }
+            let _ = std::fs::remove_file(&path);
+        })
+        .map_err(|e| format!("cannot start the owner socket thread: {e}"))
+}
+
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    flynnos_mcp::hub::peer_uid(stream)
+}
+
+fn handle(stream: UnixStream, tron: &Tron<FileStore>, verifier: &LocalRoot) {
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let reply = match respond(&stream, tron, verifier) {
+        Ok(v) | Err(v) => v,
+    };
+    let mut s = &stream;
+    let _ = writeln!(s, "{reply}");
+}
+
+fn refuse(code: &str, message: impl Into<String>) -> Value {
+    json!({"ok": false, "code": code, "message": message.into()})
+}
+
+fn respond(
+    stream: &UnixStream,
+    tron: &Tron<FileStore>,
+    verifier: &LocalRoot,
+) -> Result<Value, Value> {
+    match peer_uid(stream) {
+        Some(uid) if is_owner_uid(uid) => {}
+        _ => {
+            return Err(refuse(
+                "not_permitted",
+                "the owner socket takes local root only",
+            ));
+        }
+    }
+    let mut line = String::new();
+    BufReader::new(stream.take(MAX_REQUEST))
+        .read_line(&mut line)
+        .map_err(|e| refuse("invalid_argument", format!("cannot read the request: {e}")))?;
+    let req: Value = serde_json::from_str(line.trim())
+        .map_err(|e| refuse("invalid_argument", format!("the request is not JSON: {e}")))?;
+    let ops = req
+        .get("ops")
+        .filter(|o| o.is_array())
+        .ok_or_else(|| refuse("invalid_argument", "the request needs an `ops` list"))?;
+    let mut tag = [0u8; 8];
+    OsRng.fill(&mut tag);
+    let tag: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+    let session = format!("cli:{KEY_ID}:{tag}");
+    let cli = Principal::cli(OWNER_AGENT, session.clone());
+    let who = tron
+        .owner(&cli, &verifier.proof(&session))
+        .ok_or_else(|| refuse("not_permitted", "no owner proof is configured"))?;
+    let planned = tron.plan(&who, ops, None).map_err(|r| {
+        json!({
+            "ok": false, "code": r.lead.or_else(|| r.problems.first().map(|p| p.code)).unwrap_or("invalid_argument"),
+            "message": format!("{} problem(s); nothing was written", r.problems.len()),
+            "problems": r.problems.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
+        })
+    })?;
+    let key = format!("owner-{tag}");
+    match tron.apply(&who, planned.n, &key) {
+        Ok(Done::Applied(a)) => {
+            let created: Vec<String> = a
+                .committed
+                .created
+                .iter()
+                .map(|(id, _)| display(*id))
+                .collect();
+            logging::info(
+                "owner ops applied",
+                &[
+                    ("session", &session),
+                    ("ops", &a.ops.to_string()),
+                    ("created", &created.join(",")),
+                ],
+            );
+            Ok(json!({
+                "ok": true, "applied": a.ops, "created": created,
+                "warnings": a.warnings, "session": session,
+            }))
+        }
+        Ok(_) => Err(refuse("conflict", "that request was already applied")),
+        Err(ApplyErr::Failed { failure, .. }) => Err(json!({
+            "ok": false, "code": failure.code,
+            "message": failure.message,
+            "problems": failure.problems.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
+        })),
+        Err(ApplyErr::Refused(r)) => Err(json!({
+            "ok": false, "code": "invalid_argument",
+            "message": format!("{} problem(s); nothing was written", r.problems.len()),
+            "problems": r.problems.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
+        })),
+        Err(ApplyErr::NotFound) => Err(refuse("plan_not_found", "the plan was lost; try again")),
+        Err(ApplyErr::Expired) => Err(refuse("plan_expired", "the plan expired; try again")),
+    }
+}
+
+// ---------------------------------------------------------------- client
+
+/// `flynnosd owner …`.
+pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
+    if !is_owner_uid(flynnos_mcp::hub::euid()) {
+        return Err(
+            "`owner` takes local root only: run it with sudo (the owner proof for now is being root on this box)"
+                .into(),
+        );
+    }
+    let ops = match cmd {
+        OwnerCmd::AddCategory { code, label } => {
+            json!([{"op": "add_category", "code": code, "label": label}])
+        }
+        OwnerCmd::Apply { file } => {
+            let text =
+                std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let v: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("{}: not JSON: {e}", file.display()))?;
+            // a bare list of ops, or {"ops": [...]} like the MCP plan tool
+            match v {
+                Value::Array(_) => v,
+                Value::Object(mut o) => o
+                    .remove("ops")
+                    .filter(Value::is_array)
+                    .ok_or_else(|| format!("{}: needs a list of ops", file.display()))?,
+                _ => return Err(format!("{}: needs a list of ops", file.display())),
+            }
+        }
+    };
+    let reply = send(&socket_path(&ctx.dirs.data), &ops)?;
+    // The answer comes from a socket in the service user's directory: print
+    // it as plain, bounded text, never as terminal control codes.
+    let text = |v: &Value| clean(v.as_str().unwrap_or(""));
+    if reply["ok"] == json!(true) {
+        let created: Vec<String> = reply["created"]
+            .as_array()
+            .map(|a| a.iter().map(&text).collect())
+            .unwrap_or_default();
+        println!(
+            "applied {} op(s) as the owner (proof {KEY_ID}); created: {}",
+            reply["applied"].as_u64().unwrap_or(0),
+            if created.is_empty() {
+                "nothing".into()
+            } else {
+                created.join(" ")
+            }
+        );
+        return Ok(0);
+    }
+    let mut msg = format!(
+        "{}: {}",
+        if reply["code"].is_string() {
+            text(&reply["code"])
+        } else {
+            "refused".into()
+        },
+        if reply["message"].is_string() {
+            text(&reply["message"])
+        } else {
+            "refused".into()
+        }
+    );
+    for p in reply["problems"].as_array().into_iter().flatten().take(50) {
+        msg.push_str(&format!(
+            "\n  {} {}: {}",
+            text(&p["path"]),
+            text(&p["code"]),
+            text(&p["message"])
+        ));
+        if p["fix"].is_string() {
+            msg.push_str(&format!("\n    fix: {}", text(&p["fix"])));
+        }
+    }
+    Err(msg)
+}
+
+/// `s` with every control character (escape codes, newlines, NULs) turned
+/// into `?`, cut to 500 characters.
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .take(500)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// Under `sudo` on macOS `$HOME` may be root's, but the service is the
+/// user's launchd agent and its data is under that user's home: use the
+/// invoking user's home (`SUDO_USER`). Linux root uses the system paths
+/// (`/var/lib/flynnos`) whatever `$HOME` is, and an explicit `--data-dir`
+/// or `FLYNNOS_DATA_DIR` always wins, so neither needs this.
+pub fn sudo_home() -> Option<PathBuf> {
+    let var = |k: &str| std::env::var(k).ok();
+    sudo_home_for(
+        cfg!(target_os = "macos"),
+        flynnos_mcp::hub::euid() == 0,
+        &var,
+    )
+}
+
+fn sudo_home_for(macos: bool, root: bool, var: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if !macos || !root {
+        return None;
+    }
+    let user = var("SUDO_USER")?;
+    let ok = !user.is_empty()
+        && user != "root"
+        && user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    ok.then(|| PathBuf::from("/Users").join(user))
+}
+
+/// Send `ops`, read the answer.
+pub fn send(socket: &Path, ops: &Value) -> Result<Value, String> {
+    let mut s = UnixStream::connect(socket).map_err(|e| {
+        format!(
+            "cannot reach the service's owner socket {}: {e} (is flynnosd running?)",
+            socket.display()
+        )
+    })?;
+    s.set_read_timeout(Some(IO_TIMEOUT)).ok();
+    s.set_write_timeout(Some(IO_TIMEOUT)).ok();
+    writeln!(s, "{}", json!({"v": 1, "ops": ops})).map_err(|e| format!("send failed: {e}"))?;
+    let mut line = String::new();
+    BufReader::new((&s).take(MAX_REPLY))
+        .read_line(&mut line)
+        .map_err(|e| format!("no answer: {e}"))?;
+    serde_json::from_str(line.trim()).map_err(|e| format!("bad answer: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_strips_control_characters_and_length() {
+        assert_eq!(clean("a\x1b[31mb\nc\0"), "a?[31mb?c?");
+        assert_eq!(clean(&"x".repeat(900)).len(), 500);
+    }
+
+    #[test]
+    fn sudo_home_is_the_invoking_users_on_macos_only() {
+        let v = |k: &str| (k == "SUDO_USER").then(|| "ann".to_string());
+        assert_eq!(
+            sudo_home_for(true, true, &v),
+            Some(PathBuf::from("/Users/ann"))
+        );
+        assert_eq!(sudo_home_for(false, true, &v), None);
+        assert_eq!(sudo_home_for(true, false, &v), None);
+        let bad = |_: &str| Some("../etc".to_string());
+        assert_eq!(sudo_home_for(true, true, &bad), None);
+        let root = |_: &str| Some("root".to_string());
+        assert_eq!(sudo_home_for(true, true, &root), None);
+        assert_eq!(sudo_home_for(true, true, &|_: &str| None), None);
+    }
+}

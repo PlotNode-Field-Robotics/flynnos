@@ -110,6 +110,16 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "ca trust-bundle",
         "the public key line a device puts in TrustedUserCAKeys",
     ),
+    (
+        "owner add-category",
+        "owner add-category CODE LABEL",
+        "add a top-level ticket category as the owner (local root only)",
+    ),
+    (
+        "owner apply",
+        "owner apply FILE",
+        "plan and apply a JSON list of ops as the owner (local root only)",
+    ),
     ("version", "version", "print the version"),
     ("help", "help", "print the usage"),
 ];

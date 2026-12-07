@@ -31,6 +31,8 @@ pub struct Runtime {
     pub config_file: PathBuf,
     /// The device hub, if any `[[device]]` is configured.
     pub devices: Option<Arc<flynnos_devices::Hub>>,
+    /// The interim owner proof: local root on the owner socket.
+    pub local_root: Arc<crate::owner::LocalRoot>,
 }
 
 /// How often the remote listener checks the config file for client changes.
@@ -53,6 +55,15 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         Ok(h) => handles.push(h),
         // the service runs on without it; stdio clients then say why
         Err(e) => logging::warn("mcp socket off", &[("error", &e)]),
+    }
+    match crate::owner::serve(
+        Arc::clone(&rt.tron),
+        Arc::clone(&rt.local_root),
+        &rt.dirs.data,
+        rt.shutdown.clone(),
+    ) {
+        Ok(h) => handles.push(h),
+        Err(e) => logging::warn("owner socket off", &[("error", &e)]),
     }
     if let Some(remote) = rt.config.remote.as_ref().filter(|r| r.enabled) {
         match serve_remote(rt, remote, system) {
@@ -430,11 +441,12 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     let zone = ctx.config.time_zone.clone();
     let plugins = flynnos_tickets::default_plugins(Arc::new(move |ms| zone.date(ms)))?;
     let devices = crate::devices::build(&ctx.config, data)?;
+    let local_root = crate::owner::LocalRoot::new();
     let tron = Tron::boot(
         opened.store,
         plugins,
         TronConfig {
-            owner_verifier: None,
+            owner_verifier: Some(local_root.clone()),
             exporter: Some(Arc::new(DirExporter(data.clone()))),
             devices: devices.clone(),
         },
@@ -461,6 +473,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         logs,
         config_file: ctx.config_file.clone(),
         devices,
+        local_root,
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);

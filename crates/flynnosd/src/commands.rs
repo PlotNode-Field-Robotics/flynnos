@@ -26,7 +26,28 @@ pub struct Ctx {
 
 /// Flags beat environment beats config file beats the OS default, for the data dir.
 pub fn context(cli: &Cli) -> Result<Ctx, String> {
-    let mut dirs = paths::current(&cli.overrides).map_err(|e| e.to_string())?;
+    context_with_home(cli, None)
+}
+
+/// [`context`], with the home directory named (`flynnosd owner` under sudo
+/// on macOS, where `$HOME` may be root's).
+pub fn context_with_home(cli: &Cli, home: Option<PathBuf>) -> Result<Ctx, String> {
+    let mut dirs = match home {
+        None => paths::current(&cli.overrides),
+        Some(h) => {
+            let var = |k: &str| std::env::var(k).ok();
+            paths::resolve(
+                paths::Os::current().map_err(|e| e.to_string())?,
+                &paths::Env {
+                    var: &var,
+                    home: Some(h),
+                    is_root: false,
+                },
+                &cli.overrides,
+            )
+        }
+    }
+    .map_err(|e| e.to_string())?;
     let config_file = cli
         .config
         .clone()
@@ -111,6 +132,9 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
         Command::Grants(g) => crate::grants::run(&context(cli)?, g),
         Command::Secrets(s) => crate::secrets::run(&context(cli)?, s),
         Command::Ca(c) => crate::secrets::run_ca(&context(cli)?, c),
+        Command::Owner(o) => {
+            crate::owner::run(&context_with_home(cli, crate::owner::sudo_home())?, o)
+        }
     }
 }
 
