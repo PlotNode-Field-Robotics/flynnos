@@ -336,8 +336,10 @@ impl<T: Transport> Client<T> {
             }
             match self.once(&req, func, count) {
                 Ok(v) => return Ok(v),
+                // The device understood and refused: asking again will not help.
+                Err(e @ Error::Exception(_)) => return Err(e),
                 // A dead line will not get better in 200 ms, but the next poll
-                // retries anyway; keep this simple and retry everything.
+                // retries anyway; keep this simple and retry everything else.
                 Err(e) => last = e,
             }
         }
@@ -365,6 +367,8 @@ impl<T: Transport> Client<T> {
             }
             match self.write_once(&req) {
                 Ok(()) => return Ok(()),
+                // A refused write (illegal value or address) is not retried.
+                Err(e @ Error::Exception(_)) => return Err(e),
                 Err(e) => last = e,
             }
         }
@@ -593,6 +597,11 @@ mod tests {
         ex.extend_from_slice(&crc.to_le_bytes());
         let mut c = Client::new(Mock::new(vec![ex.clone(), ex.clone(), ex]), writer());
         assert_eq!(c.write_register(335, 600), Err(Error::Exception(3)));
+        assert_eq!(
+            c.into_transport().written.len(),
+            1,
+            "exceptions are not retried"
+        );
     }
 
     #[test]
@@ -715,5 +724,6 @@ mod tests {
         f.extend_from_slice(&crc.to_le_bytes());
         let mut c = Client::new(Mock::new(vec![f.clone(), f.clone(), f]), fast());
         assert_eq!(c.read_holding(200, 1), Err(Error::Exception(2)));
+        assert_eq!(c.into_transport().written.len(), 1);
     }
 }
