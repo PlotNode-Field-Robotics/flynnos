@@ -10,10 +10,10 @@ The ledger: the Sea of Possibilities tickets, assets, links, comments, attachmen
 
 ## Stage 1: ARCADE nightly, then the Mac pulls (now)
 
-1. **03:17 on ARCADE:** a nightly job makes a verified export of the Sea ledger. "Verified" means the export is checked (its checksums and the chain) before it counts. **Suggestion** (not decided): a failed check keeps the previous file and reports. The last **14** verified exports are kept, older ones removed.
-2. **04:17 on the Mac:** the Mac pulls the newest export over SSH (the same keys-only home-network path as everything else, F-029) and **verifies its sha256**. **Suggestion:** compare it with the value ARCADE computed when it made the file, and discard and report a file that does not match.
+1. **03:17 Phoenix time on ARCADE** (systemd `sea-backup.timer`, `Persistent=true`): `/usr/local/sbin/sea-backup` stops `flynnosd` for a few seconds, runs `flynnosd export` (which replays and verifies the whole hash chain before writing), restarts the service, and only if the export succeeded installs it as `sea-YYYY-MM-DD.flynnosx` with a `.sha256` file beside it. A failed export installs nothing, so the previous good files stay. The last **14** exports are kept; the result is logged to the journal as `sea-backup`.
+2. **04:17 on the Mac** (launchd agent): the Mac pulls the whole backup folder from ARCADE over SSH with rsync into `~/FlynnOS/backups/sea` and checks every file against the `.sha256` that ARCADE wrote when it made the file. Any mismatch stops the run and is logged as `BAD <file>`.
 3. Two copies exist after each night: ARCADE's 14 and the Mac's.
-4. **Suggestion:** a missed night should be visible. PORTAL's System panel has a backup placeholder that says "not collected yet" until #212 fills it.
+4. **Missed nights are visible:** PORTAL's System panel shows the date of the newest backup and warns when it is older than 36 hours (#212).
 
 ## Later stages (not built)
 
