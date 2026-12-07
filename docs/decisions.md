@@ -328,3 +328,10 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 2. **Alongside only:** real data in the main view's system panel, the GEM docs viewer (#78) and the single config file (`flynnos.toml`, #84).
 3. **Held for later** (epic + tickets, not built now): Tron load screen, Index landing screen, widgets, themes and text size.
 4. **Tracking:** until the Projects skeleton exists, GitHub Project #3 holds the big picture and Sea holds the detail.
+
+## F-036 (2026-12-06): Config, assets and attachments answers
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 19:03 and 19:06).
+1. **Config (`flynnos.toml`):** Claude applies config changes itself. Only these wait for Flynn's yes: opening remote access, changing a device's credential, moving the data dir or changing store recovery, and the PORTAL terminal host. The split lives in one table (`plan::RULES`).
+2. **Assets:** a maintenance ticket must be `about` an asset (TK-003 becomes a refusal). Agents may `ignore` an imported asset if they give a reason.
+3. **Attachments:** real pdfium (pinned, sha256-verified) is downloaded in CI so the PDF preview path is tested. MCP `resources/read` serves blob bytes for `flynn://blob/sha256:…` ("it should have always been this way").
+4. **Docs check:** the GEM list entries for config, assets, attach/detach and upload are approved.
