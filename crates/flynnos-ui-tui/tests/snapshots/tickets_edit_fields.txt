@@ -27,14 +27,14 @@
  ┃                                   ┃   about         AS-12                                                    ┃                                   ┃
  ┃                                   ┃                                                                          ┃                                   ┃
  ┃                                   ┃ j/k move · enter edit · esc cancel                                       ┃                                   ┃
- ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛aiting on the cable.               ┃
+ ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃                                                          │ claude 14:02 Downloaded 1.4 and checked the hash. Waiting on the cable.               ┃
  ┃                                                          │ flynn 14:30 Cable's in the truck, grab it tomorrow.                                   ┃
  ┃                                                          │                                                                                       ┃
  ┃                                                          │ status     doing ▾                                                                    ┃
  ┃                                                          │ kind       maintenance ▾                                                              ┃
- ┃                                                          │ priority   high ▾                                                                     ┃
- ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats │ category   home › solar ▾                                                             ┃
- ┃ $ purchase ✦ idea · j/k move · enter open                │ tags       firmware · solar                                                           ┃
+ ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats │ priority   high ▾                                                                     ┃
+ ┃ $ purchase ✦ idea · j/k move · enter open                │ category   home › solar ▾                                                             ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
  NORMAL  main › tickets › tickets.fields   enter ok   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump       ? keys    14pt

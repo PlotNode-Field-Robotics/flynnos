@@ -30,12 +30,12 @@
  ┃                                                                 │ ATTACHMENTS · o open                                                                                                   ┃
  ┃                                                                 │ PDF manual-v1.4.pdf                                                                                                    ┃
  ┃                                                                 │ IMG settings-before.jpg                                                                                                ┃
+ ┃                                                                 │ FILE firmware-notes.md                                                                                                 ┃
  ┃                                                                 │                                                                                                                        ┃
  ┃                                                                 │ COMMENTS · 3                                                                                                           ┃
  ┃                                                                 │ claude 14:02 Downloaded 1.4 and checked the hash. Waiting on the cable.                                                ┃
  ┃                                                                 │ flynn 14:30 Cable's in the truck, grab it tomorrow.                                                                    ┃
  ┃                                                                 │ claude 14:02 Batch 0x3f2 touched 3 tickets.                                                                            ┃
- ┃                                                                 │                                                                                                                        ┃
  ┃                                                                 │                                                                                                                        ┃
  ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats $      │                                                                                                                        ┃
  ┃ purchase ✦ idea · j/k move · enter open                         │                                                                                                                        ┃

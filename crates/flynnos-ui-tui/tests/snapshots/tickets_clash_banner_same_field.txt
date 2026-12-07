@@ -28,13 +28,13 @@
  ┃                                                          │ ATTACHMENTS · o open                                                                  ┃
  ┃                                                          │ PDF manual-v1.4.pdf                                                                   ┃
  ┃                                                          │ IMG settings-before.jpg                                                               ┃
+ ┃                                                          │ FILE firmware-notes.md                                                                ┃
  ┃                                                          │                                                                                       ┃
  ┃                                                          │ COMMENTS · 2                                                                          ┃
  ┃                                                          │ claude 14:02 Downloaded 1.4 and checked the hash. Waiting on the cable.               ┃
  ┃                                                          │ flynn 14:30 Cable's in the truck, grab it tomorrow.                                   ┃
- ┃                                                          │                                                                                       ┃
- ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats │ status     doing ▾                                                                    ┃
- ┃ $ purchase ✦ idea · j/k move · enter open                │ kind       maintenance ▾                                                              ┃
+ ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats │                                                                                       ┃
+ ┃ $ purchase ✦ idea · j/k move · enter open                │ status     doing ▾                                                                    ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
  NORMAL  main › tickets › tickets.edit   enter save   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump       ? keys    14pt

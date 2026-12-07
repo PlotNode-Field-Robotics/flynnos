@@ -41,3 +41,16 @@
 34-bulk-edit: e
 35-bulk-closed: esc ctrl-x
 36-main-again: esc
+# The shared viewer (F-024 phase 1), last so it never renumbers the steps
+# above. FT-1 has a PDF, a Markdown note and a picture. On the macOS runner
+# the jailed worker does not run (Linux only for now), so the PDF and the
+# picture show the honest fallback; the note is read, searched, edited with
+# its live preview and saved as a new version through upload + revise.
+37-viewer-open: t # "1" enter o wait=800
+38-viewer-pdf-text: t
+39-viewer-note: L
+40-viewer-search: / "breaker" enter
+41-viewer-edit: e j j o "- checked: the breaker is a 30 A double pole"
+42-viewer-saved: esc ctrl-s wait=900
+43-viewer-picture: L
+44-viewer-closed: esc

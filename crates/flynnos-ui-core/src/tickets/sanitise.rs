@@ -136,6 +136,7 @@ fn ticket(t: &mut Ticket) {
         a.blob = clean_line(&a.blob);
         a.filename = clean_line(&a.filename);
         a.mime = clean_line(&a.mime);
+        a.lk = clean_line(&a.lk);
     }
     for c in &mut t.comments {
         c.by = clean_line(&c.by);
@@ -202,6 +203,51 @@ pub struct Sanitised {
 impl Sanitised {
     pub fn new(inner: Box<dyn TicketsBackend>) -> Self {
         Sanitised { inner }
+    }
+}
+
+/// The viewer's text comes cleaned from GRID; it is cleaned again here like
+/// every other text the view shows (newlines and tabs kept).
+impl crate::viewer::ViewSource for Sanitised {
+    fn view_open(&mut self, blob: &str) -> std::result::Result<crate::viewer::ViewDoc, String> {
+        let mut d = self.inner.view_open(blob).map_err(|e| clean_line(&e))?;
+        if let Some(t) = &d.text {
+            let c = clean_text(t);
+            // an edit must save exactly what was read: text this view would
+            // change to show (tabs, CRLF) is shown but not editable
+            d.editable &= c == *t;
+            d.text = Some(c);
+        }
+        d.media = clean_line(&d.media);
+        d.note = d.note.as_deref().map(clean_line);
+        Ok(d)
+    }
+    fn view_page(
+        &mut self,
+        blob: &str,
+        page: u32,
+        width: u32,
+    ) -> std::result::Result<crate::viewer::Picture, String> {
+        self.inner
+            .view_page(blob, page, width)
+            .map_err(|e| clean_line(&e))
+    }
+    fn view_texts(&mut self, blob: &str) -> std::result::Result<Vec<String>, String> {
+        let t = self.inner.view_texts(blob).map_err(|e| clean_line(&e))?;
+        Ok(t.iter().map(|x| clean_text(x)).collect())
+    }
+    fn view_save(
+        &mut self,
+        lk: &str,
+        from: &str,
+        filename: &str,
+        text: &str,
+        key: &str,
+    ) -> std::result::Result<(String, String), String> {
+        self.inner
+            .view_save(lk, from, filename, text, key)
+            .map(|(b, l)| (clean_line(&b), clean_line(&l)))
+            .map_err(|e| clean_line(&e))
     }
 }
 

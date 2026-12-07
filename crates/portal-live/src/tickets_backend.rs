@@ -23,13 +23,14 @@
 use crate::client::{LinkError, McpClient};
 use crate::config::CommandSpec;
 use flynnos_ui_core::tickets::data::{
-    self, Change, CheckItem, Comment, FieldChange, FieldType, Group, Holder, Lane, LinkVm, Row,
-    Ticket, Value as Val,
+    self, Attachment, Change, CheckItem, Comment, FieldChange, FieldType, Group, Holder, Lane,
+    LinkVm, Row, Ticket, Value as Val,
 };
 use flynnos_ui_core::tickets::{
     BackendError, ClaimRef, Cmp, Effects, Op, Overlap, Page, PickItem, PickKind, Plan, Query,
     Receipt, Replanned, SavedView, StateFilter, TicketsBackend,
 };
+use flynnos_ui_core::viewer::{Picture, ViewDoc, ViewFormat, ViewSource};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,7 +75,7 @@ const _: () = assert!(ROW_FIELDS.len() <= MAX_FIELDS);
 
 /// Tools that change the ledger: when one of these gets no answer, the
 /// write may or may not have happened.
-const WRITES: &[&str] = &["apply", "comment", "release"];
+const WRITES: &[&str] = &["apply", "comment", "release", "upload"];
 
 fn outcome_unknown(why: &str) -> BackendError {
     BackendError::new("outcome_unknown", format!("outcome unknown: {why}"))
@@ -970,7 +971,18 @@ fn ticket_of(item: &Value, hist: &Value) -> Ticket {
         epic: None,
         project: None,
         links,
-        attachments: Vec::new(),
+        attachments: item["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| Attachment {
+                blob: a["blob"].as_str().unwrap_or("").to_string(),
+                filename: a["filename"].as_str().unwrap_or("").to_string(),
+                mime: a["mime"].as_str().unwrap_or("").to_string(),
+                lk: a["lk"].as_str().unwrap_or("").to_string(),
+            })
+            .filter(|a| a.blob.starts_with("blob:sha256:"))
+            .collect(),
         comments,
         created: hhmm(item["created"]["t_local"].as_str()),
         created_by: display_agent(item["created"]["agent"].as_str().unwrap_or("")),
@@ -1000,6 +1012,221 @@ fn builtin(id: &str, name: &str, terms: &[(&str, &str)]) -> SavedView {
         builtin: true,
         shared: false,
         v: 0,
+    }
+}
+
+/// The largest picture PORTAL decodes (pixels): far over what a window asks.
+const MAX_PICTURE_PX: u64 = 2048 * 4096;
+
+/// A PNG from GRID as RGB, under size caps.
+fn decode_png(png: &[u8]) -> Result<Picture, String> {
+    let mut r = image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+    let mut lim = image::Limits::default();
+    lim.max_image_width = Some(2048);
+    lim.max_image_height = Some(4096);
+    lim.max_alloc = Some(MAX_PICTURE_PX * 4 + 1024 * 1024);
+    r.limits(lim);
+    let img = r
+        .decode()
+        .map_err(|e| format!("the page picture does not decode: {e}"))?
+        .to_rgb8();
+    Ok(Picture {
+        width: img.width(),
+        height: img.height(),
+        rgb: img.into_raw(),
+    })
+}
+
+/// Standard base64 (padding optional, whitespace ignored).
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes().filter(|c| !c.is_ascii_whitespace()) {
+        if c == b'=' {
+            break;
+        }
+        acc = (acc << 6) | val(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Standard base64 with padding.
+pub fn b64_encode(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            s.push(if i <= c.len() {
+                A[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    s
+}
+
+fn hex_of(blob: &str) -> Result<&str, String> {
+    blob.strip_prefix("blob:sha256:")
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("{blob} is not a stored file"))
+}
+
+fn msg(e: BackendError) -> String {
+    match e.fix {
+        Some(f) => format!("{} ({f})", e.message),
+        None => e.message,
+    }
+}
+
+/// The shared viewer over MCP: `get @view/...`, `resources/read
+/// flynn://view/...`, and a save as `upload` + plan/apply `revise`.
+impl ViewSource for McpTickets {
+    fn view_open(&mut self, blob: &str) -> Result<ViewDoc, String> {
+        let hex = hex_of(blob)?;
+        let body = self
+            .call(
+                "get",
+                json!({"ids": [format!("@view/sha256:{hex}")], "max_bytes": 200_000}),
+            )
+            .map_err(msg)?;
+        let f = &body["items"][0]["fields"];
+        if !f.is_object() {
+            return Err("GRID does not know this file".into());
+        }
+        let format = ViewFormat::parse(f["format"].as_str().unwrap_or(""));
+        let mut note = f["renders_note"].as_str().map(str::to_owned);
+        let v = &f["view"];
+        if v["kind"] == "failed" || v["kind"] == "error" || v["kind"] == "deferred" {
+            note.get_or_insert_with(|| v["reason"].as_str().unwrap_or("not shown").to_owned());
+        }
+        Ok(ViewDoc {
+            format,
+            media: f["media"].as_str().unwrap_or("").to_owned(),
+            size: f["size"].as_u64().unwrap_or(0),
+            pages: f["pages"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(1),
+            text: f["text"].as_str().map(str::to_owned),
+            editable: f["editable"] == true && f["text_truncated"].is_null(),
+            note,
+        })
+    }
+
+    fn view_page(&mut self, blob: &str, page: u32, width: u32) -> Result<Picture, String> {
+        let hex = hex_of(blob)?;
+        let uri = format!("flynn://view/sha256:{hex}/page/{page}?width={width}");
+        let mut last = String::new();
+        for attempt in 0..2 {
+            let r = self.link().map_err(msg)?.read_resource(&uri, CALL);
+            match r {
+                Ok(v) => {
+                    let b = v["contents"][0]["blob"]
+                        .as_str()
+                        .ok_or("GRID sent no picture")?;
+                    let png = b64_decode(b).ok_or("the picture is not base64")?;
+                    return decode_png(&png);
+                }
+                Err(LinkError::Closed(_) | LinkError::Timeout) if attempt == 0 => {
+                    self.client = None;
+                }
+                Err(e) => {
+                    last = e.to_string();
+                    if matches!(e, LinkError::Closed(_) | LinkError::Timeout) {
+                        self.client = None;
+                    }
+                    break;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    fn view_texts(&mut self, blob: &str) -> Result<Vec<String>, String> {
+        let hex = hex_of(blob)?;
+        let body = self
+            .call(
+                "get",
+                json!({"ids": [format!("@view/sha256:{hex}/text")], "max_bytes": 1_000_000}),
+            )
+            .map_err(msg)?;
+        let f = &body["items"][0]["fields"];
+        if let Some(t) = f["view"]["texts"].as_array() {
+            return Ok(t
+                .iter()
+                .map(|x| x.as_str().unwrap_or("").to_owned())
+                .collect());
+        }
+        if let Some(t) = f["text"].as_str() {
+            return Ok(vec![t.to_owned()]);
+        }
+        Err(f["view"]["reason"].as_str().unwrap_or("no text").to_owned())
+    }
+
+    fn view_save(
+        &mut self,
+        lk: &str,
+        from: &str,
+        filename: &str,
+        text: &str,
+        key: &str,
+    ) -> Result<(String, String), String> {
+        let up = self
+            .call(
+                "upload",
+                json!({"files": [{"base64": b64_encode(text.as_bytes()), "filename": filename}],
+                    "idempotency_key": format!("{key}-up")}),
+            )
+            .map_err(msg)?;
+        let new = up["data"]["blobs"][0]["blob"]
+            .as_str()
+            .ok_or("the upload returned no blob")?
+            .to_owned();
+        let plan = self
+            .call(
+                "plan",
+                json!({"ops": [{"op": "revise", "link": lk, "from": from, "blob": new}]}),
+            )
+            .map_err(msg)?;
+        let r = self
+            .call(
+                "apply",
+                json!({"plan_id": plan["plan_id"], "idempotency_key": key}),
+            )
+            .map_err(msg)?;
+        let _ = r;
+        // the new attachment link, from the viewer's own read
+        let hex = hex_of(&new)?.to_owned();
+        let g = self
+            .call("get", json!({"ids": [format!("@view/sha256:{hex}")]}))
+            .map_err(msg)?;
+        let new_lk = g["items"][0]["fields"]["attached"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|a| a["lk"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        Ok((new, new_lk))
     }
 }
 
@@ -1294,5 +1521,11 @@ impl flynnos_ui_core::Lens for LiveTicketsLens {
     }
     fn tick(&mut self, ms: u64) {
         self.inner.tick(ms);
+    }
+    fn overlay_alive(&self, o: &str) -> bool {
+        self.inner.overlay_alive(o)
+    }
+    fn screen_size(&mut self, cols: u16, rows: u16) {
+        self.inner.screen_size(cols, rows);
     }
 }

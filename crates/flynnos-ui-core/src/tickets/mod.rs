@@ -36,6 +36,33 @@ pub use state::{FILTER_FIELDS, filter_to_text, parse_filter};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+impl<T: TicketsBackend> crate::viewer::ViewSource for Rc<RefCell<T>> {
+    fn view_open(&mut self, blob: &str) -> Result<crate::viewer::ViewDoc, String> {
+        self.borrow_mut().view_open(blob)
+    }
+    fn view_page(
+        &mut self,
+        blob: &str,
+        page: u32,
+        width: u32,
+    ) -> Result<crate::viewer::Picture, String> {
+        self.borrow_mut().view_page(blob, page, width)
+    }
+    fn view_texts(&mut self, blob: &str) -> Result<Vec<String>, String> {
+        self.borrow_mut().view_texts(blob)
+    }
+    fn view_save(
+        &mut self,
+        lk: &str,
+        from: &str,
+        filename: &str,
+        text: &str,
+        key: &str,
+    ) -> Result<(String, String), String> {
+        self.borrow_mut().view_save(lk, from, filename, text, key)
+    }
+}
+
 /// Lets a test (or a shell) keep a handle on the service the lens uses.
 impl<T: TicketsBackend> TicketsBackend for Rc<RefCell<T>> {
     fn is_owner(&self) -> bool {

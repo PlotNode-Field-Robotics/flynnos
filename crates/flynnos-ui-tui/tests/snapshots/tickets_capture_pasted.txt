@@ -25,6 +25,7 @@
  ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
  ┃                                                          │ PDF manual-v1.4.pdf                                                                   ┃
  ┃                                                          │ IMG settings-before.jpg                                                               ┃
+ ┃                                                          │ FILE firmware-notes.md                                                                ┃
  ┃                                                          │                                                                                       ┃
  ┃                                                          │ COMMENTS · 2                                                                          ┃
  ┃                                                          │ claude 14:02 Downloaded 1.4 and checked the hash. Waiting on the cable.               ┃
@@ -32,9 +33,8 @@
  ┃                                                          │                                                                                       ┃
  ┃                                                          │ status     doing ▾                                                                    ┃
  ┃                                                          │ kind       maintenance ▾                                                              ┃
- ┃                                                          │ priority   high ▾                                                                     ┃
- ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats │ category   home › solar ▾                                                             ┃
- ┃ $ purchase ✦ idea · j/k move · enter open                │ tags       firmware · solar                                                           ┃
+ ┃ ▲ late ◆ doing ? needs Flynn ■ blocked/waiting ↻ repeats │ priority   high ▾                                                                     ┃
+ ┃ $ purchase ✦ idea · j/k move · enter open                │ category   home › solar ▾                                                             ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
  NORMAL  main › tickets › tickets.capture   enter send   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump    ? keys    14pt

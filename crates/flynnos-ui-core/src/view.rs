@@ -57,6 +57,46 @@ pub enum Body {
     Tickets(Box<TicketsVm>),
     /// A lens dialog: editors, previews, the question panel.
     Modal(Box<ModalVm>),
+    /// The shared viewer/editor (F-024): a floating window like ⌘T's,
+    /// drawn over the middle of the screen whatever opened it.
+    Viewer(Box<ViewerVm>),
+}
+
+/// A picture as half-block cells: each cell is two pixels stacked (the top
+/// one is the `▀` glyph's colour, the bottom one the cell's background).
+/// This is the fallback every shell can draw; it is already cut to the
+/// visible part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellPicture {
+    pub cols: u16,
+    pub rows: u16,
+    /// `cols * rows` cells, row by row: (top RGB, bottom RGB).
+    pub cells: Vec<([u8; 3], [u8; 3])>,
+}
+
+/// What the viewer window draws. The lens has laid everything out for the
+/// grid [`terminal_grid`] gives: one top row, the content rows, one bottom
+/// row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewerVm {
+    /// `VIEWER · manual-v1.4.pdf`.
+    pub title: String,
+    /// The top row's left: the search line, or what the file is.
+    pub top: Line,
+    /// The top row's right: `page 2/14 · 100%`.
+    pub right: String,
+    /// The visible text rows (text, Markdown, a PDF's text, the editor).
+    pub lines: Vec<Line>,
+    /// The right half, when the editor shows its live preview beside it.
+    pub side: Option<Vec<Line>>,
+    /// The page as a picture, instead of `lines`.
+    pub picture: Option<CellPicture>,
+    /// The editor's cursor, in content cells (column, row).
+    pub cursor: Option<(u16, u16)>,
+    /// The last result or error (bottom row; the footer when none).
+    pub status: Option<Span>,
+    /// The keys, as hints.
+    pub footer: String,
 }
 
 /// One panel of the main view.

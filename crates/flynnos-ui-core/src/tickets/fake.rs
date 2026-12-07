@@ -74,6 +74,10 @@ pub struct FakeBackend {
     pub calls: Vec<String>,
     /// The ops of every applied plan, in order.
     pub applied: Vec<Vec<Op>>,
+    /// The viewer's text files: blob -> text (made-up attachments).
+    pub view_texts: BTreeMap<String, String>,
+    /// Saves the viewer made: (link, from, new blob).
+    pub view_saves: Vec<(String, String, String)>,
 }
 
 struct Seed<'a> {
@@ -142,6 +146,8 @@ impl FakeBackend {
             owner: false,
             calls: Vec::new(),
             applied: Vec::new(),
+            view_texts: BTreeMap::new(),
+            view_saves: Vec::new(),
         }
     }
 
@@ -340,13 +346,22 @@ impl FakeBackend {
                 blob: "b:1".into(),
                 filename: "manual-v1.4.pdf".into(),
                 mime: "application/pdf".into(),
+                lk: "LK-901".into(),
             },
             super::data::Attachment {
                 blob: "b:2".into(),
                 filename: "settings-before.jpg".into(),
                 mime: "image/jpeg".into(),
+                lk: "LK-902".into(),
+            },
+            super::data::Attachment {
+                blob: "b:3".into(),
+                filename: "firmware-notes.md".into(),
+                mime: "text/plain".into(),
+                lk: "LK-903".into(),
             },
         ];
+        b.view_texts.insert("b:3".into(), FAKE_NOTES.into());
         b.tickets.get_mut("FT-88").unwrap().comments = vec![
             Comment {
                 no: 1,
@@ -1632,6 +1647,138 @@ pub fn field_text(t: &Ticket, field: &str) -> String {
         "holder" => r.holder.clone().unwrap_or_default(),
         "blocked" => (!r.blocked_by.is_empty()).to_string(),
         other => t.show_field(other),
+    }
+}
+
+/// The made-up Markdown attachment of FT-88.
+const FAKE_NOTES: &str = "# Firmware notes\n\nThe controller runs **v1.4** since the update.\n\n- float voltage: 27.0 V\n- absorb: 28.8 V for 2 h\n- equalise: off\n\n## Before updating\n\nSave the settings screen as a photo first.\n";
+
+/// The made-up PDF's text, page by page.
+const FAKE_PDF: [&str; 3] = [
+    "Charge controller manual v1.4\n\n1 Safety\nDisconnect the panels before servicing.",
+    "2 Settings\nFloat voltage, absorb voltage and time, equalise.\nThe firmware keeps settings across an update.",
+    "3 Firmware update\nHold SET while powering on. The update takes two minutes.",
+];
+
+/// A made-up page: a white sheet with grey text bars, a coloured header
+/// band whose hue changes per page, and a photo-like gradient for images.
+fn fake_picture(photo: bool, page: u32, width: u32) -> crate::viewer::Picture {
+    let w = width.clamp(8, 2048);
+    let h = if photo { w * 3 / 4 } else { w * 22 / 17 };
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let px: [u8; 3] = if photo {
+                let r = (x * 255 / w) as u8;
+                let g = (y * 255 / h) as u8;
+                [r / 2 + 60, g / 2 + 70, 140]
+            } else {
+                let fy = y * 100 / h;
+                let fx = x * 100 / w;
+                if fy < 9 {
+                    [[40, 110, 160], [150, 90, 40], [60, 140, 80]][(page as usize + 2) % 3]
+                } else if (12..90).contains(&fy) && (8..92).contains(&fx) && fy % 4 == 0 {
+                    // a text line, ragged at the right
+                    if fx < 92 - (fy * 7) % 30 {
+                        [120, 120, 120]
+                    } else {
+                        [250, 250, 248]
+                    }
+                } else {
+                    [250, 250, 248]
+                }
+            };
+            rgb.extend_from_slice(&px);
+        }
+    }
+    crate::viewer::Picture {
+        width: w,
+        height: h,
+        rgb,
+    }
+}
+
+impl crate::viewer::ViewSource for FakeBackend {
+    fn view_open(&mut self, blob: &str) -> std::result::Result<crate::viewer::ViewDoc, String> {
+        use crate::viewer::{ViewDoc, ViewFormat};
+        self.calls.push(format!("view_open {blob}"));
+        let doc = |format, media: &str, pages, text: Option<String>| ViewDoc {
+            format,
+            media: media.into(),
+            size: 48_213,
+            pages,
+            editable: format == ViewFormat::Markdown,
+            text,
+            note: None,
+        };
+        match blob {
+            "b:1" => Ok(doc(
+                ViewFormat::Pdf,
+                "application/pdf",
+                3,
+                Some(FAKE_PDF[0].into()),
+            )),
+            "b:2" => Ok(doc(ViewFormat::Image, "image/jpeg", 1, None)),
+            b => match self.view_texts.get(b) {
+                Some(t) => Ok(doc(ViewFormat::Markdown, "text/plain", 1, Some(t.clone()))),
+                None => Err(format!("{b} is not a stored file")),
+            },
+        }
+    }
+
+    fn view_page(
+        &mut self,
+        blob: &str,
+        page: u32,
+        width: u32,
+    ) -> std::result::Result<crate::viewer::Picture, String> {
+        self.calls.push(format!("view_page {blob} {page} {width}"));
+        match (blob, page) {
+            ("b:1", 1..=3) => Ok(fake_picture(false, page, width)),
+            ("b:2", 1) => Ok(fake_picture(true, 1, width)),
+            _ => Err(format!("no page {page}")),
+        }
+    }
+
+    fn view_texts(&mut self, blob: &str) -> std::result::Result<Vec<String>, String> {
+        match blob {
+            "b:1" => Ok(FAKE_PDF.iter().map(|t| (*t).to_owned()).collect()),
+            b => self
+                .view_texts
+                .get(b)
+                .map(|t| vec![t.clone()])
+                .ok_or_else(|| "no text".into()),
+        }
+    }
+
+    fn view_save(
+        &mut self,
+        lk: &str,
+        from: &str,
+        _filename: &str,
+        text: &str,
+        key: &str,
+    ) -> std::result::Result<(String, String), String> {
+        self.calls.push(format!("view_save {lk} {key}"));
+        let holder = self
+            .tickets
+            .values_mut()
+            .flat_map(|t| t.attachments.iter_mut())
+            .find(|a| a.lk == lk)
+            .ok_or_else(|| format!("{lk} is not an attachment"))?;
+        if holder.blob != from {
+            return Err(format!(
+                "conflict: {lk} now holds another version; read it again"
+            ));
+        }
+        let new = format!("b:{}", 100 + self.view_saves.len());
+        holder.blob = new.clone();
+        let new_lk = format!("LK-{}", 950 + self.view_saves.len());
+        holder.lk = new_lk.clone();
+        self.view_texts.insert(new.clone(), text.to_owned());
+        self.view_saves
+            .push((lk.to_owned(), from.to_owned(), new.clone()));
+        Ok((new, new_lk))
     }
 }
 
