@@ -405,3 +405,35 @@ fn p_in_the_article_pins_and_does_not_open_the_roadmap() {
     );
     assert!(!m.overlays().is_empty(), "the roadmap opened");
 }
+
+#[test]
+fn the_editor_and_history_cover_the_landing_and_p_leaves_the_codex() {
+    use flynnos_ui_core::roadmap::{FakeRoadmap, RoadmapLens};
+    let mut m = Model::new();
+    m.update(Event::Resize {
+        cols: 140,
+        rows: 40,
+    });
+    m.update(Event::Key(KeyPress::parse("esc").unwrap()));
+    m.install(Box::new(RoadmapLens::new(Box::new(FakeRoadmap::sample()))))
+        .unwrap();
+    m.install(Box::new(CodexLens::new(Box::new(FakeCodex::sample()))))
+        .unwrap();
+    keys(&mut m, "p");
+    keys(&mut m, "n");
+    // the editor covers the same area the landing did, not the main view
+    let Some(OverlayVm::Lens { anchor, .. }) = m.view().overlay else {
+        panic!()
+    };
+    assert_eq!(anchor, m.body_area());
+    keys(&mut m, "esc");
+    // P in the landing closes the Codex instead of stacking the roadmap on it
+    keys(&mut m, "P");
+    assert!(m.overlays().is_empty(), "{:?}", m.overlays());
+    keys(&mut m, "P");
+    assert!(
+        m.overlays().iter().all(|o| !o.starts_with("codex")),
+        "{:?}",
+        m.overlays()
+    );
+}

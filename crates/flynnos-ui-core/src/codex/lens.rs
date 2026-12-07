@@ -962,6 +962,14 @@ impl Lens for CodexLens {
             ov("codex.new", "New article", OV_LANDING).key("n"),
             ov("codex.reload", "Read the Codex again", OV_LANDING).key("r"),
             ov("codex.close", "Close the Codex", OV_LANDING).key("q"),
+            // the roadmap's global P would open it under the landing and
+            // leave the landing waiting beneath: leave the Codex first
+            ov(
+                "codex.leave",
+                "Close the Codex to open the roadmap (then P again)",
+                OV_LANDING,
+            )
+            .key("P"),
             // the article
             ov("codex.article.down", "Scroll down", OV_ARTICLE)
                 .key("j")
@@ -1078,7 +1086,7 @@ impl Lens for CodexLens {
     }
 
     fn overlay_fullscreen(&self, overlay: &str) -> bool {
-        matches!(overlay, OV_LANDING | OV_ARTICLE)
+        matches!(overlay, OV_LANDING | OV_ARTICLE | OV_EDITOR | OV_HISTORY)
     }
 
     fn screen_size(&mut self, cols: u16, rows: u16) {
@@ -1351,6 +1359,12 @@ impl Lens for CodexLens {
                 if self.hits.is_some() {
                     self.run_search();
                 }
+            }
+            "codex.leave" => {
+                return LensOutcome::Sequence(vec![
+                    LensOutcome::CloseOverlay,
+                    LensOutcome::Message("Codex closed · P opens the roadmap".into()),
+                ]);
             }
             "codex.close" | "codex.article.close" | "codex.history.close" => {
                 return LensOutcome::CloseOverlay;
