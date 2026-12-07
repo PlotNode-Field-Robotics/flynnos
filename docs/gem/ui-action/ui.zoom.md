@@ -7,4 +7,8 @@ spec_hash: 171478ea098d182e
 
 # ui.zoom
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Zooms the focused pane to the whole screen, and back.
+
+Example: Press `z` in Logs: Logs fills the screen; press `z` or esc to return.
+
+Why: Read one pane at length without closing the others.

@@ -7,4 +7,8 @@ spec_hash: 698df36334b02090
 
 # claude.live
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+The Claude · Live screen: what the connected Claude session is doing, turn by turn, with its claims and tool calls.
+
+Example: Press `m` to see it full screen.
+
+Why: Watching the agent work is how you trust it.

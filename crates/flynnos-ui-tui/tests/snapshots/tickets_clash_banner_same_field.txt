@@ -12,15 +12,15 @@
  ┃  ◆ FT-70   Solar upgrade               active     —      │                                                                                       ┃
  ┃  · FT-55   Truck registration          todo       dec 14 │ Update the charge controller to firmware 1.4 for the new lithium profile.             ┃
  ┃  · FT-62   Water filter swap           todo       thu    │ Back up the current settings first; the update resets absorb voltage.                 ┃
- ┃  · FT-74   Replace Ring cam batter┏━ EDIT · FT-88 · PRIORITY ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
- ┃  · FT-91   Generator run test     ┃   none                                                                   ┃                                   ┃
- ┃  ? FT-97   Approve: freezer import┃   low                                                                    ┃                                   ┃
- ┃  ? FT-99   Which LoRa antenna?    ┃   normal                                                                 ┃                                   ┃
- ┃  $ FT-58   Buy freezer thermometer┃ ▌ high                                                                   ┃                                   ┃
- ┃  · FT-81   Gate opener replacement┃   urgent                                                                 ┃                                   ┃
- ┃  ✦ FT-109  Idea: rain gauge on the┃ claude changed priority while you edit (now v2) · "cable shipping        ┃                                   ┃
- ┃  ■ FT-77   LoRa antenna (ordered) ┃ delayed" · the same field: you choose on save                            ┃                                   ┃
- ┃  ■ FT-90   Battery bank capacity t┃                                                                          ┃                                   ┃
+ ┃  · FT-74   Replace Ring cam battery    todo       tue    │                                                                                       ┃
+ ┃  · FT-91   Generator run test     ┏━ EDIT · FT-88 · PRIORITY ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
+ ┃  ? FT-97   Approve: freezer import┃   none                                                                   ┃                                   ┃
+ ┃  ? FT-99   Which LoRa antenna?    ┃   low                                                                    ┃                                   ┃
+ ┃  $ FT-58   Buy freezer thermometer┃   normal                                                                 ┃                                   ┃
+ ┃  · FT-81   Gate opener replacement┃ ▌ high                                                                   ┃                                   ┃
+ ┃  ✦ FT-109  Idea: rain gauge on the┃   urgent                                                                 ┃                                   ┃
+ ┃  ■ FT-77   LoRa antenna (ordered) ┃ claude changed priority while you edit (now v2) · "cable shipping        ┃                                   ┃
+ ┃  ■ FT-90   Battery bank capacity t┃ delayed" · the same field: you choose on save                            ┃                                   ┃
  ┃                                   ┃ j/k move · enter save · ctrl-d clear · esc cancel                        ┃                                   ┃
  ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
  ┃                                                          │ epic FT-70                                                                            ┃
@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │ status     doing ▾                                                                    ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.edit   enter save   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump       ? keys    14pt
+ NORMAL  main › tickets › tickets.edit   enter save   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live          ? keys    14pt

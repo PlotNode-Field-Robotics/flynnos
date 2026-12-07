@@ -7,4 +7,8 @@ spec_hash: fabda57513855101
 
 # ui.palette.open
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+Opens the command palette: every action that works now, searchable by words.
+
+Example: Press `cmd-k`, type `lanes`, press enter: it switches the tickets view to lanes.
+
+Why: You do not have to remember a key: if you can say what you want, you can find it.

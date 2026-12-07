@@ -7,4 +7,8 @@ spec_hash: 7c0fe2ac1b25ff9d
 
 # system
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+The System lens: fills the System pane with the box's vitals.
+
+Example: Its actions are listed in the palette (`cmd-k`) when its pane is focused.
+
+Why: A lens is one pane's code; GEM lists what each one registers so none can add a key without a page.

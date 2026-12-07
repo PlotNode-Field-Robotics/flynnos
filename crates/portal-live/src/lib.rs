@@ -40,5 +40,5 @@ pub use worker::{Live, UiEvent};
 /// The lenses the main view installs, over an unconnected state: for tools
 /// that list what the lenses register (GEM, `gem-check`). Not for the shells.
 pub fn registry_lenses() -> Vec<Box<dyn flynnos_ui_core::Lens>> {
-    gem::lenses_over(std::sync::Arc::new(Shared::new(Link::Connecting)))
+    gem::lenses_as_installed(std::sync::Arc::new(Shared::new(Link::Connecting)))
 }

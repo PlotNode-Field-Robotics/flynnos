@@ -25,9 +25,9 @@
  ┃                                   ┃   parts         USB-RS485 cable                                          ┃                                   ┃
  ┃                                   ┃   cost          $18.00                                                   ┃                                   ┃
  ┃                                   ┃   about         AS-12                                                    ┃                                   ┃
- ┃                                   ┃                                                                          ┃                                   ┃
  ┃                                   ┃ j/k move · enter edit · esc cancel                                       ┃                                   ┃
  ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃                                                          │ COMMENTS · 2                                                                          ┃
  ┃                                                          │ claude 14:02 Downloaded 1.4 and checked the hash. Waiting on the cable.               ┃
  ┃                                                          │ flynn 14:30 Cable's in the truck, grab it tomorrow.                                   ┃
  ┃                                                          │                                                                                       ┃
@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │ category   home › solar ▾                                                             ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.fields   enter ok   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump       ? keys    14pt
+ NORMAL  main › tickets › tickets.fields   enter ok   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live          ? keys    14pt

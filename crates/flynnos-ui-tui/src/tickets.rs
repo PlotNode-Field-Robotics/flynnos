@@ -150,11 +150,22 @@ fn render_lanes(vm: &TicketsVm, lanes: &LanesVm, a: Rect, theme: &Theme, buf: &m
     );
     let top = a.y + 2;
     let h = a.bottom().saturating_sub(top + 2);
-    let n = lanes.lanes.len() as u16;
+    let total = lanes.lanes.len();
+    if total == 0 {
+        return;
+    }
     let gap = 1u16;
+    // Narrow pane: show only as many lanes as fit at a readable width (14
+    // cells, never fewer than one), the window following the focused lane.
+    let min_w = 14u16;
+    let fit = usize::from((a.width.saturating_add(gap) / (min_w + gap)).max(1));
+    let shown = fit.min(total);
+    let focus = lanes.lanes.iter().position(|l| l.focused).unwrap_or(0);
+    let first = focus.saturating_sub(shown / 2).min(total - shown);
+    let n = shown as u16;
     let w = (a.width.saturating_sub(gap * (n - 1)) / n).max(8);
-    for (i, lane) in lanes.lanes.iter().enumerate() {
-        let x = a.x + i as u16 * (w + gap);
+    for (i, lane) in lanes.lanes.iter().enumerate().skip(first).take(shown) {
+        let x = a.x + (i - first) as u16 * (w + gap);
         if x + w > a.right() {
             break;
         }
@@ -215,7 +226,10 @@ fn render_lanes(vm: &TicketsVm, lanes: &LanesVm, a: Rect, theme: &Theme, buf: &m
         );
         put(
             buf,
-            inner.right() - count.len() as u16,
+            inner
+                .right()
+                .saturating_sub(count.len() as u16)
+                .max(inner.x),
             inner.y,
             inner.right(),
             &[dim(count)],
@@ -263,20 +277,24 @@ fn render_lanes(vm: &TicketsVm, lanes: &LanesVm, a: Rect, theme: &Theme, buf: &m
                 theme,
                 Role::Pane,
             );
-            let nx = inner.right().saturating_sub(note_w).max(inner.x + 9);
+            let nx = inner
+                .right()
+                .saturating_sub(note_w)
+                .max(inner.x + 9)
+                .min(inner.right());
             put(
                 buf,
                 nx,
                 y,
                 inner.right(),
                 &[Span::new(
-                    clip(&c.note.text, usize::from(inner.right() - nx)),
+                    clip(&c.note.text, usize::from(inner.right().saturating_sub(nx))),
                     c.note.role,
                 )],
                 theme,
                 Role::Pane,
             );
-            for (k, l) in wrap(&c.subject, usize::from(inner.width) - 1)
+            for (k, l) in wrap(&c.subject, usize::from(inner.width).saturating_sub(1))
                 .into_iter()
                 .take(2)
                 .enumerate()
@@ -301,7 +319,7 @@ fn render_lanes(vm: &TicketsVm, lanes: &LanesVm, a: Rect, theme: &Theme, buf: &m
                 y + 3,
                 inner.right(),
                 &[Span::new(
-                    clip(&c.foot, usize::from(inner.width) - 1),
+                    clip(&c.foot, usize::from(inner.width).saturating_sub(1)),
                     Role::TextMuted,
                 )],
                 theme,
@@ -712,26 +730,106 @@ fn render_since(sv: &SinceVm, a: Rect, top: u16, theme: &Theme, buf: &mut Buffer
 }
 
 /// Draws a dialog centred in `area`.
+/// Spans cut to `w` columns in all, with `…` where the last one is cut.
+fn clip_spans(spans: &[Span], w: usize) -> Vec<Span> {
+    let total: usize = spans.iter().map(|s| width(&s.text)).sum();
+    if total <= w {
+        return spans.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for s in spans {
+        let sw = width(&s.text);
+        if used + sw <= w.saturating_sub(1) {
+            used += sw;
+            out.push(s.clone());
+        } else {
+            let mut c = s.clone();
+            c.text = clip(&s.text, w.saturating_sub(used));
+            out.push(c);
+            break;
+        }
+    }
+    out
+}
+
+/// A prompt line wrapped to `w` columns (one role for the whole line).
+fn wrap_spans(spans: &[Span], w: usize) -> Vec<Vec<Span>> {
+    let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+    if width(&text) <= w || spans.is_empty() {
+        return vec![spans.to_vec()];
+    }
+    let first = &spans[0];
+    wrap(&text, w.max(1))
+        .into_iter()
+        .map(|l| {
+            vec![Span {
+                text: clip(&l, w),
+                role: first.role,
+                bold: first.bold,
+            }]
+        })
+        .collect()
+}
+
+/// What `render_modal` could not show in full in an area of `width` x
+/// `height`: rows cut with an ellipsis, and whether the frame, prompt, note
+/// and footer alone (without any row) are taller than the area.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModalFit {
+    pub truncated_rows: usize,
+    pub too_short: bool,
+}
+
+/// How `m` fits in an area of `width` x `height` (same sizing as the drawing).
+pub fn modal_fit(m: &ModalVm, cols: u16, height: u16) -> ModalFit {
+    let w = cols.saturating_sub(4).clamp(20, 76).min(cols);
+    let iw = usize::from(w.saturating_sub(4));
+    let prompt: usize = m.prompt.iter().map(|l| wrap_spans(l, iw).len()).sum();
+    let note = m.note.as_ref().map_or(0, |n| wrap(&n.text, iw).len());
+    let foot = wrap(&m.footer, iw).len();
+    let fixed = prompt + usize::from(m.input.is_some()) * 2 + note + foot + 2;
+    ModalFit {
+        truncated_rows: m
+            .lines
+            .iter()
+            .filter(|l| l.iter().map(|s| width(&s.text)).sum::<usize>() > iw.saturating_sub(2))
+            .count(),
+        too_short: fixed > usize::from(height),
+    }
+}
+
+/// A dialog, sized to `area` (a narrow pane gets a narrow dialog): prompt,
+/// note and footer wrap, rows are cut with `…`, and a long list scrolls with
+/// the selection. Nothing is drawn outside `area`.
 pub fn render_modal(m: &ModalVm, area: Rect, theme: &Theme, buf: &mut Buffer) {
-    let w = area.width.saturating_sub(4).clamp(20, 76);
+    let w = area.width.saturating_sub(4).clamp(20, 76).min(area.width);
+    let iw = usize::from(w.saturating_sub(4));
+    let prompt: Vec<Vec<Span>> = m.prompt.iter().flat_map(|l| wrap_spans(l, iw)).collect();
     let note_lines = m
         .note
         .as_ref()
-        .map(|n| wrap(&n.text, usize::from(w).saturating_sub(4)))
+        .map(|n| wrap(&n.text, iw))
         .unwrap_or_default();
-    let fixed = m.prompt.len() + usize::from(m.input.is_some()) * 2 + note_lines.len() + 2;
-    let room = usize::from(area.height).saturating_sub(fixed + 2).max(1);
+    let foot_lines = wrap(&m.footer, iw);
+    let fixed =
+        prompt.len() + usize::from(m.input.is_some()) * 2 + note_lines.len() + foot_lines.len() + 2;
+    let room = usize::from(area.height).saturating_sub(fixed).max(1);
     let shown = m.lines.len().min(room);
-    let h = (fixed + shown + 2) as u16;
+    let h = (fixed + shown) as u16;
     let r = centered(area, w, h);
     fill(buf, r, theme, Role::Pane);
     let inner = popup(r, &m.title, theme, buf);
     let mut y = inner.y;
-    for l in &m.prompt {
+    let bottom = inner.bottom();
+    for l in &prompt {
+        if y >= bottom {
+            break;
+        }
         put(buf, inner.x, y, inner.right(), l, theme, Role::Pane);
         y += 1;
     }
-    if let Some((label, text)) = &m.input {
+    if let Some((label, text)) = m.input.as_ref().filter(|_| y < bottom) {
         let spans = [
             Span::new(format!("{label} › "), Role::Accent),
             Span::new(text.clone(), Role::Text),
@@ -747,9 +845,12 @@ pub fn render_modal(m: &ModalVm, area: Rect, theme: &Theme, buf: &mut Buffer) {
         sel.saturating_sub(shown - 1)
     };
     for (i, l) in m.lines.iter().enumerate().skip(offset).take(shown) {
+        if y >= bottom {
+            break;
+        }
         let is_sel = m.selected == Some(i);
         let mut spans = vec![Span::new(if is_sel { "▌ " } else { "  " }, Role::Accent)];
-        spans.extend(l.iter().cloned());
+        spans.extend(clip_spans(l, iw.saturating_sub(2)));
         if is_sel {
             for s in spans.iter_mut().skip(1) {
                 s.bold = true;
@@ -760,30 +861,37 @@ pub fn render_modal(m: &ModalVm, area: Rect, theme: &Theme, buf: &mut Buffer) {
     }
     if let Some(n) = &m.note {
         for l in &note_lines {
+            if y >= bottom {
+                break;
+            }
             put(
                 buf,
                 inner.x,
                 y,
                 inner.right(),
-                &[Span::new(l.clone(), n.role)],
+                &[Span::new(clip(l, iw), n.role)],
                 theme,
                 Role::Pane,
             );
             y += 1;
         }
     }
-    let foot_y = inner.bottom().saturating_sub(1).max(y);
-    put(
-        buf,
-        inner.x,
-        foot_y,
-        inner.right(),
-        &[Span::new(
-            clip(&m.footer, usize::from(inner.width)),
-            Role::TextMuted,
-        )],
-        theme,
-        Role::Pane,
-    );
-    let _ = text_width;
+    let foot_y = inner
+        .bottom()
+        .saturating_sub(foot_lines.len() as u16)
+        .max(y);
+    for (k, l) in foot_lines.iter().enumerate() {
+        if foot_y + k as u16 >= bottom {
+            break;
+        }
+        put(
+            buf,
+            inner.x,
+            foot_y + k as u16,
+            inner.right(),
+            &[Span::new(clip(l, iw), Role::TextMuted)],
+            theme,
+            Role::Pane,
+        );
+    }
 }

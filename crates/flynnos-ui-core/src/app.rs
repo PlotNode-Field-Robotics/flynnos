@@ -289,7 +289,9 @@ impl Model {
     /// panel (main view only), and the innermost open overlay.
     pub fn scopes(&self) -> Vec<Scope> {
         let mut chain = vec![Scope::Global, Scope::screen(self.screen.id())];
-        if self.screen == Screen::Main {
+        // While a dialog is open the panel's own keys are inert (and not
+        // listed): only the dialog's keys and the global ones act.
+        if self.screen == Screen::Main && self.overlays.is_empty() {
             chain.push(Scope::panel(self.focus.as_str()));
         }
         if let Some(o) = self.overlays.last() {
@@ -466,6 +468,12 @@ impl Model {
                 }
                 _ => vec![Effect::TerminalKey(key)],
             };
+        }
+        // Quit works from the palette and the hint labels too.
+        if matches!(self.mode, Mode::Palette | Mode::Hints)
+            && self.keymap().feed(&[], key) == KeyMatch::Action("ui.quit".into())
+        {
+            return vec![Effect::Quit];
         }
         match self.mode {
             Mode::Palette => self.palette_key(key),
@@ -705,8 +713,21 @@ impl Model {
                 let own = format!("{lens}.");
                 if !o.starts_with(&own) || o.len() == own.len() {
                     self.say(format!("lens {lens} may not open overlay {o:?}"));
-                } else if !self.overlays.contains(&o) {
+                } else if self.overlays.contains(&o) {
+                    self.say("that dialog is already open");
+                } else {
                     self.pending.clear();
+                    // A lens's dialog opens over the lens's own pane (`i`
+                    // from Logs captures over Tickets), not over whatever
+                    // pane happened to have focus.
+                    if let Some(p) = self
+                        .layout
+                        .panels()
+                        .into_iter()
+                        .find(|p| p.as_str() == lens)
+                    {
+                        self.set_focus(p);
+                    }
                     self.overlays.push(o);
                 }
             }
@@ -763,7 +784,8 @@ impl Model {
                 if self.zoomed == Some(PanelId::CLAUDE) {
                     self.zoomed = None;
                 } else {
-                    self.focus = PanelId::CLAUDE;
+                    // Through set_focus: another pane's open dialogs close.
+                    self.set_focus(PanelId::CLAUDE);
                     self.zoomed = Some(PanelId::CLAUDE);
                 }
             }
@@ -772,7 +794,7 @@ impl Model {
                 if self.zoomed == Some(PanelId::TICKETS) {
                     self.zoomed = None;
                 } else {
-                    self.focus = PanelId::TICKETS;
+                    self.set_focus(PanelId::TICKETS);
                     self.zoomed = Some(PanelId::TICKETS);
                 }
             }

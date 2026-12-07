@@ -33,4 +33,4 @@
  ┃ blocked/waiting ↻ repeats $ purchase ✦ idea  │                                                                     ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.viewer   enter open   s sort   v lanes / list   < move card   # jump   ? keys    14pt
+ NORMAL  main › tickets › tickets.viewer   ⌘K command   f hints   ⌘T terminal   m claude live            ? keys    14pt

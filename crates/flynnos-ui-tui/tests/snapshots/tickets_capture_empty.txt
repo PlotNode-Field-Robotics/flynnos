@@ -19,9 +19,9 @@
  ┃  $ FT-58   Buy freezer thermometer┃ 1 idea ready (at most 200 per capture)                                   ┃                                   ┃
  ┃  · FT-81   Gate opener replacement┃ idea › Check the well pump▏                                              ┃                                   ┃
  ┃  ✦ FT-109  Idea: rain gauge on the┃                                                                          ┃                                   ┃
- ┃  ■ FT-77   LoRa antenna (ordered) ┃                                                                          ┃                                   ┃
- ┃  ■ FT-90   Battery bank capacity t┃ enter capture · esc cancel                                               ┃                                   ┃
- ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃  ■ FT-77   LoRa antenna (ordered) ┃ enter capture · esc cancel                                               ┃                                   ┃
+ ┃  ■ FT-90   Battery bank capacity t┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃                                                          │                                                                                       ┃
  ┃                                                          │ ATTACHMENTS · o open                                                                  ┃
  ┃                                                          │ PDF manual-v1.4.pdf                                                                   ┃
  ┃                                                          │ IMG settings-before.jpg                                                               ┃
@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │ category   home › solar ▾                                                             ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.capture   enter send   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump    ? keys    14pt
+ NORMAL  main › tickets › tickets.capture   enter send   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live       ? keys    14pt

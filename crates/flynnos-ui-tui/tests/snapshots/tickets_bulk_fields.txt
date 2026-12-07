@@ -11,17 +11,17 @@
  ┃ ▌▲ FT-103  Kia oil change              todo       -2d    │ kind       maintenance ▾                                                              ┃
  ┃  ◆ FT-70   Solar upgrade               active     —      │ priority   high ▾                                                                     ┃
  ┃  · FT-55   Truck registration          todo       dec 14 │ category   vehicles ▾                                                                 ┃
- ┃  · FT-62   Water filter swap      ┏━ EDIT · 2 SELECTED ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
- ┃  · FT-74   Replace Ring cam batter┃ Which field to set on every selected ticket?                             ┃                                   ┃
- ┃  · FT-91   Generator run test     ┃ ▌ status                                                                 ┃                                   ┃
- ┃  ? FT-97   Approve: freezer import┃   priority                                                               ┃                                   ┃
- ┃  ? FT-99   Which LoRa antenna?    ┃   category                                                               ┃                                   ┃
- ┃  $ FT-58   Buy freezer thermometer┃   tags                                                                   ┃                                   ┃
- ┃  · FT-81   Gate opener replacement┃   start                                                                  ┃                                   ┃
- ┃  ✦ FT-109  Idea: rain gauge on the┃   planned                                                                ┃                                   ┃
- ┃  ■ FT-77   LoRa antenna (ordered) ┃   due                                                                    ┃                                   ┃
- ┃  ■ FT-90   Battery bank capacity t┃   waiting on                                                             ┃                                   ┃
- ┃                                   ┃                                                                          ┃                                   ┃
+ ┃  · FT-62   Water filter swap           todo       thu    │ tags       —                                                                          ┃
+ ┃  · FT-74   Replace Ring cam batter┏━ EDIT · 2 SELECTED ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
+ ┃  · FT-91   Generator run test     ┃ Which field to set on every selected ticket?                             ┃                                   ┃
+ ┃  ? FT-97   Approve: freezer import┃ ▌ status                                                                 ┃                                   ┃
+ ┃  ? FT-99   Which LoRa antenna?    ┃   priority                                                               ┃                                   ┃
+ ┃  $ FT-58   Buy freezer thermometer┃   category                                                               ┃                                   ┃
+ ┃  · FT-81   Gate opener replacement┃   tags                                                                   ┃                                   ┃
+ ┃  ✦ FT-109  Idea: rain gauge on the┃   start                                                                  ┃                                   ┃
+ ┃  ■ FT-77   LoRa antenna (ordered) ┃   planned                                                                ┃                                   ┃
+ ┃  ■ FT-90   Battery bank capacity t┃   due                                                                    ┃                                   ┃
+ ┃                                   ┃   waiting on                                                             ┃                                   ┃
  ┃                                   ┃ j/k move · enter edit · esc cancel                                       ┃                                   ┃
  ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
  ┃                                                          │                                                                                       ┃
@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │                                                                                       ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.fields   enter ok   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump       ? keys    14pt
+ NORMAL  main › tickets › tickets.fields   enter ok   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live          ? keys    14pt

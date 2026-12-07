@@ -227,6 +227,14 @@ impl State {
             return LensOutcome::None;
         };
         let name = input.trim().to_string();
+        if name.is_empty() {
+            // Refused here: the service never sees an empty view name.
+            self.modal = Modal::SaveView {
+                input: input.clone(),
+                error: Some("type a name for the view first".into()),
+            };
+            return LensOutcome::None;
+        }
         let op = Op::SaveView {
             name: name.clone(),
             query: self.query.clone(),

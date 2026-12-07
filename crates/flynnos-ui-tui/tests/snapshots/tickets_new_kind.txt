@@ -23,9 +23,9 @@
  ┃  ■ FT-90   Battery bank capacity t┃   question                                                               ┃                                   ┃
  ┃                                   ┃   decision                                                               ┃                                   ┃
  ┃                                   ┃   epic                                                                   ┃                                   ┃
- ┃                                   ┃                                                                          ┃                                   ┃
  ┃                                   ┃ j/k move · enter choose · esc cancel                                     ┃                                   ┃
  ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
+ ┃                                                          │ FILE firmware-notes.md                                                                ┃
  ┃                                                          │                                                                                       ┃
  ┃                                                          │ COMMENTS · 2                                                                          ┃
  ┃                                                          │ claude 14:02 Downloaded 1.4 and checked the hash. Waiting on the cable.               ┃
@@ -37,4 +37,4 @@
  ┃ $ purchase ✦ idea · j/k move · enter open                │ category   home › solar ▾                                                             ┃
  ⌞━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━⌟
 
- NORMAL  main › tickets › tickets.new   enter ok   / filter   s sort   v lanes / list   < move card   n new   e edit   # jump          ? keys    14pt
+ NORMAL  main › tickets › tickets.new   enter ok   ⌘K command   f hints   ⌘T terminal   l logs   t tickets   m claude live             ? keys    14pt

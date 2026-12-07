@@ -702,21 +702,14 @@ fn op_json(op: &Op) -> Res<Value> {
             set("expected_version", json!(vtok(*version)));
             set("answer", json!(answer));
         }
-        Op::SaveView {
-            name,
-            query,
-            shared,
-            ..
-        } => {
-            set("op", json!("save_view"));
-            set("name", json!(name));
-            set("query", query_json(query)?);
-            set("shared", json!(shared));
-        }
-        Op::DeleteView { id, version, .. } => {
-            set("op", json!("delete_view"));
-            set("id", json!(id));
-            set("expected_version", json!(vtok(*version)));
+        // ARCADE has no saved-view ops yet (spec 8.1 lists them, the service
+        // does not): refuse here, in words, rather than send an op it can only
+        // call an invalid argument.
+        Op::SaveView { .. } | Op::DeleteView { .. } => {
+            return Err(BackendError::new(
+                "unsupported",
+                "saved views are not on this server yet; the built-in views still work",
+            ));
         }
         Op::Undo { receipt } => {
             set("op", json!("undo"));
@@ -1516,14 +1509,14 @@ impl flynnos_ui_core::Lens for LiveTicketsLens {
     fn overlay_body(&self, o: &str) -> Option<flynnos_ui_core::view::Body> {
         self.inner.overlay_body(o)
     }
+    fn overlay_alive(&self, o: &str) -> bool {
+        self.inner.overlay_alive(o)
+    }
     fn overlay_closed(&mut self, o: &str) {
         self.inner.overlay_closed(o);
     }
     fn tick(&mut self, ms: u64) {
         self.inner.tick(ms);
-    }
-    fn overlay_alive(&self, o: &str) -> bool {
-        self.inner.overlay_alive(o)
     }
     fn screen_size(&mut self, cols: u16, rows: u16) {
         self.inner.screen_size(cols, rows);

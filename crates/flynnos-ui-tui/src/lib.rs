@@ -9,7 +9,7 @@
 
 mod tickets;
 mod viewer;
-pub use tickets::{render_modal, render_tickets};
+pub use tickets::{ModalFit, modal_fit, render_modal, render_tickets};
 pub use viewer::render_viewer;
 
 use flynnos_ui_core::view::{Line, OverlayVm, StatusVm, TopBarVm};
@@ -598,6 +598,9 @@ fn key_row(buf: &mut Buffer, inner: Rect, y: u16, left: &[Span], key: &str, them
     );
 }
 
+/// A pane narrower than this cannot hold a dialog: the dialog takes the screen.
+pub const NARROW_DIALOG_PANE: u16 = 32;
+
 fn render_overlay(o: &OverlayVm, theme: &Theme, buf: &mut Buffer) {
     let area = buf.area;
     match o {
@@ -717,6 +720,12 @@ fn render_overlay(o: &OverlayVm, theme: &Theme, buf: &mut Buffer) {
             ..
         } => {
             let a = to_rect(*anchor).intersection(area);
+            // A pane too narrow for a dialog gives way to the whole screen.
+            let a = if a.width < NARROW_DIALOG_PANE || a.height < 8 {
+                area
+            } else {
+                a
+            };
             render_body(body, if a.is_empty() { area } else { a }, theme, buf)
         }
         OverlayVm::Lens {

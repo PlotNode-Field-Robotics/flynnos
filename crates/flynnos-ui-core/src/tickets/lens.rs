@@ -371,7 +371,9 @@ impl Lens for TicketsLens {
         if overlay == OV_VIEWER {
             return self.viewer.is_some();
         }
-        self.s.modal_vm().is_some()
+        // One dialog at a time: an overlay name still on the core's stack
+        // after another dialog replaced its dialog has nothing behind it.
+        self.s.modal_vm().is_some() && self.s.modal.overlay_name() == Some(overlay)
     }
 
     fn overlay_closed(&mut self, overlay: &str) {
@@ -466,6 +468,19 @@ impl Lens for TicketsLens {
             return self.open_viewer();
         }
         let s = &mut self.s;
+        // Cursor and select keys on an empty list say so instead of nothing.
+        if matches!(
+            action.as_str(),
+            "tickets.down"
+                | "tickets.up"
+                | "tickets.top"
+                | "tickets.bottom"
+                | "tickets.mark"
+                | "tickets.mark.all"
+        ) && s.current_id().is_none()
+        {
+            return LensOutcome::Message(s.empty_note().into());
+        }
         match action.as_str() {
             "tickets.down" => s.move_sel(1),
             "tickets.up" => s.move_sel(-1),
@@ -486,13 +501,13 @@ impl Lens for TicketsLens {
             "tickets.kind" => s.cycle_kind(),
             "tickets.filter.clear" => s.clear_filters(),
             "tickets.view" => s.toggle_view(),
-            "tickets.lane.prev" => s.lane_step(-1),
-            "tickets.lane.next" => s.lane_step(1),
+            "tickets.lane.prev" => return s.lane_step(-1),
+            "tickets.lane.next" => return s.lane_step(1),
             "tickets.move.prev" => return s.move_step(-1),
             "tickets.move.next" => return s.move_step(1),
             "tickets.window" => s.cycle_window(),
-            "tickets.choose.next" => s.choose_move(1),
-            "tickets.choose.prev" => s.choose_move(-1),
+            "tickets.choose.next" => return s.choose_move(1),
+            "tickets.choose.prev" => return s.choose_move(-1),
             "tickets.choose.go" => return s.choose_go(),
             "tickets.reason.send" => return s.reason_send(),
             "tickets.capture" => return s.open_capture(),
@@ -554,16 +569,16 @@ impl Lens for TicketsLens {
                 }
             }
             "tickets.fields.go" => return s.fields_go(),
-            "tickets.edit.next" => s.edit_move(1),
-            "tickets.edit.prev" => s.edit_move(-1),
+            "tickets.edit.next" => return s.edit_move(1),
+            "tickets.edit.prev" => return s.edit_move(-1),
             "tickets.edit.save" => return s.edit_save(),
-            "tickets.edit.toggle" => s.edit_toggle(),
-            "tickets.edit.add" => s.edit_add(),
-            "tickets.edit.delete" => s.edit_delete(),
+            "tickets.edit.toggle" => return s.edit_toggle(),
+            "tickets.edit.add" => return s.edit_add(),
+            "tickets.edit.delete" => return s.edit_delete(),
             "tickets.edit.clear" => return s.edit_clear(),
             "tickets.preview.apply" => return s.preview_apply(),
-            "tickets.new.next" => s.new_move(1),
-            "tickets.new.prev" => s.new_move(-1),
+            "tickets.new.next" => return s.new_move(1),
+            "tickets.new.prev" => return s.new_move(-1),
             "tickets.new.go" => return s.new_go(),
             "tickets.pick.next" => s.pick_move(1),
             "tickets.pick.prev" => s.pick_move(-1),

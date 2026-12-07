@@ -2,9 +2,13 @@
 id: tickets
 kind: ui-lens
 summary: UI lens `tickets`
-spec_hash: 5943dc57845d867b
+spec_hash: 9246cceb48a742cc
 ---
 
 # tickets
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+The Tickets lens: the full tickets view (list, lanes, detail, and every dialog) with all of its actions. `o` on a ticket opens its attachments in the shared viewer (F-024): a floating window like ⌘T's where PDFs and pictures are read page by page, text and Markdown are read, searched and edited, and a save is a new version.
+
+Example: Its actions are listed in the palette (`cmd-k`) when its pane is focused.
+
+Why: A lens is one pane's code; GEM lists what each one registers so none can add a key without a page.
