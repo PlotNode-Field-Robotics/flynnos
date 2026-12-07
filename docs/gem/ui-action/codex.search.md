@@ -2,6 +2,7 @@
 id: codex.search
 kind: ui-action
 summary: Search the Codex (words and filters) (action codex.search)
+group: filter
 spec_hash: debf1958571095d3
 ---
 

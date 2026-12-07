@@ -2,6 +2,7 @@
 id: codex.bottom
 kind: ui-action
 summary: Last article (action codex.bottom)
+group: move
 spec_hash: f3daa54a4d6055a9
 ---
 

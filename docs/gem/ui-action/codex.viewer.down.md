@@ -2,6 +2,7 @@
 id: codex.viewer.down
 kind: ui-action
 summary: Scroll the file down (action codex.viewer.down)
+group: move
 spec_hash: 0197d1ce5098bd65
 ---
 

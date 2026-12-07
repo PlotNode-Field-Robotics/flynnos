@@ -2,6 +2,7 @@
 id: codex.article.close
 kind: ui-action
 summary: Close the article (action codex.article.close)
+group: finish
 spec_hash: 5410dc9ec891ade4
 ---
 

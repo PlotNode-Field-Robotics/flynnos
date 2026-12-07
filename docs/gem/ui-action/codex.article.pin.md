@@ -2,6 +2,7 @@
 id: codex.article.pin
 kind: ui-action
 summary: Pin or unpin: agents read pinned articles first (action codex.article.pin)
+group: change
 spec_hash: b794de57daf86d02
 ---
 

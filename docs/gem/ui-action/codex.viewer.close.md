@@ -2,6 +2,7 @@
 id: codex.viewer.close
 kind: ui-action
 summary: Back to the article (action codex.viewer.close)
+group: finish
 spec_hash: 85550f746fd51120
 ---
 

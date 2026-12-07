@@ -2,6 +2,7 @@
 id: codex.tab.prev
 kind: ui-action
 summary: Previous list (action codex.tab.prev)
+group: move
 spec_hash: 9b3936d0418fbdcb
 ---
 

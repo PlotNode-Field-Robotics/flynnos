@@ -2,6 +2,7 @@
 id: codex.article.history
 kind: ui-action
 summary: Versions: diff and roll back (action codex.article.history)
+group: open
 spec_hash: cfdd0e28d751f447
 ---
 

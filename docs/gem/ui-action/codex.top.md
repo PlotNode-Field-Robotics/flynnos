@@ -2,6 +2,7 @@
 id: codex.top
 kind: ui-action
 summary: First article (action codex.top)
+group: move
 spec_hash: 7b8faccee44f0cd5
 ---
 

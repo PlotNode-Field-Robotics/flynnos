@@ -2,6 +2,7 @@
 id: codex.article.back
 kind: ui-action
 summary: Back to the article you came from (action codex.article.back)
+group: open
 spec_hash: b0a5e99bad781f8d
 ---
 

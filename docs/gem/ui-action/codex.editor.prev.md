@@ -2,6 +2,7 @@
 id: codex.editor.prev
 kind: ui-action
 summary: Previous field (action codex.editor.prev)
+group: move
 spec_hash: 6dd4764aaab6e34a
 ---
 

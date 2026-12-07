@@ -2,6 +2,7 @@
 id: codex.up
 kind: ui-action
 summary: Previous article (action codex.up)
+group: move
 spec_hash: 363702a6d6e6c371
 ---
 

@@ -2,6 +2,7 @@
 id: codex.open.article
 kind: ui-action
 summary: Open the article (action codex.open.article)
+group: open
 spec_hash: d26814ad8b5f2260
 ---
 

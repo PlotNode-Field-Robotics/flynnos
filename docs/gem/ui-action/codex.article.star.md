@@ -2,6 +2,7 @@
 id: codex.article.star
 kind: ui-action
 summary: Star or unstar the article (action codex.article.star)
+group: change
 spec_hash: c6069b88059913ab
 ---
 

@@ -2,6 +2,7 @@
 id: codex.down
 kind: ui-action
 summary: Next article (action codex.down)
+group: move
 spec_hash: fadb21e7013e29e8
 ---
 

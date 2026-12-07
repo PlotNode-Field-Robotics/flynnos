@@ -203,6 +203,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("registry", "places", include_str!("../../../docs/gem/registry/places.md")),
     ("registry", "system", include_str!("../../../docs/gem/registry/system.md")),
     ("registry", "tags", include_str!("../../../docs/gem/registry/tags.md")),
+    ("screens", "codex", include_str!("../../../docs/gem/screens/codex.md")),
     ("screens", "gem", include_str!("../../../docs/gem/screens/gem.md")),
     ("screens", "logs", include_str!("../../../docs/gem/screens/logs.md")),
     ("screens", "tickets", include_str!("../../../docs/gem/screens/tickets.md")),

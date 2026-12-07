@@ -2,6 +2,7 @@
 id: codex.article.half.up
 kind: ui-action
 summary: Scroll half a page up (action codex.article.half.up)
+group: move
 spec_hash: 91a621dc2381cb29
 ---
 

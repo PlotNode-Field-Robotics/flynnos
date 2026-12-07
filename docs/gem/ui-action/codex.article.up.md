@@ -2,6 +2,7 @@
 id: codex.article.up
 kind: ui-action
 summary: Scroll up (action codex.article.up)
+group: move
 spec_hash: a0bc2c1ad8c45087
 ---
 

@@ -2,6 +2,7 @@
 id: codex.reload
 kind: ui-action
 summary: Read the Codex again (action codex.reload)
+group: open
 spec_hash: b8d4877cd88ecc43
 ---
 

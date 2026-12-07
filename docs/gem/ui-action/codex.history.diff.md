@@ -2,6 +2,7 @@
 id: codex.history.diff
 kind: ui-action
 summary: Diff the version against now (action codex.history.diff)
+group: open
 spec_hash: 2ff121eb97595469
 ---
 

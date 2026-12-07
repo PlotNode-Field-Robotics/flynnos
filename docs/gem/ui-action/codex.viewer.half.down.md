@@ -2,6 +2,7 @@
 id: codex.viewer.half.down
 kind: ui-action
 summary: Scroll half a page down (action codex.viewer.half.down)
+group: move
 spec_hash: 009169dc7874f7ce
 ---
 

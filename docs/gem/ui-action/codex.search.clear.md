@@ -2,6 +2,7 @@
 id: codex.search.clear
 kind: ui-action
 summary: Clear the search (action codex.search.clear)
+group: filter
 spec_hash: 47164b8cb28ee0ff
 ---
 

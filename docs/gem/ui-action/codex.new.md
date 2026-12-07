@@ -2,6 +2,7 @@
 id: codex.new
 kind: ui-action
 summary: New article (action codex.new)
+group: create
 spec_hash: d52f9b7d555e395a
 ---
 

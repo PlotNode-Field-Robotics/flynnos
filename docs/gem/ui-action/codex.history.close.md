@@ -2,6 +2,7 @@
 id: codex.history.close
 kind: ui-action
 summary: Close the history (action codex.history.close)
+group: finish
 spec_hash: d91218f9398d099d
 ---
 

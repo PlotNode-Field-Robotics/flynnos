@@ -2,6 +2,7 @@
 id: codex.history.up
 kind: ui-action
 summary: Newer version (action codex.history.up)
+group: move
 spec_hash: 973466ba98a1f243
 ---
 

@@ -2,6 +2,7 @@
 id: codex.tab.next
 kind: ui-action
 summary: Next list: index, top 10, last 10, favourites, needs Flynn (action codex.tab.next)
+group: move
 spec_hash: 9356d422d8f1d0b1
 ---
 

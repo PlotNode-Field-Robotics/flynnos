@@ -2,6 +2,7 @@
 id: codex.history.rollback
 kind: ui-action
 summary: Roll back to the version (asks twice) (action codex.history.rollback)
+group: change
 spec_hash: d5bf19ad0acde4e6
 ---
 

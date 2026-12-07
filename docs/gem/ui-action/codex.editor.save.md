@@ -2,6 +2,7 @@
 id: codex.editor.save
 kind: ui-action
 summary: Save the article as a new version (action codex.editor.save)
+group: finish
 spec_hash: aa8a23892d08aa12
 ---
 

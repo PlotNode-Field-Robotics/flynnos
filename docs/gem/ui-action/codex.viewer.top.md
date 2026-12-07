@@ -2,6 +2,7 @@
 id: codex.viewer.top
 kind: ui-action
 summary: Top of the file (action codex.viewer.top)
+group: move
 spec_hash: e11a97454b0da271
 ---
 
