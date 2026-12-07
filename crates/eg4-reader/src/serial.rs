@@ -37,6 +37,8 @@ impl Serial {
                 return Err(io("tcgetattr", std::io::Error::last_os_error()));
             }
             libc::cfmakeraw(&mut tio);
+            // cfmakeraw clears IXON only; no software flow control either way.
+            tio.c_iflag &= !(libc::IXOFF | libc::IXANY);
             if libc::cfsetispeed(&mut tio, libc::B9600) != 0
                 || libc::cfsetospeed(&mut tio, libc::B9600) != 0
             {
