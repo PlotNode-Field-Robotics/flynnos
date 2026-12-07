@@ -537,3 +537,68 @@ fn the_flynnos_seed_plan_applies_in_one_go() {
     assert_eq!(stages[6]["effective"], "in_design");
     assert_eq!(stages[11]["effective"], "deferred");
 }
+
+#[test]
+fn a_step_whose_ticket_was_dropped_leaves_the_progress_math() {
+    let t = boot();
+    roadmap(&t);
+    let o = t.owner();
+    // ST-2 has SP-3 (effort 3, tracks FT-1). Add a done step of effort 1.
+    t.run(
+        &o,
+        json!([{"op":"create","kind":"step","parent":"ST-2","fields":{"text":"Order bolts","done":true}}]),
+    );
+    assert_eq!(t.computed("ST-2")["progress"], json!(0.25));
+    // FT-1 closed as won't-do: SP-3 is dropped, only the done step is left
+    t.run(
+        &o,
+        json!([{"op":"close","id":"FT-1","expected_version":t.v("FT-1"),"resolution":"wont_do"}]),
+    );
+    assert_eq!(t.computed("SP-3")["dropped"], true);
+    assert_eq!(t.computed("SP-3")["finished"], false);
+    let c = t.computed("ST-2");
+    assert_eq!(c["progress"], json!(1.0));
+    assert_eq!(
+        (c["steps_done"].clone(), c["steps_total"].clone()),
+        (json!(1), json!(1))
+    );
+    assert_eq!(c["effort_total"], 1);
+    // the roadmap says so too
+    let r = t.registry("@roadmap");
+    let step = &r["projects"][0]["stages"][1]["steps"][0];
+    assert_eq!(step["dropped"], true);
+}
+
+#[test]
+fn a_stage_of_only_dropped_steps_weighs_like_a_stage_without_steps() {
+    let t = boot();
+    roadmap(&t);
+    let o = t.owner();
+    t.run(
+        &o,
+        json!([{"op":"close","id":"FT-1","expected_version":t.v("FT-1"),"resolution":"obsolete"}]),
+    );
+    // ST-2 (in progress) has only SP-3, now dropped: its own effort (1), not done
+    let c = t.computed("ST-2");
+    assert_eq!(c["steps_total"], 0);
+    assert_eq!(c["effort_total"], 1);
+    assert_eq!(c["progress"], json!(0.0));
+    t.run(
+        &o,
+        json!([{"op":"update","id":"ST-2","expected_version":t.v("ST-2"),"set":{"status":"done"}}]),
+    );
+    assert_eq!(t.computed("ST-2")["progress"], json!(1.0));
+}
+
+#[test]
+fn a_ticket_closed_as_done_still_finishes_its_step() {
+    let t = boot();
+    roadmap(&t);
+    let o = t.owner();
+    t.run(
+        &o,
+        json!([{"op":"close","id":"FT-1","expected_version":t.v("FT-1"),"resolution":"done"}]),
+    );
+    assert_eq!(t.computed("SP-3")["finished"], true);
+    assert_eq!(t.computed("SP-3")["dropped"], false);
+}
