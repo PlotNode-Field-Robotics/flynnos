@@ -1,6 +1,6 @@
 {
   "estimated": true,
-  "hash": "3ca8add9b528f2cbafe42a41f95cd02a0ead8697f3aa10c833e34ed6a6a47468",
+  "hash": "ca7e129efa726e465c5fadfcb3c8060971be5adaf449eedd8d242edffb92faaa",
   "instructions_tokens": 440,
   "method": "estimate: characters / 2.19, rounded up (minimum chars per token seen in the 2026-12-06 count_tokens refresh; conservative); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
   "tools": [
@@ -14,7 +14,7 @@
     },
     {
       "name": "get",
-      "tokens": 545
+      "tokens": 581
     },
     {
       "name": "history",

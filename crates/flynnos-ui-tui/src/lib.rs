@@ -9,7 +9,9 @@
 
 mod doc;
 mod tickets;
+mod viewer;
 pub use tickets::{ModalFit, modal_fit, render_modal, render_tickets};
+pub use viewer::render_viewer;
 
 use flynnos_ui_core::view::{Line, OverlayVm, StatusVm, TopBarVm};
 use flynnos_ui_core::{
@@ -424,6 +426,7 @@ fn render_body(body: &Body, area: Rect, theme: &Theme, buf: &mut Buffer) {
         }
         Body::Tickets(vm) => render_tickets(vm, area, theme, buf),
         Body::Modal(m) => render_modal(m, area, theme, buf),
+        Body::Viewer(vm) => render_viewer(vm, buf.area, theme, buf),
         Body::Doc(d) => doc::render_doc(d, area, theme, buf),
         Body::List { items, selected } => {
             for (i, line) in items.iter().take(usize::from(area.height)).enumerate() {
@@ -708,6 +711,11 @@ fn render_overlay(o: &OverlayVm, theme: &Theme, buf: &mut Buffer) {
                 );
             }
         }
+        // the viewer floats over the whole screen, like ⌘T
+        OverlayVm::Lens {
+            body: Some(Body::Viewer(vm)),
+            ..
+        } => render_viewer(vm, area, theme, buf),
         OverlayVm::Lens {
             body: Some(body),
             anchor,
