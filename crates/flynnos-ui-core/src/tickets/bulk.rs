@@ -11,6 +11,25 @@ use crate::keys::KeyPress;
 use crate::lens::LensOutcome;
 
 pub(super) const OV_JUMP: &str = "tickets.jump";
+pub(super) const OV_ATTACH: &str = "tickets.attach";
+
+/// The longest prefix every string in `v` shares (by characters).
+fn common_prefix(v: &[String]) -> String {
+    let Some(first) = v.first() else {
+        return String::new();
+    };
+    let mut n = first.chars().count();
+    for s in &v[1..] {
+        n = n.min(
+            first
+                .chars()
+                .zip(s.chars())
+                .take_while(|(a, b)| a == b)
+                .count(),
+        );
+    }
+    first.chars().take(n).collect()
+}
 pub(super) const OV_VIEWS: &str = "tickets.views";
 pub(super) const OV_SAVEVIEW: &str = "tickets.saveview";
 
@@ -55,6 +74,105 @@ pub fn parse_ticket_ref(input: &str) -> Option<String> {
 }
 
 impl State {
+    // ---- attach a file -----------------------------------------------------
+
+    /// `a`: the attach dialog for the open (or selected) ticket.
+    pub(super) fn open_attach(&mut self) -> LensOutcome {
+        if self.current_id().is_none() {
+            return msg("select a ticket first");
+        }
+        self.modal = Modal::Attach {
+            input: String::new(),
+            error: None,
+            matches: Vec::new(),
+        };
+        open(OV_ATTACH)
+    }
+
+    /// Typing, and tab: complete the path from this machine's files.
+    pub(super) fn attach_text_key(&mut self, key: KeyPress) -> Option<LensOutcome> {
+        let Modal::Attach {
+            input,
+            error,
+            matches,
+        } = &mut self.modal
+        else {
+            return None;
+        };
+        if key.key == crate::keys::Key::Tab && key.mods.is_empty() {
+            let found = self.backend.complete_path(input);
+            let Modal::Attach {
+                input,
+                error,
+                matches,
+            } = &mut self.modal
+            else {
+                return None;
+            };
+            *error = None;
+            match found.len() {
+                0 => {
+                    *error = Some("no file or folder starts like that".into());
+                    matches.clear();
+                }
+                1 => {
+                    *input = found[0].clone();
+                    matches.clear();
+                }
+                _ => {
+                    let p = common_prefix(&found);
+                    if p.chars().count() > input.chars().count() {
+                        *input = p;
+                    }
+                    *matches = found;
+                }
+            }
+            return Some(LensOutcome::None);
+        }
+        type_into(input, key, false).then(|| {
+            *error = None;
+            matches.clear();
+            LensOutcome::None
+        })
+    }
+
+    /// Enter: read, upload and attach the file in one go.
+    pub(super) fn attach_go(&mut self) -> LensOutcome {
+        let Modal::Attach { input, .. } = &self.modal else {
+            return LensOutcome::None;
+        };
+        let path = input.trim().to_string();
+        let set_err = |s: &mut Self, e: String| {
+            if let Modal::Attach { error, .. } = &mut s.modal {
+                *error = Some(e);
+            }
+            LensOutcome::None
+        };
+        if path.is_empty() || path.ends_with('/') {
+            return set_err(self, "type the path of a file (tab completes)".into());
+        }
+        let Some(id) = self.current_id().map(str::to_owned) else {
+            return set_err(self, "no ticket is selected".into());
+        };
+        let key = self.new_key();
+        match self.backend.attach_file(&id, &path, &key) {
+            Ok(name) => {
+                self.modal = Modal::None;
+                self.reload(Some(&id));
+                let m = format!("attached {name} to {id}");
+                self.last = Last::Done(m.clone());
+                seq(vec![close(), msg(m)])
+            }
+            Err(e) => {
+                let m = match e.fix {
+                    Some(f) => format!("{} ({f})", e.message),
+                    None => e.message,
+                };
+                set_err(self, format!("not attached: {m}"))
+            }
+        }
+    }
+
     // ---- jump --------------------------------------------------------------
 
     pub(super) fn open_jump(&mut self) -> LensOutcome {

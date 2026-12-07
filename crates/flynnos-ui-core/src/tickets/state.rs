@@ -213,6 +213,13 @@ pub(super) enum Modal {
         input: String,
         error: Option<String>,
     },
+    /// `a`: a file on this machine to attach (path, tab completes).
+    Attach {
+        input: String,
+        error: Option<String>,
+        /// The candidates the last tab found, when it found several.
+        matches: Vec<String>,
+    },
     Views {
         sel: usize,
     },
@@ -244,6 +251,7 @@ impl Modal {
             Modal::Reason(_) => OV_REASON,
             Modal::Capture(_) => OV_CAPTURE,
             Modal::Jump { .. } => OV_JUMP,
+            Modal::Attach { .. } => super::bulk::OV_ATTACH,
             Modal::Views { .. } => OV_VIEWS,
             Modal::SaveView { .. } => OV_SAVEVIEW,
             Modal::Question(_) => OV_QUESTION,

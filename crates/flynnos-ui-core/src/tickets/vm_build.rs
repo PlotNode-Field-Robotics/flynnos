@@ -246,9 +246,11 @@ impl State {
                 });
             }
         }
-        if !t.links.is_empty() {
-            let lines = t
-                .links
+        // attachments have their own section; their links are not repeated
+        let links: Vec<&super::data::LinkVm> =
+            t.links.iter().filter(|l| l.ty != "attachment").collect();
+        if !links.is_empty() {
+            let lines = links
                 .iter()
                 .map(|l| {
                     let ty = match (l.ty.as_str(), l.inward) {
@@ -261,7 +263,14 @@ impl State {
                     vec![
                         Span::new(format!("{ty} "), Role::TextDim),
                         Span::new(l.other.clone(), Role::Accent),
-                        Span::new(format!(" {}", l.label), Role::Text),
+                        Span::new(
+                            if l.label.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {}", l.label)
+                            },
+                            Role::Text,
+                        ),
                     ]
                 })
                 .collect();
@@ -724,6 +733,31 @@ impl State {
                     footer: "1 keep mine · 2 keep theirs · e edit again · esc cancel".into(),
                 })
             }
+            Modal::Attach {
+                input,
+                error,
+                matches,
+            } => Some(ModalVm {
+                title: "ATTACH A FILE".into(),
+                prompt: vec![plain(
+                    "A file on this Mac, by its path (~ is your home folder). Tab completes. Up to 1 MiB for now.",
+                )],
+                input: Some(("file".into(), input.clone())),
+                lines: matches
+                    .iter()
+                    .take(8)
+                    .map(|m| vec![Span::new(m.clone(), Role::TextDim)])
+                    .chain((matches.len() > 8).then(|| {
+                        vec![Span::new(
+                            format!("… {} more", matches.len() - 8),
+                            Role::TextMuted,
+                        )]
+                    }))
+                    .collect(),
+                selected: None,
+                note: error.as_ref().map(|e| Span::new(e.clone(), Role::Danger)),
+                footer: "tab complete · enter attach · esc cancel".into(),
+            }),
             Modal::Jump { input, error } => Some(ModalVm {
                 title: "JUMP TO TICKET".into(),
                 prompt: vec![plain("Type a ticket number: 88 or FT-88.")],

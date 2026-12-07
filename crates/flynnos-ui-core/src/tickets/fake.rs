@@ -78,6 +78,8 @@ pub struct FakeBackend {
     pub view_texts: BTreeMap<String, String>,
     /// Saves the viewer made: (link, from, new blob).
     pub view_saves: Vec<(String, String, String)>,
+    /// Files on the made-up Mac for `a` (attach): path -> size in bytes.
+    pub files: BTreeMap<String, u64>,
 }
 
 struct Seed<'a> {
@@ -148,6 +150,15 @@ impl FakeBackend {
             applied: Vec::new(),
             view_texts: BTreeMap::new(),
             view_saves: Vec::new(),
+            files: [
+                ("~/Documents/manuals/inverter-manual.pdf", 812_000),
+                ("~/Documents/manuals/inverter-wiring.png", 96_000),
+                ("~/Documents/notes.md", 2_100),
+                ("~/Movies/shed-walkthrough.mov", 48_000_000),
+            ]
+            .into_iter()
+            .map(|(p, n)| (p.to_string(), n))
+            .collect(),
         }
     }
 
@@ -1793,6 +1804,28 @@ impl crate::viewer::ViewSource for FakeBackend {
     }
 }
 
+impl FakeBackend {
+    /// The made-up Mac's completions of `partial` (one level, like a shell).
+    fn fake_complete(&self, partial: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for p in self.files.keys() {
+            let Some(rest) = p.strip_prefix(partial) else {
+                continue;
+            };
+            // the next path segment after what was typed
+            let cut = rest
+                .find('/')
+                .map_or(p.len(), |i| p.len() - rest.len() + i + 1);
+            let c = p[..cut].to_string();
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out.sort();
+        out
+    }
+}
+
 impl TicketsBackend for FakeBackend {
     fn is_owner(&self) -> bool {
         self.owner
@@ -1930,6 +1963,54 @@ impl TicketsBackend for FakeBackend {
         let mut t = self.get_ref(id).cloned()?;
         self.decorate(&mut t);
         Ok(t)
+    }
+
+    fn complete_path(&mut self, partial: &str) -> Vec<String> {
+        self.calls.push(format!("complete {partial}"));
+        self.fake_complete(partial)
+    }
+
+    fn attach_file(&mut self, id: &str, path: &str, key: &str) -> Result<String> {
+        self.calls.push(format!("attach_file {id} {path} {key}"));
+        let size = *self
+            .files
+            .get(path)
+            .ok_or_else(|| BackendError::new("not_found", format!("{path}: no such file")))?;
+        if size > 1024 * 1024 {
+            return Err(BackendError::new(
+                "too_large",
+                format!(
+                    "{path} is {:.1} MiB; PORTAL sends files up to 1 MiB for now",
+                    size as f64 / 1048576.0
+                ),
+            ));
+        }
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        let n = self.view_saves.len()
+            + 200
+            + self
+                .tickets
+                .values()
+                .map(|t| t.attachments.len())
+                .sum::<usize>();
+        let t = self
+            .tickets
+            .get_mut(id)
+            .ok_or_else(|| BackendError::new("not_found", format!("{id} does not exist")))?;
+        t.attachments.push(super::data::Attachment {
+            blob: format!("b:{n}"),
+            filename: name.clone(),
+            mime: if name.ends_with(".pdf") {
+                "application/pdf"
+            } else if name.ends_with(".png") {
+                "image/png"
+            } else {
+                "text/plain"
+            }
+            .into(),
+            lk: format!("LK-{n}"),
+        });
+        Ok(name)
     }
 
     fn categories(&mut self) -> Result<Vec<String>> {

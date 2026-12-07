@@ -510,3 +510,52 @@ fn modal_fit_reports_cut_rows_and_a_too_short_area() {
         }
     }
 }
+
+/// `a` attaches a file from the Mac: a path with tab completion, then one
+/// upload + attach; errors stay in the dialog.
+#[test]
+fn attach_a_file_with_tab_completion() {
+    let (mut m, fake) = model(150, 40);
+    keys(&mut m, "g g");
+    keys(&mut m, "a");
+    typed(&mut m, "~/Doc");
+    keys(&mut m, "tab");
+    typed(&mut m, "manuals/inv");
+    keys(&mut m, "tab");
+    snapshot("tickets_attach_matches", &m);
+    let t = buffer_text(&draw(&m)).join("\n");
+    assert!(t.contains("~/Documents/manuals/inverter-"), "{t}");
+    assert!(t.contains("inverter-wiring.png"), "{t}");
+    // a file over the limit is refused in the dialog
+    for _ in 0.."~/Documents/manuals/inverter-".chars().count() {
+        keys(&mut m, "backspace");
+    }
+    typed(&mut m, "~/Movies/shed-walkthrough.mov");
+    keys(&mut m, "enter");
+    let t = buffer_text(&draw(&m)).join("\n");
+    assert!(t.contains("up to 1 MiB"), "{t}");
+    for _ in 0.."~/Movies/shed-walkthrough.mov".chars().count() {
+        keys(&mut m, "backspace");
+    }
+    typed(&mut m, "~/Documents/notes.md");
+    keys(&mut m, "enter");
+    let t = buffer_text(&draw(&m)).join("\n");
+    assert!(t.contains("attached notes.md to FT-88"), "{t}");
+    assert!(t.contains("FILE notes.md"), "{t}");
+    assert!(
+        fake.borrow()
+            .calls
+            .iter()
+            .any(|c| c.starts_with("attach_file FT-88 ~/Documents/notes.md"))
+    );
+}
+
+/// The Links section names each link once and leaves attachments to their
+/// own section.
+#[test]
+fn links_are_named_once_and_attachments_are_not_repeated() {
+    let (mut m, _) = model(150, 40);
+    keys(&mut m, "g g");
+    let t = buffer_text(&draw(&m)).join("\n");
+    assert!(!t.contains("attachment blob:"), "{t}");
+}
