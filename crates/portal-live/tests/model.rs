@@ -28,7 +28,12 @@ fn panel_text(m: &Model, p: PanelId) -> String {
             .map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n"),
-        Body::List { .. } | Body::Tickets(_) | Body::Modal(_) | Body::Viewer(_) | Body::Doc(_) => {
+        Body::List { .. }
+        | Body::Tickets(_)
+        | Body::Modal(_)
+        | Body::Viewer(_)
+        | Body::Doc(_)
+        | Body::Roadmap(_) => {
             unreachable!()
         }
     }

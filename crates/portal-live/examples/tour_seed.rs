@@ -207,6 +207,22 @@ fn main() {
     // Claude holds FT-6 while it labels the breakers
     s.claim("claude", &["FT-6"], "labelling the breakers");
     s.refusals("codex");
+    // a small project for the roadmap: three stages of three kinds, one step
+    // tracking a ticket, one stage waiting on another
+    s.apply(
+        "claude",
+        json!([
+            {"op":"create","kind":"project","as":"$p","fields":{"name":"Shed power"}},
+            {"op":"create","kind":"stage","as":"$s1","parent":"$p","fields":{"name":"Design the feed","type":"software","status":"in_progress","goal":"Decide the breaker and the cable run.","exit":["Breaker chosen","Cable run drawn"]}},
+            {"op":"create","kind":"step","as":"$t1","parent":"$s1","fields":{"text":"Pick the breaker","effort":2}},
+            {"op":"create","kind":"step","parent":"$s1","fields":{"text":"Draw the run","effort":1,"done":true}},
+            {"op":"create","kind":"stage","as":"$s2","parent":"$p","fields":{"name":"Pull the cable","type":"hardware","status":"ready","goal":"Conduit and 6 AWG from the panel to the shed."}},
+            {"op":"create","kind":"step","parent":"$s2","fields":{"text":"Run the conduit","effort":3}},
+            {"op":"create","kind":"stage","as":"$s3","parent":"$p","fields":{"name":"Gauge firmware","type":"firmware","status":"blocked","blocked_note":"Waiting on the battery gauge bug.","goal":"Read the gauge from the inverter."}},
+            {"op":"depend","stage":"$s2","on":"$s1"},
+            {"op":"track","step":"$t1","item":"FT-1"}
+        ]),
+    );
     eprintln!(
         "tour_seed: seeded {}",
         std::env::args().nth(2).unwrap_or_default()

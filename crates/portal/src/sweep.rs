@@ -519,8 +519,8 @@ fn frame_findings(model: &Model, vm: &ViewModel, theme: &Theme) -> BTreeSet<Find
     }
     for o in model.overlays() {
         let owner = o.split('.').next().unwrap_or_default();
-        // the GEM viewer belongs to no panel: it opens over whichever has focus
-        if owner != "gem" && owner != focus.as_str() {
+        // the GEM viewer and the roadmap belong to no panel: they open over whichever has focus
+        if owner != "gem" && owner != "roadmap" && owner != focus.as_str() {
             out.push_finding(f(
                 "focus-lost",
                 format!("overlay {o} is open while focus is on {}", focus.as_str()),
