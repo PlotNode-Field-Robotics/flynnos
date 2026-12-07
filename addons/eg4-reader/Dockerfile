@@ -6,7 +6,8 @@
 # The Supervisor's build context is only this folder, so the source is fetched
 # from GitHub at EG4_REPO / EG4_REF. Pin EG4_REF to a tag or a commit when you
 # release (see README, "Releasing").
-ARG BUILD_FROM=ghcr.io/home-assistant/base:latest
+# Supervisor 2026.04+ no longer passes BUILD_FROM: this default is what is used.
+ARG BUILD_FROM=ghcr.io/home-assistant/base:3.24
 
 FROM docker.io/library/rust:1.97-alpine AS build
 ARG EG4_REPO=https://github.com/PlotNode-Field-Robotics/flynnos.git
