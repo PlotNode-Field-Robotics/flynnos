@@ -33,6 +33,15 @@ pub const USER_AGENT: &str = "flynnos-eero-reader/0.1";
 /// A reply bigger than this is refused (a mesh with hundreds of clients is far below).
 pub const MAX_BODY: u64 = 8 * 1024 * 1024;
 
+/// TEST ONLY: a plain `http://` base is accepted only in a build with the
+/// `testbench` feature AND with `EERO_TESTBENCH_ALLOW_HTTP=1` in the
+/// environment. Without the feature this is the constant `false`.
+pub fn testbench_http(base: &str) -> bool {
+    cfg!(feature = "testbench")
+        && base.starts_with("http://")
+        && std::env::var("EERO_TESTBENCH_ALLOW_HTTP").as_deref() == Ok("1")
+}
+
 pub struct Https {
     base: String,
     agent: ureq::Agent,
@@ -46,7 +55,8 @@ impl Https {
     /// `base` must be `https://host` with no trailing slash.
     pub fn new(base: &str, timeout_s: u64) -> Result<Https, String> {
         let base = base.trim_end_matches('/');
-        if !base.starts_with("https://") {
+        let plain = testbench_http(base);
+        if !base.starts_with("https://") && !plain {
             return Err("the eero base URL must start with https://".into());
         }
         let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -55,7 +65,7 @@ impl Https {
             .http_status_as_error(false)
             // never follow a redirect: the cookie must go to eero's host only
             .max_redirects(0)
-            .https_only(true)
+            .https_only(!plain)
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .provider(ureq::tls::TlsProvider::Rustls)
@@ -185,6 +195,15 @@ mod tests {
     fn only_https_bases() {
         assert!(Https::new("http://x.test", 5).is_err());
         assert!(Https::new("https://x.test/", 5).is_ok());
+    }
+
+    /// The plain-http escape hatch is closed unless the test-only feature is
+    /// built in AND the environment asks for it (it never is in unit tests).
+    #[test]
+    fn plain_http_stays_closed_by_default() {
+        assert!(!testbench_http("http://127.0.0.1:1"));
+        assert!(Https::new("http://127.0.0.1:1", 5).is_err());
+        assert!(crate::config::Config::parse("api_base = \"http://x.test\"").is_err());
     }
 
     #[test]

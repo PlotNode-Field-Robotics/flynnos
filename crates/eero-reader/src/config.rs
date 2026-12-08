@@ -166,7 +166,7 @@ impl Config {
             text(v, "session_file")?.unwrap_or_else(|| DEFAULT_PATH.into()),
         )?;
         let api_base = text(v, "api_base")?.unwrap_or_else(|| DEFAULT_API.into());
-        if !api_base.starts_with("https://") {
+        if !api_base.starts_with("https://") && !crate::http::testbench_http(&api_base) {
             return Err("`api_base` must start with https://".into());
         }
         let topology_max_bytes = uint(v, "topology_max_bytes", 262_144)? as usize;
