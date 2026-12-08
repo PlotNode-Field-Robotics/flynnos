@@ -30,8 +30,9 @@ that have a temperature sensor, plus a configured list with one entry, Caravan
    (list first with `lovelace/resources` and update with `lovelace/resources/update`
    when it exists).
 3. Create the dashboard once:
-   `{"type":"lovelace/dashboards/create","url_path":"flynnos","title":"FlynnOS","icon":"mdi:hexagon-multiple-outline","show_in_sidebar":true,"require_admin":false,"mode":"storage"}`
-4. Save the config: `{"type":"lovelace/config/save","url_path":"flynnos","config": <contents of flynnos.json>}`.
+   `{"type":"lovelace/dashboards/create","url_path":"flynn-os","title":"FlynnOS","icon":"mdi:hexagon-multiple-outline","show_in_sidebar":true,"require_admin":false,"mode":"storage"}`
+   (Home Assistant refuses a dashboard URL without a hyphen, so it is `flynn-os`, not `flynnos`; the cards link to `/flynn-os/power`.)
+4. Save the config: `{"type":"lovelace/config/save","url_path":"flynn-os","config": <contents of flynnos.json>}`.
 5. Optional: set the `flynnos-plotnode` theme in the owner's profile
    (`frontend/set_user_data`, key `selectedTheme`, value `{"theme":"flynnos-plotnode","dark":true}`)
    or from Profile, Theme.
