@@ -36,6 +36,7 @@ fn main() {
         Some("bootstrap") => bootstrap(&mut rep),
         Some("eg4") => eg4(&mut rep, args.get(1).map(String::as_str) == Some("rw")),
         Some("eero") => eero(&mut rep),
+        Some("ecoflow") => ecoflow(&mut rep),
         Some("summary") => {
             let t = std::fs::read_to_string(args.get(1).map(String::as_str).unwrap_or(""))
                 .unwrap_or_default();
@@ -43,7 +44,7 @@ fn main() {
             print!("{md}");
             std::process::exit(if ok { 0 } else { 1 });
         }
-        _ => Err("usage: tb bootstrap | eg4 ro|rw | eero | summary ROWS".into()),
+        _ => Err("usage: tb bootstrap | eg4 ro|rw | eero | ecoflow | summary ROWS".into()),
     };
     if let Err(e) = r {
         rep.check("harness", "the phase ran to the end", false, e);
@@ -517,6 +518,84 @@ fn eg4(rep: &mut Report, writes: bool) -> Result<(), String> {
             format!("{:?}", v.map(|v| v["state"].clone())),
         );
     }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ ecoflow
+
+/// The EcoFlow reader (writes off) against `ecoflow-fake`, which replays
+/// synthetic frames. Values come from the fixture file, so this checks shape
+/// (entities, units, device classes, ranges), not exact numbers.
+fn ecoflow(rep: &mut Report) -> Result<(), String> {
+    let mut ha = ha_client()?;
+    let g = "ecoflow";
+    let live = |ha: &mut Ha, e: &str| ha.wait_state(e, Duration::from_secs(60));
+    for (e, unit, dc) in [
+        ("sensor.ecoflow_delta_pro_battery_level", "%", "battery"),
+        ("sensor.ecoflow_delta_pro_total_input_power", "W", "power"),
+        ("sensor.ecoflow_delta_pro_total_output_power", "W", "power"),
+        ("sensor.ecoflow_delta_pro_battery_power", "W", "power"),
+        ("sensor.ecoflow_delta_pro_ac_output_power", "W", "power"),
+    ] {
+        let v = live(&mut ha, e);
+        let n = v.as_ref().and_then(num);
+        let a = v.as_ref().map(|v| &v["attributes"]);
+        let ok = n.is_some()
+            && a.is_some_and(|a| a["unit_of_measurement"] == unit && a["device_class"] == dc)
+            && (unit != "%" || n.is_some_and(|x| (0.0..=100.0).contains(&x)));
+        rep.check(
+            g,
+            &format!("{e} has a number, unit {unit}, class {dc}"),
+            ok,
+            format!("state {:?}, attributes {:?}", n, a),
+        );
+    }
+    let all = ha.states().unwrap_or_default();
+    let ids: Vec<&str> = all
+        .iter()
+        .filter_map(|s| s["entity_id"].as_str())
+        .filter(|e| e.contains("ecoflow_delta_pro"))
+        .collect();
+    rep.check(
+        g,
+        "the reader published many entities for one device",
+        ids.len() >= 10,
+        format!("{} entities", ids.len()),
+    );
+    let writable: Vec<&&str> = ids
+        .iter()
+        .filter(|e| {
+            ["number.", "switch.", "select.", "button."]
+                .iter()
+                .any(|p| e.starts_with(p))
+        })
+        .collect();
+    rep.check(
+        g,
+        "no number/switch/select/button entity exists with writes off",
+        writable.is_empty(),
+        format!("{writable:?}"),
+    );
+    let dev = ha
+        .template("{{ device_attr(device_id('sensor.ecoflow_delta_pro_battery_level'), 'name') }}")
+        .unwrap_or_default();
+    rep.check(
+        g,
+        "the device is named EcoFlow DELTA Pro",
+        dev.trim() == "EcoFlow DELTA Pro",
+        dev.trim(),
+    );
+    let rec = std::fs::read_to_string(format!(
+        "{}/fake-ecoflow.rec",
+        std::env::var("TB_DIR").unwrap_or_default()
+    ))
+    .unwrap_or_default();
+    rep.check(
+        g,
+        "no control frame ever reached the unit",
+        rec.trim().is_empty(),
+        format!("{} recorded control frames", rec.lines().count()),
+    );
     Ok(())
 }
 

@@ -197,8 +197,26 @@ jobs:
           echo $! > eero.pid
           "$BIN/tb" eero
 
-      # ECOFLOW: the frame-replay fake and `tb ecoflow` go here once the
-      # ecoflow-wifi reader merges (ci/ha-testbench/ecoflow/README.md).
+      # ECOFLOW: runs only once crates/ecoflow-reader (PR #284, with its
+      # `ecoflow-fake` binary) is on this branch; until then the step reports a
+      # notice and the summary says it was skipped.
+      - name: EcoFlow reader against the frame-replay fake (skipped until the crate exists)
+        run: |
+          set -euo pipefail
+          if [ ! -f crates/ecoflow-reader/Cargo.toml ] || [ ! -f crates/ecoflow-reader/src/bin/ecoflow-fake.rs ]; then
+            echo "::notice::crates/ecoflow-reader (PR #284) is not on this branch, so the EcoFlow checks were skipped."
+            echo "EcoFlow checks: skipped, crates/ecoflow-reader is not on this branch yet." >> "$TB_DIR/skipped.txt"
+            exit 0
+          fi
+          cargo build --locked -p ecoflow-reader
+          cd "$TB_DIR"
+          setsid nohup "$BIN/ecoflow-fake" --listen 127.0.0.1:8055 --interval-ms 500 --record "$TB_DIR/fake-ecoflow.rec" > logs/fake-ecoflow.out 2>&1 &
+          for _ in $(seq 1 20); do (echo > /dev/tcp/127.0.0.1/8055) 2>/dev/null && break; sleep 1; done
+          printf '{"host":"127.0.0.1","port":8055,"name":"EcoFlow DELTA Pro","allow_writes":false}' > ecoflow.json
+          ECOFLOW_MQTT_HOST=$MQTT_HOST ECOFLOW_MQTT_PORT=$MQTT_PORT ECOFLOW_MQTT_USER=$MQTT_USER ECOFLOW_MQTT_PASSWORD=$MQTT_PASS \
+            setsid nohup "$BIN/ecoflow-reader" --config ecoflow.json > logs/ecoflow-reader.log 2>&1 &
+          echo $! > ecoflow.pid
+          "$BIN/tb" ecoflow
 
       - name: Dashboards in the real Home Assistant (skipped while the files are not on this branch)
         run: |
@@ -229,9 +247,9 @@ jobs:
           docker logs ha > logs/home-assistant-container.log 2>&1
           sudo cp ha-config/home-assistant.log logs/home-assistant.log 2>/dev/null
           docker logs mosquitto > logs/mosquitto.log 2>&1
-          cp fake-eg4.log fake-eero.log rows.tsv logs/ 2>/dev/null
+          cp fake-eg4.log fake-eero.log fake-ecoflow.rec rows.tsv logs/ 2>/dev/null
           sudo chmod -R a+r logs
-          for f in eg4.pid eero.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; done
+          for f in eg4.pid eero.pid ecoflow.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; done
           true
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
