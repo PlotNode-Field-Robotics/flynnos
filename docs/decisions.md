@@ -498,3 +498,13 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (16:26). Optio
 3. **Decision register in FlynnOS:** yes. Searchable decisions with Flynn's exact words kept apart from Claude's reading, alternatives and what each supersedes; the verbatim record stays in the design repo. Expected to fit with item 2.
 4. **Deep links both ways (Talk about this, Start here, Portal links in replies, iPhone Ask Claude shortcut):** conditional. Only worth it if items 2 and 3 make a fresh Claude conversation genuinely know the current state and orient without Flynn explaining. Revisit after 2 and 3 are proven.
 5. **Host name:** try Claude's way first (one name on Flynn's own domain whose public DNS points at ARCADE's LAN address, plus a local answer on ARCADE for offline use); if that fails, Gemini's (tailnet name with a local DNS entry); then fall back to two names / two passkeys.
+
+## F-058 (2026-12-08 16:49): Orientation on ARCADE, modelled on IsoKron's Sextant
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (16:49). Research: everything-app `docs/research/isokron-orientation/2026-12-08-isokron-orientation-review.md`.
+Flynn: "If we can pull this off on Arcade, with the exact same level of detail it would change my life! … keep it as close to that to start and only improve on the design from there."
+1. GRID's chain is the single authority for decisions, checkpoints, open loops, standing rules and facts. The design repo becomes a mirror or archive, not a second authority.
+2. Flynn's exact words live on ARCADE (private) as the source and are mirrored to the private design repo. Backup options to be discussed (USB sticks are available).
+3. The IsoKron orientation ideas are built natively into GRID in Rust wherever possible, not run as kronicle-lite / cc-anchor / sea-lite beside it.
+4. The "orient" code-word and the wake contract return, carried by the FlynnOS Claude Project and by the Claude desktop app's app-level instructions (which apply to every Claude), since all work should flow through FlynnOS.
+5. Start as close to the IsoKron setup as possible (rules, CLAUDE.md, skills, project instructions, memory seed, hooks, the whole set), then improve it for what exists today (current Claude app features, deep links, skills, workflows).
+6. External round on this before answering Portal questions 6–18: the four reviewers get everything, personal details included (old system, current system, the workflow and this discussion).
