@@ -1,0 +1,249 @@
+# Home Assistant testbench (F-053.2). Runs the real Home Assistant Core and the
+# real Mosquitto on a free GitHub runner, plays fake devices at the FlynnOS
+# readers (a Modbus RTU EG4 on a pty, a fake eero cloud API), and asserts what
+# shows up in Home Assistant. Every FlynnOS Home Assistant app must pass this
+# before it is installed on the HA Yellow. What it cannot prove (Supervisor
+# install, BLE, real serial hardware) is in docs/design/ha-testbench.md.
+#
+# Standing order SO-4: tests run here, not on an agent's machine. Fakes are Rust
+# (tools/ha-testbench); the only non-Rust piece is the Playwright script, because
+# Playwright is Python/JS. Fixtures are synthetic.
+#
+# Job summary: every assertion with its result. Artifacts: the Home Assistant log,
+# each reader's log, each fake's request log, dashboard screenshots.
+#
+# To make it a required check (the owner's call; nothing here changes branch
+# protection): Settings, Branches (or Rules), the main rule, Require status
+# checks, add `ha-testbench`. Because this workflow only runs when the paths
+# below change, either remove the `paths:` filters first (so the check always
+# reports) or add it as a job in ci.yml's `needs` list instead.
+name: ha-testbench
+
+on:
+  pull_request:
+    paths:
+      - "tools/ha-testbench/**"
+      - "crates/eg4-reader/**"
+      - "crates/eero-reader/**"
+      - "crates/ecoflow-reader/**"
+      - "addons/**"
+      - "dashboards/**"
+      - "ci/ha-testbench/**"
+      - "Cargo.lock"
+      - ".github/workflows/ha-testbench.yml"
+  push:
+    branches: [main]
+    paths:
+      - "tools/ha-testbench/**"
+      - "crates/eg4-reader/**"
+      - "crates/eero-reader/**"
+      - "addons/**"
+      - "dashboards/**"
+      - "ci/ha-testbench/**"
+      - ".github/workflows/ha-testbench.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ha-testbench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  # Flynn runs 2026.12.0 on the HA Yellow. Bump together with the owner's version.
+  HA_IMAGE: ghcr.io/home-assistant/home-assistant@sha256:c9919da0a62f34530d1c640e15c4ec145e86360e22c30d6c55fb59304824f6b6 # 2026.12.0
+  # eclipse-mosquitto 2.0.23 (digest of the multi-arch index, read from mirror.gcr.io
+  # because Docker Hub rate-limits the agent that wrote this; same digest on Docker Hub).
+  MOSQ_IMAGE: docker.io/library/eclipse-mosquitto@sha256:6a332cc7a8dbe011cbc076180cbb76b37c6f0f55809682ea08e7980ef0112ad9 # 2.0.23
+  MQTT_HOST: 127.0.0.1
+  MQTT_PORT: "1883"
+  MQTT_USER: testbench
+  HA_URL: http://127.0.0.1:8123
+  EERO_PORT: "18080"
+
+jobs:
+  ha-testbench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build the readers (eero with its test-only feature) and the testbench tools
+        run: cargo build --locked -p eg4-reader -p eero-reader -p ha-testbench --features eero-reader/testbench
+
+      - name: Per-run secrets and folders
+        run: |
+          set -euo pipefail
+          tb="$RUNNER_TEMP/tb"
+          mkdir -p "$tb"/{mosq,ha-config/themes,ha-config/www,logs,shots}
+          mqtt_pass="$(openssl rand -hex 16)"; ha_pass="$(openssl rand -hex 16)"; eero_tok="$(openssl rand -hex 16)"
+          echo "::add-mask::$mqtt_pass"; echo "::add-mask::$ha_pass"; echo "::add-mask::$eero_tok"
+          {
+            echo "TB_DIR=$tb"
+            echo "TB_ROWS=$tb/rows.tsv"
+            echo "MQTT_PASS=$mqtt_pass"
+            echo "HA_TEST_PASSWORD=$ha_pass"
+            echo "EERO_TOKEN=$eero_tok"
+            echo "BIN=$GITHUB_WORKSPACE/target/debug"
+          } >> "$GITHUB_ENV"
+          : > "$tb/rows.tsv"
+
+      - name: Mosquitto (real broker, password login)
+        run: |
+          set -euo pipefail
+          cd "$TB_DIR/mosq"
+          docker pull -q "$MOSQ_IMAGE"
+          docker run --rm -v "$PWD:/c" --entrypoint mosquitto_passwd "$MOSQ_IMAGE" -b -c /c/passwd "$MQTT_USER" "$MQTT_PASS"
+          sudo chmod 644 passwd
+          printf '%s\n' 'listener 1883 127.0.0.1' 'allow_anonymous false' 'password_file /mosquitto/config/passwd' 'persistence false' 'log_type error' 'log_type warning' > mosquitto.conf
+          docker run -d --name mosquitto --network host -v "$PWD:/mosquitto/config:ro" "$MOSQ_IMAGE"
+          for _ in $(seq 1 30); do (echo > /dev/tcp/127.0.0.1/1883) 2>/dev/null && break; sleep 1; done
+          (echo > /dev/tcp/127.0.0.1/1883) 2>/dev/null || { docker logs mosquitto; exit 1; }
+
+      - name: Fake devices (EG4 on two ptys, eero cloud API)
+        run: |
+          set -euo pipefail
+          cd "$TB_DIR"
+          setsid nohup "$BIN/fake-eg4" --link "$TB_DIR/ttyEG4A:a" --link "$TB_DIR/ttyEG4B:b" --log "$TB_DIR/fake-eg4.log" > logs/fake-eg4.out 2>&1 &
+          setsid nohup "$BIN/fake-eero" --port "$EERO_PORT" --token "$EERO_TOKEN" --log "$TB_DIR/fake-eero.log" > logs/fake-eero.out 2>&1 &
+          for _ in $(seq 1 30); do [ -e ttyEG4A ] && [ -e ttyEG4B ] && grep -q ready logs/fake-eero.out && break; sleep 1; done
+          ls -l ttyEG4A ttyEG4B; cat logs/fake-eero.out
+
+      - name: Home Assistant Core config (synthetic; frontend, API, onboarding only)
+        run: |
+          set -euo pipefail
+          c="$TB_DIR/ha-config"
+          cat > "$c/configuration.yaml" <<'YAML'
+          homeassistant:
+            name: Testbench
+            latitude: 51.4769
+            longitude: 0.0
+            elevation: 0
+            unit_system: metric
+            time_zone: UTC
+            currency: USD
+          frontend:
+            themes: !include_dir_merge_named themes
+          http:
+          api:
+          websocket_api:
+          onboarding:
+          config:
+          history:
+          logbook:
+          person:
+          logger:
+            default: warning
+            logs:
+              homeassistant.components.mqtt: info
+          YAML
+          # The dashboards app's payload, if this branch has it (same layout the app installs).
+          if [ -f dashboards/flynnos.json ] && [ -f addons/flynnos-dashboards/flynnos-cards.js ]; then
+            mkdir -p "$c/www/flynnos/fonts"
+            cp addons/flynnos-dashboards/flynnos-cards.js "$c/www/flynnos/"
+            cp addons/flynnos-dashboards/fonts/* "$c/www/flynnos/fonts/" 2>/dev/null || true
+            cp addons/flynnos-dashboards/themes/*.yaml "$c/themes/" 2>/dev/null || true
+            echo "HAVE_DASH=1" >> "$GITHUB_ENV"
+          else
+            echo "HAVE_DASH=0" >> "$GITHUB_ENV"
+          fi
+
+      - name: Start Home Assistant Core and bootstrap it (onboarding by API, MQTT integration)
+        run: |
+          set -euo pipefail
+          docker pull -q "$HA_IMAGE"
+          docker run -d --name ha --network host -e TZ=UTC -v "$TB_DIR/ha-config:/config" "$HA_IMAGE"
+          "$BIN/tb" bootstrap
+
+      - name: EG4 reader against the fake slave, writes off
+        run: |
+          set -euo pipefail
+          cd "$TB_DIR"
+          printf '{"devices":[{"name":"EG4 1","port":"%s/ttyEG4A","slave":1},{"name":"EG4 2","port":"%s/ttyEG4B","slave":1}],"poll_interval_s":1,"slow_interval_s":5,"allow_writes":false,"allow_power_control":false}' "$TB_DIR" "$TB_DIR" > eg4-ro.json
+          EG4_MQTT_HOST=$MQTT_HOST EG4_MQTT_PORT=$MQTT_PORT EG4_MQTT_USER=$MQTT_USER EG4_MQTT_PASSWORD=$MQTT_PASS \
+            setsid nohup "$BIN/eg4-reader" --config eg4-ro.json > logs/eg4-reader-ro.log 2>&1 &
+          echo $! > eg4.pid
+          "$BIN/tb" eg4 ro
+
+      - name: EG4 reader against the fake slave, writes on (power control still off)
+        run: |
+          set -euo pipefail
+          cd "$TB_DIR"
+          kill "$(cat eg4.pid)"; sleep 2
+          sed 's/"allow_writes":false/"allow_writes":true/' eg4-ro.json > eg4-rw.json
+          EG4_MQTT_HOST=$MQTT_HOST EG4_MQTT_PORT=$MQTT_PORT EG4_MQTT_USER=$MQTT_USER EG4_MQTT_PASSWORD=$MQTT_PASS \
+            setsid nohup "$BIN/eg4-reader" --config eg4-rw.json > logs/eg4-reader-rw.log 2>&1 &
+          echo $! > eg4.pid
+          "$BIN/tb" eg4 rw
+
+      - name: eero reader against the fake cloud API
+        run: |
+          set -euo pipefail
+          cd "$TB_DIR"
+          umask 077
+          printf '%s\n' "$EERO_TOKEN" > eero-session
+          umask 022
+          printf 'api_base = "http://127.0.0.1:%s"\nsession_file = "%s/eero-session"\nnetwork = "Test Mesh"\npoll_interval_s = 30\n' "$EERO_PORT" "$TB_DIR" > eero.toml
+          EERO_TESTBENCH_ALLOW_HTTP=1 EERO_MQTT_HOST=$MQTT_HOST EERO_MQTT_PORT=$MQTT_PORT EERO_MQTT_USER=$MQTT_USER EERO_MQTT_PASSWORD=$MQTT_PASS \
+            setsid nohup "$BIN/eero-reader" run --config eero.toml > logs/eero-reader.log 2>&1 &
+          echo $! > eero.pid
+          "$BIN/tb" eero
+
+      # ECOFLOW: the frame-replay fake and `tb ecoflow` go here once the
+      # ecoflow-wifi reader merges (ci/ha-testbench/ecoflow/README.md).
+
+      - name: Dashboards in the real Home Assistant (skipped while the files are not on this branch)
+        run: |
+          set -euo pipefail
+          if [ "$HAVE_DASH" != 1 ]; then
+            echo "::notice::dashboards/flynnos.json or addons/flynnos-dashboards/flynnos-cards.js is not on this branch (PR ha-dashboards), so the dashboard checks were skipped."
+            echo "Dashboard checks: skipped, the dashboard files are not on this branch yet." >> "$TB_DIR/skipped.txt"
+            exit 0
+          fi
+          python3 -m pip install --user playwright==1.63.0
+          python3 ci/ha-testbench/dashboards.py "$HA_URL" "$TB_DIR/ha-auth.json" dashboards/flynnos.json "$TB_DIR/shots" "$TB_ROWS" \
+            || { printf 'FAIL\tdashboards\tthe dashboard script ran to the end\tsee the step log\n' >> "$TB_ROWS"; exit 1; }
+
+      - name: Job summary (every assertion)
+        if: always()
+        run: |
+          set +e
+          "$BIN/tb" summary "$TB_ROWS" > "$TB_DIR/summary.md"; st=$?
+          cat "$TB_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          [ -f "$TB_DIR/skipped.txt" ] && { echo; cat "$TB_DIR/skipped.txt"; } >> "$GITHUB_STEP_SUMMARY"
+          exit $st
+
+      - name: Collect logs
+        if: always()
+        run: |
+          set +e
+          cd "$TB_DIR"
+          docker logs ha > logs/home-assistant-container.log 2>&1
+          sudo cp ha-config/home-assistant.log logs/home-assistant.log 2>/dev/null
+          docker logs mosquitto > logs/mosquitto.log 2>&1
+          cp fake-eg4.log fake-eero.log rows.tsv logs/ 2>/dev/null
+          sudo chmod -R a+r logs
+          for f in eg4.pid eero.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; done
+          true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ha-testbench-logs
+          path: ${{ runner.temp }}/tb/logs
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ha-testbench-screenshots
+          path: ${{ runner.temp }}/tb/shots
+          if-no-files-found: ignore

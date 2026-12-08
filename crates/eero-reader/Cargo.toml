@@ -11,6 +11,12 @@ license.workspace = true
 name = "eero-reader"
 path = "src/main.rs"
 
+[features]
+# TEST ONLY, off by default and never built by the add-on or ARCADE. Lets the
+# reader talk plain http:// to the fake eero API of the Home Assistant testbench
+# (tools/ha-testbench), and only when EERO_TESTBENCH_ALLOW_HTTP=1 is also set.
+testbench = []
+
 [dependencies]
 # MQTT client. Plain TCP only (the broker is on the LAN): no TLS stack, no ring.
 rumqttc = { version = "0.25", default-features = false }

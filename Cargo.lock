@@ -1385,6 +1385,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ha-testbench"
+version = "0.1.0"
+dependencies = [
+ "eg4-reader",
+ "libc",
+ "rumqttc",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
