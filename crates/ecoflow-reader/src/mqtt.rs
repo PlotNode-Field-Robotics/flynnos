@@ -211,7 +211,9 @@ pub fn connect(
                     }
                     if subscribe_commands {
                         for (t, _) in &routes {
-                            let _ = c2.try_subscribe(t.command_filter(), QoS::AtLeastOnce);
+                            if let Err(e) = c2.try_subscribe(t.command_filter(), QoS::AtLeastOnce) {
+                                log::warn(&format!("mqtt command subscribe failed: {e}"));
+                            }
                         }
                     }
                 }
