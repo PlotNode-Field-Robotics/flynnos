@@ -16,7 +16,7 @@
  * FlynnOS status export entities (flynnos_*) are picked up when present and
  * never required.
  */
-const VERSION = '0.3.2';
+const VERSION = '0.3.3';
 const BASE = (() => { try { return new URL('.', import.meta.url).href; } catch (e) { return '/local/flynnos/'; } })();
 
 /* ---------- icons (same set as the approved mockups) ---------- */
@@ -461,14 +461,14 @@ FO.prototype.need = function (key, fn, ttl = 120000) {
 /* ================= flynnos-power-flow ================= */
 const FLOW_L = {
   vb: [960, 560],
-  nodes: { pv1: [95, 90, 150, 96], eg1: [350, 90, 170, 100], pv2: [95, 470, 150, 96], eg2: [350, 470, 170, 100], bank: [350, 280, 250, 140], house: [640, 280, 180, 108], o0: [872, 110, 150, 120], o1: [872, 300, 150, 84], o2: [872, 450, 150, 84] },
+  nodes: { pv1: [95, 90, 150, 96], eg1: [350, 90, 170, 100], pv2: [95, 470, 150, 96], eg2: [350, 470, 170, 100], bank: [350, 280, 250, 140], house: [640, 280, 180, 108], o0: [872, 160, 172, 230], o1: [872, 345, 172, 84], o2: [872, 470, 172, 84] },
   edges: { a: [[170, 90], [265, 90]], b: [[170, 470], [265, 470]], c: [[350, 140], [350, 210]], d: [[350, 420], [350, 350]], e: [[435, 90], [640, 90], [640, 226]], f: [[435, 470], [640, 470], [640, 334]] },
   labs: { a: [217, 74], b: [217, 454], c: [408, 176], d: [400, 386], e: [540, 74], f: [540, 454] },
   divider: [[780, 30], [780, 540]], other: [872, 32],
 };
 const FLOW_P = {
-  vb: [400, 925],
-  nodes: { pv1: [100, 58, 170, 92], pv2: [300, 58, 170, 92], eg1: [100, 214, 170, 100], eg2: [300, 214, 170, 100], bank: [200, 404, 250, 140], house: [200, 592, 180, 108], o0: [200, 768, 250, 112], o1: [110, 876, 170, 76], o2: [290, 876, 170, 76] },
+  vb: [400, 1035],
+  nodes: { pv1: [100, 58, 170, 92], pv2: [300, 58, 170, 92], eg1: [100, 214, 170, 100], eg2: [300, 214, 170, 100], bank: [200, 404, 250, 140], house: [200, 592, 180, 108], o0: [200, 812, 250, 200], o1: [110, 986, 170, 76], o2: [290, 986, 170, 76] },
   edges: { a: [[100, 104], [100, 164]], b: [[300, 104], [300, 164]], c: [[140, 264], [140, 334]], d: [[260, 264], [260, 334]], e: [[40, 264], [40, 592], [110, 592]], f: [[360, 264], [360, 592], [290, 592]] },
   labs: { a: [100, 134], b: [300, 134], c: [140, 300], d: [260, 300], e: [40, 430], f: [360, 430] },
   divider: [[10, 688], [390, 688]], other: [200, 704], portrait: true,
@@ -496,7 +496,7 @@ class FlowCard extends FO {
     { title: 'EcoFlow', sub: 'Portable battery', icon: 'eco' }, { title: 'Pump house', sub: 'Victron · BLE', icon: 'pump' }, { title: 'Gate', sub: '100 W system', icon: 'gate' }] };
   ids(h, c) { const o = []; for (const n of [1, 2]) { const p = INV(n).pre; o.push(INV(n).up); for (const k of ['pv_power', 'pv_voltage', 'pv_current', 'output_power', 'output_voltage', 'battery_power', 'inverter_temperature', 'working_mode', 'warning']) o.push(p + k); }
     for (const p of packIds(h, c)) for (const k of ['soc', 'power', 'current', 'voltage', 'charge', 'capacity']) o.push(pkId(p, k));
-    for (const x of c.others || []) { if (x.soc) o.push(x.soc); if (x.power) o.push(x.power); } return o; }
+    for (const x of c.others || []) { if (x.soc) o.push(x.soc); if (x.power) o.push(x.power); for (const r of x.rows || []) if (r.entity) o.push(r.entity); } return o; }
   static css = `
 .flow{display:block;width:100%;height:auto}.flow.portrait{display:none}
 @container (max-width:640px){.flow.land{display:none}.flow.portrait{display:block}.legend .r{margin-left:0!important}}
@@ -546,10 +546,17 @@ class FlowCard extends FO {
       if (!live) {
         g += `<path d="${chamfer(w, h)}" fill="rgba(10,15,20,.6)" stroke="${C.mute}" stroke-dasharray="4 4" opacity=".7"/>${sicon(o.icon || 'chip', 12, 11, 18, C.mute)}<text x="38" y="24" class="t-title" style="fill:${C.mute}">${esc((o.title || '').toUpperCase())}</text><text x="38" y="37" class="t-sub" style="fill:#45555f">${esc((o.sub || '').toUpperCase())}</text><text x="12" y="${h - 16}" class="t-meta" style="fill:${C.amber};opacity:.55;letter-spacing:.16em">+ NOT LINKED YET</text>`;
       } else {
-        const soc = o.soc ? N(hs, o.soc) : null; const p = o.power ? N(hs, o.power) : null;
+        const soc = o.soc ? N(hs, o.soc) : null; const p = o.power ? N(hs, o.power) : null; const rows = o.rows || [];
+        const ry = rows.length ? 76 : h - 38;
         g += body(C.eco) + head(o.icon || 'chip', o.title.toUpperCase(), (o.sub || '').toUpperCase(), C.eco, 38)
-          + (soc != null ? ring(36, h - 38, 22, soc, C.eco, 4) + `<text x="36" y="${h - 33}" text-anchor="middle" class="t-val" style="fill:${C.eco};font-size:16px">${f(soc)}<tspan class="t-unit" style="font-size:9px">%</tspan></text>` : '')
-          + `<text x="${soc != null ? 70 : 12}" y="${h - 30}" class="t-meta" style="fill:${C.bone}">${p == null ? '' : pw(p).join(' ')}</text>`;
+          + (soc != null ? ring(36, ry, 22, soc, C.eco, 4) + `<text x="36" y="${ry + 5}" text-anchor="middle" class="t-val" style="fill:${C.eco};font-size:16px">${f(soc)}<tspan class="t-unit" style="font-size:9px">%</tspan></text>` : '')
+          + `<text x="${soc != null ? 70 : 12}" y="${ry + 4}" class="t-meta" style="fill:${C.bone}">${p == null ? '' : esc((o.power_label ? o.power_label + ' ' : '') + pw(p).join(' '))}</text>`;
+        rows.forEach((r, i) => {
+          const y = 124 + i * 24; const v = r.entity ? N(hs, r.entity) : null;
+          g += `<line x1="12" y1="${y - 15}" x2="${w - 12}" y2="${y - 15}" stroke="${C.mute}" stroke-opacity=".25"/>`
+            + `<text x="12" y="${y}" class="t-sub">${esc(String(r.label || '').toUpperCase())}</text>`
+            + `<text x="${w - 12}" y="${y}" text-anchor="end" class="t-meta" style="fill:${v ? C.bone : C.dim}">${v == null ? '—' : esc(pw(v).join(' '))}</text>`;
+        });
       }
     }
     return g + '</g>';
