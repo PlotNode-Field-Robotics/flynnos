@@ -616,6 +616,7 @@ mod tests {
     fn state_is_published_at_the_poll_interval() {
         let (mut e, t) = engine(false);
         feed_all(&mut e, t);
+        e.tick(t, 1);
         let n = e.sink().count(STATE);
         e.tick(t + Duration::from_secs(2), 1);
         assert_eq!(e.sink().count(STATE), n);

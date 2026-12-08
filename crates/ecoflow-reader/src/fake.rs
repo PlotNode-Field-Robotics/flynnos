@@ -282,6 +282,10 @@ mod tests {
                 Kind::Select(o) => o.iter().map(|(l, _)| (*l).to_string()).collect(),
             };
             for v in values {
+                if c.key == "backup_level" {
+                    let p = plan("energy_backup", "ON", &snapshot_of(&u)).unwrap();
+                    assert!(send(&mut u, &p.frame));
+                }
                 let s = snapshot_of(&u);
                 let p = match plan(c.key, &v, &s) {
                     Ok(p) => p,
