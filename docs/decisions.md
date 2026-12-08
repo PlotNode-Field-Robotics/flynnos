@@ -480,3 +480,13 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (2026-12-08 11
 3. The earlier asks (Space to switch sections, the keybinding limits) are lifted for this round: Claude has open design rights. The design should use the real Mac menu bar (e.g. Go → the devices FlynnOS connects to).
 4. Text size of the first mockups (15 px rows, 16 px reading) is about right; slightly smaller is fine if space needs it.
 Status: design round in progress; the chosen direction will be recorded as its own decision.
+
+## F-056 (2026-12-08 14:46): PORTAL becomes a web portal served by ARCADE (replaces F-055's Mac app)
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (2026-12-08 14:36 note "FlynnOS 2.0" and 14:46).
+1. PORTAL is a web portal, built for Chrome and mobile-first for the iPhone, served by ARCADE. It replaces the native Mac app of F-055, including the Mac menu bar menus and the menu bar icon. A lightweight Mac menu bar helper may come back later as an option.
+2. ARCADE stays Rust as it is now (the backend). The browser side uses whatever is best for the web; the reason is recorded per R4 once chosen.
+3. Claude keeps working through the Claude desktop app, MCP and SSH. The portal is for Flynn. The "Needs you" decision cards and the "what is Claude doing" views are dropped from the portal.
+4. Login is always required, on the LAN too (the Tron loading screen lives there), so the portal is ready for remote use over Tailscale, heavily locked down.
+5. The portal is built to be easy to change (new ticket kinds, fields, views, looks) and links out to other systems (HA, GitHub) instead of rebuilding them. HA integration both ways is to be researched.
+6. The 2027 look and screens (canvas page v2) carry over. Passkeys (Face ID / Touch ID in the browser) are to be researched as the login and as the physical OK for big changes (R10, FT-74).
+7. GitHub Project #4 is renamed "FlynnOS Portal". Next: deep research, a master document, then the three external AIs (Grok, Gemini, ChatGPT).
