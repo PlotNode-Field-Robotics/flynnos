@@ -493,6 +493,245 @@
      ]
     }
    ]
+  },
+  {
+   "title": "History",
+   "path": "history",
+   "icon": "mdi:chart-timeline-variant",
+   "type": "sections",
+   "max_columns": 4,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "heading",
+       "heading": "Solar Assistant history · Mar 2025 – 7 Dec 2026"
+      },
+      {
+       "type": "statistic",
+       "name": "Solar · EG4 1 (main array)",
+       "entity": "sa:eg4_1_pv_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2025-03-01T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "statistic",
+       "name": "Solar · EG4 2 (panels)",
+       "entity": "sa:eg4_2_pv_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2025-03-01T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "statistic",
+       "name": "Load · EG4 1",
+       "entity": "sa:eg4_1_load_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2025-03-01T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "statistic",
+       "name": "Load · EG4 2",
+       "entity": "sa:eg4_2_load_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2025-03-01T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "heading",
+       "heading": "Since 7 Dec 2026 (HA live counters)",
+       "heading_style": "subtitle"
+      },
+      {
+       "type": "statistic",
+       "name": "Solar · EG4 1",
+       "entity": "sensor.eg4_1_pv_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2026-12-07T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "statistic",
+       "name": "Solar · EG4 2",
+       "entity": "sensor.eg4_2_pv_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2026-12-07T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "statistic",
+       "name": "Output · EG4 1",
+       "entity": "sensor.eg4_1_output_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2026-12-07T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "statistic",
+       "name": "Output · EG4 2",
+       "entity": "sensor.eg4_2_output_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2026-12-07T00:00:00"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "statistics-graph",
+       "title": "Solar per month (kWh)",
+       "chart_type": "bar",
+       "period": "month",
+       "stat_types": [
+        "change"
+       ],
+       "days_to_show": 700,
+       "entities": [
+        {
+         "entity": "sa:eg4_1_pv_energy",
+         "name": "EG4 1"
+        },
+        {
+         "entity": "sa:eg4_2_pv_energy",
+         "name": "EG4 2"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "statistics-graph",
+       "title": "Solar per day, last 120 days (kWh)",
+       "chart_type": "bar",
+       "period": "day",
+       "stat_types": [
+        "change"
+       ],
+       "days_to_show": 120,
+       "entities": [
+        {
+         "entity": "sa:eg4_1_pv_energy",
+         "name": "EG4 1"
+        },
+        {
+         "entity": "sa:eg4_2_pv_energy",
+         "name": "EG4 2"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "statistics-graph",
+       "title": "Load per month (kWh)",
+       "chart_type": "bar",
+       "period": "month",
+       "stat_types": [
+        "change"
+       ],
+       "days_to_show": 700,
+       "entities": [
+        {
+         "entity": "sa:eg4_1_load_energy",
+         "name": "EG4 1"
+        },
+        {
+         "entity": "sa:eg4_2_load_energy",
+         "name": "EG4 2"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "statistics-graph",
+       "title": "Battery voltage, daily min / mean / max",
+       "chart_type": "line",
+       "period": "day",
+       "stat_types": [
+        "min",
+        "mean",
+        "max"
+       ],
+       "days_to_show": 700,
+       "entities": [
+        "sensor.eg4_1_battery_voltage"
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "statistics-graph",
+       "title": "Inverter temperature, daily max",
+       "chart_type": "line",
+       "period": "day",
+       "stat_types": [
+        "max"
+       ],
+       "days_to_show": 700,
+       "entities": [
+        "sensor.eg4_1_inverter_temperature",
+        "sensor.eg4_2_inverter_temperature"
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "statistics-graph",
+       "title": "Peak solar power per day (W)",
+       "chart_type": "line",
+       "period": "day",
+       "stat_types": [
+        "max"
+       ],
+       "days_to_show": 700,
+       "entities": [
+        "sensor.eg4_1_pv_power",
+        "sensor.eg4_2_pv_power"
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    }
+   ]
   }
  ]
 }
