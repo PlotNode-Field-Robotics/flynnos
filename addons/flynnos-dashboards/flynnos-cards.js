@@ -281,6 +281,14 @@ function resample(points, t0, t1, n, maxGap = Infinity) {
   }
   return out;
 }
+/* HA only writes a history row when a value changes, so a healthy steady sensor has no recent row. The current
+   state's last_reported (falls back to last_updated) proves it was still reporting: add it as a closing point. */
+function withTail(points, st, now = Date.now()) {
+  if (!st || gone(st)) return points;
+  const lr = Date.parse(st.last_reported || st.last_updated || '');
+  const lastT = points.length ? points[points.length - 1].t : -Infinity;
+  return Number.isFinite(lr) && lr > lastT && lr <= now + 5000 ? points.concat([{ t: lr, v: st.state }]) : points;
+}
 /* index ranges [a, b] of consecutive non-null values; charts draw one segment per range */
 function runs(a) { const r = []; let s0 = null; a.forEach((v, i) => { if (v != null) { if (s0 == null) s0 = i; } else if (s0 != null) { r.push([s0, i - 1]); s0 = null; } }); if (s0 != null) r.push([s0, a.length - 1]); return r; }
 const pathOf = (a, X, Y) => runs(a).map(([p, q]) => a.slice(p, q + 1).map((v, k) => (k ? 'L' : 'M') + X(p + k).toFixed(1) + ',' + Y(v).toFixed(1)).join('')).join('');
@@ -838,7 +846,7 @@ class HistoryCard extends FO {
     /* never extrapolate: null before an entity's first real point and across gaps longer than GAP ms
        (power 30 min, SOC and the rest 3 h, since SOC can sit flat for hours without a new row) */
     const gapFor = (id) => (/_power$/.test(id) ? 30 : /_soc$/.test(id) ? 180 : 60) * 60000;
-    const data = this.need('hist', async () => { const r = await history(h, ids, t0, t1); const o = {}; ids.forEach((i) => { o[i] = resample(pts(r[i]), t0, t1, n, gapFor(i)).map(numv); }); return o; }, 180000);
+    const data = this.need('hist', async () => { const r = await history(h, ids, t0, t1); const o = {}; ids.forEach((i) => { o[i] = resample(withTail(pts(r[i]), S(h, i)), t0, t1, n, gapFor(i)).map(numv); }); return o; }, 180000);
     const title = c.title || (c.mode === 'battery' ? `Battery power · last ${c.hours} h` : 'History');
     if (!ids.length) return this.frame(`<div class="empty">nothing to chart</div>`, { title });
     if (!data) return this.frame(`<div class="empty">loading history…</div>`, { title });
@@ -1126,8 +1134,10 @@ class StatusTile extends FO {
     const lc = ses.length ? Math.max(...ses.map((s) => new Date(s.last_changed || 0).getTime())) : null;
     const ms = c.metric ? S(h, c.metric.entity) : null; const mv = ms && !gone(ms) ? parseFloat(ms.state) : null;
     const t1 = Date.now(); const t0 = t1 - c.hours * 3600000; const n = 96;
-    /* continuously reporting sensors: no new row for 2 h is unknown (grey), not "still up". Binary sensors only record changes, so they hold. */
-    const data = this.need('h' + key, async () => { const r = await history(h, list.slice(0, 8), t0, t1); return list.slice(0, 8).map((e) => resample(pts(r[e]), t0, t1, n, /^sensor\./.test(e) ? 2 * 3600e3 : Infinity)); }, 300000);
+    /* HA writes a row only on change, so a quiet-but-healthy sensor must stay "up". A sensor goes grey only after its
+       current state has not been reported for 2 h (last_reported); an unavailable state is a row of its own. */
+    const stale = (e, now = Date.now()) => { const st = S(h, e); const lr = st ? Date.parse(st.last_reported || st.last_updated || '') : NaN; return /^sensor\./.test(e) && Number.isFinite(lr) && now - lr > 2 * 3600e3 ? lr + 2 * 3600e3 : null; };
+    const data = this.need('h' + key, async () => { const r = await history(h, list.slice(0, 8), t0, t1); return list.slice(0, 8).map((e) => { const o = resample(withTail(pts(r[e]), S(h, e)), t0, t1, n); const cut = stale(e); if (cut != null) o.forEach((x, k) => { if (t0 + k * (t1 - t0) / n > cut) o[k] = null; }); return o; }); }, 300000);
     let bar = ''; let upPct = null;
     if (data) { let okc = 0; let tot = 0; for (let k = 0; k < n; k++) { const v = data.map((a) => a[k]); if (v.every((x) => x == null)) { bar += '<i></i>'; continue; } const good = v.filter((x) => x != null).map((x) => (x === 'on' ? true : x === 'off' ? false : !(x === 'unavailable' || x === 'unknown'))); const g = good.filter(Boolean).length; tot++; if (g === good.length) { okc++; bar += '<i class="ok"></i>'; } else if (g > 0) { okc += g / good.length; bar += '<i class="part"></i>'; } else bar += '<i class="bad"></i>'; } upPct = tot ? okc / tot * 100 : null; }
     else bar = '<i></i>'.repeat(n);
