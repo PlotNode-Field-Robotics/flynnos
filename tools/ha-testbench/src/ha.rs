@@ -267,7 +267,7 @@ impl Ha {
                 Some("form") => {
                     let id = v["flow_id"].as_str().ok_or("no flow_id")?.to_string();
                     let data = if v["step_id"] == "broker" {
-                        json!({"broker": host, "port": port, "username": user, "password": pass, "other_settings": {}})
+                        json!({"broker": host, "port": port, "username": user, "password": pass, "other_settings": {"set_client_cert": false, "set_ca_cert": "off"}})
                     } else {
                         json!({})
                     };
