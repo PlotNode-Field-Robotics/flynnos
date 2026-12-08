@@ -101,9 +101,10 @@ const pw = (w, signed) => {
 /* One shared clock formatter. HA's user setting hass.locale.time_format is '12', '24' or 'language'
    ('system' in older cores); 'language' follows the locale's own hour cycle (en-US = 12 h).
    Unknown or missing settings default to 12 h. Every printed time goes through fmtTime / fmtHour. */
-let TIME12 = true;
+let TIME12 = true; let TFKEY = null;
 function setTimeFmt(h) {
   const tf = h && h.locale && h.locale.time_format;
+  const key = tf + '|' + (h && h.locale && h.locale.language); if (key === TFKEY) return; TFKEY = key; /* hass arrives many times a second: only recompute on a settings change */
   if (tf === '24') { TIME12 = false; return; }
   if (tf === '12') { TIME12 = true; return; }
   if (tf === 'language' || tf === 'system') {
@@ -936,9 +937,9 @@ class HeaderCard extends FO {
     const bits = []; if (b.soc != null) bits.push(`Bank ${b.w > 20 ? 'charging' : b.w < -20 ? 'discharging' : 'idle'} at ${f(b.soc)}%`); if (b.full) bits.push(`full by ${whenAt(b.full.at, b.full.hrs)}`); else if (b.lasts) bits.push(b.lasts.hrs > LONG_H ? 'lasts > 7 days' : `lasts until ${whenAt(b.lasts.at, b.lasts.hrs)} (${inDur(b.lasts.hrs)})`);
     bits.push(`${warn + bad} notice${warn + bad === 1 ? '' : 's'}${info ? `, ${info} info` : ''}`);
     const mode = [1, 2].map((n) => (S(h, INV(n).pre + 'working_mode') || {}).state).find((x) => x && !gone({ state: x }));
-    const wan = S(h, 'binary_sensor.eero_wan_status');
+    const wan = S(h, 'binary_sensor.eero_wan_status'); const eh = eeroHealth(h);
     return `<div class="row"><div><h1>${g}${name ? ', ' + esc(name) : ''}. <span class="${head[0]}">${head[1]}</span></h1><p>${esc(bits.join(' · '))}</p></div>
-<div class="chips">${mode ? `<span class="chip">${esc(String(mode).toUpperCase())}</span>` : ''}${wan ? (wan.state === 'on' && eeroHealth(h) && eeroHealth(h).bad.length ? `<span class="chip warn">DEGRADED · ${eeroHealth(h).online}/${eeroHealth(h).total} EEROS</span>` : `<span class="chip ${wan.state === 'on' ? 'info' : 'bad'}">${wan.state === 'on' ? 'ONLINE' : 'WAN DOWN'}</span>`) : ''}${warn + bad ? `<span class="chip warn">${warn + bad} NOTICE${warn + bad > 1 ? 'S' : ''}</span>` : ''}</div></div>`;
+<div class="chips">${mode ? `<span class="chip">${esc(String(mode).toUpperCase())}</span>` : ''}${wan ? (wan.state === 'on' && eh && eh.bad.length ? `<span class="chip warn">DEGRADED · ${eh.online}/${eh.total} EEROS</span>` : `<span class="chip ${wan.state === 'on' ? 'info' : 'bad'}">${wan.state === 'on' ? 'ONLINE' : 'WAN DOWN'}</span>`) : ''}${warn + bad ? `<span class="chip warn">${warn + bad} NOTICE${warn + bad > 1 ? 'S' : ''}</span>` : ''}</div></div>`;
   }
   getGridOptions() { return { columns: 'full' }; }
 }
@@ -1191,7 +1192,7 @@ class StatCard extends FO {
       else if (!m.live) { wait = true; sub = 'eero reader not running yet'; }
       else if (c.source === 'clients') { const nb = new Set(m.nodes.filter((n) => !n.ok).map((n) => n.id)); const on = m.clients.filter((x) => !nb.has(x.hub)).length; val = on; unit = `/ ${m.clients.length}`; sub = nb.size ? `${m.clients.length - on} last seen on offline eeros` : `${m.nodes.length} eero nodes`; }
       else if (c.source === 'weak') { const w = m.clients.filter((x) => x.sig != null && x.sig <= -70); val = w.length; sub = '≤ −70 dBm'; }
-      else if (c.source === 'backhaul' || c.source === 'nodes') { const e = eeroHealth(h); val = `${e.online} / ${e.total}`; unit = 'eeros online'; sub = e.bad.length ? e.bad.map((n) => `${n.name} ${n.tag.toLowerCase()}`).join(' · ') : 'all nodes reporting green'; }
+      else if (c.source === 'backhaul' || c.source === 'nodes') { const e = eeroHealth(h) || { online: 0, total: 0, bad: [] }; val = `${e.online} / ${e.total}`; unit = 'eeros online'; sub = e.bad.length ? e.bad.map((n) => `${n.name} ${n.tag.toLowerCase()}`).join(' · ') : 'all nodes reporting green'; }
       else if (c.source === 'busiest') { const b = m.clients.slice().sort((x, y) => (y.tr || 0) - (x.tr || 0))[0]; val = b && b.tr ? b.name : null; sub = b && b.tr ? `${b.tr.toFixed(1)} Mb/s` : 'no usage data'; }
     } else if (c.entity) { const s = S(h, c.entity); if (!gone(s)) { const x = parseFloat(s.state); val = Number.isFinite(x) ? f(x, c.dp || 0) : s.state; unit = unit || s.attributes.unit_of_measurement || ''; } }
     else if (c.value != null) val = c.value;
