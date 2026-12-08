@@ -60,7 +60,7 @@ jobs:
       fail-fast: false
       matrix:
         # ADD AN APP: one entry here and one in the publish job.
-        app: [eg4-reader, eero-reader]
+        app: [eg4-reader, eero-reader, flynnos-dashboards]
         arch: [aarch64, amd64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,7 +108,7 @@ jobs:
       fail-fast: false
       matrix:
         # ADD AN APP: one entry here and one in the build job.
-        app: [eg4-reader, eero-reader]
+        app: [eg4-reader, eero-reader, flynnos-dashboards]
         arch: [aarch64, amd64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

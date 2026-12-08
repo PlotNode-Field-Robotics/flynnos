@@ -2,7 +2,7 @@
 # repo root. Keep it small and keep local build output out of the image build.
 # Not ignored on purpose: crates/ and tools/ (every workspace member's manifest
 # must be present for `cargo build -p <crate>`), Cargo.lock, rust-toolchain.toml
-# and addons/.
+# and addons/. dashboards/ (the Lovelace JSON) is not in any image.
 .git
 target
 **/target
@@ -12,3 +12,4 @@ arcade
 ci
 scripts
 .github
+dashboards
