@@ -472,3 +472,11 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (18:16).
 1. Dashboards show no fake data or fake activity: nothing may imply data that is not real (e.g. traffic pulses on network links with no measured traffic, an offline node drawn as live). Movement that represents data only follows real values (power-flow dots from watts, pulses on links with measured traffic). Purely decorative styling (glows, gentle drift, spinning rings) is fine and stays (18:19: "these were working why are you removing them?").
 2. Dashboard and card tweaks (HA Lovelace cards, theme, dashboard layout) are done by Claude directly, without a separate reviewer agent. This narrows P4 (independent review per change) for dashboard/UI work only; device code that reads or writes hardware (EG4, EcoFlow, batteries, eero) keeps its independent review.
 3. Workflow (18:17): Claude may tweak the live HA dashboards directly, then push the same change into the repo afterwards so nothing is lost.
+
+## F-055 (2026-12-08 12:13): Mac app redesign scope
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (2026-12-08 11:36, 11:37, 12:13).
+1. The Mac app (PORTAL) gets a full visual redesign. The current character-grid PORTAL becomes the SSH / text-only version.
+2. FlynnOS does not rebuild Home Assistant or solar dashboards. Flynn watches those in HA. FlynnOS may show HA's own dashboards inside the app, ideally the way HA itself serves them.
+3. The earlier asks (Space to switch sections, the keybinding limits) are lifted for this round: Claude has open design rights. The design should use the real Mac menu bar (e.g. Go → the devices FlynnOS connects to).
+4. Text size of the first mockups (15 px rows, 16 px reading) is about right; slightly smaller is fine if space needs it.
+Status: design round in progress; the chosen direction will be recorded as its own decision.
