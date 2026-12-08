@@ -463,3 +463,6 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (16:45–16:53
 ## F-052 addendum (2026-12-07 17:30): EcoFlow power off yes, factory reset no
 Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (17:30).
 1. The EcoFlow app adds **power off** as a Home Assistant button, behind `allow_writes` like every control. **Factory reset is not exposed.**
+
+## F-053 clarification (2026-12-07 17:52)
+Flynn: the HA test bench (F-053.2) is not a blocker until it is built ("we can continue to deploy stuff"). Until then apps go on the Yellow after review; once the bench passes in CI it becomes the gate.
