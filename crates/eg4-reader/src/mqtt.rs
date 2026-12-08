@@ -54,7 +54,11 @@ pub fn connect(
     ));
     // Home Assistant's birth topic follows its discovery prefix.
     let ha_status = format!("{}/status", cfg.discovery_prefix);
-    let (client, mut connection) = Client::new(opts, 64);
+    // Discovery for two inverters is a burst of several hundred messages sent in
+    // one go; a small queue silently dropped part of it (found by the Home
+    // Assistant testbench: entities missing or stuck unavailable). eero-reader
+    // uses the same size.
+    let (client, mut connection) = Client::new(opts, 4096);
     let generation = Arc::new(AtomicU64::new(1));
     let gen2 = Arc::clone(&generation);
     let c2 = client.clone();
