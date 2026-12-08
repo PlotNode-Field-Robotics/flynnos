@@ -85,8 +85,17 @@ with sync_playwright() as p:
             pg.screenshot(path=os.path.join(out, f"{name}.png"), full_page=True)
             want = set(re.findall(r'custom:(flynnos-[a-z0-9-]+)', json.dumps(view)))
             missing = sorted(want - set(cards))
-            check(f"{name}: every flynnos card in the view rendered", bool(want) and not missing,
-                  f"missing {', '.join(missing)}" if missing else ", ".join(sorted(cards)))
+            if want:
+                check(f"{name}: every flynnos card in the view rendered", not missing,
+                      f"missing {', '.join(missing)}" if missing else ", ".join(sorted(cards)))
+            else:
+                # A view built only from HA's standard cards (e.g. History) has no flynnos cards:
+                # require that it rendered cards at all instead of passing on an empty set.
+                hui = pg.evaluate("""() => { let n = 0; const walk = (root) => { for (const el of root.querySelectorAll('*')) {
+                    if (/^hui-.*-card$/.test(el.localName) && el.localName !== 'hui-error-card') n++;
+                    if (el.shadowRoot) walk(el.shadowRoot); } };
+                  walk(document); return n; }""")
+                check(f"{name}: standard HA cards rendered (no flynnos cards in this view)", hui > 0, f"{hui} cards")
             check(f"{name}: no hui-error-card", err_cards == 0, f"{err_cards} error cards")
     # The energy card links into the power view of the live dashboard (url_path DASH).
     link = pg.evaluate("() => { const c = customElements.get('flynnos-energy'); return c && c.defaults ? c.defaults.link : null; }")
