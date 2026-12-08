@@ -459,4 +459,7 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (16:45–16:53
 1. FlynnOS Home Assistant app images (EG4, eero, EcoFlow, Dashboards) are built on GitHub runners (arm64 for the Yellow, amd64 too) and published to GitHub's container registry; the apps' `config.yaml` points at those images, so the Yellow pulls instead of compiling.
 2. A GitHub Actions job runs real Home Assistant Core and Mosquitto with fake devices (EG4 Modbus, EcoFlow port 8055 replay, eero API) and the dashboards in HA's real frontend. Every app passes it before it is installed on the Yellow. The Supervisor install step and real hardware stay on the property.
 3. Reminder (SO-4, R2a): every test GitHub can run runs there; the Mac fast path is only for queued macOS jobs; local runs only for real hardware.
-4. (17:30) The EcoFlow app adds **power off** as a Home Assistant button, behind `allow_writes` like every control. **Factory reset is not exposed.**
+
+## F-052 addendum (2026-12-07 17:30): EcoFlow power off yes, factory reset no
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (17:30).
+1. The EcoFlow app adds **power off** as a Home Assistant button, behind `allow_writes` like every control. **Factory reset is not exposed.**
