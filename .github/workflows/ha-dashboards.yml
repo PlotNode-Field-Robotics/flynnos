@@ -1,0 +1,47 @@
+# Renders every FlynnOS dashboard view with the card harness (synthetic Home
+# Assistant state) at 1440 px and 390 px in headless Chrome, fails on any
+# console error, page error or horizontal overflow, and uploads the screenshots
+# as an artifact. Standing order SO-4: tests run here, not on the agent's machine.
+# Not a required check; it runs when the dashboards, the cards or the theme change.
+name: ha-dashboards
+
+on:
+  pull_request:
+    paths:
+      - "addons/flynnos-dashboards/**"
+      - "dashboards/**"
+      - ".github/workflows/ha-dashboards.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ha-dashboards-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Static checks (syntax, JSON, YAML)
+        run: |
+          cp addons/flynnos-dashboards/flynnos-cards.js "$RUNNER_TEMP/cards.mjs"
+          node --check "$RUNNER_TEMP/cards.mjs"
+          python3 -c "import json;json.load(open('dashboards/flynnos.json'))"
+          python3 -c "import yaml,sys;[yaml.safe_load(open(f)) for f in ('addons/flynnos-dashboards/config.yaml','addons/flynnos-dashboards/themes/flynnos-plotnode.yaml')]"
+          bash -n addons/flynnos-dashboards/run.sh
+      - name: Install Playwright (Python client only; uses the runner's Chrome)
+        run: python3 -m pip install --user playwright==1.63.0
+      - name: Render all views
+        run: python3 addons/flynnos-dashboards/test/shoot.py "$RUNNER_TEMP/shots"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ha-dashboard-screenshots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
