@@ -947,7 +947,7 @@ reg('flynnos-header', HeaderCard, 'Greeting and one-line state of the house');
 
 /* ================= flynnos-energy (overview EN·01) ================= */
 class EnergyCard extends FO {
-  static defaults = { code: 'EN·01', title: 'Energy', max_kw: 5, link: '/flynnos/power' };
+  static defaults = { code: 'EN·01', title: 'Energy', max_kw: 5, link: '/flynnos-home/power' };
   ids(h, c) { return bankIds(h, c).concat([1, 2].flatMap((n) => [INV(n).pre + 'pv_power', INV(n).pre + 'output_power', INV(n).pre + 'inverter_temperature'])); }
   static css = `.top{display:grid;grid-template-columns:180px 1fr;gap:20px;align-items:center}.rw{position:relative;width:170px;height:170px;margin:0 auto}.rw svg{width:100%;height:100%}.rw .cc{position:absolute;inset:0;display:grid;place-content:center;text-align:center}
 .rw .num{font-size:42px}.rw sup{font:600 13px var(--display);vertical-align:top;position:relative;top:4px}
