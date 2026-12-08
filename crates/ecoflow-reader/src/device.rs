@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 
 pub trait Sink {
     fn publish(&mut self, topic: &str, payload: &str, retain: bool);
+    /// Messages that could never be sent (shown on the "MQTT drops" sensor).
+    fn dropped(&self) -> u64 {
+        0
+    }
 }
 
 /// A command from MQTT: the control key and the payload text.
@@ -247,6 +251,7 @@ impl<S: Sink> Engine<S> {
         }
         let mut m = main_state(&self.snap);
         m.insert("last_write".into(), Value::String(self.last_write.clone()));
+        m.insert("mqtt_drops".into(), Value::from(self.sink.dropped()));
         let t = self.topics.state();
         self.sink.publish(&t, &Value::Object(m).to_string(), false);
         self.publish_extras(now);
@@ -671,6 +676,38 @@ mod tests {
                 .last("ecoflow_reader/ecoflow_delta_pro/extra2/availability")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn extra_pack_from_the_fixtures_publishes_state_and_all_its_discovery() {
+        // The extra pack (src 6, num 1) is in the fixtures: it must produce
+        // state, go online and announce every entity (so a missing extra
+        // battery in Home Assistant is not a problem of the engine).
+        let (mut e, t) = engine(false);
+        feed_all(&mut e, t);
+        e.tick(t, 1);
+        let st = e
+            .sink()
+            .last("ecoflow_reader/ecoflow_delta_pro/extra1/state")
+            .expect("extra1 state");
+        let v: Value = serde_json::from_str(st).unwrap();
+        assert!(v.as_object().unwrap().len() > 10);
+        let n = e
+            .sink()
+            .msgs
+            .iter()
+            .filter(|(t, _, r)| *r && t.contains("ecoflow_ecoflow_delta_pro_extra1/"))
+            .count();
+        assert!(n > 40, "only {n} extra1 discovery configs");
+    }
+
+    #[test]
+    fn the_drop_counter_is_in_the_state() {
+        let (mut e, t) = engine(false);
+        feed_all(&mut e, t);
+        e.tick(t, 1);
+        let st: Value = serde_json::from_str(e.sink().last(STATE).unwrap()).unwrap();
+        assert_eq!(st["mqtt_drops"], 0);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::config::Config;
 use crate::controls::{CONTROLS, Kind};
 use crate::device::{self, Engine};
 use crate::log;
-use crate::mqtt::{self, MqttSink};
+use crate::mqtt;
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
@@ -125,19 +125,14 @@ fn serve(cfg: Config) -> Result<(), String> {
         .ok_or("no MQTT broker: the add-on passes it in; for a manual run set ECOFLOW_MQTT_HOST")?;
     let topics = crate::discovery::Topics::new(&cfg.slug);
     let (tx, rx) = mpsc::channel();
-    let (client, generation) = mqtt::connect(&mq, vec![(topics, tx)], cfg.allow_writes);
+    let (sink, generation) = mqtt::connect(&mq, vec![(topics, tx)], cfg.allow_writes);
     let stop = AtomicBool::new(false);
     log::info(&format!(
         "starting: writes {}, publishing every {} s",
         if cfg.allow_writes { "ON" } else { "off" },
         cfg.poll_interval.as_secs()
     ));
-    let engine = Engine::new(
-        cfg.clone(),
-        MqttSink(client),
-        &mq.discovery_prefix,
-        Instant::now(),
-    );
+    let engine = Engine::new(cfg.clone(), sink, &mq.discovery_prefix, Instant::now());
     device::serve(engine, &cfg, &rx, &generation, &stop);
     Ok(())
 }

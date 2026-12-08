@@ -6,7 +6,7 @@ use crate::decode::{self, Snapshot};
 use crate::device::Poller;
 use crate::log;
 use crate::modbus::{Client, ClientOptions, Transport};
-use crate::mqtt::{self, MqttSink};
+use crate::mqtt;
 use crate::registers::{self, Kind, Policy, WriteError, WriteOutcome};
 use crate::serial::Serial;
 use std::sync::atomic::Ordering;
@@ -309,11 +309,11 @@ fn serve(cfg: Config, policy: Policy) -> Result<(), String> {
         routes.push((crate::discovery::Topics::new(&dev.slug), tx));
         channels.push(rx);
     }
-    let (client, generation) = mqtt::connect(&mqtt_cfg, routes, policy.allow_writes);
+    let (base_sink, generation) = mqtt::connect(&mqtt_cfg, routes, policy.allow_writes);
 
     let mut handles = Vec::new();
     for (dev, rx) in cfg.devices.iter().cloned().zip(channels) {
-        let sink = MqttSink(client.clone());
+        let sink = base_sink.clone();
         let generation = generation.clone();
         let (poll, slow) = (cfg.poll_interval, cfg.slow_interval);
         let opts = client_opts(&cfg, &dev, policy);

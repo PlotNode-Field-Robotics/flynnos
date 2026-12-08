@@ -48,8 +48,14 @@ pub fn run<T: Transport, S: Store>(
     if !plausible_login(&who) {
         return Err("that does not look like a phone number or an email".into());
     }
-    let token = api.login_start(&who).map_err(|e| e.to_string())?;
-    let _ = writeln!(out, "eero is sending you a code by SMS or email.");
+    let (token, reply) = api
+        .login_start_reply(&crate::addon::normalize_identity(&who))
+        .map_err(|e| e.to_string())?;
+    let _ = writeln!(
+        out,
+        "eero accepted the request (HTTP {}). It is sending you a code by SMS or email; if none arrives, eero may not know that phone number or email.",
+        reply.status
+    );
     let code = ask(input, out, "Verification code: ")?;
     if code.is_empty() || code.len() > 12 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err("that does not look like a verification code".into());

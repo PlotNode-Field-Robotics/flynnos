@@ -12,6 +12,7 @@
 
 use crate::api::{ApiError, Eero};
 use crate::http::Transport;
+use crate::secret::Secret;
 use crate::session::Store;
 use serde_json::Value;
 
@@ -63,6 +64,51 @@ fn used_up<P: Store>(pending: &P) {
     let _ = pending.save(&crate::secret::Secret::new(USED));
 }
 
+/// Phone numbers are sent the way eero wants them (`+` and digits only, so
+/// `+1 (555) 555-0123` becomes `+15555550123`); emails are lower-cased.
+pub fn normalize_identity(s: &str) -> String {
+    let s = s.trim();
+    if s.contains('@') {
+        return s.to_lowercase();
+    }
+    let digits: String = s.chars().filter(char::is_ascii_digit).collect();
+    if s.starts_with('+') {
+        format!("+{digits}")
+    } else {
+        digits
+    }
+}
+
+/// A short fingerprint of the identity a pending login was started for (FNV-1a
+/// 64, so it is stable between builds). The identity itself is never stored.
+pub fn identity_hash(identity: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in normalize_identity(identity).bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+const WHO: char = '|';
+
+/// The pending file holds `token|identity-hash`. An older file (token only) has
+/// no hash and so never matches an identity.
+fn split_pending(s: &Secret) -> (Secret, Option<String>) {
+    match s.expose().rsplit_once(WHO) {
+        Some((t, h)) => (Secret::new(t), Some(h.to_string())),
+        None => (s.clone(), None),
+    }
+}
+
+fn live_pending<P: Store>(pending: &P) -> Option<(Secret, Option<String>)> {
+    pending
+        .load()
+        .ok()
+        .filter(|t| t.expose() != USED)
+        .map(|t| split_pending(&t))
+}
+
 /// `msg` gets human text for the add-on log (no secrets).
 pub fn login_step<T: Transport, S: Store, P: Store>(
     options: &Value,
@@ -100,12 +146,21 @@ pub fn login_step<T: Transport, S: Store, P: Store>(
         }
     }
     if let Some(code) = code {
-        let Some(token) = pending.load().ok().filter(|t| t.expose() != USED) else {
+        let Some((token, who)) = live_pending(pending) else {
             msg(
                 "A login code was entered but no code was requested. Set login_identity first (and clear login_code).",
             );
             return Step::Failed;
         };
+        if let (Some(id), Some(h)) = (&identity, &who)
+            && identity_hash(id) != *h
+        {
+            used_up(pending);
+            msg(
+                "login_identity was changed after the code was requested, so that code is not for it. Save login_identity again (without login_code) to get a new code.",
+            );
+            return Step::Failed;
+        }
         if code.len() > 12 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
             used_up(pending);
             msg(
@@ -130,8 +185,14 @@ pub fn login_step<T: Transport, S: Store, P: Store>(
                 // a rejected code is spent: the next start with login_identity
                 // set asks eero for a new one instead of waiting forever
                 used_up(pending);
+                let hint = if matches!(&e, ApiError::Status { error, .. } if error.contains("session"))
+                {
+                    " The pending login is no longer valid on eero's side (it expired, or eero never started it for this identity)."
+                } else {
+                    ""
+                };
                 msg(&format!(
-                    "eero rejected the code ({e}). Set login_identity again to get a new one."
+                    "eero rejected the code ({e}).{hint} Set login_identity again to get a new one."
                 ));
                 Step::Failed
             }
@@ -140,29 +201,64 @@ pub fn login_step<T: Transport, S: Store, P: Store>(
     let Some(identity) = identity else {
         return Step::None;
     };
-    if pending.load().is_ok_and(|t| t.expose() != USED) {
-        msg("Waiting for login_code: paste the code eero sent, save, and restart the add-on.");
-        return Step::Waiting;
+    let want = identity_hash(&identity);
+    if let Some((_, who)) = live_pending(pending) {
+        if who.as_deref() == Some(want.as_str()) {
+            msg("Waiting for login_code: paste the code eero sent, save, and restart the add-on.");
+            return Step::Waiting;
+        }
+        msg("login_identity changed since the last code was requested; starting a new login.");
+        used_up(pending);
     }
     if !plausible(&identity) {
         msg("login_identity does not look like a phone number (with +country code) or an email.");
         return Step::Failed;
     }
-    match api.login_start(&identity) {
-        Ok(token) => match pending.save(&token) {
-            Ok(()) => {
-                msg(
-                    "eero is sending a code by SMS or email. Paste it into login_code, save, and restart the add-on.",
-                );
-                Step::CodeSent
+    let sent_to = normalize_identity(&identity);
+    match api.login_start_reply(&sent_to) {
+        Ok((token, reply)) => {
+            match pending.save(&Secret::new(format!("{}{WHO}{want}", token.expose()))) {
+                Ok(()) => {
+                    msg(&format!(
+                        "eero accepted the login request (HTTP {}, reply fields: {}).",
+                        reply.status,
+                        if reply.fields.is_empty() {
+                            "none".to_string()
+                        } else {
+                            reply.fields.join(", ")
+                        }
+                    ));
+                    msg(
+                        "eero is sending a code by SMS or email. Paste it into login_code, save, and restart the add-on. If nothing arrives within a minute, eero may not know this phone number or email: check the country code and that it is an eero admin's login.",
+                    );
+                    Step::CodeSent
+                }
+                Err(e) => {
+                    msg(&format!("Could not keep the pending login: {e}"));
+                    Step::Failed
+                }
             }
-            Err(e) => {
-                msg(&format!("Could not keep the pending login: {e}"));
-                Step::Failed
-            }
-        },
+        }
         Err(e) => {
-            msg(&format!("eero would not send a code: {e}"));
+            let hint = match &e {
+                ApiError::Status { code, error }
+                    if matches!(code, 404 | 422)
+                        || [
+                            "unknown",
+                            "not_found",
+                            "no_such",
+                            "login",
+                            "user",
+                            "identity",
+                        ]
+                        .iter()
+                        .any(|k| error.contains(k)) =>
+                {
+                    " eero does not recognise this phone number or email; use the one on the eero admin account, with the country code."
+                }
+                _ => "",
+            };
+            msg(&format!("eero would not send a code: {e}.{hint}"));
             Step::Failed
         }
     }
@@ -347,5 +443,90 @@ mod tests {
             Step::Failed
         );
         assert!(a.transport.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_phone_is_sent_in_eeros_format_and_the_reply_is_logged() {
+        let (a, s, p) = (api(200), Mem::default(), Mem::default());
+        let (st, log) = run(json!({"login_identity": "+1 (555) 555-0123"}), &a, &s, &p);
+        assert_eq!(st, Step::CodeSent);
+        let seen = a.transport.seen.lock().unwrap();
+        let r = seen.iter().find(|r| r.path == "/2.2/login").unwrap();
+        assert_eq!(r.body.as_deref(), Some(r#"{"login":"+15555550123"}"#));
+        assert!(
+            log.contains("HTTP 200") && log.contains("user_token"),
+            "{log}"
+        );
+        assert!(!log.contains("SYNTHETIC") && !log.contains("5555"), "{log}");
+    }
+
+    #[test]
+    fn an_unknown_identity_is_said_clearly_and_no_code_is_claimed() {
+        let f = Fake::default();
+        f.on(
+            "POST",
+            "/2.2/login",
+            404,
+            r#"{"meta":{"code":404,"error":"error.login.unknown"}}"#,
+        );
+        let (a, s, p) = (Eero::new(f), Mem::default(), Mem::default());
+        let (st, log) = run(json!({"login_identity": "+15555550123"}), &a, &s, &p);
+        assert_eq!(st, Step::Failed);
+        assert!(
+            log.contains("404") && log.contains("does not recognise"),
+            "{log}"
+        );
+        assert!(
+            !log.contains("is sending a code") && !log.contains("5555"),
+            "{log}"
+        );
+        assert!(p.load().is_err());
+    }
+
+    #[test]
+    fn changing_the_identity_starts_a_new_login() {
+        let (a, s, p) = (api(200), Mem::default(), Mem::default());
+        let one = json!({"login_identity": "someone@example.test"});
+        assert_eq!(run(one.clone(), &a, &s, &p).0, Step::CodeSent);
+        assert_eq!(run(one, &a, &s, &p).0, Step::Waiting);
+        let two = json!({"login_identity": "+15555550123"});
+        let (st, log) = run(two.clone(), &a, &s, &p);
+        assert_eq!(st, Step::CodeSent, "{log}");
+        assert_eq!(a.transport.count("POST", "/2.2/login"), 2);
+        assert_eq!(run(two, &a, &s, &p).0, Step::Waiting);
+        // the identity is never in the stored pending login, only its hash
+        let stored = p.load().unwrap();
+        assert!(!stored.expose().contains("5555"));
+        assert!(stored.expose().ends_with(&identity_hash("+15555550123")));
+    }
+
+    #[test]
+    fn a_code_for_a_changed_identity_is_not_sent_to_eero() {
+        let (a, s, p) = (api(200), Mem::default(), Mem::default());
+        run(
+            json!({"login_identity": "someone@example.test"}),
+            &a,
+            &s,
+            &p,
+        );
+        let (st, _) = run(
+            json!({"login_identity": "+15555550123", "login_code": "123456"}),
+            &a,
+            &s,
+            &p,
+        );
+        assert_eq!(st, Step::Failed);
+        assert_eq!(a.transport.count("POST", "/2.2/login/verify"), 0);
+    }
+
+    #[test]
+    fn identity_hash_is_stable_and_format_blind() {
+        assert_eq!(
+            identity_hash("+1 (555) 555-0123"),
+            identity_hash("+15555550123")
+        );
+        assert_eq!(identity_hash("A@B.test"), identity_hash("a@b.test"));
+        assert_ne!(identity_hash("a@b.test"), identity_hash("c@b.test"));
+        assert_eq!(identity_hash("a@b.test").len(), 16);
     }
 }
