@@ -26,7 +26,7 @@ that have a temperature sensor, plus a configured list with one entry, Caravan
    - Themes in `/config/themes/` load only when `configuration.yaml` has
      `frontend: themes: !include_dir_merge_named themes` (new installs do).
 2. Register the resource (admin websocket command):
-   `{"type":"lovelace/resources/create","res_type":"module","url":"/local/flynnos/flynnos-cards.js?v=0.2.0"}`
+   `{"type":"lovelace/resources/create","res_type":"module","url":"/local/flynnos/flynnos-cards.js?v=0.3.0"}`
    (list first with `lovelace/resources` and update with `lovelace/resources/update`
    when it exists).
 3. Create the dashboard once:

@@ -16,7 +16,7 @@
  * FlynnOS status export entities (flynnos_*) are picked up when present and
  * never required.
  */
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const BASE = (() => { try { return new URL('.', import.meta.url).href; } catch (e) { return '/local/flynnos/'; } })();
 
 /* ---------- icons (same set as the approved mockups) ---------- */
@@ -98,7 +98,26 @@ const pw = (w, signed) => {
   const a = Math.abs(w); const p = signed && w > 0 ? '+' : '';
   return a >= 1000 ? [p + (w / 1000).toFixed(2), 'kW'] : [p + Math.round(w), 'W'];
 };
-const hhmm = (d) => d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+/* One shared clock formatter. HA's user setting hass.locale.time_format is '12', '24' or 'language'
+   ('system' in older cores); 'language' follows the locale's own hour cycle (en-US = 12 h).
+   Unknown or missing settings default to 12 h. Every printed time goes through fmtTime / fmtHour. */
+let TIME12 = true;
+function setTimeFmt(h) {
+  const tf = h && h.locale && h.locale.time_format;
+  if (tf === '24') { TIME12 = false; return; }
+  if (tf === '12') { TIME12 = true; return; }
+  if (tf === 'language' || tf === 'system') {
+    try { const lg = tf === 'language' && h.locale.language ? h.locale.language : undefined; TIME12 = !!new Intl.DateTimeFormat(lg, { hour: 'numeric' }).resolvedOptions().hour12; } catch (e) { TIME12 = true; }
+    return;
+  }
+  TIME12 = true;
+}
+const fmtTime = (d) => {
+  const hh = d.getHours(); const mm = String(d.getMinutes()).padStart(2, '0');
+  return TIME12 ? `${hh % 12 || 12}:${mm} ${hh < 12 ? 'AM' : 'PM'}` : `${String(hh).padStart(2, '0')}:${mm}`;
+};
+const fmtHour = (hh) => (TIME12 ? `${hh % 12 || 12} ${hh % 24 < 12 ? 'AM' : 'PM'}` : String(hh).padStart(2, '0'));
+const hhmm = fmtTime;
 const ago = (iso, now = Date.now()) => {
   const s = Math.max(0, (now - new Date(iso).getTime()) / 1000);
   if (!Number.isFinite(s)) return '—';
@@ -116,7 +135,7 @@ function dayOf(at, now = Date.now()) {
   const diff = Math.round((a - b) / 86400e3);
   return diff <= 0 ? '' : diff === 1 ? 'tomorrow' : DAYN[new Date(at).getDay()];
 }
-/* Plain-text projected time: '15:30', 'tomorrow 15:30', 'Wed 15:30', or '> 7 days'. */
+/* Plain-text projected time: '3:30 PM', 'tomorrow 3:30 PM', 'Wed 3:30 PM', or '> 7 days'. */
 function whenAt(at, hrs, now = Date.now()) {
   if (hrs > LONG_H) return '> 7 days';
   const dy = dayOf(at, now); return (dy ? dy + ' ' : '') + hhmm(new Date(at));
@@ -234,6 +253,7 @@ function notices(h, cfg) {
     if (/^(binary_sensor|sensor)\.flynnos_.*(problem|alert)/.test(k) && h.states[k].state === 'on') out.push({ lvl: 'warn', t: (h.states[k].attributes || {}).friendly_name || k, s: 'FlynnOS status export', cat: 'system' });
   }
   const w = S(h, 'binary_sensor.eero_wan_status'); if (w && w.state === 'off') out.push({ lvl: 'bad', t: 'Internet (eero WAN) is down', s: 'The house runs offline until it returns', cat: 'network' });
+  const eh = eeroHealth(h); if (eh) eh.bad.forEach((n) => out.push({ lvl: 'warn', t: `eero ${n.name} is ${n.tag.toLowerCase()}`, s: `${eh.online} of ${eh.total} eeros online; its devices show as last seen`, cat: 'network' }));
   const rank = { bad: 0, warn: 1, info: 2 };
   return out.sort((a, c) => rank[a.lvl] - rank[c.lvl]);
 }
@@ -384,8 +404,8 @@ class FO extends HTMLElement {
    * PAINT_MS (trailing edge, so the last value always shows), and never while
    * the card is detached (HA detaches cards of views that are not shown). */
   set hass(h) {
-    this._hass = h; if (!this._ready) return;
-    const s = this.ids(h, this._cfg).map((i) => { const e = h.states[i]; return e ? e.state : '-'; }).join('|') + (this.sigx ? this.sigx(h, this._cfg) : '') + this._x;
+    this._hass = h; setTimeFmt(h); if (!this._ready) return;
+    const s = (TIME12 ? 'h12|' : 'h24|') + this.ids(h, this._cfg).map((i) => { const e = h.states[i]; return e ? e.state : '-'; }).join('|') + (this.sigx ? this.sigx(h, this._cfg) : '') + this._x;
     if (s !== this._sig) { this._sig = s; this._schedule(); }
   }
   get hass() { return this._hass; }
@@ -791,7 +811,7 @@ function pvChart(data, nowW, W = 384, H = 120, t0h = 6, t1h = 18) {
   const hr = (k) => (k * STEP_MIN) / 60; const XK = (k) => X(hr(k)); const d = pathOf(kw, XK, Y); const ar = areaOf(kw, XK, Y, Y(0));
   let s = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Solar power today"><defs><linearGradient id="ga" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffc247" stop-opacity=".45"/><stop offset="1" stop-color="#ffc247" stop-opacity="0"/></linearGradient></defs>`;
   [0, max / 2, max].forEach((v) => { s += `<line x1="${pl}" x2="${W - pr}" y1="${Y(v)}" y2="${Y(v)}" stroke="#1e2c36"/><text x="${pl - 5}" y="${Y(v) + 3}" text-anchor="end" style="font-size:9px;fill:#5f727d">${v % 1 ? v.toFixed(1) : v}k</text>`; });
-  for (let t = Math.ceil(t0h / 2) * 2; t <= t1h; t += 2) s += `<text x="${X(t)}" y="${H - 4}" text-anchor="middle" style="font-size:9px;fill:#5f727d">${String(t).padStart(2, '0')}</text>`;
+  for (let t = Math.ceil(t0h / 2) * 2; t <= t1h; t += 2) s += `<text x="${X(t)}" y="${H - 4}" text-anchor="middle" style="font-size:9px;fill:#5f727d">${fmtHour(t)}</text>`;
   if (d) s += `<path d="${ar}" fill="url(#ga)"/><path d="${d}" fill="none" stroke="#ffc247" stroke-width="1.8" style="filter:drop-shadow(0 0 4px #ffc247)"/>`;
   const nh = (Date.now() - data.t0) / 3600000; if (nh >= t0h && nh <= t1h) {
     s += `<line x1="${X(nh)}" x2="${X(nh)}" y1="${pt}" y2="${H - pb}" stroke="#e8e4d8" stroke-dasharray="2 3"/>`;
@@ -850,7 +870,7 @@ class HistoryCard extends FO {
     const title = c.title || (c.mode === 'battery' ? `Battery power · last ${c.hours} h` : 'History');
     if (!ids.length) return this.frame(`<div class="empty">nothing to chart</div>`, { title });
     if (!data) return this.frame(`<div class="empty">loading history…</div>`, { title });
-    const hl = (i) => { const d = new Date(t0 + i * STEP_MIN * 60000); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+    const hl = (i) => fmtTime(new Date(t0 + i * STEP_MIN * 60000));
     const stepX = W < 700 ? 48 : 24;
     if (c.mode === 'battery') {
       const ps = packIds(h, c); const pl = 40; const pr = 40; const pt = 10; const pb = 22;
@@ -886,7 +906,8 @@ reg('flynnos-history', HistoryCard, 'History chart: battery power + SOC, or line
 /* ================= flynnos-notices / header ================= */
 class NoticesCard extends FO {
   static defaults = { code: 'AT·02', title: 'Needs attention', limit: 8, categories: null };
-  ids(h, c) { return bankIds(h, c).concat([1, 2].flatMap((n) => [INV(n).up, INV(n).pre + 'warning', INV(n).pre + 'fault', INV(n).pre + 'pv_power']), ['binary_sensor.eero_wan_status', 'sensor.arcade_cpu_usage', 'sensor.arcade_disk_usage'], Object.keys(h.states).filter((k) => k.startsWith('update.') || k.startsWith('binary_sensor.flynnos_'))); }
+  ids(h, c) { return Object.keys(h.states).filter((k) => /topology$/.test(k)).concat(bankIds(h, c)).concat([1, 2].flatMap((n) => [INV(n).up, INV(n).pre + 'warning', INV(n).pre + 'fault', INV(n).pre + 'pv_power']), ['binary_sensor.eero_wan_status', 'sensor.arcade_cpu_usage', 'sensor.arcade_disk_usage'], Object.keys(h.states).filter((k) => k.startsWith('update.') || k.startsWith('binary_sensor.flynnos_'))); }
+  sigx(h, c) { return netSig(h, c); }
   static css = `.nl{display:grid;gap:8px}.n{display:grid;grid-template-columns:auto 1fr;gap:12px;padding:11px 12px;border:1px solid var(--line-2);border-left:2px solid var(--dim);background:rgba(163,181,191,.03)}
 .n.warn{border-left-color:var(--amber);background:rgba(255,194,71,.04)}.n.warn .ico{color:var(--amber)}.n.bad{border-left-color:var(--danger);background:rgba(255,77,77,.05)}.n.bad .ico{color:var(--danger)}.n.info .ico{color:var(--dim)}
 .n b{display:block;font:500 13.5px/1.3 var(--sans);color:var(--bone)}.n small{display:block;margin-top:2px;font:12px/1.4 var(--sans);color:var(--mute)}`;
@@ -903,7 +924,8 @@ reg('flynnos-notices', NoticesCard, 'Notices derived from real entities (inverte
 
 class HeaderCard extends FO {
   static defaults = {};
-  ids(h, c) { return NoticesCard.prototype.ids.call(this, h, c).concat([INV(1).pre + 'working_mode']); }
+  ids(h, c) { return Object.keys(h.states).filter((k) => /topology$/.test(k)).concat(NoticesCard.prototype.ids.call(this, h, c).concat([INV(1).pre + 'working_mode'])); }
+  sigx(h, c) { return netSig(h, c); }
   static css = `h1{font:500 clamp(24px,4.4cqw,40px)/1.15 var(--display);letter-spacing:.01em;color:var(--bone)}h1 span{color:var(--cyan);text-shadow:0 0 18px rgba(57,230,240,.45)}h1 span.w{color:var(--amber);text-shadow:none}h1 span.b{color:var(--danger);text-shadow:none}
 .row{display:flex;justify-content:space-between;align-items:flex-end;gap:12px 24px;flex-wrap:wrap}p{margin-top:6px;color:var(--dim);font:14px var(--sans)}.chips{display:flex;gap:8px;flex-wrap:wrap}`;
   render(h, c) {
@@ -916,7 +938,7 @@ class HeaderCard extends FO {
     const mode = [1, 2].map((n) => (S(h, INV(n).pre + 'working_mode') || {}).state).find((x) => x && !gone({ state: x }));
     const wan = S(h, 'binary_sensor.eero_wan_status');
     return `<div class="row"><div><h1>${g}${name ? ', ' + esc(name) : ''}. <span class="${head[0]}">${head[1]}</span></h1><p>${esc(bits.join(' · '))}</p></div>
-<div class="chips">${mode ? `<span class="chip">${esc(String(mode).toUpperCase())}</span>` : ''}${wan ? `<span class="chip ${wan.state === 'on' ? 'info' : 'bad'}">${wan.state === 'on' ? 'ONLINE' : 'WAN DOWN'}</span>` : ''}${warn + bad ? `<span class="chip warn">${warn + bad} NOTICE${warn + bad > 1 ? 'S' : ''}</span>` : ''}</div></div>`;
+<div class="chips">${mode ? `<span class="chip">${esc(String(mode).toUpperCase())}</span>` : ''}${wan ? (wan.state === 'on' && eeroHealth(h) && eeroHealth(h).bad.length ? `<span class="chip warn">DEGRADED · ${eeroHealth(h).online}/${eeroHealth(h).total} EEROS</span>` : `<span class="chip ${wan.state === 'on' ? 'info' : 'bad'}">${wan.state === 'on' ? 'ONLINE' : 'WAN DOWN'}</span>`) : ''}${warn + bad ? `<span class="chip warn">${warn + bad} NOTICE${warn + bad > 1 ? 'S' : ''}</span>` : ''}</div></div>`;
   }
   getGridOptions() { return { columns: 'full' }; }
 }
@@ -1087,7 +1109,8 @@ class VitalsCard extends FO {
   static defaults = { code: 'SYS·01', title: 'ARCADE vitals', name: 'ARCADE', sub: 'FlynnOS hub',
     cpu: 'sensor.arcade_cpu_usage', temp: 'sensor.arcade_cpu_thermal_0_temperature', mem: 'sensor.arcade_memory_usage', disk: 'sensor.arcade_disk_usage',
     uptime: 'sensor.arcade_uptime', load: 'sensor.arcade_cpu_load', rx: 'sensor.arcade_eth0_rx', tx: 'sensor.arcade_eth0_tx', mem_use: 'sensor.arcade_memory_use', mem_free: 'sensor.arcade_memory_free', disk_used: 'sensor.arcade_disk_used', disk_size: 'sensor.arcade_disk_size' };
-  ids(h, c) { return [c.cpu, c.temp, c.mem, c.disk, c.uptime, c.load, c.rx, c.tx, c.mem_use, c.mem_free, c.disk_used, c.disk_size, 'binary_sensor.eero_wan_status', INV(1).up, INV(2).up].concat(Object.keys(h.states).filter((k) => /^(sensor|binary_sensor)\.flynnos_/.test(k)), packIds(h, c).map((p) => pkId(p, 'soc'))); }
+  ids(h, c) { return Object.keys(h.states).filter((k) => /topology$/.test(k)).concat([c.cpu, c.temp, c.mem, c.disk, c.uptime, c.load, c.rx, c.tx, c.mem_use, c.mem_free, c.disk_used, c.disk_size, 'binary_sensor.eero_wan_status', INV(1).up, INV(2).up].concat(Object.keys(h.states).filter((k) => /^(sensor|binary_sensor)\.flynnos_/.test(k)), packIds(h, c).map((p) => pkId(p, 'soc')))); }
+  sigx(h, c) { return netSig(h, c); }
   static css = GAUGE_CSS + `.v{display:grid;grid-template-columns:200px repeat(4,minmax(0,1fr)) 230px;gap:18px;align-items:center}.who h2{font:600 clamp(26px,3.4cqw,40px)/1 var(--display);letter-spacing:.14em;margin:8px 0 10px;text-shadow:0 0 16px rgba(57,230,240,.35)}.who .sub{display:block;line-height:1.7}
 .svc{border-left:1px solid var(--line-2);padding-left:18px;display:grid;gap:7px;font:500 12px var(--mono)}.svc div{display:flex;align-items:center;gap:8px}.svc span:last-child{margin-left:auto;color:var(--mute);font-size:10.5px}
 @container (max-width:1100px){.v{grid-template-columns:repeat(4,minmax(0,1fr))}.who{grid-column:1/-1}.svc{grid-column:1/-1;border-left:0;border-top:1px solid var(--line-2);padding:14px 0 0}}
@@ -1099,9 +1122,10 @@ class VitalsCard extends FO {
     const svc = [['Home Assistant', true], ['Glances (ARCADE)', !gone(S(h, c.cpu))], ['EG4 reader', [1, 2].some((n) => (S(h, INV(n).up) || {}).state === 'on')], ['Bank reader (batmon)', packIds(h, c).some((p) => pk(h, p, 'soc') != null)]];
     for (const k of Object.keys(h.states)) if (/^(binary_sensor|sensor)\.flynnos_/.test(k)) { const s = h.states[k]; svc.push([(s.attributes.friendly_name || k).replace(/^FlynnOS /i, ''), !gone(s) && s.state !== 'off']); }
     const eero = S(h, 'binary_sensor.eero_wan_status'); if (eero) svc.push(['eero WAN', eero.state === 'on']);
+    const eh = eeroHealth(h); if (eh) svc.push([`eero mesh ${eh.online}/${eh.total}`, eh.bad.length === 0, eh.bad.length < eh.total ? 'degraded' : 'down']);
     return this.frame(`<div class="v"><div class="who"><span class="lbl sm">${esc(c.sub)}</span><h2>${esc(c.name)}</h2><span class="sub">load ${f(N(h, c.load), 2)}<br>net ↓ ${f(N(h, c.rx), 1)} ↑ ${f(N(h, c.tx), 1)} Mb/s</span></div>
 ${g(c.cpu, 'CPU', { unit: '%', sub: 'Glances' })}${g(c.temp, 'TEMP', { kind: 'temp', min: 20, max: 100, warn: 70, crit: 90, sub: 'cpu thermal' })}${g(c.mem, 'MEMORY', { unit: '%', sub: mu != null && mf != null ? `${(mu / 1024).toFixed(1)} / ${((mu + mf) / 1024).toFixed(1)} GiB` : '' })}${g(c.disk, 'DISK', { unit: '%', sub: du != null && ds != null ? `${du.toFixed(1)} / ${ds.toFixed(0)} GiB` : '' })}
-<div class="svc"><span class="lbl sm">Services · ${svc.length}</span>${svc.map(([n, ok]) => `<div><span class="dot sm ${ok ? '' : 'bad'}"></span><span>${esc(n)}</span><span>${ok ? 'ok' : 'down'}</span></div>`).join('')}</div></div>`,
+<div class="svc"><span class="lbl sm">Services · ${svc.length}</span>${svc.map(([n, ok, bad]) => `<div><span class="dot sm ${ok ? '' : bad === 'degraded' ? 'warn' : 'bad'}"></span><span>${esc(n)}</span><span>${ok ? 'ok' : bad || 'down'}</span></div>`).join('')}</div></div>`,
       { chips: `<span class="chip ${up && !gone(up) ? '' : 'bad'}"><span class="dot sm ${up && !gone(up) ? '' : 'bad'}"></span>${up && !gone(up) ? `UP · ${d} D ${String(hr).padStart(2, '0')} H` : 'NOT REPORTING'}</span><span class="chip info">GLANCES${Object.keys(h.states).some((k) => k.startsWith('sensor.flynnos_')) ? ' + FLYNNOS EXPORT' : ''}</span>` });
   }
 }
@@ -1112,7 +1136,8 @@ class StatusTile extends FO {
   static defaults = { icon: 'server', hours: 24 };
   list(h, c) { if (c.autodiscover === 'packs') return packIds(h, c).map((p) => pkId(p, 'soc')); return (c.entities || (c.entity ? [c.entity] : [])); }
   all(c) { return c.tiles ? c.tiles.map((t) => ({ ...StatusTile.defaults, ...t })) : [c]; }
-  ids(h, c) { return this.all(c).flatMap((t) => this.list(h, t).concat(t.metric ? [t.metric.entity] : [], t.updating_entity ? [t.updating_entity] : [], t.degraded_if || [])); }
+  ids(h, c) { return this.all(c).flatMap((t) => this.list(h, t).concat(t.metric ? [t.metric.entity] : [], t.updating_entity ? [t.updating_entity] : [], t.degraded_if || [], t.mesh ? Object.keys(h.states).filter((k) => /topology$/.test(k)) : [])); }
+  sigx(h, c) { return this.all(c).some((t) => t.mesh) ? netSig(h, c) : ''; }
   render(h, c) { const ts = this.all(c); if (!c.tiles) return this.tile(h, c, 0); return `<div class="tgrid">${ts.map((t, i) => this.tile(h, t, i)).join('')}</div>`; }
   static css = `.tgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}.tile{display:flex;flex-direction:column;gap:12px}.hd{display:flex;align-items:center;gap:12px}.hd .ic{width:36px;height:36px;border:1px solid var(--line);display:grid;place-items:center;color:var(--cyan);background:rgba(57,230,240,.04);flex:none}
 .hd h3{font:600 17px var(--display);letter-spacing:.08em}.hd small{display:block;font:500 9.5px var(--mono);letter-spacing:.14em;color:var(--mute);text-transform:uppercase}
@@ -1127,7 +1152,7 @@ class StatusTile extends FO {
     const okOf = (s) => (!s ? false : s.state === 'on' ? true : s.state === 'off' ? false : !gone(s));
     const oks = list.map((e) => okOf(S(h, e))); const nok = oks.filter(Boolean).length;
     const upd = c.updating_entity ? S(h, c.updating_entity) : null; const updating = upd && upd.attributes && upd.attributes.in_progress;
-    const deg = (c.degraded_if || []).some((e) => (S(h, e) || {}).state === 'on');
+    const deg = (c.degraded_if || []).some((e) => (S(h, e) || {}).state === 'on') || (c.mesh === 'eero' && !!(eeroHealth(h) || { bad: [] }).bad.length);
     const state = updating ? 'updating' : nok === 0 ? 'down' : nok < list.length || deg ? 'degraded' : 'up';
     const lab = { up: 'UP', degraded: 'DEGRADED', down: 'DOWN', updating: 'UPDATING' }[state]; const dc = { up: '', degraded: 'warn', down: 'bad', updating: 'upd' }[state];
     const ses = list.map((e) => S(h, e)).filter(Boolean); const lu = ses.length ? Math.max(...ses.map((s) => new Date(s.last_updated || s.last_changed || 0).getTime())) : null;
@@ -1162,11 +1187,11 @@ class StatCard extends FO {
     let val = null; let unit = c.unit || ''; let sub = c.sub || ''; let wait = false;
     if (c.source) {
       const m = netModel(h, c);
-      if (c.source === 'wan') { const w = S(h, 'binary_sensor.eero_wan_status'); val = w ? (w.state === 'on' ? 'Online' : 'Down') : null; sub = w ? 'eero gateway WAN status' : 'no WAN entity'; }
+      if (c.source === 'wan') { const w = S(h, 'binary_sensor.eero_wan_status'); const e = eeroHealth(h); val = w ? (w.state === 'on' ? (e && e.bad.length ? 'Degraded' : 'Online') : 'Down') : null; sub = w ? (w.state === 'on' && e && e.bad.length ? `WAN up · ${e.bad.length} eero node${e.bad.length > 1 ? 's' : ''} not online` : 'eero gateway WAN status') : 'no WAN entity'; }
       else if (!m.live) { wait = true; sub = 'eero reader not running yet'; }
-      else if (c.source === 'clients') { val = m.clients.length; unit = `/ ${m.clients.length}`; sub = `${m.nodes.length} eero nodes`; }
+      else if (c.source === 'clients') { const nb = new Set(m.nodes.filter((n) => !n.ok).map((n) => n.id)); const on = m.clients.filter((x) => !nb.has(x.hub)).length; val = on; unit = `/ ${m.clients.length}`; sub = nb.size ? `${m.clients.length - on} last seen on offline eeros` : `${m.nodes.length} eero nodes`; }
       else if (c.source === 'weak') { const w = m.clients.filter((x) => x.sig != null && x.sig <= -70); val = w.length; sub = '≤ −70 dBm'; }
-      else if (c.source === 'backhaul') { const w = m.nodes.filter((x) => !x.gw && x.bh !== 'ethernet' && x.bh !== 'wired'); val = w.length; unit = 'wireless'; sub = 'mesh backhaul links'; }
+      else if (c.source === 'backhaul' || c.source === 'nodes') { const e = eeroHealth(h); val = `${e.online} / ${e.total}`; unit = 'eeros online'; sub = e.bad.length ? e.bad.map((n) => `${n.name} ${n.tag.toLowerCase()}`).join(' · ') : 'all nodes reporting green'; }
       else if (c.source === 'busiest') { const b = m.clients.slice().sort((x, y) => (y.tr || 0) - (x.tr || 0))[0]; val = b && b.tr ? b.name : null; sub = b && b.tr ? `${b.tr.toFixed(1)} Mb/s` : 'no usage data'; }
     } else if (c.entity) { const s = S(h, c.entity); if (!gone(s)) { const x = parseFloat(s.state); val = Number.isFinite(x) ? f(x, c.dp || 0) : s.state; unit = unit || s.attributes.unit_of_measurement || ''; } }
     else if (c.value != null) val = c.value;
@@ -1188,7 +1213,7 @@ class PanelCard extends FO {
       const box = this.shadowRoot.querySelector('.kids'); this._kids.forEach((k) => box.appendChild(k));
     }).catch((e) => { const box = this.shadowRoot.querySelector('.kids'); if (box) box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; });
   }
-  set hass(h) { this._hass = h; (this._kids || []).forEach((k) => { k.hass = h; }); }
+  set hass(h) { this._hass = h; setTimeFmt(h); (this._kids || []).forEach((k) => { k.hass = h; }); }
   get hass() { return this._hass; }
 }
 reg('flynnos-panel', PanelCard, 'Cut-corner frame with a header code around any stock cards');
@@ -1204,9 +1229,14 @@ function netModel(h, c) {
   /* topology values come from the eero cloud and from client-chosen hostnames: coerce numbers, stringify names */
   const num = (v) => { const x = Number(v); return v == null || v === '' || !Number.isFinite(x) ? null : x; };
   const str = (v, d) => String(v == null || v === '' ? (d == null ? '' : d) : v);
-  const nodes = a.nodes.map((n) => ({ id: n.id, name: str(n.name, n.id), gw: !!n.gateway, bh: n.backhaul, bars: num(n.mesh_bars), status: n.status, n: num(n.clients) }));
-  const clients = (Array.isArray(a.clients) ? a.clients : []).map((cl) => { const e = eb[cl.id] || {}; return { id: cl.id, name: str(cl.name, cl.id), type: cl.type, hub: cl.node, sig: num(e.signal_dbm), band: e.band, tr: (num(e.down_mbps) || 0) + (num(e.up_mbps) || 0), conn: cl.connection, ip: cl.ip, maker: cl.maker, bars: num(e.bars) }; });
+  const nodes = a.nodes.map((n) => { const st = str(n.status, '').toLowerCase(); return { id: n.id, name: str(n.name, n.id), gw: !!n.gateway, bh: n.backhaul, bars: num(n.mesh_bars), status: n.status, n: num(n.clients), st, ok: st === 'green', tag: st === 'red' || st === 'offline' ? 'OFFLINE' : st === 'yellow' || st === 'orange' ? 'DEGRADED' : 'UNKNOWN', inf: !!(eb[n.id] && eb[n.id].inferred) }; });
+  const clients = (Array.isArray(a.clients) ? a.clients : []).map((cl) => { const e = eb[cl.id] || {}; return { id: cl.id, name: str(cl.name, cl.id), type: cl.type, hub: cl.node, sig: num(e.signal_dbm), band: e.band, tr: (num(e.down_mbps) || 0) + (num(e.up_mbps) || 0), meas: num(e.down_mbps) != null || num(e.up_mbps) != null, conn: cl.connection, ip: cl.ip, maker: cl.maker, bars: num(e.bars) }; });
   return { live: true, nodes, clients, edges: a.edges || [], updated: a.updated };
+}
+/* Mesh health from the topology: a node is online only when its status is exactly green. */
+function eeroHealth(h) {
+  const m = netModel(h); if (!m.live || !m.nodes.length) return null;
+  const bad = m.nodes.filter((n) => !n.ok); return { total: m.nodes.length, online: m.nodes.length - bad.length, bad };
 }
 /* the topology sensor's state is only a count: watch last_updated so signal and traffic changes repaint too */
 const netSig = (h, c) => { const te = (c && c.topology_entity) || Object.keys(h.states).find((k) => k.startsWith('sensor.') && /topology$/.test(k)); const s = te && h.states[te]; return s ? '|' + s.last_updated : ''; };
@@ -1253,12 +1283,13 @@ class NetworkMap extends FO {
   model(h, c) {
     const m = netModel(h, c); const wan = S(h, 'binary_sensor.eero_wan_status');
     if (m.live) {
-      const hubs = {}; m.nodes.forEach((n) => { hubs[n.id] = { n: n.name, gw: n.gw, cnt: m.clients.filter((x) => x.hub === n.id).length, bh: n.bh }; });
+      const hubs = {}; m.nodes.forEach((n) => { hubs[n.id] = { n: n.name, gw: n.gw, cnt: m.clients.filter((x) => x.hub === n.id).length, bh: n.bh, ok: n.ok, tag: n.tag, inf: n.inf }; });
       const gw = m.nodes.find((n) => n.gw) || m.nodes[0];
-      const devs = m.clients.filter((x) => hubs[x.hub]).map((x) => ({ n: x.name, t: NET_ICON(x.type), hub: x.hub, sig: x.conn === 'wired' ? null : x.sig, tr: x.tr || 0, wired: x.conn === 'wired' }));
-      return { live: true, hubs, gw: gw && gw.id, devs, ble: [] , wan };
+      const devs = m.clients.filter((x) => hubs[x.hub]).map((x) => ({ n: x.name, t: NET_ICON(x.type), hub: x.hub, sig: x.conn === 'wired' ? null : x.sig, tr: x.tr || 0, meas: x.meas, off: !hubs[x.hub].ok, last: hubs[x.hub].n, wired: x.conn === 'wired' }));
+      const measured = devs.some((d) => !d.off && d.meas && d.tr >= 0.3) && !!(gw && gw.ok);
+      return { live: true, hubs, gw: gw && gw.id, devs, ble: [], wan, measured };
     }
-    const hubs = { gw: { n: c.gateway_name, gw: true, cnt: c.known.length } };
+    const hubs = { gw: { n: c.gateway_name, gw: true, cnt: c.known.length, ok: true } };
     const devs = c.known.map((k) => { const s = k.entity && S(h, k.entity); return { n: k.name, t: k.icon, hub: 'gw', sig: null, tr: 0, wired: true, nodata: !s || gone(s) }; });
     const ble = packIds(h, c).map((p) => ({ n: `BMS ··${short(p)}`, ok: pk(h, p, 'soc') != null }));
     return { live: false, hubs, gw: 'gw', devs, ble, wan };
@@ -1270,34 +1301,38 @@ class NetworkMap extends FO {
     s += `<circle cx="${net[0]}" cy="${net[1]}" r="160" fill="url(#rg${sfx})"/>`;
     const wanUp = m.wan ? m.wan.state === 'on' : null; const wcol = wanUp === false ? COL.danger : COL.bone;
     s += `<line x1="${net[0]}" y1="${net[1]}" x2="${gw[0]}" y2="${gw[1]}" stroke="${wcol}" stroke-width="3" stroke-opacity=".7" ${wanUp == null ? 'stroke-dasharray="6 6"' : ''}/>`;
-    if (wanUp) s += pulseL(gw[0], gw[1], net[0], net[1], COL.bone, 1.4, 0, 4);
+    if (wanUp && m.measured) s += pulseL(gw[0], gw[1], net[0], net[1], COL.bone, 1.4, 0, 4);
     let pul = ''; let lines = '';
     Object.entries(hubPos).forEach(([k, [x, y]], i) => {
       if (k === m.gw) return; const hub = m.hubs[k]; const wired = hub.bh === 'ethernet' || hub.bh === 'wired'; const c2 = wired ? COL.bone : COL.cyan;
       const mx = opt.p ? (i % 2 ? x + 200 : x - 200) : (gw[0] + x) / 2 + (i % 2 ? 30 : -30); const my = (gw[1] + y) / 2 + (opt.p ? 0 : (i % 2 ? 40 : -40));
-      lines += `<path d="M${gw[0]},${gw[1]} Q${mx},${my} ${x},${y}" fill="none" stroke="${c2}" stroke-width="2.5" stroke-opacity=".55" stroke-dasharray="${wired ? 'none' : '10 5'}"/>${wired ? '' : `<path d="M${gw[0]},${gw[1]} Q${mx},${my} ${x},${y}" fill="none" stroke="${c2}" stroke-width="2.5" stroke-dasharray="10 5" class="dashmove" style="animation-duration:1.${4 + i}s" opacity=".9" filter="url(#g${sfx})"/>`}`;
+      const bo = !hub.ok; const bc = bo ? COL.ember : c2; const pth = `M${gw[0]},${gw[1]} Q${mx},${my} ${x},${y}`;
+      /* backhaul has no measured traffic, so it is never animated: solid/dashed = reported type, dotted = inferred, ember dashed = node not online */
+      lines += `<path d="${pth}" fill="none" stroke="${bc}" stroke-width="${hub.inf && !bo ? 1.5 : 2.5}" stroke-opacity="${bo ? 0.3 : hub.inf ? 0.4 : 0.55}" stroke-dasharray="${bo ? '8 6' : hub.inf ? '1 5' : wired ? 'none' : '10 5'}" stroke-linecap="round"/>`;
+      if (hub.inf && !bo) lines += `<text x="${(gw[0] + 2 * mx + x) / 4}" y="${(gw[1] + 2 * my + y) / 4 - 6}" text-anchor="middle" style="font-size:${fs - 1.5}px;fill:#5f727d;letter-spacing:.14em">inferred</text>`;
     });
     nodes.forEach((n, i) => {
-      const [hx, hy] = hubPos[n.d.hub] || net; const c2 = n.d.nodata ? COL.mute : sigCol(n.d.sig); const w = 1 + Math.min(4, Math.log10(1 + n.d.tr * 4) * 1.8);
-      lines += `<line x1="${hx}" y1="${hy}" x2="${n.x}" y2="${n.y}" stroke="${c2}" stroke-width="${w}" stroke-opacity="${n.d.sig == null ? 0.5 : 0.45}" ${n.d.nodata ? 'stroke-dasharray="4 4"' : ''}/>`;
-      if (n.d.tr >= 0.3) pul += pulseL(hx, hy, n.x, n.y, c2, n.d.tr > 10 ? 1.1 : n.d.tr > 1 ? 1.8 : 3, (i * 0.37) % 2, w + 1);
+      const [hx, hy] = hubPos[n.d.hub] || net; const c2 = n.d.off ? COL.ember : n.d.nodata ? COL.mute : sigCol(n.d.sig); const w = n.d.off || !n.d.meas ? 1.2 : 1 + Math.min(4, Math.log10(1 + n.d.tr * 4) * 1.8);
+      lines += `<line x1="${hx}" y1="${hy}" x2="${n.x}" y2="${n.y}" stroke="${c2}" stroke-width="${w}" stroke-opacity="${n.d.off ? 0.22 : n.d.sig == null ? 0.5 : 0.45}" ${n.d.nodata || n.d.off ? 'stroke-dasharray="4 4"' : ''}/>`;
+      if (!n.d.off && n.d.meas && n.d.tr >= 0.3) pul += pulseL(hx, hy, n.x, n.y, c2, n.d.tr > 10 ? 1.1 : n.d.tr > 1 ? 1.8 : 3, (i * 0.37) % 2, w + 1);
     });
     s += `<g class="layer">${L.wifi ? lines + pul : ''}</g>`;
     if (L.ble && m.ble.length) {
       const yl = nodes.find((n) => n.d.n === 'Home Assistant') || nodes[nodes.length - 1]; const away = Math.atan2(yl.y - gw[1], yl.x - gw[0]);
       s += '<g>'; m.ble.forEach((b, i) => { const a = opt.bleRow ? 0 : away + (i - (m.ble.length - 1) / 2) * 0.36; const R = opt.bleR; const x = opt.bleRow ? 70 + i * 76 : yl.x + Math.cos(a) * R; const y = opt.bleRow ? opt.bleRow + (i % 2 ? 28 : 0) : yl.y + Math.sin(a) * R; const cl = b.ok ? COL.eco : COL.mute;
-        s += `<line x1="${yl.x}" y1="${yl.y}" x2="${x}" y2="${y}" stroke="${cl}" stroke-width="1.5" stroke-dasharray="1 4" stroke-linecap="round" class="dashmove"/><g transform="translate(${x},${y})"><path d="M0,-9 L8,-4.5 L8,4.5 L0,9 L-8,4.5 L-8,-4.5Z" fill="#07090c" stroke="${cl}" stroke-width="1.2"/><svg x="-6" y="-6" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="${cl}" stroke-width="2" stroke-linecap="round">${ICONS.battery}</svg><text x="${opt.bleRow ? 0 : Math.cos(a) > 0 ? 12 : -12}" y="${opt.bleRow ? (i % 2 ? 24 : -14) : 3.5}" text-anchor="${opt.bleRow ? 'middle' : Math.cos(a) > 0 ? 'start' : 'end'}" style="font-size:${fs - 1.5}px;fill:${cl}">${esc(b.n)}</text></g>`; });
+        s += `<line x1="${yl.x}" y1="${yl.y}" x2="${x}" y2="${y}" stroke="${cl}" stroke-width="1.5" stroke-dasharray="1 4" stroke-linecap="round"/><g transform="translate(${x},${y})"><path d="M0,-9 L8,-4.5 L8,4.5 L0,9 L-8,4.5 L-8,-4.5Z" fill="#07090c" stroke="${cl}" stroke-width="1.2"/><svg x="-6" y="-6" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="${cl}" stroke-width="2" stroke-linecap="round">${ICONS.battery}</svg><text x="${opt.bleRow ? 0 : Math.cos(a) > 0 ? 12 : -12}" y="${opt.bleRow ? (i % 2 ? 24 : -14) : 3.5}" text-anchor="${opt.bleRow ? 'middle' : Math.cos(a) > 0 ? 'start' : 'end'}" style="font-size:${fs - 1.5}px;fill:${cl}">${esc(b.n)}</text></g>`; });
       s += `<text x="${opt.bleRow ? 300 : yl.x + Math.cos(away + 1.25) * (opt.bleR + 30)}" y="${opt.bleRow ? opt.bleRow + 62 : yl.y + Math.sin(away + 1.25) * (opt.bleR + 30) + 24}" text-anchor="middle" style="font-size:${fs - 1.5}px;fill:${COL.eco};letter-spacing:.18em;opacity:.8">BLE · BATMON (ON HOME ASSISTANT)</text></g>`;
     }
     nodes.forEach((n, i) => {
-      const c2 = n.d.nodata ? COL.mute : sigCol(n.d.sig); const r = opt.nr; const nm = n.d.n.length > 18 ? n.d.n.slice(0, 17) + '…' : n.d.n;
-      s += `<g class="float" style="--fd:${5 + i % 5}s;--dl:-${i % 7}s;--fx:${i % 3 - 1}px;--fy:${i % 2 ? 2 : -2}px"><circle cx="${n.x}" cy="${n.y}" r="${r}" fill="#0a0f14" stroke="${c2}" stroke-width="1.3" ${n.d.nodata ? 'stroke-dasharray="3 3"' : ''}/><svg x="${n.x - r * 0.62}" y="${n.y - r * 0.62}" width="${r * 1.24}" height="${r * 1.24}" viewBox="0 0 24 24" fill="none" stroke="${n.d.sig == null ? (n.d.nodata ? COL.mute : COL.bone) : c2}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${ICONS[n.d.t] || ICONS.chip}</svg>
-<rect x="${n.x - nm.length * fs * 0.31}" y="${n.y + r + 4}" width="${nm.length * fs * 0.62}" height="${fs + 4}" fill="#07090c" fill-opacity=".7"/><text x="${n.x}" y="${n.y + r + fs + 2}" text-anchor="middle" style="font-size:${fs}px;fill:${n.d.nodata ? '#5f727d' : '#c9c4b6'}">${esc(nm)}</text></g>`;
+      const off = !!n.d.off; const c2 = off ? COL.ember : n.d.nodata ? COL.mute : sigCol(n.d.sig); const r = opt.nr; const nm = n.d.n.length > 18 ? n.d.n.slice(0, 17) + '…' : n.d.n;
+      s += `<g class="float" style="--fd:${5 + i % 5}s;--dl:-${i % 7}s;--fx:${i % 3 - 1}px;--fy:${i % 2 ? 2 : -2}px${off ? ';opacity:.55' : ''}"><circle cx="${n.x}" cy="${n.y}" r="${r}" fill="#0a0f14" stroke="${c2}" stroke-width="1.3" ${n.d.nodata || off ? 'stroke-dasharray="3 3"' : ''}/><svg x="${n.x - r * 0.62}" y="${n.y - r * 0.62}" width="${r * 1.24}" height="${r * 1.24}" viewBox="0 0 24 24" fill="none" stroke="${n.d.sig == null ? (n.d.nodata ? COL.mute : COL.bone) : c2}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${ICONS[n.d.t] || ICONS.chip}</svg>
+<rect x="${n.x - nm.length * fs * 0.31}" y="${n.y + r + 4}" width="${nm.length * fs * 0.62}" height="${fs + 4}" fill="#07090c" fill-opacity=".7"/><text x="${n.x}" y="${n.y + r + fs + 2}" text-anchor="middle" style="font-size:${fs}px;fill:${n.d.nodata ? '#5f727d' : '#c9c4b6'}">${esc(nm)}</text>${off ? `<text x="${n.x}" y="${n.y + r + fs * 2 + 5}" text-anchor="middle" style="font-size:${fs - 2}px;fill:${COL.ember}">last seen on ${esc(String(n.d.last).slice(0, 16))}</text>` : ''}</g>`;
     });
     Object.entries(hubPos).forEach(([k, [x, y]]) => {
-      const H2 = m.hubs[k]; const S2 = opt.hs; const nm = H2.n.toUpperCase().slice(0, 22);
-      s += `<g><circle cx="${x}" cy="${y}" r="${S2 * 0.95}" fill="none" stroke="#39e6f0" stroke-opacity=".35" stroke-dasharray="2 5" class="spinr"/><rect x="${x - S2 / 2}" y="${y - S2 / 2}" width="${S2}" height="${S2}" rx="${S2 * 0.32}" fill="#0b1015" stroke="#39e6f0" stroke-width="1.6" filter="url(#g${sfx})"/><circle cx="${x}" cy="${y}" r="3.5" fill="#39e6f0" filter="url(#g${sfx})"/>
-<rect x="${x - nm.length * fs * 0.48}" y="${y + S2 / 2 + 4}" width="${nm.length * fs * 0.96}" height="${fs * 2 + 14}" fill="#07090c" fill-opacity=".85"/><text x="${x}" y="${y + S2 / 2 + fs + 8}" text-anchor="middle" style="font-size:${fs + 1.5}px;fill:#e8e4d8;letter-spacing:.12em;font-weight:600">${esc(nm)}</text><text x="${x}" y="${y + S2 / 2 + fs * 2 + 11}" text-anchor="middle" style="font-size:${fs - 1.5}px;fill:${H2.gw ? '#39e6f0' : '#5f727d'};letter-spacing:.16em">${H2.gw ? 'GATEWAY' : 'NODE'} · ${H2.cnt} ${m.live ? 'DEV' : 'KNOWN'}</text></g>`;
+      const H2 = m.hubs[k]; const S2 = opt.hs; const nm = H2.n.toUpperCase().slice(0, 22); const hoff = H2.ok === false; const hc = hoff ? COL.ember : '#39e6f0';
+      const tagW = (H2.tag || '').length * (fs - 1) * 0.75 + 12;
+      s += `<g${hoff ? ' opacity=".7"' : ''}><circle cx="${x}" cy="${y}" r="${S2 * 0.95}" fill="none" stroke="${hc}" stroke-opacity=".35" stroke-dasharray="2 5" ${hoff ? '' : 'class="spinr"'}/><rect x="${x - S2 / 2}" y="${y - S2 / 2}" width="${S2}" height="${S2}" rx="${S2 * 0.32}" fill="#0b1015" stroke="${hc}" stroke-width="1.6" ${hoff ? 'stroke-dasharray="5 4"' : `filter="url(#g${sfx})"`}/><circle cx="${x}" cy="${y}" r="3.5" fill="${hc}" ${hoff ? '' : `filter="url(#g${sfx})"`}/>${hoff ? `<rect x="${x - tagW / 2}" y="${y - S2 / 2 - fs - 12}" width="${tagW}" height="${fs + 5}" fill="#07090c" stroke="${COL.ember}" stroke-width="1"/><text x="${x}" y="${y - S2 / 2 - 7}" text-anchor="middle" style="font-size:${fs - 1}px;fill:${COL.ember};letter-spacing:.14em;font-weight:600">${H2.tag}</text>` : ''}
+<rect x="${x - nm.length * fs * 0.48}" y="${y + S2 / 2 + 4}" width="${nm.length * fs * 0.96}" height="${fs * 2 + 14}" fill="#07090c" fill-opacity=".85"/><text x="${x}" y="${y + S2 / 2 + fs + 8}" text-anchor="middle" style="font-size:${fs + 1.5}px;fill:#e8e4d8;letter-spacing:.12em;font-weight:600">${esc(nm)}</text><text x="${x}" y="${y + S2 / 2 + fs * 2 + 11}" text-anchor="middle" style="font-size:${fs - 1.5}px;fill:${hoff ? COL.ember : H2.gw ? '#39e6f0' : '#5f727d'};letter-spacing:.16em">${H2.gw ? 'GATEWAY' : 'NODE'} · ${H2.cnt} ${hoff ? 'LAST SEEN' : m.live ? 'DEV' : 'KNOWN'}</text></g>`;
     });
     const [cx, cy] = net;
     s += `<g><circle cx="${cx}" cy="${cy}" r="44" fill="none" stroke="#e8e4d8" stroke-opacity=".25" stroke-dasharray="1 6" class="spinr rev"/><circle cx="${cx}" cy="${cy}" r="32" fill="#07090c" stroke="${wcol}" stroke-width="1.4"/><svg x="${cx - 17}" y="${cy - 17}" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="${wcol}" stroke-width="1.2">${ICONS.globe}</svg><circle cx="${cx}" cy="${cy}" r="32" fill="none" stroke="#e8e4d8" class="ping"/>
@@ -1314,7 +1349,7 @@ class NetworkMap extends FO {
     const svgP = this.draw(m, 600, HP, [300, 80], posP, { L: 104, Lh: Object.fromEntries(ids.map((id) => [id, id === gwId ? 178 : 110])), ax: 0.38, K: 4200, core: 90, pad: 44, fs: 14, nr: 18, hs: 44, bleR: 84, p: 1, bleRow: HP - 110 }, 'P');
     const L = this.layers(); const tg = (k, label, col, icn, on) => `<button class="tg ${on ? 'on' : ''}" data-l="${k}" style="--c:${col}">${ico(icn)}${label}</button>`;
     return this.frame(`${m.live ? '' : `<div class="wait">eero reader not running yet · showing known infrastructure only · no client or signal data yet</div>`}${svgL}${svgP}
-<div class="maplegend"><span style="color:var(--cyan)"><i></i>Strong ≥ −60 dBm</span><span style="color:var(--amber)"><i></i>Fair −60..−70</span><span style="color:var(--ember)"><i></i>Weak &lt; −70</span><span style="color:var(--bone)"><i></i>Wired</span><span style="color:var(--eco)"><i style="background:none;border-top:1px dotted currentColor;box-shadow:none"></i>BLE</span><span style="margin-left:auto">${m.live ? 'Thickness = traffic · pulses = activity' : 'Dashed = no data'}</span></div>`,
+<div class="maplegend"><span style="color:var(--cyan)"><i></i>Strong ≥ −60 dBm</span><span style="color:var(--amber)"><i></i>Fair −60..−70</span><span style="color:var(--ember)"><i></i>Weak &lt; −70</span><span style="color:var(--bone)"><i></i>Wired</span><span style="color:var(--eco)"><i style="background:none;border-top:1px dotted currentColor;box-shadow:none"></i>BLE</span><span style="margin-left:auto">${m.live ? 'Thickness = measured traffic' : 'Dashed = no data'}</span></div>${m.live ? `<div class="maplegend" style="border-top:0;padding-top:0;margin-top:0"><span>Pulses = measured traffic · dotted = inferred link</span></div>` : ''}`,
     { chips: `${tg('wifi', 'Wi-Fi', COL.cyan, 'wifi', L.wifi)}${tg('ble', 'BLE', COL.eco, 'bt', L.ble)}` });
   }
 }
@@ -1333,12 +1368,12 @@ td{padding:8px 10px;border-bottom:1px solid rgba(30,44,54,.6);color:var(--soft);
   render(h, c) {
     const m = netModel(h, c);
     if (!m.live) return this.frame(`<div class="empty">${ico('wifi')}eero reader not running yet<br>clients appear here once it publishes its topology</div>`, { cls: 'ghost', chips: `<span class="chip mute">0 devices</span>` });
-    const hub = {}; m.nodes.forEach((n) => { hub[n.id] = n.name; });
+    const hub = {}; const offHub = new Set(); m.nodes.forEach((n) => { hub[n.id] = n.name; if (!n.ok) offHub.add(n.id); });
     const rows = m.clients.slice().sort((x, y) => (hub[x.hub] || '').localeCompare(hub[y.hub] || '') || x.name.localeCompare(y.name));
     return this.frame(`<div class="tw"><table><thead><tr><th>Device</th><th class="hm">Maker</th><th>IP</th><th class="hm">eero</th><th class="hm">Band</th><th>Signal</th><th class="hm">Traffic</th></tr></thead><tbody>${rows.map((r) => {
       const col = sigCol(r.sig); const bars = r.sig == null ? 0 : r.sig >= -55 ? 4 : r.sig >= -62 ? 3 : r.sig >= -70 ? 2 : 1;
-      return `<tr><td class="nm">${ico(NET_ICON(r.type))}${esc(r.name)}</td><td class="hm">${esc(r.maker || '—')}</td><td>${esc(r.ip || '—')}</td><td class="hm"><span class="hubtag">${esc(hub[r.hub] || '—')}</span></td><td class="hm">${esc(r.band || (r.conn === 'wired' ? 'Wired' : '—'))}</td>
-<td>${r.sig == null ? '<span class="c-mute">— wired</span>' : `<span class="sig">${[1, 2, 3, 4].map((i) => `<i style="${i <= bars ? `background:${col};box-shadow:0 0 4px ${col}` : ''}"></i>`).join('')}</span><span style="color:${col}">${r.sig}</span>`}</td><td class="hm">${r.tr >= 0.9995 ? r.tr.toFixed(r.tr < 10 ? 1 : 0) + ' Mb/s' : r.tr > 0 ? Math.round(r.tr * 1000) + ' kb/s' : '—'}</td></tr>`; }).join('')}</tbody></table></div>`, { chips: `<span class="chip">${rows.length} devices</span>` });
+      return `<tr><td class="nm">${ico(NET_ICON(r.type))}${esc(r.name)}</td><td class="hm">${esc(r.maker || '—')}</td><td>${esc(r.ip || '—')}</td><td class="hm"><span class="hubtag">${esc(hub[r.hub] || '—')}${offHub.has(r.hub) ? ' · offline' : ''}</span></td><td class="hm">${esc(r.band || (r.conn === 'wired' ? 'Wired' : '—'))}</td>
+<td>${r.sig == null ? '<span class="c-mute">— wired</span>' : `<span class="sig">${[1, 2, 3, 4].map((i) => `<i style="${i <= bars ? `background:${col};box-shadow:0 0 4px ${col}` : ''}"></i>`).join('')}</span><span style="color:${col}">${r.sig}</span>`}</td><td class="hm">${offHub.has(r.hub) ? 'last seen' : r.tr >= 0.9995 ? r.tr.toFixed(r.tr < 10 ? 1 : 0) + ' Mb/s' : r.tr > 0 ? Math.round(r.tr * 1000) + ' kb/s' : '—'}</td></tr>`; }).join('')}</tbody></table></div>`, { chips: `<span class="chip">${rows.length} devices</span>` });
   }
 }
 reg('flynnos-device-table', DeviceTable, 'Client inventory from the eero reader topology');

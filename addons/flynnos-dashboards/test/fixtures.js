@@ -2,7 +2,7 @@
  * pack ids, names and values are made up, shaped like what the readers publish. */
 export const NOW = Date.now();
 const st = (id, state, attrs = {}) => ({ entity_id: id, state: String(state), attributes: attrs, last_changed: new Date(NOW - 3 * 3600e3).toISOString(), last_updated: new Date(NOW - 4e3).toISOString() });
-export function states({ topo = false, down = false, dis = false } = {}) {
+export function states({ topo = false, down = false, dis = false, red = false } = {}) {
   const S = {}; const add = (id, state, a) => { S[id] = st(id, state, a); };
   const PACKS = [['aa01', 85, 7.8], ['bb02', 91, 7.1], ['cc03', 93, 6.4], ['dd04', 81, 8.3], ['ee05', 81, 8.1], ['ff06', 72, 9.0]];
   /* dis: the bank is discharging about 485 W at 91 % of ~30 kWh, so the runtime is a day or more (multi-day case) */
@@ -36,12 +36,15 @@ export function states({ topo = false, down = false, dis = false } = {}) {
   add('light.first_light', 'on', { friendly_name: 'First light' }); add('light.second_light', 'off', { friendly_name: 'Second light' });
   ['Camera A', 'Camera B', 'Camera C'].forEach((n, i) => add('camera.cam_' + 'abc'[i], 'idle', { friendly_name: n }));
   add('event.cam_a_motion', new Date(NOW - 20 * 60e3).toISOString(), { friendly_name: 'Camera A motion' }); add('event.cam_b_ding', new Date(NOW - 3 * 3600e3).toISOString(), { friendly_name: 'Camera B ding' });
-  if (topo) {
-    const nodes = [{ id: 'node:1', name: 'Node A', gateway: true, backhaul: 'ethernet', status: 'green', clients: 7 }, { id: 'node:2', name: 'Node B', gateway: false, backhaul: 'wireless', mesh_bars: 4, status: 'green', clients: 4 }, { id: 'node:3', name: 'Node C', gateway: false, backhaul: 'wireless', mesh_bars: 2, status: 'green', clients: 3 }];
+  if (topo || red) {
+    const nodes = [{ id: 'node:1', name: 'Node A', gateway: true, backhaul: 'ethernet', status: 'green', clients: 7 }, { id: 'node:2', name: 'Node B', gateway: false, backhaul: 'wireless', mesh_bars: 4, status: 'green', clients: 4 }, { id: 'node:3', name: 'Node C', gateway: false, backhaul: 'wireless', mesh_bars: 2, status: red ? 'red' : 'green', clients: 3 }];
+    if (red) nodes.push({ id: 'node:4', name: 'Node D', gateway: false, backhaul: 'wireless', status: 'green', clients: 0 });
     const types = ['phone', 'laptop', 'tv', 'stick', 'echo', 'camera', 'light', 'server'];
     const clients = []; const edges = [];
     for (let i = 0; i < 14; i++) { const node = nodes[i % 3].id; const id = 'client:' + i; clients.push({ id, name: `Device ${i + 1}`, type: types[i % 8], connection: i % 7 === 0 ? 'wired' : 'wireless', node, ip: `192.0.2.${20 + i}`, maker: 'Maker ' + (i % 3) });
       edges.push({ from: id, to: node, kind: i % 7 === 0 ? 'ethernet' : 'wifi', signal_dbm: i % 7 === 0 ? undefined : -45 - i * 2.2, band: i % 2 ? '2.4 GHz' : '5 GHz', down_mbps: i % 5 === 0 ? 12 : 0.3 * i, up_mbps: 0.1 }); }
+    /* red: node:3 is offline; backhaul edges are inferred like the real reader's; only some clients carry measured traffic */
+    if (red) { nodes.slice(1).forEach((n) => edges.push({ from: n.id, to: 'node:1', kind: 'backhaul', inferred: true })); edges.forEach((e) => { if (e.from.startsWith('client:') && +e.from.slice(7) % 4 === 1) { delete e.down_mbps; delete e.up_mbps; } }); }
     add('sensor.eero_network_topology', clients.length, { nodes, clients, edges, friendly_name: 'Topology' });
   }
   return S;
