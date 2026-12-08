@@ -16,7 +16,7 @@
  * FlynnOS status export entities (flynnos_*) are picked up when present and
  * never required.
  */
-const VERSION = '0.3.1';
+const VERSION = '0.3.0';
 const BASE = (() => { try { return new URL('.', import.meta.url).href; } catch (e) { return '/local/flynnos/'; } })();
 
 /* ---------- icons (same set as the approved mockups) ---------- */
@@ -507,7 +507,7 @@ class FlowCard extends FO {
 .track{fill:none;stroke-width:2;opacity:.22}.halo{fill:none;stroke-width:9;opacity:.06}
 .dots{fill:none;stroke-width:4.5;stroke-linecap:round;stroke-dasharray:0 18;animation:flow var(--dur) linear infinite}.dots.rev{animation-direction:reverse}
 @keyframes flow{to{stroke-dashoffset:-18}}
-.node-bg{fill:rgba(10,15,20,.96)}.breath{opacity:.5}
+.node-bg{fill:rgba(10,15,20,.96)}.breath{animation:breath 3.2s ease-in-out infinite}
 @keyframes breath{0%,100%{opacity:.35}50%{opacity:.9}}
 .legend{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:6px;padding-top:12px;border-top:1px solid var(--line-2);font:500 10px/1 var(--mono);letter-spacing:.16em;color:var(--mute);text-transform:uppercase}
 .legend span{display:inline-flex;align-items:center;gap:8px}.legend i{width:18px;height:2px;display:inline-block;box-shadow:0 0 6px currentColor;background:currentColor}.legend .r{margin-left:auto}`;
@@ -1269,11 +1269,11 @@ class NetworkMap extends FO {
   ids(h, c) { return ['binary_sensor.eero_wan_status'].concat(c.known.map((k) => k.entity).filter(Boolean), packIds(h, c).map((p) => pkId(p, 'soc')), Object.keys(h.states).filter((k) => /topology$/.test(k) || k.startsWith('device_tracker.'))); }
   static css = `.map{display:block;width:100%;height:auto}.map.portrait{display:none}.map text{font-family:var(--mono)}
 @container (max-width:700px){.map.land{display:none}.map.portrait{display:block}}
-.float{}@keyframes float{from{transform:translate(0,0)}to{transform:translate(var(--fx,2px),var(--fy,-3px))}}
-.spinr{}@keyframes spin{to{transform:rotate(360deg)}}
+.float{animation:float var(--fd,7s) ease-in-out infinite alternate;animation-delay:var(--dl,0s)}@keyframes float{from{transform:translate(0,0)}to{transform:translate(var(--fx,2px),var(--fy,-3px))}}
+.spinr{transform-box:fill-box;transform-origin:center;animation:spin 30s linear infinite}.spinr.rev{animation-duration:46s;animation-direction:reverse}@keyframes spin{to{transform:rotate(360deg)}}
 .pulse{animation:pls var(--pd,2.4s) linear infinite;animation-delay:var(--dl,0s)}@keyframes pls{from{stroke-dashoffset:var(--len)}to{stroke-dashoffset:0}}
-.ping{display:none}@keyframes ping{from{transform:scale(1);opacity:.7}to{transform:scale(1.9);opacity:0}}
-.dashmove{}@keyframes dm{to{stroke-dashoffset:-30}}
+.ping{transform-box:fill-box;transform-origin:center;animation:ping 3s ease-out infinite}@keyframes ping{from{transform:scale(1);opacity:.7}to{transform:scale(1.9);opacity:0}}
+.dashmove{animation:dm 1.5s linear infinite}@keyframes dm{to{stroke-dashoffset:-30}}
 .tg{cursor:pointer;font:500 10px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;padding:6px 10px;border:1px solid var(--faint);color:var(--mute);background:transparent;display:inline-flex;gap:6px;align-items:center}.tg .ico{width:13px;height:13px}.tg.on{color:var(--c);border-color:color-mix(in srgb,var(--c) 55%,transparent);background:color-mix(in srgb,var(--c) 8%,transparent)}
 .maplegend{display:flex;flex-wrap:wrap;gap:8px 22px;padding-top:12px;margin-top:6px;border-top:1px solid var(--line-2);font:500 10px var(--mono);letter-spacing:.14em;color:var(--mute);text-transform:uppercase}.maplegend span{display:inline-flex;align-items:center;gap:8px}.maplegend i{display:inline-block;width:18px;height:2px;background:currentColor;box-shadow:0 0 6px currentColor}
 .wait{margin:0 0 10px;padding:9px 12px;border:1px dashed rgba(255,194,71,.4);color:var(--amber);font:500 10.5px var(--mono);letter-spacing:.14em;text-transform:uppercase;background:rgba(255,194,71,.04)}
