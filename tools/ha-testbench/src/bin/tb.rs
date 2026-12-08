@@ -222,7 +222,6 @@ fn eg4(rep: &mut Report, writes: bool) -> Result<(), String> {
     let text = [
         ("sensor.eg4_1_working_mode", "Off-Grid"),
         ("sensor.eg4_1_warning", "Mains zero crossing lost"),
-        ("sensor.eg4_1_fault", "None"),
         ("binary_sensor.eg4_1_fault_active", "off"),
         ("binary_sensor.eg4_1_up", "on"),
         ("binary_sensor.eg4_2_up", "on"),
@@ -246,6 +245,19 @@ fn eg4(rep: &mut Report, writes: bool) -> Result<(), String> {
             &format!("{e} is {want:?}"),
             got == want,
             format!("got {got:?}"),
+        );
+    }
+    // Finding: the reader publishes the text "None" for no fault, and Home
+    // Assistant reads a payload of "None" as no value, so the sensor shows
+    // "unknown" rather than "None". Pinned here as it is today; if the reader
+    // changes its wording this must change with it.
+    if let Some(v) = ha.state("sensor.eg4_1_fault")? {
+        let s = v["state"].as_str().unwrap_or("");
+        rep.check(
+            g,
+            "sensor.eg4_1_fault shows no fault text (HA turns the payload None into unknown)",
+            s == "unknown" || s == "None",
+            format!("state {s:?}"),
         );
     }
     if let Some(v) = ha.state("binary_sensor.eg4_1_fault_active")? {
