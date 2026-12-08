@@ -28,3 +28,8 @@ EG4 3000EHV-48 register map from HotNoob's PythonProtocolGateway (Apache-2.0,
 protocols/eg4/eg4_3000ehv_v1.holding_registry_map.csv): register numbers, names,
 scales, enumerations and fault and warning bits, reworded in places. The
 license text is crates/eg4-reader/LICENSE-HotNoob-Apache-2.0.
+
+crates/ecoflow-reader (and its Home Assistant add-on in addons/ecoflow-reader) uses
+protocol facts for the EcoFlow DELTA Pro's local Wi-Fi port, read from
+vwt12eh8/hassio-ecoflow (MIT) and rabits/ha-ef-ble (Apache-2.0). No source text
+was copied. Details and license texts: crates/ecoflow-reader/NOTICE.

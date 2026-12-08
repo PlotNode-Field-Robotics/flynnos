@@ -67,6 +67,7 @@ visibility. The Yellow pulls with no credentials, so for each package, once:
 1. Open `https://github.com/orgs/PlotNode-Field-Robotics/packages/container/<aarch64-addon-APP>/settings`
    (for example `aarch64-addon-eg4-reader`, `amd64-addon-eg4-reader`,
    `aarch64-addon-eero-reader`, `amd64-addon-eero-reader`,
+   `aarch64-addon-ecoflow-reader`, `amd64-addon-ecoflow-reader`,
    `aarch64-addon-flynnos-dashboards`, `amd64-addon-flynnos-dashboards`).
 2. Danger Zone, **Change visibility**, choose **Public**, type the package name,
    confirm. (This cannot be undone.)
