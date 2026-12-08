@@ -2,9 +2,11 @@
  * pack ids, names and values are made up, shaped like what the readers publish. */
 export const NOW = Date.now();
 const st = (id, state, attrs = {}) => ({ entity_id: id, state: String(state), attributes: attrs, last_changed: new Date(NOW - 3 * 3600e3).toISOString(), last_updated: new Date(NOW - 4e3).toISOString() });
-export function states({ topo = false, down = false } = {}) {
+export function states({ topo = false, down = false, dis = false } = {}) {
   const S = {}; const add = (id, state, a) => { S[id] = st(id, state, a); };
   const PACKS = [['aa01', 85, 7.8], ['bb02', 91, 7.1], ['cc03', 93, 6.4], ['dd04', 81, 8.3], ['ee05', 81, 8.1], ['ff06', 72, 9.0]];
+  /* dis: the bank is discharging about 485 W at 91 % of ~30 kWh, so the runtime is a day or more (multi-day case) */
+  if (dis) PACKS.forEach((pk, i) => { pk[1] = 91; pk[2] = -1.5 + (i - 2.5) * 0.002; });
   PACKS.forEach(([p, soc, a], i) => {
     const k = (n) => `sensor.pack_${p}_pack_${p}_${n}`;
     add(k('soc'), soc, { unit_of_measurement: '%', device_class: 'battery' }); add(k('current'), a, { unit_of_measurement: 'A' }); add(k('voltage'), (54.2 + i * 0.02).toFixed(2), { unit_of_measurement: 'V' });
@@ -20,7 +22,7 @@ export function states({ topo = false, down = false } = {}) {
   [[1, 3900, 335, 11.6, 283, 1.4, 93.2], [2, 128, 121, 1.1, 0, 0.1, 80.6]].forEach(([n, pv, pvv, pva, out, _x, tf]) => {
     const p = `sensor.eg4_${n}_`;
     add(p + 'pv_power', pv, { unit_of_measurement: 'W' }); add(p + 'pv_voltage', pvv, { unit_of_measurement: 'V' }); add(p + 'pv_current', pva, { unit_of_measurement: 'A' });
-    add(p + 'output_power', out, { unit_of_measurement: 'W' }); add(p + 'output_voltage', 117.5, { unit_of_measurement: 'V' }); add(p + 'battery_power', n === 1 ? 3300 : 110, { unit_of_measurement: 'W' });
+    add(p + 'output_power', out, { unit_of_measurement: 'W' }); add(p + 'output_voltage', 117.5, { unit_of_measurement: 'V' }); add(p + 'battery_power', dis ? (n === 1 ? -420 : -65) : n === 1 ? 3300 : 110, { unit_of_measurement: 'W' });
     add(p + 'inverter_temperature', tf, { unit_of_measurement: '°F', device_class: 'temperature' }); add(p + 'working_mode', 'Off-Grid'); add(p + 'warning', 'Mains zero crossing lost'); add(p + 'fault', 'unknown');
     add(`binary_sensor.eg4_${n}_up`, 'on', { device_class: 'connectivity' }); add(`binary_sensor.eg4_${n}_fault_active`, 'off', { device_class: 'problem' });
   });
@@ -45,10 +47,14 @@ export function states({ topo = false, down = false } = {}) {
   return S;
 }
 /* synthetic history: smooth shapes by entity kind */
-export function histSeries(id, t0, t1, endState) {
+/* late: the battery entities only have history from `late` ms before t1 (history starting mid-window),
+ * and the CPU series has a 3 h hole, so charts must leave both empty instead of extrapolating. */
+export function histSeries(id, t0, t1, opts = {}) {
   const out = []; const step = 5 * 60e3; const hr = (t) => { const d = new Date(t); return d.getHours() + d.getMinutes() / 60; };
   for (let t = t0; t <= t1; t += step) {
     let v; const h = hr(t);
+    if (opts.late && /pack_/.test(id) && t < t1 - opts.late) continue;
+    if (opts.late && /arcade_cpu_usage/.test(id) && t > t1 - 12 * 3600e3 && t < t1 - 9 * 3600e3) continue;
     if (/pv_power/.test(id)) { const k = /eg4_2/.test(id) ? 0.04 : 1; v = Math.max(0, Math.exp(-Math.pow((h - 12.3) / 2.6, 2)) * 4200 * k * (1 + 0.05 * Math.sin(t / 3e5))); if (h < 7.2 || h > 17.4) v = 0; }
     else if (/_power$/.test(id) && /pack_/.test(id)) { const sol = h > 8.5 && h < 16.5; v = sol ? 380 + 120 * Math.sin(t / 9e5) : -(110 + 60 * Math.sin(t / 7e5) + (Math.floor(t / 36e5) % 4 === 0 ? 220 : 0)); }
     else if (/_soc$/.test(id) && /pack_/.test(id)) { v = 55 + 30 * Math.max(0, Math.min(1, (h - 8.5) / 7)) - (h > 16.5 ? (h - 16.5) * 3 : 0) + (h < 8.5 ? 12 : 0); }

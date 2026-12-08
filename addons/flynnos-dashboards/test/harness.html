@@ -22,14 +22,14 @@ const dash = await (await fetch('../../../dashboards/flynnos.json')).json();
 await import('../flynnos-cards.js');
 const V = dash.views.find((v) => v.path === view);
 document.getElementById('bar').innerHTML = '<b>FLYNNOS</b>' + dash.views.map((v) => `<span class="${v.path === view ? 'on' : ''}">${v.title.toUpperCase()}</span>`).join('');
-const S = states({ topo: q.has('topo'), down: q.has('down') });
+const S = states({ topo: q.has('topo'), down: q.has('down'), dis: q.has('dis') });
 const unsubs = [];
 const hass = {
   states: S, user: { name: 'Test User' }, config: { unit_system: { temperature: '°F' } }, hassUrl: (p) => p,
   connection: { subscribeMessage: async (cb) => { const d = new Date(); const fc = Array.from({ length: 6 }, (_, i) => ({ datetime: new Date(d.getTime() + i * 86400e3).toISOString(), condition: ['sunny', 'sunny', 'cloudy', 'cloudy', 'sunny', 'partlycloudy'][i], temperature: 62 + i, templow: 30 + i })); cb({ forecast: fc }); return () => {}; } },
   callService: async () => {},
   callWS: async (m) => {
-    if (m.type === 'history/history_during_period') { const o = {}; m.entity_ids.forEach((id) => { o[id] = histSeries(id, Date.parse(m.start_time), Date.parse(m.end_time)); }); return o; }
+    if (m.type === 'history/history_during_period') { const o = {}; m.entity_ids.forEach((id) => { o[id] = histSeries(id, Date.parse(m.start_time), Date.parse(m.end_time), { late: q.has('late') ? 80 * 60e3 : 0 }); }); return o; }
     return [];
   },
 };
