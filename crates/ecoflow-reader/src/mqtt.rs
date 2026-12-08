@@ -54,7 +54,7 @@ pub fn connect(
     ));
     // Home Assistant's birth topic follows its discovery prefix.
     let ha_status = format!("{}/status", cfg.discovery_prefix);
-    let (client, mut connection) = Client::new(opts, 64);
+    let (client, mut connection) = Client::new(opts, 4096);
     let generation = Arc::new(AtomicU64::new(1));
     let gen2 = Arc::clone(&generation);
     let c2 = client.clone();
