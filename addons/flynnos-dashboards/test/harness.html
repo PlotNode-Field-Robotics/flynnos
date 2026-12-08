@@ -22,10 +22,10 @@ const dash = await (await fetch('../../../dashboards/flynnos.json')).json();
 await import('../flynnos-cards.js');
 const V = dash.views.find((v) => v.path === view);
 document.getElementById('bar').innerHTML = '<b>FLYNNOS</b>' + dash.views.map((v) => `<span class="${v.path === view ? 'on' : ''}">${v.title.toUpperCase()}</span>`).join('');
-const S = states({ topo: q.has('topo'), down: q.has('down'), dis: q.has('dis') });
+const S = states({ topo: q.has('topo'), down: q.has('down'), dis: q.has('dis'), red: q.has('red') });
 const unsubs = [];
 const hass = {
-  states: S, user: { name: 'Test User' }, config: { unit_system: { temperature: '°F' } }, hassUrl: (p) => p,
+  states: S, user: { name: 'Test User' }, config: { unit_system: { temperature: '°F' } }, locale: { language: 'en', time_format: q.get('tf') || '12' }, hassUrl: (p) => p,
   connection: { subscribeMessage: async (cb) => { const d = new Date(); const fc = Array.from({ length: 6 }, (_, i) => ({ datetime: new Date(d.getTime() + i * 86400e3).toISOString(), condition: ['sunny', 'sunny', 'cloudy', 'cloudy', 'sunny', 'partlycloudy'][i], temperature: 62 + i, templow: 30 + i })); cb({ forecast: fc }); return () => {}; } },
   callService: async () => {},
   callWS: async (m) => {

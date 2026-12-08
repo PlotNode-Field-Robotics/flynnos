@@ -7,7 +7,7 @@ from playwright.sync_api import sync_playwright
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 out = sys.argv[1]; os.makedirs(out, exist_ok=True)
 views = sys.argv[2:] or ['overview', 'power', 'batteries', 'network', 'systems']
-extra = [('network', 'topo', 'network-topology-synthetic'), ('batteries', 'down', 'batteries-pack-down'),
+extra = [('network', 'topo', 'network-topology-synthetic'), ('network', 'red', 'network-node-offline'), ('systems', 'red', 'systems-eero-degraded'), ('overview', 'red', 'overview-eero-degraded'), ('overview', 'tf=24', 'overview-24h-clock'), ('batteries', 'down', 'batteries-pack-down'),
          ('overview', 'dis', 'overview-discharge-multiday'), ('batteries', 'dis', 'batteries-discharge-multiday'),
          ('power', 'dis&late', 'power-history-late-start'), ('systems', 'late', 'systems-history-gap')]
 class Q(http.server.SimpleHTTPRequestHandler):

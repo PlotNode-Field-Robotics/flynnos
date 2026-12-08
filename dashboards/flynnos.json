@@ -291,8 +291,8 @@
          "accent": "amber"
         },
         {
-         "label": "Mesh backhaul",
-         "source": "backhaul"
+         "label": "eero mesh",
+         "source": "nodes"
         }
        ],
        "grid_options": {
@@ -407,6 +407,7 @@
          "name": "eero",
          "sub": "Gateway WAN",
          "icon": "eero",
+         "mesh": "eero",
          "entity": "binary_sensor.eero_wan_status"
         },
         {
