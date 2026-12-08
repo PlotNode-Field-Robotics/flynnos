@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 
 pub trait Sink {
     fn publish(&mut self, topic: &str, payload: &str, retain: bool);
+    /// Messages that could never be sent.
+    fn dropped(&self) -> u64 {
+        0
+    }
 }
 
 pub struct Poller<T: Transport, S: Sink> {

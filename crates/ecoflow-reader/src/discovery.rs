@@ -244,6 +244,14 @@ pub fn main_messages(cfg: &Config, prefix: &str) -> Vec<(String, String)> {
     }
     ctx.clear_others("sensor", "last_write", &mut out);
     out.push(ctx.put("sensor", "last_write", p));
+    // Messages the add-on could not hand to the broker (should stay 0).
+    let mut p = sensor_map(&lw, "MQTT drops", &ctx, "mqtt_drops");
+    for k in ["unit_of_measurement", "device_class"] {
+        p.remove(k);
+    }
+    p.insert("state_class".into(), json!("total_increasing"));
+    ctx.clear_others("sensor", "mqtt_drops", &mut out);
+    out.push(ctx.put("sensor", "mqtt_drops", p));
     out.extend(link_messages(cfg, prefix));
     for c in CONTROLS {
         control_entity(c, &ctx, &topics, cfg.allow_writes, &mut out);
@@ -507,7 +515,7 @@ mod tests {
             } else {
                 &main
             };
-            if key == "last_write" {
+            if key == "last_write" || key == "mqtt_drops" {
                 continue;
             }
             assert!(st.contains_key(key), "{t}: state has no `{key}`");

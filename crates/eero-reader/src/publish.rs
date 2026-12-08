@@ -23,6 +23,10 @@ const TOPOLOGY_ATTRS: &str = "flynnos/eero/topology/attributes";
 
 pub trait Sink {
     fn publish(&mut self, topic: &str, payload: &str, retain: bool);
+    /// Messages that could never be sent.
+    fn dropped(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

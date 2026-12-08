@@ -61,6 +61,14 @@ pub fn id_from_link(link: &str) -> Option<String> {
     (!last.is_empty()).then(|| last.to_string())
 }
 
+/// What eero said about an accepted call. Safe to log: no values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub status: u16,
+    /// Names of the fields in eero's `data` object.
+    pub fields: Vec<String>,
+}
+
 pub struct Eero<T: Transport> {
     pub transport: T,
 }
@@ -77,6 +85,18 @@ impl<T: Transport> Eero<T> {
         body: Option<Value>,
         session: Option<&Secret>,
     ) -> Result<Value, ApiError> {
+        self.call_meta(method, path, body, session).map(|(d, _)| d)
+    }
+
+    /// Like `call`, and also what eero said about the call itself (status and
+    /// the names of the reply fields, never their values).
+    fn call_meta(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<Value>,
+        session: Option<&Secret>,
+    ) -> Result<(Value, Reply), ApiError> {
         let req = Request {
             method,
             path: path.to_string(),
@@ -116,7 +136,27 @@ impl<T: Transport> Eero<T> {
         if v.is_null() {
             return Err(ApiError::Parse("not JSON".into()));
         }
-        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+        let data = v.get("data").cloned().unwrap_or(Value::Null);
+        let mut fields: Vec<String> = data
+            .as_object()
+            .map(|o| {
+                o.keys()
+                    .filter(|k| {
+                        k.len() <= 40 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                    .take(12)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        fields.sort();
+        Ok((
+            data,
+            Reply {
+                status: code,
+                fields,
+            },
+        ))
     }
 
     // Login: used only by `eero-reader login`.
@@ -124,7 +164,12 @@ impl<T: Transport> Eero<T> {
     /// Step 1: eero sends a code to the phone or email. Returns the token that
     /// step 2 activates.
     pub fn login_start(&self, identifier: &str) -> Result<Secret, ApiError> {
-        let d = self.call(
+        self.login_start_reply(identifier).map(|(t, _)| t)
+    }
+
+    /// Step 1 with what eero answered (status and field names only).
+    pub fn login_start_reply(&self, identifier: &str) -> Result<(Secret, Reply), ApiError> {
+        let (d, reply) = self.call_meta(
             "POST",
             "/2.2/login",
             Some(json!({ "login": identifier })),
@@ -133,7 +178,7 @@ impl<T: Transport> Eero<T> {
         d.get("user_token")
             .and_then(Value::as_str)
             .filter(|t| !t.is_empty())
-            .map(Secret::new)
+            .map(|t| (Secret::new(t), reply))
             .ok_or_else(|| ApiError::Parse("no user_token in the login reply".into()))
     }
 

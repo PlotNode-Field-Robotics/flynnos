@@ -1,5 +1,5 @@
 name: FlynnOS EcoFlow
-version: "0.1.0"
+version: "0.1.1"
 slug: flynnos_ecoflow
 description: Reads and controls an EcoFlow DELTA Pro (and its extra batteries) over its local Wi-Fi port and publishes it to Home Assistant through MQTT.
 url: https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/addons/ecoflow-reader
