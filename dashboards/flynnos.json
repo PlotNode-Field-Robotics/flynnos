@@ -143,8 +143,10 @@
        "others": [
         {
          "title": "EcoFlow",
-         "sub": "Portable battery",
-         "icon": "eco"
+         "sub": "Delta Pro + extra battery",
+         "icon": "eco",
+         "soc": "sensor.ecoflow_delta_pro_battery_level",
+         "power": "sensor.ecoflow_delta_pro_total_output_power"
         },
         {
          "title": "Pump house",
