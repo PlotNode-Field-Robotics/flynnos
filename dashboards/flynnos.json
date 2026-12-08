@@ -143,10 +143,27 @@
        "others": [
         {
          "title": "EcoFlow",
-         "sub": "Delta Pro + extra battery",
+         "sub": "Delta Pro + extra",
          "icon": "eco",
          "soc": "sensor.ecoflow_delta_pro_battery_level",
-         "power": "sensor.ecoflow_delta_pro_total_output_power"
+         "rows": [
+          {
+           "label": "Solar in",
+           "entity": "sensor.ecoflow_delta_pro_dc_input_power_solar_or_car"
+          },
+          {
+           "label": "AC in",
+           "entity": "sensor.ecoflow_delta_pro_ac_input_power"
+          },
+          {
+           "label": "Power out",
+           "entity": "sensor.ecoflow_delta_pro_total_output_power"
+          },
+          {
+           "label": "Battery",
+           "entity": "sensor.ecoflow_delta_pro_battery_power"
+          }
+         ]
         },
         {
          "title": "Pump house",

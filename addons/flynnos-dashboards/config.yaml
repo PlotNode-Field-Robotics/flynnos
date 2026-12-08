@@ -1,5 +1,5 @@
 name: FlynnOS Dashboards
-version: "0.3.2"
+version: "0.3.3"
 slug: flynnos_dashboards
 description: Installs the FlynnOS Lovelace cards, fonts and the plotnode theme into the Home Assistant config folder, then exits.
 url: https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/addons/flynnos-dashboards
