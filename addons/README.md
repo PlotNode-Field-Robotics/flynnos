@@ -39,7 +39,9 @@ never builds on the device.
 3. Home Assistant offers the update.
 
 A version tag is never overwritten: if you merge a change without bumping
-`version`, only `sha-<commit>` is pushed and the run says so. HA only looks at
+`version`, only `sha-<commit>` is pushed and the run says so. If the registry
+cannot be asked whether the tag exists (network or server error, three tries),
+the job fails rather than risk re-pushing a released version. HA only looks at
 `version`, so an unbumped change would not reach the Yellow anyway.
 
 ## Add an app
@@ -64,7 +66,8 @@ visibility. The Yellow pulls with no credentials, so for each package, once:
 
 1. Open `https://github.com/orgs/PlotNode-Field-Robotics/packages/container/<aarch64-addon-APP>/settings`
    (for example `aarch64-addon-eg4-reader`, `amd64-addon-eg4-reader`,
-   `aarch64-addon-eero-reader`, `amd64-addon-eero-reader`).
+   `aarch64-addon-eero-reader`, `amd64-addon-eero-reader`,
+   `aarch64-addon-flynnos-dashboards`, `amd64-addon-flynnos-dashboards`).
 2. Danger Zone, **Change visibility**, choose **Public**, type the package name,
    confirm. (This cannot be undone.)
 

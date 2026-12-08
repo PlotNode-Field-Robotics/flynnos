@@ -69,12 +69,15 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Check the app folder
         id: app
+        env:
+          APP: ${{ matrix.app }}
+          PLATFORM: linux/${{ matrix.arch == 'aarch64' && 'arm64' || 'amd64' }}
         run: |
           set -euo pipefail
-          test -f "addons/${{ matrix.app }}/Dockerfile"
-          version="$(yq -r '.version' "addons/${{ matrix.app }}/config.yaml")"
+          test -f "addons/${APP}/Dockerfile"
+          version="$(yq -r '.version' "addons/${APP}/config.yaml")"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "platform=linux/${{ matrix.arch == 'aarch64' && 'arm64' || 'amd64' }}" >> "$GITHUB_OUTPUT"
+          echo "platform=${PLATFORM}" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -100,10 +103,10 @@ jobs:
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     permissions:
-      contents: read
+      contents: read # checkout only
       packages: write # push to ghcr.io with GITHUB_TOKEN
       id-token: write # build provenance attestation (keyless signing)
-      attestations: write
+      attestations: write # store the attestation
     strategy:
       fail-fast: false
       matrix:
@@ -123,20 +126,43 @@ jobs:
       - name: Work out the tags
         id: tags
         env:
+          APP: ${{ matrix.app }}
           IMAGE: ${{ env.NAMESPACE }}/${{ matrix.arch }}-addon-${{ matrix.app }}
+          PLATFORM: linux/${{ matrix.arch == 'aarch64' && 'arm64' || 'amd64' }}
         run: |
           set -euo pipefail
-          test -f "addons/${{ matrix.app }}/Dockerfile"
-          version="$(yq -r '.version' "addons/${{ matrix.app }}/config.yaml")"
+          test -f "addons/${APP}/Dockerfile"
+          version="$(yq -r '.version' "addons/${APP}/config.yaml")"
+          case "${version}" in
+            ''|null|*[!0-9A-Za-z._-]*) echo "::error::bad version '${version}' in addons/${APP}/config.yaml"; exit 1 ;;
+          esac
           tags="${IMAGE}:sha-${GITHUB_SHA}"
-          if docker buildx imagetools inspect "${IMAGE}:${version}" >/dev/null 2>&1; then
-            echo "::notice::${IMAGE}:${version} already exists and is not overwritten. Bump version in addons/${{ matrix.app }}/config.yaml to release this change."
+          # Never overwrite a version tag. Only a clear "not there" answer from
+          # the registry counts as absent (a new tag, or a package that does not
+          # exist yet); any other failure (network, 5xx) stops the job instead
+          # of re-pushing an existing version.
+          exists=""
+          for attempt in 1 2 3; do
+            if err="$(docker buildx imagetools inspect "${IMAGE}:${version}" 2>&1 >/dev/null)"; then
+              exists=yes; break
+            fi
+            if grep -qiE 'not found|manifest unknown|name unknown|denied' <<<"${err}"; then
+              exists=no; break
+            fi
+            echo "::warning::registry check failed (attempt ${attempt}): ${err}"
+            sleep $((attempt * 10))
+          done
+          if [ -z "${exists}" ]; then
+            echo "::error::could not tell whether ${IMAGE}:${version} exists; not publishing"
+            exit 1
+          elif [ "${exists}" = yes ]; then
+            echo "::notice::${IMAGE}:${version} already exists and is not overwritten. Bump version in addons/${APP}/config.yaml to release this change."
           else
             tags="${tags}"$'\n'"${IMAGE}:${version}"
           fi
           {
             echo "image=${IMAGE}"
-            echo "platform=linux/${{ matrix.arch == 'aarch64' && 'arm64' || 'amd64' }}"
+            echo "platform=${PLATFORM}"
             echo "tags<<EOF"
             echo "${tags}"
             echo "EOF"
