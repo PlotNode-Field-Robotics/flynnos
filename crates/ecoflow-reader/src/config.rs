@@ -40,7 +40,7 @@ pub struct Config {
     pub allow_writes: bool,
     /// How often the state is published.
     pub poll_interval: Duration,
-    /// How often the two GET requests (DC input current and type) are repeated.
+    /// How often the one GET request (DC input current, 5/32/72) is repeated.
     pub slow_interval: Duration,
     /// No frames for this long: drop the connection and reconnect.
     pub stale_timeout: Duration,

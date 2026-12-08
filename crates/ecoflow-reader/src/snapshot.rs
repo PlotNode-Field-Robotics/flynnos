@@ -13,7 +13,9 @@ pub enum BlockId {
     Mppt,
     Kit,
     Pack(u8),
-    /// Replies to the two GET requests (DC input current and type).
+    /// Replies: the DC input current GET (5/32/72), and 5/32/82 if the unit
+    /// sends it (the reader never asks for it: vwt12eh8's `get_dc_in_type` is
+    /// byte for byte `set_dc_in_type(0)` on a DELTA Pro).
     Reply,
 }
 

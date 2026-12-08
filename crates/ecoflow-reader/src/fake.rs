@@ -33,6 +33,9 @@ pub struct FakeUnit {
     frames: Vec<(String, Vec<u8>)>,
     /// Every control frame received: (dst, cmd_set, cmd_id, data).
     pub writes: Vec<(u8, u8, u8, Vec<u8>)>,
+    /// A power-off frame (2/32/41) arrived: the fake stops talking and closes
+    /// the link, like the real unit switching off. It stays off.
+    pub off: bool,
 }
 
 impl Default for FakeUnit {
@@ -56,6 +59,7 @@ impl FakeUnit {
         FakeUnit {
             frames,
             writes: Vec::new(),
+            off: false,
         }
     }
 
@@ -145,6 +149,10 @@ impl FakeUnit {
                 self.set("pd", 115, &d[1..2]);
                 true
             }
+            (2, 41) if d.len() == 2 => {
+                self.off = true;
+                true
+            }
             (3, 49) => self.set_ems(12, &d),
             (3, 51) => self.set_ems(43, &d),
             (3, 52) => self.set_ems(44, &d),
@@ -186,6 +194,9 @@ pub fn serve_client(
                     on_write(&f, known);
                     last_push = None; // show the change at once
                 }
+                if unit.lock().map(|u| u.off).unwrap_or(false) {
+                    return; // powered off: drop the link
+                }
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(_) => return,
@@ -212,6 +223,13 @@ pub fn run(listen: &str, interval: Duration, record: Option<String>) -> Result<(
     let unit = Arc::new(Mutex::new(FakeUnit::new()));
     for conn in l.incoming() {
         let Ok(mut s) = conn else { continue };
+        if unit.lock().map(|u| u.off).unwrap_or(false) {
+            eprintln!(
+                "fake unit is powered off: connection dropped (restart ecoflow-fake to power it on)"
+            );
+            drop(s);
+            continue;
+        }
         eprintln!("client connected");
         let mut on_write = |f: &Frame, known: bool| {
             let line = format!(
@@ -314,8 +332,18 @@ mod tests {
     #[test]
     fn unknown_frames_are_not_applied() {
         let mut u = FakeUnit::new();
-        assert!(!send(&mut u, &crate::frame::encode(2, 32, 41, &[0, 0])));
+        // factory reset is not something the reader can send; the fake ignores it
+        assert!(!send(&mut u, &crate::frame::encode(2, 32, 3, &[1])));
         assert_eq!(u.writes.len(), 1, "but it is recorded");
+        assert!(!u.off);
+    }
+
+    #[test]
+    fn power_off_switches_the_fake_off() {
+        let mut u = FakeUnit::new();
+        let p = crate::controls::plan_power_off("PRESS", &snapshot_of(&u)).unwrap();
+        assert!(send(&mut u, &p.frame));
+        assert!(u.off);
     }
 
     #[test]

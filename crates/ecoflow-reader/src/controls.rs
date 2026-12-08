@@ -5,10 +5,12 @@
 //! structs (see `docs/design/ecoflow-wifi.md`); each is marked there as
 //! confirmed on the real unit or from source only.
 //!
-//! Left out on purpose (they can cut power or lose settings): power off
-//! (2/32/41), factory reset (2/32/3). Left out because the unit does not
-//! report them back, so a write could not be confirmed: solar priority
-//! (2/32/92), DC standby time (5/32/84), fan mode (4/32/73).
+//! Power off (2/32/41) is a button, not one of `CONTROLS`: it has no state,
+//! and it counts as confirmed when the unit stops talking (see `plan_power_off`).
+//! Left out on purpose (loses settings): factory reset (2/32/3). Left out
+//! because the unit does not report them back, so a write could not be
+//! confirmed: solar priority (2/32/92), DC standby time (5/32/84), fan mode
+//! (4/32/73).
 
 use crate::entities::Conv;
 use crate::frame::encode;
@@ -331,9 +333,49 @@ pub struct Plan {
     /// The value as sent, for the log.
     pub shown: String,
     pub frame: Vec<u8>,
+    /// Pushed values that must show up for the write to count as confirmed.
+    /// Empty only for power off (`link_drop`).
     pub expect: Vec<Expect>,
+    /// Power off: confirmed by the link dropping or the unit going silent,
+    /// never by `expect`.
+    pub link_drop: bool,
     /// What the state said before the write, for the log.
     pub old: Option<i64>,
+}
+
+impl Plan {
+    /// Confirmed by pushed values. Never true for power off, whose `expect` is
+    /// empty (an empty list would otherwise count as confirmed at once).
+    pub fn confirmed_by(&self, s: &Snapshot, since: Instant) -> bool {
+        !self.link_drop && !self.expect.is_empty() && self.expect.iter().all(|e| e.holds(s, since))
+    }
+}
+
+/// The power-off button: key, the only payload that presses it, and the frame.
+pub const POWER_OFF: &str = "power_off";
+pub const POWER_OFF_PRESS: &str = "PRESS";
+/// `dst 2, cmd_set 32, cmd_id 41` with a u16: vwt12eh8 `send.close(value)`.
+/// Nothing in vwt12eh8 calls it, so the meaning of the u16 is not documented
+/// anywhere we found; 0 is sent. Confirmed only by the live test.
+pub const POWER_OFF_ARG: u16 = 0;
+
+/// Power off. Takes exactly `PRESS` (what Home Assistant's button sends), so a
+/// stray `ON`, `1` or empty payload can never switch the unit off.
+pub fn plan_power_off(text: &str, s: &Snapshot) -> Result<Plan, String> {
+    if !s.ready() {
+        return Err("the unit's state is not known yet".into());
+    }
+    if text.trim() != POWER_OFF_PRESS {
+        return Err(format!("power off takes only `{POWER_OFF_PRESS}`"));
+    }
+    Ok(Plan {
+        key: POWER_OFF,
+        shown: POWER_OFF_PRESS.into(),
+        frame: encode(2, 32, 41, &POWER_OFF_ARG.to_le_bytes()),
+        expect: Vec::new(),
+        link_drop: true,
+        old: None,
+    })
 }
 
 fn parse_bool(t: &str) -> Result<bool, String> {
@@ -405,6 +447,9 @@ fn u16le(v: i64) -> [u8; 2] {
 
 /// Check a request and build its frame. Nothing is sent here.
 pub fn plan(key: &str, text: &str, s: &Snapshot) -> Result<Plan, String> {
+    if key == POWER_OFF {
+        return plan_power_off(text, s);
+    }
     let c = find(key).ok_or_else(|| format!("unknown control `{key}`"))?;
     if !s.ready() {
         return Err("the unit's state is not known yet".into());
@@ -615,6 +660,7 @@ pub fn plan(key: &str, text: &str, s: &Snapshot) -> Result<Plan, String> {
         shown,
         frame: encode(dst, 32, id, &data),
         expect,
+        link_drop: false,
         old: s.int(c.from),
     })
 }
@@ -786,6 +832,42 @@ mod tests {
     fn nothing_is_planned_before_the_state_is_known() {
         let s = Snapshot::new();
         assert!(plan("ac_out", "OFF", &s).is_err());
+        assert!(plan(POWER_OFF, POWER_OFF_PRESS, &s).is_err());
+    }
+
+    #[test]
+    fn power_off_is_2_32_41_and_needs_press() {
+        let pl = p(POWER_OFF, "PRESS").unwrap();
+        assert_eq!(body(&pl), (2, 32, 41, vec![0, 0]));
+        assert!(pl.link_drop && pl.expect.is_empty());
+        // never confirmed by pushed values, however fresh
+        assert!(!pl.confirmed_by(
+            &loaded(),
+            Instant::now() - std::time::Duration::from_secs(60)
+        ));
+        for bad in ["", "ON", "on", "1", "press", "PRESS PRESS", "OFF"] {
+            assert!(p(POWER_OFF, bad).is_err(), "{bad:?}");
+        }
+        assert!(p(POWER_OFF, " PRESS ").is_ok());
+        assert!(find(POWER_OFF).is_none(), "not a stateful control");
+    }
+
+    #[test]
+    fn factory_reset_has_no_frame() {
+        for k in ["factory_reset", "reset"] {
+            assert!(p(k, "PRESS").is_err());
+        }
+        for c in CONTROLS {
+            let v = match c.kind {
+                Kind::Switch => "ON".to_string(),
+                Kind::Number { min, .. } => min.to_string(),
+                Kind::Select(o) => o[0].0.to_string(),
+            };
+            if let Ok(pl) = p(c.key, &v) {
+                let (dst, _, id, _) = body(&pl);
+                assert!(!(dst == 2 && (id == 3 || id == 41)), "{}", c.key);
+            }
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@
 
 use crate::config::Config;
 use crate::controls::{self, Plan};
-use crate::discovery::{BRIDGE_STATUS, Topics, extra_messages, main_messages};
+use crate::discovery::{BRIDGE_STATUS, Topics, extra_messages, link_messages, main_messages};
 use crate::entities::{main_state, pack_state};
 use crate::frame::{Frame, FrameReader, encode};
 use crate::log;
@@ -52,6 +52,8 @@ pub struct Engine<S: Sink> {
     pending: Vec<Pending>,
     last_write: String,
     last_frame: Instant,
+    /// The TCP link to the unit is up (the Wi-Fi link sensor).
+    link_up: bool,
 }
 
 /// How long extra-battery frames may be missing before it counts as gone.
@@ -76,6 +78,7 @@ impl<S: Sink> Engine<S> {
             pending: Vec::new(),
             last_write: "none yet".into(),
             last_frame: now,
+            link_up: false,
         }
     }
 
@@ -106,18 +109,33 @@ impl<S: Sink> Engine<S> {
         self.last_slow = None;
         self.last_publish = None;
         self.pending.clear();
+        self.link_up = true;
         let l = self.topics.link();
         self.sink.publish(&l, "ON", true);
     }
 
     pub fn disconnected(&mut self) {
-        for p in self.pending.drain(..) {
+        let now = Instant::now();
+        for p in std::mem::take(&mut self.pending) {
+            if p.plan.link_drop {
+                let ms = now.saturating_duration_since(p.sent).as_millis();
+                log::warn(&format!(
+                    "write ok control={} value={} confirmed_by=link_dropped in_ms={ms} source={}: the unit stopped talking after the power-off command",
+                    p.plan.key, p.plan.shown, p.source
+                ));
+                self.last_write = format!(
+                    "{} {}: confirmed (link dropped after {ms} ms)",
+                    p.plan.key, p.plan.shown
+                );
+                continue;
+            }
             log::warn(&format!(
                 "write lost control={} value={}: the link dropped before the unit reported it",
                 p.plan.key, p.plan.shown
             ));
             self.last_write = format!("{} {}: link lost, not confirmed", p.plan.key, p.plan.shown);
         }
+        self.link_up = false;
         self.set_online(false);
         for n in 1..=2u8 {
             self.set_extra_online(n, false);
@@ -170,7 +188,7 @@ impl<S: Sink> Engine<S> {
         let snap = &self.snap;
         let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
-            .partition(|p| p.plan.expect.iter().all(|e| e.holds(snap, p.sent)));
+            .partition(|p| p.plan.confirmed_by(snap, p.sent));
         self.pending = rest;
         let any = !done.is_empty();
         for p in done {
@@ -246,8 +264,14 @@ impl<S: Sink> Engine<S> {
                 self.sink
                     .publish(&t, if o { "online" } else { "offline" }, true);
             }
+            // The Wi-Fi link sensor is announced even while the unit is
+            // unreachable, so a fail-over automation can see it from the start.
+            for (t, p) in link_messages(&self.cfg, &self.prefix) {
+                self.sink.publish(&t, &p, true);
+            }
             let l = self.topics.link();
-            self.sink.publish(&l, "ON", true);
+            let up = if self.link_up { "ON" } else { "OFF" };
+            self.sink.publish(&l, up, true);
             if self.online == Some(true) {
                 self.publish_discovery_if_needed();
                 self.publish_state(now);
@@ -269,7 +293,9 @@ impl<S: Sink> Engine<S> {
         {
             self.last_slow = Some(now);
             // The only request this program sends on its own: the DC input
-            // current limit (a plain read; the unit also pushes it).
+            // current limit (a plain read; the unit also pushes it). Never send
+            // vwt12eh8's `get_dc_in_type` (5/32/82 with data 00): on a DELTA
+            // Pro it is byte for byte `set_dc_in_type(0)`, a write.
             out.push(encode(5, 32, 72, &[]));
         }
         out
@@ -282,6 +308,40 @@ impl<S: Sink> Engine<S> {
         self.pending = rest;
         let any = !late.is_empty();
         for p in late {
+            if p.plan.link_drop {
+                // Power off: no frame in the second half of the window means
+                // the unit went silent (it is off); frames still arriving mean
+                // it ignored the command.
+                let half = p.sent + (p.deadline.saturating_duration_since(p.sent) / 2);
+                if self.last_frame < half {
+                    log::warn(&format!(
+                        "write ok control={} value={} confirmed_by=frames_stopped last_frame_ms_after_send={} source={}",
+                        p.plan.key,
+                        p.plan.shown,
+                        self.last_frame
+                            .saturating_duration_since(p.sent)
+                            .as_millis(),
+                        p.source
+                    ));
+                    self.last_write = format!(
+                        "{} {}: confirmed (the unit went silent)",
+                        p.plan.key, p.plan.shown
+                    );
+                } else {
+                    log::warn(&format!(
+                        "write MISMATCH control={} value={}: the unit is still reporting {} s after the power-off command source={}",
+                        p.plan.key,
+                        p.plan.shown,
+                        now.saturating_duration_since(p.sent).as_secs(),
+                        p.source
+                    ));
+                    self.last_write = format!(
+                        "{} {}: NOT confirmed, the unit is still on",
+                        p.plan.key, p.plan.shown
+                    );
+                }
+                continue;
+            }
             let actual: Vec<_> = p
                 .plan
                 .expect
@@ -324,13 +384,29 @@ impl<S: Sink> Engine<S> {
         if self.online != Some(true) {
             return refuse(self, "the unit is not connected");
         }
+        // One write at a time: the next frame is built from the unit's state,
+        // which must first show the previous write (or its timeout).
+        if let Some(p) = self.pending.first() {
+            let why = format!(
+                "{} {} is still waiting for the unit",
+                p.plan.key, p.plan.shown
+            );
+            return refuse(self, &why);
+        }
         match controls::plan(key, payload, &self.snap) {
             Err(e) => refuse(self, &e),
             Ok(plan) => {
-                log::info(&format!(
-                    "write sent control={} value={} old={:?} source={source}",
-                    plan.key, plan.shown, plan.old
-                ));
+                if plan.link_drop {
+                    log::warn(&format!(
+                        "write sent control={} value={} source={source}: POWER OFF sent, everything on the outputs loses power",
+                        plan.key, plan.shown
+                    ));
+                } else {
+                    log::info(&format!(
+                        "write sent control={} value={} old={:?} source={source}",
+                        plan.key, plan.shown, plan.old
+                    ));
+                }
                 let frame = plan.frame.clone();
                 self.pending.push(Pending {
                     plan,
@@ -725,6 +801,99 @@ mod tests {
         e.disconnected();
         assert!(e.last_write().contains("link lost"));
         assert_eq!(e.pending_writes(), 0);
+    }
+
+    #[test]
+    fn one_write_at_a_time() {
+        let (mut e, t) = engine(true);
+        feed_all(&mut e, t);
+        let t1 = t + Duration::from_secs(1);
+        assert!(e.command("ac_always_on", "OFF", t1, "test").is_some());
+        // built from the old state it would undo the first write: refused
+        assert!(e.command("ac_always_on_level", "30", t1, "test").is_none());
+        assert!(e.last_write().contains("still waiting"));
+        assert_eq!(e.pending_writes(), 1);
+        // after the timeout the next write may go
+        e.tick(t1 + Duration::from_secs(6), 1);
+        assert!(
+            e.command(
+                "ac_always_on_level",
+                "30",
+                t1 + Duration::from_secs(6),
+                "test"
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn power_off_is_refused_without_allow_writes() {
+        let (mut e, t) = engine(false);
+        feed_all(&mut e, t);
+        assert!(e.command("power_off", "PRESS", t, "test").is_none());
+        assert!(e.last_write().contains("writes are off"));
+        assert_eq!(e.pending_writes(), 0);
+    }
+
+    #[test]
+    fn power_off_is_confirmed_by_the_link_dropping() {
+        let (mut e, t) = engine(true);
+        feed_all(&mut e, t);
+        let t1 = t + Duration::from_secs(1);
+        let f = e.command("power_off", "PRESS", t1, "test").expect("sent");
+        assert_eq!(f, encode(2, 32, 41, &[0, 0]));
+        // fresh pushes do not confirm (or deny) it on their own
+        feed_all(&mut e, t1 + Duration::from_millis(200));
+        assert_eq!(e.pending_writes(), 1);
+        assert!(
+            e.command("ac_out", "OFF", t1, "test").is_none(),
+            "nothing else meanwhile"
+        );
+        e.disconnected();
+        assert!(
+            e.last_write().starts_with("power_off PRESS: confirmed"),
+            "{}",
+            e.last_write()
+        );
+        assert_eq!(e.pending_writes(), 0);
+    }
+
+    #[test]
+    fn power_off_is_confirmed_by_silence_or_a_mismatch_if_still_talking() {
+        // silent: the last frame came right after the send
+        let (mut e, t) = engine(true);
+        feed_all(&mut e, t);
+        e.command("power_off", "PRESS", t, "test").unwrap();
+        e.tick(t + Duration::from_secs(5), 1);
+        assert!(e.last_write().contains("went silent"), "{}", e.last_write());
+        // still talking at the end of the window
+        let (mut e, t) = engine(true);
+        feed_all(&mut e, t);
+        e.command("power_off", "PRESS", t, "test").unwrap();
+        feed_all(&mut e, t + Duration::from_secs(4));
+        e.tick(t + Duration::from_secs(5), 1);
+        assert!(
+            e.last_write().contains("NOT confirmed"),
+            "{}",
+            e.last_write()
+        );
+    }
+
+    #[test]
+    fn the_wifi_link_sensor_is_announced_while_the_unit_is_away() {
+        let t = Instant::now();
+        let mut e = Engine::new(cfg(false), Recorder::default(), "homeassistant", t);
+        e.disconnected();
+        e.tick(t, 1);
+        let cfg_topic = "homeassistant/binary_sensor/ecoflow_ecoflow_delta_pro/wifi_link/config";
+        assert!(e.sink().last(cfg_topic).is_some_and(|p| !p.is_empty()));
+        assert_eq!(e.sink().last(LINK), Some("OFF"));
+        assert!(
+            !e.sink()
+                .msgs
+                .iter()
+                .any(|(t, _, _)| t.ends_with("/ac_out/config"))
+        );
     }
 
     #[test]

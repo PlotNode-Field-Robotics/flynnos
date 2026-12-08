@@ -6,7 +6,7 @@
 //! read-only binary sensors and sensors, so the settings stay visible.
 
 use crate::config::Config;
-use crate::controls::{CONTROLS, Control, Kind};
+use crate::controls::{CONTROLS, Control, Kind, POWER_OFF, POWER_OFF_PRESS};
 use crate::entities::{
     BINARIES, MAX_CELL_TEMPS, MAX_CELLS, PACK_SENSORS, SENSORS, Sensor, cell_key, cell_temp_key,
 };
@@ -244,7 +244,23 @@ pub fn main_messages(cfg: &Config, prefix: &str) -> Vec<(String, String)> {
     }
     ctx.clear_others("sensor", "last_write", &mut out);
     out.push(ctx.put("sensor", "last_write", p));
-    // The Wi-Fi link: stays available (ON/OFF) when the unit is unreachable.
+    out.extend(link_messages(cfg, prefix));
+    for c in CONTROLS {
+        control_entity(c, &ctx, &topics, cfg.allow_writes, &mut out);
+    }
+    power_off_entity(&ctx, &topics, cfg.allow_writes, &mut out);
+    pack_entities(&ctx, "main_battery_", "Main battery ", 15, 4, &mut out);
+    out
+}
+
+/// The Wi-Fi link binary sensor. It only depends on the add-on being up (not
+/// on the unit), so it stays available and shows OFF when the unit is
+/// unreachable; an automation can fail over to Bluetooth on it. Published at
+/// start-up even before the unit has ever answered.
+pub fn link_messages(cfg: &Config, prefix: &str) -> Vec<(String, String)> {
+    let topics = Topics::new(&cfg.slug);
+    let ctx = main_ctx(cfg, prefix, &topics);
+    let mut out = Vec::new();
     let mut p = Map::new();
     p.insert("name".into(), json!("Wi-Fi link"));
     p.insert("state_topic".into(), json!(topics.link()));
@@ -253,14 +269,29 @@ pub fn main_messages(cfg: &Config, prefix: &str) -> Vec<(String, String)> {
     let mut link = ctx.put("binary_sensor", "wifi_link", p);
     let mut v: Value = serde_json::from_str(&link.1).unwrap_or(Value::Null);
     v["availability"] = json!([{"topic": BRIDGE_STATUS}]);
+    if let Some(o) = v.as_object_mut() {
+        o.remove("availability_mode");
+    }
     link.1 = v.to_string();
     ctx.clear_others("binary_sensor", "wifi_link", &mut out);
     out.push(link);
-    for c in CONTROLS {
-        control_entity(c, &ctx, &topics, cfg.allow_writes, &mut out);
-    }
-    pack_entities(&ctx, "main_battery_", "Main battery ", 15, 4, &mut out);
     out
+}
+
+/// The power-off button exists only with `allow_writes` on. With it off, its
+/// discovery topic is cleared so a button left from an earlier run disappears.
+fn power_off_entity(ctx: &Ctx<'_>, topics: &Topics, writes: bool, out: &mut Vec<(String, String)>) {
+    if !writes {
+        out.push((ctx.topic("button", POWER_OFF), String::new()));
+        return;
+    }
+    let mut p = Map::new();
+    p.insert("name".into(), json!("Power off"));
+    p.insert("command_topic".into(), json!(topics.command(POWER_OFF)));
+    p.insert("payload_press".into(), json!(POWER_OFF_PRESS));
+    p.insert("entity_category".into(), json!("config"));
+    p.insert("icon".into(), json!("mdi:power"));
+    out.push(ctx.put("button", POWER_OFF, p));
 }
 
 fn pack_entities(
@@ -383,7 +414,13 @@ mod tests {
                     uids.insert(p["unique_id"].as_str().unwrap().to_string()),
                     "dup uid {t}"
                 );
-                assert_eq!(p["availability_mode"], "all");
+                if t.ends_with("/wifi_link/config") {
+                    // only the add-on's own status: shows OFF, never unavailable,
+                    // when the unit is away
+                    assert_eq!(p["availability"], json!([{"topic": BRIDGE_STATUS}]));
+                } else {
+                    assert_eq!(p["availability_mode"], "all");
+                }
             }
             let all: HashSet<_> = msgs.iter().map(|(t, _)| t).collect();
             assert_eq!(
@@ -423,6 +460,22 @@ mod tests {
                 assert!(p["options"].as_array().unwrap().len() >= 2);
             }
         }
+        // the power-off button exists only with writes on
+        let btn = "homeassistant/button/ecoflow_ecoflow_delta_pro/power_off/config";
+        assert!(!off.iter().any(|(t, _)| t.contains("/button/")));
+        assert!(
+            main_messages(&cfg(false), "homeassistant")
+                .iter()
+                .any(|(t, p)| t == btn && p.is_empty()),
+            "writes off clears any old button"
+        );
+        let b = &on.iter().find(|(t, _)| t == btn).expect("button").1;
+        assert_eq!(
+            b["command_topic"],
+            "ecoflow_reader/ecoflow_delta_pro/set/power_off"
+        );
+        assert_eq!(b["payload_press"], "PRESS");
+        assert_eq!(on.iter().filter(|(t, _)| t.contains("/button/")).count(), 1);
         // switching platforms removes the old entity
         let msgs = main_messages(&cfg(true), "homeassistant");
         assert!(

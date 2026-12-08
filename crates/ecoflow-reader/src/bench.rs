@@ -106,6 +106,9 @@ pub fn write_once<S: Read + Write>(
     let sent = Instant::now();
     s.write_all(&plan.frame)
         .map_err(|e| format!("send failed: {}", e.kind()))?;
+    if plan.link_drop {
+        return power_off_result(s, out, sent, timeout);
+    }
     let mut snap = cap.snap;
     let mut r = FrameReader::new();
     let mut buf = [0u8; 4096];
@@ -119,7 +122,7 @@ pub fn write_once<S: Read + Write>(
         while let Some(f) = r.next_frame() {
             snap.ingest(&f, Instant::now());
         }
-        if plan.expect.iter().all(|e| e.holds(&snap, sent)) {
+        if plan.confirmed_by(&snap, sent) {
             out.push_str(&format!(
                 "written and confirmed in {} ms\n",
                 sent.elapsed().as_millis()
@@ -129,6 +132,51 @@ pub fn write_once<S: Read + Write>(
     }
     Err(format!(
         "{out}MISMATCH: the unit did not report the new value within {} s",
+        timeout.as_secs()
+    ))
+}
+
+/// After a power-off command: confirmed when the unit closes the link or goes
+/// silent for the second half of `timeout`; a MISMATCH if it keeps reporting.
+fn power_off_result<S: Read>(
+    s: &mut S,
+    mut out: String,
+    sent: Instant,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut r = FrameReader::new();
+    let mut buf = [0u8; 4096];
+    let mut last_frame: Option<Instant> = None;
+    while sent.elapsed() < timeout {
+        match s.read(&mut buf) {
+            Ok(0) => {
+                out.push_str(&format!(
+                    "power off confirmed: the unit closed the link after {} ms\n",
+                    sent.elapsed().as_millis()
+                ));
+                return Ok(out);
+            }
+            Ok(n) => r.push(&buf[..n]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) => {
+                out.push_str(&format!(
+                    "power off confirmed: the link dropped ({}) after {} ms\n",
+                    e.kind(),
+                    sent.elapsed().as_millis()
+                ));
+                return Ok(out);
+            }
+        }
+        while r.next_frame().is_some() {
+            last_frame = Some(Instant::now());
+        }
+    }
+    if last_frame.is_none_or(|t| t < sent + timeout / 2) {
+        out.push_str("power off confirmed: the unit went silent\n");
+        return Ok(out);
+    }
+    Err(format!(
+        "{out}MISMATCH: the unit is still reporting {} s after the power-off command",
         timeout.as_secs()
     ))
 }
@@ -164,6 +212,38 @@ mod tests {
         print_state(&cap, true);
         out.push(());
         assert_eq!(out.len(), 1);
+    }
+
+    /// A stream that replays bytes, then reports end of stream, and swallows writes.
+    struct Replay(Cursor<Vec<u8>>, Vec<u8>);
+    impl Read for Replay {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(b)
+        }
+    }
+    impl Write for Replay {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.1.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn power_off_dry_run_sends_nothing_and_a_closed_link_confirms_it() {
+        let mut r = Replay(Cursor::new(stream()), Vec::new());
+        let out = write_once(&mut r, "power_off", "PRESS", false, Duration::from_secs(2)).unwrap();
+        assert!(out.contains("dry run"));
+        assert!(r.1.is_empty());
+        let mut r = Replay(Cursor::new(stream()), Vec::new());
+        let out = write_once(&mut r, "power_off", "PRESS", true, Duration::from_secs(2)).unwrap();
+        assert!(out.contains("power off confirmed"), "{out}");
+        assert_eq!(&r.1[12..16], &[0x20, 2, 32, 41]);
+        let mut r = Replay(Cursor::new(stream()), Vec::new());
+        assert!(write_once(&mut r, "power_off", "ON", true, Duration::from_secs(2)).is_err());
+        assert!(r.1.is_empty(), "a bad payload sends nothing");
     }
 
     #[test]

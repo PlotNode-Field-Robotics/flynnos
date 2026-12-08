@@ -58,6 +58,12 @@ pub fn print_controls() {
         };
         println!("{:<20} {:<32} {how}", c.key, c.name);
     }
+    println!(
+        "{:<20} {:<32} {} (button; cuts all power, confirmed when the unit goes quiet)",
+        crate::controls::POWER_OFF,
+        "Power off",
+        crate::controls::POWER_OFF_PRESS
+    );
 }
 
 fn load(args: &Args) -> Result<Config, String> {
