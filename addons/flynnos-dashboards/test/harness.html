@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FlynnOS cards harness</title><link rel="icon" href="data:,">
+<style>
+html{background:#07090c}
+body{margin:0;min-height:100vh;color:#e8e4d8;font:14px/1.45 'IBM Plex Sans',system-ui,sans-serif;
+ background:radial-gradient(1100px 520px at 50% -8%,rgba(57,230,240,.075),transparent 62%),radial-gradient(900px 600px at 100% 110%,rgba(255,122,26,.035),transparent 60%),
+ linear-gradient(rgba(30,44,54,.32) 1px,transparent 1px) 0 0/32px 32px,linear-gradient(90deg,rgba(30,44,54,.32) 1px,transparent 1px) 0 0/32px 32px,#07090c}
+#bar{display:flex;gap:6px;align-items:center;padding:10px 24px;border-bottom:1px solid rgba(57,230,240,.1);font:500 11px 'IBM Plex Mono',monospace;letter-spacing:.2em;color:#a3b5bf}
+#bar b{color:#39e6f0;margin-right:14px;letter-spacing:.22em}
+#bar span{padding:8px 12px;border:1px solid transparent}#bar span.on{color:#39e6f0;border-color:rgba(57,230,240,.2);background:rgba(57,230,240,.05)}
+/* what HA's sections view does: sections side by side on wide screens, stacked on narrow ones */
+#view{display:grid;grid-template-columns:repeat(var(--cols,4),minmax(0,1fr));gap:16px;max-width:1500px;margin:0 auto;padding:16px 24px 40px;align-items:start}
+.sec{display:grid;gap:16px;min-width:0}
+@media (max-width:760px){#view{grid-template-columns:1fr;padding:12px 14px}.sec{grid-column:1/-1!important}#bar{overflow:auto;padding:8px 14px}}
+</style></head><body>
+<div id="bar"></div><div id="view"></div>
+<script type="module">
+import { states, histSeries } from './fixtures.js';
+const q = new URLSearchParams(location.search); const view = q.get('view') || 'overview';
+const dash = await (await fetch('../../../dashboards/flynnos.json')).json();
+await import('../flynnos-cards.js');
+const V = dash.views.find((v) => v.path === view);
+document.getElementById('bar').innerHTML = '<b>FLYNNOS</b>' + dash.views.map((v) => `<span class="${v.path === view ? 'on' : ''}">${v.title.toUpperCase()}</span>`).join('');
+const S = states({ topo: q.has('topo'), down: q.has('down'), dis: q.has('dis') });
+const unsubs = [];
+const hass = {
+  states: S, user: { name: 'Test User' }, config: { unit_system: { temperature: '°F' } }, hassUrl: (p) => p,
+  connection: { subscribeMessage: async (cb) => { const d = new Date(); const fc = Array.from({ length: 6 }, (_, i) => ({ datetime: new Date(d.getTime() + i * 86400e3).toISOString(), condition: ['sunny', 'sunny', 'cloudy', 'cloudy', 'sunny', 'partlycloudy'][i], temperature: 62 + i, templow: 30 + i })); cb({ forecast: fc }); return () => {}; } },
+  callService: async () => {},
+  callWS: async (m) => {
+    if (m.type === 'history/history_during_period') { const o = {}; m.entity_ids.forEach((id) => { o[id] = histSeries(id, Date.parse(m.start_time), Date.parse(m.end_time), { late: q.has('late') ? 80 * 60e3 : 0 }); }); return o; }
+    return [];
+  },
+};
+const root = document.getElementById('view'); root.style.setProperty('--cols', V.max_columns || 4);
+window.loadCardHelpers = async () => ({ createCardElement: (c) => { const e = document.createElement('div'); e.textContent = c.type; return e; } });
+const cards = [];
+for (const s of V.sections) {
+  const el = document.createElement('div'); el.className = 'sec'; el.style.gridColumn = `span ${s.column_span || 1}`;
+  for (const c of s.cards) { const e = document.createElement(c.type.replace('custom:', '')); e.setConfig(c); e.hass = hass; el.appendChild(e); cards.push(e); }
+  root.appendChild(el);
+}
+window.__ready = true;
+/* simulate a live update every few seconds: nudge a state and re-feed hass */
+window.__tick = () => { S['sensor.eg4_1_pv_power'] = { ...S['sensor.eg4_1_pv_power'], state: '3950' }; cards.forEach((c) => { c.hass = { ...hass, states: { ...S } }; }); };
+</script></body></html>
