@@ -16,9 +16,9 @@ Full details: [crate README](../../crates/ecoflow-reader/README.md) and the
    knows as its MQTT service) and add the MQTT integration.
 2. Settings, Add-ons, Add-on store, three-dot menu, Repositories: add
    `https://github.com/PlotNode-Field-Robotics/flynnos`.
-3. Install **FlynnOS EcoFlow** (a prebuilt image from GHCR once the image
-   workflow publishes it; the Dockerfile builds from a repository checkout with
-   the repository root as context).
+3. Install **FlynnOS EcoFlow**. Home Assistant pulls a prebuilt image from
+   `ghcr.io/plotnode-field-robotics` (built on GitHub, see [`../README.md`](../README.md)),
+   so nothing is compiled on the Home Assistant machine.
 4. Set `host` to the unit's address (give the unit a fixed address in your
    router), then start the add-on.
 
@@ -34,6 +34,7 @@ allow_writes: false
 poll_interval_s: 5
 slow_interval_s: 300
 stale_timeout_s: 20
+write_timeout_s: 10
 log_level: info
 ```
 
@@ -72,8 +73,11 @@ fall back to another integration.
 
 ## Releasing
 
-The image is built from the checked-out source, so it is exactly the tagged
-commit. No `ECOFLOW_REF` to pin.
+Bump `version` in `config.yaml` and merge to main. The `addon-images` workflow
+builds this app from that commit and pushes
+`ghcr.io/plotnode-field-robotics/{aarch64,amd64}-addon-ecoflow-reader:<version>`;
+Home Assistant then offers the update. After the first publish, make both
+packages public once (see [`../README.md`](../README.md)).
 
 ## Testing without a unit
 
