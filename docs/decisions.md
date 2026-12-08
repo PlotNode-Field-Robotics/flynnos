@@ -469,5 +469,6 @@ Flynn: the HA test bench (F-053.2) is not a blocker until it is built ("we can c
 
 ## F-054 (2026-12-07 18:16): no fake motion; Claude does dashboard work directly
 Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (18:16).
-1. Dashboards show no fake data or fake activity: movement only where a real value drives it (power-flow dots from watts, pulses on links with measured traffic). No decorative drifting, spinning, pinging or moving dashes.
+1. Dashboards show no fake data or fake activity: nothing may imply data that is not real (e.g. traffic pulses on network links with no measured traffic, an offline node drawn as live). Movement that represents data only follows real values (power-flow dots from watts, pulses on links with measured traffic). Purely decorative styling (glows, gentle drift, spinning rings) is fine and stays (18:19: "these were working why are you removing them?").
 2. Dashboard and card tweaks (HA Lovelace cards, theme, dashboard layout) are done by Claude directly, without a separate reviewer agent. This narrows P4 (independent review per change) for dashboard/UI work only; device code that reads or writes hardware (EG4, EcoFlow, batteries, eero) keeps its independent review.
+3. Workflow (18:17): Claude may tweak the live HA dashboards directly, then push the same change into the repo afterwards so nothing is lost.
