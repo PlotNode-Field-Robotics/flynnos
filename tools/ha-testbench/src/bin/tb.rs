@@ -592,9 +592,14 @@ fn ecoflow(rep: &mut Report) -> Result<(), String> {
     .unwrap_or_default();
     rep.check(
         g,
-        "no control frame ever reached the unit",
-        rec.trim().is_empty(),
-        format!("{} recorded control frames", rec.lines().count()),
+        "only the one plain read request (5/32/72, no data) ever reached the unit",
+        rec.lines()
+            .all(|l| l.starts_with("control dst=5 set=32 id=72 data= ")),
+        format!(
+            "{} recorded requests: {:?}",
+            rec.lines().count(),
+            rec.lines().next()
+        ),
     );
     Ok(())
 }

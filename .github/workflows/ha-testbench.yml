@@ -37,6 +37,7 @@ on:
       - "tools/ha-testbench/**"
       - "crates/eg4-reader/**"
       - "crates/eero-reader/**"
+      - "crates/ecoflow-reader/**"
       - "addons/**"
       - "dashboards/**"
       - "ci/ha-testbench/**"
