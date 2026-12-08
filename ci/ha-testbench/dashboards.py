@@ -44,7 +44,10 @@ with sync_playwright() as p:
     check("the frontend loads and connects with the testbench owner token", True, "websocket up")
 
     def ws(msg):
-        return pg.evaluate("(m) => document.querySelector('home-assistant').hass.callWS(m)", msg)
+        r = pg.evaluate("(m) => document.querySelector('home-assistant').hass.callWS(m).then(r => ({ok: true, r}), e => ({ok: false, e: JSON.stringify(e)}))", msg)
+        if not r['ok']:
+            raise RuntimeError(f"websocket call {msg['type']} was refused: {r['e']}")
+        return r['r']
 
     res = ws({"type": "lovelace/resources"})
     if not any('flynnos-cards.js' in r['url'] for r in res):
