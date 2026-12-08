@@ -15,8 +15,9 @@ It cannot pause a device, reboot a node or change anything on the network.
 2. Settings, Add-ons, Add-on store, three-dot menu, Repositories: add
    `https://github.com/PlotNode-Field-Robotics/flynnos` (skip if the EG4 Reader
    is already installed from it).
-3. Install **eero Reader**. The first install builds the program on the Home
-   Assistant machine from source, which takes a few minutes.
+3. Install **eero Reader**. Home Assistant pulls a prebuilt image from
+   `ghcr.io/plotnode-field-robotics` (built on GitHub, see [`../README.md`](../README.md)),
+   so nothing is compiled on the Home Assistant machine.
 
 ## Log in (once)
 
@@ -60,4 +61,7 @@ systemd unit in `crates/eero-reader/dist/`; run only one of the two.
 
 ## Releasing
 
-Pin `EERO_REF` in the Dockerfile to a tag or commit, as for the EG4 Reader.
+Bump `version` in `config.yaml` and merge to main. The `addon-images` workflow
+builds this app from that commit and pushes
+`ghcr.io/plotnode-field-robotics/{aarch64,amd64}-addon-eero-reader:<version>`;
+Home Assistant then offers the update. Details in [`../README.md`](../README.md).

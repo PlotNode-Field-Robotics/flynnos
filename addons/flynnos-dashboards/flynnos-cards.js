@@ -16,7 +16,7 @@
  * FlynnOS status export entities (flynnos_*) are picked up when present and
  * never required.
  */
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const BASE = (() => { try { return new URL('.', import.meta.url).href; } catch (e) { return '/local/flynnos/'; } })();
 
 /* ---------- icons (same set as the approved mockups) ---------- */
@@ -108,6 +108,28 @@ const ago = (iso, now = Date.now()) => {
   if (s < 129600) return Math.round(s / 3600) + ' h';
   return Math.round(s / 86400) + ' d';
 };
+const DAYN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const LONG_H = 168; /* beyond 7 days a projected time is not meaningful */
+/* Day label for a projected time: '' when it is today, 'tomorrow', or a weekday. */
+function dayOf(at, now = Date.now()) {
+  const a = new Date(at); a.setHours(0, 0, 0, 0); const b = new Date(now); b.setHours(0, 0, 0, 0);
+  const diff = Math.round((a - b) / 86400e3);
+  return diff <= 0 ? '' : diff === 1 ? 'tomorrow' : DAYN[new Date(at).getDay()];
+}
+/* Plain-text projected time: '15:30', 'tomorrow 15:30', 'Wed 15:30', or '> 7 days'. */
+function whenAt(at, hrs, now = Date.now()) {
+  if (hrs > LONG_H) return '> 7 days';
+  const dy = dayOf(at, now); return (dy ? dy + ' ' : '') + hhmm(new Date(at));
+}
+/* Same, as card markup: the day sits above the time so the big number stays narrow. */
+const whenHtml = (at, hrs) => (hrs > LONG_H ? '> 7 days' : `${dayOf(at) ? `<span class="wd">${dayOf(at)}</span>` : ''}${hhmm(new Date(at))}`);
+/* 'in 40 m', 'in 1 h 30 m', 'in 22 h', 'in 3.5 d' (null when beyond the cap) */
+function inDur(hrs) {
+  if (hrs > LONG_H) return null;
+  if (hrs < 10) return 'in ' + dur(hrs);
+  if (hrs < 48) return `in ${Math.round(hrs)} h`;
+  return `in ${(hrs / 24).toFixed(1)} d`;
+}
 const dur = (h) => { const m = Math.round(h * 60); return m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} m` : `${m} m`; };
 /* temperature in the house unit system (entity unit -> HA's configured unit) */
 function temp(h, id) {
@@ -249,15 +271,28 @@ function history(h, ids, startMs, endMs) {
 }
 const pts = (arr) => (arr || []).map((e) => ({ t: (e.lu != null ? e.lu * 1000 : e.last_updated ? Date.parse(e.last_updated) : null), v: e.s != null ? e.s : e.state })).filter((e) => e.t != null);
 /* last-value-hold resample to `n` buckets between t0 and t1 */
-function resample(points, t0, t1, n) {
-  const out = new Array(n).fill(null); const dt = (t1 - t0) / n; let i = 0; let cur = null;
+function resample(points, t0, t1, n, maxGap = Infinity) {
+  const out = new Array(n).fill(null); const dt = (t1 - t0) / n; let i = 0; let cur = null; let curT = null;
   for (let b = 0; b < n; b++) {
     const end = t0 + (b + 1) * dt;
-    while (i < points.length && points[i].t < end) { cur = points[i].v; i++; }
-    out[b] = cur;
+    while (i < points.length && points[i].t < end) { cur = points[i].v; curT = points[i].t; i++; }
+    /* null before the first real point, and after `maxGap` ms with no new point: never extrapolate */
+    out[b] = cur != null && (maxGap === Infinity || t0 + b * dt - curT <= maxGap) ? cur : null;
   }
   return out;
 }
+/* HA only writes a history row when a value changes, so a healthy steady sensor has no recent row. The current
+   state's last_reported (falls back to last_updated) proves it was still reporting: add it as a closing point. */
+function withTail(points, st, now = Date.now()) {
+  if (!st || gone(st)) return points;
+  const lr = Date.parse(st.last_reported || st.last_updated || '');
+  const lastT = points.length ? points[points.length - 1].t : -Infinity;
+  return Number.isFinite(lr) && lr > lastT && lr <= now + 5000 ? points.concat([{ t: lr, v: st.state }]) : points;
+}
+/* index ranges [a, b] of consecutive non-null values; charts draw one segment per range */
+function runs(a) { const r = []; let s0 = null; a.forEach((v, i) => { if (v != null) { if (s0 == null) s0 = i; } else if (s0 != null) { r.push([s0, i - 1]); s0 = null; } }); if (s0 != null) r.push([s0, a.length - 1]); return r; }
+const pathOf = (a, X, Y) => runs(a).map(([p, q]) => a.slice(p, q + 1).map((v, k) => (k ? 'L' : 'M') + X(p + k).toFixed(1) + ',' + Y(v).toFixed(1)).join('')).join('');
+const areaOf = (a, X, Y, y0) => runs(a).map(([p, q]) => a.slice(p, q + 1).map((v, k) => (k ? 'L' : 'M') + X(p + k).toFixed(1) + ',' + Y(v).toFixed(1)).join('') + `L${X(q).toFixed(1)},${y0}L${X(p).toFixed(1)},${y0}Z`).join('');
 const numv = (v) => { if (v == null || v === 'unavailable' || v === 'unknown') return null; const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
 
 /* ---------- svg building blocks ---------- */
@@ -302,6 +337,7 @@ const CSS = `
 .lbl.sm{font-size:9.5px;letter-spacing:.16em;color:var(--mute)}
 .num{font-family:var(--display);font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:.01em;line-height:1}
 .unit{font:500 11px/1 var(--mono);color:var(--dim);letter-spacing:.08em;margin-left:3px}
+.wd{display:block;font:500 10px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--dim);margin-bottom:6px}
 .glow-c{color:var(--cyan);text-shadow:0 0 14px rgba(57,230,240,.45)}
 .glow-a{color:var(--amber);text-shadow:0 0 14px rgba(255,194,71,.4)}
 .glow-e{color:var(--ember);text-shadow:0 0 14px rgba(255,122,26,.45)}
@@ -574,9 +610,9 @@ class BankCard extends FO {
     const probs = b.rows.some((r) => (S(h, `binary_sensor.pack_${r.p}_pack_${r.p}_problem`) || {}).state === 'on');
     if (c.variant === 'compact') {
       const floor = b.floor;
-      const full = b.full ? `<div><div class="lbl sm" style="color:var(--cyan)">▲ Full at</div><div class="num glow-c">${hhmm(b.full.at)}</div><small>in ${dur(b.full.hrs)} · ${f(b.full.ah)} Ah to go at ${f(b.full.a)} A</small></div>`
+      const full = b.full ? `<div><div class="lbl sm" style="color:var(--cyan)">▲ Full at</div><div class="num glow-c">${whenHtml(b.full.at, b.full.hrs)}</div><small>${inDur(b.full.hrs) || 'at this rate'} · ${f(b.full.ah)} Ah to go at ${f(b.full.a)} A</small></div>`
         : `<div class="ghost"><div class="lbl sm">▲ Full at</div><div class="num">—</div><small>${chg ? 'already full' : 'shown while charging'}</small></div>`;
-      const lasts = b.lasts ? `<div><div class="lbl sm" style="color:var(--ember)">▼ Lasts until</div><div class="num glow-e">${b.lasts.hrs > 96 ? '> 4 d' : hhmm(b.lasts.at)}</div><small>${b.lasts.hrs > 96 ? 'at this draw' : 'in ' + dur(b.lasts.hrs) + ' · down to ' + b.lasts.floor + '% floor'}</small></div>`
+      const lasts = b.lasts ? `<div><div class="lbl sm" style="color:var(--ember)">▼ Lasts until</div><div class="num glow-e">${whenHtml(b.lasts.at, b.lasts.hrs)}</div><small>${inDur(b.lasts.hrs) || 'at this draw'} · down to ${b.lasts.floor}% floor</small></div>`
         : `<div class="ghost"><div class="lbl sm">▼ Lasts until</div><div class="num">—</div><small>shown while discharging</small></div>`;
       return this.frame(`<div class="soc-row"><div class="num soc-big ${b.soc == null ? 'na' : 'glow-c'}">${f(b.soc)}<sup>%</sup></div><div class="soc-side">${stateChip}<div><span class="num ${col}">${pv}</span><span class="unit">${pu}</span></div><div class="lbl sm" style="color:var(--dim)">${sgn(b.I, 1)} A · ${f(b.v, 1)} V${b.rate != null ? ' · ' + sgn(b.rate, 1) + ' %/h' : ''}</div></div></div>
 <div class="socbar"><i style="width:${clamp(b.soc || 0, 0, 100)}%"></i><span class="floor" style="left:${floor}%" title="${floor}% floor"></span></div>
@@ -752,12 +788,11 @@ function pvChart(data, nowW, W = 384, H = 120, t0h = 6, t1h = 18) {
   const pl = 30; const pr = 6; const pt = 8; const pb = 18; if (!data) return `<div class="empty">loading power history…</div>`;
   const kw = data.tot.map((v) => (v == null ? null : v / 1000)); const peak = Math.max(0, ...kw.filter((x) => x != null)); const max = Math.max(1, Math.ceil(peak));
   const X = (hr) => pl + (hr - t0h) / (t1h - t0h) * (W - pl - pr); const Y = (v) => pt + (1 - v / max) * (H - pt - pb);
-  const hr = (k) => (k * STEP_MIN) / 60; let d = ''; let first = null; let last = null;
-  kw.forEach((v, k) => { if (v == null) return; const x = X(hr(k)); d += (d ? 'L' : 'M') + x.toFixed(1) + ',' + Y(v).toFixed(1); if (first == null) first = x; last = x; });
+  const hr = (k) => (k * STEP_MIN) / 60; const XK = (k) => X(hr(k)); const d = pathOf(kw, XK, Y); const ar = areaOf(kw, XK, Y, Y(0));
   let s = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Solar power today"><defs><linearGradient id="ga" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffc247" stop-opacity=".45"/><stop offset="1" stop-color="#ffc247" stop-opacity="0"/></linearGradient></defs>`;
   [0, max / 2, max].forEach((v) => { s += `<line x1="${pl}" x2="${W - pr}" y1="${Y(v)}" y2="${Y(v)}" stroke="#1e2c36"/><text x="${pl - 5}" y="${Y(v) + 3}" text-anchor="end" style="font-size:9px;fill:#5f727d">${v % 1 ? v.toFixed(1) : v}k</text>`; });
   for (let t = Math.ceil(t0h / 2) * 2; t <= t1h; t += 2) s += `<text x="${X(t)}" y="${H - 4}" text-anchor="middle" style="font-size:9px;fill:#5f727d">${String(t).padStart(2, '0')}</text>`;
-  if (d) s += `<path d="${d}L${last},${Y(0)}L${first},${Y(0)}Z" fill="url(#ga)"/><path d="${d}" fill="none" stroke="#ffc247" stroke-width="1.8" style="filter:drop-shadow(0 0 4px #ffc247)"/>`;
+  if (d) s += `<path d="${ar}" fill="url(#ga)"/><path d="${d}" fill="none" stroke="#ffc247" stroke-width="1.8" style="filter:drop-shadow(0 0 4px #ffc247)"/>`;
   const nh = (Date.now() - data.t0) / 3600000; if (nh >= t0h && nh <= t1h) {
     s += `<line x1="${X(nh)}" x2="${X(nh)}" y1="${pt}" y2="${H - pb}" stroke="#e8e4d8" stroke-dasharray="2 3"/>`;
     if (nowW != null) s += `<circle cx="${X(nh)}" cy="${Y(Math.min(max, nowW / 1000))}" r="3.5" fill="#ffc247" style="filter:drop-shadow(0 0 5px #ffc247)"/><text x="${X(nh) + (X(nh) > W - 70 ? -6 : 6)}" text-anchor="${X(nh) > W - 70 ? 'end' : 'start'}" y="${pt + 8}" style="font-size:9px;fill:#e8e4d8">NOW</text><text x="${X(nh) + (X(nh) > W - 70 ? -6 : 6)}" text-anchor="${X(nh) > W - 70 ? 'end' : 'start'}" y="${pt + 19}" style="font-size:9px;fill:#ffc247">${pw(nowW).join(' ')}</text>`;
@@ -808,37 +843,40 @@ class HistoryCard extends FO {
     const t1 = Date.now(); const t0 = t1 - c.hours * 3600000; const n = c.hours * 60 / STEP_MIN;
     let ids = [];
     if (c.mode === 'battery') ids = packIds(h, c).flatMap((p) => [pkId(p, 'power'), pkId(p, 'soc')]); else ids = (c.series || []).map((s) => s.entity);
-    const data = this.need('hist', async () => { const r = await history(h, ids, t0, t1); const o = {}; ids.forEach((i) => { o[i] = resample(pts(r[i]), t0, t1, n).map(numv); }); return o; }, 180000);
+    /* never extrapolate: null before an entity's first real point and across gaps longer than GAP ms
+       (power 30 min, SOC and the rest 3 h, since SOC can sit flat for hours without a new row) */
+    const gapFor = (id) => (/_power$/.test(id) ? 30 : /_soc$/.test(id) ? 180 : 60) * 60000;
+    const data = this.need('hist', async () => { const r = await history(h, ids, t0, t1); const o = {}; ids.forEach((i) => { o[i] = resample(withTail(pts(r[i]), S(h, i)), t0, t1, n, gapFor(i)).map(numv); }); return o; }, 180000);
     const title = c.title || (c.mode === 'battery' ? `Battery power · last ${c.hours} h` : 'History');
     if (!ids.length) return this.frame(`<div class="empty">nothing to chart</div>`, { title });
     if (!data) return this.frame(`<div class="empty">loading history…</div>`, { title });
-    const fill = (a) => { let last = a.find((x) => x != null); return a.map((x) => { if (x != null) last = x; return last == null ? null : last; }); };
     const hl = (i) => { const d = new Date(t0 + i * STEP_MIN * 60000); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
     const stepX = W < 700 ? 48 : 24;
     if (c.mode === 'battery') {
       const ps = packIds(h, c); const pl = 40; const pr = 40; const pt = 10; const pb = 22;
-      const power = Array.from({ length: n }, (_, k) => { const v = ps.map((p) => fill(data[pkId(p, 'power')] || [])[k]).filter((x) => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / 1000 : null; });
-      const soc = Array.from({ length: n }, (_, k) => { const v = ps.map((p) => fill(data[pkId(p, 'soc')] || [])[k]).filter((x) => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; });
+      const power = Array.from({ length: n }, (_, k) => { const v = ps.map((p) => (data[pkId(p, 'power')] || [])[k]).filter((x) => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / 1000 : null; });
+      const soc = Array.from({ length: n }, (_, k) => { const v = ps.map((p) => (data[pkId(p, 'soc')] || [])[k]).filter((x) => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; });
       const pv = power.filter((x) => x != null); if (!pv.length) return this.frame(`<div class="empty">no battery history yet</div>`, { title });
       const max = Math.max(1, Math.ceil(Math.max(...pv))); const min = Math.min(-1, Math.floor(Math.min(...pv)));
       const X = (i) => pl + i / (n - 1) * (W - pl - pr); const Y = (v) => pt + (max - v) / (max - min) * (H - pt - pb); const YS = (p) => pt + (100 - p) / 100 * (H - pt - pb);
-      let s = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Battery power history"><defs><linearGradient id="gc" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#39e6f0" stop-opacity=".5"/><stop offset="1" stop-color="#39e6f0" stop-opacity=".02"/></linearGradient><linearGradient id="ge" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#ff7a1a" stop-opacity=".55"/><stop offset="1" stop-color="#ff7a1a" stop-opacity=".03"/></linearGradient><clipPath id="cpos"><rect x="0" y="0" width="${W}" height="${Y(0)}"/></clipPath><clipPath id="cneg"><rect x="0" y="${Y(0)}" width="${W}" height="${H}"/></clipPath></defs>`;
+      let s = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Battery power history"><defs><linearGradient id="gc" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#39e6f0" stop-opacity=".5"/><stop offset="1" stop-color="#39e6f0" stop-opacity=".02"/></linearGradient><linearGradient id="ge" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#ff7a1a" stop-opacity=".55"/><stop offset="1" stop-color="#ff7a1a" stop-opacity=".03"/></linearGradient><pattern id="nodata" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="6" stroke="#5f727d" stroke-opacity=".28" stroke-width="1"/></pattern><clipPath id="cpos"><rect x="0" y="0" width="${W}" height="${Y(0)}"/></clipPath><clipPath id="cneg"><rect x="0" y="${Y(0)}" width="${W}" height="${H}"/></clipPath></defs>`;
       for (let v = Math.ceil(min); v <= max; v++) s += `<line x1="${pl}" x2="${W - pr}" y1="${Y(v)}" y2="${Y(v)}" stroke="${v === 0 ? '#33444f' : '#1e2c36'}"/><text x="${pl - 6}" y="${Y(v) + 3}" text-anchor="end" style="font-size:9px;fill:#5f727d">${v > 0 ? '+' : ''}${v}k</text>`;
       [0, 50, 100].forEach((p) => { s += `<text x="${W - pr + 6}" y="${YS(p) + 3}" style="font-size:9px;fill:#c9c4b6;opacity:.6">${p}%</text>`; });
       for (let i = 0; i < n; i += stepX) s += `<line x1="${X(i)}" x2="${X(i)}" y1="${pt}" y2="${H - pb}" stroke="#1e2c36" stroke-opacity=".6"/><text x="${X(i)}" y="${H - 6}" text-anchor="middle" style="font-size:9px;fill:#5f727d">${hl(i)}</text>`;
-      let line = ''; let first = null; let last = null; power.forEach((v, i) => { if (v == null) return; line += (line ? 'L' : 'M') + X(i).toFixed(1) + ',' + Y(v).toFixed(1); if (first == null) first = i; last = i; });
-      const area = `${line}L${X(last)},${Y(0)}L${X(first)},${Y(0)}Z`;
-      let sl = ''; soc.forEach((p, i) => { if (p != null) sl += (sl ? 'L' : 'M') + X(i).toFixed(1) + ',' + YS(p).toFixed(1); });
-      s += `<path d="${area}" fill="url(#gc)" clip-path="url(#cpos)"/><path d="${area}" fill="url(#ge)" clip-path="url(#cneg)"/><path d="${line}" fill="none" stroke="#39e6f0" stroke-width="1.3" clip-path="url(#cpos)" style="filter:drop-shadow(0 0 3px #39e6f0)"/><path d="${line}" fill="none" stroke="#ff7a1a" stroke-width="1.3" clip-path="url(#cneg)" style="filter:drop-shadow(0 0 3px #ff7a1a)"/><path d="${sl}" fill="none" stroke="#e8e4d8" stroke-opacity=".7" stroke-width="1.2"/><circle cx="${X(last)}" cy="${Y(power[last])}" r="4" fill="${power[last] < 0 ? '#ff7a1a' : '#39e6f0'}"/></svg>`;
+      const line = pathOf(power, X, Y); const area = areaOf(power, X, Y, Y(0)); const sl = pathOf(soc, X, YS);
+      let last = n - 1; while (last > 0 && power[last] == null) last--;
+      /* hatch the stretches with no data (before history began, and gaps) so empty reads as "no data", not zero */
+      const hatch = runs(power.map((v) => (v == null ? 1 : null))).map(([a, b]) => `<rect x="${X(Math.max(0, a - 0.5)).toFixed(1)}" y="${pt}" width="${Math.max(0, X(Math.min(n - 1, b + 0.5)) - X(Math.max(0, a - 0.5))).toFixed(1)}" height="${H - pt - pb}" fill="url(#nodata)"/>`).join('');
+      s += `${hatch}<path d="${area}" fill="url(#gc)" clip-path="url(#cpos)"/><path d="${area}" fill="url(#ge)" clip-path="url(#cneg)"/><path d="${line}" fill="none" stroke="#39e6f0" stroke-width="1.3" clip-path="url(#cpos)" style="filter:drop-shadow(0 0 3px #39e6f0)"/><path d="${line}" fill="none" stroke="#ff7a1a" stroke-width="1.3" clip-path="url(#cneg)" style="filter:drop-shadow(0 0 3px #ff7a1a)"/><path d="${sl}" fill="none" stroke="#e8e4d8" stroke-opacity=".7" stroke-width="1.2"/><circle cx="${X(last)}" cy="${Y(power[last])}" r="4" fill="${power[last] < 0 ? '#ff7a1a' : '#39e6f0'}"/></svg>`;
       return this.frame(s, { title, chips: `<div class="leg"><span><i style="background:var(--cyan)"></i>Charge</span><span><i style="background:var(--ember)"></i>Discharge</span><span><i style="border-top:2px solid var(--bone);height:0;margin-top:4px"></i>SOC %</span></div>` });
     }
     /* lines mode: two axes, percent on the left, temperature on the right (plotted on a 0-100 °C scale, labelled in the house unit) */
     const pl = 36; const pr = 36; const pt = 10; const pb = 22; const X = (i) => pl + i / (n - 1) * (W - pl - pr);
-    const ser = (c.series || []).map((sd) => { const raw = fill(data[sd.entity] || []); const s0 = S(h, sd.entity); const from = (s0 && s0.attributes.unit_of_measurement) || ''; const tem = sd.kind === 'temp'; return { ...sd, v: raw.map((x) => (x == null ? null : tem ? convT(x, from || '\u00b0C', '\u00b0C').v : x)) }; });
+    const ser = (c.series || []).map((sd) => { const raw = data[sd.entity] || []; const s0 = S(h, sd.entity); const from = (s0 && s0.attributes.unit_of_measurement) || ''; const tem = sd.kind === 'temp'; return { ...sd, v: raw.map((x) => (x == null ? null : tem ? convT(x, from || '\u00b0C', '\u00b0C').v : x)) }; });
     let s = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="History">`;
     const Y = (v) => pt + (1 - v / 100) * (H - pt - pb); [0, 50, 100].forEach((v) => { s += `<line x1="${pl}" x2="${W - pr}" y1="${Y(v)}" y2="${Y(v)}" stroke="#1e2c36"/><text x="${pl - 6}" y="${Y(v) + 3}" text-anchor="end" style="font-size:9px;fill:#5f727d">${v}%</text><text x="${W - pr + 6}" y="${Y(v) + 3}" style="font-size:9px;fill:#ffc247;opacity:.8">${f(convT(v, '\u00b0C', tunit(h)).v)}°</text>`; });
     for (let i = 0; i < n; i += stepX) s += `<line x1="${X(i)}" x2="${X(i)}" y1="${pt}" y2="${H - pb}" stroke="#1e2c36" stroke-opacity=".6"/><text x="${X(i)}" y="${H - 6}" text-anchor="middle" style="font-size:9px;fill:#5f727d">${hl(i)}</text>`;
-    ser.forEach((sd) => { let d = ''; sd.v.forEach((v, i) => { if (v != null) d += (d ? 'L' : 'M') + X(i).toFixed(1) + ',' + Y(clamp(v, 0, 100)).toFixed(1); }); const col = sd.color === 'amber' ? '#ffc247' : '#39e6f0'; s += `<path d="${d}" fill="none" stroke="${col}" stroke-width="1.5" ${sd.kind === 'temp' ? 'stroke-dasharray="4 4"' : ''} style="filter:drop-shadow(0 0 3px ${col})"/>`; });
+    ser.forEach((sd) => { const d = pathOf(sd.v.map((v) => (v == null ? null : clamp(v, 0, 100))), X, Y); const col = sd.color === 'amber' ? '#ffc247' : '#39e6f0'; s += `<path d="${d}" fill="none" stroke="${col}" stroke-width="1.5" ${sd.kind === 'temp' ? 'stroke-dasharray="4 4"' : ''} style="filter:drop-shadow(0 0 3px ${col})"/>`; });
     s += '</svg>';
     return this.frame(s, { title, chips: `<div class="leg">${ser.map((sd) => `<span style="color:var(${sd.color === 'amber' ? '--amber' : '--cyan'})"><i style="background:currentColor"></i>${esc(sd.label || sd.entity)}</span>`).join('')}</div>` });
   }
@@ -873,7 +911,7 @@ class HeaderCard extends FO {
     const hr = new Date().getHours(); const g = hr < 5 ? 'Good evening' : hr < 12 ? 'Good morning' : hr < 18 ? 'Good afternoon' : 'Good evening';
     const name = c.name === undefined ? ((h.user && h.user.name) || '').split(' ')[0] : c.name;
     const b = bankModel(h, c); const head = bad ? ['b', `${bad} thing${bad > 1 ? 's' : ''} need attention.`] : warn ? ['w', `${warn} notice${warn > 1 ? 's' : ''}.`] : ['', 'Everything is running.'];
-    const bits = []; if (b.soc != null) bits.push(`Bank ${b.w > 20 ? 'charging' : b.w < -20 ? 'discharging' : 'idle'} at ${f(b.soc)}%`); if (b.full) bits.push(`full by ${hhmm(b.full.at)}`); else if (b.lasts && b.lasts.hrs < 96) bits.push(`lasts until ${hhmm(b.lasts.at)}`);
+    const bits = []; if (b.soc != null) bits.push(`Bank ${b.w > 20 ? 'charging' : b.w < -20 ? 'discharging' : 'idle'} at ${f(b.soc)}%`); if (b.full) bits.push(`full by ${whenAt(b.full.at, b.full.hrs)}`); else if (b.lasts) bits.push(b.lasts.hrs > LONG_H ? 'lasts > 7 days' : `lasts until ${whenAt(b.lasts.at, b.lasts.hrs)} (${inDur(b.lasts.hrs)})`);
     bits.push(`${warn + bad} notice${warn + bad === 1 ? '' : 's'}${info ? `, ${info} info` : ''}`);
     const mode = [1, 2].map((n) => (S(h, INV(n).pre + 'working_mode') || {}).state).find((x) => x && !gone({ state: x }));
     const wan = S(h, 'binary_sensor.eero_wan_status');
@@ -892,7 +930,7 @@ class EnergyCard extends FO {
 .rw .num{font-size:42px}.rw sup{font:600 13px var(--display);vertical-align:top;position:relative;top:4px}
 .bars{display:grid;gap:14px}.br{display:grid;grid-template-columns:62px 1fr auto;gap:12px;align-items:center}.br .bar{height:8px}.br .v{font:600 18px var(--display);text-align:right;min-width:90px}.br .v small{font:500 10px var(--mono);color:var(--dim);margin-left:3px}
 .ticksb{background-image:repeating-linear-gradient(90deg,transparent 0 9px,rgba(7,9,12,.9) 9px 11px)}
-.trio{display:grid;grid-template-columns:repeat(3,1fr);margin-top:18px;border-top:1px solid var(--line-2);padding-top:14px;gap:10px}.trio .num{font-size:26px;margin-top:8px;display:block}
+.trio{display:grid;grid-template-columns:repeat(3,1fr);margin-top:18px;border-top:1px solid var(--line-2);padding-top:14px;gap:10px}.trio .num{font-size:26px;margin-top:8px;display:block}.trio .sub{display:block;margin-top:6px;font:500 9.5px var(--mono);letter-spacing:.1em;color:var(--mute);text-transform:uppercase}
 svg.chart{display:block;width:100%;height:auto;margin-top:6px}
 @container (max-width:520px){.top{grid-template-columns:1fr}.trio{grid-template-columns:1fr 1fr}}`;
   onConnect() { this._ro = new ResizeObserver(() => { const w = Math.round(this.getBoundingClientRect().width / 40); if (w !== this._w) { this._w = w; if (this._hass) this.repaint('w' + w); } }); this._ro.observe(this); }
@@ -905,7 +943,7 @@ svg.chart{display:block;width:100%;height:auto;margin-top:6px}
     const W = clamp(Math.round(this.getBoundingClientRect().width - 40) || 520, 260, 900);
     return this.frame(`<div class="top"><div class="rw"><svg viewBox="0 0 170 170"><defs>${GLOW}</defs>${ring(85, 85, 62, b.soc, b.w < 0 ? COL.ember : COL.cyan, 8, 48)}</svg><div class="cc"><span class="num ${b.soc == null ? 'na' : 'glow-c'}">${f(b.soc)}<sup>%</sup></span><span class="lbl sm" style="margin-top:6px">Bank</span></div></div>
 <div class="bars">${bar('Solar', pv, COL.amber, 'amber')}${disW > 0 ? bar('Discharge', disW, COL.ember, 'ember') : bar('Charge', chgW, COL.cyan, 'cyan')}${bar('Load', load, COL.bone, 'bone')}</div></div>
-<div class="trio"><div><span class="lbl sm">${b.full || !b.lasts ? 'Full at' : 'Lasts until'}</span><span class="num ${b.full ? 'glow-c' : b.lasts ? 'glow-e' : 'na'}">${b.full ? hhmm(b.full.at) : b.lasts ? (b.lasts.hrs > 96 ? '> 4 d' : hhmm(b.lasts.at)) : '—'}</span></div>
+<div class="trio"><div><span class="lbl sm">${b.full || !b.lasts ? 'Full at' : 'Lasts until'}</span><span class="num ${b.full ? 'glow-c' : b.lasts ? 'glow-e' : 'na'}">${b.full ? whenHtml(b.full.at, b.full.hrs) : b.lasts ? whenHtml(b.lasts.at, b.lasts.hrs) : '—'}</span>${b.full ? `<small class="sub">${inDur(b.full.hrs) || ''}</small>` : b.lasts ? `<small class="sub">${inDur(b.lasts.hrs) || 'at this draw'}</small>` : ''}</div>
 <div><span class="lbl sm">PV today</span><span class="num ${st.kwh == null ? 'na' : 'glow-a'}">${f(st.kwh, 1)}<span class="unit">kWh</span></span></div>
 <div><span class="lbl sm">Inverters</span><span class="num">${f(a.temp.v)}° · ${f(bb.temp.v)}<span class="unit">${esc(a.temp.u.replace('°', '') || '')}</span></span></div></div>
 <div class="lbl sm" style="margin-top:16px;display:flex;justify-content:space-between"><span>Solar · today</span><span class="c-amber">PEAK ${st.peak == null ? '—' : pw(st.peak).join(' ')}</span></div>${pvChart(data, pv, W, 120, 6, 18)}`, { chips: c.link ? `<a class="chip" href="${esc(c.link)}" style="text-decoration:none">LIVE POWER →</a>` : '' });
@@ -1096,9 +1134,12 @@ class StatusTile extends FO {
     const lc = ses.length ? Math.max(...ses.map((s) => new Date(s.last_changed || 0).getTime())) : null;
     const ms = c.metric ? S(h, c.metric.entity) : null; const mv = ms && !gone(ms) ? parseFloat(ms.state) : null;
     const t1 = Date.now(); const t0 = t1 - c.hours * 3600000; const n = 96;
-    const data = this.need('h' + key, async () => { const r = await history(h, list.slice(0, 8), t0, t1); return list.slice(0, 8).map((e) => resample(pts(r[e]), t0, t1, n)); }, 300000);
+    /* HA writes a row only on change, so a quiet-but-healthy sensor must stay "up". A sensor goes grey only after its
+       current state has not been reported for 2 h (last_reported); an unavailable state is a row of its own. */
+    const stale = (e, now = Date.now()) => { const st = S(h, e); const lr = st ? Date.parse(st.last_reported || st.last_updated || '') : NaN; return /^sensor\./.test(e) && Number.isFinite(lr) && now - lr > 2 * 3600e3 ? lr + 2 * 3600e3 : null; };
+    const data = this.need('h' + key, async () => { const r = await history(h, list.slice(0, 8), t0, t1); return list.slice(0, 8).map((e) => { const o = resample(withTail(pts(r[e]), S(h, e)), t0, t1, n); const cut = stale(e); if (cut != null) o.forEach((x, k) => { if (t0 + k * (t1 - t0) / n > cut) o[k] = null; }); return o; }); }, 300000);
     let bar = ''; let upPct = null;
-    if (data) { let okc = 0; let tot = 0; for (let k = 0; k < n; k++) { const v = data.map((a) => a[k]); if (v.every((x) => x == null)) { bar += '<i></i>'; continue; } const good = v.map((x) => (x == null ? false : x === 'on' ? true : x === 'off' ? false : !(x === 'unavailable' || x === 'unknown'))); const g = good.filter(Boolean).length; tot++; if (g === good.length) { okc++; bar += '<i class="ok"></i>'; } else if (g > 0) { okc += g / good.length; bar += '<i class="part"></i>'; } else bar += '<i class="bad"></i>'; } upPct = tot ? okc / tot * 100 : null; }
+    if (data) { let okc = 0; let tot = 0; for (let k = 0; k < n; k++) { const v = data.map((a) => a[k]); if (v.every((x) => x == null)) { bar += '<i></i>'; continue; } const good = v.filter((x) => x != null).map((x) => (x === 'on' ? true : x === 'off' ? false : !(x === 'unavailable' || x === 'unknown'))); const g = good.filter(Boolean).length; tot++; if (g === good.length) { okc++; bar += '<i class="ok"></i>'; } else if (g > 0) { okc += g / good.length; bar += '<i class="part"></i>'; } else bar += '<i class="bad"></i>'; } upPct = tot ? okc / tot * 100 : null; }
     else bar = '<i></i>'.repeat(n);
     return `<section class="panel ${state}"><div class="tile"><div class="hd"><div class="ic">${ico(c.icon)}</div><div><h3>${esc(c.name)}</h3><small>${esc(c.sub || '')}</small></div><span class="st ${state === 'up' ? 'c-cyan' : state === 'degraded' ? 'c-amber' : state === 'down' ? 'c-danger' : ''}" style="${state === 'updating' ? 'color:#8aa8ff' : ''}"><span class="dot sm ${dc}"></span>${lab}</span></div>
 <div class="cells3"><div><span class="lbl sm">${c.metric ? esc(c.metric.label) : state === 'up' ? 'Up for' : 'In state'}</span><span class="num ${(c.metric ? mv : lc) == null ? 'na' : ''}">${c.metric ? (mv == null ? '—' : esc(c.metric.format === 'power' ? pw(mv).join(' ') : f(mv, c.metric.dp || 0) + ' ' + (c.metric.unit || ''))) : lc ? ago(lc) : '—'}</span></div>

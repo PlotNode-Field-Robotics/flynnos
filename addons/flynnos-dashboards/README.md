@@ -70,4 +70,10 @@ screenshots. Reference renders are in `docs/screens/ha-dashboards/`.
 ## Releasing
 
 Bump `version` in `config.yaml` and `VERSION` in `flynnos-cards.js`, and the
-`?v=` on the resource URL.
+`?v=` on the resource URL. Merge to main: the `addon-images` workflow builds the
+image from that commit and pushes
+`ghcr.io/plotnode-field-robotics/{aarch64,amd64}-addon-flynnos-dashboards:<version>`,
+then Home Assistant offers the update (details in [`../README.md`](../README.md)).
+A packaging-only change (the card file unchanged, as in 0.1.1, the first
+prebuilt image) bumps only `version` in `config.yaml`; the cards keep their
+`VERSION` and the resource keeps its `?v=`.
