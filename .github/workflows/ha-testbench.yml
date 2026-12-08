@@ -41,6 +41,7 @@ on:
       - "addons/**"
       - "dashboards/**"
       - "ci/ha-testbench/**"
+      - "Cargo.lock"
       - ".github/workflows/ha-testbench.yml"
   workflow_dispatch:
 
@@ -77,8 +78,8 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Build the readers (eero with its test-only feature) and the testbench tools
-        run: cargo build --locked -p eg4-reader -p eero-reader -p ha-testbench --features eero-reader/testbench
+      - name: Build the readers (eero with its test-only feature), ecoflow-fake and the testbench tools
+        run: cargo build --locked -p eg4-reader -p eero-reader -p ecoflow-reader -p ha-testbench --features eero-reader/testbench
 
       - name: Per-run secrets and folders
         run: |
@@ -146,16 +147,13 @@ jobs:
             logs:
               homeassistant.components.mqtt: info
           YAML
-          # The dashboards app's payload, if this branch has it (same layout the app installs).
-          if [ -f dashboards/flynnos.json ] && [ -f addons/flynnos-dashboards/flynnos-cards.js ]; then
-            mkdir -p "$c/www/flynnos/fonts"
-            cp addons/flynnos-dashboards/flynnos-cards.js "$c/www/flynnos/"
-            cp addons/flynnos-dashboards/fonts/* "$c/www/flynnos/fonts/" 2>/dev/null || true
-            cp addons/flynnos-dashboards/themes/*.yaml "$c/themes/" 2>/dev/null || true
-            echo "HAVE_DASH=1" >> "$GITHUB_ENV"
-          else
-            echo "HAVE_DASH=0" >> "$GITHUB_ENV"
-          fi
+          # The dashboards app's payload (same layout the app installs). Required: a
+          # missing file fails the step instead of skipping the dashboard checks.
+          mkdir -p "$c/www/flynnos/fonts"
+          cp addons/flynnos-dashboards/flynnos-cards.js "$c/www/flynnos/"
+          cp addons/flynnos-dashboards/fonts/* "$c/www/flynnos/fonts/"
+          cp addons/flynnos-dashboards/themes/*.yaml "$c/themes/"
+          test -f dashboards/flynnos.json
 
       - name: Start Home Assistant Core and bootstrap it (onboarding by API, MQTT integration)
         run: |
@@ -198,18 +196,9 @@ jobs:
           echo $! > eero.pid
           "$BIN/tb" eero
 
-      # ECOFLOW: runs only once crates/ecoflow-reader (PR #284, with its
-      # `ecoflow-fake` binary) is on this branch; until then the step reports a
-      # notice and the summary says it was skipped.
-      - name: EcoFlow reader against the frame-replay fake (skipped until the crate exists)
+      - name: EcoFlow reader against the frame-replay fake
         run: |
           set -euo pipefail
-          if [ ! -f crates/ecoflow-reader/Cargo.toml ] || [ ! -f crates/ecoflow-reader/src/bin/ecoflow-fake.rs ]; then
-            echo "::notice::crates/ecoflow-reader (PR #284) is not on this branch, so the EcoFlow checks were skipped."
-            echo "EcoFlow checks: skipped, crates/ecoflow-reader is not on this branch yet." >> "$TB_DIR/skipped.txt"
-            exit 0
-          fi
-          cargo build --locked -p ecoflow-reader
           cd "$TB_DIR"
           setsid nohup "$BIN/ecoflow-fake" --listen 127.0.0.1:8055 --interval-ms 500 --record "$TB_DIR/fake-ecoflow.rec" > logs/fake-ecoflow.out 2>&1 &
           for _ in $(seq 1 20); do (echo > /dev/tcp/127.0.0.1/8055) 2>/dev/null && break; sleep 1; done
@@ -219,14 +208,9 @@ jobs:
           echo $! > ecoflow.pid
           "$BIN/tb" ecoflow
 
-      - name: Dashboards in the real Home Assistant (skipped while the files are not on this branch)
+      - name: Dashboards in the real Home Assistant
         run: |
           set -euo pipefail
-          if [ "$HAVE_DASH" != 1 ]; then
-            echo "::notice::dashboards/flynnos.json or addons/flynnos-dashboards/flynnos-cards.js is not on this branch (PR ha-dashboards), so the dashboard checks were skipped."
-            echo "Dashboard checks: skipped, the dashboard files are not on this branch yet." >> "$TB_DIR/skipped.txt"
-            exit 0
-          fi
           python3 -m pip install --user playwright==1.63.0
           python3 ci/ha-testbench/dashboards.py "$HA_URL" "$TB_DIR/ha-auth.json" dashboards/flynnos.json "$TB_DIR/shots" "$TB_ROWS" \
             || { printf 'FAIL\tdashboards\tthe dashboard script ran to the end\tsee the step log\n' >> "$TB_ROWS"; exit 1; }
@@ -237,7 +221,6 @@ jobs:
           set +e
           "$BIN/tb" summary "$TB_ROWS" > "$TB_DIR/summary.md"; st=$?
           cat "$TB_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
-          [ -f "$TB_DIR/skipped.txt" ] && { echo; cat "$TB_DIR/skipped.txt"; } >> "$GITHUB_STEP_SUMMARY"
           exit $st
 
       - name: Collect logs

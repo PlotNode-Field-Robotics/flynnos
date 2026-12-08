@@ -6,7 +6,7 @@ supported client); this is the only non-Rust piece of the testbench.
 
 usage: dashboards.py HA_URL AUTH_JSON DASHBOARD_JSON OUTDIR ROWS_FILE
 Rows are appended to ROWS_FILE in the same format `tb` writes."""
-import json, os, sys
+import json, os, re, sys
 from playwright.sync_api import sync_playwright
 
 base, auth_file, dash_file, out, rows = sys.argv[1:6]
@@ -14,6 +14,8 @@ auth = json.load(open(auth_file))
 dash = json.load(open(dash_file))
 os.makedirs(out, exist_ok=True)
 results = []
+# The url_path of the live dashboard on the owner's Home Assistant; the cards link into it.
+DASH = "flynnos-home"
 
 
 def check(name, ok, detail=""):
@@ -52,18 +54,22 @@ with sync_playwright() as p:
     res = ws({"type": "lovelace/resources"})
     if not any('flynnos-cards.js' in r['url'] for r in res):
         ws({"type": "lovelace/resources/create", "res_type": "module", "url": "/local/flynnos/flynnos-cards.js?v=testbench"})
-    check("flynnos-cards.js registered as a Lovelace resource", True, "/local/flynnos/flynnos-cards.js")
-    ws({"type": "lovelace/dashboards/create", "url_path": "flynnos-home", "title": "FlynnOS", "icon": "mdi:hexagon-multiple-outline",
+    res = ws({"type": "lovelace/resources"})
+    mods = [r['url'] for r in res if 'flynnos-cards.js' in r['url'] and r.get('type') == 'module']
+    check("flynnos-cards.js registered as a Lovelace module resource", len(mods) == 1, ", ".join(mods) or "none")
+    ws({"type": "lovelace/dashboards/create", "url_path": DASH, "title": "FlynnOS", "icon": "mdi:hexagon-multiple-outline",
         "show_in_sidebar": True, "require_admin": False, "mode": "storage"})
-    ws({"type": "lovelace/config/save", "url_path": "flynnos-home", "config": dash})
-    check("dashboards/flynnos.json saved as dashboard /flynnos-home", True, f"{len(dash['views'])} views")
+    ws({"type": "lovelace/config/save", "url_path": DASH, "config": dash})
+    saved = ws({"type": "lovelace/config", "url_path": DASH})
+    check(f"dashboards/flynnos.json saved and read back as dashboard /{DASH}", saved == dash,
+          f"{len(saved.get('views', []))} of {len(dash['views'])} views read back")
 
     for view in dash['views']:
         for label, w, h in (('desk', 1440, 900), ('phone', 390, 844)):
             name = f"{view['path']}-{label}"
             tag[0] = name
             pg.set_viewport_size({'width': w, 'height': h})
-            pg.goto(f"{base}/flynnos-home/{view['path']}")
+            pg.goto(f"{base}/{DASH}/{view['path']}")
             pg.wait_for_selector('hui-view, hui-sections-view, hui-masonry-view', state='attached', timeout=60000)
             pg.wait_for_timeout(4000)
             cards = pg.evaluate("""() => {
@@ -77,8 +83,14 @@ with sync_playwright() as p:
                 if (el.shadowRoot) walk(el.shadowRoot); } };
               walk(document); return n; }""")
             pg.screenshot(path=os.path.join(out, f"{name}.png"), full_page=True)
-            check(f"{name}: flynnos cards rendered", len(cards) > 0, ", ".join(sorted(cards)) or "none")
+            want = set(re.findall(r'custom:(flynnos-[a-z0-9-]+)', json.dumps(view)))
+            missing = sorted(want - set(cards))
+            check(f"{name}: every flynnos card in the view rendered", bool(want) and not missing,
+                  f"missing {', '.join(missing)}" if missing else ", ".join(sorted(cards)))
             check(f"{name}: no hui-error-card", err_cards == 0, f"{err_cards} error cards")
+    # The energy card links into the power view of the live dashboard (url_path DASH).
+    link = pg.evaluate("() => { const c = customElements.get('flynnos-energy'); return c && c.defaults ? c.defaults.link : null; }")
+    check(f"the energy card's default link opens /{DASH}/power", link == f"/{DASH}/power", str(link))
     b.close()
 
 check("no console errors or page errors in any view", not errors, "; ".join(sorted(set(errors)))[:1500] or "none")
