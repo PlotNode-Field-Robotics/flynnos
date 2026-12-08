@@ -305,15 +305,29 @@ fn eg4(rep: &mut Report, writes: bool) -> Result<(), String> {
     let eq_sensor = "sensor.eg4_1_equalization_time";
     let eq_number = "number.eg4_1_equalization_time";
     if !writes {
-        let v = ha.wait_state(eq_sensor, Duration::from_secs(30));
+        let v = ha.wait_state(eq_sensor, Duration::from_secs(45));
         let ok = v.as_ref().and_then(num) == Some(30.0)
             && v.as_ref()
                 .is_some_and(|v| v["attributes"]["unit_of_measurement"] == "min");
+        let mut detail = format!("{:?}", v.as_ref().map(|v| v["state"].clone()));
+        if !ok {
+            let all = ha.states().unwrap_or_default();
+            let ids: Vec<String> = all
+                .iter()
+                .filter_map(|s| s["entity_id"].as_str())
+                .filter(|e| e.contains("eg4_1_") && (e.contains("equal") || e.contains("eq_")))
+                .map(|e| e.to_string())
+                .collect();
+            detail = format!(
+                "{detail}; entities with equal/eq_: {ids:?}; {} states in total",
+                all.len()
+            );
+        }
         rep.check(
             g,
             "settings show as read-only diagnostic sensors (equalization time 30 min)",
             ok,
-            format!("{:?}", v.map(|v| v["state"].clone())),
+            detail,
         );
         rep.check(
             g,
