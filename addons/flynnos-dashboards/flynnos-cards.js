@@ -16,7 +16,7 @@
  * FlynnOS status export entities (flynnos_*) are picked up when present and
  * never required.
  */
-const VERSION = '0.3.1';
+const VERSION = '0.3.2';
 const BASE = (() => { try { return new URL('.', import.meta.url).href; } catch (e) { return '/local/flynnos/'; } })();
 
 /* ---------- icons (same set as the approved mockups) ---------- */
@@ -542,11 +542,11 @@ class FlowCard extends FO {
       g += body(C.bone) + head(c.load_icon || 'house', String(c.load_name || 'House').toUpperCase() + ' LOAD', `AC · ${f(m.outV, 1)} V`, C.bone)
         + `<g transform="translate(12,${h - 26})">${tv(v, u, C.bone, 30)}</g><text x="12" y="${h - 10}" class="t-meta">EG4 1 · ${pw(m.a.out).join(' ')}  EG4 2 · ${pw(m.b.out).join(' ')}</text>`;
     } else {
-      const o = (c.others || [])[Number(k[1])] || {}; const live = (o.soc && !gone(S(h, o.soc))) || (o.power && !gone(S(h, o.power)));
+      const hs = this._hass; const o = (c.others || [])[Number(k[1])] || {}; const live = (o.soc && !gone(S(hs, o.soc))) || (o.power && !gone(S(hs, o.power)));
       if (!live) {
         g += `<path d="${chamfer(w, h)}" fill="rgba(10,15,20,.6)" stroke="${C.mute}" stroke-dasharray="4 4" opacity=".7"/>${sicon(o.icon || 'chip', 12, 11, 18, C.mute)}<text x="38" y="24" class="t-title" style="fill:${C.mute}">${esc((o.title || '').toUpperCase())}</text><text x="38" y="37" class="t-sub" style="fill:#45555f">${esc((o.sub || '').toUpperCase())}</text><text x="12" y="${h - 16}" class="t-meta" style="fill:${C.amber};opacity:.55;letter-spacing:.16em">+ NOT LINKED YET</text>`;
       } else {
-        const soc = o.soc ? N(h, o.soc) : null; const p = o.power ? N(h, o.power) : null;
+        const soc = o.soc ? N(hs, o.soc) : null; const p = o.power ? N(hs, o.power) : null;
         g += body(C.eco) + head(o.icon || 'chip', o.title.toUpperCase(), (o.sub || '').toUpperCase(), C.eco, 38)
           + (soc != null ? ring(36, h - 38, 22, soc, C.eco, 4) + `<text x="36" y="${h - 33}" text-anchor="middle" class="t-val" style="fill:${C.eco};font-size:16px">${f(soc)}<tspan class="t-unit" style="font-size:9px">%</tspan></text>` : '')
           + `<text x="${soc != null ? 70 : 12}" y="${h - 30}" class="t-meta" style="fill:${C.bone}">${p == null ? '' : pw(p).join(' ')}</text>`;
