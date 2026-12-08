@@ -391,16 +391,33 @@ fn eg4(rep: &mut Report, writes: bool) -> Result<(), String> {
         let v = ha.wait_state(eq_number, Duration::from_secs(30));
         let at = v.as_ref().map(|v| &v["attributes"]);
         let ok = at.is_some_and(|a| {
-            a["min"] == 5.0
-                && a["max"] == 900.0
-                && a["step"] == 5.0
+            a["min"].as_f64() == Some(5.0)
+                && a["max"].as_f64() == Some(900.0)
+                && a["step"].as_f64() == Some(5.0)
                 && a["unit_of_measurement"] == "min"
         });
+        let mut detail = format!("{:?}", at);
+        if !ok {
+            let all = ha.states().unwrap_or_default();
+            let ids: Vec<String> = all
+                .iter()
+                .filter_map(|s| s["entity_id"].as_str())
+                .filter(|e| e.contains("eg4_1_") && !e.starts_with("sensor.eg4_1_cfg"))
+                .filter(|e| {
+                    e.contains("equal") || e.starts_with("number.") || e.starts_with("select.")
+                })
+                .map(|e| e.to_string())
+                .collect();
+            detail = format!(
+                "{detail}; number/select/equal entities: {ids:?}; {} states",
+                all.len()
+            );
+        }
         rep.check(
             g,
             "equalization time is a number entity (min 5, max 900, step 5, min)",
             ok,
-            format!("{:?}", at),
+            detail,
         );
         rep.check(
             g,
