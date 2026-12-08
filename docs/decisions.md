@@ -466,3 +466,8 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (17:30).
 
 ## F-053 clarification (2026-12-07 17:52)
 Flynn: the HA test bench (F-053.2) is not a blocker until it is built ("we can continue to deploy stuff"). Until then apps go on the Yellow after review; once the bench passes in CI it becomes the gate.
+
+## F-054 (2026-12-07 18:16): no fake motion; Claude does dashboard work directly
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (18:16).
+1. Dashboards show no fake data or fake activity: movement only where a real value drives it (power-flow dots from watts, pulses on links with measured traffic). No decorative drifting, spinning, pinging or moving dashes.
+2. Dashboard and card tweaks (HA Lovelace cards, theme, dashboard layout) are done by Claude directly, without a separate reviewer agent. This narrows P4 (independent review per change) for dashboard/UI work only; device code that reads or writes hardware (EG4, EcoFlow, batteries, eero) keeps its independent review.
