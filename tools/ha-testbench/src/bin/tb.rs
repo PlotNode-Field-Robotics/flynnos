@@ -315,11 +315,11 @@ fn eg4(rep: &mut Report, writes: bool) -> Result<(), String> {
             let ids: Vec<String> = all
                 .iter()
                 .filter_map(|s| s["entity_id"].as_str())
-                .filter(|e| e.contains("eg4_1_") && (e.contains("equal") || e.contains("eq_")))
+                .filter(|e| e.contains("eg4_1_"))
                 .map(|e| e.to_string())
                 .collect();
             detail = format!(
-                "{detail}; entities with equal/eq_: {ids:?}; {} states in total",
+                "{detail}; eg4_1 entities: {ids:?}; {} states in total",
                 all.len()
             );
         }
