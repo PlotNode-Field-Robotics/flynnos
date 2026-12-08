@@ -302,6 +302,7 @@ All writes are `cmd_set 32`. "Read-back" is the pushed field that must show the 
 | `discharge_limit` | number % | 3 / 51 | `[level]` | 0 to 30, below the charge limit | `ems_min_dsg_soc` | vwt `set_level_min`, ble |
 | `generator_start` | number % | 3 / 52 | `[level]` | 0 to 30 | `ems_gen_start` | vwt `set_generate_start`, ble |
 | `generator_stop` | number % | 3 / 53 | `[level]` | 50 to 100 | `ems_gen_stop` | vwt `set_generate_stop`, ble |
+| `power_off` | button Power off (only with `allow_writes` on) | 2 / 41 | u16 LE, `00 00` | payload `PRESS` only | none: the link drops (TCP closed or error) or no frame arrives in the second half of `write_timeout_s` | vwt `close(value)` (the u16's meaning is not documented: nothing in vwt calls `close`; 0 is sent and the live test decides). Not in ha-ef-ble for the DELTA Pro. |
 
 "AC charging speed" has two steps in the unit (a fast and a slow figure); the controls act on the one the app calls the custom speed (`inv_slow_w`, selected by `inv_chg_mode` = 2 on this unit).
 
@@ -309,7 +310,6 @@ All writes are `cmd_set 32`. "Read-back" is the pushed field that must show the 
 
 | what | frame | why not |
 |---|---|---|
-| power off | 2 / 41, u16 | cuts power to everything plugged in; no read-back is possible |
 | factory reset | 2 / 3 | loses settings |
 | solar priority | 2 / 92, `[on]` | the unit reports no field for it, so a write cannot be confirmed |
 | DC standby time | 5 / 84, u16 minutes | the MPPT frame on this firmware stops before its read-back field |
@@ -319,14 +319,30 @@ All writes are `cmd_set 32`. "Read-back" is the pushed field that must show the 
 
 ## Home Assistant entities
 
-- **Main device** ("EcoFlow DELTA Pro" by default): about 70 sensors (power, energy counters that work in the Energy dashboard, temperatures, per-port power, remaining times, versions and error codes; the rarely useful ones are created disabled), binary sensors (Charging, Problem, AC input present, DC input active, 24 V active, Wi-Fi link), the 22 controls above, and the main battery pack's sensors prefixed "Main battery" (including 15 per-cell voltages and 4 cell temperatures, disabled by default).
+- **Main device** ("EcoFlow DELTA Pro" by default): about 70 sensors (power, energy counters that work in the Energy dashboard, temperatures, per-port power, remaining times, versions and error codes; the rarely useful ones are created disabled), binary sensors (Charging, Problem, AC input present, DC input active, 24 V active, Wi-Fi link), the 22 controls above and the Power off button (writes on only), and the main battery pack's sensors prefixed "Main battery" (including 15 per-cell voltages and 4 cell temperatures, disabled by default).
 - **Extra battery device** ("... Extra Battery"), linked to the main one, created when the unit reports it and gone (entities unavailable) when its frames stop for 15 s: level, voltage, current, power, temperatures, cycles, health, capacities, cell voltage spread, remaining time, cells, codes.
-- With `allow_writes` off the controls appear as read-only sensors and binary sensors; turning it on replaces them with switch, number and select entities (the old ones are removed).
-- Availability: `ecoflow_reader/<slug>/availability` goes `offline` when the link drops or no frame arrives for `stale_timeout_s`, and the add-on's last will marks everything unavailable if the add-on dies. The "Wi-Fi link" binary sensor stays available and shows off, so an automation can fail over to another integration.
+- With `allow_writes` off the controls appear as read-only sensors and binary sensors and there is no Power off button; turning it on replaces them with switch, number, select and button entities (the old ones are removed).
+- Availability: `ecoflow_reader/<slug>/availability` goes `offline` when the link drops or no frame arrives for `stale_timeout_s`, and the add-on's last will marks everything unavailable if the add-on dies. The "Wi-Fi link" binary sensor depends only on the add-on's own status topic, so it stays available and shows off, and it is announced at start-up even if the unit has never answered, so an automation can fail over to another integration (Bluetooth).
 
 ## Write path
 
-`allow_writes` (default false) is the only gate. For each command: range check (and a check against the unit's own limits, for example charge limit above discharge limit), the frame is sent, then the add-on waits for a newer pushed frame showing the value. The result goes to the log (`write sent`, `write ok ... confirmed_in_ms`, `write MISMATCH ...`, `write refused ...`: control, value, old value, source; never an address or serial) and to the "Last write" sensor. Commands queued while the unit was unreachable are dropped when the link returns.
+`allow_writes` (default false) is the only gate (F-049, F-052). With it off: no switch, number, select or button entity exists (their discovery topics are cleared), the add-on does not subscribe to `.../set/+`, and `Engine::command` refuses every command anyway; the CLI sends only with both `--yes` and `--allow-writes`. Retained MQTT messages (replayed on subscribe) are ignored, so a stale retained `set` can never fire a write at start-up or after a reconnect.
+
+For each command: the unit must be connected, a DELTA Pro (product id 14 from the product-info frame; nothing else is decoded before that), and its state fresh from this connection (the snapshot is reset on every reconnect). Then the range check (and a check against the unit's own limits, for example charge limit above discharge limit), the frame is sent, then the add-on waits for a newer pushed frame showing the value. **One write at a time:** a command that arrives while another waits for its read-back is refused, because some frames (2/32/94, 2/32/95, 2/32/39) are built from the current state and an overlapping write could undo the first. The result goes to the log (`write sent`, `write ok ... confirmed_in_ms`, `write MISMATCH ...`, `write refused ...`: control, value, old value, source; never an address or serial) and to the "Last write" sensor. Commands queued while the unit was unreachable are dropped when the link returns; a write still waiting when the link drops is logged as `link lost, not confirmed`.
+
+**Power off** has no read-back field. It is logged `write sent ... POWER OFF sent` and then `write ok control=power_off ... confirmed_by=link_dropped` (the TCP link closed or failed) or `confirmed_by=frames_stopped` (no frame in the second half of `write_timeout_s`), or `write MISMATCH ... still reporting` if frames keep arriving. Factory reset (2/32/3) has no frame in the code at all.
+
+## Live control test (with Flynn, on the real unit)
+
+Nothing important on the outputs during the test. One control at a time, from Home Assistant, watching the add-on log and the unit's screen. For each: the log line `write ok ... confirmed_in_ms`, the entity shows the new value, the unit's screen or app agrees, then set it back.
+
+1. With `allow_writes` **off**: no switch/number/select/button entities; pressing nothing is possible; `mosquitto_pub -t ecoflow_reader/<slug>/set/ac_out -m OFF` changes nothing and logs nothing (not subscribed). Retain a `set` message, restart the add-on with writes on: it must not fire.
+2. Turn `allow_writes` on. Low-risk first: beeper, screen brightness, screen auto, screen timeout, unit timeout, AC standby timeout.
+3. Limits: charge limit, discharge limit, generator start and stop, backup reserve on and its level, AC always on and its minimum level (check the level is kept when only the switch changes, and the switch when only the level changes).
+4. Charging: AC charging speed (try a value above the unit's maximum: refused), AC charging off and on, DC charging current, DC input mode (labels are the least certain: compare with the app).
+5. Outputs (things on them will lose power): 12 V car output, X-Boost, AC output off and on. AC frequency: only if nothing is plugged in, and set it straight back.
+6. Two quick commands in a row: the second is refused with `still waiting for the unit`.
+7. **Power off, LAST**, with nothing important on any output: press the button; expect `confirmed_by=link_dropped` (or `frames_stopped`) within `write_timeout_s`, the Wi-Fi link sensor OFF, the device unavailable. If the unit stays on, the log says MISMATCH: record it (the `00 00` argument is unverified) and do not try other values without a decision. Switch the unit back on by hand; the add-on reconnects by itself.
 
 ## Dependencies
 

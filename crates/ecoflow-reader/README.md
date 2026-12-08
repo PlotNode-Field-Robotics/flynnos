@@ -22,7 +22,12 @@ ecoflow-reader --once --host ADDRESS                       # listen, print decod
 ecoflow-reader --dump --host ADDRESS                       # plus raw payloads (contain serials!)
 ecoflow-reader --write ac_out=OFF --host ADDRESS           # dry run: checks and shows the frame
 ecoflow-reader --write ac_out=OFF --host ADDRESS --yes --allow-writes   # sends it, waits for the read-back
+ecoflow-reader --write power_off=PRESS --host ADDRESS --yes --allow-writes  # switches the unit OFF
 ```
+
+Writes go one at a time. Power off (2/32/41) is a button: it takes only `PRESS`
+and is confirmed when the unit drops the link or goes silent. Factory reset is
+not in the code.
 
 The service (what the add-on runs) is `ecoflow-reader --config /data/options.json`
 with the broker in `ECOFLOW_MQTT_HOST`, `_PORT`, `_USER`, `_PASSWORD`.

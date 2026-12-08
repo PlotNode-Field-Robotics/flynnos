@@ -55,15 +55,18 @@ it commands. The MQTT broker and its login come from Home Assistant itself.
   and speed, 12 V car output, DC charging current and mode, beeper, screen
   brightness and timeout, unit and AC standby timeouts, AC always on and its
   minimum level, backup reserve and its level, charge limit, discharge limit,
-  generator start and stop levels.
+  generator start and stop levels, and a **Power off** button.
 
 ## Writes
 
 Each change is range-checked, sent, then confirmed by the unit's own next
 report. The result is in the log and in the **Last write** sensor. If the unit
 does not report the new value in `write_timeout_s`, the log says `MISMATCH`.
-**AC output off cuts power to whatever is plugged into the AC sockets.**
-Power off and factory reset are deliberately not offered.
+One write at a time: a change sent while the previous one is still waiting
+for the unit is refused. **AC output off cuts power to whatever is plugged
+into the AC sockets. Power off switches the whole unit off** (every output);
+it counts as confirmed when the unit drops the Wi-Fi link or goes silent, and
+you switch it back on by hand. Factory reset is deliberately not offered.
 
 ## When the Wi-Fi drops
 
