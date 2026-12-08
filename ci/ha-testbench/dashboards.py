@@ -53,17 +53,17 @@ with sync_playwright() as p:
     if not any('flynnos-cards.js' in r['url'] for r in res):
         ws({"type": "lovelace/resources/create", "res_type": "module", "url": "/local/flynnos/flynnos-cards.js?v=testbench"})
     check("flynnos-cards.js registered as a Lovelace resource", True, "/local/flynnos/flynnos-cards.js")
-    ws({"type": "lovelace/dashboards/create", "url_path": "flynn-os", "title": "FlynnOS", "icon": "mdi:hexagon-multiple-outline",
+    ws({"type": "lovelace/dashboards/create", "url_path": "flynnos-home", "title": "FlynnOS", "icon": "mdi:hexagon-multiple-outline",
         "show_in_sidebar": True, "require_admin": False, "mode": "storage"})
-    ws({"type": "lovelace/config/save", "url_path": "flynn-os", "config": dash})
-    check("dashboards/flynnos.json saved as dashboard /flynn-os", True, f"{len(dash['views'])} views")
+    ws({"type": "lovelace/config/save", "url_path": "flynnos-home", "config": dash})
+    check("dashboards/flynnos.json saved as dashboard /flynnos-home", True, f"{len(dash['views'])} views")
 
     for view in dash['views']:
         for label, w, h in (('desk', 1440, 900), ('phone', 390, 844)):
             name = f"{view['path']}-{label}"
             tag[0] = name
             pg.set_viewport_size({'width': w, 'height': h})
-            pg.goto(f"{base}/flynn-os/{view['path']}")
+            pg.goto(f"{base}/flynnos-home/{view['path']}")
             pg.wait_for_selector('hui-view, hui-sections-view, hui-masonry-view', state='attached', timeout=60000)
             pg.wait_for_timeout(4000)
             cards = pg.evaluate("""() => {
