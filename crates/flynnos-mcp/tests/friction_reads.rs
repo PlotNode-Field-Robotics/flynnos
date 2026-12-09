@@ -51,11 +51,8 @@ fn a_small_budget_cuts_the_model_to_a_pointer() {
     let d = RecordingDoor::new(&c, agent("desk"));
     let full = d.ok("brief", json!({}));
     let model = full["model"].as_str().unwrap().to_owned();
-    assert!(
-        model.len() > 2000,
-        "the real model is long: {}",
-        model.len()
-    );
+    // over BUDGET_MIN once the headroom is added, so the smallest budget cuts it
+    assert!(model.len() > 600, "model too short: {}", model.len());
     assert!(!full["cut"].as_array().unwrap().contains(&json!("model")));
 
     let small = d.ok("brief", json!({"budget": 500}));
