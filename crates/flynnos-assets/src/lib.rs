@@ -248,6 +248,8 @@ impl Schema for AssetSchema {
                     display(r.id)
                 ),
                 score: None,
+                rule: None,
+                gem: None,
             }],
             _ => Vec::new(),
         }

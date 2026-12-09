@@ -19,6 +19,7 @@
 //! | RC-006 | a project is confirmed only by the owner |
 //! | RC-007 | a non-owner cannot pull a live record back quietly; a safety rule is the owner's alone |
 //! | RC-008 | a non-owner cannot void, close or retype a confirmed, live or retired record |
+//! | RC-009 | only an importer changes the import key or hash of a confirmed, live or retired record |
 //! | RC-010 | a decision's `words` never change once set |
 //! | RC-011 | a decided decision says when and has its words, a words article or a source |
 //! | RC-012 | only the owner writes or lowers an `owner` / `owner_confirmed` label |
@@ -38,6 +39,32 @@ use flynnos_tron::clu::{
     prefix_of,
 };
 use serde_json::Value;
+
+/// The agents (the door's `--agent`) that may bring in a newer import of a
+/// record. This is the default; the service replaces it with
+/// `[records] import_agents` at start ([`set_import_agents`], FT-164).
+pub const IMPORT_AGENTS: &[&str] = &["copy", "importer"];
+
+static CONFIGURED_IMPORT_AGENTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Set the import agents from config. Once per process (the first call wins);
+/// a process that never calls it uses [`IMPORT_AGENTS`].
+pub fn set_import_agents(agents: Vec<String>) {
+    let _ = CONFIGURED_IMPORT_AGENTS.set(agents);
+}
+
+fn is_import_agent(agent: &str) -> bool {
+    match CONFIGURED_IMPORT_AGENTS.get() {
+        Some(list) => list.iter().any(|a| a == agent),
+        None => IMPORT_AGENTS.contains(&agent),
+    }
+}
+
+/// Whether the batch's writer is an importer. The agent is the one TRON
+/// names for the door (`--agent`), never a request field.
+fn by_importer(l: &Look<'_>) -> bool {
+    is_import_agent(l.agent())
+}
 
 /// The Class 2 kinds the confirm path protects.
 const CLASS2: &[&str] = &[RULE, INSTRUCTION];
@@ -369,6 +396,33 @@ fn owners_records_stay(c: &Change<'_>) -> Option<Witness> {
 
 // -------------------------------------------------------------- decisions
 
+/// RC-009: import bookkeeping of a protected record is the importer's.
+pub const RC_009: Rule = Rule {
+    id: "RC-009",
+    rev: 1,
+    says: "Only an importer changes the import key or hash of a confirmed, live or retired rule or instruction",
+    fix: "leave import_key and import_hash alone; the importer keeps them",
+    gem: "rules/RC-009",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(CLASS2, &["import_key", "import_hash"], &[]),
+    check: Check::State(import_marks_stay),
+};
+
+fn import_marks_stay(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let (b, a) = (l.before(id)?, l.item(id)?);
+    if !CLASS2.contains(&b.kind.as_str()) || state_of(b) == "proposed" || by_importer(l) {
+        return None;
+    }
+    ["import_key", "import_hash"]
+        .into_iter()
+        .find(|f| b.fields.get(*f) != a.fields.get(*f))
+        .map(Witness::at)
+}
+
 /// RC-010: the owner's words are never edited, by anyone.
 pub const RC_010: Rule = Rule {
     id: "RC-010",
@@ -491,7 +545,7 @@ fn words_have_a_label(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 pub const RC_014: Rule = Rule {
     id: "RC-014",
     rev: 1,
-    says: "A checkpoint is never changed after it is written, and a legacy decision changes only by a new import of its section",
+    says: "A checkpoint is never changed after it is written, and a legacy decision changes only by a new import of its section by an importer",
     fix: "write a new record; a correction to a decision is a new decision that supersedes it",
     gem: "rules/RC-014",
     code: RuleCode::NotPermitted,
@@ -513,7 +567,8 @@ fn never_changed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         && a.kind == LEGACY_DECISION
         && !a.voided
         && present(b, "import_key")
-        && text(b, "import_hash") != text(a, "import_hash");
+        && text(b, "import_hash") != text(a, "import_hash")
+        && by_importer(l);
     (!reimport).then(|| Witness::at("md"))
 }
 
@@ -628,8 +683,8 @@ pub fn pack() -> RulePack {
     RulePack {
         plugin: "records",
         rules: vec![
-            RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_010, RC_011, RC_012,
-            RC_013, RC_014, RC_020, RC_021, RC_022, RC_023,
+            RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
+            RC_012, RC_013, RC_014, RC_020, RC_021, RC_022, RC_023,
         ],
     }
 }
@@ -673,6 +728,6 @@ mod tests {
         // RuleSet::add checks ids, says, fix and gem
         let mut set = flynnos_tron::clu::RuleSet::default();
         set.add(pack()).unwrap();
-        assert_eq!(set.rules().len(), 17);
+        assert_eq!(set.rules().len(), 18);
     }
 }

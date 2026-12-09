@@ -147,7 +147,7 @@ fn is_open(it: &ItemState) -> bool {
 /// The last marker already covered by a checkpoint of `sid`: a mechanical one
 /// covers up to its `to_m`; one the session wrote itself covers everything
 /// up to the moment it was written.
-fn covered_upto(view: &View, sid: &str) -> u64 {
+fn covered_upto(view: &View, sid: &str) -> Option<u64> {
     view.items
         .values()
         .filter(|it| it.kind == CHECKPOINT && !it.voided)
@@ -168,7 +168,6 @@ fn covered_upto(view: &View, sid: &str) -> u64 {
             }
         })
         .max()
-        .unwrap_or(0)
 }
 
 /// Build the checkpoint for session `sid` from its own writes in `view`, or
@@ -176,6 +175,8 @@ fn covered_upto(view: &View, sid: &str) -> u64 {
 /// outside the session's own stamped history is read into the record.
 pub fn draft(view: &View, sid: &str) -> Option<Draft> {
     let covered = covered_upto(view, sid);
+    // marker 0 is a real write, so "nothing covered" is `None`, not 0
+    let fresh = |seq: u64| covered.is_none_or(|c| seq > c);
     let mut writes: Vec<Write> = Vec::new();
     let mut touched: BTreeSet<u64> = BTreeSet::new();
     let mut closed: BTreeSet<u64> = BTreeSet::new();
@@ -193,7 +194,7 @@ pub fn draft(view: &View, sid: &str) -> Option<Draft> {
             continue;
         }
         for h in &it.history {
-            if h.meta.session != sid || h.seq <= covered {
+            if h.meta.session != sid || !fresh(h.seq) {
                 continue;
             }
             writes.push(Write {
@@ -239,7 +240,7 @@ pub fn draft(view: &View, sid: &str) -> Option<Draft> {
         }
     }
     for c in view.claims.values() {
-        if c.holder.session == sid && c.seq > covered {
+        if c.holder.session == sid && fresh(c.seq) {
             writes.push(Write {
                 seq: c.seq,
                 rc: Some(c.rc),
@@ -252,7 +253,7 @@ pub fn draft(view: &View, sid: &str) -> Option<Draft> {
     }
     for list in view.comments.values() {
         for c in list {
-            if c.meta.session == sid && c.seq > covered {
+            if c.meta.session == sid && fresh(c.seq) {
                 writes.push(Write {
                     seq: c.seq,
                     rc: Some(c.meta.rc),
@@ -262,7 +263,7 @@ pub fn draft(view: &View, sid: &str) -> Option<Draft> {
         }
     }
     for l in view.links.records() {
-        if l.session == sid && l.seq > covered {
+        if l.session == sid && fresh(l.seq) {
             writes.push(Write {
                 seq: l.seq,
                 rc: None,

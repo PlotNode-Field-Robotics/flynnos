@@ -341,7 +341,7 @@ fn an_agent_undo_of_an_owner_set_field_needs_a_reason() {
     }
     let r = refusal(&t, &agent(), rc);
     assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
-    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    assert!(r.problems[0].rule.as_deref() == Some("KR-001"), "{r:?}");
     assert!(r.problems[0].path.starts_with("/ops/0/undo/0"), "{r:?}");
     let un = run(
         &t,
@@ -960,11 +960,11 @@ fn an_undo_restores_the_setter_too_so_kr_001_still_guards_the_owners_value() {
         )
         .unwrap_err();
     assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
-    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    assert!(r.problems[0].rule.as_deref() == Some("KR-001"), "{r:?}");
     // undo of the undo changes the owner's value again: it needs a reason,
     // and then claude is the setter of what it puts back
     let r = refusal(&t, &agent(), un);
-    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    assert!(r.problems[0].rule.as_deref() == Some("KR-001"), "{r:?}");
     run(
         &t,
         &agent(),
@@ -1232,7 +1232,7 @@ fn a_link_an_undo_makes_again_is_still_the_owners() {
             None,
         )
         .unwrap_err();
-    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    assert!(r.problems[0].rule.as_deref() == Some("KR-001"), "{r:?}");
     let rc = run(
         &t,
         &agent(),
@@ -1255,7 +1255,7 @@ fn a_link_an_undo_makes_again_is_still_the_owners() {
         )
         .unwrap_err();
     assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
-    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    assert!(r.problems[0].rule.as_deref() == Some("KR-001"), "{r:?}");
     run(
         &t,
         &other(),
@@ -1315,7 +1315,7 @@ fn an_undo_restores_the_closer_of_open_or_closed() {
         )
         .unwrap_err();
     assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
-    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    assert!(r.problems[0].rule.as_deref() == Some("KR-001"), "{r:?}");
 }
 
 #[test]
@@ -1335,7 +1335,7 @@ fn an_undo_restores_the_setter_of_the_tags() {
             None,
         )
         .unwrap_err();
-    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    assert!(r.problems[0].rule.as_deref() == Some("KR-001"), "{r:?}");
     let rc = run(
         &t,
         &agent(),
@@ -1353,7 +1353,7 @@ fn an_undo_restores_the_setter_of_the_tags() {
         )
         .unwrap_err();
     assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
-    assert!(r.problems[0].message.contains("KR-001"), "{r:?}");
+    assert!(r.problems[0].rule.as_deref() == Some("KR-001"), "{r:?}");
 }
 
 #[test]

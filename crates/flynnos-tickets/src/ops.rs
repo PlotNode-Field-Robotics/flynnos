@@ -115,7 +115,9 @@ fn add_category(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     if code == kinds::UNSORTED {
         errs.push(bad(format!("{path}/code"), "unsorted is built in"));
     }
-    if label.trim().is_empty() || label.chars().count() > 80 {
+    // a missing label was reported once by str_arg: no second error for it
+    let label_given = o.get("label").is_some_and(Value::is_string);
+    if label_given && (label.trim().is_empty() || label.chars().count() > 80) {
         errs.push(bad(format!("{path}/label"), "label is 1 to 80 characters"));
     }
     if !errs.is_empty() {

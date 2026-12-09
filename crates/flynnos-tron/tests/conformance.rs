@@ -2738,7 +2738,10 @@ fn the_engine_path_runs_clu_with_reasons_and_records_the_role() {
     );
     assert_eq!(bc.problems.len(), 1, "{bc:?}");
     assert_eq!(bc.problems[0].code, "not_permitted");
-    assert!(bc.problems[0].message.contains("CLU KR-001"), "{bc:?}");
+    assert!(
+        bc.problems[0].fix.contains("rule KR-001") && !bc.problems[0].message.contains("CLU"),
+        "{bc:?}"
+    );
     assert_eq!(bc.problems[0].step, Some(0));
     // a caller that skips the plan is refused under the lock as well
     let head = t.reader().head();
@@ -2754,7 +2757,10 @@ fn the_engine_path_runs_clu_with_reasons_and_records_the_role() {
     match e {
         JournalError::Refused { code, message, .. } => {
             assert_eq!(code, "not_permitted");
-            assert!(message.contains("KR-001"), "{message}");
+            assert!(
+                message.contains("FT-1") && !message.contains("CLU"),
+                "{message}"
+            );
         }
         other => panic!("{other:?}"),
     }

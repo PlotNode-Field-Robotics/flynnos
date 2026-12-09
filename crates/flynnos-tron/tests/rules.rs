@@ -311,9 +311,12 @@ fn closing_an_epic_with_an_open_child_is_refused_at_the_close_step() {
     let p = &r.problems[0];
     assert_eq!(p.code, "illegal_state");
     assert_eq!(p.path, "/ops/1");
-    assert!(p.message.starts_with("CLU TK-001: FT-1: "), "{}", p.message);
+    assert!(p.message.starts_with("FT-1: "), "{}", p.message);
+    assert_eq!(p.rule.as_deref(), Some("TK-001"));
+    assert_eq!(p.gem.as_deref(), Some("rules/TK-001"));
+    assert!(!p.message.contains("CLU") && !p.message.contains("TK-001"));
     assert!(p.message.contains("(FT-2)"), "{}", p.message);
-    assert!(p.fix.as_deref().unwrap().contains("GEM rules/TK-001"));
+    assert!(!p.fix.as_deref().unwrap().contains("GEM"));
     // closing both in one plan passes
     run(
         &t,
@@ -365,7 +368,11 @@ fn every_violation_of_a_batch_comes_back_together() {
             None,
         )
         .unwrap_err();
-    let rules: Vec<&str> = r.problems.iter().map(|p| &p.message[4..10]).collect();
+    let rules: Vec<&str> = r
+        .problems
+        .iter()
+        .map(|p| p.rule.as_deref().unwrap_or(""))
+        .collect();
     assert_eq!(rules, ["TK-001", "TK-002"], "{r:?}");
 }
 
@@ -404,11 +411,8 @@ fn a_concurrent_unlink_is_caught_under_the_lock_as_the_rule_not_a_conflict() {
         Err(ApplyErr::Failed { failure, .. }) => {
             assert_eq!(failure.code, "illegal_state", "{failure:?}");
             assert!(failure.conflicts.is_empty());
-            assert!(
-                failure.message.contains("CLU AS-001"),
-                "{}",
-                failure.message
-            );
+            assert_eq!(failure.problems[0].rule.as_deref(), Some("AS-001"));
+            assert!(!failure.message.contains("CLU"), "{}", failure.message);
             assert_eq!(failure.details["rules"], json!(["AS-001"]));
             assert_eq!(failure.details["legal_next"], json!(["plan"]));
         }
@@ -431,7 +435,7 @@ fn a_concurrent_unlink_is_caught_under_the_lock_as_the_rule_not_a_conflict() {
             None,
         )
         .unwrap_err();
-    assert!(r.problems[0].message.contains("AS-001"), "{r:?}");
+    assert!(r.problems[0].rule.as_deref() == Some("AS-001"), "{r:?}");
 }
 
 #[test]
@@ -481,7 +485,11 @@ fn an_old_violation_does_not_block_an_unrelated_edit() {
             None,
         )
         .unwrap_err();
-    assert!(r.problems[0].message.contains("CLU TK-002: FT-3"), "{r:?}");
+    assert!(
+        r.problems[0].rule.as_deref() == Some("TK-002")
+            && r.problems[0].message.starts_with("FT-3"),
+        "{r:?}"
+    );
     let fp = t.rules().fingerprint();
     drop(t);
     // the seal of the last batch carries the set's fingerprint
@@ -518,7 +526,7 @@ fn a_field_the_owner_set_needs_a_reason_but_is_never_protected() {
     assert_eq!(r.problems.len(), 1, "{r:?}");
     assert_eq!(r.problems[0].code, "not_permitted");
     assert_eq!(r.problems[0].path, "/ops/0/set/title");
-    assert!(r.problems[0].message.contains("CLU KR-001"));
+    assert!(r.problems[0].rule.as_deref() == Some("KR-001"));
     // with a reason it goes through, and the reason is recorded
     run(
         &t,
@@ -573,7 +581,7 @@ fn cancel_leaves_children_open_unless_asked_and_owner_only_rules_hold() {
     // an agent's cancel is an ordinary close, and this rule refuses it
     let r = t.plan(&agent(), &c.ops, None).unwrap_err();
     assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
-    assert!(r.problems[0].message.contains("TK-009"));
+    assert!(r.problems[0].rule.as_deref() == Some("TK-009"));
     // the owner's passes; TK-001 is about done epics, so the child stays open
     let o = owner(&t);
     run(&t, &o, c.ops.clone(), "cancel");
@@ -651,7 +659,7 @@ fn a_shadow_rule_warns_and_a_broken_rule_refuses() {
         p.planned
             .warnings
             .iter()
-            .any(|w| w.code == "shadow_rule" && w.message.contains("TK-010")),
+            .any(|w| w.code == "shadow_rule" && w.rule.as_deref() == Some("TK-010")),
         "{:?}",
         p.planned.warnings
     );
@@ -684,7 +692,7 @@ fn a_shadow_rule_warns_and_a_broken_rule_refuses() {
     assert!(
         r.problems
             .iter()
-            .any(|p| p.code == "internal_error" && p.message.contains("TK-011")),
+            .any(|p| p.code == "internal_error" && p.rule.as_deref() == Some("TK-011")),
         "{r:?}"
     );
 }
@@ -711,7 +719,7 @@ where
     let r = t.plan(&agent(), &json!([op.clone()]), None).unwrap_err();
     assert_eq!(r.problems.len(), 1, "{op}: {r:?}");
     assert_eq!(r.problems[0].code, "not_permitted", "{op}: {r:?}");
-    assert!(r.problems[0].message.contains("CLU KR-001"), "{r:?}");
+    assert!(r.problems[0].rule.as_deref() == Some("KR-001"), "{r:?}");
     let mut with = op;
     with["reason"] = json!("the owner asked in chat");
     run(t, &agent(), json!([with]), key);

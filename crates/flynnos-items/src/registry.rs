@@ -262,6 +262,18 @@ impl Schema for Registry {
             .flat_map(|p| p.tag_warnings(view, added, path))
             .collect()
     }
+    fn new_tag_warnings(
+        &self,
+        view: &View,
+        kind: &KindSpec,
+        added: &[String],
+        path: &str,
+    ) -> Vec<Warning> {
+        match self.plugin_of(kind) {
+            Some(p) => p.new_tag_warnings(view, kind, added, path),
+            None => Vec::new(),
+        }
+    }
     fn computed_fields(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for f in self.plugins.iter().flat_map(|p| p.computed_fields()) {

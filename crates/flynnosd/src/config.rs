@@ -48,7 +48,7 @@
 //! [records]                         # the record types (checkpoints, rules, imports)
 //! quiet_min = 30                    # a session that wrote and went quiet this long gets a checkpoint
 //! handoff_expire_h = 72             # an open handoff older than this shows as expired
-//! import_agents = ["copy"]          # agents that may update imported legacy decisions
+//! import_agents = ["copy", "importer"]  # agents that may update imported legacy decisions
 //! [records.rule_scopes]             # principal -> rule scopes (others get ["all"])
 //! desk-a = ["all", "pm"]
 //! code = ["all", "code"]
@@ -159,7 +159,7 @@ impl Default for Records {
                 ("hook".into(), scopes(&["all", "code"])),
                 ("runner".into(), scopes(&["all", "code"])),
             ],
-            import_agents: vec!["copy".into()],
+            import_agents: vec!["copy".into(), "importer".into()],
         }
     }
 }
@@ -252,7 +252,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # [records]
 # quiet_min = 30
 # handoff_expire_h = 72
-# import_agents = [\"copy\"]
+# import_agents = [\"copy\", \"importer\"]
 # [records.rule_scopes]               # principal -> scopes; others get [\"all\"]
 # desk-a = [\"all\", \"pm\"]
 #

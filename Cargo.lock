@@ -1206,6 +1206,7 @@ dependencies = [
  "flynnos-mcp",
  "flynnos-platform",
  "flynnos-preview",
+ "flynnos-records",
  "flynnos-sextant",
  "flynnos-tickets",
  "flynnos-tron",

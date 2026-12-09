@@ -279,7 +279,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "records.import_agents",
-        "list of agent names, default copy: the agents that may update imported legacy decisions",
+        "list of agent names, default copy and importer: the agents that may update imported legacy decisions",
     ),
     (
         "records.rule_scopes",
