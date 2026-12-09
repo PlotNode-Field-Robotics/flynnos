@@ -311,11 +311,18 @@ fn own_writes_do_not_make_the_footer_say_drift() {
 fn sessionless_footer_hint_is_for_session_capable_callers_only() {
     let t = t(&["desk-a", "flynn"], false);
     let call = |core: &Core<MemStore>, name: &str| {
-        footer_text(&core.call("find", json!({"queries":[{}]}).as_object().cloned(), &who(name, Door::Local)))
+        footer_text(&core.call(
+            "find",
+            json!({"queries":[{}]}).as_object().cloned(),
+            &who(name, Door::Local),
+        ))
     };
     // an agent with no session is told to call brief
     let f = call(&t.core, "desk-a");
-    assert!(f.contains("session:none") && f.ends_with("call brief"), "{f}");
+    assert!(
+        f.contains("session:none") && f.ends_with("call brief"),
+        "{f}"
+    );
     let cfg = |read_only, human| Config {
         read_only,
         human,
@@ -325,9 +332,15 @@ fn sessionless_footer_hint_is_for_session_capable_callers_only() {
     // a read-only caller gets the short variant
     let ro = t.core.for_client(cfg(true, false));
     let f = call(&ro, "desk-a");
-    assert!(f.contains("session:none") && !f.contains("call brief"), "{f}");
+    assert!(
+        f.contains("session:none") && !f.contains("call brief"),
+        "{f}"
+    );
     // so does the human
     let h = t.core.for_client(cfg(false, true));
     let f = call(&h, "flynn");
-    assert!(f.contains("session:none") && !f.contains("call brief"), "{f}");
+    assert!(
+        f.contains("session:none") && !f.contains("call brief"),
+        "{f}"
+    );
 }
