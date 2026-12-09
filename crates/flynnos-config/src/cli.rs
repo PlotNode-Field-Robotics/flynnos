@@ -522,6 +522,7 @@ mod tests {
                     "device",
                     "connectors",
                     "portal",
+                    "copy",
                     "machine"
                 ]
                 .contains(&top),

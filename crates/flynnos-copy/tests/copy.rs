@@ -323,14 +323,17 @@ fn a_changed_record_is_written_committed_as_the_owner_and_pushed() {
         &[
             "log",
             "-1",
-            "--date=iso-strict",
+            "--date=raw",
             "--format=%an|%ae|%cn|%ce|%ad|%cd",
             "main",
         ],
     );
     let want = format!("{AUTHOR_NAME}|{AUTHOR_EMAIL}|{AUTHOR_NAME}|{AUTHOR_EMAIL}|");
     assert!(f.starts_with(&want), "{f}");
-    assert_eq!(f.trim().matches("+00:00").count(), 2, "{f}");
+    assert!(
+        f.trim().ends_with(&format!("{NOW} +0000|{NOW} +0000")),
+        "{f}"
+    );
     let msg = git(&bare, &["log", "-1", "--format=%B", "main"]);
     assert!(msg.starts_with("nightly copy: m:"), "{msg}");
     assert!(
