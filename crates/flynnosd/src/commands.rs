@@ -24,6 +24,29 @@ pub struct Ctx {
     pub data_explicit: bool,
 }
 
+/// The config file `install` writes for the system service on Linux.
+const SYSTEM_CONFIG: &str = "/etc/flynnos/flynnosd.toml";
+/// The system service's default data dir on Linux.
+const SYSTEM_DATA_DIR: &str = "/var/lib/flynnos";
+
+/// With no `--config`, `FLYNNOS_CONFIG` or config dir given: the per-user
+/// default config file if it exists, else the system config if that exists,
+/// else the per-user default (which `install` then creates). Returns the file
+/// and whether it is the system one. Sea FT-220: `sudo -u flynnos flynnosd
+/// grants set-pin` read the service user's empty XDG dirs, not the config the
+/// service runs with.
+fn pick_config_file(
+    user_file: PathBuf,
+    system_file: &Path,
+    exists: &dyn Fn(&Path) -> bool,
+) -> (PathBuf, bool) {
+    if !exists(&user_file) && user_file != system_file && exists(system_file) {
+        (system_file.to_path_buf(), true)
+    } else {
+        (user_file, false)
+    }
+}
+
 /// Flags beat environment beats config file beats the OS default, for the data dir.
 pub fn context(cli: &Cli) -> Result<Ctx, String> {
     context_with_home(cli, None)
@@ -48,23 +71,32 @@ pub fn context_with_home(cli: &Cli, home: Option<PathBuf>) -> Result<Ctx, String
         }
     }
     .map_err(|e| e.to_string())?;
-    let config_file = cli
-        .config
-        .clone()
-        .or_else(|| {
-            std::env::var_os("FLYNNOS_CONFIG")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| paths::config_file(&dirs.config));
+    let env_config_file = std::env::var_os("FLYNNOS_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let env_config_dir = std::env::var_os("FLYNNOS_CONFIG_DIR").is_some_and(|v| !v.is_empty());
+    let explicit_config = cli.config.clone().or(env_config_file);
+    let user_file = paths::config_file(&dirs.config);
+    let (config_file, from_system) = if explicit_config.is_none()
+        && cli.overrides.config.is_none()
+        && !env_config_dir
+        && cfg!(target_os = "linux")
+    {
+        pick_config_file(user_file, Path::new(SYSTEM_CONFIG), &|p| p.is_file())
+    } else {
+        (explicit_config.unwrap_or(user_file), false)
+    };
     let config =
         Config::load(&config_file).map_err(|e| format!("{}: {e}", config_file.display()))?;
     let env_data = std::env::var_os("FLYNNOS_DATA_DIR").is_some_and(|v| !v.is_empty());
-    if cli.overrides.data.is_none()
-        && !env_data
-        && let Some(d) = &config.data_dir
-    {
-        dirs.data = d.clone();
+    if cli.overrides.data.is_none() && !env_data {
+        if let Some(d) = &config.data_dir {
+            dirs.data = d.clone();
+        } else if from_system {
+            // The installed service's default data dir (`install` writes it
+            // into the unit; the system config rarely sets it).
+            dirs.data = PathBuf::from(SYSTEM_DATA_DIR);
+        }
     }
     Ok(Ctx {
         dirs,
@@ -438,4 +470,43 @@ fn sync_dir(dir: &Path) -> Result<(), String> {
     fs::File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SYS: &str = "/etc/flynnos/flynnosd.toml";
+
+    fn pick(user: &str, existing: &[&str]) -> (PathBuf, bool) {
+        let have: Vec<PathBuf> = existing.iter().map(PathBuf::from).collect();
+        pick_config_file(PathBuf::from(user), Path::new(SYS), &|p| {
+            have.iter().any(|h| h == p)
+        })
+    }
+
+    /// Sea FT-220: the service user's empty XDG config must not hide the
+    /// system config `install` wrote.
+    #[test]
+    fn system_config_used_when_user_config_missing() {
+        let u = "/var/lib/flynnos/.config/flynnos/flynnosd.toml";
+        assert_eq!(pick(u, &[SYS]), (PathBuf::from(SYS), true));
+    }
+
+    #[test]
+    fn user_config_wins_when_it_exists() {
+        let u = "/home/a/.config/flynnos/flynnosd.toml";
+        assert_eq!(pick(u, &[u, SYS]), (PathBuf::from(u), false));
+    }
+
+    #[test]
+    fn user_default_kept_when_no_system_config() {
+        let u = "/home/a/.config/flynnos/flynnosd.toml";
+        assert_eq!(pick(u, &[]), (PathBuf::from(u), false));
+    }
+
+    #[test]
+    fn root_default_is_not_reported_as_fallback() {
+        assert_eq!(pick(SYS, &[SYS]), (PathBuf::from(SYS), false));
+    }
 }
