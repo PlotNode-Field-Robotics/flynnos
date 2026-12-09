@@ -1,0 +1,51 @@
+//! The Portal's door into `flynnosd` (Stage 1 of the Portal build).
+//!
+//! What is here:
+//!
+//! * [`router`]: JSON under `/api/v1` (plain GET reads, one POST command
+//!   envelope, [`CommandEnvelope`]) and the `/events` change stream.
+//! * [`Hub`]: the change notices behind `/events`. A notice is
+//!   `changed(kind, id, seq)`; the event id is the ledger seq. A client that
+//!   reconnects with `Last-Event-ID` gets the notices it missed, or
+//!   `resync` when it is too far behind.
+//! * [`serve`]: the accept loop, with its own header, request, connection and
+//!   stream limits. The caller binds the listener and must bind loopback.
+//!
+//! **Sign-in (Stage 2).** Every route except `GET /api/v1/health`,
+//! `GET /api/v1/build` and the four open sign-in routes asks the [`Gate`]
+//! first. The real gate is [`PortalAuth`]: a valid `__Host-session` cookie
+//! gives a signed-in person, anything else is 401 (an agent bearer token is
+//! refused outright, RL-57). [`DenyAll`] is the gate when no sign-in host is
+//! configured. The `/api/v1/auth` routes (`auth_routes`) sign in, enrol with
+//! a link, re-check and revoke. Writes through the command route are stamped
+//! from the session ([`Commands`]); no request field names a writer.
+
+#![forbid(unsafe_code)]
+
+mod auth;
+mod auth_routes;
+#[cfg(test)]
+mod auth_tests;
+mod commands;
+mod envelope;
+mod gate;
+mod guard;
+mod hub;
+mod routes;
+mod serve;
+#[cfg(test)]
+mod test_support;
+
+pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
+pub use commands::{CommandReply, Commands, NoCommands};
+pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
+pub use gate::{Access, Denied, DenyAll, Gate};
+pub use guard::HostPolicy;
+/// The status type `CommandReply` carries, so a runner needs no `http` crate.
+pub use http::StatusCode;
+pub use hub::{Backlog, Hub, Notice};
+pub use routes::{ApiState, BuildInfo, PeerAddr, router};
+pub use serve::{Limits, serve};
+
+/// The API version in every `health` and `build` answer.
+pub const API_VERSION: u32 = 1;

@@ -2,12 +2,17 @@
 #
 # - Push to main (or run it by hand on main): builds `flynnosd`, `flynnos-mcp`,
 #   the preview worker `flynnos-preview`, the preview service
-#   `flynnos-previewd`, the nightly copy `flynnos-copy` and the GitHub watcher `flynnos-periscope` for aarch64-unknown-linux-gnu, adds the pinned libpdfium
+#   `flynnos-previewd`, the nightly copy `flynnos-copy` and the GitHub watcher `flynnos-periscope` and the config CLI `flynnos` (apply, rollback) for aarch64-unknown-linux-gnu, adds the pinned libpdfium
 #   (F-041, sha256-checked, ELF-checked), attests them, and publishes them to the rolling
 #   prerelease `arcade-latest` (assets replaced) plus the per-commit file name
 #   `flynnos-aarch64-linux-<shortsha>.tar.gz`.
 # - Pull requests, and manual runs on any other branch: build and check only; the
 #   tarball is kept as a workflow artifact and nothing is published.
+#
+# The Portal web app (web/) is built here too and goes into the same tarball,
+# under web/, so the UI and the API are one signed release and switch together
+# (Portal Stage 1). scripts/arcade-update.sh installs it to a versioned folder
+# and flips a `current` link.
 #
 # The build runs inside Debian 12, so the binaries need only glibc 2.36 and run on
 # Raspberry Pi OS trixie (glibc 2.41). The `trixie-check` job runs them in a trixie
@@ -32,6 +37,7 @@ on:
       - "scripts/flynnos-copy*"
       - "scripts/tests/flynnos-copy*"
       - "scripts/flynnos-periscope*"
+      - "web/**"
   workflow_dispatch:
 
 permissions:
@@ -85,16 +91,16 @@ jobs:
               echo "$sum  /tmp/rustup-init" | sha256sum -c -
               chmod +x /tmp/rustup-init
               /tmp/rustup-init -y --profile minimal --default-toolchain none >/dev/null
-              cargo build --release --locked -p flynnosd -p flynnos-mcp -p flynnos-preview -p flynnos-copy -p flynnos-periscope \
+              cargo build --release --locked -p flynnosd -p flynnos-mcp -p flynnos-preview -p flynnos-copy -p flynnos-periscope -p flynnos-config \
                 --features flynnos-periscope/service \
-                --bin flynnosd --bin flynnos-mcp --bin flynnos-preview --bin flynnos-previewd --bin flynnos-copy --bin flynnos-periscope \
+                --bin flynnosd --bin flynnos-mcp --bin flynnos-preview --bin flynnos-previewd --bin flynnos-copy --bin flynnos-periscope --bin flynnos \
                 --target aarch64-unknown-linux-gnu
             '
 
       - name: Check the binaries
         run: |
           out=target/aarch64-unknown-linux-gnu/release
-          for b in flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope; do
+          for b in flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos; do
             file "$out/$b"
             # The glibc floor must stay at Debian 12's 2.36 (trixie has 2.41).
             newest=$(objdump -T "$out/$b" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
@@ -178,6 +184,31 @@ jobs:
             exit 1
           fi
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build the Portal web app (lockfile, install scripts off)
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+          npm run build
+          npm run --silent privacy
+          # the build id is the commit, and the updater's folder name
+          id=$(node -p "require('./dist/build.json').build_id")
+          echo "web build id: $id"
+          test "$id" = "${GITHUB_SHA::12}"
+          test -f dist/index.html
+
+      - name: Shell tests on the build that ships (a CSP violation stops the release)
+        working-directory: web
+        run: |
+          npx playwright install --with-deps chromium webkit
+          npx playwright test
+
       - name: Package
         env:
           SHORT: ${{ steps.meta.outputs.shortsha }}
@@ -185,12 +216,14 @@ jobs:
           out=target/aarch64-unknown-linux-gnu/release
           name="flynnos-aarch64-linux-$SHORT"
           mkdir -p dist "stage/$name/pdfium-licenses"
-          cp "$out/flynnosd" "$out/flynnos-mcp" "$out/flynnos-preview" "$out/flynnos-previewd" "$out/flynnos-copy" "$out/flynnos-periscope" "stage/$name/"
+          cp "$out/flynnosd" "$out/flynnos-mcp" "$out/flynnos-preview" "$out/flynnos-previewd" "$out/flynnos-copy" "$out/flynnos-periscope" "$out/flynnos" "stage/$name/"
           # libpdfium (BSD-3/Apache-2.0) with its licence texts, 0644
           install -m 0644 pdfium/lib/libpdfium.so "stage/$name/libpdfium.so"
           cp pdfium/LICENSE "stage/$name/pdfium-licenses/LICENSE"
           cp pdfium/licenses/* "stage/$name/pdfium-licenses/"
           echo "$PDFIUM_SO_SHA256  libpdfium.so" > "stage/$name/PDFIUM.sha256"
+          # the Portal web app: the whole dist/, precompressed files included
+          cp -R web/dist "stage/$name/web"
           # "<shortsha> <commit time>": the updater refuses to go back in time.
           echo "$SHORT $(git log -1 --format=%ct)" > "stage/$name/VERSION"
           tar -C stage -czf "dist/$name.tar.gz" "$name"
@@ -231,7 +264,11 @@ jobs:
             ldd --version | head -1
             d=$(echo /x/flynnos-aarch64-linux-*)
             "$d/flynnosd" version
+            # the Portal web app rides in the same tarball
+            test -f "$d/web/index.html" && test -f "$d/web/build.json"
             "$d/flynnos-mcp" --help | head -3
+            # the config CLI (flynnos apply) rides in the tarball too
+            "$d/flynnos" version
             printf "[copy]\nmode = \"verify\"\n" > /tmp/copy.toml
             "$d/flynnos-copy" check-config --parse-only --config /tmp/copy.toml
             # the preview service and worker, with the shipped libpdfium
