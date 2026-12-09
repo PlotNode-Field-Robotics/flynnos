@@ -21,7 +21,9 @@ The fields of a served version: `served` true, `name`, `description` (from the f
 
 What is served is checked on every read: the record is live (retired too, for a pin), its digest is the digest of its files, the owner wrote its `confirmed_hash` and it equals the digest, and `SKILL.md`'s bytes match their sha256. When several versions are live, the highest `version` is the current one.
 
-Every load is recorded: the session's read log keeps the record and version it loaded, and the log feed gets one `procedure loaded` line (name, digest, agent, session).
+Every load is recorded: the session's read log keeps the record and version it loaded, the log feed gets one `procedure loaded` line (name, digest, agent, session), and the procedure-load record beside the ledger (`procedure-loads.jsonl` in the sextant folder, format `procedure-loads/1`) keeps which agent and connection loaded which digest, first and last. It survives a restart. The `@skill` list shows each current version's `loads` (distinct agent and connection pairs, agents, first and last load).
+
+A changed procedure is a retraction. A session that loaded the version that was current is told in its next `brief`, once per change, when another version becomes current or none is live any more: the row names the record it loaded, `changed` is `current`, and `is` names the version to load now. Ack it like any other retraction. A session that asked for an older version by its pin is not told.
 
 `brief` with a `focus` names the procedures whose `focus_on` matches the focus item's kind or one of its tags, as `focus.procedures` (name, version, digest and the `get` id).
 

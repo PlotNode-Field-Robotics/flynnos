@@ -546,3 +546,60 @@ fn every_file_is_text_whatever_its_name() {
         assert!(!err, "{sc}");
     }
 }
+
+#[test]
+fn a_changed_procedure_is_a_retraction_for_who_loaded_it() {
+    let t = t("retract");
+    let v1 = propose(&t, SKILL, 1);
+    t.confirm(&v1);
+    let first = t.ok("brief", json!({}));
+    let s = first["session"].clone();
+    assert!(s.is_string(), "{first}");
+    // this session loads v1 while it is current
+    let g = t.ok("get", json!({"ids": ["@skill/work-ticket"], "session": s}));
+    let d1 = g["items"][0]["fields"]["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // nothing changed: nothing to tell
+    let b = t.ok("brief", json!({"session": s}));
+    assert!(b["retractions"].as_array().unwrap().is_empty(), "{b}");
+    // a new version goes live
+    let v2 = propose(&t, &format!("{SKILL}3. Open the PR.\n"), 2);
+    t.confirm(&v2);
+    let b = t.ok("brief", json!({"session": s}));
+    let rows = b["retractions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{b}");
+    assert_eq!(rows[0]["item"], v1.as_str(), "{b}");
+    let rid = rows[0]["id"].as_str().unwrap().to_owned();
+    assert!(rid.ends_with(&format!(":{v1}")), "{rid}");
+    assert!(rows[0].to_string().contains("version 2"), "{b}");
+    // the load is on the record, and counted on the list
+    let x = t.core.procedure_loads.of_digest(&d1).unwrap();
+    assert_eq!(x.loads, 1);
+    assert_eq!(x.name, "work-ticket");
+    let l = t.ok("get", json!({"ids": ["@skill"]}));
+    assert!(
+        l["items"][0]["fields"]["procedures"][0]["loads"].is_object(),
+        "{l}"
+    );
+    // acked, it is not told again
+    let b = t.ok("brief", json!({"session": s, "reconcile": {"ack": [rid]}}));
+    assert_eq!(b["reconcile"]["acked"], json!([rid]), "{b}");
+    let b = t.ok("brief", json!({"session": s}));
+    assert!(b["retractions"].as_array().unwrap().is_empty(), "{b}");
+    // another session that never loaded it is told nothing
+    let other = t.ok("brief", json!({}));
+    assert!(other["retractions"].as_array().unwrap().is_empty());
+    // a pin of the old version is not retracted when the current changes
+    let pin = format!("@skill/work-ticket@{d1}");
+    t.ok("get", json!({"ids": [pin], "session": other["session"]}));
+    let v3 = propose(&t, &format!("{SKILL}4. Close it.\n"), 3);
+    t.confirm(&v3);
+    let b = t.ok("brief", json!({"session": other["session"]}));
+    assert!(b["retractions"].as_array().unwrap().is_empty(), "{b}");
+    // the first session loaded v1 only and was told about v2; v3 is
+    // another change for it
+    let b = t.ok("brief", json!({"session": s}));
+    assert_eq!(b["retractions"].as_array().unwrap().len(), 1, "{b}");
+}
