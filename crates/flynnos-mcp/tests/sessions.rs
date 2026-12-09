@@ -300,3 +300,62 @@ fn get_sessions_lists_live_and_idle_sessions() {
     let sc = self::t(false).ok("get", json!({"ids":["@sessions"]}), &a);
     assert_eq!(sc["items"][0]["fields"]["enabled"], false);
 }
+
+// FT-440: the session that holds a claim can release it without the token
+// (it may have lost it); no other session or agent can, and the token is
+// never shown.
+#[test]
+fn holding_session_releases_without_token_and_nobody_else_can() {
+    let t = t(true);
+    let a = who("desk-a");
+    let b = who("desk-b");
+    let s1 = t.sx.mint("desk-a", Door::Local, "c1");
+    let s2 = t.sx.mint("desk-a", Door::Local, "c2");
+    let sb = t.sx.mint("desk-b", Door::Local, "c3");
+    t.create("held", "key-ft440-0001", Some(&s1.id), &a);
+    let r = t.ok(
+        "claim",
+        json!({"ids":["FT-1"],"ttl_s":60,"idempotency_key":"key-ft440-0002","session":s1.id}),
+        &a,
+    );
+    let token = r["data"]["token"].as_str().unwrap().to_owned();
+    let code = |sc: &Value| sc["mws"]["code"].clone();
+    let try_release = |who: &Ident, session: Option<&str>, key: &str| {
+        let mut args = json!({"claim":"cl-1","idempotency_key":key});
+        if let Some(s) = session {
+            args["session"] = json!(s);
+        }
+        t.call("release", args, who).0
+    };
+    // no session, another session of the same agent, another agent
+    assert_eq!(
+        code(&try_release(&a, None, "key-ft440-0003")),
+        "not_permitted"
+    );
+    assert_eq!(
+        code(&try_release(&a, Some(&s2.id), "key-ft440-0004")),
+        "not_permitted"
+    );
+    assert_eq!(
+        code(&try_release(&b, Some(&sb.id), "key-ft440-0005")),
+        "not_permitted"
+    );
+    // another agent passing the holder's handle is treated as no session
+    assert_eq!(
+        code(&try_release(&b, Some(&s1.id), "key-ft440-0006")),
+        "not_permitted"
+    );
+    // the claim is still held, and get does not show the token
+    let got = t.ok(
+        "get",
+        json!({"ids":["FT-1"],"view":"work","session":s1.id}),
+        &a,
+    );
+    assert!(got["items"][0]["claim"].is_object(), "{got}");
+    assert!(!got.to_string().contains(&token));
+    // the holding session releases without it
+    let done = try_release(&a, Some(&s1.id), "key-ft440-0007");
+    assert_eq!(done["mws"]["outcome"], "applied", "{done}");
+    let got = t.ok("get", json!({"ids":["FT-1"],"view":"work"}), &a);
+    assert_eq!(got["items"][0]["claim"], Value::Null);
+}

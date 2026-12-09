@@ -572,6 +572,7 @@ where
     fn release_as(who: &Principal, reason: Option<String>) -> ReleaseAs {
         ReleaseAs {
             owner: who.role() == Role::Owner,
+            holder: who.session_verified().then(|| who.actor()),
             reason,
         }
     }

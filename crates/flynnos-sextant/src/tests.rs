@@ -114,7 +114,7 @@ fn sample_lines() -> Vec<Line> {
         },
         Line::Brief {
             s: "s-1-0123".into(),
-            m: 1254,
+            m: Some(1254),
             t: 6,
             f: Some("PJ-2".into()),
             w: Some("wake-1".into()),
@@ -122,7 +122,7 @@ fn sample_lines() -> Vec<Line> {
         },
         Line::Brief {
             s: "s-1-0123".into(),
-            m: 1255,
+            m: Some(1255),
             t: 7,
             f: None,
             w: None,
@@ -186,7 +186,7 @@ fn sample_lines() -> Vec<Line> {
         },
         Line::Brief {
             s: "s-2-0456".into(),
-            m: 1256,
+            m: Some(1256),
             t: 14,
             f: None,
             w: None,
@@ -934,7 +934,7 @@ fn replay_skips_torn_unknown_and_orphan_lines() {
         today,
         &Line::Brief {
             s: "s-77-orph".into(),
-            m: 5,
+            m: Some(5),
             t: t0(),
             f: None,
             w: None,
@@ -1097,7 +1097,7 @@ fn orientation_window_counts_every_kind_and_replays() {
         r.sx.mint_caused("desk-b", Door::Ssh, "stdio", None, Cause::Gate);
     // a refusal's briefing is never a re-orient; the agent's own first brief
     // is not either; its second is
-    assert!(r.sx.record_brief_caused(&g.id, 1, None, None, Cause::Gate));
+    assert!(r.sx.record_brief_caused(&g.id, Some(1), None, None, Cause::Gate));
     assert!(r.sx.record_brief(&a.id, 1, None, None));
     assert!(r.sx.record_brief(&a.id, 2, None, None));
     // the brief-started session writes (twice: one oriented writer); the
@@ -1283,4 +1283,18 @@ fn old_lines_without_a_cause_count_as_the_agents_own_brief() {
     assert_eq!((w.oriented_starts, w.gate_mints, w.rebriefs), (1, 0, 0));
     assert_eq!((w.gate_refused, w.gate_warned), (1, 0));
     assert_eq!(sx.replay_stats().skipped, 3);
+}
+
+#[test]
+fn brief_on_an_empty_ledger_leaves_no_cursor_and_replays() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Local, "c");
+    assert!(r.sx.record_brief_caused(&s.id, None, None, None, Cause::Brief));
+    let got = r.sx.session(&s.id).unwrap();
+    assert_eq!(got.cursor, None);
+    assert!(got.last_brief_ms.is_some());
+    assert_eq!(got.briefs, 1);
+    // seq 0 is a real marker, distinct from none
+    assert!(r.sx.record_brief(&s.id, 0, None, None));
+    assert_eq!(r.sx.session(&s.id).unwrap().cursor, Some(0));
 }
