@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 struct T {
     core: Core<MemStore>,
+    clock: Arc<ManualClock>,
 }
 
 fn t(with_sextant: bool, human: bool) -> T {
@@ -29,6 +30,7 @@ fn t(with_sextant: bool, human: bool) -> T {
     )
     .unwrap();
     let ops = MemOpStore::new(clock.clone());
+    let keep = clock.clone();
     let sx = Arc::new(
         Sextant::open(
             Box::new(ops),
@@ -50,7 +52,7 @@ fn t(with_sextant: bool, human: bool) -> T {
     if with_sextant {
         core = core.with_sextant(sx);
     }
-    T { core }
+    T { core, clock: keep }
 }
 
 fn who(n: &str) -> Ident {
@@ -344,6 +346,37 @@ fn focus_finds_an_id_and_reports_an_unknown_one() {
     assert!(r["focus_items"].is_array());
     let r = t.ok("brief", json!({"focus": "no such thing"}), &a);
     assert_eq!(r["focus"]["found"], false);
+}
+
+#[test]
+fn others_show_a_fresh_focus_with_its_age_and_drop_a_stale_one() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let b = who("desk-b");
+    t.create("one", "key-focus-0101", &a);
+    let r = t.ok("brief", json!({"focus": "FT-1"}), &a);
+    let sa = r["session"].clone();
+    t.clock.advance(60_000);
+    let seen = t.ok("brief", json!({}), &b);
+    let row = |v: &Value| {
+        v["others"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["session"] == sa)
+            .cloned()
+            .unwrap()
+    };
+    let o = row(&seen);
+    assert_eq!(o["focus"], "FT-1");
+    assert_eq!(o["focus_age_s"], 60);
+    // keep the session live but let its focus grow old
+    t.clock.advance(2 * 3600 * 1000);
+    t.ok("brief", json!({"session": sa}), &a);
+    let later = t.ok("brief", json!({"session": seen["session"]}), &b);
+    let o = row(&later);
+    assert_eq!(o["focus"], Value::Null, "a stale focus is not shown: {o}");
+    assert_eq!(o["focus_age_s"], Value::Null);
 }
 
 #[test]
