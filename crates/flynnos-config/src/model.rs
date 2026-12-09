@@ -384,7 +384,7 @@ fn is_uuid(s: &str) -> bool {
             .all(|(n, x)| x.len() == *n && x.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-fn secret_key(k: &str) -> bool {
+pub(crate) fn secret_key(k: &str) -> bool {
     // `credential` and `[sextant].card_key` hold a secret's NAME; the daemon
     // checks that it is a name (letters, digits, . _ -) and not a key.
     if k == "credential" || k == "card_key" {
@@ -404,7 +404,7 @@ fn secret_key(k: &str) -> bool {
     seg.iter().any(|x| SECRET_SEGMENTS.contains(&x.as_str()))
 }
 
-fn secret_string(s: &str) -> bool {
+pub(crate) fn secret_string(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
     if SECRET_PREFIXES.iter().any(|p| l.starts_with(p)) {
         return true;

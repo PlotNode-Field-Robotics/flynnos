@@ -21,9 +21,9 @@
 //! Secrets are named, never written: the checker refuses a secret-looking
 //! string anywhere in the file.
 //!
-//! Phase 1 stops short of three things (see the PR): TRON recording each apply,
-//! generating `authorized_keys` and the Claude desktop JSON, and the MCP
-//! tools. Generations live on disk next to the machine's state for now.
+//! On ARCADE every apply is recorded in the ledger first (`record`), and
+//! nothing is written if that fails (RL-47). Still not built: generating
+//! `authorized_keys` and the Claude desktop JSON, and the MCP tools. Generations live on disk next to the machine's state for now.
 
 #![forbid(unsafe_code)]
 
@@ -34,6 +34,7 @@ pub mod gem;
 pub mod migrate;
 pub mod model;
 pub mod plan;
+pub mod record;
 pub mod store;
 
 pub use apply::{Env, Error, Outcome, Targets};

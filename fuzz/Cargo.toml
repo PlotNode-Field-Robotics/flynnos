@@ -17,6 +17,7 @@ disc = { path = "../crates/disc" }
 disc-sha256 = { path = "../crates/disc-sha256" }
 disc-store-file = { path = "../crates/disc-store-file" }
 flynnos-blobs = { path = "../crates/flynnos-blobs" }
+flynnos-webauthn = { path = "../crates/flynnos-webauthn" }
 
 [workspace]
 
@@ -61,6 +62,20 @@ bench = false
 [[bin]]
 name = "tamper"
 path = "fuzz_targets/tamper.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webauthn_cbor"
+path = "fuzz_targets/webauthn_cbor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webauthn_client_data"
+path = "fuzz_targets/webauthn_client_data.rs"
 test = false
 doc = false
 bench = false

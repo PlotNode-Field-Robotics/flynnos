@@ -119,6 +119,13 @@ where
             .catalog
             .iter()
             .filter(|t| who.may_use(t))
+            // a narrow door lists only what it lets through
+            .filter(|t| {
+                self.core
+                    .door_allow
+                    .as_ref()
+                    .is_none_or(|a| a.lists(t.name))
+            })
             .map(|t| t.to_tool())
             .collect();
         std::future::ready(Ok(ListToolsResult {
@@ -205,6 +212,10 @@ where
         let core = self.core.clone();
         async move {
             let uri = request.uri.clone();
+            // a narrow door reads what its tools read (FT-452)
+            if let Err(e) = core.door_read(&uri, &who) {
+                return Err(ErrorData::invalid_request(e, None));
+            }
             let r = tokio::task::spawn_blocking(move || {
                 if request.uri.starts_with(crate::gate::CARD_URI) {
                     core.read_card(&request.uri, &who)

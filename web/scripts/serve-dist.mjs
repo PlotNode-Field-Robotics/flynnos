@@ -1,0 +1,105 @@
+// A local static server for dist/, used by the Playwright run (and by hand).
+// It serves the built shell with the same security headers Caddy sends
+// (deploy/caddy/Caddyfile.template), so a CSP violation shows up here first.
+//
+// It is also a stand-in for the daemon's three public answers, because the
+// real daemon is not started for a shell test: /api/v1/health and
+// /api/v1/build answer like the daemon does, every other /api/v1 path and
+// /events answer 401 (sign-in is not built yet), exactly as flynnosd does.
+//
+//   node scripts/serve-dist.mjs [--port 4173]
+import { createServer } from 'node:http';
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { extname, join, normalize } from 'node:path';
+
+const dist = new URL('../dist/', import.meta.url).pathname;
+const portArg = process.argv.indexOf('--port');
+const port = portArg > 0 ? Number(process.argv[portArg + 1]) : 4173;
+
+// The policy is read from the Caddyfile template, so the page rules the tests
+// run under are the ones Caddy ships (one source, no copy to drift).
+const template = readFileSync(
+  new URL('../../deploy/caddy/Caddyfile.template', import.meta.url),
+  'utf8',
+);
+const found = template.match(/^\s*header >?Content-Security-Policy "([^"]+)"$/m);
+if (!found?.[1]?.includes("default-src 'none'")) {
+  throw new Error('no Content-Security-Policy line found in deploy/caddy/Caddyfile.template');
+}
+export const CSP = found[1];
+
+const HEADERS = {
+  'Content-Security-Policy': CSP,
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+};
+
+const TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.json': 'application/json',
+  '.webmanifest': 'application/manifest+json',
+};
+
+function buildId() {
+  try {
+    return JSON.parse(readFileSync(join(dist, 'build.json'), 'utf8')).build_id;
+  } catch {
+    return null;
+  }
+}
+
+function json(res, status, body) {
+  res.writeHead(status, {
+    ...HEADERS,
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+  });
+  res.end(JSON.stringify(body));
+}
+
+const server = createServer((req, res) => {
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const p = url.pathname;
+
+  if (p === '/api/v1/health') return json(res, 200, { ok: true, api: 1 });
+  if (p === '/api/v1/build') {
+    const web = buildId();
+    const mine = req.headers['x-flynn-build'];
+    return json(res, 200, {
+      api: 1,
+      server: 'test-stand-in',
+      web,
+      client_stale: web && typeof mine === 'string' ? web !== mine : null,
+    });
+  }
+  if (p.startsWith('/api/v1') || p === '/events') return json(res, 401, { error: 'sign_in_required' });
+
+  // static files, as Caddy serves them (deploy/caddy/Caddyfile.template):
+  // /_app/* is the build's hashed files, a missing one is a 404 and never the
+  // app; elsewhere a missing path with no file extension is the app (a
+  // client-side route) and a missing file is a 404
+  let file = normalize(join(dist, p));
+  if (!file.startsWith(dist)) return json(res, 400, { error: 'bad_path' });
+  if (!existsSync(file) || statSync(file).isDirectory()) {
+    if (p.startsWith('/_app/') || extname(p)) return json(res, 404, { error: 'not_found' });
+    file = join(dist, 'index.html');
+  }
+  const ext = extname(file);
+  const headers = { ...HEADERS, 'Content-Type': TYPES[ext] ?? 'application/octet-stream' };
+  // the shell files are revalidated; hashed assets never change
+  headers['Cache-Control'] = file.startsWith(join(dist, '_app') + '/')
+    ? 'public, max-age=31536000, immutable'
+    : 'no-cache';
+  res.writeHead(200, headers);
+  createReadStream(file).pipe(res);
+});
+
+server.listen(port, '127.0.0.1', () => {
+  console.log(`serving ${dist} on http://127.0.0.1:${port}`);
+});

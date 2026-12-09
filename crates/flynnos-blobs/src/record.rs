@@ -4,6 +4,7 @@ use std::fmt;
 
 use crate::error::{Error, Result};
 use crate::id::BlobId;
+use crate::origin::Origin;
 
 /// Never reused within a store.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -16,7 +17,9 @@ impl fmt::Display for AttachmentId {
 }
 
 pub(crate) const MAGIC: &[u8; 4] = b"FATT";
-pub(crate) const VERSION: u8 = 1;
+/// Version 2 appends the [`Origin`] byte; version 1 records decode with
+/// `Origin::Outside` (see `Attachment::decode`).
+pub(crate) const VERSION: u8 = 2;
 /// Longest accepted text field in an encoded record.
 const MAX_FIELD: usize = 64 * 1024;
 /// Longest accepted whole record.
@@ -36,7 +39,9 @@ pub const MAX_ADDED_BY: usize = 256;
 ///
 /// # Versioning plan
 ///
-/// The byte after the magic is the format version, now 1. A new version only
+/// The byte after the magic is the format version, now 2 (2 added the origin
+/// label, one byte at the end; a version 1 record decodes as `Origin::Outside`,
+/// the safe default for bytes whose source was not recorded). A new version only
 /// ever appends fields after the existing ones, and a reader of version N
 /// decodes every version up to N (older records get defaults for new fields).
 /// A record with a higher version than the reader knows is an error, not a
@@ -61,6 +66,9 @@ pub struct Attachment {
     /// `added_at` was read while the clock was unsynced or below the sane
     /// floor, so the value (kept as read) may be wrong.
     pub added_at_untrusted: bool,
+    /// Where the content came from; anything but `Own` is shown with the
+    /// outside label (FT-293).
+    pub origin: Origin,
 }
 
 impl Attachment {
@@ -96,6 +104,7 @@ impl Attachment {
             None => o.push(0),
         }
         o.push(u8::from(self.forgotten) | (u8::from(self.added_at_untrusted) << 1));
+        o.push(self.origin.code());
         o
     }
 
@@ -108,7 +117,8 @@ impl Attachment {
         if r.take(4).ok_or_else(|| bad("short"))? != MAGIC {
             return Err(bad("bad magic"));
         }
-        if r.take(1).ok_or_else(|| bad("short"))?[0] != VERSION {
+        let version = r.take(1).ok_or_else(|| bad("short"))?[0];
+        if version == 0 || version > VERSION {
             return Err(bad("unknown version"));
         }
         let id = AttachmentId(r.u64().ok_or_else(|| bad("short"))?);
@@ -139,6 +149,12 @@ impl Attachment {
             return Err(bad("bad flags"));
         }
         let (forgotten, added_at_untrusted) = (flags & 1 != 0, flags & 2 != 0);
+        let origin = if version >= 2 {
+            let c = r.take(1).ok_or_else(|| bad("short"))?[0];
+            Origin::from_code(c).ok_or_else(|| bad("bad origin"))?
+        } else {
+            Origin::Outside
+        };
         if r.at != bytes.len() {
             return Err(bad("trailing bytes"));
         }
@@ -158,6 +174,7 @@ impl Attachment {
             gps_microdeg: gps,
             forgotten,
             added_at_untrusted,
+            origin,
         })
     }
 }
