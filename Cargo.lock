@@ -1126,6 +1126,7 @@ name = "flynnos-portal-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "flate2",
  "flynnos-auth",
  "flynnos-webauthn",
  "http",
