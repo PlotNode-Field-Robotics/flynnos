@@ -1,0 +1,11 @@
+[package]
+name = "flynnos-mirror"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS mirror: pure parsers, renderers and the formatting-only normaliser for the design-repo markdown (Stage 3 import and nightly copy). No network, no git."
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
