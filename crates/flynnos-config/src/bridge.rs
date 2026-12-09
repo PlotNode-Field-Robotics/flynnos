@@ -759,21 +759,21 @@ pub fn authorized_keys_findings(text: &str) -> Vec<Finding> {
         let narrow = opts
             .iter()
             .any(|(k, v)| k == "command" && v.contains("--allow-tools"));
-        // options that turn forwarding back on after `restrict`
-        let reopen: Vec<&str> = opts
+        // `port-forwarding` after the last `restrict` turns forwarding back
+        // on (before it, `restrict` resets it; with no `restrict` at all the
+        // warning below covers the line)
+        let reopened = opts
             .iter()
-            .map(|(k, _)| k.as_str())
-            .filter(|k| matches!(*k, "port-forwarding" | "permitopen" | "permitlisten"))
-            .collect();
-        if narrow && !reopen.is_empty() {
+            .rposition(|(k, _)| k == "restrict")
+            .is_some_and(|r| opts[r + 1..].iter().any(|(k, _)| k == "port-forwarding"));
+        if narrow && reopened {
             f.push(Finding {
                 level: Level::Warn,
                 surface: "authorized_keys".into(),
                 check: "narrow door",
                 detail: format!(
-                    "line {}: a forced command with --allow-tools also has {}: that turns forwarding back on, so the key could reach the ledger socket and skip its list; remove it",
-                    n + 1,
-                    reopen.join(", ")
+                    "line {}: a forced command with --allow-tools has port-forwarding after restrict: that turns forwarding back on, so the key could reach the ledger socket and skip its list; remove it",
+                    n + 1
                 ),
             });
         }
@@ -1199,11 +1199,13 @@ command="unterminated --allow-tools
         assert_eq!(lines, ["line 5", "line 6", "line 7", "line 11"], "{f:?}");
         assert!(f.iter().all(|x| x.level == Level::Warn));
         assert!(authorized_keys_findings("").is_empty());
-        // restrict, then an option that turns forwarding back on
+        // port-forwarding after the last restrict turns forwarding back on
         let reopen = r#"
 restrict,port-forwarding,command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA a
-restrict,PermitOpen="127.0.0.1:22",command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA b
-restrict,permitlisten="9000",command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA c
+port-forwarding,restrict,command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA reset
+restrict,permitopen="127.0.0.1:22",permitlisten="9000",command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA narrows
+restrict,Port-Forwarding,port-forwarding,command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA twice
+restrict,port-forwarding,restrict,command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA reset-again
 restrict,port-forwarding,command="/usr/local/bin/flynnos-mcp --read-only true" ssh-ed25519 AAAA wide
 "#;
         let f = authorized_keys_findings(reopen);
@@ -1211,9 +1213,11 @@ restrict,port-forwarding,command="/usr/local/bin/flynnos-mcp --read-only true" s
             .iter()
             .map(|x| x.detail.split(':').next().unwrap())
             .collect();
-        assert_eq!(lines, ["line 2", "line 3", "line 4"], "{f:?}");
-        assert!(f[0].detail.contains("port-forwarding"), "{f:?}");
-        assert!(f[1].detail.contains("permitopen"), "{f:?}");
+        assert_eq!(lines, ["line 2", "line 5"], "{f:?}");
+        assert!(
+            f[0].detail.contains("port-forwarding after restrict"),
+            "{f:?}"
+        );
     }
 
     #[test]
