@@ -30,7 +30,25 @@ fn file() -> BriefFile {
         principals: vec!["desk-a".into()],
         drift_quiet: 7,
         card_key: "sextant-card-key".into(),
+        stale_after_min: 90,
+        stale_after_events: 55,
+        exempt_agents: vec!["runner".into()],
+        prev_keys: vec![("k-00000001".into(), "cHVibGljLWtleS1vbmU=".into())],
     }
+}
+
+fn card_prev(c: &Core<MemStore>, agent: &str) -> Value {
+    let who = Ident {
+        actor: Some(Actor {
+            agent: agent.into(),
+            session: format!("{agent}-conn"),
+        }),
+        door: Door::Local,
+        scopes: None,
+    };
+    let r = c.call("get", json!({"ids":["@card"]}).as_object().cloned(), &who);
+    assert_ne!(r.is_error, Some(true));
+    r.structured_content.unwrap()["items"][0]["fields"]["prev"].clone()
 }
 
 fn core(cfg: flynnos_mcp::brief::BriefCfg) -> Core<MemStore> {
@@ -106,6 +124,41 @@ fn the_settings_land_in_the_cfg() {
     assert_eq!(c.drift_quiet, 7);
     assert_eq!(c.principals, vec!["desk-a".to_string()]);
     assert!(c.card_key.is_none());
+    assert_eq!(c.stale_after_min, 90);
+    assert_eq!(c.stale_after_events, 55);
+    assert_eq!(c.exempt_agents, vec!["runner".to_string()]);
+    assert_eq!(c.prev_keys, file().prev_keys);
+}
+
+#[test]
+fn the_replaced_keys_show_in_get_card() {
+    let c = core(build(&file(), None));
+    assert_eq!(
+        card_prev(&c, "desk-a"),
+        json!([{"kid": "k-00000001", "pubkey": "cHVibGljLWtleS1vbmU="}])
+    );
+    let none = core(build(&BriefFile::default(), None));
+    assert_eq!(card_prev(&none, "desk-a"), json!([]));
+}
+
+#[test]
+fn an_old_settings_file_without_the_new_fields_takes_the_defaults() {
+    let old = r#"{"v":1,"goal":"g","budget_default":4000,"gate":"warn","principals":["desk-a"],"drift_quiet":5,"card_key":"sextant-card-key"}"#;
+    let f = BriefFile::from_json(old);
+    assert_eq!(f.goal, "g");
+    assert_eq!(f.budget_default, 4000);
+    assert_eq!(f.stale_after_min, 240);
+    assert_eq!(f.stale_after_events, 200);
+    assert!(f.exempt_agents.is_empty());
+    assert!(f.prev_keys.is_empty());
+    // wrong types and oversize key text are ignored, not fatal
+    let odd = BriefFile::from_json(
+        r#"{"stale_after_min":"x","exempt_agents":3,"prev":[{"kid":1},{"kid":"k","pubkey":"p"}]}"#,
+    );
+    assert_eq!(odd.stale_after_min, 240);
+    assert!(odd.exempt_agents.is_empty());
+    assert_eq!(odd.prev_keys, vec![("k".to_string(), "p".to_string())]);
+    assert!(!file().to_json().contains("seed"));
 }
 
 #[test]
@@ -156,6 +209,10 @@ fn a_forked_hub_reads_the_settings_file_and_the_key() {
     let cfg = for_hub(&data);
     assert_eq!(cfg.budget_default, 3000);
     assert_eq!(cfg.gate, GateMode::Enforce);
+    assert_eq!(cfg.stale_after_min, 90);
+    assert_eq!(cfg.stale_after_events, 55);
+    assert_eq!(cfg.exempt_agents, vec!["runner".to_string()]);
+    assert_eq!(cfg.prev_keys, file().prev_keys);
     assert_eq!(
         cfg.card_key.as_ref().map(|k| k.kid().to_string()),
         Some(kid)
