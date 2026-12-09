@@ -130,7 +130,8 @@ test("smoke tour under the strict CSP", async ({ page }) => {
   await page.getByRole("option", { name: "Loft" }).click();
   await expect(page.getByTestId("combo-value")).toHaveText("Loft");
   await expect(combo).toHaveValue("Loft");
-  await combo.fill("zzz"); // typed text that matches nothing
+  await combo.focus();
+  await combo.pressSequentially("zzz"); // real key presses (they open the list); text matches nothing
   await expect(page.getByTestId("combo-list")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("combo-list")).toBeHidden();
