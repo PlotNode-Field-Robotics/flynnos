@@ -926,6 +926,8 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "disc-sha256",
+ "flynnos-webauthn",
+ "serde",
  "serde_json",
 ]
 
@@ -1222,6 +1224,15 @@ dependencies = [
  "ratatui-core",
  "ratatui-widgets",
  "unicode-width",
+]
+
+[[package]]
+name = "flynnos-webauthn"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
