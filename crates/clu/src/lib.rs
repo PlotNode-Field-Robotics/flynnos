@@ -634,12 +634,14 @@ impl RuleSet {
                 }
             }
             seeds.extend(hopped);
-            let before_look = Look::new(b.before, b.before, b.role, b.now);
+            let before_look =
+                Look::new(b.before, b.before, b.role, b.now).with_agent(&b.meta.agent);
             let after_look = Look {
                 cur: after,
                 prev: b.before,
                 role: b.role,
                 now: b.now,
+                agent: &b.meta.agent,
             };
             for ((ri, id), step) in seeds {
                 let rule = &self.rules[ri];
@@ -752,10 +754,14 @@ pub struct Finding {
     pub panicked: bool,
     /// The pointer of the last step that touched the item.
     pub at: String,
-    /// `CLU TK-001: FT-3: An epic can't be done while a child is still open (FT-14).`
+    /// `FT-3: An epic can't be done while a child is still open (FT-14).`
+    /// The rule's id and GEM page are not in the text: they are `rule` and
+    /// `gem`, so the message reads as plain words.
     pub message: String,
-    /// The rule's fix and its GEM page.
+    /// The rule's fix, in plain words.
     pub fix: String,
+    /// The rule's GEM page (`rules/TK-001`).
+    pub gem: &'static str,
 }
 
 impl Finding {
@@ -789,16 +795,11 @@ impl Finding {
             .unwrap_or_default();
         let message = if panicked {
             format!(
-                "{NAME} {}: {}: the rule could not be judged (its check failed); refused to be safe.",
-                rule.id,
+                "{}: the rule could not be judged (its check failed); refused to be safe.",
                 flynnos_items::ids::display(item)
             )
         } else {
-            format!(
-                "{NAME} {}: {}: {says}{others}.",
-                rule.id,
-                flynnos_items::ids::display(item)
-            )
+            format!("{}: {says}{others}.", flynnos_items::ids::display(item))
         };
         Finding {
             rule: rule.id,
@@ -814,7 +815,8 @@ impl Finding {
             panicked,
             at,
             message,
-            fix: format!("{} (GEM {})", rule.fix, rule.gem),
+            fix: rule.fix.to_owned(),
+            gem: rule.gem,
         }
     }
 }
@@ -909,6 +911,8 @@ impl Judgement {
             .map(|f| {
                 let mut p = Problem::new(f.at.clone(), f.code, f.message.clone());
                 p.fix = Some(f.fix.clone());
+                p.rule = Some(f.rule.into());
+                p.gem = Some(f.gem.into());
                 p
             })
             .collect()
@@ -928,6 +932,8 @@ impl Judgement {
                 },
                 message: f.message.clone(),
                 score: None,
+                rule: Some(f.rule.to_owned()),
+                gem: Some(f.gem.to_owned()),
             })
             .collect()
     }
@@ -976,6 +982,7 @@ pub struct Look<'a> {
     prev: &'a View,
     role: Role,
     now: i64,
+    agent: &'a str,
 }
 
 /// Where an item stands in its life.
@@ -1046,7 +1053,21 @@ impl<'a> Look<'a> {
             prev,
             role,
             now,
+            agent: "",
         }
+    }
+
+    /// The same look with the writer's agent name set (empty by default).
+    pub fn with_agent(mut self, agent: &'a str) -> Self {
+        self.agent = agent;
+        self
+    }
+
+    /// The agent that writes the batch, as TRON names it (the door's
+    /// `--agent`, never a request field). Empty when the look was built
+    /// without one.
+    pub fn agent(&self) -> &'a str {
+        self.agent
     }
 
     /// A look at the state `delta` leaves over `prev`.
@@ -1056,6 +1077,7 @@ impl<'a> Look<'a> {
             prev,
             role,
             now,
+            agent: "",
         }
     }
 

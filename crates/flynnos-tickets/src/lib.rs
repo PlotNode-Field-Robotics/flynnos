@@ -234,6 +234,8 @@ impl Schema for TicketSchema {
                 code: "missing_acceptance",
                 message: format!("this {} has no acceptance checklist yet", kind.name),
                 score: None,
+                rule: None,
+                gem: None,
             }];
         }
         Vec::new()
@@ -384,6 +386,8 @@ impl Schema for TicketSchema {
                         have[e]
                     ),
                     score: Some(score),
+                    rule: None,
+                    gem: None,
                 });
             }
         }

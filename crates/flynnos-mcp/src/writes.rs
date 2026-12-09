@@ -99,7 +99,9 @@ where
         presented: Option<&Presented>,
     ) -> CallToolResult {
         let code = code_of(f.code);
-        let problems: Vec<Value> = f.problems.iter().map(|p| p.to_json()).collect();
+        let now = self.store.read(|_, now| now);
+        let mut problems: Vec<Value> = f.problems.iter().map(|p| p.to_json()).collect();
+        self.humanize_lock_times(&mut problems, now);
         if f.unknown {
             let mws = json!({"shape": "write-result/0.1", "outcome": "unknown", "repeat": "same_key", "operation": op, "code": code, "message": f.message,
                 "read_with": {"tool": "history", "arguments": {"limit": 20}}});
@@ -123,7 +125,16 @@ where
         }
         let mut extra = json!({"problems": problems});
         if !f.details.is_null() {
-            extra["held_by"] = f.details.clone();
+            let mut held = f.details.clone();
+            // a lock says when it ends in the home zone and in seconds, not
+            // in epoch milliseconds alone
+            if let Some(ms) = held.get("expires_ms").and_then(Value::as_i64)
+                && let Some(o) = held.as_object_mut()
+            {
+                o.insert("t_local".into(), json!(self.local(ms)));
+                o.insert("seconds_left".into(), json!(((ms - now) / 1000).max(0)));
+            }
+            extra["held_by"] = held;
         }
         let items: Vec<Value> = f.problems.iter().map(|p| json!({"step": p.path, "outcome": "not_applied", "code": code_of(p.code), "message": p.message})).collect();
         write_refused(
@@ -527,7 +538,7 @@ where
                 let labels: Vec<&String> = gens.keys().collect();
                 let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "claim",
                     "object": {"type": "claim", "id": format!("cl-{}", g.claim)},
-                    "items": gens.iter().map(|(k, n)| json!({"id": k, "version": n, "outcome": "applied"})).collect::<Vec<_>>(),
+                    "items": gens.iter().map(|(k, n)| json!({"id": k, "version": n.as_u64().map(|g| vtok(g as u32)), "outcome": "applied"})).collect::<Vec<_>>(),
                     "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}});
                 write_done(
                     mws,
@@ -869,7 +880,9 @@ where
         ops: &Value,
         presented: Option<&Presented>,
     ) -> CallToolResult {
-        let problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
+        let now = self.store.read(|_, now| now);
+        let mut problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
+        self.humanize_lock_times(&mut problems, now);
         let msg = format!(
             "{} problem(s); no plan was made, nothing was written",
             problems.len()
@@ -1016,6 +1029,12 @@ where
                 let ids_created: Vec<String> = self
                     .store
                     .read(|v, _| c.created.iter().map(|(i, _)| id_str(self, v, *i)).collect());
+                // offer undo only where it can work: a receipt that created,
+                // moved, voided or re-kinded an item is refused by undo
+                let undo_hint = self
+                    .store
+                    .read(|v, _| receipt_undoable(v, &c))
+                    .then(|| json!({"op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
                 let mut mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "apply", "items": items,
                     "applied_count": done.ops, "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}, "version_argument": "expected_version"});
                 if items.len() == 1 {
@@ -1030,10 +1049,14 @@ where
                             .unwrap_or_default()
                     }));
                 }
+                let mut data = json!({"created": created, "created_ids": ids_created, "touched": items, "ledger": Self::ledger(&c), "warnings": done.warnings,
+                    "replanned": c.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>()});
+                if let Some(h) = undo_hint {
+                    data["undo"] = h;
+                }
                 write_done(
                     mws,
-                    json!({"created": created, "created_ids": ids_created, "touched": items, "ledger": Self::ledger(&c), "undo": {"op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}, "warnings": done.warnings,
-                        "replanned": c.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>()}),
+                    data,
                     &format!(
                         "Applied: {} operation(s), {} item(s) written{}.\nSend the call again only with the same idempotency_key {key:?}.",
                         done.ops,
@@ -1046,6 +1069,19 @@ where
                     ),
                     false,
                 )
+            }
+        }
+    }
+
+    /// A lock problem's text says `until t=<ms> ms`: put the home-zone time
+    /// and the seconds left in its place, so nobody has to convert epoch
+    /// milliseconds.
+    fn humanize_lock_times(&self, problems: &mut [Value], now: i64) {
+        for p in problems {
+            if let Some(m) = p["message"].as_str()
+                && let Some(n) = humanize_until(m, now, |ms| self.local(ms))
+            {
+                p["message"] = json!(n);
             }
         }
     }
@@ -1424,4 +1460,50 @@ mod compact_tests {
         compact_preview(&mut rows);
         assert_eq!(rows[0]["changes"][0]["appended"], "!");
     }
+}
+
+/// Can `undo` take back this write? It covers update, close, reopen, tag,
+/// untag, link and unlink; a write that created, moved, voided or re-kinded
+/// an item, or changed a claim, is refused by it, so no hint is offered.
+fn receipt_undoable(v: &flynnos_items::model::View, c: &flynnos_items::store::Committed) -> bool {
+    use flynnos_items::model::Event;
+    if !c.created.is_empty() {
+        return false;
+    }
+    c.touched.keys().all(|id| {
+        v.items.get(id).is_none_or(|it| {
+            it.history.iter().filter(|h| h.meta.rc == c.no).all(|h| {
+                matches!(
+                    h.ev,
+                    Event::Patched { .. }
+                        | Event::Closed { .. }
+                        | Event::Reopened { .. }
+                        | Event::Tagged { .. }
+                        | Event::LinkAdded { .. }
+                        | Event::LinkRemoved { .. }
+                )
+            })
+        })
+    })
+}
+
+/// `... until t=1234 ms (cl-3)` as `... until <local time> (56 s left) (cl-3)`;
+/// `None` when the text has no such time.
+pub(crate) fn humanize_until(msg: &str, now: i64, local: impl Fn(i64) -> String) -> Option<String> {
+    let at = msg.find("until t=")?;
+    let digits_from = at + "until t=".len();
+    let digits: String = msg[digits_from..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let ms: i64 = digits.parse().ok()?;
+    let after = &msg[digits_from + digits.len()..];
+    let after = after.strip_prefix(" ms").unwrap_or(after);
+    Some(format!(
+        "{}until {} ({} s left){}",
+        &msg[..at],
+        local(ms),
+        ((ms - now) / 1000).max(0),
+        after
+    ))
 }

@@ -2,7 +2,7 @@
 id: upload
 kind: mcp-tool
 summary: Upload files (store attachments)
-spec_hash: e95dfaf34ea3e543
+spec_hash: 4be030eebd929727
 ---
 
 # upload
@@ -22,3 +22,5 @@ Why: the same bytes are stored once however often they are uploaded, and every s
 `session` (optional, every tool): pass the session handle a `brief` gave you on every call. Write calls made with a good handle are stamped with it in the item history; a handle that is not yours, or unknown, is ignored. A caller that sends none is served exactly as before. `get {"ids":["@sessions"]}` lists the live sessions.
 
 Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; `structured_content` is unchanged.
+
+Same bytes are stored once. At most 20 files per call. A local file must be under one of the server's upload roots.

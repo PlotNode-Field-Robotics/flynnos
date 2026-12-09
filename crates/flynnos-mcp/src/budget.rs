@@ -12,11 +12,12 @@ pub const ALWAYS_WARN: u64 = 5_000;
 pub const ALWAYS_FAIL: u64 = 10_000;
 /// One tool, rendered as Claude sees it.
 pub const TOOL_MAX: u64 = 600;
-/// One tool, when the count is the offline estimate. The estimate undercounted
-/// find by about 7% against the exact count (596 estimated, 639 counted), so an
-/// estimate above this margin fails: a passing estimate cannot fail the exact
-/// count of the refresh workflow.
-pub const TOOL_MAX_ESTIMATED: u64 = 570;
+/// One tool, when the count is the offline estimate. The estimate is
+/// calibrated to be at least the exact count (see [`CHARS_PER_TOKEN_X100`]),
+/// so an estimate at or under TOOL_MAX cannot fail the exact cap of the refresh
+/// workflow. If a calibration check ever shows an estimate below an exact
+/// count, lower this margin again.
+pub const TOOL_MAX_ESTIMATED: u64 = TOOL_MAX;
 /// The whole catalogue.
 pub const CATALOGUE_WARN: u64 = 15_000;
 pub const CATALOGUE_FAIL: u64 = 25_000;
@@ -81,23 +82,31 @@ pub fn surface_hash(catalog: &[ToolDef], instructions: &str) -> String {
 }
 
 /// Characters per real token, times 100 (integer math: the same estimate on
-/// every platform). Calibrated on the first real `count_tokens` refresh
-/// (2026-12-06): rendered characters per counted token were 2.70 brief, 2.20
-/// find, 2.22 get, 2.43 history, 2.29 plan, 2.31 apply, 2.33 claim, 2.30
-/// release, 2.23 comment. This is the minimum (find, 2.197) rounded down, so
-/// the estimate does not undercount any tool measured so far. The old chars/3
-/// undercounted by about 35%. Re-derive it with `tool-budget chars` and the
-/// counts after any refresh.
-pub const CHARS_PER_TOKEN_X100: u64 = 219;
+/// every platform). Rule: estimate >= exact count_tokens result.
+///
+/// Calibration data (rendered characters per exact token; "find" is the
+/// tightest tool):
+/// - 2026-12-06 first refresh: 2.70 brief, 2.20 find, 2.22 get, 2.43 history,
+///   2.29 plan, 2.31 apply, 2.33 claim, 2.30 release, 2.23 comment.
+/// - 2026-12-09 refresh run 48254443470: find exact 639, old estimate 596
+///   (1304 chars at 2.19), so 2.04 chars per token.
+/// - 2026-12-09 later refresh, find after a trim: exact 607, old estimate 557
+///   (1219 chars), so 2.01 chars per token. The old constant (2.19) undercounted
+///   by up to 9%.
+///
+/// The lowest ratio seen is 2.01; 1.96 leaves about 2.5% headroom. Re-derive it
+/// with `tool-budget chars` and the exact counts after any refresh; the unit
+/// test `estimate_is_at_least_the_exact_counts` pins the data points above.
+pub const CHARS_PER_TOKEN_X100: u64 = 196;
 
-/// The conservative offline estimate: characters / 2.19, rounded up.
+/// The conservative offline estimate: characters / 1.96, rounded up.
 pub fn estimate_tokens(s: &str) -> u64 {
     (s.chars().count() as u64 * 100).div_ceil(CHARS_PER_TOKEN_X100)
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
-    /// true: counts are chars/2.19 estimates, not `count_tokens` results.
+    /// true: counts are chars/1.96 estimates, not `count_tokens` results.
     pub estimated: bool,
     /// Free text: how the counts were made.
     pub method: String,
@@ -157,7 +166,7 @@ impl Snapshot {
     pub fn estimate(catalog: &[ToolDef], instructions: &str) -> Snapshot {
         Snapshot {
             estimated: true,
-            method: "estimate: characters / 2.19, rounded up (minimum chars per token seen in the 2026-12-06 count_tokens refresh; conservative); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`".into(),
+            method: "estimate: characters / 1.96, rounded up (calibrated on the 2026-12-06 and 2026-12-09 count_tokens refreshes so the estimate is at least the exact count); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`".into(),
             hash: surface_hash(catalog, instructions),
             instructions_tokens: estimate_tokens(instructions),
             tools: catalog
@@ -258,7 +267,7 @@ pub fn check(catalog: &[ToolDef], instructions: &str, snap: &Snapshot) -> Report
         ));
     }
     if snap.estimated {
-        r.warnings.push("snapshot is an estimate (chars/2.19), not count_tokens output; refresh it with an API key".into());
+        r.warnings.push("snapshot is an estimate (chars/1.96), not count_tokens output; refresh it with an API key".into());
     }
     r
 }

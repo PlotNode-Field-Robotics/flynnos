@@ -3113,6 +3113,8 @@ impl<'a> Sim<'a> {
                         "looks like {other} (similarity {score:.2}); check before creating"
                     ),
                     score: Some(score),
+                    rule: None,
+                    gem: None,
                 });
             }
         }
@@ -3426,6 +3428,8 @@ impl<'a> Sim<'a> {
                         code: "no_change",
                         message: format!("{handle} already has this tag set"),
                         score: None,
+                        rule: None,
+                        gem: None,
                     });
                     self.preview.push(
                         json!({"i": i, "op": name, "at": path, "id": handle, "no_change": true}),
@@ -3449,6 +3453,8 @@ impl<'a> Sim<'a> {
                 if self.store_new_fields(path, idx, after).is_some() {
                     let tw = self.schema.tag_warnings(self.view, &add, path);
                     self.warnings.extend(tw);
+                    let nw = self.schema.new_tag_warnings(self.view, &ks, &add, path);
+                    self.warnings.extend(nw);
                     self.preview.push(
                         json!({"i": i, "op": name, "at": path, "id": handle, "add": add, "remove": rem}),
                     );
@@ -3635,6 +3641,8 @@ impl<'a> Sim<'a> {
                     self.id_s(id)
                 ),
                 score: None,
+                rule: None,
+                gem: None,
             });
             self.preview.push(
                 json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "no_change": true}),
@@ -3899,6 +3907,8 @@ impl<'a> Sim<'a> {
                         .join(", ")
                 ),
                 score: None,
+                rule: None,
+                gem: None,
             });
         }
         self.cur.get_mut(&id).unwrap().voided = true;
@@ -3970,6 +3980,8 @@ impl<'a> Sim<'a> {
                 code: "no_change",
                 message: format!("{} already has this tag set", self.id_s(id)),
                 score: None,
+                rule: None,
+                gem: None,
             });
             self.preview.push(
                 json!({"i": i, "op": op, "at": path, "id": self.id_s(id), "no_change": true}),
@@ -3991,6 +4003,8 @@ impl<'a> Sim<'a> {
         }
         let tw = self.schema.tag_warnings(self.view, &add, path);
         self.warnings.extend(tw);
+        let nw = self.schema.new_tag_warnings(self.view, &ks, &add, path);
+        self.warnings.extend(nw);
         self.effects.push(Effect::Tag {
             id,
             add: add.clone(),
@@ -4059,6 +4073,8 @@ impl<'a> Sim<'a> {
                 code: "no_change",
                 message: format!("{} is already there", self.id_s(id)),
                 score: None,
+                rule: None,
+                gem: None,
             });
             self.preview.push(
                 json!({"i": i, "op": "move", "at": path, "id": self.id_s(id), "no_change": true}),
@@ -4251,6 +4267,8 @@ impl<'a> Sim<'a> {
                 code: "no_change",
                 message: format!("{} already has this {ty} link", self.name_t(f)),
                 score: None,
+                rule: None,
+                gem: None,
             });
             self.preview
                 .push(json!({"i": i, "op": "link", "at": path, "no_change": true}));
@@ -4669,6 +4687,8 @@ impl<'a> Sim<'a> {
                         .join(", ")
                 ),
                 score: None,
+                rule: None,
+                gem: None,
             });
         }
         // dependants that become unblocked

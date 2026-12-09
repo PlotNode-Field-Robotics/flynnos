@@ -2,7 +2,7 @@
 id: get
 kind: mcp-tool
 summary: Get items by id (several at once)
-spec_hash: 93f87a7acae3e873
+spec_hash: f11041e471e776ab
 ---
 
 # get
@@ -24,3 +24,5 @@ A name in `fields` that no item kind has is ignored, and the answer carries a `w
 `get {"ids":["@card"]}` returns the signed orientation card for your session (`card`), the current key's `kid` and `pubkey`, and `prev`, the public halves of replaced keys (empty when the server was not given any). With no good `session` the card has no session. The same document is served by `resources/read flynn://orientation/card` (optionally `?session=<handle>`).
 
 Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; `structured_content` is unchanged.
+
+Detail kept off the tool description to fit the token budget: `@system` shows this machine's CPU, memory, disk, power and links (view `full` adds sparklines); an item in view `work` shows its links, blockers, children, claim and last comment; `{"ids":["FT-1","FT-2","FT-3"],"view":"work"}` reads several at once.

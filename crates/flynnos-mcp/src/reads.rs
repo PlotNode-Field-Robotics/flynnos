@@ -52,9 +52,10 @@ impl FindErr {
         }
     }
     fn to_value(&self) -> Value {
-        json!({"error": {"code": self.code, "message": self.message,
-            "legal_next": crate::result::legal_next(self.code),
-            "argument_errors": self.errs.iter().map(|a| json!({"argument": a.argument, "code": a.code, "message": a.message})).collect::<Vec<_>>()}})
+        let mut err = json!({"code": self.code, "message": self.message,
+            "argument_errors": self.errs.iter().map(|a| json!({"argument": a.argument, "code": a.code, "message": a.message})).collect::<Vec<_>>()});
+        err["legal_next"] = json!(crate::result::legal_next_for("find", &[], &err));
+        json!({"error": err})
     }
 }
 
@@ -155,6 +156,30 @@ where
             ok &= r;
         }
         ok
+    }
+
+    /// The filter keys a query on `kinds` can name: the pseudo and computed
+    /// fields plus the fields of those kinds, or of every listed (ticket)
+    /// kind when no kind is given. Used for the "keys:" hint of an error.
+    fn scoped_filter_keys(&self, kinds: Option<&[String]>) -> Vec<String> {
+        let mut k: Vec<String> = PSEUDO.iter().map(|s| (*s).to_owned()).collect();
+        k.extend(self.store.schema().computed_fields());
+        let schema = self.store.schema();
+        for kind in schema.kinds() {
+            let in_scope = match kinds {
+                Some(ks) if !ks.is_empty() => ks.contains(&kind.name),
+                _ => schema.listed(&kind.name),
+            };
+            if !in_scope {
+                continue;
+            }
+            for f in &kind.fields {
+                if !k.contains(&f.name) {
+                    k.push(f.name.clone());
+                }
+            }
+        }
+        k
     }
 
     fn known_filter_keys(&self) -> Vec<String> {
@@ -360,6 +385,7 @@ where
             }
         }
         let known = self.known_filter_keys();
+        let scoped = self.scoped_filter_keys(kinds.as_deref());
         for k in filter.keys() {
             if self.is_sensitive_name(k) {
                 return Err(FindErr::new(
@@ -374,7 +400,7 @@ where
             if !known.contains(k) {
                 errs.push(aerr(
                     &format!("/filter/{k}"),
-                    format!("unknown filter key {k}; keys: {}", known.join(", ")),
+                    format!("unknown filter key {k}; keys: {}", scoped.join(", ")),
                 ));
             }
         }
@@ -483,7 +509,14 @@ where
                 }
             }
             if !ferrs.is_empty() {
-                return Err(ferrs);
+                // one bad operator is met once per item: report it once
+                let mut seen: Vec<ArgError> = Vec::new();
+                for e in ferrs {
+                    if !seen.contains(&e) {
+                        seen.push(e);
+                    }
+                }
+                return Err(seen);
             }
             match order {
                 "-id" => hits.reverse(),
@@ -1004,7 +1037,7 @@ where
     if v.items.contains_key(&id) {
         id_str(core, v, id)
     } else {
-        format!("{id} (no such item)")
+        format!("{} (no such item)", flynnos_items::ids::display(id))
     }
 }
 
