@@ -70,6 +70,221 @@ pub fn legal_next(code: &str) -> Vec<Value> {
     }
 }
 
+/// Item ids a call named, in the order given (at most `n`): `id`, `ids`,
+/// comment and plan-op ids, and a plan's `targets` keys.
+pub fn named_ids(args: &serde_json::Map<String, Value>, n: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |v: &Value| {
+        if let Some(s) = v.as_str()
+            && !s.starts_with('$')
+            && !s.starts_with('@')
+            && !out.iter().any(|x| x == s)
+            && out.len() < n
+        {
+            out.push(s.to_owned());
+        }
+    };
+    let list = |k: &str| args.get(k).and_then(Value::as_array);
+    push(args.get("id").unwrap_or(&Value::Null));
+    for v in list("ids").into_iter().flatten() {
+        push(v);
+    }
+    for c in list("comments").into_iter().flatten() {
+        push(&c["id"]);
+    }
+    for o in list("ops").into_iter().flatten() {
+        push(&o["id"]);
+        for k in o["targets"].as_object().into_iter().flat_map(|m| m.keys()) {
+            push(&json!(k));
+        }
+    }
+    out
+}
+
+fn key_hint() -> &'static str {
+    "k-<8 to 128 characters, new for each call>"
+}
+
+/// `legal_next` for a refusal of `tool`: each entry names the tool and the
+/// call that fixes the refusal as far as the request says it, or says
+/// plainly that only the owner can (`owner_only`). `err` is the error object
+/// (its problems and argument errors say what to fix).
+pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
+    let code = err["code"].as_str().unwrap_or("");
+    let first_id = ids.first().cloned().unwrap_or_else(|| "FT-12".to_owned());
+    let call =
+        |tool: &str, args: Value, why: String| json!({"tool": tool, "args": args, "why": why});
+    let only_owner = |why: String| json!({"owner_only": true, "why": why});
+    let is_write = matches!(
+        tool,
+        "plan" | "apply" | "claim" | "release" | "comment" | "upload"
+    );
+    // what the first problem says to do about it
+    let problem = err["problems"]
+        .as_array()
+        .and_then(|p| p.first())
+        .cloned()
+        .or_else(|| {
+            err["argument_errors"]
+                .as_array()
+                .and_then(|p| p.first().cloned())
+        });
+    let fix = problem.as_ref().and_then(|p| {
+        p["fix"]
+            .as_str()
+            .or_else(|| p["message"].as_str())
+            .map(
+                |s| match p["path"].as_str().or_else(|| p["argument"].as_str()) {
+                    Some(at) if !at.is_empty() => format!("{at}: {s}"),
+                    _ => s.to_owned(),
+                },
+            )
+    });
+    let retry = |why: String| call(tool, json!({"idempotency_key": key_hint()}), why);
+    match code {
+        "invalid_argument" => {
+            let why = match &fix {
+                Some(f) => format!("send {tool} again with this fixed: {f}"),
+                None => format!("send {tool} again with the arguments the tool describes"),
+            };
+            vec![json!({"tool": tool, "why": why})]
+        }
+        "not_found" => {
+            if is_write {
+                vec![
+                    call(
+                        "find",
+                        json!({"queries": [{"text": "<words of its title>"}]}),
+                        "look the item up by its title".into(),
+                    ),
+                    call("get", json!({"ids": [first_id], "view": "summary"}), "check the id exists".into()),
+                ]
+            } else {
+                vec![call(
+                    "find",
+                    json!({"queries": [{"text": "<words of its title>"}]}),
+                    "search by text for the id you want".into(),
+                )]
+            }
+        }
+        "conflict" => vec![
+            call("get", json!({"ids": ids, "view": "full"}), "read the item again, then send the write with the v it returns as expected_version".into()),
+            if tool == "plan" || tool == "apply" {
+                call("plan", json!({"ops": "<the same ops with the new expected_version>"}), "plan again from what you read".into())
+            } else {
+                retry("send the same request again under a new idempotency_key".into())
+            },
+        ],
+        "locked" => vec![
+            call("get", json!({"ids": ids, "view": "work"}), "read who holds it: held_by.t_local and seconds_left say when it frees".into()),
+            call(
+                "comment",
+                json!({"id": first_id, "body": "...", "idempotency_key": key_hint()}),
+                "comments are never locked: say it there while you wait".into(),
+            ),
+            only_owner("only the holder (with its claim token) or the owner can end the claim early; otherwise wait seconds_left and plan again".into()),
+        ],
+        "stale_generation" | "claim_expired" => vec![call(
+            "claim",
+            json!({"ids": ids, "idempotency_key": key_hint()}),
+            "claim the item again, then plan and apply with the new token".into(),
+        )],
+        "claim_not_found" => vec![call(
+            "get",
+            json!({"ids": ids, "view": "work"}),
+            "view work shows the live claim and its id (cl-N)".into(),
+        )],
+        "version_required" => vec![call(
+            "get",
+            json!({"ids": ids, "view": "summary"}),
+            "read the item and pass its v as expected_version".into(),
+        )],
+        "idempotency_key_reused" => vec![
+            call("history", json!({"limit": 5}), "see what the first use of that key did".into()),
+            retry("if this is a new request, send it again with a new idempotency_key".into()),
+        ],
+        "plan_not_found" | "plan_expired" => vec![call(
+            "plan",
+            json!({"ops": "<the same ops>"}),
+            "plan again; a plan id is single use, yours, and expires".into(),
+        )],
+        "read_only" => vec![
+            only_owner("only the owner can turn off read-only mode or grant flynnos:write to this connection".into()),
+            call("find", json!({"queries": [{}]}), "reads still work".into()),
+        ],
+        "not_permitted" => {
+            if let Some(n) = err["needs_scope"].as_str() {
+                return vec![only_owner(format!("only the owner can grant this connection {n}"))];
+            }
+            let owner_text = fix
+                .as_deref()
+                .is_some_and(|f| f.contains("Flynn") || f.contains("owner"));
+            let ruled = problem.as_ref().is_some_and(|p| p["rule"].is_string());
+            match (&fix, ruled) {
+                (Some(f), true) if owner_text => vec![only_owner(f.clone())],
+                (Some(f), true) => vec![json!({"tool": tool, "why": f})],
+                _ => vec![only_owner(
+                    "only the owner can do this; ask the owner, or do something this connection may".into(),
+                )],
+            }
+        }
+        "illegal_state" | "cycle" | "not_supported" => {
+            let mut v = Vec::new();
+            if let Some(f) = &fix {
+                v.push(json!({"tool": if is_write {tool} else {"get"}, "why": f}));
+            }
+            v.push(call("get", json!({"ids": ids, "view": "full"}), "read the current state first".into()));
+            v
+        }
+        "too_many" => vec![call(
+            "find",
+            json!({"queries": [{"count_only": true}]}),
+            "count what the filter matches, then narrow it".into(),
+        )],
+        "cursor_invalid" => vec![call("find", json!({"queries": [{}]}), "run the query again without a cursor".into())],
+        "payload_too_large" => vec![json!({"tool": tool, "why": "send a smaller payload, or split it across calls"})],
+        "unavailable" | "internal_error" => vec![
+            if is_write {
+                retry("send the same call again with the same idempotency_key; it is safe to repeat".into())
+            } else {
+                json!({"tool": tool, "why": "send the same call again"})
+            },
+            only_owner("if it keeps failing only the owner can fix the server (get @health says what is wrong)".into()),
+        ],
+        _ => vec![call("brief", json!({}), "orient again".into())],
+    }
+}
+
+/// Replace a refusal's generic `legal_next` (the code's default) with the
+/// call-specific one from [`legal_next_for`], in the structured content and
+/// in its text mirror. A refusal that set its own `legal_next` is kept.
+pub fn refine(tool: &str, ids: &[String], mut r: CallToolResult) -> CallToolResult {
+    if r.is_error != Some(true) {
+        return r;
+    }
+    let Some(sc) = r.structured_content.clone() else {
+        return r;
+    };
+    let Some(code) = sc["error"]["code"].as_str().map(str::to_owned) else {
+        return r;
+    };
+    if sc["error"]["legal_next"] != Value::Array(legal_next(&code)) {
+        return r;
+    }
+    let mut new = sc.clone();
+    new["error"]["legal_next"] = Value::Array(legal_next_for(tool, ids, &sc["error"]));
+    let (old_text, new_text) = (mirror(&sc), mirror(&new));
+    for c in &mut r.content {
+        if let Some(t) = c.as_text()
+            && let Some(head) = t.text.strip_suffix(old_text.as_str())
+        {
+            *c = ContentBlock::text(format!("{head}{new_text}"));
+        }
+    }
+    r.structured_content = Some(new);
+    r
+}
+
 fn mirror(sc: &Value) -> String {
     sc.to_string()
 }
@@ -196,4 +411,45 @@ pub fn write_done(mws: Value, data: Value, sentence: &str, is_error: bool) -> Ca
     };
     r.content = vec![ContentBlock::text(text)];
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FT-355: no code leaves a refusal of a write tool with an empty or
+    /// plan-only `legal_next`; every entry says why.
+    #[test]
+    fn every_code_has_a_call_that_fixes_it() {
+        for tool in ["comment", "claim", "release", "upload"] {
+            for code in CODES {
+                if matches!(*code, "plan_not_found" | "plan_expired") {
+                    continue;
+                }
+                let err = json!({"code": code});
+                let next = legal_next_for(tool, &["FT-3".to_owned()], &err);
+                assert!(!next.is_empty(), "{tool} {code}");
+                for n in &next {
+                    assert!(n["why"].is_string(), "{tool} {code}: {n}");
+                    assert!(n["tool"] != json!("plan"), "{tool} {code}: {n}");
+                    assert!(
+                        n["tool"].is_string() || n["owner_only"] == json!(true),
+                        "{tool} {code}: {n}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refine_keeps_a_custom_legal_next() {
+        let r = error(
+            "conflict",
+            "x",
+            json!({"legal_next": [{"tool": "get", "why": "mine"}]}),
+            &[],
+        );
+        let before = r.structured_content.clone();
+        assert_eq!(refine("plan", &[], r).structured_content, before);
+    }
 }

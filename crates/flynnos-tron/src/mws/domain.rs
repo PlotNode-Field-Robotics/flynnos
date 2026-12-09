@@ -547,7 +547,14 @@ fn problems_of(ps: Vec<ItemProblem>, only: Option<usize>) -> Vec<Problem> {
                 at,
                 code: p.code.to_owned(),
                 message: p.message,
-                fix: p.fix.unwrap_or_default(),
+                // the engine's problem has no rule fields: the rule and its
+                // GEM page go after the fix, not into the message
+                fix: match (p.fix, &p.rule, &p.gem) {
+                    (fix, Some(r), Some(g)) => {
+                        format!("{} [rule {r}, GEM {g}]", fix.unwrap_or_default())
+                    }
+                    (fix, _, _) => fix.unwrap_or_default(),
+                },
             }
         })
         .collect()
