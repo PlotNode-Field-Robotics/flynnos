@@ -1016,10 +1016,36 @@ fn decisions_supersede_in_their_own_series_and_the_old_series_is_append_only() {
         run(&t, &agent(), json!([upd(&t, &d2, json!({"md":"v2"}))])),
         &["RC-014"],
     );
+    // a forged new hash by an ordinary agent is refused; the importer's passes
+    let desk = Principal::mcp("desk-a", "d1");
+    refused(
+        run(
+            &t,
+            &desk,
+            json!([upd(&t, &d2, json!({"md":"v2","import_hash":"h2"}))]),
+        ),
+        &["RC-014"],
+    );
+    let copy = Principal::mcp("copy", "n1");
+    refused(
+        run(&t, &copy, json!([upd(&t, &d2, json!({"md":"v2"}))])),
+        &["RC-014"],
+    );
     ok(run(
         &t,
-        &agent(),
+        &copy,
         json!([upd(&t, &d2, json!({"md":"v2","import_hash":"h2"}))]),
+    ));
+    // the same for the import marks of a live rule (RC-009)
+    let r = live(&t, "RULE-I-01", "must");
+    refused(
+        run(&t, &desk, json!([upd(&t, &r, json!({"import_hash":"h9"}))])),
+        &["RC-009"],
+    );
+    ok(run(
+        &t,
+        &copy,
+        json!([upd(&t, &r, json!({"import_hash":"h9"}))]),
     ));
     // nor hidden, and a checkpoint is never changed
     refused(
