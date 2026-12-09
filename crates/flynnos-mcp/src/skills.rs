@@ -220,6 +220,7 @@ where
             "record": record,
             "confirmed_by": s.confirmed_by,
             "focus_on": s.focus_on,
+            "catalogues": procedure::catalogues(&front),
             "files": files,
         });
         // the text gets what is left of the budget
@@ -623,8 +624,14 @@ fn front_matter(text: &str, name: &str) -> Value {
     match procedure::parse_skill_md(text) {
         Err(e) => json!({"ok": false, "error": e}),
         Ok(fm) => {
+            let cats = procedure::catalogues(&fm);
+            let catalogue = if cats.is_empty() {
+                "runbook (listed in no catalogue)".to_owned()
+            } else {
+                cats.join(" ")
+            };
             let mut v = json!({"ok": true, "name": fm.name, "description": fm.description,
-                "other_keys": fm.other_keys,
+                "other_keys": fm.other_keys, "catalogue": catalogue,
                 "allowed_tools": fm.other_keys.iter().any(|k| k == "allowed-tools")});
             if let Err(e) = procedure::check_skill_md(text, name) {
                 v["ok"] = json!(false);
@@ -639,8 +646,6 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
-    /// Keep the procedure-load record in a file (FT-177), shared by every
-    /// client of this kernel.
     /// The current version of `name` for the skills extension, checked as
     /// `get @skill/<name>` checks it (owner-confirmed digest, `SKILL.md`
     /// against the format and the name, every file text). Not a load.
@@ -681,8 +686,7 @@ where
     /// configured get none; runbooks are in no catalogue. A procedure that
     /// fails a check is left out.
     pub fn skills_list(&self, who: &Ident) -> Vec<SkillEntry> {
-        let agent = who.actor.as_ref().map(|a| a.agent.as_str());
-        let Some(cat) = self.brief_cfg.catalogue_for(agent).map(str::to_owned) else {
+        let Some(cat) = self.catalogue_of(who) else {
             return Vec::new();
         };
         if who.missing_scope(false).is_some() {
@@ -708,12 +712,44 @@ where
             .collect()
     }
 
+    /// The catalogue `who`'s key is shown, if any. A key with none (the
+    /// phone, a remote connector, anything not configured) gets nothing from
+    /// the skills extension: no list, no `skills/get`, no `skill://` read.
+    fn catalogue_of(&self, who: &Ident) -> Option<String> {
+        let agent = who.actor.as_ref().map(|a| a.agent.as_str());
+        self.brief_cfg.catalogue_for(agent).map(str::to_owned)
+    }
+
     /// `skills/get`: the current version of `name`, listed or not (a runbook
-    /// loads here by its URI). Recorded as a load (FT-177).
+    /// loads here by its URI), for a key that has a catalogue. Recorded as a
+    /// load (FT-177), on this connection's live sessions too.
     pub fn skills_get(&self, name: &str, who: &Ident) -> Result<SkillEntry, SkillMiss> {
+        if self.catalogue_of(who).is_none() {
+            return Err(SkillMiss::NotServed(
+                "this key has no skills catalogue".into(),
+            ));
+        }
         let e = self.skill_entry_of(name, who)?;
         self.note_load(&e.name, &e.record, &e.digest, who);
+        self.note_conn_loads(&e, who);
         Ok(e)
+    }
+
+    /// A load through the skills extension carries no session handle, so it
+    /// is recorded on every live session of this agent minted on this
+    /// connection (and on the handle itself if the connection is one): their
+    /// next `brief` then gets the retraction when the version changes.
+    fn note_conn_loads(&self, e: &SkillEntry, who: &Ident) {
+        let (Some(sx), Some(a)) = (self.sextant.as_ref(), who.actor.as_ref()) else {
+            return;
+        };
+        let now = self.store.read(|_, now| now);
+        for s in sx.live_sessions() {
+            if s.agent == a.agent && (s.conn == a.session || s.id == a.session) {
+                self.procedure_loads
+                    .seen(&s.id, &e.name, &e.record, &e.digest, true, now);
+            }
+        }
     }
 
     /// `resources/read` of `skill://<name>/<path>`: that file of the current
@@ -721,6 +757,9 @@ where
     /// is recorded as a load.
     pub fn read_skill_file(&self, uri: &str, who: &Ident) -> Result<(String, Vec<u8>), ReadErr> {
         let (name, path) = parse_skill_uri(uri).ok_or(ReadErr::NotFound)?;
+        if self.catalogue_of(who).is_none() {
+            return Err(ReadErr::NotFound); // this key has no skills catalogue
+        }
         let e = match self.skill_entry_of(name, who) {
             Ok(e) => e,
             Err(SkillMiss::NotPermitted) => return Err(ReadErr::NotPermitted),
@@ -739,6 +778,7 @@ where
         }
         if path == SKILL_FILE {
             self.note_load(&e.name, &e.record, &e.digest, who);
+            self.note_conn_loads(&e, who);
         }
         let mime = if path.ends_with(".md") {
             "text/markdown"
@@ -748,6 +788,8 @@ where
         Ok((mime.to_owned(), bytes))
     }
 
+    /// Keep the procedure-load record in a file (FT-177), shared by every
+    /// client of this kernel.
     pub fn with_procedure_loads(mut self, l: Arc<crate::loads::Loads>) -> Self {
         self.procedure_loads = l;
         self

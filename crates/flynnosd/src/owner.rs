@@ -581,6 +581,9 @@ pub fn show_text(s: &Value) -> String {
             .collect();
         o.push_str(&format!("front matter keys: {}\n", keys.join(", ")));
         o.push_str(&format!("description: {}\n", t(&fm["description"])));
+        if !fm["catalogue"].is_null() {
+            o.push_str(&format!("skills catalogue: {}\n", t(&fm["catalogue"])));
+        }
     } else {
         warn.push(format!(
             "SKILL.md does not pass the check: {}",
