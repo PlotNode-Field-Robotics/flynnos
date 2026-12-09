@@ -666,11 +666,20 @@ fn inline_apply_records_a_reason_on_capture_and_create() {
     seed(&t);
     let a = Principal::mcp("a", "s");
     let ops = json!([{"op": "capture", "subject": "an idea", "reason": "asked in chat"}]);
-    t.apply_inline(&a, &ops, "inline-why-1").unwrap();
+    let made = match t.apply_inline(&a, &ops, "inline-why-1").unwrap() {
+        Done::Applied(c) => c.committed.created[0].0,
+        other => panic!("{other:?}"),
+    };
     t.reader().read(|v, _| {
         let j = v.journal.values().last().unwrap();
         assert_eq!(j.blob["reasons"]["0"], "asked in chat");
     });
+    // and it is what history shows for the new item
+    let shown = t.reader().read(|v, _| {
+        let rc = v.items[&made].history.last().unwrap().meta.rc;
+        flynnos_items::store::reasons_of(&v.journal[&rc].blob, made)
+    });
+    assert_eq!(shown, vec!["asked in chat"]);
     // a blank reason is still refused, at the op's reason
     let bad = json!([{"op": "capture", "subject": "another", "reason": "  "}]);
     match t.apply_inline(&a, &bad, "inline-why-2") {
