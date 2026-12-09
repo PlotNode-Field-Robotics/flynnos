@@ -11,7 +11,7 @@ Checks PERISCOPE's config file before you start the service: every key known, th
 
 ```
 flynnos-periscope check-config --config /etc/flynnos/periscope.toml
-sudo -u flynnos flynnos-periscope check-config --config /etc/flynnos/periscope.toml
+sudo -u flynnos-periscope flynnos-periscope check-config --config /etc/flynnos/periscope.toml
 ```
 
 Exit 1 with the reason when something is wrong. Run it as the service's own user, since the token file must belong to that user.

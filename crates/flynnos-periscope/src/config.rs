@@ -2,7 +2,7 @@
 //!
 //! ```toml
 //! interval_s = 60                                   # 30..=3600
-//! state_dir = "/var/lib/flynnos/periscope"          # absolute
+//! state_dir = "/var/lib/flynnos-periscope"          # absolute
 //! token_file = "/etc/flynnos/secrets/github-readonly"  # absolute; mode 0600 or 0400, ours
 //! [repos]
 //! "example-org/app" = "core"                        # owner/name = team; 1..=20
@@ -231,7 +231,7 @@ mod tests {
 
     const OK: &str = r#"
 interval_s = 120
-state_dir = "/var/lib/flynnos/periscope"
+state_dir = "/var/lib/flynnos-periscope"
 token_file = "/etc/flynnos/secrets/github-readonly"
 [repos]
 "example-org/app" = "core"
@@ -242,7 +242,7 @@ token_file = "/etc/flynnos/secrets/github-readonly"
     fn a_good_config_parses() {
         let c = Config::parse(OK).unwrap();
         assert_eq!(c.interval_s, 120);
-        assert_eq!(c.state_dir, PathBuf::from("/var/lib/flynnos/periscope"));
+        assert_eq!(c.state_dir, PathBuf::from("/var/lib/flynnos-periscope"));
         assert_eq!(
             c.repos,
             vec![
@@ -252,7 +252,7 @@ token_file = "/etc/flynnos/secrets/github-readonly"
         );
         assert_eq!(
             c.state_file(),
-            PathBuf::from("/var/lib/flynnos/periscope/state.json")
+            PathBuf::from("/var/lib/flynnos-periscope/state.json")
         );
         // interval_s defaults to 60
         let d = Config::parse(&OK.replace("interval_s = 120\n", "")).unwrap();
@@ -265,7 +265,7 @@ token_file = "/etc/flynnos/secrets/github-readonly"
             OK.replace("120", "29"),
             OK.replace("120", "3601"),
             OK.replace("120", "\"60\""),
-            OK.replace("\"/var/lib/flynnos/periscope\"", "\"var/periscope\""),
+            OK.replace("\"/var/lib/flynnos-periscope\"", "\"var/periscope\""),
             OK.replace("\"/etc/flynnos/secrets/github-readonly\"", "\"token\""),
             OK.replace("token_file", "token"),
             OK.replace("interval_s = 120", "interval_s = 120\nextra = 1"),

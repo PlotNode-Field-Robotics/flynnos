@@ -130,6 +130,18 @@ jobs:
           for t in scripts/flynnos-copy.timer scripts/flynnos-copy-egress.timer; do
             grep -q '^OnCalendar=' "$t"
           done
+          # PERISCOPE: its own user, sandboxed, the hub's data hidden
+          u=scripts/flynnos-periscope.service
+          for d in User=flynnos-periscope Group=flynnos-periscope ProtectSystem=strict ProtectHome=yes \
+                   PrivateDevices=yes PrivateTmp=yes NoNewPrivileges=yes CapabilityBoundingSet= \
+                   RestrictSUIDSGID=yes MemoryDenyWriteExecute=yes UMask=0027 \
+                   SystemCallFilter=@system-service \
+                   'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' \
+                   StateDirectory=flynnos-periscope StateDirectoryMode=0750 \
+                   InaccessiblePaths=/var/lib/flynnos RestartPreventExitStatus=1; do
+            n=$(grep -cxF -- "$d" "$u" || true)
+            if [ "$n" != 1 ]; then echo "$u must have exactly one '$d' line (has $n)" >&2; exit 1; fi
+          done
           bash scripts/tests/flynnos-copy-egress-test.sh
 
       - name: Fetch and check the pinned libpdfium
