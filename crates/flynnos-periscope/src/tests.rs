@@ -491,6 +491,10 @@ fn a_bad_reply_is_never_served_again_from_a_304() {
             .unwrap()
             .contains("pulls")
     );
+    assert!(
+        p.cache.is_empty(),
+        "nothing cached from a poll that did not parse"
+    );
     gh.put(
         cfg.paths()[0].clone(),
         json!([pr(2, "o", "open", None)]).to_string(),
