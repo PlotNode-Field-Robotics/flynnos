@@ -46,7 +46,7 @@ pub struct Principal {
     pub human: bool,
     /// `!read_only` and the scopes allow write tools.
     pub can_write: bool,
-    /// Stage 6 (ExposeAuthInfo); always `None` in Stage 2.
+    /// The SSH key it signed in with (Stage 6, `ExposeAuthInfo`), when known.
     pub key_fp: Option<String>,
 }
 
@@ -74,6 +74,8 @@ pub struct Session {
     pub focus: Option<String>,
     /// Bootstrap version reported via `reconcile.wake`.
     pub wake: Option<String>,
+    /// The SSH key fingerprint it signed in with (Stage 6), when known.
+    pub key_fp: Option<String>,
     pub briefs: u32,
     pub calls: u32,
     pub writes: u32,

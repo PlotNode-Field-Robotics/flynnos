@@ -154,6 +154,9 @@ pub struct Core<S: disc::Store> {
     /// How this core's stdio-style clients reached it (a hub client's hello,
     /// else the process environment). HTTP and remote callers carry their own.
     pub door: Door,
+    /// The SSH key a hub client signed in with and what the key check found
+    /// (Stage 6). `None`: not an SSH hub client.
+    pub key: Option<(Option<String>, crate::keyid::KeyCheck)>,
     /// Owner configuration for `brief` (goal, budget, rules, card key).
     pub brief_cfg: crate::brief::BriefCfg,
 }
@@ -266,6 +269,7 @@ where
             previews: None,
             sextant: None,
             door: Door::Local,
+            key: None,
             brief_cfg: Default::default(),
         }
     }
@@ -292,6 +296,7 @@ where
             previews: self.previews.clone(),
             sextant: self.sextant.clone(),
             door: self.door,
+            key: self.key.clone(),
             brief_cfg: self.brief_cfg.clone(),
         }
     }

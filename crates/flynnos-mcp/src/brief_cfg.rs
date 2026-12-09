@@ -9,6 +9,7 @@
 //! or key falls back to the defaults and an unsigned card, never an error.
 
 use crate::brief::BriefCfg;
+use crate::keyid::KeyMode;
 use flynnos_devices::plugin::Credentials;
 use flynnos_devices::secrets::SecretStore;
 use flynnos_sextant::card::{CardKey, Seed};
@@ -57,6 +58,11 @@ pub struct BriefFile {
     pub rule_scopes: Vec<(String, Vec<String>)>,
     /// `[records].handoff_expire_h`.
     pub handoff_expire_h: u64,
+    /// `[sextant].ssh_identity`.
+    pub key_identity: KeyMode,
+    /// `[sextant].ssh_keys`: `(agent, SHA256 fingerprint)`. Public fingerprints
+    /// only.
+    pub keys: Vec<(String, String)>,
 }
 
 impl Default for BriefFile {
@@ -75,6 +81,8 @@ impl Default for BriefFile {
             prev_keys: Vec::new(),
             rule_scopes: d.rule_scopes,
             handoff_expire_h: d.handoff_expire_h,
+            key_identity: d.keys.mode,
+            keys: Vec::new(),
         }
     }
 }
@@ -101,6 +109,11 @@ impl BriefFile {
                 .map(|(n, s)| (n.clone(), json!(s)))
                 .collect::<serde_json::Map<String, Value>>(),
             "handoff_expire_h": self.handoff_expire_h,
+            "ssh_identity": self.key_identity.as_str(),
+            "ssh_keys": self.keys
+                .iter()
+                .map(|(a, fp)| (a.clone(), json!(fp)))
+                .collect::<serde_json::Map<String, Value>>(),
         })
         .to_string()
             + "\n"
@@ -174,6 +187,19 @@ impl BriefFile {
         if let Some(h) = v["handoff_expire_h"].as_u64() {
             f.handoff_expire_h = h;
         }
+        if let Some(m) = v["ssh_identity"].as_str().and_then(KeyMode::parse) {
+            f.key_identity = m;
+        }
+        if let Some(m) = v["ssh_keys"].as_object() {
+            f.keys = m
+                .iter()
+                .filter_map(|(a, fp)| {
+                    let fp = fp.as_str().filter(|f| crate::keyid::valid_fp(f))?;
+                    crate::cli::ok_name(a).then(|| (a.clone(), fp.to_string()))
+                })
+                .take(MAX_PRINCIPALS)
+                .collect();
+        }
         if let Some(p) = v["prev"].as_array() {
             f.prev_keys = p
                 .iter()
@@ -217,6 +243,10 @@ pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
     c.rules = Arc::new(flynnos_records::RecordRules);
     c.rule_scopes = f.rule_scopes.clone();
     c.handoff_expire_h = f.handoff_expire_h;
+    c.keys = crate::keyid::KeyTable {
+        mode: f.key_identity,
+        keys: f.keys.clone(),
+    };
     c
 }
 

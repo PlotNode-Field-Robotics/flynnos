@@ -222,6 +222,7 @@ mod tests {
             cursor: Some(100),
             focus: None,
             wake: None,
+            key_fp: None,
             briefs: 1,
             calls: 1,
             writes: 0,

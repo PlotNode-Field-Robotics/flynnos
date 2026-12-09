@@ -83,6 +83,20 @@ where
         self
     }
 
+    /// The SSH key a hub client signed in with and the key check's outcome.
+    pub fn with_key(mut self, key: Option<(Option<String>, crate::keyid::KeyCheck)>) -> Self {
+        self.key = key;
+        self
+    }
+
+    /// The key fingerprint of an SSH caller of this core, when known.
+    pub(crate) fn key_fp_for(&self, who: &Ident) -> Option<String> {
+        if who.door != Door::Ssh {
+            return None;
+        }
+        self.key.as_ref().and_then(|(fp, _)| fp.clone())
+    }
+
     /// The caller as the sextant sees it.
     pub(crate) fn principal_of(&self, who: &Ident) -> Option<Principal> {
         let agent = who.actor.as_ref()?.agent.clone();
@@ -91,7 +105,7 @@ where
             can_write: !self.cfg.read_only && who.missing_scope(true).is_none(),
             agent,
             door: who.door,
-            key_fp: None,
+            key_fp: self.key_fp_for(who),
         })
     }
 

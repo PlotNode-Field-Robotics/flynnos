@@ -160,6 +160,8 @@ pub fn brief_file(
         prev_keys,
         rule_scopes: records.rule_scopes.clone(),
         handoff_expire_h: u64::from(records.handoff_expire_h),
+        key_identity: c.key_identity,
+        keys: c.keys.clone(),
     }
 }
 
