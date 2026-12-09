@@ -19,6 +19,8 @@ New in this change: `@view/sha256:<hex>` reads a stored file through the shared 
 
 A name in `fields` that no item kind has is ignored, and the answer carries a `warnings` line naming the closest real field (`title` gets "did you mean subject?"), so a typo is not mistaken for an empty field.
 
+Links (FT-361): an item's `links` are the links it starts and `linked_from` the ones that end at it. A link is its own record (`LK-n`) and never changes either end's version, so it is not in `touched` for any type. `relates` is symmetric: it is stored once with the lower id first, so it shows under `links` on the lower item and under `linked_from` on the other, and the row says `symmetric: true`. Read it from either side.
+
 `session` (optional, every tool): pass the session handle a `brief` gave you on every call. Write calls made with a good handle are stamped with it in the item history; a handle that is not yours, or unknown, is ignored. A caller that sends none is served exactly as before. `get {"ids":["@sessions"]}` lists the live sessions.
 
 `get {"ids":["@card"]}` returns the signed orientation card for your session (`card`), the current key's `kid` and `pubkey`, and `prev`, the public halves of replaced keys (empty when the server was not given any). With no good `session` the card has no session. The same document is served by `resources/read flynn://orientation/card` (optionally `?session=<handle>`).

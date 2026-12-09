@@ -38,6 +38,9 @@ pub const WAKE_VERSION: &str = "wake-1";
 /// `budget` bounds, in approximate tokens.
 pub const BUDGET_MIN: usize = 500;
 pub const BUDGET_MAX: usize = 50_000;
+/// Tokens the rest of the stable block needs beside the model text; the model
+/// is cut to a pointer when the budget is under its own size plus this (FT-406).
+pub const MODEL_HEADROOM: usize = 300;
 /// Retraction rows in one brief, and rows of any other new list.
 pub const RETRACTION_ROWS: usize = 20;
 pub const LIST_ROWS: usize = 20;
@@ -574,6 +577,12 @@ where
                 .is_some_and(|h| *h == model_v),
             _ => true,
         };
+        // FT-406: the model text is never cut by the list cutter, so a small
+        // budget would be blown by it alone. Below its floor, send a pointer.
+        let budget = req.budget.unwrap_or(cfg.budget_default.max(BUDGET_MIN));
+        let model_floor = tokens_of(&g.model) + MODEL_HEADROOM;
+        let model_cut = send_model && budget < model_floor;
+        let send_model = send_model && !model_cut;
         if let (Some(sid), true) = (&sid, send_model) {
             cfg.model_sent
                 .lock()
@@ -588,6 +597,13 @@ where
         o.push("model_v", json!(model_v));
         if send_model {
             o.push("model", json!(g.model));
+        } else if model_cut {
+            o.push(
+                "model",
+                json!(format!(
+                    "model cut: brief with budget >= {model_floor}, or get @kinds"
+                )),
+            );
         }
         o.push("rules_v", json!(rules_v(&g.rules)));
         o.push("rules", rules_json(&g.rules));
@@ -647,8 +663,10 @@ where
         o.push("cut", json!([]));
 
         // ---- the budget cutter
-        let budget = req.budget.unwrap_or(cfg.budget_default.max(BUDGET_MIN));
-        let cut = cut_to_budget(&mut o, budget, &tail_keys);
+        let mut cut = cut_to_budget(&mut o, budget, &tail_keys);
+        if model_cut {
+            cut.insert(0, "model".to_owned());
+        }
         o.push("cut", json!(cut));
 
         // ---- delivery side effects
@@ -1008,12 +1026,21 @@ where
         ch.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
         let total = ch.len();
         let recent: Vec<Value> = ch.into_iter().take(limit).map(|(_, j)| j).collect();
-        let changes = json!({"since": basis.map(marker_text), "total": total,
+        // FT-360: `next_since` is the marker the `history` call in `more` uses
+        let next_since = if lo == 0 {
+            "m:none".to_owned()
+        } else {
+            format!("m:{floor}")
+        };
+        let mut changes = json!({"since": basis.map(marker_text), "total": total,
             "shown": recent.len(), "recent": recent,
             "more": if total > limit {
                 if lo == 0 { json!({"tool": "history", "arguments": {"limit": 50}}) }
-                else { json!({"tool": "history", "arguments": {"since": format!("m:{floor}"), "limit": 50}}) }
+                else { json!({"tool": "history", "arguments": {"since": next_since, "limit": 50}}) }
             } else { Value::Null }});
+        if total > limit {
+            changes["next_since"] = json!(next_since);
+        }
         let drift = (basis.is_some() && n_others as u64 >= self.brief_cfg.drift_quiet).then(|| {
             json!({"changes": n_others, "since": basis.map(marker_text),
                 "by": by_others.iter().take(5).collect::<Vec<_>>()})
@@ -1153,7 +1180,6 @@ where
         if let Some((_, items, _)) = focus.as_mut() {
             self.tag_rows(v, items);
         }
-        let mut changes = changes;
         if let Some(a) = changes.get_mut("recent").and_then(Value::as_array_mut) {
             for r in a.iter_mut() {
                 let p = self.brief_cfg.prov_of(

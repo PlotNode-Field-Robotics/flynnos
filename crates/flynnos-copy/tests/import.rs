@@ -608,3 +608,73 @@ fn questions_carry_import_fields_and_every_op_a_reason() {
     .unwrap();
     assert_eq!(again.ops_sent, 0, "{:?}", again.report.summary_json());
 }
+
+/// FT-403: questions written in the old form (`import <key> <hash>` in
+/// origin_note) and the new form (import_key and import_hash fields) live
+/// side by side; the importer finds both, makes no duplicate, and its second
+/// run sends nothing.
+#[test]
+fn old_and_new_form_questions_mixed_then_a_second_run_sends_nothing() {
+    // one run on a scratch server, only to see which question ops it sends
+    let probe = server("mixed-probe");
+    let (pdesign, ppublic) = checkouts("mixed-probe-src");
+    let mut door = Rec {
+        inner: CoreDoor(&probe.core),
+        ops: Vec::new(),
+    };
+    run(&mut door, &src(&pdesign, &ppublic), &opts(&pdesign, false)).unwrap();
+    let (design, public) = checkouts("mixed-src");
+    let qs: Vec<Value> = door
+        .ops
+        .iter()
+        .filter(|o| o["op"] == "create" && o["kind"] == "question")
+        .map(|o| o["fields"].clone())
+        .collect();
+    assert!(qs.len() >= 2, "the fixture needs two or more questions");
+
+    // the real server: every other question already there in the old form
+    let s = server("mixed");
+    let old = qs.iter().step_by(2).count();
+    for (i, f) in qs.iter().step_by(2).enumerate() {
+        let mut f = f.clone();
+        let key = f["import_key"].as_str().unwrap().to_owned();
+        let hash = f["import_hash"].as_str().unwrap().to_owned();
+        let m = f.as_object_mut().unwrap();
+        m.remove("import_key");
+        m.remove("import_hash");
+        m.insert("origin_note".into(), json!(format!("import {key} {hash}")));
+        let plan = s.core.call(
+            "plan",
+            json!({"ops":[{"op":"create","kind":"question","fields":f}]})
+                .as_object()
+                .cloned(),
+            &who("seeder"),
+        );
+        let pid = plan.structured_content.unwrap()["plan_id"].clone();
+        let r = s.core.call(
+            "apply",
+            json!({"plan_id":pid,"idempotency_key":format!("seed-old-{i:04}")})
+                .as_object()
+                .cloned(),
+            &who("seeder"),
+        );
+        assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+    }
+    assert_eq!(count(&s, "question") as usize, old);
+
+    run(
+        &mut CoreDoor(&s.core),
+        &src(&design, &public),
+        &opts(&design, false),
+    )
+    .unwrap();
+    // old-form ones were recognised (no duplicate), new-form ones added
+    assert_eq!(count(&s, "question") as usize, qs.len());
+    let again = run(
+        &mut CoreDoor(&s.core),
+        &src(&design, &public),
+        &opts(&design, false),
+    )
+    .unwrap();
+    assert_eq!(again.ops_sent, 0, "{:?}", again.report.summary_json());
+}
