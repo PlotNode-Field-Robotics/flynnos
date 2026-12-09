@@ -615,3 +615,16 @@ Flynn: "Let's just do this in phase 3 when its ready, this is putting the cart b
 1. Pasting the wake-1 starter text (FT-141), the new Project instructions (FT-142), the CLAUDE.md wake block (FT-143), the memory pointer line (FT-144), "always allow" for brief (FT-146) and installing the orient plugin (FT-147, already built and pushed) all move to orientation **Stage 3**. They roll out once `brief` v2 (Stage 2) and the record types and import (Stage 3) exist.
 2. Stage 1 keeps only prep: the rules draft (FT-148, done), the plugin repo and skill (built), and adding the FlynnOS door to Claude Code (FT-145).
 3. The other walkthrough items wait for their own stages: FT-167 SO-1 wording (Stage 3), FT-180 read-only GitHub token (Stage 5), FT-205 keep-forever (Stage 9), FT-214 UI rig (Stage 11), FT-215 write token (Stage 12).
+
+## F-069 (2026-12-08 22:32): Overnight run, and rule clean-up
+0. **Merges:** Claude is lead engineer and PM and **always merges**, with no asking (Flynn: "YOU ALWAYS MERGE FOR ME DUDE, STOP ASKING EVERY TIME"). This includes PRs that touch CLAUDE.md wording already settled by decisions.
+1. **The freshness gate ships in `warn` mode overnight.** Flynn enables `enforce` after reviewing the log.
+2. **PR #266 (decisions F-045..F-068 + CLAUDE.md rewording): merge.**
+3. **Pre-reset rules:**
+   - keep R7 (every bug a guard), R9 (one runbook format), P2 (ideas never die), P3 (anti-cheating, as agent behaviour) and P13 (ELI5 help, as GEM);
+   - retire R5's tool-qa reuse and P1's requirement-ID CI;
+   - keep R11 for later.
+4. **Flynn's "yes" in chat is the approval.** Remove the GitHub CODEOWNERS approval requirement (F-032.5). Overnight, Claude is fully authorised in advance for all build, merge, release, CI and deploy actions under the orientation build doc.
+5. **The private-data report goes to Sea, not the design repo.** F-037.5's interim clause ("Claude manages agents' Sea tickets until the internet MCP is live") has expired.
+6. **SO-1 new wording approved** (FT-167; live once the Stage 3 import is proven): "Everything Flynn says about FlynnOS is captured into FlynnOS: his exact words as owner-word records, decisions as decision records, work as Sea tickets. The private design repo is FlynnOS's automatic nightly copy."
+7. **Most important directive:** keep the build going all night, so Flynn comes back to an orientation build as close to 100% built and ready to use as possible.
