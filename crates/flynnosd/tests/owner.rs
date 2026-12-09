@@ -281,9 +281,10 @@ fn portal_enrol_link_prints_a_link_only_for_root_and_the_listener_signs_in() {
         "{}",
         text(&o)
     );
-    // a flag that does not make sense alone
+    // a flag that does not make sense alone: a usage error, exit 2 like every
+    // other parse error of the CLI (tests/cli.rs)
     let o = b.owner(&["portal-enrol-link", "--keep-other-passkeys"], Some(&u));
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(2));
     assert!(text(&o).contains("--recovery"), "{}", text(&o));
 
     // the listener is live: no cookie, no way in; the open routes answer
