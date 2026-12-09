@@ -1050,6 +1050,7 @@ dependencies = [
  "flynnos-devices",
  "flynnos-items",
  "flynnos-links",
+ "flynnos-periscope",
  "flynnos-platform",
  "flynnos-preview",
  "flynnos-projects",
@@ -1082,7 +1083,11 @@ dependencies = [
 name = "flynnos-periscope"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "rustls",
  "serde_json",
+ "toml",
+ "ureq",
 ]
 
 [[package]]
@@ -1369,6 +1374,7 @@ dependencies = [
  "flynnos-config",
  "flynnos-items",
  "flynnos-mcp",
+ "flynnos-periscope",
  "flynnos-projects",
  "flynnos-records",
  "flynnos-tickets",

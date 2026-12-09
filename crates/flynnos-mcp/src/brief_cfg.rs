@@ -14,7 +14,7 @@ use flynnos_devices::secrets::SecretStore;
 use flynnos_sextant::card::{CardKey, Seed};
 use flynnos_sextant::gate::GateMode;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The settings file the service writes beside the day files.
@@ -33,6 +33,8 @@ const MAX_PRINCIPALS: usize = 32;
 const MAX_PREV_KEYS: usize = 16;
 /// The longest kid or public key text read from the file.
 const MAX_KEY_TEXT: usize = 128;
+/// The longest path read from the file.
+const MAX_PATH_TEXT: usize = 1024;
 
 /// The `[sextant]` keys that `brief` uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +59,9 @@ pub struct BriefFile {
     pub rule_scopes: Vec<(String, Vec<String>)>,
     /// `[records].handoff_expire_h`.
     pub handoff_expire_h: u64,
+    /// `[sextant].periscope_state`: PERISCOPE's saved `state.json` (an
+    /// absolute path). `None`: no `github` block.
+    pub periscope_state: Option<PathBuf>,
 }
 
 impl Default for BriefFile {
@@ -75,13 +80,14 @@ impl Default for BriefFile {
             prev_keys: Vec::new(),
             rule_scopes: d.rule_scopes,
             handoff_expire_h: d.handoff_expire_h,
+            periscope_state: None,
         }
     }
 }
 
 impl BriefFile {
     pub fn to_json(&self) -> String {
-        json!({
+        let mut v = json!({
             "v": 1,
             "goal": self.goal,
             "budget_default": self.budget_default,
@@ -101,9 +107,12 @@ impl BriefFile {
                 .map(|(n, s)| (n.clone(), json!(s)))
                 .collect::<serde_json::Map<String, Value>>(),
             "handoff_expire_h": self.handoff_expire_h,
-        })
-        .to_string()
-            + "\n"
+        });
+        // written only when set, so a file without it reads exactly as before
+        if let Some(p) = &self.periscope_state {
+            v["periscope_state"] = json!(p.to_string_lossy());
+        }
+        v.to_string() + "\n"
     }
 
     /// Parse leniently: a wrong or missing key takes its default.
@@ -174,6 +183,14 @@ impl BriefFile {
         if let Some(h) = v["handoff_expire_h"].as_u64() {
             f.handoff_expire_h = h;
         }
+        if let Some(p) = v["periscope_state"]
+            .as_str()
+            .filter(|p| p.len() <= MAX_PATH_TEXT)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            f.periscope_state = Some(p);
+        }
         if let Some(p) = v["prev"].as_array() {
             f.prev_keys = p
                 .iter()
@@ -217,6 +234,7 @@ pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
     c.rules = Arc::new(flynnos_records::RecordRules);
     c.rule_scopes = f.rule_scopes.clone();
     c.handoff_expire_h = f.handoff_expire_h;
+    c.periscope_state = f.periscope_state.clone();
     c
 }
 

@@ -270,6 +270,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "secret name, default sextant-card-key: the card signing key in the secrets store (never the key)",
     ),
     (
+        "sextant.periscope_state",
+        "absolute path, default none: PERISCOPE's state.json; when set, brief shows a github block from it",
+    ),
+    (
         "records.quiet_min",
         "1..10080 minutes, default 30: a session that wrote and was quiet this long gets one mechanical checkpoint",
     ),

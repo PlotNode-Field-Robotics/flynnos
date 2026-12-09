@@ -640,3 +640,64 @@ fn events_round_trip_through_json() {
     assert_eq!(Event::from_json(&e.to_json()), Some(e));
     assert_eq!(Event::from_json(&json!({"kind": "other"})), None);
 }
+
+/// `brief` has no config at hand: the saved file alone gives the repos,
+/// their teams and the unfinished runs.
+#[test]
+fn a_saved_file_alone_gives_the_same_brief_block() {
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([
+            pr(1, "m", "closed", Some("2026-01-10T11:00:00Z")),
+            pr(2, "o", "open", None)
+        ]),
+        json!([
+            run(
+                5,
+                "main",
+                "completed",
+                Some("failure"),
+                "2026-01-10T11:50:00Z"
+            ),
+            run(6, "feature", "in_progress", None, "2026-01-10T11:55:00Z"),
+            run(7, "feature", "queued", None, "2026-01-10T11:56:00Z")
+        ]),
+        json!([]),
+    );
+    gh.set(
+        "example/lab",
+        json!([pr(5, "l", "open", None)]),
+        json!([]),
+        json!([]),
+    );
+    let mut p = Periscope::new(two());
+    p.poll(&mut gh, ms(T0));
+    let saved: Value = serde_json::from_str(&p.to_json().to_string()).unwrap();
+    let q = Periscope::from_saved(&saved);
+    assert_eq!(q.repos(), two().as_slice());
+    let now = ms(T0) + 5_000;
+    assert_eq!(
+        q.brief_section(0, now, None),
+        p.brief_section(0, now, None),
+        "the saved file shows what the live watcher shows"
+    );
+    assert_eq!(
+        q.brief_section(0, now, None)["runs"],
+        json!({"running": 1, "queued": 1})
+    );
+    // an older file without "repos": teams come from the events
+    let mut old = saved.clone();
+    old.as_object_mut().unwrap().remove("repos");
+    let r = Periscope::from_saved(&old);
+    assert_eq!(r.repos().len(), 2);
+    assert_eq!(
+        r.repos()
+            .iter()
+            .find(|c| c.repo == "example/app")
+            .map(|c| c.team.as_str()),
+        Some("core")
+    );
+    // nothing readable: an empty watcher, never a panic
+    assert!(Periscope::from_saved(&json!("junk")).repos().is_empty());
+}

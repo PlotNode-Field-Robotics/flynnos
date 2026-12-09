@@ -19,6 +19,8 @@ flynnosd = { path = "../../crates/flynnosd" }
 flynnos-ui-core = { path = "../../crates/flynnos-ui-core" }
 flynnos-config = { path = "../../crates/flynnos-config" }
 portal-live = { path = "../../crates/portal-live" }
+# the flynnos-periscope commands (core only, no `service` feature)
+flynnos-periscope = { path = "../../crates/flynnos-periscope" }
 disc-sha256 = { path = "../../crates/disc-sha256" }
 
 [[bin]]

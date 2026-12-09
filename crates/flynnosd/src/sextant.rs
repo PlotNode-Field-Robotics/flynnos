@@ -160,6 +160,7 @@ pub fn brief_file(
         prev_keys,
         rule_scopes: records.rule_scopes.clone(),
         handoff_expire_h: u64::from(records.handoff_expire_h),
+        periscope_state: c.periscope_state.clone(),
     }
 }
 
@@ -693,8 +694,11 @@ mod tests {
         c.config.sextant.exempt_agents = vec!["runner".into()];
         c.config.records.handoff_expire_h = 12;
         c.config.records.rule_scopes = vec![("desk-a".into(), vec!["all".into(), "PJ-2".into()])];
+        let state = std::path::PathBuf::from("/var/lib/flynnos/periscope/state.json");
+        c.config.sextant.periscope_state = Some(state.clone());
         let svc = service(&c, None);
         let b = svc.brief_cfg();
+        assert_eq!(b.periscope_state.as_ref(), Some(&state));
         assert_eq!(b.goal, "keep the lights on");
         assert_eq!(b.budget_default, 4321);
         assert_eq!(b.drift_quiet, 9);
@@ -724,6 +728,7 @@ mod tests {
         assert_eq!(f.exempt_agents, vec!["runner".to_string()]);
         assert_eq!(f.handoff_expire_h, 12);
         assert_eq!(f.rule_scopes, c.config.records.rule_scopes);
+        assert_eq!(f.periscope_state, Some(state));
     }
 
     #[test]

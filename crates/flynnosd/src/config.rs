@@ -44,6 +44,7 @@
 //! principals = ["desk-a", "desk-b", "code", "hook", "phone", "runner"]
 //! exempt_agents = []
 //! card_key = "sextant-card-key"     # the secret's NAME; the value is never in this file
+//! periscope_state = "/var/lib/flynnos/periscope/state.json"  # absent = no `github` block in brief
 //!
 //! [records]                         # the record types (checkpoints, rules, imports)
 //! quiet_min = 30                    # a session that wrote and went quiet this long gets a checkpoint
@@ -96,6 +97,9 @@ pub struct Sextant {
     pub exempt_agents: Vec<String>,
     /// The NAME of the card signing key in the secrets store.
     pub card_key: String,
+    /// PERISCOPE's saved `state.json` (absolute); `brief` shows its
+    /// `github` block. `None`: no block.
+    pub periscope_state: Option<PathBuf>,
 }
 
 impl Default for Sextant {
@@ -114,6 +118,7 @@ impl Default for Sextant {
                 .collect(),
             exempt_agents: Vec::new(),
             card_key: DEFAULT_CARD_KEY.to_string(),
+            periscope_state: None,
         }
     }
 }
@@ -246,6 +251,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # principals = [\"desk-a\", \"desk-b\", \"code\", \"hook\", \"phone\", \"runner\"]
 # exempt_agents = []
 # card_key = \"sextant-card-key\"     # the secret's NAME, never the key
+# periscope_state = \"/var/lib/flynnos/periscope/state.json\"  # GitHub in brief; absent = off
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
@@ -608,6 +614,16 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
         }
         c.card_key = k;
     }
+    if let Some(p) = string(&mut t, "periscope_state", "sextant.periscope_state")? {
+        let p = PathBuf::from(p);
+        if !p.is_absolute() || p.as_os_str().len() > 1024 {
+            return Err(invalid(
+                "sextant.periscope_state",
+                "an absolute path to PERISCOPE's state.json",
+            ));
+        }
+        c.periscope_state = Some(p);
+    }
     no_leftovers(&t, "sextant.")?;
     Ok(c)
 }
@@ -954,6 +970,28 @@ mod tests {
     #[test]
     fn empty_is_defaults() {
         assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn periscope_state_is_off_by_default_and_an_absolute_path() {
+        assert_eq!(Config::parse("").unwrap().sextant.periscope_state, None);
+        let c = Config::parse(
+            "[sextant]\nperiscope_state = \"/var/lib/flynnos/periscope/state.json\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.sextant.periscope_state,
+            Some(PathBuf::from("/var/lib/flynnos/periscope/state.json"))
+        );
+        for bad in ["\"state.json\"", "\"\"", "3"] {
+            assert!(
+                matches!(
+                    Config::parse(&format!("[sextant]\nperiscope_state = {bad}\n")),
+                    Err(ConfigError::Invalid { key, .. }) if key == "sextant.periscope_state"
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

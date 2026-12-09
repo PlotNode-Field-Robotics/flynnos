@@ -1,0 +1,217 @@
+//! The HTTPS transport: `ureq` with rustls (ring provider, webpki-roots)
+//! against `https://api.github.com` only, read-only GETs. The token is placed
+//! in the `Authorization` header here and nowhere else; error text carries
+//! the kind of failure only, never the URL, a header, the token or a body.
+//! Redirects are never followed (a 3xx comes back as a status the core
+//! reports), so the token never leaves the API host.
+
+use crate::config::Secret;
+use crate::{Http, Resp};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const API: &str = "https://api.github.com";
+pub const USER_AGENT: &str = concat!("flynnos-periscope/", env!("CARGO_PKG_VERSION"));
+/// A reply bigger than this is refused (100 pull requests are far below).
+pub const MAX_BODY: u64 = 8 * 1024 * 1024;
+/// The longest ETag kept from a reply.
+pub const MAX_ETAG: usize = 256;
+/// The whole request, connect to last byte.
+pub const TIMEOUT_S: u64 = 30;
+
+/// A request path the transport will send: a `/repos/…` API path of plain
+/// URL characters, nothing that could change the host or smuggle a header.
+pub fn path_ok(path: &str) -> bool {
+    path.starts_with("/repos/")
+        && path.len() <= 512
+        && !path.contains("..")
+        && !path.contains("//")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-_.?=&".contains(&b))
+}
+
+/// An ETag fit to send back or keep: visible ASCII, short.
+pub fn etag_ok(e: &str) -> bool {
+    !e.is_empty() && e.len() <= MAX_ETAG && e.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+}
+
+/// The headers of one GET, in order. The only place the token is exposed.
+pub fn headers(token: &Secret, etag: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut h = vec![
+        ("Accept", "application/vnd.github+json".to_string()),
+        ("X-GitHub-Api-Version", "2022-11-28".to_string()),
+        ("User-Agent", USER_AGENT.to_string()),
+        ("Authorization", format!("Bearer {}", token.expose())),
+    ];
+    if let Some(e) = etag.filter(|e| etag_ok(e)) {
+        h.push(("If-None-Match", e.to_string()));
+    }
+    h
+}
+
+/// The reason text for a ureq error: the kind only, never the URL, a header
+/// or a body.
+pub fn why(e: &ureq::Error) -> String {
+    use ureq::Error as E;
+    match e {
+        E::Timeout(_) => "timed out".into(),
+        E::HostNotFound => "host not found".into(),
+        E::ConnectionFailed => "connection failed".into(),
+        E::Io(e) => format!("network error ({:?})", e.kind()),
+        E::Tls(_) | E::Rustls(_) => "TLS error".into(),
+        E::BodyExceedsLimit(_) => "reply too large".into(),
+        E::StatusCode(s) => format!("HTTP {s}"),
+        _ => "request failed".into(),
+    }
+}
+
+pub struct Https {
+    token: Secret,
+    agent: ureq::Agent,
+}
+
+impl std::fmt::Debug for Https {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Https(api.github.com)")
+    }
+}
+
+impl Https {
+    // rustls marks the ring provider deprecated only because it has no
+    // post-quantum key exchange; classical TLS 1.2/1.3 is all we need, and
+    // ring is the provider chosen for FlynnOS (no aws-lc, no cmake).
+    #[allow(deprecated)]
+    pub fn new(token: Secret) -> Https {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(TIMEOUT_S)))
+            // 304, 401, 403, 429 come back as statuses for the loop to read
+            .http_status_as_error(false)
+            // never follow a redirect: the token goes to api.github.com only
+            .max_redirects(0)
+            .https_only(true)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::Rustls)
+                    .unversioned_rustls_crypto_provider(Arc::new(
+                        rustls::crypto::ring::default_provider(),
+                    ))
+                    .build(),
+            )
+            .user_agent(USER_AGENT)
+            .build()
+            .into();
+        Https { token, agent }
+    }
+
+    /// Use a new token (after the file changed, on a 401).
+    pub fn set_token(&mut self, token: Secret) {
+        self.token = token;
+    }
+}
+
+impl Http for Https {
+    fn get(&mut self, path: &str, etag: Option<&str>) -> Result<Resp, String> {
+        if !path_ok(path) {
+            return Err("bad request path".into());
+        }
+        let url = format!("{API}{path}");
+        let mut req = self.agent.get(&url);
+        for (k, v) in headers(&self.token, etag) {
+            req = req.header(k, v);
+        }
+        let mut resp = req.call().map_err(|e| why(&e))?;
+        let status = resp.status().as_u16();
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .filter(|e| etag_ok(e))
+            .map(str::to_string);
+        let body = if status == 200 {
+            resp.body_mut()
+                .with_config()
+                .limit(MAX_BODY)
+                .read_to_string()
+                .map_err(|e| why(&e))?
+        } else {
+            // a non-200 body is never read: the core needs the status only
+            String::new()
+        };
+        Ok(Resp { status, etag, body })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_headers_github_wants_and_one_place_for_the_token() {
+        let t = Secret::new("tok-SYNTHETIC");
+        let h = headers(&t, Some("\"abc\""));
+        let get = |k: &str| h.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("Accept"), Some("application/vnd.github+json"));
+        assert_eq!(get("X-GitHub-Api-Version"), Some("2022-11-28"));
+        assert!(get("User-Agent").unwrap().starts_with("flynnos-periscope/"));
+        assert_eq!(get("Authorization"), Some("Bearer tok-SYNTHETIC"));
+        assert_eq!(get("If-None-Match"), Some("\"abc\""));
+        assert!(headers(&t, None).iter().all(|(k, _)| *k != "If-None-Match"));
+        // a broken ETag is dropped rather than sent
+        assert!(
+            headers(&t, Some("a\r\nX-Evil: 1"))
+                .iter()
+                .all(|(k, _)| *k != "If-None-Match")
+        );
+    }
+
+    #[test]
+    fn error_text_never_carries_the_detail() {
+        let io = std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "Bearer tok-SYNTHETIC https://api.github.com/repos/example/app",
+        );
+        for e in [
+            ureq::Error::Io(io),
+            ureq::Error::HostNotFound,
+            ureq::Error::ConnectionFailed,
+            ureq::Error::StatusCode(401),
+            ureq::Error::BadUri("https://api.github.com/?tok-SYNTHETIC".into()),
+        ] {
+            let w = why(&e);
+            assert!(
+                !w.contains("SYNTHETIC") && !w.contains("github") && !w.contains("Bearer"),
+                "{w}"
+            );
+        }
+        assert_eq!(why(&ureq::Error::StatusCode(429)), "HTTP 429");
+    }
+
+    #[test]
+    fn only_plain_repo_paths_are_sent() {
+        let ok = crate::RepoCfg::new("example/app", "core");
+        for p in ok.paths() {
+            assert!(path_ok(&p), "{p}");
+        }
+        for p in [
+            "/user",
+            "https://evil.example/repos/x",
+            "/repos/../user",
+            "/repos/a/b?x=1#f",
+            "/repos/a/b\r\nX: 1",
+            "/repos//evil.example",
+            "/repos/a/b@evil",
+        ] {
+            assert!(!path_ok(p), "{p}");
+        }
+    }
+
+    /// Refused before any network: the error names no path and no token.
+    #[test]
+    fn a_bad_path_is_refused_before_the_network() {
+        let mut h = Https::new(Secret::new("tok-SYNTHETIC"));
+        let e = h.get("/user", None).unwrap_err();
+        assert_eq!(e, "bad request path");
+        assert!(!format!("{h:?}").contains("SYNTHETIC"));
+    }
+}

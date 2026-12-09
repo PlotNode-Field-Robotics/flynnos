@@ -1,0 +1,17 @@
+---
+id: flynnos-periscope check-config
+kind: cli
+summary: flynnos-periscope check-config --config FILE
+spec_hash: 2147488a6fa9902d
+---
+
+# flynnos-periscope check-config
+
+Checks PERISCOPE's config file before you start the service: every key known, the interval in range, absolute paths, repository and team names valid, and the token file private (mode 0600 or 0400) and owned by the user running it. It prints one summary line and never the token.
+
+```
+flynnos-periscope check-config --config /etc/flynnos/periscope.toml
+sudo -u flynnos flynnos-periscope check-config --config /etc/flynnos/periscope.toml
+```
+
+Exit 1 with the reason when something is wrong. Run it as the service's own user, since the token file must belong to that user.
