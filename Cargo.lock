@@ -1000,6 +1000,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-exam"
+version = "0.1.0"
+dependencies = [
+ "flynnos-copy",
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-ha-export"
 version = "0.1.0"
 dependencies = [
@@ -1380,6 +1388,7 @@ dependencies = [
  "flynnos-bridge",
  "flynnos-codex",
  "flynnos-config",
+ "flynnos-exam",
  "flynnos-items",
  "flynnos-mcp",
  "flynnos-periscope",

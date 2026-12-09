@@ -129,6 +129,7 @@ fn apply_line(st: &mut State, line: Line) {
                     last_brief_ms: None,
                     cursor: None,
                     focus: None,
+                    focus_ms: None,
                     wake: None,
                     key_fp: kf,
                     briefs: 0,
@@ -145,6 +146,7 @@ fn apply_line(st: &mut State, line: Line) {
                 x.briefs += 1;
                 if f.is_some() {
                     x.focus = f;
+                    x.focus_ms = Some(t);
                 }
                 if w.is_some() {
                     x.wake = w;
@@ -238,6 +240,7 @@ fn apply_line(st: &mut State, line: Line) {
                     last_brief_ms: x.last_brief,
                     cursor: x.cursor,
                     focus: x.focus,
+                    focus_ms: x.focus_ms,
                     wake: x.wake,
                     key_fp: x.key_fp,
                     briefs: x.briefs,
@@ -320,6 +323,7 @@ impl Inner {
                 last_brief: x.last_brief_ms,
                 cursor: x.cursor,
                 focus: x.focus.clone(),
+                focus_ms: x.focus_ms,
                 wake: x.wake.clone(),
                 key_fp: x.key_fp.clone(),
                 briefs: x.briefs,

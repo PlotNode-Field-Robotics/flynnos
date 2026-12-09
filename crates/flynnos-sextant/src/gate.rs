@@ -221,6 +221,7 @@ mod tests {
             last_brief_ms,
             cursor: Some(100),
             focus: None,
+            focus_ms: None,
             wake: None,
             key_fp: None,
             briefs: 1,

@@ -72,6 +72,8 @@ pub struct Session {
     /// Marker of the last brief DELIVERED to this session.
     pub cursor: Option<Seq>,
     pub focus: Option<String>,
+    /// When `focus` was last set (ms): an old focus is shown as stale.
+    pub focus_ms: Option<i64>,
     /// Bootstrap version reported via `reconcile.wake`.
     pub wake: Option<String>,
     /// The SSH key fingerprint it signed in with (Stage 6), when known.

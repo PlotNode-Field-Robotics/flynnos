@@ -22,6 +22,7 @@ portal-live = { path = "../../crates/portal-live" }
 flynnos-bridge = { path = "../../crates/flynnos-bridge" }
 # the flynnos-periscope commands (core only, no `service` feature)
 flynnos-periscope = { path = "../../crates/flynnos-periscope" }
+flynnos-exam = { path = "../../crates/flynnos-exam" }
 disc-sha256 = { path = "../../crates/disc-sha256" }
 
 [[bin]]

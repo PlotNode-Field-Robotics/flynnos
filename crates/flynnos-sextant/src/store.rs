@@ -343,6 +343,7 @@ pub struct SnapRec {
     pub last_brief: Option<i64>,
     pub cursor: Option<Seq>,
     pub focus: Option<String>,
+    pub focus_ms: Option<i64>,
     pub wake: Option<String>,
     pub key_fp: Option<String>,
     pub briefs: u32,
@@ -490,6 +491,9 @@ impl Line {
                 if let Some(v) = &x.focus {
                     put(&mut m, "f", v.as_str());
                 }
+                if let Some(v) = x.focus_ms {
+                    put(&mut m, "ft", v);
+                }
                 if let Some(v) = &x.wake {
                     put(&mut m, "w", v.as_str());
                 }
@@ -589,6 +593,7 @@ impl Line {
                 last_brief: m.get("lb").and_then(Value::as_i64),
                 cursor: u("m"),
                 focus: st("f"),
+                focus_ms: m.get("ft").and_then(Value::as_i64),
                 wake: st("w"),
                 key_fp: st("kf"),
                 briefs: u32::try_from(u("nb")?).ok()?,

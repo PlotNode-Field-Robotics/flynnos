@@ -44,6 +44,8 @@ pub const MODEL_HEADROOM: usize = 300;
 /// Retraction rows in one brief, and rows of any other new list.
 pub const RETRACTION_ROWS: usize = 20;
 pub const LIST_ROWS: usize = 20;
+/// A focus older than this is not shown in `others` (FT-436).
+const FOCUS_STALE_MS: i64 = 2 * 3600 * 1000;
 /// The needs-Flynn list is never trimmed below this many rows.
 pub const NEEDS_FLOOR: usize = 5;
 /// Characters per token the budget estimator assumes (same as tool-tokens.json).
@@ -987,9 +989,17 @@ where
                 .collect();
             others.push((
                 flynnos_sextant::state::parse_handle(&s.id).unwrap_or(u64::MAX),
-                json!({"session": s.id, "agent": s.agent, "mine": Some(s.agent.as_str()) == agent,
-                    "door": s.door.as_str(), "idle_s": (now - s.last_call_ms).max(0) / 1000,
-                    "focus": s.focus, "holds": holds}),
+                {
+                    // a focus is a session's word at its last focused brief:
+                    // past FOCUS_STALE_MS it is dropped rather than shown as current
+                    let age = s.focus_ms.map(|t| (now - t).max(0));
+                    let fresh = age.is_some_and(|a| a < FOCUS_STALE_MS);
+                    json!({"session": s.id, "agent": s.agent, "mine": Some(s.agent.as_str()) == agent,
+                        "door": s.door.as_str(), "idle_s": (now - s.last_call_ms).max(0) / 1000,
+                        "focus": if fresh { s.focus.clone() } else { None },
+                        "focus_age_s": if fresh { age.map(|a| a / 1000) } else { None },
+                        "holds": holds})
+                },
             ));
         }
         others.sort_by_key(|(n, _)| *n);
