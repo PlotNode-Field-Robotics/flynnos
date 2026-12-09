@@ -60,6 +60,7 @@ const SERVICE_KEYS: &[&str] = &[
     "store",
     "remote",
     "ssh",
+    "sextant",
     "ha_export",
 ];
 
@@ -366,7 +367,9 @@ fn is_uuid(s: &str) -> bool {
 }
 
 fn secret_key(k: &str) -> bool {
-    if k == "credential" {
+    // `credential` and `[sextant].card_key` hold a secret's NAME; the daemon
+    // checks that it is a name (letters, digits, . _ -) and not a key.
+    if k == "credential" || k == "card_key" {
         return false;
     }
     let seg: Vec<String> = k

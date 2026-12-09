@@ -11,7 +11,7 @@ use flynnos_platform::Shutdown;
 use recognizer::SystemStatus;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -26,6 +26,8 @@ pub struct Status {
     records: AtomicU64,
     head_seq: AtomicU64,
     system: OnceLock<Arc<SystemStatus>>,
+    /// 0 off, 1 unsigned, 2 signed (the sextant anchor card).
+    card: AtomicU8,
 }
 
 impl Status {
@@ -36,6 +38,7 @@ impl Status {
             records: AtomicU64::new(0),
             head_seq: AtomicU64::new(NONE),
             system: OnceLock::new(),
+            card: AtomicU8::new(0),
         })
     }
 
@@ -60,6 +63,16 @@ impl Status {
         self.started.elapsed().as_secs()
     }
 
+    /// What the anchor card is: `off`, `unsigned` (no key) or `signed`.
+    pub fn set_card(&self, state: crate::sextant::CardState) {
+        let n = match state {
+            crate::sextant::CardState::Off => 0,
+            crate::sextant::CardState::Unsigned => 1,
+            crate::sextant::CardState::Signed => 2,
+        };
+        self.card.store(n, Ordering::SeqCst);
+    }
+
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::SeqCst);
     }
@@ -71,7 +84,7 @@ impl Status {
             n => n.to_string(),
         };
         format!(
-            "{{\"status\":\"{}\",\"version\":\"{}\",\"uptime_s\":{},\"records\":{},\"head_seq\":{head}}}",
+            "{{\"status\":\"{}\",\"version\":\"{}\",\"uptime_s\":{},\"records\":{},\"head_seq\":{head},\"card\":\"{card}\"}}",
             if self.ready.load(Ordering::SeqCst) {
                 "ok"
             } else {
@@ -80,6 +93,11 @@ impl Status {
             env!("CARGO_PKG_VERSION"),
             self.uptime_s(),
             self.records.load(Ordering::SeqCst),
+            card = match self.card.load(Ordering::SeqCst) {
+                2 => "signed",
+                1 => "unsigned",
+                _ => "off",
+            },
         )
     }
 }

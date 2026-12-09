@@ -16,6 +16,8 @@ serde_json = "1"
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 # The injectable command runner (systemctl), shared with RECOGNIZER.
 recognizer = { path = "../recognizer" }
+# The Up list's state words (`health::State`): HA says what FlynnOS says.
+flynnos-devices = { path = "../flynnos-devices" }
 
 [target.'cfg(unix)'.dependencies]
 # geteuid, for the password file's owner check; O_NONBLOCK for its open.

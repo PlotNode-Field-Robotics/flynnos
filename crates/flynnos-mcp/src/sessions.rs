@@ -1,0 +1,256 @@
+//! Session plumbing for the tool core: what a call's optional `session`
+//! argument means, which actor a write is stamped with, the read log, and the
+//! `@sessions` registry.
+//!
+//! Everything here is a no-op when the core has no sextant
+//! ([`Core::with_sextant`]) and for callers that send no `session`, so a
+//! caller that does not know about sessions sees the behaviour it always had.
+
+use crate::core::{Core, Ident};
+use crate::tools::ToolDef;
+use flynnos_items::model::Actor;
+use flynnos_items::plan::parse_id;
+use flynnos_sextant::state::parse_handle;
+use flynnos_sextant::{Door, FailWhy, Principal, Resolved, Sextant};
+use rmcp::model::CallToolResult;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// The registry behind `get {"ids":["@sessions"]}`.
+pub const REGISTRY: &str = "@sessions";
+
+/// The most item ids one read result adds to the read log.
+pub const READ_LOG_CAP: usize = 500;
+
+/// The tools whose successful results are written to the read log (`brief`
+/// records its own rows, at the versions it read).
+const READ_TOOLS: [&str; 3] = ["find", "get", "history"];
+
+/// What a call is, once its `session` argument is resolved.
+pub(crate) struct CallCtx {
+    /// The caller as the handlers see it: the same identity, except that a
+    /// call with a good session carries that session as its actor's session
+    /// (so a write's `Meta.session` names it).
+    pub who: Ident,
+    /// The handle, only when it resolved to one of this agent's sessions.
+    pub session: Option<String>,
+}
+
+/// Remove the `session` argument from the call's arguments and return it.
+/// Handlers never see it, so it cannot change what a retry or a plan hash
+/// means.
+pub(crate) fn take_handle(args: &mut Value) -> Option<String> {
+    args.as_object_mut()?
+        .remove("session")
+        .and_then(|v| v.as_str().map(str::to_owned))
+}
+
+/// Is a call to this tool a write the gate will cover (`plan`, `apply`,
+/// `comment`, `claim`)? `apply` with only seen markers or read-only device
+/// ops is not.
+fn gated<S: disc::Store>(name: &str, args: &Value) -> bool
+where
+    S::Error: std::fmt::Debug,
+{
+    match name {
+        "plan" | "comment" | "claim" => true,
+        "apply" => match args.get("ops") {
+            Some(ops) => {
+                !(flynnos_tron::Tron::<S>::is_seen_batch(ops)
+                    || flynnos_tron::Tron::<S>::is_device_batch(ops))
+            }
+            None => true,
+        },
+        _ => false,
+    }
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// Keep sessions on this core (the daemon opens the store; tests use an
+    /// in-memory one).
+    pub fn with_sextant(mut self, s: Arc<Sextant>) -> Self {
+        self.sextant = Some(s);
+        self
+    }
+
+    /// How this core's stdio-style clients reached it.
+    pub fn with_door(mut self, door: Door) -> Self {
+        self.door = door;
+        self
+    }
+
+    /// The caller as the sextant sees it.
+    pub(crate) fn principal_of(&self, who: &Ident) -> Option<Principal> {
+        let agent = who.actor.as_ref()?.agent.clone();
+        Some(Principal {
+            human: self.cfg.human && flynnos_auth::client::is_human_name(&agent),
+            can_write: !self.cfg.read_only && who.missing_scope(true).is_none(),
+            agent,
+            door: who.door,
+            key_fp: None,
+        })
+    }
+
+    /// Resolve the call's session and decide who it runs as.
+    ///
+    /// - good handle (this agent's): the call is counted on the session and,
+    ///   for the handlers, the actor's session is the handle;
+    /// - another agent's handle: treated as no handle, one log line;
+    /// - an unknown handle: treated as no handle;
+    /// - a gated write by a principal that gets sessions, without a good
+    ///   handle: an `f` line, the counter and one log line.
+    pub(crate) fn open_call(
+        &self,
+        def: &ToolDef,
+        args: &Value,
+        who: &Ident,
+        handle: Option<String>,
+    ) -> CallCtx {
+        let plain = |who: &Ident| CallCtx {
+            who: who.clone(),
+            session: None,
+        };
+        let (Some(sx), Some(actor)) = (self.sextant.as_ref(), who.actor.as_ref()) else {
+            return plain(who);
+        };
+        let resolved = sx.resolve(&actor.agent, handle.as_deref());
+        if let Resolved::Ok(s) = resolved {
+            sx.touch(&s.id, def.write);
+            let mut me = who.clone();
+            me.actor = Some(Actor {
+                agent: actor.agent.clone(),
+                session: s.id.clone(),
+            });
+            return CallCtx {
+                who: me,
+                session: Some(s.id),
+            };
+        }
+        let why = match resolved {
+            Resolved::Unknown(_) => FailWhy::UnknownSession,
+            Resolved::Foreign(_) => FailWhy::ForeignSession,
+            _ => FailWhy::NoSession,
+        };
+        let instrumented =
+            gated::<S>(def.name, args) && self.principal_of(who).is_some_and(|p| p.mints_session());
+        if instrumented {
+            sx.note_fail(&actor.agent, def.name, why);
+        }
+        if instrumented || why == FailWhy::ForeignSession {
+            self.logs.log(
+                "sextant",
+                iotower::Level::Warn,
+                "write without a usable session",
+                &[
+                    ("agent", actor.agent.as_str()),
+                    ("tool", def.name),
+                    ("why", why.as_str()),
+                ],
+            );
+        }
+        plain(who)
+    }
+
+    /// After a successful `brief`, `find`, `get` or `history` for a call with
+    /// a good session: every item id in the result goes to the read log at
+    /// the version it has now. Writes add no rows.
+    pub(crate) fn log_reads(&self, name: &str, ctx: &CallCtx, r: &CallToolResult) {
+        let (Some(sx), Some(handle)) = (self.sextant.as_ref(), ctx.session.as_deref()) else {
+            return;
+        };
+        if !READ_TOOLS.contains(&name) || r.is_error == Some(true) {
+            return;
+        }
+        let Some(sc) = r.structured_content.as_ref() else {
+            return;
+        };
+        let mut found = Vec::new();
+        collect_ids(sc, &mut found);
+        let schema = self.store.schema();
+        let wanted: BTreeSet<u64> = found
+            .iter()
+            .filter_map(|s| parse_id(&**schema, s).ok())
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let (items, marker) = self.store.read(|v, _| {
+            let items: Vec<(u64, u32)> = wanted
+                .iter()
+                .filter_map(|id| v.items.get(id).map(|it| (*id, it.version)))
+                .collect();
+            (items, v.last_seq)
+        });
+        sx.record_shown(handle, &items, marker);
+    }
+
+    /// `get @sessions`: live and idle sessions and the counters. With no
+    /// sextant on this core the list is empty and `enabled` is false.
+    pub(crate) fn sessions_registry(&self) -> Value {
+        let Some(sx) = self.sextant.as_ref() else {
+            return json!({"enabled": false, "sessions": [], "counters": null});
+        };
+        let now = self.store.read(|_, now| now);
+        let mut rows = sx.registry();
+        rows.sort_by_key(|(s, _)| parse_handle(&s.id).unwrap_or(u64::MAX));
+        let sessions: Vec<Value> = rows
+            .iter()
+            .map(|(s, st)| {
+                json!({
+                    "id": s.id,
+                    "agent": s.agent,
+                    "door": s.door.as_str(),
+                    "status": st.as_str(),
+                    "idle_s": (now - s.last_call_ms).max(0) / 1000,
+                    "cursor": s.cursor.map(|m| format!("m:{m}")),
+                    "focus": s.focus,
+                    "briefs": s.briefs,
+                    "writes": s.writes,
+                })
+            })
+            .collect();
+        let c = sx.counters();
+        json!({
+            "enabled": true,
+            "sessions": sessions,
+            "counters": {
+                "minted": c.minted,
+                "writes_no_session": c.writes_no_session,
+                "gate_warned": c.gate_warned,
+                "gate_refused": c.gate_refused,
+                "acked": c.acked,
+            },
+            "degraded": sx.degraded(),
+        })
+    }
+}
+
+/// Every object's `id` string in `v` (depth first), skipping registries
+/// (`@...`), at most [`READ_LOG_CAP`].
+fn collect_ids(v: &Value, out: &mut Vec<String>) {
+    if out.len() >= READ_LOG_CAP {
+        return;
+    }
+    match v {
+        Value::Object(m) => {
+            if let Some(Value::String(s)) = m.get("id")
+                && !s.starts_with('@')
+            {
+                out.push(s.clone());
+            }
+            for x in m.values() {
+                collect_ids(x, out);
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                collect_ids(x, out);
+            }
+        }
+        _ => {}
+    }
+}

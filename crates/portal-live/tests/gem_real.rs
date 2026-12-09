@@ -12,6 +12,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn server() -> PathBuf {
+    // FLYNNOS_MCP_BIN names a prebuilt server (nightly mutants builds it once, as
+    // its scratch trees have no flynnos-mcp binary); otherwise it sits beside the
+    // test's target dir.
+    if let Some(p) = std::env::var_os("FLYNNOS_MCP_BIN") {
+        let bin = PathBuf::from(p);
+        assert!(bin.exists(), "FLYNNOS_MCP_BIN {} is missing", bin.display());
+        return bin;
+    }
     let exe = std::env::current_exe().expect("test exe");
     let bin = exe
         .parent()

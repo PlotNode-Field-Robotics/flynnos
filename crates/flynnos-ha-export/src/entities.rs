@@ -199,18 +199,17 @@ pub fn static_entities() -> Vec<EntitySpec> {
     v
 }
 
-/// The F-046 "Up" list: per device or plugin a state (`up`, `degraded`,
-/// `down`) and a last seen. Empty until the Up list exists and an
-/// [`Inputs`](crate::collect::Inputs) hands entries over.
+/// The Up list (F-046): per target a state (the health model's words, see
+/// [`UP_STATES`]) and a last seen. Ids are made safe first ([`clean_up`]):
+/// only the slug ever reaches a topic, a `unique_id` or a template.
 pub fn up_entities(entries: &[UpEntry]) -> Vec<EntitySpec> {
-    const UP_OPTIONS: &[&str] = &["up", "degraded", "down"];
     let mut v = Vec::new();
-    for e in entries {
+    for e in clean_up(entries).0 {
         let mut state =
             EntitySpec::new(S, St, &format!("up_{}", e.id), &format!("{} (up)", e.name))
                 .class("enum")
                 .icon("mdi:lan-connect");
-        state.options = Some(UP_OPTIONS);
+        state.options = Some(UP_STATES);
         let mut seen = EntitySpec::new(
             S,
             St,
@@ -360,8 +359,8 @@ pub fn status_json(s: &StatusSnapshot, now: i64) -> Value {
     m.insert("apt_upgrades".into(), opt(s.apt_upgrades));
     m.insert("reboot_required".into(), onoff(s.reboot_required));
     m.insert("last_update".into(), opt(s.last_update.map(iso_utc)));
-    for e in &s.up {
-        m.insert(format!("up_{}", e.id), json!(e.status.text()));
+    for e in &clean_up(&s.up).0 {
+        m.insert(format!("up_{}", e.id), json!(e.state.as_str()));
         m.insert(format!("up_{}_seen", e.id), opt(e.last_seen.map(iso_utc)));
     }
     Value::Object(m)
@@ -406,7 +405,7 @@ mod tests {
             up: vec![UpEntry {
                 id: "eg4_inverter".into(),
                 name: "EG4 inverter".into(),
-                status: UpStatus::Degraded,
+                state: State::Stale,
                 last_seen: Some(1_699_999_000),
             }],
         }
@@ -574,7 +573,7 @@ mod tests {
         assert_eq!(j["apt_upgrades"], 4);
         assert_eq!(j["reboot_required"], "OFF");
         assert_eq!(j["last_update"], "2023-11-03T08:26:40+00:00");
-        assert_eq!(j["up_eg4_inverter"], "degraded");
+        assert_eq!(j["up_eg4_inverter"], "stale");
         assert_eq!(j["up_eg4_inverter_seen"], "2023-11-14T21:56:40+00:00");
         // a stale backup turns the problem on
         let mut old = snapshot();
@@ -626,11 +625,96 @@ mod tests {
         assert_eq!(v.len(), 2);
         let p = discovery_payload(&cfg(), &v[0], "x");
         assert_eq!(p["device_class"], "enum");
-        assert_eq!(p["options"], json!(["up", "degraded", "down"]));
+        assert_eq!(
+            p["options"],
+            json!([
+                "down",
+                "key_failed",
+                "stale",
+                "updating",
+                "unknown",
+                "up",
+                "off"
+            ])
+        );
         assert_eq!(
             discovery_payload(&cfg(), &v[1], "x")["device_class"],
             "timestamp"
         );
         assert!(up_entities(&[]).is_empty());
+    }
+
+    #[test]
+    fn hostile_ids_never_reach_a_topic_unique_id_or_template() {
+        let hostile = ["a}}{{x", "a/b", "+", "a\"b", "#", "x\n/../y"];
+        let entries: Vec<UpEntry> = hostile
+            .iter()
+            .map(|id| UpEntry {
+                id: (*id).into(),
+                name: "Name".into(),
+                state: State::Up,
+                last_seen: Some(1),
+            })
+            .collect();
+        let c = cfg();
+        let specs = up_entities(&entries);
+        // "+" and "#" have no letters or digits and `a"b` repeats a_b: three
+        // targets stay, two entities each
+        assert_eq!(specs.len(), 3 * 2);
+        for e in &specs {
+            let p = discovery_payload(&c, e, "x");
+            let topic = discovery_topic(&c, e);
+            // the entity part is one clean path segment
+            let object = topic.rsplit('/').nth(1).unwrap();
+            assert!(
+                object
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "{topic}"
+            );
+            assert_eq!(topic.matches('/').count(), 4, "{topic}");
+            let uid = p["unique_id"].as_str().unwrap();
+            assert!(
+                uid.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            );
+            let t = p["value_template"].as_str().unwrap();
+            let key = t
+                .strip_prefix("{{ value_json.")
+                .and_then(|r| r.strip_suffix(" }}"))
+                .unwrap();
+            assert!(
+                key.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "{t}"
+            );
+        }
+        let snap = StatusSnapshot {
+            up: entries,
+            ..snapshot()
+        };
+        let j = status_json(&snap, 0);
+        for k in j.as_object().unwrap().keys() {
+            assert!(
+                k.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "{k}"
+            );
+        }
+        assert_eq!(j["up_a_x"], "up");
+        assert_eq!(j["up_a_b"], "up");
+        // `a"b` slugs to a_b as well: the first one wins, not both
+        assert_eq!(specs.iter().filter(|e| e.object == "up_a_b").count(), 1);
+    }
+
+    #[test]
+    fn an_off_target_publishes_off() {
+        let mut snap = snapshot();
+        snap.up[0].state = State::Off;
+        snap.up[0].last_seen = None;
+        let j = status_json(&snap, 0);
+        assert_eq!(j["up_eg4_inverter"], "off");
+        assert_eq!(j["up_eg4_inverter_seen"], Value::Null);
+        assert!(UP_STATES.contains(&"off"));
     }
 }

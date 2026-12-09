@@ -18,9 +18,8 @@ pub trait Inputs: Send {
     fn sea_backup_file_epoch(&self) -> Option<i64>;
     /// How long flynnosd has been running.
     fn uptime_s(&self) -> u64;
-    /// The F-046 Up list: one entry per device or plugin. The extension
-    /// point: nothing supplies it until the health model lands (PRs 267 to
-    /// 271 of this repository), so the default is empty.
+    /// The F-046 Up list: one entry per target (`flynnosd` fills it from the
+    /// health board). Empty by default, as in tests that do not care.
     fn up_list(&self) -> Vec<UpEntry> {
         Vec::new()
     }
@@ -125,7 +124,7 @@ impl Collector {
         }
     }
 
-    /// The Up list this build can see (the extension point, see [`Inputs`]).
+    /// The Up list, as [`Inputs::up_list`] gives it.
     pub fn up_list(&self) -> Vec<UpEntry> {
         self.inputs.up_list()
     }
@@ -342,7 +341,7 @@ mod tests {
         assert_eq!(st.sea_backup.last_success, Some(1_700_000_500));
         assert_eq!(st.vaultwarden_backup.result, BackupResult::Failed);
         assert_eq!(st.vaultwarden_backup.last_success, None);
-        assert!(st.up.is_empty(), "no Up list until F-046 lands");
+        assert!(st.up.is_empty(), "this fake supplies no Up list");
         let _ = std::fs::remove_dir_all(&d);
     }
 

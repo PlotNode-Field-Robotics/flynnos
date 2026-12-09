@@ -15,8 +15,9 @@ default** and has two separate switches (see [Write gating](#write-gating)).
    knows as its MQTT service) and add the MQTT integration.
 2. Settings, Add-ons, Add-on store, three-dot menu, Repositories: add
    `https://github.com/PlotNode-Field-Robotics/flynnos`.
-3. Install **EG4 Reader**. The first install builds the program on your Home
-   Assistant machine from source, which takes a few minutes.
+3. Install **EG4 Reader**. Home Assistant pulls a prebuilt image from
+   `ghcr.io/plotnode-field-robotics` (built on GitHub, see [`../README.md`](../README.md)),
+   so nothing is compiled on your machine.
 4. Plug in the cables, fill in the options (below), start the add-on.
 
 Supported hardware architectures: aarch64 (Raspberry Pi, Home Assistant Yellow)
@@ -170,9 +171,10 @@ broker is read from `mqtt.host` and friends or from `EG4_MQTT_HOST`,
 
 ## Releasing
 
-The Dockerfile builds `EG4_REF` (default `main`) of the source repository. When
-you tag a release, set `EG4_REF` in the Dockerfile to that tag and bump
-`version` in `config.yaml` so Home Assistant offers the update.
+Bump `version` in `config.yaml` and merge to main. The `addon-images` workflow
+builds this app from that commit and pushes
+`ghcr.io/plotnode-field-robotics/{aarch64,amd64}-addon-eg4-reader:<version>`;
+Home Assistant then offers the update. Details in [`../README.md`](../README.md).
 
 ## Credits and license
 

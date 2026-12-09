@@ -1,0 +1,35 @@
+[package]
+name = "eero-reader"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Read-only eero mesh reader: polls eero's unofficial cloud API and publishes every eero node, the network and the clients to Home Assistant over MQTT discovery, plus a retained network-topology JSON topic. Runs as a systemd service on ARCADE; `eero-reader login` stores the session token."
+license.workspace = true
+
+[[bin]]
+name = "eero-reader"
+path = "src/main.rs"
+
+[features]
+# TEST ONLY, off by default and never built by the add-on or ARCADE. Lets the
+# reader talk plain http:// to the fake eero API of the Home Assistant testbench
+# (tools/ha-testbench), and only when EERO_TESTBENCH_ALLOW_HTTP=1 is also set.
+testbench = []
+
+[dependencies]
+# MQTT client. Plain TCP only (the broker is on the LAN): no TLS stack, no ring.
+rumqttc = { version = "0.25", default-features = false }
+# Config (TOML), the eero JSON replies and the MQTT JSON payloads.
+serde_json = "1"
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# HTTPS to eero's cloud. ureq is a small blocking client (no async runtime);
+# with rustls (ring provider, TLS 1.2 and 1.3) and the Mozilla root
+# certificates compiled in (webpki-roots). Reason for webpki-roots rather than
+# rustls-native-certs: the same binary then works in the minimal add-on image and
+# on ARCADE with no ca-certificates package, and eero's API sits behind a public
+# CA, so the baked-in roots are enough. No openssl.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# ureq's own `rustls` feature picks aws-lc (C, needs cmake); we pick `ring`
+# instead and hand it to ureq in src/http.rs.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

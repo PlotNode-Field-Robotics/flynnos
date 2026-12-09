@@ -13,6 +13,8 @@
 
 pub mod activity;
 pub mod blobs;
+pub mod brief;
+pub mod brief_cfg;
 pub mod budget;
 pub mod cli;
 pub mod core;
@@ -27,6 +29,7 @@ pub mod remote;
 pub mod result;
 pub mod seen;
 pub mod server;
+pub mod sessions;
 pub mod tools;
 pub mod validate;
 pub mod view;

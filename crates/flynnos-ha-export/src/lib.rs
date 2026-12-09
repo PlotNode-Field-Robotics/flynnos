@@ -11,7 +11,7 @@
 //! | open tickets, waiting on Flynn, active, unanswered questions | the ledger, counts only |
 //! | per backup (`sea-backup`, `vaultwarden-backup`): last success, result, stale (over 26 h) | `systemctl show` and the newest Sea backup file |
 //! | apt upgrades available, reboot required, FlynnOS last updated | RECOGNIZER's dry run, `/var/run/reboot-required`, the update script's stamp |
-//! | the F-046 Up list: per device or plugin, up/degraded/down and last seen | not wired yet: [`collect::Inputs::up_list`] |
+//! | the Up list (F-046): per target, its health state (`down`, `key_failed`, `stale`, `updating`, `unknown`, `up`, `off`) and last seen | the health board, through [`collect::Inputs::up_list`]; ids are made safe by [`model::clean_up`] |
 //!
 //! Modules: [`config`] (`[ha_export]`, the password file), [`model`] (what is
 //! known and how raw readings map to states), [`entities`] (the table behind

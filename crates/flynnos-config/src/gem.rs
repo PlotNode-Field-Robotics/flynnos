@@ -118,7 +118,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "service",
-        "table: flynnosd.toml's keys (data_dir, log, health, store, remote, ssh, ha_export) except time_zone and device",
+        "table: flynnosd.toml's keys (data_dir, log, health, store, remote, ssh, sextant, ha_export) except time_zone and device",
     ),
     (
         "device",

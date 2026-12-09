@@ -31,7 +31,7 @@
 //! hello has no way to ask for more, and owner proof is never over MCP.
 
 use crate::cli::ok_name;
-use crate::core::{Config, Core};
+use crate::core::{Config, Core, Door};
 use crate::server::FlynnServer;
 use flynnos_items::model::Actor;
 use flynnos_platform::HomeZone;
@@ -137,6 +137,56 @@ pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
     }
 }
 
+/// The refusal a client prints when this user cannot reach the ledger's data
+/// dir (or the run directory in it): names the data dir and says what to do,
+/// because an MCP client only shows "Connection closed" and hides stderr.
+fn no_access(ledger: &Path, why: &str) -> String {
+    let data_dir = ledger.parent().unwrap_or(Path::new("."));
+    format!(
+        "this user (uid {}) cannot use the data dir {}: {why}. Run flynnos-mcp as the service user \
+         that owns the data dir, or connect with the dedicated key (the remote/HTTP endpoint) \
+         instead of opening the ledger files directly",
+        euid(),
+        data_dir.display()
+    )
+}
+
+/// Check, before any hub is started, that this user can reach the ledger's
+/// data dir and its run directory, so a permission problem is a clear refusal
+/// naming the data dir and not an unexplained exit (R7: the 12-06 Stage 0
+/// bridge "Connection closed").
+pub fn preflight(ledger: &Path) -> Result<(), String> {
+    let run = run_dir(ledger);
+    match std::fs::symlink_metadata(&run) {
+        Ok(m) if m.uid() != euid() => Err(no_access(
+            ledger,
+            &format!("{} belongs to another user", run.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // the run directory is made on first start: the data dir must be writable
+            let dir = ledger.parent().unwrap_or(Path::new("."));
+            let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())
+                .map_err(|e| e.to_string())?;
+            // SAFETY: `c` is a valid NUL-terminated path for the call.
+            let ok = unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } == 0;
+            if ok {
+                Ok(())
+            } else {
+                Err(no_access(
+                    ledger,
+                    &format!(
+                        "cannot create {} ({})",
+                        run.display(),
+                        io::Error::last_os_error()
+                    ),
+                ))
+            }
+        }
+        Err(e) => Err(no_access(ledger, &format!("{}: {e}", run.display()))),
+    }
+}
+
 /// Create the run directory (mode 0700) or check an existing one: a real
 /// directory (not a link), owned by this user, with no group or other access.
 /// An existing directory with looser bits is tightened, since only its owner
@@ -233,6 +283,19 @@ pub struct Hello {
     pub session: String,
     pub read_only: bool,
     pub time_zone: HomeZone,
+    /// How the client was reached: `ssh` when its environment has
+    /// `SSH_CONNECTION`, else `local`. A hello without it means `local`, and
+    /// so does any value but `ssh` (a socket client cannot claim `remote` or
+    /// `http`).
+    pub door: Door,
+}
+
+/// The door of this process: `ssh` when `SSH_CONNECTION` is set and not empty.
+pub fn door_from_env() -> Door {
+    match std::env::var_os("SSH_CONNECTION") {
+        Some(v) if !v.is_empty() => Door::Ssh,
+        _ => Door::Local,
+    }
 }
 
 impl Hello {
@@ -244,6 +307,7 @@ impl Hello {
             "session": self.session,
             "read_only": self.read_only,
             "time_zone": self.time_zone.name(),
+            "door": self.door.as_str(),
         })
         .to_string();
         s.push('\n');
@@ -292,12 +356,17 @@ impl Hello {
             None => HomeZone::default(),
             Some(z) => HomeZone::parse(z).map_err(|e| format!("time_zone: {e}"))?,
         };
+        let door = match v.get("door").and_then(Value::as_str) {
+            Some("ssh") => Door::Ssh,
+            _ => Door::Local,
+        };
         Ok(Hello {
             agent,
             human,
             session,
             read_only,
             time_zone,
+            door,
         })
     }
 
@@ -439,7 +508,10 @@ where
             ch = core.changed() => if ch.is_err() { return Ok(()) },
         }
     };
-    let mine = Arc::new(base.for_client(hello.config(opts.read_only)));
+    let mine = Arc::new(
+        base.for_client(hello.config(opts.read_only))
+            .with_door(hello.door),
+    );
     send_line(
         &mut stream,
         json!({"ok": true, "pid": std::process::id(), "read_only": mine.cfg.read_only}),
@@ -951,8 +1023,16 @@ mod tests {
             session: "s1".into(),
             read_only: true,
             time_zone: HomeZone::parse("Europe/Berlin").unwrap(),
+            door: Door::Ssh,
         };
         assert_eq!(Hello::parse(h.to_line().trim_end()).unwrap(), h);
+        // without a door the client is local; a socket cannot claim remote
+        let l = r#"{"flynnos_hub":1,"agent":"a","session":"s"}"#;
+        assert_eq!(Hello::parse(l).unwrap().door, Door::Local);
+        let l = r#"{"flynnos_hub":1,"agent":"a","session":"s","door":"remote"}"#;
+        assert_eq!(Hello::parse(l).unwrap().door, Door::Local);
+        let l = r#"{"flynnos_hub":1,"agent":"a","session":"s","door":"ssh"}"#;
+        assert_eq!(Hello::parse(l).unwrap().door, Door::Ssh);
         // a field asking for more is never read
         let l = r#"{"flynnos_hub":1,"agent":"a","session":"s","role":"owner","channel":"cli"}"#;
         let p = Hello::parse(l).unwrap();

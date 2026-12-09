@@ -7,8 +7,9 @@
 use crate::daemon::Runtime;
 use crate::health::Status;
 use crate::logging;
+use flynnos_devices::health::{Board, TargetStatus};
 use flynnos_ha_export::collect::Inputs;
-use flynnos_ha_export::model::SeaCounts;
+use flynnos_ha_export::model::{SeaCounts, UpEntry};
 use flynnos_ha_export::mqtt::{Host, Level};
 use flynnos_items::model::View;
 use flynnos_platform::Shutdown;
@@ -59,6 +60,7 @@ struct DaemonInputs {
     rt_tron: flynnos_items::ItemReader<disc_store_file::FileStore>,
     status: Arc<Status>,
     system: Arc<recognizer::SystemStatus>,
+    up: Board,
 }
 
 impl Inputs for DaemonInputs {
@@ -80,8 +82,24 @@ impl Inputs for DaemonInputs {
         self.status.uptime_s()
     }
 
-    // up_list: the F-046 Up list is not merged yet (PRs 267 to 271). When it
-    // is, return one `UpEntry` per device or plugin here.
+    fn up_list(&self) -> Vec<UpEntry> {
+        up_entries(&self.up.snapshot())
+    }
+}
+
+/// The Up board as the publisher's list: one entry per target, in the
+/// board's own words (`State::as_str`). A switched-off target stays on the
+/// list as `off`. Ids are made safe later, in the publisher.
+fn up_entries(board: &[TargetStatus]) -> Vec<UpEntry> {
+    board
+        .iter()
+        .map(|t| UpEntry {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            state: t.state,
+            last_seen: t.last_seen_ms.map(|ms| ms.div_euclid(1000)),
+        })
+        .collect()
 }
 
 struct DaemonHost {
@@ -116,6 +134,7 @@ pub fn start(
         rt_tron: rt.tron.reader(),
         status: Arc::clone(&rt.status),
         system,
+        up: rt.up.clone(),
     };
     let version = env!("CARGO_PKG_VERSION");
     let collector = flynnos_ha_export::Collector::new(Box::new(inputs), version);
@@ -134,6 +153,7 @@ pub fn start(
 mod tests {
     use super::*;
     use disc_store_file::MemStore;
+    use flynnos_devices::health::State;
     use flynnos_items::ManualClock;
     use flynnos_items::store::CounterRng;
     use flynnos_tron::{Done, Principal, Tron, TronConfig};
@@ -198,5 +218,42 @@ mod tests {
             },
             "the finished task is not open; the owner-waiting task and the asked question wait on Flynn"
         );
+    }
+
+    fn target(id: &str, state: State, seen: Option<i64>) -> TargetStatus {
+        TargetStatus {
+            id: id.into(),
+            name: format!("{id} name"),
+            state,
+            why: None,
+            failed: None,
+            latency_ms: None,
+            version: None,
+            important: false,
+            device: None,
+            asset: None,
+            last_check_ms: None,
+            last_seen_ms: seen,
+            last_change_ms: None,
+            fails: 0,
+        }
+    }
+
+    #[test]
+    fn the_up_board_becomes_the_up_list_with_off_kept() {
+        let board = Board::new();
+        board.publish(vec![
+            target("nuc", State::Up, Some(5_999)),
+            target("nas", State::Off, None),
+            target("eg4", State::KeyFailed, Some(-1)),
+        ]);
+        let list = up_entries(&board.snapshot());
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].state.as_str(), "up");
+        assert_eq!(list[0].last_seen, Some(5));
+        assert_eq!(list[1].state.as_str(), "off");
+        assert_eq!(list[1].last_seen, None);
+        assert_eq!(list[2].state.as_str(), "key_failed");
+        assert!(up_entries(&[]).is_empty());
     }
 }

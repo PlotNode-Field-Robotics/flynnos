@@ -1,6 +1,7 @@
 use disc_store_file::MemStore;
 use flynnos_items::TestSchema;
 use flynnos_items::model::Actor;
+use flynnos_items::store::Clock as _;
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::{Config, Core, Ident};
 use flynnos_platform::HomeZone;
@@ -49,6 +50,7 @@ fn who(n: &str) -> Ident {
             agent: n.into(),
             session: format!("{n}-s"),
         }),
+        door: flynnos_sextant::Door::Local,
         scopes: None,
     }
 }
@@ -101,10 +103,12 @@ impl T {
             .as_str()
             .unwrap_or("")
             .to_owned();
-        // the text mirror is the structured content, complete
+        // the text mirror is the structured content, complete (brief writes
+        // its keys in a fixed order, so it is compared as parsed JSON)
         let sc = r.structured_content.clone().unwrap_or(Value::Null);
         assert!(
-            text.contains(&sc.to_string()),
+            text.contains(&sc.to_string())
+                || serde_json::from_str::<Value>(&text).is_ok_and(|t| t == sc),
             "text mirror must carry the full structuredContent"
         );
         (sc, r.is_error.unwrap_or(false), text)
@@ -1483,7 +1487,7 @@ fn history_get_and_comments_carry_local_times() {
         json!({"id": "T-1", "body": "note", "idempotency_key": "key-zone-0002"}),
         &a,
     );
-    let g = t.ok("get", json!({"ids": ["T-1"], "view": "full"}), &a);
+    let g = t.ok("get", json!({"ids": ["FT-1"], "view": "full"}), &a);
     let it = &g["items"][0];
     assert_eq!(it["created"]["t"], SUMMER);
     assert_eq!(it["created"]["t_local"], "2026-07-15T05:00:00.000-07:00");
@@ -1642,8 +1646,125 @@ fn seen_markers_through_get_find_and_mark_seen() {
         json!({"ids": ["FT-1"], "seen": true}),
         &Ident {
             actor: None,
+            door: flynnos_sextant::Door::Local,
             scopes: None,
         },
     );
     assert!(sc.get("seen_note").is_some(), "{sc}");
+}
+
+// 2026-12-01T00:00:00-07:00 (Phoenix midnight) in ms since 1970 UTC.
+const DEC1_PHX: i64 = 1_796_108_400_000;
+
+fn make_at(t: &T, at: i64, title: &str, key: &str) {
+    t.clock.advance(at - t.clock.now_ms());
+    t.apply_ops(
+        json!([{"op":"create","kind":"task","fields":{"title":title}}]),
+        key,
+        &who("a"),
+    );
+}
+
+fn find_titles(t: &T, filter: Value) -> Vec<String> {
+    let (r, err, text) = t.call(
+        "find",
+        json!({"filter": filter, "fields": ["title"], "order": "id"}),
+        &who("a"),
+    );
+    assert!(!err, "{text}");
+    r["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["title"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn find_filters_by_updated_with_ms_or_a_home_zone_date() {
+    let t = t();
+    // before the 1st in Phoenix (23:59:59 on the 30th), at midnight, and late on the 1st
+    make_at(&t, DEC1_PHX - 1_000, "old", "key-upd-0001");
+    make_at(&t, DEC1_PHX, "edge", "key-upd-0002");
+    make_at(&t, DEC1_PHX + 20 * 3_600_000, "late", "key-upd-0003");
+    let f = |v: Value| find_titles(&t, json!({"updated": v}));
+    // a date is read in the home zone (UTC midnight would put "old" on the 1st)
+    assert_eq!(f(json!({"gte": "2026-12-01"})), ["edge", "late"]);
+    assert_eq!(f(json!({"gt": "2026-12-01"})), Vec::<String>::new());
+    assert_eq!(f(json!({"lt": "2026-12-01"})), ["old"]);
+    assert_eq!(f(json!({"lte": "2026-12-01"})), ["old", "edge", "late"]);
+    assert_eq!(f(json!({"gte": DEC1_PHX})), ["edge", "late"]);
+    assert_eq!(f(json!({"gt": DEC1_PHX})), ["late"]);
+    assert_eq!(
+        f(json!({"gte": "2026-12-01T09:00", "lt": "2026-12-02"})),
+        ["late"]
+    );
+    assert_eq!(
+        f(json!({"gte": "2026-12-01", "lt": "2026-12-01T01:00:00"})),
+        ["edge"]
+    );
+}
+
+#[test]
+fn find_updated_refuses_a_bad_bound_and_says_what_it_takes() {
+    let t = t();
+    let (r, err, _) = t.call(
+        "find",
+        json!({"filter": {"updated": {"gte": "last week"}}}),
+        &who("a"),
+    );
+    assert!(err);
+    assert_eq!(
+        r["error"]["argument_errors"][0]["argument"],
+        "/filter/updated"
+    );
+    assert!(
+        r["error"]["argument_errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("2026-12-01")
+    );
+    let (_, err, _) = t.call(
+        "find",
+        json!({"filter": {"updated": {"contains": 1}}}),
+        &who("a"),
+    );
+    assert!(err);
+}
+
+#[test]
+fn get_warns_on_unknown_fields_and_names_the_near_match() {
+    let t = t();
+    make_at(&t, DEC1_PHX, "x", "key-fld-0001");
+    let a = who("a");
+    let r = t.ok(
+        "get",
+        json!({"ids": ["FT-1"], "fields": ["title", "name", "titel", "zzzzzz"]}),
+        &a,
+    );
+    let w: Vec<&str> = r["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(w.len(), 3, "{w:?}");
+    assert!(
+        w.iter()
+            .any(|m| m.contains("name") && m.contains("did you mean title")),
+        "{w:?}"
+    );
+    assert!(
+        w.iter()
+            .any(|m| m.contains("titel") && m.contains("did you mean title")),
+        "{w:?}"
+    );
+    assert!(
+        w.iter()
+            .any(|m| m.contains("zzzzzz") && !m.contains("did you mean")),
+        "{w:?}"
+    );
+    // known names give no warnings
+    let r = t.ok("get", json!({"ids": ["FT-1"], "fields": ["title"]}), &a);
+    assert!(r.get("warnings").is_none());
 }

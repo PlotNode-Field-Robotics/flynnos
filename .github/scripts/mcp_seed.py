@@ -78,6 +78,9 @@ def create(handle, kind, subject, parent=None, **fields):
     return op
 
 
+# TK-003: a maintenance ticket is about an asset. Assets number on their own
+# prefix, so this is AS-1 and the FT numbers below are unchanged.
+batch([{"op": "create", "kind": "asset", "fields": {"name": "Shed generator"}}])
 batch([
     create("$epic", "epic", "Shed power upgrade", status="active", priority="high",
            body="Move the utilities shed to battery plus solar with monitoring."),
@@ -92,8 +95,8 @@ batch([
     create("$p1", "purchase", "Buy 4 fuse blocks", parent="$epic", status="wanted", tags=["wiring", "shed"]),
     create("$p2", "purchase", "Buy a spare 12V sensor", status="wanted", tags=["monitoring"]),
     create("$e1", "errand", "Pick up conduit at the hardware store", status="todo"),
-    create("$m1", "maintenance", "Replace air filter on the generator", status="todo",
-           tags=["generator"]),
+    {**create("$m1", "maintenance", "Replace air filter on the generator", status="todo",
+              tags=["generator"]), "links": [{"type": "about", "to": "AS-1"}]},
     create("$bd", "build", "Home Assistant energy panel", status="todo", tags=["monitoring"]),
     create("$d1", "decision", "Lithium or lead-acid for the shed bank?", status="proposed", tags=["solar"]),
     create("$i1", "idea", "Audible alarm when the bank drops under 20%"),

@@ -162,7 +162,8 @@ pub fn start(
         .name("ha-export".into())
         .spawn(move || {
             let disconnect = client.clone();
-            let mut ex = Exporter::new(cfg, MqttSink(client), collector, version);
+            let mut ex =
+                Exporter::new(cfg, MqttSink(client), collector, version).with_host(host.clone());
             let (mut next_status, mut next_services) = (Instant::now(), Instant::now());
             loop {
                 if connected.load(Ordering::SeqCst) {

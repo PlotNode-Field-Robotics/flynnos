@@ -749,6 +749,7 @@ mod tests {
                 agent: a.into(),
                 session: s.into(),
             }),
+            door: flynnos_sextant::Door::Local,
             scopes: None,
         };
         let none = CallMeta::default();
@@ -760,6 +761,7 @@ mod tests {
             session_key(
                 &Ident {
                     actor: None,
+                    door: flynnos_sextant::Door::Local,
                     scopes: None
                 },
                 &none

@@ -1,0 +1,30 @@
+name: eero Reader
+version: "0.1.2"
+slug: eero_reader
+description: Read-only eero mesh (nodes, clients, WAN, speed test) published to Home Assistant through MQTT, plus a network-topology JSON topic.
+url: https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/addons/eero-reader
+image: ghcr.io/plotnode-field-robotics/{arch}-addon-eero-reader
+arch:
+  - aarch64
+  - amd64
+startup: services
+boot: auto
+init: false
+# The add-on gets the broker's host and login from the Supervisor.
+services:
+  - mqtt:need
+options:
+  poll_interval_s: 60
+  track_clients: all
+  client_names: []
+  log_level: info
+schema:
+  poll_interval_s: int(30,3600)
+  track_clients: list(all|named)
+  client_names:
+    - str
+  log_level: list(debug|info|warning|error)
+  # One-time login (see the README): fill login_identity, start, then fill
+  # login_code. Both are cleared by the add-on when used.
+  login_identity: str?
+  login_code: password?

@@ -1,0 +1,27 @@
+[package]
+name = "ha-testbench"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Home Assistant testbench (F-053.2): fake EG4 Modbus RTU slave on a pty, fake eero cloud API, and the checker that drives a real Home Assistant Core plus Mosquitto in CI. Test tooling only; nothing here ships."
+license.workspace = true
+
+[dependencies]
+# Pseudo-terminal for the fake EG4 slave (posix_openpt and termios). Already in
+# the workspace (eg4-reader, recognizer).
+libc = "0.2"
+# The checker reads Home Assistant's REST API and builds the JSON the fakes serve.
+serde_json = "1"
+# Plain http client for Home Assistant's REST API on localhost. No TLS stack:
+# default features off (ureq's defaults pull rustls).
+ureq = { version = "3", default-features = false }
+# The checker reads the retained topology topic from Mosquitto. Plain TCP, no
+# TLS (same setting as eg4-reader and eero-reader).
+rumqttc = { version = "0.25", default-features = false }
+
+[dev-dependencies]
+# Unit tests cross-check the fake's CRC and register map against the real
+# reader's. The fake itself does not use the reader's code, so a bug there
+# cannot hide a bug here.
+eg4-reader = { path = "../../crates/eg4-reader" }

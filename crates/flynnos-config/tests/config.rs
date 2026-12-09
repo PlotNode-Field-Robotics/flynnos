@@ -185,6 +185,36 @@ fn ha_export_lives_under_service_and_names_its_password_file() {
     assert!(e.contains("ha_export.port"), "{e}");
 }
 
+#[test]
+fn the_sextant_section_is_checked_by_the_real_type() {
+    let ok = "schema = 1\n[service.sextant]\ngate = \"warn\"\nstale_after_min = 120\ncard_key = \"sextant-card-key\"";
+    Config::parse(ok).unwrap().check().unwrap();
+    // the secret's name is fine; a key written in its place is not
+    let e = err("schema = 1\n[service.sextant]\ncard_key = \"not a name!\"");
+    assert!(e.contains("sextant.card_key"), "{e}");
+    let e = err("schema = 1\n[service.sextant]\ngate = \"strict\"");
+    assert!(e.contains("sextant.gate"), "{e}");
+    let e = err("schema = 1\n[service.sextant]\nretention_days = 0");
+    assert!(e.contains("sextant.retention_days"), "{e}");
+    let e = err("schema = 1\n[service.sextant]\nwat = 1");
+    assert!(e.contains("sextant.wat"), "{e}");
+    // changing the gate is a restart, not a yes
+    let (_t, e) = setup("arcade", BASE);
+    apply::apply(&e, &opts(1)).unwrap();
+    std::fs::write(
+        &e.master,
+        BASE.replace(
+            "[[device]]",
+            "[service.sextant]\ngate = \"enforce\"\n\n[[device]]",
+        ),
+    )
+    .unwrap();
+    let plan = apply::preview(&e).unwrap();
+    let line = plan.lines.iter().find(|l| l.key == "sextant.gate").unwrap();
+    assert_eq!(line.impact, Impact::Restart);
+    assert!(!plan.needs_yes());
+}
+
 // ---- merge ----
 
 #[test]

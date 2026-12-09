@@ -33,6 +33,9 @@ flynnos-preview = { path = "../flynnos-preview", default-features = false }
 flynnos-devices = { path = "../flynnos-devices" }
 # Remote MCP authorization: the [remote] client allowlist, `flynnosd grants`.
 flynnos-auth = { path = "../flynnos-auth" }
+# Orientation: the operational store, the signed anchor card (Ed25519 through
+# ring, already in the tree) and `flynnosd sextant keygen`.
+flynnos-sextant = { path = "../flynnos-sextant" }
 # The Home Assistant status publisher ([ha_export], off by default): MQTT with
 # discovery, read-only. Its own crate so rumqttc stays out of the kernel path.
 flynnos-ha-export = { path = "../flynnos-ha-export" }

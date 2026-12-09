@@ -5,7 +5,10 @@
 use crate::collect::Collector;
 use crate::config::HaExport;
 use crate::entities::*;
-use std::collections::BTreeSet;
+use crate::model::clean_up;
+use crate::mqtt::{Host, Level};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Where messages go. `false` means "could not queue it".
 pub trait Sink: Send {
@@ -17,8 +20,14 @@ pub struct Exporter<S: Sink> {
     sink: S,
     collector: Collector,
     version: &'static str,
-    /// Up-list entities whose discovery config has been published.
-    announced_up: BTreeSet<String>,
+    host: Option<Arc<dyn Host>>,
+    /// Up-list entities whose discovery config has been published:
+    /// object id to its discovery topic (kept so it can be removed again).
+    announced_up: BTreeMap<String, String>,
+    /// A publish failed and nothing has gone through since (logged once).
+    failing: bool,
+    /// Up-list problems already logged (each is logged once).
+    logged_up: BTreeSet<String>,
 }
 
 pub const ONLINE: &str = "online";
@@ -31,15 +40,44 @@ impl<S: Sink> Exporter<S> {
             sink,
             collector,
             version,
-            announced_up: BTreeSet::new(),
+            host: None,
+            announced_up: BTreeMap::new(),
+            failing: false,
+            logged_up: BTreeSet::new(),
+        }
+    }
+
+    /// Where log lines go (none by default, as in tests).
+    pub fn with_host(mut self, host: Arc<dyn Host>) -> Self {
+        self.host = Some(host);
+        self
+    }
+
+    fn log(&self, level: Level, msg: &str) {
+        if let Some(h) = &self.host {
+            h.log(level, msg);
+        }
+    }
+
+    /// Publish one message. The first failure after a good run is logged (the
+    /// queue was full or the connection is gone); the next success re-arms it.
+    fn put(&mut self, topic: &str, payload: &str, retain: bool) {
+        if self.sink.publish(topic, payload, retain) {
+            self.failing = false;
+        } else if !self.failing {
+            self.failing = true;
+            self.log(
+                Level::Warn,
+                "home assistant export: a message was not sent (the queue is full or the connection is gone); later ones may be lost too",
+            );
         }
     }
 
     fn announce(&mut self, specs: &[EntitySpec]) {
         for e in specs {
             let payload = discovery_payload(&self.cfg, e, self.version).to_string();
-            self.sink
-                .publish(&discovery_topic(&self.cfg, e), &payload, true);
+            let topic = discovery_topic(&self.cfg, e);
+            self.put(&topic, &payload, true);
         }
     }
 
@@ -49,56 +87,88 @@ impl<S: Sink> Exporter<S> {
         self.announced_up.clear();
         let specs = static_entities();
         self.announce(&specs);
-        self.sync_up_entities();
-        self.sink.publish(&availability(&self.cfg), ONLINE, true);
+        let up = self.collector.up_list();
+        self.sync_up_entities(&up);
+        let topic = availability(&self.cfg);
+        self.put(&topic, ONLINE, true);
         self.tick_services();
         self.tick_status(now);
     }
 
-    /// Announce Up-list entities that appeared since last time.
-    fn sync_up_entities(&mut self) {
-        let up = self.collector.up_list();
-        let fresh: Vec<EntitySpec> = up_entities(&up)
+    /// Make the announced Up entities match the list: announce new ones, and
+    /// remove the ones that left (an empty retained payload on the discovery
+    /// topic makes HA delete the entity). Targets that cannot be named safely
+    /// are skipped and logged once.
+    fn sync_up_entities(&mut self, up: &[crate::model::UpEntry]) {
+        for p in clean_up(up).1 {
+            let line = p.describe();
+            if self.logged_up.insert(line.clone()) {
+                self.log(
+                    Level::Warn,
+                    &format!("home assistant export: {line}; skipped"),
+                );
+            }
+        }
+        let specs = up_entities(up);
+        let now: BTreeSet<&str> = specs.iter().map(|e| e.object.as_str()).collect();
+        let gone: Vec<(String, String)> = self
+            .announced_up
+            .iter()
+            .filter(|(o, _)| !now.contains(o.as_str()))
+            .map(|(o, t)| (o.clone(), t.clone()))
+            .collect();
+        for (object, topic) in gone {
+            self.put(&topic, "", true);
+            self.announced_up.remove(&object);
+        }
+        let fresh: Vec<EntitySpec> = specs
             .into_iter()
-            .filter(|e| !self.announced_up.contains(&e.object))
+            .filter(|e| !self.announced_up.contains_key(&e.object))
             .collect();
         self.announce(&fresh);
-        self.announced_up
-            .extend(fresh.into_iter().map(|e| e.object));
+        for e in fresh {
+            let topic = discovery_topic(&self.cfg, &e);
+            self.announced_up.insert(e.object, topic);
+        }
     }
 
     /// The 30 s tick.
     pub fn tick_services(&mut self) {
         let snap = self.collector.services();
-        self.sink.publish(
-            &state_topic(&self.cfg, Group::Services),
-            &services_json(&snap).to_string(),
-            true,
-        );
+        let topic = state_topic(&self.cfg, Group::Services);
+        self.put(&topic, &services_json(&snap).to_string(), true);
     }
 
     /// The 60 s tick.
     pub fn tick_status(&mut self, now: i64) {
         let snap = self.collector.status();
-        // entities for new Up entries must exist before their first state
-        let specs = up_entities(&snap.up);
-        let fresh: Vec<EntitySpec> = specs
-            .into_iter()
-            .filter(|e| !self.announced_up.contains(&e.object))
-            .collect();
-        self.announce(&fresh);
-        self.announced_up
-            .extend(fresh.into_iter().map(|e| e.object));
-        self.sink.publish(
-            &state_topic(&self.cfg, Group::Status),
-            &status_json(&snap, now).to_string(),
-            true,
-        );
+        // entities for new Up entries must exist before their first state,
+        // and entities of targets that are gone are removed
+        self.sync_up_entities(&snap.up);
+        let topic = state_topic(&self.cfg, Group::Status);
+        self.put(&topic, &status_json(&snap, now).to_string(), true);
+    }
+
+    /// The feature is switched off while running: remove every entity from
+    /// Home Assistant (an empty retained payload on each discovery topic),
+    /// then say offline. A restart with the feature on announces them again.
+    pub fn retire(&mut self) {
+        for e in static_entities() {
+            let topic = discovery_topic(&self.cfg, &e);
+            self.put(&topic, "", true);
+        }
+        let topics: Vec<String> = self.announced_up.values().cloned().collect();
+        for topic in topics {
+            self.put(&topic, "", true);
+        }
+        self.announced_up.clear();
+        self.goodbye();
     }
 
     /// A clean stop: say so, so HA does not wait for the last will.
     pub fn goodbye(&mut self) {
-        self.sink.publish(&availability(&self.cfg), OFFLINE, true);
+        let topic = availability(&self.cfg);
+        self.put(&topic, OFFLINE, true);
     }
 
     #[cfg(test)]
@@ -112,6 +182,7 @@ mod tests {
     use super::*;
     use crate::collect::{Inputs, Paths};
     use crate::model::*;
+    use crate::mqtt::{Host, Level};
     use recognizer::source::NoRunner;
     use std::sync::{Arc, Mutex};
 
@@ -221,7 +292,7 @@ mod tests {
         up.lock().unwrap().push(UpEntry {
             id: "eg4".into(),
             name: "EG4".into(),
-            status: UpStatus::Up,
+            state: State::Up,
             last_seen: Some(5),
         });
         ex.tick_status(60);
@@ -258,5 +329,161 @@ mod tests {
                 true
             )
         );
+    }
+
+    #[derive(Default)]
+    struct Logs(Mutex<Vec<(Level, String)>>);
+    impl Host for Logs {
+        fn sleep(&self, _: std::time::Duration) -> bool {
+            true
+        }
+        fn log(&self, level: Level, msg: &str) {
+            self.0.lock().unwrap().push((level, msg.into()));
+        }
+    }
+
+    fn entry(id: &str, state: State) -> UpEntry {
+        UpEntry {
+            id: id.into(),
+            name: id.into(),
+            state,
+            last_seen: None,
+        }
+    }
+
+    fn empties(rec: &Rec) -> Vec<String> {
+        rec.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, r)| p.is_empty() && *r)
+            .map(|(t, _, _)| t.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_target_that_leaves_is_removed_from_ha() {
+        let up = Arc::new(Mutex::new(vec![
+            entry("eg4", State::Up),
+            entry("nas", State::Down),
+        ]));
+        let (mut ex, rec) = exporter(up.clone());
+        ex.on_connect(0);
+        assert!(empties(&rec).is_empty());
+        up.lock().unwrap().remove(1);
+        ex.tick_status(60);
+        assert_eq!(
+            empties(&rec),
+            [
+                "homeassistant/sensor/arcade_flynnos/up_nas/config",
+                "homeassistant/sensor/arcade_flynnos/up_nas_seen/config"
+            ]
+        );
+        ex.tick_status(120);
+        assert_eq!(empties(&rec).len(), 2, "removed once, not every tick");
+        // and it comes back as a normal announcement if the target returns
+        up.lock().unwrap().push(entry("nas", State::Up));
+        ex.tick_status(180);
+        let n = rec
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, p, _)| t.contains("/up_nas/") && !p.is_empty())
+            .count();
+        assert_eq!(n, 2, "announced on connect, then again on return");
+    }
+
+    #[test]
+    fn switching_the_feature_off_removes_every_entity() {
+        let up = Arc::new(Mutex::new(vec![entry("eg4", State::Up)]));
+        let (mut ex, rec) = exporter(up);
+        ex.on_connect(0);
+        ex.retire();
+        let gone = empties(&rec);
+        assert_eq!(gone.len(), static_entities().len() + 2);
+        assert!(gone.iter().all(|t| t.ends_with("/config")));
+        assert!(gone.iter().any(|t| t.contains("/up_eg4/")));
+        let last = rec.0.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            last,
+            ("flynnos/arcade/availability".into(), "offline".into(), true)
+        );
+    }
+
+    #[test]
+    fn hostile_ids_are_skipped_and_logged_once() {
+        let up = Arc::new(Mutex::new(vec![
+            entry("+", State::Up),
+            entry("a/b", State::Up),
+            entry("a}}{{x", State::Up),
+            entry("a\"b", State::Up),
+        ]));
+        let logs = Arc::new(Logs::default());
+        let (ex, rec) = exporter(up);
+        let mut ex = ex.with_host(logs.clone());
+        ex.on_connect(0);
+        ex.tick_status(60);
+        ex.tick_status(120);
+        let topics: Vec<String> = rec
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(t, _, _)| t.clone())
+            .collect();
+        for t in &topics {
+            assert!(
+                !t.contains('+') && !t.contains('#') && !t.contains('"') && !t.contains('}'),
+                "{t}"
+            );
+        }
+        assert!(topics.iter().any(|t| t.ends_with("/up_a_b/config")));
+        assert!(topics.iter().any(|t| t.ends_with("/up_a_x/config")));
+        let logs = logs.0.lock().unwrap();
+        assert_eq!(
+            logs.len(),
+            2,
+            "one empty id, one duplicate: each once, {logs:?}"
+        );
+    }
+
+    struct Full(Arc<Mutex<(bool, u32)>>);
+    impl Sink for Full {
+        fn publish(&mut self, _: &str, _: &str, _: bool) -> bool {
+            let mut g = self.0.lock().unwrap();
+            g.1 += 1;
+            g.0
+        }
+    }
+
+    #[test]
+    fn a_lost_message_is_logged_once_until_sending_works_again() {
+        let ok = Arc::new(Mutex::new((false, 0)));
+        let logs = Arc::new(Logs::default());
+        let c = Collector::with(
+            Box::new(NoRunner),
+            Paths {
+                reboot_required: "/nonexistent/r".into(),
+                update_stamp: "/nonexistent/s".into(),
+            },
+            Box::new(Up(Arc::default())),
+            "0.1.0",
+        );
+        let cfg = HaExport {
+            enabled: true,
+            host: "mqtt.example".into(),
+            ..HaExport::default()
+        };
+        let mut ex = Exporter::new(cfg, Full(ok.clone()), c, "0.1.0").with_host(logs.clone());
+        ex.on_connect(0);
+        assert!(ok.lock().unwrap().1 > 10, "many publishes failed");
+        assert_eq!(logs.0.lock().unwrap().len(), 1, "but one log line");
+        assert_eq!(logs.0.lock().unwrap()[0].0, Level::Warn);
+        ok.lock().unwrap().0 = true;
+        ex.tick_services();
+        ok.lock().unwrap().0 = false;
+        ex.tick_services();
+        assert_eq!(logs.0.lock().unwrap().len(), 2, "a new outage logs again");
     }
 }

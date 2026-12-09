@@ -166,32 +166,88 @@ impl BackupReport {
     }
 }
 
-/// How a piece of the Up list (F-046) is doing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UpStatus {
-    Up,
-    Degraded,
-    Down,
-}
+/// How an Up-list target is doing: the health model's own vocabulary
+/// (`down`, `key_failed`, `stale`, `updating`, `unknown`, `up`, `off`), so HA
+/// and FlynnOS say the same words. `off` is a target that is switched off.
+pub use flynnos_devices::health::State;
 
-impl UpStatus {
-    pub fn text(self) -> &'static str {
-        match self {
-            UpStatus::Up => "up",
-            UpStatus::Degraded => "degraded",
-            UpStatus::Down => "down",
-        }
-    }
-}
+/// Every [`State::as_str`] word, in the health model's order (worst first):
+/// the `options` of each Up entity's HA enum. A test keeps it in step with
+/// `State`.
+pub const UP_STATES: &[&str] = &[
+    "down",
+    "key_failed",
+    "stale",
+    "updating",
+    "unknown",
+    "up",
+    "off",
+];
 
-/// One device or plugin on the Up list. `id` is already a short slug
-/// (`[a-z0-9_]`, see [`slug`]); `name` is what a person reads.
+/// One target on the Up list. `id` is the target's id as configured, which is
+/// outside data as far as topics and templates go: it only reaches them
+/// through [`clean_up`]. `name` is what a person reads (it only ever goes
+/// into a JSON string value).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpEntry {
     pub id: String,
     pub name: String,
-    pub status: UpStatus,
+    pub state: State,
     pub last_seen: Option<i64>,
+}
+
+/// Why an Up entry was left out by [`clean_up`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpProblem {
+    /// The id has no letter or digit in it, so there is nothing to name it by.
+    EmptyId(String),
+    /// Another entry already took this slug (or its `<slug>_seen` key).
+    Duplicate { id: String, slug: String },
+}
+
+impl UpProblem {
+    /// A short line for the log (the raw id shown escaped and cut short).
+    pub fn describe(&self) -> String {
+        let cut = |s: &str| format!("{:?}", s.chars().take(40).collect::<String>());
+        match self {
+            UpProblem::EmptyId(id) => format!("up id {} has no usable characters", cut(id)),
+            UpProblem::Duplicate { id, slug } => {
+                format!(
+                    "up id {} makes the same name {slug:?} as an earlier one",
+                    cut(id)
+                )
+            }
+        }
+    }
+}
+
+/// The Up list made safe to publish: every id goes through [`slug`] (so it
+/// can sit in a topic path, a `unique_id` and a `value_template`), entries
+/// whose slug is empty are dropped, and when two entries need the same
+/// entity or state key (`up_<slug>`, `up_<slug>_seen`) the first one wins.
+/// The dropped ones are returned so the caller can log them.
+pub fn clean_up(entries: &[UpEntry]) -> (Vec<UpEntry>, Vec<UpProblem>) {
+    let mut used = std::collections::BTreeSet::new();
+    let (mut kept, mut problems) = (Vec::new(), Vec::new());
+    for e in entries {
+        let id = slug(&e.id);
+        if id.is_empty() {
+            problems.push(UpProblem::EmptyId(e.id.clone()));
+            continue;
+        }
+        let seen = format!("{id}_seen");
+        if used.contains(&id) || used.contains(&seen) {
+            problems.push(UpProblem::Duplicate {
+                id: e.id.clone(),
+                slug: id,
+            });
+            continue;
+        }
+        used.insert(id.clone());
+        used.insert(seen);
+        kept.push(UpEntry { id, ..e.clone() });
+    }
+    (kept, problems)
 }
 
 /// An entity id fragment from any text: lower case letters and digits, other
@@ -371,5 +427,62 @@ mod tests {
         assert_eq!(slug("EG4 inverter #1"), "eg4_inverter_1");
         assert_eq!(slug("--Home Assistant--"), "home_assistant");
         assert_eq!(slug("ok"), "ok");
+    }
+
+    #[test]
+    fn up_states_match_the_health_model() {
+        // adding a State variant breaks this match until UP_STATES is updated
+        let all = [
+            State::Down,
+            State::KeyFailed,
+            State::Stale,
+            State::Updating,
+            State::Unknown,
+            State::Up,
+            State::Off,
+        ];
+        for s in all {
+            match s {
+                State::Down
+                | State::KeyFailed
+                | State::Stale
+                | State::Updating
+                | State::Unknown
+                | State::Up
+                | State::Off => {}
+            }
+        }
+        let words: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
+        assert_eq!(words, UP_STATES);
+    }
+
+    fn entry(id: &str) -> UpEntry {
+        UpEntry {
+            id: id.into(),
+            name: "n".into(),
+            state: State::Up,
+            last_seen: None,
+        }
+    }
+
+    #[test]
+    fn clean_up_slugs_drops_empty_and_keeps_the_first_duplicate() {
+        let (kept, problems) = clean_up(&[
+            entry("a}}{{x"),
+            entry("a/b"),
+            entry("+"),
+            entry("a\"b"),
+            entry("A_B"),
+            entry("ok"),
+            entry("ok_seen"),
+        ]);
+        let ids: Vec<&str> = kept.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["a_x", "a_b", "ok"]);
+        assert_eq!(problems.len(), 4);
+        assert_eq!(problems[0], UpProblem::EmptyId("+".into()));
+        // `a"b` and `A_B` both make a_b; `ok_seen` would clash with ok's seen key
+        assert!(matches!(&problems[1], UpProblem::Duplicate { slug, .. } if slug == "a_b"));
+        assert!(matches!(&problems[3], UpProblem::Duplicate { slug, .. } if slug == "ok_seen"));
+        assert!(problems[0].describe().contains("no usable"));
     }
 }

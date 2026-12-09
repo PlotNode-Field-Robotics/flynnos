@@ -562,3 +562,81 @@ fn the_daemon_runs_on_when_the_mcp_socket_cannot_be_made() {
     d.stderr.take().unwrap().read_to_string(&mut log).unwrap();
     assert!(log.contains("mcp socket off"), "{log}");
 }
+
+/// The value of the stored card seed, read straight from the secrets file.
+fn stored_card_seed(b: &Box_) -> String {
+    let p = b.data().join("secrets/values/sextant-card-key.secret.json");
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap();
+    v["value"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn sextant_keygen_prints_only_the_kid_and_public_key_and_the_card_is_signed() {
+    let b = Box_::new("sextant");
+    let port = free_port();
+    b.write_config(port);
+    fill(&b.data(), 2);
+
+    // no key yet: the service runs and says the card is unsigned
+    let mut d = b.cmd(&["run"]).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for(
+        || text(&b.run(&["status"])).contains("\"card\":\"unsigned\""),
+        "unsigned card in health",
+    );
+    wait_for(
+        || b.data().join("sextant/card.json").exists(),
+        "card.json written",
+    );
+    let card: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(b.data().join("sextant/card.json")).unwrap())
+            .unwrap();
+    assert!(card["sig"].is_null() && card["kid"].is_null(), "{card}");
+    let kill = |d: &Child| {
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &d.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    kill(&d);
+    assert!(wait_exit(&mut d).success());
+
+    // keygen: stdout and stderr hold the kid and the public key, never the seed
+    let o = b.run(&["sextant", "keygen"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let seed = stored_card_seed(&b);
+    let all = text(&o);
+    assert!(
+        all.contains("kid: k-") && all.contains("public key: "),
+        "{all}"
+    );
+    assert!(!all.contains(&seed) && !all.contains(&seed[..20]), "{all}");
+    // a second keygen is refused; the refusal holds no seed either
+    let again = b.run(&["sextant", "keygen"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(!text(&again).contains(&seed), "{}", text(&again));
+    // rotating prints the new kid, lists the old one and still no seed
+    let rot = b.run(&["sextant", "keygen", "--rotate"]);
+    assert!(rot.status.success(), "{}", text(&rot));
+    let seed2 = stored_card_seed(&b);
+    assert_ne!(seed, seed2);
+    let t = text(&rot);
+    assert!(t.contains("prev: k-"), "{t}");
+    assert!(!t.contains(&seed) && !t.contains(&seed2), "{t}");
+
+    // restarted, the service signs, and its logs never hold the seed
+    let mut d = b.cmd(&["run"]).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for(
+        || text(&b.run(&["status"])).contains("\"card\":\"signed\""),
+        "signed card in health",
+    );
+    kill(&d);
+    assert!(wait_exit(&mut d).success());
+    let mut log = String::new();
+    use std::io::Read;
+    d.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+    assert!(!log.contains(&seed2) && !log.contains(&seed), "{log}");
+    assert!(log.contains("sextant open"), "{log}");
+}

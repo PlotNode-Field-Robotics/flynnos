@@ -1180,9 +1180,11 @@ mod scope_gate {
                 agent: "remote-claude".into(),
                 session: "g1.s1".into(),
             }),
+            door: flynnos_sextant::Door::Local,
             scopes: Some(ScopeSet::read_only()),
         };
         let none = Ident {
+            door: flynnos_sextant::Door::Local,
             scopes: Some(ScopeSet::new()),
             ..ro.clone()
         };
