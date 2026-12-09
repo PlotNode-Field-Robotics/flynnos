@@ -892,17 +892,23 @@ where
                         .collect()
                 });
                 let counts = json!(p.counts);
+                let warnings: Vec<Value> = p.warnings.iter().map(|w| w.to_json()).collect();
                 let mut pv = p.preview;
+                let mut omitted = 0;
                 if args["preview"].as_str() != Some("full") {
                     compact_preview(&mut pv);
+                    (pv, omitted) = slim_preview(pv, &warnings);
                 }
-                let out = json!({
+                let mut out = json!({
                     "plan_id": format!("pl-{n}"), "expires_in_s": out.ttl_ms / 1000, "digest": p.digest, "guarantee": "all_or_nothing",
                     "interim": "plan ids are held in memory and void at restart; replaced when the shared write engine lands",
-                    "counts": counts, "preview": pv, "warnings": p.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(), "reads": reads,
+                    "counts": counts, "preview": pv, "warnings": warnings, "reads": reads,
                     "replanned": p.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
                     "next_call": {"tool": "apply", "arguments": {"plan_id": format!("pl-{n}"), "idempotency_key": format!("k-pl{n}-{}", &p.digest[..8])}}
                 });
+                if omitted > 0 {
+                    out["preview_omitted"] = json!({"no_change_rows": omitted, "send": "preview:\"full\" lists every row"});
+                }
                 self.gate_after_plan(who, note, crate::result::read_ok(out), targets)
             }
         }
@@ -1317,6 +1323,44 @@ fn compact_preview(rows: &mut [Value]) {
     }
 }
 
+/// A plan with more rows than this shows only the rows that change or warn
+/// (FT-441); `counts` still has every op. Smaller plans show every row.
+const COMPACT_ROWS: usize = 12;
+
+/// The compact preview of a bulk plan: drops the `no_change` rows that carry
+/// no warning, and the per-item map of a bulk row (its `count` stays; the
+/// item rows follow it). Returns the rows kept and how many were dropped.
+/// `preview:"full"` skips this.
+fn slim_preview(rows: Vec<Value>, warnings: &[Value]) -> (Vec<Value>, usize) {
+    if rows.len() <= COMPACT_ROWS {
+        return (rows, 0);
+    }
+    let warned = |at: &str| {
+        !at.is_empty()
+            && warnings.iter().any(|w| {
+                w["path"]
+                    .as_str()
+                    .is_some_and(|p| p == at || p.starts_with(&format!("{at}/")))
+            })
+    };
+    let mut dropped = 0;
+    let mut kept = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let idle = row["no_change"] == json!(true);
+        if idle && !warned(row["at"].as_str().unwrap_or("")) {
+            dropped += 1;
+            continue;
+        }
+        if row["op"] == json!("bulk")
+            && let Some(o) = row.as_object_mut()
+        {
+            o.remove("targets");
+        }
+        kept.push(row);
+    }
+    (kept, dropped)
+}
+
 /// One `{field, from, to}` change as `{field, from_len, to_len, ...}` when
 /// either side is a string over `LONG_TEXT` chars and the other a string or
 /// null; `None` leaves the change as it is. Positions count chars.
@@ -1626,6 +1670,25 @@ mod compact_tests {
         assert!(compact_change(&ch(json!("old"), json!("new"))).is_none());
         assert!(compact_change(&ch(json!(["a"]), json!(["a", "b"]))).is_none());
         assert!(compact_change(&ch(json!(5), json!(6))).is_none());
+    }
+
+    #[test]
+    fn bulk_preview_keeps_only_rows_that_change_or_warn() {
+        let mut rows: Vec<Value> = (0..20)
+            .map(|i| json!({"i": i, "op": "update", "at": format!("/ops/0/targets/FT-{i}"), "no_change": true}))
+            .collect();
+        rows.push(json!({"i": 20, "op": "update", "at": "/ops/1", "changes": [{"field": "status"}]}));
+        rows.insert(0, json!({"op": "bulk", "at": "/ops/0", "count": 20, "targets": {"FT-1": "v:1"}}));
+        let warns = vec![json!({"path": "/ops/0/targets/FT-3/fields/x", "code": "w", "message": "m"})];
+        let (kept, dropped) = slim_preview(rows.clone(), &warns);
+        assert_eq!(dropped, 19);
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(kept[0].get("targets").is_none() && kept[0]["count"] == 20);
+        assert!(kept.iter().any(|r| r["at"] == "/ops/0/targets/FT-3"));
+        assert!(kept.iter().any(|r| r["changes"].is_array()));
+        // a small plan is shown whole
+        let (small, d) = slim_preview(rows[..5].to_vec(), &[]);
+        assert_eq!((small.len(), d), (5, 0));
     }
 
     #[test]

@@ -1447,7 +1447,27 @@ fn not_permitted_answer(r: &Refused) {
     assert!(
         r.problems
             .iter()
-            .any(|p| p.code == "not_permitted" && p.path.ends_with("/answer")),
+            .any(|p| p.code == "not_permitted"
+                && (p.path.ends_with("/answer") || p.path.ends_with("/unset"))),
+        "{:?}",
+        r.problems
+    );
+}
+
+/// FT-359: the refusal points at the key the caller sent.
+#[test]
+fn ft359_update_set_answer_path_is_under_set() {
+    let (t, _) = mem();
+    answered_question(&t);
+    let r = refused(
+        &t,
+        &agent(),
+        json!([{"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"answer": "white"}, "reason": "the owner said so in chat"}]),
+    );
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.code == "not_permitted" && p.path == "/ops/0/set/answer"),
         "{:?}",
         r.problems
     );

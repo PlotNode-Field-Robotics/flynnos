@@ -63,13 +63,13 @@ pub enum Op {
     },
     Update {
         id: u64,
-        expected: u32,
+        expected: Option<u32>,
         set: FieldMap,
         unset: Vec<String>,
     },
     Move {
         id: u64,
-        expected: u32,
+        expected: Option<u32>,
         parent: Option<Ref>,
     },
     Link {
@@ -110,7 +110,7 @@ pub enum Op {
     },
     Close {
         id: u64,
-        expected: u32,
+        expected: Option<u32>,
         resolution: Option<String>,
         /// The done or canceled status to close into, when the kind has
         /// statuses (the schema picks one when this is `None`).
@@ -118,12 +118,12 @@ pub enum Op {
     },
     Reopen {
         id: u64,
-        expected: u32,
+        expected: Option<u32>,
     },
     /// Soft delete: the item is hidden, nothing is erased.
     Void {
         id: u64,
-        expected: u32,
+        expected: Option<u32>,
     },
     /// Add (or remove) tags. Takes no version unless the caller sends one.
     Tag {
@@ -148,7 +148,7 @@ pub enum Op {
     /// blocks (tickets spec §8.2.1).
     Answer {
         id: u64,
-        expected: u32,
+        expected: Option<u32>,
         answer: Value,
     },
 }
@@ -616,7 +616,7 @@ struct Parser<'a> {
 }
 
 pub use crate::gem::OPS;
-const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, revise, close, reopen, void, tag, untag, ask, answer, for_each";
+const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, revise, close, reopen, void, tag, untag, ask, answer, for_each, add_category";
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [
     "update", "move", "unlink", "close", "reopen", "void", "tag", "untag",
@@ -666,14 +666,17 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `Some(Some(v))` a version sent; `Some(None)` none sent and none
+    /// needed (an earlier op of the plan guards the item, or the op takes
+    /// none); `None` a problem was recorded.
     fn expected_of(
         &mut self,
         o: &serde_json::Map<String, Value>,
         path: &str,
         required: bool,
-    ) -> Option<u32> {
+    ) -> Option<Option<u32>> {
         // an item an earlier op of this plan wrote is already guarded by that
-        // op's version: this op may omit its own (0 = "the plan's own version")
+        // op's version: this op may omit its own (None = inherit the in-plan version, FT-395)
         let tid = o
             .get("id")
             .and_then(Value::as_str)
@@ -683,12 +686,14 @@ impl<'a> Parser<'a> {
             self.touched.insert(t);
         }
         if prior && !o.contains_key("expected_version") {
-            return Some(0);
+            // tag, link and unlink keep 0 here: for them None means no guard
+            // at all, a different thing from "inherit" (no behaviour change)
+            return Some(if required { None } else { Some(0) });
         }
         match o.get("expected_version") {
             Some(Value::String(s)) => {
                 match s.strip_prefix("v:").and_then(|n| n.parse::<u32>().ok()) {
-                    Some(n) if n >= 1 => Some(n),
+                    Some(n) if n >= 1 => Some(Some(n)),
                     _ => {
                         self.problems.push(
                             Problem::new(
@@ -731,7 +736,7 @@ impl<'a> Parser<'a> {
                 );
                 None
             }
-            None => None,
+            None => Some(None),
         }
     }
 
@@ -1069,7 +1074,8 @@ impl<'a> Parser<'a> {
                         picked.len()
                     ),
                 )
-                .fix("narrow the where, or split the work into several plans"),
+                .fix("narrow the where, or split the work into several plans")
+                .extra(json!({"limit": MAX_TARGETS, "got": picked.len()})),
             );
             return None;
         }
@@ -1504,7 +1510,7 @@ impl<'a> Parser<'a> {
                         };
                         let extra = self.link_extra(o, path, to.as_ref());
                         // a link takes no version: it commutes with other writers
-                        let expected = self.expected_of(o, path, false);
+                        let expected = self.expected_of(o, path, false).flatten();
                         if matches!(from, Some(Ref::Handle(_)))
                             && o.contains_key("expected_version")
                         {
@@ -1539,7 +1545,7 @@ impl<'a> Parser<'a> {
                             }
                         }
                         let id = self.id_of(o, "id", path);
-                        let expected = self.expected_of(o, path, false);
+                        let expected = self.expected_of(o, path, false).flatten();
                         let to = self.id_of(o, "to", path);
                         match (id, to, ty) {
                             (Some(id), Some(to), Some(ty)) => Op::Unlink {
@@ -1772,7 +1778,7 @@ impl<'a> Parser<'a> {
                 let expected = if new.is_some() {
                     None
                 } else {
-                    self.expected_of(o, path, false)
+                    self.expected_of(o, path, false).flatten()
                 };
                 // which keys carry the two lists
                 let tags_key = self.alias(
@@ -2137,7 +2143,22 @@ pub fn parse_ops_partial(
                     prev = h.to_owned();
                 }
                 let sp = format!("{path}/values/{k}");
-                if let Some(op) = p.parse_op(&inst, &sp) {
+                // parse errors point at the template (what the caller wrote),
+                // once, however many values hit them; the op keeps its
+                // values/k source for plan-time rows
+                let n0 = p.problems.len();
+                let parsed = p.parse_op(&inst, &format!("{path}/template"));
+                let fresh: Vec<Problem> = p.problems.drain(n0..).collect();
+                for pr in fresh {
+                    if !p
+                        .problems
+                        .iter()
+                        .any(|q| q.path == pr.path && q.message == pr.message)
+                    {
+                        p.problems.push(pr);
+                    }
+                }
+                if let Some(op) = parsed {
                     out.push(SrcOp {
                         src: sp,
                         op,
@@ -2663,7 +2684,15 @@ impl<'a> Sim<'a> {
     /// as every field; fields compare whole (no merge inside a text). An op
     /// picked by a `where` is never planned again: its set is only as fresh
     /// as its versions.
-    fn conflict(&mut self, id: u64, mut expected: u32, path: &str, wanted: Vec<String>) -> bool {
+    fn conflict(
+        &mut self,
+        id: u64,
+        expected: Option<u32>,
+        path: &str,
+        wanted: Vec<String>,
+    ) -> bool {
+        // None = inherit the version an earlier op of this plan read (FT-395)
+        let mut expected = expected;
         let Some(it) = self.view.items.get(&id) else {
             return true;
         };
@@ -2674,7 +2703,7 @@ impl<'a> Sim<'a> {
         {
             // an earlier op of this plan wrote it: its version guards the item
             let read = self.inplan_read.get(&id).copied().unwrap_or(it.version);
-            if expected == 0 || expected == pv || expected == read {
+            if expected.is_none_or(|e| e == pv || e == read) {
                 if read == it.version {
                     return true;
                 }
@@ -2682,7 +2711,7 @@ impl<'a> Sim<'a> {
                 // touched its fields). That says nothing about this op's
                 // fields: they still have to miss what changed since the
                 // read, or this op would overwrite another writer unseen.
-                expected = read;
+                expected = Some(read);
                 inherited = true;
             } else {
                 self.r.problems.push(
@@ -2690,19 +2719,21 @@ impl<'a> Sim<'a> {
                         format!("{path}/expected_version"),
                         "conflict",
                         format!(
-                            "{} is written earlier in this plan; its version after those ops is v:{pv} but you sent v:{expected}",
-                            self.id_s(id)
+                            "{} is written earlier in this plan; its version after those ops is v:{pv} but you sent v:{}",
+                            self.id_s(id),
+                            expected.unwrap_or_default()
                         ),
                     )
                     .fix(format!(
                         "omit expected_version on this op (the first op's version guards the item) or send v:{pv} (the version after the earlier ops)"
-                    )),
+                    ))
+                    .extra(json!({"have": pv, "expected": expected.unwrap_or_default()})),
                 );
                 self.r.lead = Some("conflict");
                 return false;
             }
         }
-        if expected == 0 {
+        let Some(expected) = expected else {
             self.r.problems.push(
                 Problem::new(
                     format!("{path}/expected_version"),
@@ -2712,7 +2743,7 @@ impl<'a> Sim<'a> {
                 .fix("get the item by id; it returns v; send it back as expected_version"),
             );
             return false;
-        }
+        };
         // an earlier op of this plan writes the item: one that guarded it
         // (its version is known) or one that took no version, like a tag
         // (read before the entry below makes this op the first guarded one)
@@ -2839,10 +2870,12 @@ impl<'a> Sim<'a> {
             )
         };
         self.r.problems.push(
-            Problem::new(format!("{path}/expected_version"), "conflict", msg).fix(format!(
-                "the current state is in conflicts[]; read {} again before writing",
-                self.id_s(id)
-            )),
+            Problem::new(format!("{path}/expected_version"), "conflict", msg)
+                .fix(format!(
+                    "the current state is in conflicts[]; read {} again before writing",
+                    self.id_s(id)
+                ))
+                .extra(json!({"have": it.version, "expected": expected})),
         );
         self.r.conflicts.push(Conflict {
             id,
@@ -2930,7 +2963,7 @@ impl<'a> Sim<'a> {
     fn target(
         &mut self,
         id: u64,
-        expected: u32,
+        expected: Option<u32>,
         path: &str,
         wanted: Vec<String>,
         allow_closed: bool,
@@ -3142,10 +3175,20 @@ impl<'a> Sim<'a> {
                 _ => false,
             };
             if hit {
-                let at = ops
+                let src = ops
                     .get(self.effect_op[k])
                     .map(|o| o.src.clone())
                     .unwrap_or_default();
+                let sub = match e {
+                    Effect::Create { .. } => "fields/answer",
+                    Effect::Patch { set, .. } | Effect::KindChange { set, .. }
+                        if set.contains_key("answer") =>
+                    {
+                        "set/answer"
+                    }
+                    _ => "unset",
+                };
+                let at = format!("{src}/{sub}");
                 if !hits.contains(&at) {
                     hits.push(at);
                 }
@@ -3154,7 +3197,7 @@ impl<'a> Sim<'a> {
         for at in hits {
             self.errp(
                 Problem::new(
-                    format!("{at}/answer"),
+                    at,
                     "not_permitted",
                     "a question's answer is the owner's own words: only the owner writes it (F-025)",
                 )
@@ -3705,7 +3748,7 @@ impl<'a> Sim<'a> {
         i: usize,
         path: &str,
         id: u64,
-        expected: u32,
+        expected: Option<u32>,
         set_in: &FieldMap,
         unset: &[String],
     ) {
@@ -3888,7 +3931,7 @@ impl<'a> Sim<'a> {
                 unset: eff_unset,
             });
             self.preview.push(json!({
-                "i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{expected}"),
+                "i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)),
                 "kind": {"from": it.kind, "to": p.spec.name},
                 "moved_to_extra": Value::Object(p.moved.clone()),
                 "restored_from_extra": p.restored,
@@ -3901,7 +3944,7 @@ impl<'a> Sim<'a> {
                 set: eff_set,
                 unset: eff_unset,
             });
-            self.preview.push(json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{expected}"), "changes": changes}));
+            self.preview.push(json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)), "changes": changes}));
         }
     }
 
@@ -4088,7 +4131,7 @@ impl<'a> Sim<'a> {
         })
     }
 
-    fn void(&mut self, i: usize, path: &str, id: u64, expected: u32) {
+    fn void(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>) {
         self.add_count("void");
         if !self.target(id, expected, path, all_fields(), true) {
             return;
@@ -4154,7 +4197,7 @@ impl<'a> Sim<'a> {
         let op = if remove { "untag" } else { "tag" };
         self.add_count(op);
         let ok = match expected {
-            Some(e) => self.target(id, e, path, vec!["/fields/tags".into()], true),
+            Some(e) => self.target(id, Some(e).filter(|e| *e != 0), path, vec!["/fields/tags".into()], true),
             None => self.target_free(id, path, true),
         };
         if !ok {
@@ -4230,7 +4273,7 @@ impl<'a> Sim<'a> {
         );
     }
 
-    fn mv(&mut self, i: usize, path: &str, id: u64, expected: u32, parent: &Option<Ref>) {
+    fn mv(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>, parent: &Option<Ref>) {
         self.add_count("move");
         if !self.target(id, expected, path, vec!["/parent".into()], false) {
             return;
@@ -4403,7 +4446,7 @@ impl<'a> Sim<'a> {
         let f = match from {
             Ref::Id(id) => {
                 let ok = match expected {
-                    Some(e) => self.target(*id, e, path, vec!["/links".into()], false),
+                    Some(e) => self.target(*id, Some(e).filter(|e| *e != 0), path, vec!["/links".into()], false),
                     None => self.target_free(*id, path, false),
                 };
                 if ok { Some(Tgt::Item(*id)) } else { None }
@@ -4829,7 +4872,7 @@ impl<'a> Sim<'a> {
         i: usize,
         path: &str,
         id: u64,
-        expected: u32,
+        expected: Option<u32>,
         resolution_in: &Option<String>,
         status: &Option<String>,
     ) {
@@ -4966,7 +5009,7 @@ impl<'a> Sim<'a> {
         self.preview.push(row);
     }
 
-    fn reopen(&mut self, i: usize, path: &str, id: u64, expected: u32) {
+    fn reopen(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>) {
         self.add_count("reopen");
         if !self.exists(id, &format!("{path}/id"))
             || !self.conflict(id, expected, path, close_wants())
@@ -5118,7 +5161,7 @@ impl<'a> Sim<'a> {
     /// hand is not touched. Every knock-on is in the preview. The knock-ons
     /// are not stopped by a claim on the ticket: the answer is the owner's
     /// (TRON checks), and the owner beats claims.
-    fn answer(&mut self, i: usize, path: &str, id: u64, expected: u32, answer: &Value) {
+    fn answer(&mut self, i: usize, path: &str, id: u64, expected: Option<u32>, answer: &Value) {
         self.add_count("answer");
         let Some(q) = self.schema.questions() else {
             return;
@@ -5326,7 +5369,7 @@ impl<'a> Sim<'a> {
                 knock.push(json!({"id": self.id_s(t), "unblocked": true, "text": format!("{} unblocked", self.id_s(t))}));
             }
         }
-        let mut row = json!({"i": i, "op": "answer", "at": path, "id": self.id_s(id), "from_version": format!("v:{expected}"),
+        let mut row = json!({"i": i, "op": "answer", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)),
             "answer": answer, "knock_ons": knock});
         if !still.is_empty() {
             row["still_waiting"] = json!(still);
@@ -5416,12 +5459,12 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             expected,
             set,
             unset,
-        } => json!({"op":"update","id":id,"v":expected,"set":set,"unset":unset}),
+        } => json!({"op":"update","id":id,"v":expected.unwrap_or(0),"set":set,"unset":unset}),
         Op::Move {
             id,
             expected,
             parent,
-        } => json!({"op":"move","id":id,"v":expected,"parent":parent.as_ref().map(r)}),
+        } => json!({"op":"move","id":id,"v":expected.unwrap_or(0),"parent":parent.as_ref().map(r)}),
         Op::Link {
             from,
             expected,
@@ -5452,14 +5495,14 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             resolution,
             status,
         } => {
-            let mut j = json!({"op":"close","id":id,"v":expected,"resolution":resolution});
+            let mut j = json!({"op":"close","id":id,"v":expected.unwrap_or(0),"resolution":resolution});
             if let Some(st) = status {
                 j["status"] = json!(st);
             }
             j
         }
-        Op::Reopen { id, expected } => json!({"op":"reopen","id":id,"v":expected}),
-        Op::Void { id, expected } => json!({"op":"void","id":id,"v":expected}),
+        Op::Reopen { id, expected } => json!({"op":"reopen","id":id,"v":expected.unwrap_or(0)}),
+        Op::Void { id, expected } => json!({"op":"void","id":id,"v":expected.unwrap_or(0)}),
         Op::Tag {
             id,
             expected,
@@ -5481,7 +5524,7 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             id,
             expected,
             answer,
-        } => json!({"op":"answer","id":id,"v":expected,"answer":answer}),
+        } => json!({"op":"answer","id":id,"v":expected.unwrap_or(0),"answer":answer}),
     }
 }
 
@@ -5500,16 +5543,13 @@ fn bulk_rows(schema: &dyn Schema, ops: &[SrcOp]) -> Vec<Value> {
             continue;
         };
         let (id, ver) = match &so.op {
+            Op::Unlink { expected: None, .. } => continue,
             Op::Update { id, expected, .. }
             | Op::Move { id, expected, .. }
-            | Op::Unlink {
-                id,
-                expected: Some(expected),
-                ..
-            }
+            | Op::Unlink { id, expected, .. }
             | Op::Close { id, expected, .. }
             | Op::Reopen { id, expected }
-            | Op::Void { id, expected } => (*id, Some(*expected)),
+            | Op::Void { id, expected } => (*id, *expected),
             Op::Tag { id, expected, .. } => (*id, *expected),
             _ => continue,
         };
@@ -5756,7 +5796,12 @@ mod tests {
     #[test]
     fn ops_list_matches_the_fix_text_and_the_parser() {
         let names: Vec<&str> = super::OPS.iter().map(|(n, _)| *n).collect();
-        assert_eq!(names.join(", "), super::OP_NAMES);
+        // add_category is a tickets-plugin op the kernel routes before this
+        // parser, so it is listed in the fix text but not in OPS (FT-359)
+        assert_eq!(
+            format!("{}, add_category", names.join(", ")),
+            super::OP_NAMES
+        );
         let s = TestSchema::default();
         for n in names {
             let e = parse_ops(&s, &json!([{ "op": n }]))
@@ -5924,6 +5969,40 @@ mod tests {
     }
 
     #[test]
+    fn for_each_parse_errors_point_at_the_template_once() {
+        let s = TestSchema::default();
+        let e = parse_ops(
+            &s,
+            &json!([{"op":"for_each","values":["a","b"],"template":{"op":"tag","id":"FT-1","bogus":1}}]),
+        )
+        .unwrap_err();
+        assert!(
+            e.iter().all(|p| p.path.starts_with("/ops/0/template")),
+            "{e:?}"
+        );
+        assert!(!e.is_empty());
+        let n = e.iter().filter(|p| p.path == e[0].path && p.message == e[0].message).count();
+        assert_eq!(n, 1, "{e:?}");
+    }
+
+    /// FT-400: an op on an item an earlier op wrote may omit its version;
+    /// that is `None` (inherit), not a 0 sentinel.
+    #[test]
+    fn omitted_version_after_an_earlier_write_is_none() {
+        let s = TestSchema::default();
+        let ops = parse_ops(
+            &s,
+            &json!([
+                {"op":"update","id":"FT-1","expected_version":"v:3","set":{"title":"a"}},
+                {"op":"update","id":"FT-1","set":{"title":"b"}}
+            ]),
+        )
+        .unwrap();
+        assert!(matches!(ops[0].op, Op::Update { expected: Some(3), .. }));
+        assert!(matches!(ops[1].op, Op::Update { expected: None, .. }));
+    }
+
+    #[test]
     fn for_each_expands_with_handles() {
         let s = TestSchema::default();
         let ops = parse_ops(
@@ -6036,7 +6115,7 @@ mod tests {
             ops[0].op,
             Op::Close {
                 id: 2,
-                expected: 1,
+                expected: Some(1),
                 ..
             }
         ));
@@ -6044,7 +6123,7 @@ mod tests {
             ops[1].op,
             Op::Close {
                 id: 10,
-                expected: 2,
+                expected: Some(2),
                 ..
             }
         ));
@@ -6056,6 +6135,10 @@ mod tests {
             .collect();
         let e = parse_ops(&s, &json!([{"op":"close","targets":many}])).unwrap_err();
         assert_eq!(e[0].code, "too_many");
+        // FT-401: the numbers are machine-readable
+        let x = e[0].to_json();
+        assert_eq!(x["limit"], json!(MAX_TARGETS));
+        assert_eq!(x["got"], json!(201));
         // bad entries are each located
         let e = parse_ops(
             &s,
