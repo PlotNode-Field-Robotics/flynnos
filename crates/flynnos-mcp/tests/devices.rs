@@ -124,6 +124,11 @@ fn a_remote_caller_needs_devices_read_to_read_the_registry() {
     assert!(err);
     assert_eq!(sc["error"]["code"], "not_permitted");
     assert_eq!(sc["error"]["needs_scope"], "devices:read");
+    let next = sc["error"]["legal_next"].to_string();
+    assert!(next.contains("devices:read"), "{next}");
+    assert!(next.contains("grants approve"), "{next}");
+    assert_eq!(sc["error"]["legal_next"][0]["owner_only"], true);
+    assert!(!next.contains("\"brief\""), "{next}");
     let (sc, err) = get(
         &c,
         json!(["@device/lab"]),

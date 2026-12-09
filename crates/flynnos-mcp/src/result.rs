@@ -214,7 +214,9 @@ pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
         ],
         "not_permitted" => {
             if let Some(n) = err["needs_scope"].as_str() {
-                return vec![only_owner(format!("only the owner can grant this connection {n}"))];
+                return vec![only_owner(format!(
+                    "this connection lacks the {n} scope. Only the owner can grant it, on the box: run `flynnosd grants list`, then `flynnosd grants approve <ID> --scopes \"flynnos:read {n}\"` (list every scope the connection should keep). Nothing is granted automatically; see gem://cli/flynnosd_grants_approve"
+                ))];
             }
             let owner_text = fix
                 .as_deref()

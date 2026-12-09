@@ -7,7 +7,7 @@ spec_hash: 7aa4c8c8a8ac5ecd
 
 # @health
 
-`get @health` is the "Up" list: one entry for every thing FlynnOS checks (a plugin device or a plain networked machine), worst problem first. It needs the `devices:read` scope.
+`get @health` is the "Up" list: one entry for every thing FlynnOS checks (a plugin device or a plain networked machine), worst problem first. It needs the `devices:read` scope. If a connector gets `not_permitted` with `needs_scope`, the owner grants it on the box with `flynnosd grants approve <ID> --scopes "flynnos:read devices:read"`; nothing is granted automatically.
 
 ```
 get {"ids": ["@health"]}
