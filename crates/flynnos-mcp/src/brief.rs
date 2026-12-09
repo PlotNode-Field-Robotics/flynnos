@@ -10,7 +10,10 @@
 //! [`RuleSource`]. No item title, body, comment or tag reaches them. Item text
 //! appears only in the rows of the other sections, as data.
 
-use crate::core::{Core, Ident, id_str, parse_marker, title_of, vtok};
+use crate::core::{
+    BEFORE_FIRST, Core, Ident, first_unseen, head_marker, id_str, marker_text, parse_marker,
+    title_of, vtok,
+};
 use crate::result::error;
 use crate::sessions::READ_LOG_CAP;
 use crate::validate::ArgError;
@@ -254,6 +257,8 @@ where
 /// Everything the read model contributes, computed under one read.
 struct Gathered {
     marker: u64,
+    /// the marker as text; `m:none` on an empty ledger (FT-387)
+    marker_text: String,
     now: i64,
     now_local: String,
     today: String,
@@ -543,7 +548,7 @@ where
             Safe::Partial => CardSafe::Partial,
             Safe::No => CardSafe::No,
         };
-        let marker_text = format!("m:{}", g.marker);
+        let marker_text = g.marker_text.clone();
         let input = CardInput {
             t: g.now.max(0) as u64,
             marker: &marker_text,
@@ -969,9 +974,11 @@ where
             .collect();
 
         let marker = v.last_seq;
-        let sections = schema.brief(v, now, limit, basis);
+        let head_text = marker_text(head_marker(v));
+        // `m:none` means from the very start: no basis for the plugin sections
+        let sections = schema.brief(v, now, limit, basis.filter(|s| *s != BEFORE_FIRST));
         // legacy: the last 40 events when there is no basis
-        let lo = basis.map_or_else(|| marker.saturating_sub(39), |s| s.saturating_add(1));
+        let lo = basis.map_or_else(|| marker.saturating_sub(39), first_unseen);
         let floor = lo.saturating_sub(1);
         let mine = |m: &flynnos_items::model::Meta| match sid {
             Some(s) => m.session == s,
@@ -1006,14 +1013,14 @@ where
         ch.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
         let total = ch.len();
         let recent: Vec<Value> = ch.into_iter().take(limit).map(|(_, j)| j).collect();
-        let changes = json!({"since": basis.map(|s| format!("m:{s}")), "total": total,
+        let changes = json!({"since": basis.map(marker_text), "total": total,
             "shown": recent.len(), "recent": recent,
             "more": if total > limit {
                 if lo == 0 { json!({"tool": "history", "arguments": {"limit": 50}}) }
                 else { json!({"tool": "history", "arguments": {"since": format!("m:{floor}"), "limit": 50}}) }
             } else { Value::Null }});
         let drift = (basis.is_some() && n_others as u64 >= self.brief_cfg.drift_quiet).then(|| {
-            json!({"changes": n_others, "since": basis.map(|s| format!("m:{s}")),
+            json!({"changes": n_others, "since": basis.map(marker_text),
                 "by": by_others.iter().take(5).collect::<Vec<_>>()})
         });
 
@@ -1170,6 +1177,7 @@ where
 
         let mut g = Gathered {
             marker,
+            marker_text: head_text,
             now,
             now_local: self.local(now),
             today: self.cfg.time_zone.date(now),

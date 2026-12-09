@@ -82,7 +82,19 @@ jobs:
           tar -xzf "$d/pdfium.tgz" -C "$d"
           echo "FLYNNOS_PDFIUM_LIB=$d/lib/libpdfium.so" >> "$GITHUB_ENV"
           echo "FLYNNOS_REQUIRE_PDFIUM=1" >> "$GITHUB_ENV"
+      # The sextant golden harness writes each actual text here when a
+      # golden differs (FT-389); the upload below keeps it for a re-bless.
+      - name: Set the golden actual dir
+        run: echo "GOLDEN_ACTUAL_DIR=$RUNNER_TEMP/golden-actual" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked --no-fail-fast
+      - name: Upload the golden actuals (on failure)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: golden-actual-${{ matrix.os }}
+          path: ${{ runner.temp }}/golden-actual
+          if-no-files-found: ignore
+          retention-days: 7
 
       # GEM CHECK, pull requests only: the things this PR adds or changes need
       # a written GEM page with a current spec_hash (docs/gem/README.md). It

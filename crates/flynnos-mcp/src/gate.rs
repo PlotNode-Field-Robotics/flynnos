@@ -458,11 +458,11 @@ where
             (
                 self.rules_for(v, agent, focus),
                 self.card_checkpoint(v, agent, focus),
-                v.last_seq,
+                crate::core::head_marker(v),
                 now,
             )
         });
-        let marker_text = format!("m:{marker}");
+        let marker_text = crate::core::marker_text(marker);
         let input = CardInput {
             t: now.max(0) as u64,
             marker: &marker_text,
