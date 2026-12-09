@@ -39,6 +39,9 @@
   data-palette
   aria-label="Commands"
   onclose={() => {
+    // a late close event of an earlier closing must not shut a palette that
+    // has been opened again since
+    if (dlg?.open) return;
     palette.open = false;
     // some browsers keep focus on the hidden field, which would swallow keys
     input?.blur();
