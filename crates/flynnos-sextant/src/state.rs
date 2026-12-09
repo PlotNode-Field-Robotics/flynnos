@@ -571,6 +571,24 @@ impl Sextant {
             .collect()
     }
 
+    /// Sessions that wrote (`writes > 0`) and have made no call for at least
+    /// `quiet_ms` but for less than `max_age_ms`, oldest id first. The upper
+    /// bound keeps a first start from reaching back through the whole
+    /// retention window. A session that never wrote is never listed.
+    pub fn quiet_sessions(&self, quiet_ms: i64, max_age_ms: i64) -> Vec<Session> {
+        let now = self.clock.now_ms();
+        self.lock()
+            .st
+            .sessions
+            .values()
+            .filter(|s| {
+                let idle = now - s.last_call_ms;
+                s.writes > 0 && idle >= quiet_ms && idle < max_age_ms
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Live and idle sessions with their status (the `@sessions` registry).
     pub fn registry(&self) -> Vec<(Session, SessionStatus)> {
         let now = self.clock.now_ms();

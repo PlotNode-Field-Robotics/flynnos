@@ -132,6 +132,18 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
                 &[("error", &e.to_string())],
             ),
         }
+        match crate::checkpoint::spawn(
+            Arc::clone(&rt.tron),
+            Arc::clone(&svc.sextant),
+            rt.config.records.quiet_ms(),
+            rt.shutdown.clone(),
+        ) {
+            Ok(h) => handles.push(h),
+            Err(e) => logging::warn(
+                "checkpoint task did not start",
+                &[("error", &e.to_string())],
+            ),
+        }
     }
     Ok(handles)
 }
