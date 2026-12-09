@@ -73,20 +73,28 @@ pub fn entries_in(surface: &str, json: &Value) -> Vec<Entry> {
         if let Some(v) = servers.get("flynnos")
             && let Some(cmd) = v.get("command").and_then(Value::as_str)
         {
-            out.push(Entry {
-                surface: label,
-                command: cmd.to_string(),
-                args: v
-                    .get("args")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            });
+            let args: Vec<String> = v
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            // the same line twice in one file (top level and a project) is
+            // one app, not two sharing a key
+            if !out
+                .iter()
+                .any(|e: &Entry| e.command == cmd && e.args == args)
+            {
+                out.push(Entry {
+                    surface: label,
+                    command: cmd.to_string(),
+                    args,
+                });
+            }
         }
     };
     if let Some(s) = json.get("mcpServers") {
@@ -111,10 +119,18 @@ pub fn unwrap_bridge(e: &Entry) -> (String, Vec<String>, bool) {
     if !is_bridge {
         return (e.command.clone(), e.args.clone(), false);
     }
-    let mut rest = e.args.as_slice();
-    if rest.first().is_some_and(|a| a == "--") {
-        rest = &rest[1..];
-    }
+    // the ssh line starts after `--`, or at the first non-flag argument
+    let rest = match e.args.iter().position(|a| a == "--") {
+        Some(i) => &e.args[i + 1..],
+        None => {
+            let i = e
+                .args
+                .iter()
+                .position(|a| !a.starts_with('-'))
+                .unwrap_or(e.args.len());
+            &e.args[i..]
+        }
+    };
     match rest.split_first() {
         Some((cmd, args)) => (cmd.clone(), args.to_vec(), true),
         None => (String::new(), Vec::new(), true),
@@ -124,7 +140,14 @@ pub fn unwrap_bridge(e: &Entry) -> (String, Vec<String>, bool) {
 /// What an ssh command line says, as far as the doctor cares.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SshLine {
+    /// The last `-i` (kept for callers that want one).
     pub key: Option<String>,
+    /// Every key ssh may offer: each `-i`, then each `-o IdentityFile`.
+    pub keys: Vec<String>,
+    /// `-l USER`.
+    pub login: Option<String>,
+    /// `-p PORT`.
+    pub port: Option<String>,
     pub options: Vec<(String, String)>,
     /// `user@host` (or a bare host).
     pub target: Option<String>,
@@ -134,16 +157,28 @@ pub struct SshLine {
 /// operand as the target. Flags that take a value are skipped with it.
 pub fn parse_ssh(args: &[String]) -> SshLine {
     const WITH_VALUE: &[&str] = &[
-        "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-J", "-L", "-l", "-m", "-O", "-p", "-Q", "-R",
-        "-S", "-W", "-w", "-B",
+        "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-J", "-L", "-m", "-O", "-Q", "-R", "-S", "-W",
+        "-w", "-B",
     ];
     let mut s = SshLine::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "-i" {
-            s.key = it.next().cloned();
+            if let Some(k) = it.next() {
+                s.key = Some(k.clone());
+                s.keys.push(k.clone());
+            }
         } else if let Some(k) = a.strip_prefix("-i").filter(|k| !k.is_empty()) {
             s.key = Some(k.to_string());
+            s.keys.push(k.to_string());
+        } else if a == "-l" {
+            s.login = s.login.take().or_else(|| it.next().cloned());
+        } else if let Some(u) = a.strip_prefix("-l").filter(|u| !u.is_empty()) {
+            s.login = s.login.take().or_else(|| Some(u.to_string()));
+        } else if a == "-p" {
+            s.port = s.port.take().or_else(|| it.next().cloned());
+        } else if let Some(n) = a.strip_prefix("-p").filter(|n| !n.is_empty()) {
+            s.port = s.port.take().or_else(|| Some(n.to_string()));
         } else if a == "-o" {
             if let Some(o) = it.next() {
                 push_opt(&mut s, o);
@@ -161,6 +196,13 @@ pub fn parse_ssh(args: &[String]) -> SshLine {
             break;
         }
     }
+    let extra: Vec<String> = s
+        .options
+        .iter()
+        .filter(|(k, _)| k == "identityfile")
+        .map(|(_, v)| v.clone())
+        .collect();
+    s.keys.extend(extra);
     s
 }
 
@@ -169,8 +211,18 @@ fn push_opt(s: &mut SshLine, o: &str) {
         .split_once('=')
         .or_else(|| o.split_once(' '))
         .unwrap_or((o, ""));
+    let v = v.trim();
+    let v = v
+        .strip_prefix('"')
+        .and_then(|x| x.strip_suffix('"'))
+        .unwrap_or(v);
     s.options
-        .push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        .push((k.trim().to_ascii_lowercase(), v.to_string()));
+}
+
+/// An ssh yes/no option value that means yes.
+fn yes(v: &str) -> bool {
+    v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true")
 }
 
 impl SshLine {
@@ -181,14 +233,29 @@ impl SshLine {
             .map(|(_, v)| v.as_str())
     }
 
-    /// `(user, host)` from the target or `-o User=`.
+    /// `(user, host)`: the target's `user@` first, then `-l`, then
+    /// `-o User=`, as ssh decides.
     pub fn user_host(&self) -> (Option<String>, Option<String>) {
+        let fallback = || {
+            self.login
+                .clone()
+                .or_else(|| self.opt("user").map(str::to_string))
+        };
         let Some(t) = &self.target else {
-            return (self.opt("user").map(str::to_string), None);
+            return (fallback(), None);
         };
         match t.rsplit_once('@') {
             Some((u, h)) => (Some(u.to_string()), Some(h.to_string())),
-            None => (self.opt("user").map(str::to_string), Some(t.clone())),
+            None => (fallback(), Some(t.clone())),
+        }
+    }
+
+    /// The name known_hosts files it under: `host`, or `[host]:port` off 22.
+    pub fn known_hosts_name(&self, host: &str) -> String {
+        let host = self.opt("hostkeyalias").unwrap_or(host);
+        match self.port.as_deref().or_else(|| self.opt("port")) {
+            Some(p) if p != "22" => format!("[{host}]:{p}"),
+            _ => host.to_string(),
         }
     }
 }
@@ -198,8 +265,19 @@ pub trait Probe {
     /// `(is a regular file, mode bits)`, or `None` when it does not exist.
     fn file(&self, p: &Path) -> Option<(bool, u32)>;
     fn read(&self, p: &Path) -> Option<String>;
-    /// Whether `host` is in the user's known hosts.
-    fn host_known(&self, host: &str) -> bool;
+    /// Whether `name` (`host` or `[host]:port`) is in the known hosts
+    /// (`file` when ssh is told to use another one).
+    fn host_known(&self, name: &str, file: Option<&str>) -> bool;
+    /// The home directory, for `~/` in key paths.
+    fn home(&self) -> Option<PathBuf>;
+}
+
+/// A key path as ssh reads it: `~/` is the home directory.
+fn expand(key: &str, home: Option<&Path>) -> PathBuf {
+    match (key.strip_prefix("~/"), home) {
+        (Some(rest), Some(h)) => h.join(rest),
+        _ => PathBuf::from(key),
+    }
 }
 
 /// The SHA256 fingerprint of a `.pub` file's text (`type base64 [comment]`).
@@ -266,7 +344,7 @@ pub fn check(entries: &[Entry], p: &dyn Probe) -> Vec<Finding> {
                 "ssh may offer another key first and sign in as the wrong surface",
             ),
         ] {
-            if s.opt(opt).is_some_and(|v| v.eq_ignore_ascii_case("yes")) {
+            if s.opt(opt).is_some_and(yes) {
                 add(Level::Ok, "options", format!("{opt}=yes"));
             } else {
                 add(
@@ -295,60 +373,81 @@ pub fn check(entries: &[Entry], p: &dyn Probe) -> Vec<Finding> {
             ),
             None => add(Level::Fail, "user", "no user@ in the target".into()),
         }
+        let lax = s
+            .opt("stricthostkeychecking")
+            .is_some_and(|v| v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("accept-new"));
         match &host {
-            Some(h) if p.host_known(h) => add(Level::Ok, "host key", format!("{h} is known")),
-            Some(h) => add(
-                Level::Fail,
-                "host key",
-                format!(
-                    "{h} is not in known_hosts: connect once by hand (ssh {SERVICE_USER}@{h}) and check the key"
-                ),
-            ),
+            Some(h) => {
+                let name = s.known_hosts_name(h);
+                let file = s.opt("userknownhostsfile");
+                if p.host_known(&name, file) {
+                    add(Level::Ok, "host key", format!("{name} is known"));
+                } else {
+                    add(
+                        if lax { Level::Warn } else { Level::Fail },
+                        "host key",
+                        format!(
+                            "{name} is not in known_hosts (a Host alias in ~/.ssh/config is not resolved here): connect once by hand (ssh {SERVICE_USER}@{h}) and check the key"
+                        ),
+                    );
+                }
+            }
             None => add(Level::Fail, "host key", "no host in the command".into()),
         }
-        let Some(key) = &s.key else {
+        if s.keys.is_empty() {
             add(
                 Level::Fail,
                 "key",
                 "no -i KEY: one key per surface is how ARCADE tells the apps apart".into(),
             );
             continue;
-        };
-        let kp = PathBuf::from(key);
-        match p.file(&kp) {
-            None => add(Level::Fail, "key", format!("{key} does not exist")),
-            Some((false, _)) => add(Level::Fail, "key", format!("{key} is not a regular file")),
-            Some((true, mode)) if mode & 0o077 != 0 => add(
-                Level::Fail,
-                "key",
-                format!(
-                    "{key} is mode {:o}; ssh refuses a key others can read: chmod 600",
-                    mode & 0o777
-                ),
-            ),
-            Some((true, _)) => add(Level::Ok, "key", key.clone()),
         }
-        let pubp = PathBuf::from(format!("{key}.pub"));
-        match p.read(&pubp).as_deref().and_then(pub_fingerprint) {
-            Some(fp) => {
-                if let Some((other, _)) = seen_keys.iter().find(|(_, k)| *k == fp) {
-                    add(
-                        Level::Fail,
-                        "one key each",
-                        format!("same key as {other}: give this app its own key"),
-                    );
-                }
-                seen_keys.push((e.surface.clone(), fp.clone()));
-                add(Level::Ok, "fingerprint", fp);
-            }
-            None => add(
-                Level::Warn,
-                "fingerprint",
-                format!(
-                    "{} is missing or unreadable: the fingerprint for [sextant.ssh_keys] is unknown",
-                    pubp.display()
+        let home = p.home();
+        for key in &s.keys {
+            let kp = expand(key, home.as_deref());
+            match p.file(&kp) {
+                None => add(Level::Fail, "key", format!("{key} does not exist")),
+                Some((false, _)) => add(Level::Fail, "key", format!("{key} is not a regular file")),
+                Some((true, mode)) if mode & 0o077 != 0 => add(
+                    Level::Fail,
+                    "key",
+                    format!(
+                        "{key} is mode {:o}; ssh refuses a key others can read: chmod 600",
+                        mode & 0o777
+                    ),
                 ),
-            ),
+                Some((true, mode)) if mode & 0o400 == 0 => add(
+                    Level::Fail,
+                    "key",
+                    format!(
+                        "{key} is mode {:o}; you cannot read it yourself: chmod 600",
+                        mode & 0o777
+                    ),
+                ),
+                Some((true, _)) => add(Level::Ok, "key", key.clone()),
+            }
+            let pubp = PathBuf::from(format!("{}.pub", kp.display()));
+            match p.read(&pubp).as_deref().and_then(pub_fingerprint) {
+                Some(fp) => {
+                    if let Some((other, _)) = seen_keys.iter().find(|(_, k)| *k == fp) {
+                        add(
+                            Level::Fail,
+                            "one key each",
+                            format!("same key as {other}: give this app its own key"),
+                        );
+                    }
+                    seen_keys.push((e.surface.clone(), fp.clone()));
+                    add(Level::Ok, "fingerprint", fp);
+                }
+                None => add(
+                    Level::Warn,
+                    "fingerprint",
+                    format!(
+                        "{} is missing or unreadable: the fingerprint for [sextant.ssh_keys] is unknown",
+                        pubp.display()
+                    ),
+                ),
+            }
         }
     }
     f
@@ -415,24 +514,54 @@ pub fn live(e: &Entry) -> Finding {
         check: "live",
         detail,
     };
+    use std::os::unix::process::CommandExt;
+    // its own process group, so a wrapper's ssh (or a ControlPersist
+    // master) dies with it
     let child = Command::new(&e.command)
         .args(&e.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(err) => return fin(Level::Fail, format!("cannot start {}: {err}", e.command)),
     };
+    let kill_group = |child: &mut std::process::Child| {
+        // the whole group (no unsafe here: kill(1) does it)
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let stdout = child.stdout.take();
     std::thread::spawn(move || {
-        let mut line = String::new();
+        // the first line that is a JSON answer to our id; banners are skipped
+        let mut found = String::new();
         if let Some(o) = stdout {
-            let _ = BufReader::new(o).read_line(&mut line);
+            for line in BufReader::new(o).lines().map_while(Result::ok).take(50) {
+                if serde_json::from_str::<Value>(&line).is_ok_and(|v| v["id"] == 1) {
+                    found = line;
+                    break;
+                }
+            }
         }
-        let _ = tx.send(line);
+        let _ = tx.send(found);
+    });
+    let (etx, erx) = std::sync::mpsc::channel();
+    let stderr_pipe = child.stderr.take();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(e) = stderr_pipe {
+            use std::io::Read;
+            let _ = e.take(64 * 1024).read_to_end(&mut buf);
+        }
+        let _ = etx.send(String::from_utf8_lossy(&buf).into_owned());
     });
     if let Some(mut i) = child.stdin.take() {
         let _ = writeln!(i, "{}", initialize_line());
@@ -440,10 +569,9 @@ pub fn live(e: &Entry) -> Finding {
         // keep stdin open until the answer arrives; dropped below
         let answer = rx.recv_timeout(LIVE_TIMEOUT);
         drop(i);
-        let _ = child.kill();
-        let out = child.wait_with_output();
-        let stderr = out
-            .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+        kill_group(&mut child);
+        let stderr = erx
+            .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap_or_default();
         return match answer {
             Ok(a) if !a.trim().is_empty() => match read_initialize(&a) {
@@ -461,7 +589,7 @@ pub fn live(e: &Entry) -> Finding {
             ),
         };
     }
-    let _ = child.kill();
+    kill_group(&mut child);
     fin(Level::Fail, "cannot write to the command".into())
 }
 
@@ -471,19 +599,30 @@ pub struct System;
 impl Probe for System {
     fn file(&self, p: &Path) -> Option<(bool, u32)> {
         use std::os::unix::fs::PermissionsExt;
-        let m = std::fs::symlink_metadata(p).ok()?;
+        // ssh follows a symlinked key, so the doctor does too
+        let m = std::fs::metadata(p).ok()?;
         Some((m.file_type().is_file(), m.permissions().mode()))
     }
     fn read(&self, p: &Path) -> Option<String> {
+        // never block on a FIFO or read a device
+        if !std::fs::metadata(p).ok()?.is_file() {
+            return None;
+        }
         std::fs::read_to_string(p).ok()
     }
-    fn host_known(&self, host: &str) -> bool {
-        Command::new("ssh-keygen")
-            .args(["-F", host])
-            .stdout(Stdio::null())
+    fn host_known(&self, name: &str, file: Option<&str>) -> bool {
+        let mut c = Command::new("ssh-keygen");
+        c.args(["-F", name]);
+        if let Some(f) = file.and_then(|f| f.split_whitespace().next()) {
+            c.arg("-f").arg(expand(f, self.home().as_deref()));
+        }
+        c.stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
+    }
+    fn home(&self) -> Option<PathBuf> {
+        std::env::var_os("HOME").map(PathBuf::from)
     }
 }
 
@@ -529,20 +668,26 @@ pub fn render(f: &[Finding]) -> (String, u8) {
 /// `flynnos bridge doctor [--live]`.
 pub fn doctor(home: &Path, run_live: bool) -> (String, u8) {
     let mut entries = Vec::new();
+    let mut bad = Vec::new();
     for (surface, path) in config_files(home) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
         match serde_json::from_str::<Value>(&text) {
             Ok(j) => entries.extend(entries_in(&surface, &j)),
-            Err(_) => entries.push(Entry {
+            Err(e) => bad.push(Finding {
+                level: Level::Fail,
                 surface,
-                command: String::new(),
-                args: vec![],
+                check: "config",
+                detail: format!(
+                    "{} is not valid JSON ({e}): the app cannot read it either",
+                    path.display()
+                ),
             }),
         }
     }
-    let mut f = check(&entries, &System);
+    let mut f = bad;
+    f.extend(check(&entries, &System));
     if run_live {
         for e in entries.iter().filter(|e| !e.command.is_empty()) {
             f.push(live(e));
@@ -570,8 +715,11 @@ mod tests {
         fn read(&self, p: &Path) -> Option<String> {
             self.texts.get(p).cloned()
         }
-        fn host_known(&self, host: &str) -> bool {
-            self.known.iter().any(|h| h == host)
+        fn host_known(&self, name: &str, _file: Option<&str>) -> bool {
+            self.known.iter().any(|h| h == name)
+        }
+        fn home(&self) -> Option<PathBuf> {
+            Some(PathBuf::from("/home/t"))
         }
     }
 
@@ -762,6 +910,102 @@ mod tests {
             })
             .2
         );
+    }
+
+    fn line(a: &[&str]) -> Entry {
+        Entry {
+            surface: "x".into(),
+            command: "ssh".into(),
+            args: a.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn working_lines_written_other_ways_are_not_failed() {
+        let mut p = fake(&[("/home/t/.ssh/k", 1, 0o600), ("/k2", 2, 0o400)]);
+        p.known.push("[arcade.example]:2222".into());
+        // -l user, -p port, ~ key, BatchMode=true, quoted yes, IdentityFile
+        let e = line(&[
+            "-o",
+            "BatchMode=true",
+            "-o",
+            "IdentitiesOnly=\"yes\"",
+            "-p",
+            "2222",
+            "-l",
+            "flynnos",
+            "-i",
+            "~/.ssh/k",
+            "-o",
+            "IdentityFile=/k2",
+            "-o",
+            "ServerAliveInterval=15",
+            "arcade.example",
+        ]);
+        let f = check(&[e], &p);
+        assert!(fails(&f).is_empty(), "{:?}", fails(&f));
+        assert!(
+            f.iter()
+                .any(|x| x.check == "host key" && x.detail.starts_with("[arcade.example]:2222"))
+        );
+        // both keys are checked; the second has its own fingerprint
+        assert_eq!(f.iter().filter(|x| x.check == "fingerprint").count(), 2);
+        // user@ wins over -l, and -l over -o User
+        let s = parse_ssh(&line(&["-l", "a", "-o", "User=b", "c@h"]).args);
+        assert_eq!(s.user_host().0.as_deref(), Some("c"));
+        let s = parse_ssh(&line(&["-o", "User=b", "-lflynnos", "h"]).args);
+        assert_eq!(s.user_host().0.as_deref(), Some("flynnos"));
+        assert_eq!(
+            parse_ssh(&line(&["-p22", "h"]).args).known_hosts_name("h"),
+            "h"
+        );
+    }
+
+    #[test]
+    fn a_lax_host_check_warns_and_an_unreadable_key_fails() {
+        let mut p = fake(&[("/k", 1, 0o200)]);
+        p.known.clear();
+        let mut e = entry("x", "/k");
+        e.args.splice(
+            0..0,
+            [
+                "-o".to_string(),
+                "StrictHostKeyChecking=accept-new".to_string(),
+            ],
+        );
+        let f = check(&[e], &p);
+        assert!(
+            f.iter()
+                .any(|x| x.check == "host key" && x.level == Level::Warn)
+        );
+        assert!(
+            fails(&f)
+                .iter()
+                .any(|s| s.contains("cannot read it yourself")),
+            "{:?}",
+            fails(&f)
+        );
+    }
+
+    #[test]
+    fn one_line_twice_in_a_file_is_one_app_and_bridge_flags_are_skipped() {
+        let srv = json!({"flynnos": {"command": "ssh", "args": ["-i", "/k", "flynnos@h"]}});
+        let j = json!({"mcpServers": srv, "projects": {"/a": {"mcpServers": srv}, "/b": {"mcpServers": srv}}});
+        assert_eq!(entries_in("code", &j).len(), 1);
+        let e = Entry {
+            surface: "x".into(),
+            command: "flynnos-bridge".into(),
+            args: vec!["--quiet".into(), "--".into(), "ssh".into(), "h".into()],
+        };
+        let (cmd, args, wrapped) = unwrap_bridge(&e);
+        assert!(wrapped);
+        assert_eq!((cmd.as_str(), args), ("ssh", vec!["h".to_string()]));
+        let e = Entry {
+            surface: "x".into(),
+            command: "flynnos-bridge".into(),
+            args: vec!["--quiet".into(), "/usr/bin/ssh".into(), "h".into()],
+        };
+        assert_eq!(unwrap_bridge(&e).0, "/usr/bin/ssh");
     }
 
     #[test]

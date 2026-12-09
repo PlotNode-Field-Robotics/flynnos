@@ -15,7 +15,7 @@ spec_hash: e5f635834554704c
 - no two apps share one key;
 - the entry is wrapped by `flynnos-bridge`, so sleep or a network change needs no app restart (a warning if not).
 
-An entry wrapped as `flynnos-bridge -- ssh …` is checked through to its ssh line.
+An entry wrapped as `flynnos-bridge -- ssh …` is checked through to its ssh line. The fingerprint comes from the `.pub` file next to the key; only `--live` proves ARCADE accepts the key itself.
 
 ```sh
 flynnos bridge doctor          # the checks above, no network
