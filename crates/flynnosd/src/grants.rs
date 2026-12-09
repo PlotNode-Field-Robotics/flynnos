@@ -46,8 +46,9 @@ pub fn run(ctx: &Ctx, g: &Grants) -> Result<u8, String> {
 fn auth_dir(ctx: &Ctx) -> Result<AuthDir, String> {
     if !ctx.dirs.data.is_dir() {
         return Err(format!(
-            "no data dir at {} (is this the service's user and config?)",
-            ctx.dirs.data.display()
+            "no data dir at {} (config used: {}; is this the service's user and config?)",
+            ctx.dirs.data.display(),
+            ctx.config_file.display()
         ));
     }
     AuthDir::open(ctx.dirs.data.join(AUTH_DIR)).map_err(|e| e.to_string())
