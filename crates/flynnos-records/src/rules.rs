@@ -613,7 +613,7 @@ pub fn pack() -> RulePack {
         plugin: "records",
         rules: vec![
             RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_010, RC_011, RC_012,
-            RC_013, RC_020, RC_021, RC_022, RC_023,
+            RC_013, RC_014, RC_020, RC_021, RC_022, RC_023,
         ],
     }
 }
