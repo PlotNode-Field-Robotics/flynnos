@@ -5,7 +5,10 @@
 //! go through the normal MCP write path as PERISCOPE's own agent:
 //!
 //! - **a link** `FT-n references gh:owner/repo#N` when a pull request names
-//!   `FT-n` (auto-link; checked first, so it is never linked twice);
+//!   `FT-n` (auto-link; checked first, so it is never linked twice). An open
+//!   pull request links only when its branch is in the repository itself or
+//!   its author is an owner, member or collaborator; a fork PR from anyone
+//!   links nothing until it is merged;
 //! - **a comment**: on each ticket a merged pull request names ("PR
 //!   owner/repo#N merged"), and, when the config names an events ticket, one
 //!   line there per meaningful event (merged, main red, main green again, a
@@ -138,9 +141,14 @@ pub fn writes_for(
         let Some(st) = p.state.get(&cfg.repo) else {
             continue;
         };
+        // an open pull request links only when its branch is the
+        // repository's own or its author may write there (a fork PR from
+        // anyone must not write into the ledger); a merged one always (a
+        // maintainer merged it)
         for pr in st
             .open
             .iter()
+            .filter(|p| p.trusted)
             .chain(st.closed.iter().filter(|p| p.merged_ms.is_some()))
         {
             for t in pr
@@ -207,7 +215,13 @@ pub struct Pending {
     pub write: Write,
     /// Refusals so far.
     pub tries: u32,
+    /// When it was queued (ms): a write that keeps waiting on a claimed
+    /// ticket is dropped after [`MAX_WAIT_MS`].
+    pub since_ms: i64,
 }
+
+/// How long a write may wait on a claimed ticket.
+pub const MAX_WAIT_MS: i64 = 7 * 24 * 3600 * 1000;
 
 /// How one send went.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,8 +229,11 @@ pub enum Outcome {
     /// Written, or already there.
     Done,
     /// The ledger refused it; `gone` when it never can succeed (no such
-    /// ticket), so it is dropped at once.
+    /// ticket, or a closed one), so it is dropped at once.
     Refused { gone: bool },
+    /// The ticket is claimed by someone else: keep it without counting a
+    /// try, until it has waited [`MAX_WAIT_MS`].
+    Wait,
     /// The door failed: keep it as it is and stop this turn.
     Unreachable,
 }
@@ -226,6 +243,21 @@ pub enum Outcome {
 pub struct Outbox {
     done: VecDeque<String>,
     pending: VecDeque<Pending>,
+}
+
+/// What [`Outbox::offer`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Offered {
+    pub queued: bool,
+    /// A write dropped to keep the queue bounded (its key).
+    pub dropped: Option<String>,
+}
+
+impl Offered {
+    /// Whether the outbox changed (and must be saved).
+    pub fn changed(&self) -> bool {
+        self.queued || self.dropped.is_some()
+    }
 }
 
 impl Outbox {
@@ -243,20 +275,50 @@ impl Outbox {
     }
 
     /// Queue `write` under `key` unless it is done or already waiting.
-    /// Returns the key of a write dropped to keep the queue bounded.
-    pub fn offer(&mut self, key: String, write: Write) -> Option<String> {
+    ///
+    /// The queue is bounded, and a comment is never evicted for a link: a
+    /// link is derived again on every poll, a merge comment only once. So a
+    /// full queue refuses a new link; a new comment evicts the oldest link,
+    /// or, when only comments wait, the oldest comment.
+    pub fn offer(&mut self, key: String, write: Write, now_ms: i64) -> Offered {
         if self.is_done(&key) || self.pending.iter().any(|p| p.key == key) {
-            return None;
+            return Offered::default();
+        }
+        let is_link = matches!(write, Write::Link { .. });
+        if self.pending.len() >= KEEP_PENDING {
+            if is_link {
+                return Offered {
+                    queued: false,
+                    dropped: Some(key),
+                };
+            }
+            let i = self
+                .pending
+                .iter()
+                .position(|p| matches!(p.write, Write::Link { .. }))
+                .unwrap_or(0);
+            let dropped = self.pending.remove(i).map(|p| p.key);
+            self.pending.push_back(Pending {
+                key,
+                write,
+                tries: 0,
+                since_ms: now_ms,
+            });
+            return Offered {
+                queued: true,
+                dropped,
+            };
         }
         self.pending.push_back(Pending {
             key,
             write,
             tries: 0,
+            since_ms: now_ms,
         });
-        if self.pending.len() > KEEP_PENDING {
-            return self.pending.pop_front().map(|p| p.key);
+        Offered {
+            queued: true,
+            dropped: None,
         }
-        None
     }
 
     pub fn pending(&self) -> impl Iterator<Item = &Pending> {
@@ -269,8 +331,8 @@ impl Outbox {
     }
 
     /// Record how sending `key` went. Returns true when the write was
-    /// dropped after a refusal.
-    pub fn settle(&mut self, key: &str, outcome: &Outcome) -> bool {
+    /// dropped (refused for good, or waited too long).
+    pub fn settle(&mut self, key: &str, outcome: &Outcome, now_ms: i64) -> bool {
         let Some(i) = self.pending.iter().position(|p| p.key == key) else {
             return false;
         };
@@ -292,6 +354,15 @@ impl Outbox {
                     false
                 }
             }
+            Outcome::Wait => {
+                if now_ms - self.pending[i].since_ms > MAX_WAIT_MS {
+                    self.pending.remove(i);
+                    self.mark_done(key.to_string());
+                    true
+                } else {
+                    false
+                }
+            }
             Outcome::Unreachable => false,
         }
     }
@@ -304,6 +375,7 @@ impl Outbox {
                 let mut v = p.write.to_json();
                 v["key"] = json!(p.key);
                 v["tries"] = json!(p.tries);
+                v["since"] = json!(p.since_ms);
                 v
             }).collect::<Vec<_>>(),
         })
@@ -323,8 +395,12 @@ impl Outbox {
         }
         for p in v["pending"].as_array().into_iter().flatten() {
             if let (Some(key), Some(write)) = (p["key"].as_str(), Write::from_json(p)) {
-                o.offer(key.chars().take(400).collect(), write);
-                if let Some(last) = o.pending.back_mut() {
+                let since = p["since"].as_i64().unwrap_or(0);
+                // only the write just queued takes the saved tries
+                if o.offer(key.chars().take(400).collect(), write, since)
+                    .queued
+                    && let Some(last) = o.pending.back_mut()
+                {
                     last.tries = p["tries"]
                         .as_u64()
                         .and_then(|t| u32::try_from(t).ok())
@@ -380,6 +456,33 @@ pub mod calls {
     /// The `comment` call.
     pub fn comment(ticket: &str, body: &str, key: &str) -> Value {
         json!({"id": ticket, "body": body, "idempotency_key": idempotency_key(key)})
+    }
+
+    /// The error codes of a reply: the error's own and each problem's.
+    pub fn codes(reply: &Value) -> Vec<String> {
+        let e = &reply["error"];
+        let mut out: Vec<String> = e["code"].as_str().map(str::to_string).into_iter().collect();
+        for p in e["problems"].as_array().into_iter().flatten() {
+            if let Some(c) = p["code"].as_str() {
+                out.push(c.to_string());
+            }
+        }
+        out
+    }
+
+    /// How a refused reply is settled: a claimed (locked) ticket waits; a
+    /// missing or closed one (`not_found`, `illegal_state`) is gone for
+    /// good; anything else counts a try.
+    pub fn refused(reply: &Value) -> super::Outcome {
+        let c = codes(reply);
+        let has = |k: &str| c.iter().any(|x| x == k);
+        if has("not_found") || has("illegal_state") {
+            super::Outcome::Refused { gone: true }
+        } else if has("locked") {
+            super::Outcome::Wait
+        } else {
+            super::Outcome::Refused { gone: false }
+        }
     }
 
     /// Whether an error reply means the ticket is not there (so retrying

@@ -388,9 +388,20 @@ impl Config {
         self.state_dir.join("outbox.json")
     }
 
-    /// Job lists one poll may read in all: what the rate cap leaves after
-    /// the five lists per repository, at most [`MAX_JOB_READS`]. So adding
-    /// jobs never makes a config the cap accepted send more than the cap.
+    /// Job lists a poll of `polled` repositories may read: its share
+    /// (rounded down) of [`Config::job_budget`]. Each token's repositories
+    /// are polled on their own schedule, so each poll takes only the share
+    /// of the repositories it reads: in one interval the shares add up to
+    /// at most the whole budget, however the schedules drift.
+    pub fn job_budget_for(&self, polled: usize) -> usize {
+        let n = self.repos.len().max(1);
+        self.job_budget().saturating_mul(polled.min(n)) / n
+    }
+
+    /// Job lists all repositories together may read per interval: what the
+    /// rate cap leaves after the five lists per repository, at most
+    /// [`MAX_JOB_READS`]. So adding jobs never makes a config the cap
+    /// accepted send more than the cap.
     pub fn job_budget(&self) -> usize {
         let used = requests_per_hour(self.repos.len(), self.interval_s);
         let spare_per_hour = MAX_REQUESTS_PER_HOUR.saturating_sub(used);

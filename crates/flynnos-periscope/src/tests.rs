@@ -902,6 +902,21 @@ mod ledger_writes {
     use super::*;
     use crate::ledger::*;
 
+    /// A PR whose branch lives in the repository itself.
+    fn own(mut p: Value) -> Value {
+        p["head"]["repo"] = json!({"full_name": "example/app"});
+        p["base"] = json!({"repo": {"full_name": "example/app"}});
+        p
+    }
+
+    /// A PR from a fork, by an author with this association.
+    fn fork(mut p: Value, assoc: &str) -> Value {
+        p["head"]["repo"] = json!({"full_name": "someone/app"});
+        p["base"] = json!({"repo": {"full_name": "example/app"}});
+        p["author_association"] = json!(assoc);
+        p
+    }
+
     fn watched() -> (Periscope, Vec<Event>) {
         let mut gh = Fake::default();
         // pr(): every body says "Sea: FT-7"
@@ -909,8 +924,12 @@ mod ledger_writes {
             "example/app",
             json!([
                 pr(1, "add x (FT-5)", "closed", Some("2026-01-10T11:00:00Z")),
-                pr(2, "open one", "open", None),
-                pr(3, "closed unmerged FT-9", "closed", None)
+                own(pr(2, "open one", "open", None)),
+                pr(3, "closed unmerged FT-9", "closed", None),
+                // a fork PR from anyone: never links while open
+                fork(pr(4, "fork names FT-8", "open", None), "NONE"),
+                // a fork PR from a collaborator: links
+                fork(pr(6, "helper FT-11", "open", None), "COLLABORATOR")
             ]),
             json!([run(
                 5,
@@ -936,15 +955,18 @@ mod ledger_writes {
             keys,
             [
                 "link:FT-7:example/app#2",
+                "link:FT-11:example/app#6",
+                "link:FT-7:example/app#6",
                 "link:FT-5:example/app#1",
                 "link:FT-7:example/app#1",
                 "comment:FT-5:example/app#1:merged",
                 "comment:FT-7:example/app#1:merged",
             ],
-            "an unmerged closed PR links nothing; no events ticket, no event lines"
+            "a fork PR by anyone (#4) and an unmerged closed PR link nothing; no events \
+             ticket, no event lines"
         );
         assert_eq!(
-            w[3].1,
+            w[5].1,
             Write::Comment {
                 ticket: "FT-5".into(),
                 body: "PR example/app#1 merged (observed on GitHub by PERISCOPE; the title is \
@@ -963,7 +985,18 @@ mod ledger_writes {
         assert!(matches!(lines[1], Write::Comment { body, .. }
             if body.contains("CI red on app's main (ci)") && body.ends_with("https://example.invalid/run/5")));
         // a bad events ticket is ignored
-        assert_eq!(writes_for(&p, &ev, Some("FT-0x")).len(), 5);
+        assert_eq!(writes_for(&p, &ev, Some("FT-0x")).len(), 7);
+        // the trust survives a restart (brief and the ledger read the file)
+        // (only open pull requests are saved; merged ones are not needed again)
+        let q = Periscope::from_saved(&p.to_json());
+        let open_links = |x: &Periscope| -> Vec<(String, Write)> {
+            writes_for(x, &[], None)
+                .into_iter()
+                .filter(|(k, _)| !k.ends_with("#1"))
+                .collect()
+        };
+        assert_eq!(open_links(&p).len(), 3);
+        assert_eq!(open_links(&q), open_links(&p));
         // a later poll with nothing new: links only (the outbox drops done ones)
         assert!(
             writes_for(&p, &[], None)
@@ -1019,70 +1052,143 @@ mod ledger_writes {
         }
     }
 
+    fn comment(t: &str) -> Write {
+        Write::Comment {
+            ticket: t.into(),
+            body: "b".into(),
+        }
+    }
+
     #[test]
     fn the_outbox_sends_each_write_once_and_gives_up_on_refusals() {
         let mut o = Outbox::default();
-        assert_eq!(o.offer("a".into(), link("FT-1", 1)), None);
-        o.offer("a".into(), link("FT-1", 1));
-        o.offer("b".into(), link("FT-2", 1));
-        o.offer("c".into(), link("FT-3", 1));
-        assert_eq!(o.pending().count(), 2 + 1);
+        assert!(o.offer("a".into(), link("FT-1", 1), 0).queued);
+        assert!(!o.offer("a".into(), link("FT-1", 1), 0).changed());
+        o.offer("b".into(), link("FT-2", 1), 0);
+        o.offer("c".into(), link("FT-3", 1), 0);
+        assert_eq!(o.pending().count(), 3);
         // done: never queued again
-        assert!(!o.settle("a", &Outcome::Done));
+        assert!(!o.settle("a", &Outcome::Done, 0));
         assert!(o.is_done("a"));
-        o.offer("a".into(), link("FT-1", 1));
+        assert!(!o.offer("a".into(), link("FT-1", 1), 0).changed());
         assert_eq!(o.pending().count(), 2);
         // unreachable: kept as is
-        assert!(!o.settle("b", &Outcome::Unreachable));
+        assert!(!o.settle("b", &Outcome::Unreachable, 0));
         assert_eq!(o.pending().next().unwrap().tries, 0);
         // refused: retried up to MAX_TRIES, then dropped and never offered again
         for _ in 1..MAX_TRIES {
-            assert!(!o.settle("b", &Outcome::Refused { gone: false }));
+            assert!(!o.settle("b", &Outcome::Refused { gone: false }, 0));
         }
-        assert!(o.settle("b", &Outcome::Refused { gone: false }));
+        assert!(o.settle("b", &Outcome::Refused { gone: false }, 0));
         assert!(o.is_done("b"));
-        // gone (no such ticket): dropped at once
-        assert!(o.settle("c", &Outcome::Refused { gone: true }));
+        // gone (no such ticket, or closed): dropped at once
+        assert!(o.settle("c", &Outcome::Refused { gone: true }, 0));
         assert_eq!(o.pending().count(), 0);
-        // the queue is bounded, oldest dropped
-        for i in 0..=KEEP_PENDING {
-            let dropped = o.offer(format!("k{i}"), link("FT-1", i as u64 + 1));
-            if i == KEEP_PENDING {
-                assert_eq!(dropped.as_deref(), Some("k0"));
-            }
+    }
+
+    #[test]
+    fn a_claimed_ticket_waits_without_spending_tries_until_too_old() {
+        let mut o = Outbox::default();
+        o.offer("a".into(), link("FT-1", 1), 1_000);
+        for _ in 0..(MAX_TRIES * 3) {
+            assert!(!o.settle("a", &Outcome::Wait, 2_000));
+        }
+        assert_eq!(o.pending().next().unwrap().tries, 0);
+        assert!(!o.settle("a", &Outcome::Wait, 1_000 + MAX_WAIT_MS));
+        assert!(o.settle("a", &Outcome::Wait, 1_001 + MAX_WAIT_MS));
+        assert!(o.is_done("a"));
+    }
+
+    #[test]
+    fn a_full_queue_never_evicts_a_comment_for_a_link() {
+        let mut o = Outbox::default();
+        o.offer("c0".into(), comment("FT-1"), 0);
+        for i in 1..KEEP_PENDING {
+            o.offer(format!("l{i}"), link("FT-1", i as u64), 0);
         }
         assert_eq!(o.pending().count(), KEEP_PENDING);
+        // a new link is refused (the newest link goes; it comes back next poll)
+        let r = o.offer("lnew".into(), link("FT-2", 1), 0);
+        assert_eq!(
+            r,
+            Offered {
+                queued: false,
+                dropped: Some("lnew".into())
+            }
+        );
+        assert!(r.changed());
+        // a new comment evicts the oldest link, never the comment
+        let r = o.offer("c1".into(), comment("FT-2"), 0);
+        assert_eq!(r.dropped.as_deref(), Some("l1"));
+        assert!(o.pending().any(|p| p.key == "c0"));
+        assert!(o.pending().any(|p| p.key == "c1"));
+        assert_eq!(o.pending().count(), KEEP_PENDING);
         assert_eq!(o.batch().len(), PER_TURN);
+        // only comments left: the oldest comment goes
+        let mut o = Outbox::default();
+        for i in 0..KEEP_PENDING {
+            o.offer(format!("c{i}"), comment("FT-1"), 0);
+        }
+        assert_eq!(
+            o.offer("cx".into(), comment("FT-1"), 0).dropped.as_deref(),
+            Some("c0")
+        );
+    }
+
+    #[test]
+    fn refusals_are_sorted_by_their_codes() {
+        let r = |v: Value| calls::refused(&v);
+        assert_eq!(
+            r(json!({"error": {"code": "not_found"}})),
+            Outcome::Refused { gone: true }
+        );
+        assert_eq!(
+            r(json!({"error": {"code": "illegal_state"}})),
+            Outcome::Refused { gone: true }
+        );
+        assert_eq!(
+            r(
+                json!({"error": {"code": "invalid_argument", "problems": [{"code": "illegal_state"}]}})
+            ),
+            Outcome::Refused { gone: true }
+        );
+        assert_eq!(r(json!({"error": {"code": "locked"}})), Outcome::Wait);
+        assert_eq!(
+            r(json!({"error": {"code": "conflict", "problems": [{"code": "locked"}]}})),
+            Outcome::Wait
+        );
+        assert_eq!(
+            r(json!({"error": {"code": "conflict"}})),
+            Outcome::Refused { gone: false }
+        );
     }
 
     #[test]
     fn the_outbox_survives_a_restart_and_distrusts_its_file() {
         let mut o = Outbox::default();
-        o.offer("a".into(), link("FT-1", 1));
-        o.offer(
-            "b".into(),
-            Write::Comment {
-                ticket: "FT-2".into(),
-                body: "x".into(),
-            },
-        );
-        o.settle("b", &Outcome::Refused { gone: false });
-        o.offer("c".into(), link("FT-3", 3));
-        o.settle("c", &Outcome::Done);
+        o.offer("a".into(), link("FT-1", 1), 5);
+        o.offer("b".into(), comment("FT-2"), 6);
+        o.settle("b", &Outcome::Refused { gone: false }, 7);
+        o.offer("c".into(), link("FT-3", 3), 8);
+        o.settle("c", &Outcome::Done, 9);
         let text = o.to_json().to_string();
         let back = Outbox::from_json(&serde_json::from_str(&text).unwrap());
         assert_eq!(back, o);
-        // a tampered file: bad tickets, bad repos and bad kinds are dropped
+        // a tampered file: bad tickets, bad repos and bad kinds are dropped,
+        // and a repeated key does not hand its tries to another write
         let bad = json!({"outbox": 1, "done": [], "pending": [
             {"w": "link", "key": "x", "ticket": "FT-1; drop", "repo": "example/app", "pr": 1},
             {"w": "link", "key": "y", "ticket": "FT-1", "repo": "../etc", "pr": 1},
             {"w": "close", "key": "z", "ticket": "FT-1"},
             {"w": "comment", "key": "ok", "ticket": "FT-4", "body": "b", "tries": 99},
+            {"w": "comment", "key": "two", "ticket": "FT-4", "body": "b", "tries": 1},
+            {"w": "comment", "key": "ok", "ticket": "FT-4", "body": "b", "tries": 0},
         ]});
         let o = Outbox::from_json(&bad);
         let keys: Vec<&str> = o.pending().map(|p| p.key.as_str()).collect();
-        assert_eq!(keys, ["ok"]);
-        assert_eq!(o.pending().next().unwrap().tries, MAX_TRIES);
+        assert_eq!(keys, ["ok", "two"]);
+        let tries: Vec<u32> = o.pending().map(|p| p.tries).collect();
+        assert_eq!(tries, [MAX_TRIES, 1]);
         assert_eq!(Outbox::from_json(&json!({"outbox": 2})), Outbox::default());
     }
 }

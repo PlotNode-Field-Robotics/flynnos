@@ -206,6 +206,15 @@ pub struct Pr {
     pub merged_ms: Option<i64>,
     /// The `FT-n` tickets named in the title, branch or body.
     pub refs: Vec<String>,
+    /// Whether its branch lives in the repository itself, or its author is
+    /// the owner, a member or a collaborator: only then may an open pull
+    /// request link tickets (anyone can open a fork PR naming FT-n).
+    pub trusted: bool,
+}
+
+/// GitHub's `author_association` values that may write to the repository.
+fn trusted_author(assoc: &str) -> bool {
+    matches!(assoc, "OWNER" | "MEMBER" | "COLLABORATOR")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -508,6 +517,10 @@ pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
             let title = str_of(p, "title");
             let branch = p["head"]["ref"].as_str().unwrap_or("").to_string();
             let refs = ft_refs(&format!("{title}\n{branch}\n{}", str_of(p, "body")));
+            let base = p["base"]["repo"]["full_name"].as_str().unwrap_or("");
+            let head = p["head"]["repo"]["full_name"].as_str().unwrap_or("");
+            let own = !base.is_empty() && head.eq_ignore_ascii_case(base);
+            let trusted = own || trusted_author(p["author_association"].as_str().unwrap_or(""));
             Some(Pr {
                 number: p["number"].as_u64()?,
                 title,
@@ -518,6 +531,7 @@ pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
                 updated_ms: time_of(p, "updated_at").unwrap_or(0),
                 merged_ms,
                 refs,
+                trusted,
             })
         })
         .collect())
@@ -689,12 +703,11 @@ impl Periscope {
             }
             *budget -= 1;
             let path = cfg.jobs_path(run.id);
-            if let Ok((body, etag)) = self.fetch(http, &path)
+            // never cached: a run's jobs change until it ends, and a cache
+            // keyed by run would only grow
+            if let Ok((body, _)) = self.fetch(http, &path)
                 && let Ok(jobs) = parse_jobs(&body, run)
             {
-                if let Some(e) = etag {
-                    self.cache.insert(path, (e, body));
-                }
                 out.extend(jobs);
             }
         }
@@ -977,7 +990,7 @@ impl Periscope {
                         "error": s.error,
                         "open_prs": s.open.iter().map(|p| json!({
                             "pr": p.number, "title": p.title, "draft": p.draft,
-                            "updated": p.updated_ms, "refs": p.refs,
+                            "updated": p.updated_ms, "refs": p.refs, "trusted": p.trusted,
                         })).collect::<Vec<_>>(),
                         // only unfinished runs: what the queue counts
                         "runs": s.runs.iter().filter(|r| r.status != "completed").map(|r| json!({
@@ -1066,6 +1079,7 @@ impl Periscope {
                         updated_ms: x["updated"].as_i64().unwrap_or(0),
                         merged_ms: None,
                         refs: strings(&x["refs"]),
+                        trusted: x["trusted"].as_bool().unwrap_or(false),
                     })
                 })
                 .collect();
