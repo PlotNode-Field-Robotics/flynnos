@@ -23,18 +23,6 @@ pub struct Sources {
     pub portal: Option<String>,
 }
 
-const MOVED: &[&str] = &[
-    "data_dir",
-    "log",
-    "health",
-    "store",
-    "remote",
-    "ssh",
-    "sextant",
-    "records",
-    "ha_export",
-];
-
 pub fn migrate(src: &Sources) -> Result<String, Problem> {
     migrate_for(src, None)
 }
@@ -71,11 +59,10 @@ pub fn migrate_for(src: &Sources, machine: Option<&str>) -> Result<String, Probl
                 "device" => {
                     root.insert("device".into(), v);
                 }
-                k if MOVED.contains(&k) => {
-                    service.insert(k.to_string(), v);
-                }
-                other => {
-                    return Err(problem("flynnosd.toml", format!("unknown key `{other}`")));
+                // every other key flynnosd's own parser just accepted (above)
+                // moves under [service] untouched: no list here to drift
+                _ => {
+                    service.insert(k, v);
                 }
             }
         }

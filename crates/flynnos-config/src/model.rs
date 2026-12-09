@@ -65,18 +65,6 @@ const OVERLAY_KEYS: &[&str] = &[
     "portal",
     "copy",
 ];
-const SERVICE_KEYS: &[&str] = &[
-    "data_dir",
-    "log",
-    "health",
-    "store",
-    "remote",
-    "ssh",
-    "sextant",
-    "records",
-    "ha_export",
-];
-
 /// Why a file was refused: where, and what is wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
@@ -303,14 +291,21 @@ fn check_section_shapes(t: &Table, at: &str) -> Result<(), Problem> {
         }
     }
     if let Some(s) = t.get("service") {
-        only_keys(table_of(s, &p("service"))?, SERVICE_KEYS, &p("service")).map_err(|mut e| {
-            if e.at.ends_with(".time_zone") {
-                e.message = "the time zone lives in [home]".into();
-            } else if e.at.ends_with(".device") {
-                e.message = "devices are [[device]], not part of [service]".into();
+        // [service] is flynnosd.toml's own tables and keys, carried as they
+        // are (log, health, store, remote, portal, ssh, ha_export, sextant,
+        // records, up, target ...). There is no second list of them here that
+        // could drift: flynnosd's own parser has the last word when the file
+        // is generated, and refuses an unknown one. Only the two keys that
+        // sit elsewhere in flynnos.toml are turned away here.
+        let st = table_of(s, &p("service"))?;
+        for (k, why) in [
+            ("time_zone", "the time zone lives in [home]"),
+            ("device", "devices are [[device]], not part of [service]"),
+        ] {
+            if st.contains_key(k) {
+                return Err(problem(p(&format!("service.{k}")), why));
             }
-            e
-        })?;
+        }
     }
     match t.get("device") {
         None => {}
