@@ -1,0 +1,17 @@
+[package]
+name = "flynnos-exam"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "flynnos-exam: the cold-start exam (orientation Stage 7, FT-192). Reads the live state through the normal MCP door, asks a fresh headless Claude session five questions whose answers are exact ids, scores them, and can record the score as a reading. Runs on the Mac (it needs the private chain), never on GitHub."
+license.workspace = true
+
+[[bin]]
+name = "flynnos-exam"
+path = "src/main.rs"
+
+[dependencies]
+# The MCP door client (line JSON-RPC over the ssh child), shared with the copy.
+flynnos-copy = { path = "../flynnos-copy" }
+serde_json = "1"
