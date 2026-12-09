@@ -258,6 +258,8 @@ fn a_flood_shows_one_dropped_line_and_the_budget_holds() {
     );
     assert_eq!(p1["more"], true);
     let c1 = p1["cursor"].as_u64().unwrap();
+    // FT-360: `more` comes with `next_since`, the cursor to send as since
+    assert_eq!(p1["next_since"].as_u64(), Some(c1));
     let (p2, _, _) = flog(
         &t,
         json!({"view": "logs", "filter": {"since": c1}, "limit": 200, "max_bytes": 4000}),

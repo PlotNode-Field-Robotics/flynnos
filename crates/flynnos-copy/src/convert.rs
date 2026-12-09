@@ -827,6 +827,11 @@ fn question_recs(c: &mut Converted, path: &str, text: &str, archive_key: &str) {
         let anchor = if *n == 1 { base } else { format!("{base}~{n}") };
         let key = format!("{REPO_EA}:{path}#{anchor}");
         let at = format!("{path} {anchor}");
+        // FT-403: the question's import_key is a text(200) field; a longer key
+        // would be refused at apply, so it is a blocker in the dry run
+        if !c.fit(&at, "import_key", &key, 200) {
+            continue;
+        }
         let mut f = Map::new();
         let first = item.title.lines().next().unwrap_or("").trim();
         let subject = if first.is_empty() {
@@ -1195,6 +1200,30 @@ pub fn instr_from_fields(file: InstrFile, f: &Map<String, Value>) -> Instruction
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FT-403 (R7): a question whose `import_key` is over text(200) is a
+    /// blocker in the dry run, not a record the server would refuse later; a
+    /// key at the limit is fine.
+    #[test]
+    fn a_question_key_over_200_chars_is_a_blocker() {
+        let text = "- Is the shed door painted?\n";
+        let ok_path = "p".repeat(200 - "ea:".len() - "#t-0123456789".len());
+        let mut c = Converted::default();
+        question_recs(&mut c, &ok_path, text, "ea:archive");
+        assert!(c.blockers.is_empty(), "{:?}", c.blockers);
+        assert_eq!(c.recs.len(), 1);
+        assert_eq!(c.recs[0].key.chars().count(), 200);
+
+        let mut c = Converted::default();
+        question_recs(&mut c, &format!("{ok_path}x"), text, "ea:archive");
+        assert_eq!(c.blockers.len(), 1);
+        assert!(
+            c.blockers[0].what.contains("import_key"),
+            "{:?}",
+            c.blockers
+        );
+        assert!(c.recs.is_empty());
+    }
 
     #[test]
     fn addendum_titles_round_trip() {
