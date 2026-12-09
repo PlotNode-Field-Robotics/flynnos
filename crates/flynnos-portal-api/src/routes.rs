@@ -10,7 +10,7 @@ use axum::Router;
 use axum::extract::{Request, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get};
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use serde_json::{Value, json};
 use std::convert::Infallible;
@@ -143,8 +143,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/build", get(build))
         // other methods on this route are the same 401 as any unknown route,
-        // not a 405 that would name it
-        .route("/api/v1/command", post(command).fallback(gated_unknown))
+        // not a 405 with an `Allow` header that would name it: the handler
+        // itself tells the methods apart (a method router adds `Allow`)
+        .route("/api/v1/command", any(command))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(gated_unknown))
         .route("/events", get(events))
@@ -219,6 +220,9 @@ async fn not_found() -> Response {
 
 /// `POST /api/v1/command`: the envelope over `plan`/`apply`.
 async fn command(State(s): State<ApiState>, req: Request) -> Response {
+    if req.method() != http::Method::POST {
+        return gated_unknown(State(s), req).await;
+    }
     // the gate first: a signed-out caller's body is never read
     if !s.gate.allow(req.headers()) {
         return sign_in_required();
@@ -512,7 +516,10 @@ mod tests {
     /// Read from a streaming body until `want` appears or it ends.
     async fn read_until(body: &mut Body, want: &str) -> String {
         let mut got = String::new();
-        let t = tokio::time::timeout(Duration::from_secs(5), async {
+        // longer than the test heartbeat (20 s) and shorter than the test
+        // lifetime would matter: under paused time this is virtual, and with
+        // real time it only matters when something is wrong
+        let t = tokio::time::timeout(Duration::from_secs(40), async {
             while let Some(f) = body.frame().await {
                 if let Ok(d) = f.unwrap().into_data() {
                     got.push_str(&String::from_utf8_lossy(&d));
