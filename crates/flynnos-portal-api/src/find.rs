@@ -26,6 +26,9 @@
 //! when the daemon restarts (a restore needs one) and when the model changes
 //! what a row holds, so a copy cached before either is dropped, not trusted.
 //! The client keeps `epoch` and `head` together as its marker.
+//! A reset walk goes on with only `after` (no `since`, no `epoch`); the client
+//! drops its old copy once, on the first page that says `reset`, and adds the
+//! rows of every page after it.
 //! `head` is the ledger position the answer was read at. A client that walks
 //! pages keeps the `head` of the FIRST page as its marker (anything that
 //! changes while it walks has a later position, so the next delta brings it).
