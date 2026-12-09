@@ -44,7 +44,7 @@
 //! principals = ["desk-a", "desk-b", "code", "hook", "phone", "runner"]
 //! exempt_agents = []
 //! card_key = "sextant-card-key"     # the secret's NAME; the value is never in this file
-//! periscope_state = "/var/lib/flynnos/periscope/state.json"  # absent = no `github` block in brief
+//! periscope_state = "/var/lib/flynnos-periscope/state.json"  # absent = no `github` block in brief
 //!
 //! [records]                         # the record types (checkpoints, rules, imports)
 //! quiet_min = 30                    # a session that wrote and went quiet this long gets a checkpoint
@@ -251,7 +251,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # principals = [\"desk-a\", \"desk-b\", \"code\", \"hook\", \"phone\", \"runner\"]
 # exempt_agents = []
 # card_key = \"sextant-card-key\"     # the secret's NAME, never the key
-# periscope_state = \"/var/lib/flynnos/periscope/state.json\"  # GitHub in brief; absent = off
+# periscope_state = \"/var/lib/flynnos-periscope/state.json\"  # GitHub in brief; absent = off
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
@@ -976,12 +976,12 @@ mod tests {
     fn periscope_state_is_off_by_default_and_an_absolute_path() {
         assert_eq!(Config::parse("").unwrap().sextant.periscope_state, None);
         let c = Config::parse(
-            "[sextant]\nperiscope_state = \"/var/lib/flynnos/periscope/state.json\"\n",
+            "[sextant]\nperiscope_state = \"/var/lib/flynnos-periscope/state.json\"\n",
         )
         .unwrap();
         assert_eq!(
             c.sextant.periscope_state,
-            Some(PathBuf::from("/var/lib/flynnos/periscope/state.json"))
+            Some(PathBuf::from("/var/lib/flynnos-periscope/state.json"))
         );
         for bad in ["\"state.json\"", "\"\"", "3"] {
             assert!(
