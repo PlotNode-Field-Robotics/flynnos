@@ -1,8 +1,8 @@
 # ARCADE binaries, built on GitHub's free arm64 runners instead of on the Pi.
 #
 # - Push to main (or run it by hand on main): builds `flynnosd`, `flynnos-mcp`,
-#   the preview worker `flynnos-preview` and the preview service
-#   `flynnos-previewd` for aarch64-unknown-linux-gnu, adds the pinned libpdfium
+#   the preview worker `flynnos-preview`, the preview service
+#   `flynnos-previewd` and the nightly copy `flynnos-copy` for aarch64-unknown-linux-gnu, adds the pinned libpdfium
 #   (F-041, sha256-checked, ELF-checked), attests them, and publishes them to the rolling
 #   prerelease `arcade-latest` (assets replaced) plus the per-commit file name
 #   `flynnos-aarch64-linux-<shortsha>.tar.gz`.
@@ -29,6 +29,8 @@ on:
       - ".github/workflows/arcade-build.yml"
       - "scripts/arcade-update.sh"
       - "scripts/arcade-preview-smoke.sh"
+      - "scripts/flynnos-copy*"
+      - "scripts/tests/flynnos-copy*"
   workflow_dispatch:
 
 permissions:
@@ -82,15 +84,15 @@ jobs:
               echo "$sum  /tmp/rustup-init" | sha256sum -c -
               chmod +x /tmp/rustup-init
               /tmp/rustup-init -y --profile minimal --default-toolchain none >/dev/null
-              cargo build --release --locked -p flynnosd -p flynnos-mcp -p flynnos-preview \
-                --bin flynnosd --bin flynnos-mcp --bin flynnos-preview --bin flynnos-previewd \
+              cargo build --release --locked -p flynnosd -p flynnos-mcp -p flynnos-preview -p flynnos-copy \
+                --bin flynnosd --bin flynnos-mcp --bin flynnos-preview --bin flynnos-previewd --bin flynnos-copy \
                 --target aarch64-unknown-linux-gnu
             '
 
       - name: Check the binaries
         run: |
           out=target/aarch64-unknown-linux-gnu/release
-          for b in flynnosd flynnos-mcp flynnos-preview flynnos-previewd; do
+          for b in flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy; do
             file "$out/$b"
             # The glibc floor must stay at Debian 12's 2.36 (trixie has 2.41).
             newest=$(objdump -T "$out/$b" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
@@ -98,6 +100,35 @@ jobs:
             [ "$(printf '%s\nGLIBC_2.36\n' "$newest" | sort -V | tail -1)" = GLIBC_2.36 ]
           done
           "$out/flynnosd" version
+          # the nightly copy parses its own settings (no key, no network)
+          printf '[copy]\nmode = "write"\ndeploy_key_path = "/k/key"\nknown_hosts_path = "/k/kh"\n' > "$RUNNER_TEMP/copy.toml"
+          "$out/flynnos-copy" check-config --parse-only --config "$RUNNER_TEMP/copy.toml"
+
+      - name: The nightly copy unit keeps its sandbox
+        run: |
+          # Spec 9.5: a unit that loses (or doubles) one of these lines must fail CI, not ship.
+          u=scripts/flynnos-copy.service
+          for d in User=flynnos-copy Type=oneshot ProtectSystem=strict ProtectHome=yes \
+                   PrivateDevices=yes PrivateTmp=yes NoNewPrivileges=yes CapabilityBoundingSet= \
+                   RestrictSUIDSGID=yes MemoryDenyWriteExecute=yes UMask=0077 \
+                   SystemCallFilter=@system-service \
+                   'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' \
+                   IPAddressDeny=any IPAddressAllow=localhost \
+                   ReadWritePaths=/var/lib/flynnos-copy ReadWritePaths=/var/lib/flynnos-copy/everything-app \
+                   ReadOnlyPaths=/var/lib/flynnos-copy/keys ReadOnlyPaths=/var/lib/flynnos-copy/.ssh \
+                   InaccessiblePaths=/var/lib/flynnos; do
+            n=$(grep -cxF -- "$d" "$u" || true)
+            if [ "$n" != 1 ]; then echo "$u must have exactly one '$d' line (has $n)" >&2; exit 1; fi
+          done
+          # the timer ships off: the unit has no [Install] section of its own
+          if grep -q '^WantedBy=' "$u"; then echo "$u must not enable itself" >&2; exit 1; fi
+          # the failure comment goes through copy-notify, never the importer door
+          if grep -q 'importer' "$u"; then echo "$u must not use the importer door" >&2; exit 1; fi
+          grep -q 'flynnos-copy-notify' "$u"
+          for t in scripts/flynnos-copy.timer scripts/flynnos-copy-egress.timer; do
+            grep -q '^OnCalendar=' "$t"
+          done
+          bash scripts/tests/flynnos-copy-egress-test.sh
 
       - name: Fetch and check the pinned libpdfium
         run: |
@@ -140,7 +171,7 @@ jobs:
           out=target/aarch64-unknown-linux-gnu/release
           name="flynnos-aarch64-linux-$SHORT"
           mkdir -p dist "stage/$name/pdfium-licenses"
-          cp "$out/flynnosd" "$out/flynnos-mcp" "$out/flynnos-preview" "$out/flynnos-previewd" "stage/$name/"
+          cp "$out/flynnosd" "$out/flynnos-mcp" "$out/flynnos-preview" "$out/flynnos-previewd" "$out/flynnos-copy" "stage/$name/"
           # libpdfium (BSD-3/Apache-2.0) with its licence texts, 0644
           install -m 0644 pdfium/lib/libpdfium.so "stage/$name/libpdfium.so"
           cp pdfium/LICENSE "stage/$name/pdfium-licenses/LICENSE"
@@ -187,6 +218,8 @@ jobs:
             d=$(echo /x/flynnos-aarch64-linux-*)
             "$d/flynnosd" version
             "$d/flynnos-mcp" --help | head -3
+            printf "[copy]\nmode = \"verify\"\n" > /tmp/copy.toml
+            "$d/flynnos-copy" check-config --parse-only --config /tmp/copy.toml
             # the preview service and worker, with the shipped libpdfium
             # the service loads only a root-owned libpdfium in a root-owned dir
             install -d -m 0755 /opt/pdfium && install -m 0644 -o root -g root "$d/libpdfium.so" /opt/pdfium/

@@ -1,0 +1,13 @@
+# Weekly refresh of the GitHub address ranges for the nightly copy.
+# Enable with the runbook (docs/runbooks/nightly-copy.md, step 8):
+#   sudo systemctl enable --now flynnos-copy-egress.timer
+[Unit]
+Description=FlynnOS: weekly refresh of the GitHub address ranges for the nightly copy
+
+[Timer]
+OnCalendar=Sun *-*-* 02:41:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
