@@ -576,7 +576,7 @@ mod tests {
             let id = args["ids"][0].as_str().unwrap_or("").to_owned();
             let body = if id == "@skill" {
                 json!({"items": [{"fields": {"procedures": [{"name": "work-ticket"}]}}]})
-            } else if let Some((_, d)) = id.split_once('@').filter(|_| id.contains("@sha256:"))
+            } else if let Some((_, d)) = id.rsplit_once('@').filter(|_| id.contains("@sha256:"))
                 && d != self.fields["digest"].as_str().unwrap_or("")
             {
                 json!({"items": [{"fields": {"served": false, "reason": "not confirmed"}}]})
