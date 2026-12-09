@@ -15,6 +15,29 @@
     docs: () => import("./views/Docs.svelte"),
   };
 
+  // `router.view` reads the whole query string; this derived only changes when the VIEW changes,
+  // so typing in a filter or selecting a row does not remount the screen.
+  const view = $derived(router.view);
+  // Load the current view's chunk. The old screen stays up until the new one is ready.
+  let Current = $state.raw<Component | null>(null);
+  let failure = $state("");
+  $effect(() => {
+    let stale = false;
+    loaders[view]().then(
+      (m) => {
+        if (stale) return;
+        failure = "";
+        Current = m.default;
+      },
+      (err: unknown) => {
+        if (!stale) failure = String(err);
+      },
+    );
+    return () => {
+      stale = true;
+    };
+  });
+
   const paletteOpen = $derived(router.param("palette") === "1");
 
   function openPalette() {
@@ -42,12 +65,11 @@
   </header>
 
   <main id="main">
-    {#await loaders[router.view]() then m}
-      {@const View = m.default}
-      <View />
-    {:catch err}
-      <p role="alert">Could not load this view: {String(err)}</p>
-    {/await}
+    {#if failure}
+      <p role="alert">Could not load this view: {failure}</p>
+    {:else if Current}
+      <Current />
+    {/if}
   </main>
 
   <nav aria-label="Views">
