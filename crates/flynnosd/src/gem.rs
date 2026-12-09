@@ -126,6 +126,16 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "plan and apply a JSON list of ops as the owner (local root only)",
     ),
     (
+        "owner confirm",
+        "owner confirm ID [DIGEST]",
+        "confirm a proposed rule, instruction or procedure as the owner (local root only); a procedure needs the digest from owner show",
+    ),
+    (
+        "owner show",
+        "owner show ID [PATH]",
+        "print a procedure as the owner would confirm it: every file, digest, front-matter keys, hidden characters made visible (local root only)",
+    ),
+    (
         "sextant keygen",
         "sextant keygen [--rotate]",
         "make the card signing key in the secrets store; prints only the key id and the public key",

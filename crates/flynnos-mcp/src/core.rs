@@ -638,6 +638,14 @@ where
             }
             // the shared viewer (F-024): `@view/sha256:<hex>[/page/N|/text]`
             _ if id.starts_with("@view/") => self.view_registry(id, max_bytes),
+            // procedures (Stage 4): `@skill`, `@skill/<name>[@sha256:<hex>]`
+            _ if id == crate::skills::REGISTRY || id.starts_with("@skill/") => {
+                let mut f = self.skill_registry(id, who, max_bytes)?;
+                if let (Some(l), Some(m)) = (sel, f["fields"].as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(f)
+            }
             // the plugins' registries (`@kinds`, `@categories`, `@tags`)
             _ => self
                 .store

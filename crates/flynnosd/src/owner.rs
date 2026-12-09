@@ -51,7 +51,9 @@ pub const OWNER_AGENT: &str = "owner";
 /// The socket's file name inside the run directory.
 pub const SOCKET_FILE: &str = "owner.sock";
 /// The longest answer the client reads.
-const MAX_REPLY: u64 = 1 << 20;
+/// The largest answer read: `owner show` carries up to
+/// `flynnos_mcp::skills::SHOW_BUDGET` of text, JSON-escaped.
+const MAX_REPLY: u64 = 8 << 20;
 /// The longest request line the service reads.
 const MAX_REQUEST: u64 = 1 << 20;
 /// How long the service waits for a request and a client for the answer.
@@ -127,6 +129,8 @@ pub fn serve(
     shutdown: Shutdown,
 ) -> Result<JoinHandle<()>, String> {
     let path = socket_path(data);
+    // the blob store beside the ledger, read by `owner show`
+    let blobs = data.join("blobs");
     let dir = path.parent().expect("the socket has a directory");
     flynnos_mcp::hub::ensure_run_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // a socket left by a crash; the data lock says nobody else is serving
@@ -154,7 +158,7 @@ pub fn serve(
                     }
                     // one at a time: a person at a prompt, and a peer that
                     // is not root is turned away before anything is read
-                    handle(stream, &tron, &verifier);
+                    handle(stream, &tron, &verifier, &blobs);
                 }
             }
             let _ = std::fs::remove_file(&path);
@@ -166,10 +170,10 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
     flynnos_mcp::hub::peer_uid(stream)
 }
 
-fn handle(stream: UnixStream, tron: &Tron<FileStore>, verifier: &LocalRoot) {
+fn handle(stream: UnixStream, tron: &Tron<FileStore>, verifier: &LocalRoot, blobs: &Path) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let reply = match respond(&stream, tron, verifier) {
+    let reply = match respond(&stream, tron, verifier, blobs) {
         Ok(v) | Err(v) => v,
     };
     let mut s = &stream;
@@ -184,6 +188,7 @@ fn respond(
     stream: &UnixStream,
     tron: &Tron<FileStore>,
     verifier: &LocalRoot,
+    blobs: &Path,
 ) -> Result<Value, Value> {
     match peer_uid(stream) {
         Some(uid) if is_owner_uid(uid) => {}
@@ -200,6 +205,17 @@ fn respond(
         .map_err(|e| refuse("invalid_argument", format!("cannot read the request: {e}")))?;
     let req: Value = serde_json::from_str(line.trim())
         .map_err(|e| refuse("invalid_argument", format!("the request is not JSON: {e}")))?;
+    // `owner show`: a read, for root only like every request here
+    if let Some(id) = req.get("show") {
+        let id = id.as_str().unwrap_or("");
+        let path = req.get("path").and_then(Value::as_str);
+        let schema = tron.reader().schema().clone();
+        return tron
+            .reader()
+            .read(|v, _| flynnos_mcp::skills::show_procedure(v, &*schema, blobs, id, path))
+            .map(|shown| json!({"ok": true, "show": shown}))
+            .map_err(|m| refuse("not_found", m));
+    }
     let ops = req
         .get("ops")
         .filter(|o| o.is_array())
@@ -270,6 +286,29 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
     let ops = match cmd {
         OwnerCmd::AddCategory { code, label } => {
             json!([{"op": "add_category", "code": code, "label": label}])
+        }
+        OwnerCmd::Show { id, path } => {
+            let mut req = json!({"v": 1, "show": id});
+            if let Some(p) = path {
+                req["path"] = json!(p);
+            }
+            let reply = send_request(&socket_path(&ctx.dirs.data), &req)?;
+            if reply["ok"] != json!(true) {
+                return Err(format!(
+                    "{}: {}",
+                    clean(reply["code"].as_str().unwrap_or("refused")),
+                    clean(reply["message"].as_str().unwrap_or("refused"))
+                ));
+            }
+            print!("{}", show_text(&reply["show"]));
+            return Ok(0);
+        }
+        OwnerCmd::Confirm { id, digest } => {
+            let mut op = json!({"op": "confirm", "id": id});
+            if let Some(d) = digest {
+                op["digest"] = json!(d);
+            }
+            json!([op])
         }
         OwnerCmd::Apply { file } => {
             let text =
@@ -370,8 +409,153 @@ fn sudo_home_for(macos: bool, root: bool, var: &dyn Fn(&str) -> Option<String>) 
     ok.then(|| PathBuf::from("/Users").join(user))
 }
 
+/// What `owner show` prints: plain text. Every hidden character (zero
+/// width, bidi, tag, private use, control) is written as `<U+XXXX>` under a
+/// `!!!` banner, every file is either printed in full or named as not shown,
+/// and anything that needs the owner's eye gets a `!!!` line.
+pub fn show_text(s: &Value) -> String {
+    use flynnos_records::procedure::visible;
+    let hidden = std::cell::Cell::new(false);
+    let t = |v: &Value| -> String {
+        let raw = match v {
+            Value::String(x) => x.chars().take(500).collect(),
+            Value::Null => "-".into(),
+            other => other.to_string(),
+        };
+        let (out, any) = visible(&raw);
+        if any {
+            hidden.set(true);
+        }
+        out.replace(['\r', '\n'], " ")
+    };
+    let id = t(&s["id"]);
+    let mut o = String::new();
+    let mut warn = Vec::new();
+    let fm = &s["front_matter"];
+    o.push_str(&format!(
+        "{id} {} ({}): {} version {}\n",
+        t(&s["v"]),
+        t(&s["state"]),
+        t(&s["name"]),
+        t(&s["version"])
+    ));
+    o.push_str(&format!("proposed by: {}\n", t(&s["proposed_by"])));
+    let focus: Vec<String> = s["focus_on"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(&t)
+        .collect();
+    o.push_str(&format!(
+        "brief names it for: {}\n",
+        if focus.is_empty() {
+            "nothing".into()
+        } else {
+            focus.join(", ")
+        }
+    ));
+    let files: Vec<&Value> = s["files"].as_array().into_iter().flatten().collect();
+    o.push_str("files:\n");
+    for f in &files {
+        o.push_str(&format!(
+            "  {}  {} bytes  sha256 {}  {}\n",
+            t(&f["path"]),
+            t(&f["size"]),
+            t(&f["sha256"]),
+            t(&f["kind"])
+        ));
+    }
+    if fm["ok"] == json!(true) {
+        let keys: Vec<String> = ["name".to_owned(), "description".to_owned()]
+            .into_iter()
+            .chain(fm["other_keys"].as_array().into_iter().flatten().map(&t))
+            .collect();
+        o.push_str(&format!("front matter keys: {}\n", keys.join(", ")));
+        o.push_str(&format!("description: {}\n", t(&fm["description"])));
+    } else {
+        warn.push(format!(
+            "SKILL.md does not pass the check: {}",
+            t(&fm["error"])
+        ));
+    }
+    if fm["allowed_tools"] == json!(true) {
+        warn.push(
+            "allowed-tools is set: this skill asks to run tools without asking. Read it in SKILL.md below."
+                .into(),
+        );
+    }
+    if s["digest_matches_record"] != json!(true) {
+        warn.push("the record's digest is not its manifest's: confirm will refuse it".into());
+    }
+    let mut not_shown = Vec::new();
+    let mut body = String::new();
+    for f in &files {
+        let path = t(&f["path"]);
+        if let Some(p) = f["problem"].as_str()
+            && f["kind"] != json!("refused")
+        {
+            warn.push(format!("{path}: {}", t(&json!(p))));
+        }
+        match f["kind"].as_str().unwrap_or("") {
+            "text" if f["text"].is_string() => {
+                body.push_str(&format!("----- {path} -----\n"));
+                for line in f["text"].as_str().unwrap_or("").lines() {
+                    let (v, any) = visible(line);
+                    if any {
+                        hidden.set(true);
+                    }
+                    body.push_str(&v);
+                    body.push('\n');
+                }
+                body.push_str(&format!("----- end of {path} -----\n"));
+            }
+            "refused" => {
+                warn.push(format!(
+                    "{path} cannot be shown ({}; {} bytes, sha256 {}): it is refused when served, do not confirm",
+                    t(&f["problem"]),
+                    t(&f["size"]),
+                    t(&f["sha256"])
+                ));
+            }
+            "listed" => {}
+            _ => not_shown.push(path),
+        }
+    }
+    if hidden.get() {
+        warn.insert(
+            0,
+            "hidden characters (zero-width, bidi, tag, private-use or control) are shown as <U+XXXX>: do not confirm this".into(),
+        );
+    }
+    for w in &warn {
+        o.push_str(&format!("!!! {w} !!!\n"));
+    }
+    o.push_str(&body);
+    for p in &not_shown {
+        o.push_str(&format!(
+            "NOT SHOWN: {p}: read with `sudo flynnosd owner show {id} {p}` before confirming\n"
+        ));
+    }
+    if s["only"].is_string() {
+        o.push_str(&format!(
+            "(one file shown; `sudo flynnosd owner show {id}` shows them all)\n"
+        ));
+    }
+    o.push_str(&format!("digest: {}\n", t(&s["digest"])));
+    o.push_str(&format!(
+        "to confirm exactly this: sudo flynnosd owner confirm {id} {}\n",
+        t(&s["digest"])
+    ));
+    o
+}
+
 /// Send `ops`, read the answer.
 pub fn send(socket: &Path, ops: &Value) -> Result<Value, String> {
+    send_request(socket, &json!({"v": 1, "ops": ops}))
+}
+
+/// Send one request line, read the answer.
+pub fn send_request(socket: &Path, req: &Value) -> Result<Value, String> {
     let mut s = UnixStream::connect(socket).map_err(|e| {
         format!(
             "cannot reach the service's owner socket {}: {e} (is flynnosd running?)",
@@ -380,7 +564,7 @@ pub fn send(socket: &Path, ops: &Value) -> Result<Value, String> {
     })?;
     s.set_read_timeout(Some(IO_TIMEOUT)).ok();
     s.set_write_timeout(Some(IO_TIMEOUT)).ok();
-    writeln!(s, "{}", json!({"v": 1, "ops": ops})).map_err(|e| format!("send failed: {e}"))?;
+    writeln!(s, "{req}").map_err(|e| format!("send failed: {e}"))?;
     let mut line = String::new();
     BufReader::new((&s).take(MAX_REPLY))
         .read_line(&mut line)
@@ -391,6 +575,63 @@ pub fn send(socket: &Path, ops: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_text_flags_allowed_tools_and_cleans_lines() {
+        let s = json!({"id":"PRC-3","v":"v:1","state":"proposed","name":"orient","version":2,
+            "proposed_by":"desk-a","focus_on":["build"],
+            "files":[{"path":"SKILL.md","sha256":"ab","size":40,"kind":"text",
+                "text":"---\nname: orient\n---\nhi \u{1b}[31mred \u{200B}x \u{E0041}"}],
+            "digest":"sha256:cd","digest_matches_record":true,
+            "front_matter":{"ok":true,"description":"d","other_keys":["allowed-tools"],"allowed_tools":true}});
+        let o = show_text(&s);
+        assert!(o.contains("!!! allowed-tools is set"), "{o}");
+        assert!(
+            o.contains("front matter keys: name, description, allowed-tools"),
+            "{o}"
+        );
+        assert!(o.contains("SKILL.md  40 bytes"), "{o}");
+        assert!(o.contains("owner confirm PRC-3 sha256:cd"), "{o}");
+        assert!(!o.contains('\u{1b}'), "{o}");
+        assert!(!o.contains('\u{200B}') && !o.contains('\u{E0041}'), "{o}");
+        assert!(o.contains("<U+001B>[31mred <U+200B>x <U+E0041>"), "{o}");
+        assert!(o.contains("!!! hidden characters"), "{o}");
+        assert!(!o.contains("NOT SHOWN"), "{o}");
+        let bad = json!({"id":"PRC-4","front_matter":{"ok":false,"error":"no name"},
+            "digest_matches_record":false,"files":[]});
+        let o = show_text(&bad);
+        assert!(o.contains("does not pass the check: no name"), "{o}");
+        assert!(o.contains("confirm will refuse it"), "{o}");
+        assert!(!o.contains("hidden characters"), "{o}");
+    }
+
+    #[test]
+    fn show_text_prints_every_file_or_says_it_did_not() {
+        let s = json!({"id":"PRC-5","digest":"sha256:ee","digest_matches_record":true,
+            "front_matter":{"ok":true,"description":"d","other_keys":[]},
+            "files":[
+                {"path":"SKILL.md","sha256":"aa","size":3,"kind":"text","text":"one"},
+                {"path":"references/notes.md","sha256":"bb","size":4,"kind":"text","text":"two\u{202E}"},
+                {"path":"img.png","sha256":"cc","size":9,"kind":"refused","problem":"not UTF-8 text (no binary files)"},
+                {"path":"big.md","sha256":"dd","size":9,"kind":"not_shown"},
+                {"path":"lone.md","sha256":"ab","size":9,"kind":"text","text":"safe\rrm -rf\n"}]});
+        let o = show_text(&s);
+        assert!(
+            o.contains("----- references/notes.md -----\ntwo<U+202E>"),
+            "{o}"
+        );
+        assert!(
+            o.contains("!!! img.png cannot be shown (not UTF-8 text (no binary files); 9 bytes, sha256 cc): it is refused when served, do not confirm !!!"),
+            "{o}"
+        );
+        assert!(
+            o.contains("NOT SHOWN: big.md: read with `sudo flynnosd owner show PRC-5 big.md` before confirming"),
+            "{o}"
+        );
+        // a lone carriage return would let the terminal write over the text
+        assert!(o.contains("safe<U+000D>rm -rf"), "{o}");
+        assert!(o.contains("!!! hidden characters"), "{o}");
+    }
 
     #[test]
     fn clean_strips_control_characters_and_length() {

@@ -47,6 +47,11 @@ commands:
                       the running service applies them as the owner on the CLI channel):
     add-category <code> <label>   add a top-level category, e.g. saw \"S.A.W.\"
     apply <file>                  plan and apply a JSON list of ops as the owner
+    show <id> [<path>]            print a procedure as it would be confirmed: every file,
+                                  digest, front-matter keys (allowed-tools flagged); with
+                                  a path, that one file in full
+    confirm <id> [<digest>]       confirm a proposed rule, instruction or procedure; a
+                                  procedure needs the digest, copied from `owner show`
   version | help
 
 flags:
@@ -127,6 +132,8 @@ pub enum Secrets {
 pub enum OwnerCmd {
     AddCategory { code: String, label: String },
     Apply { file: PathBuf },
+    Confirm { id: String, digest: Option<String> },
+    Show { id: String, path: Option<String> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -399,7 +406,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         "owner" => {
             let sub = rest
                 .first()
-                .ok_or("`owner` needs one of: add-category, apply")?;
+                .ok_or("`owner` needs one of: add-category, apply, show, confirm")?;
             let args = &rest[1..];
             flags_ok(&[])?;
             match (sub.as_str(), args) {
@@ -415,6 +422,39 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 }),
                 ("apply", _) => {
                     return Err("`owner apply` takes one argument: the ops file".into());
+                }
+                ("confirm", [id]) if id.starts_with("PRC-") => {
+                    return Err(
+                        "`owner confirm PRC-n` needs the digest you read: run `owner show PRC-n` and copy it"
+                            .into(),
+                    );
+                }
+                ("confirm", [id]) => Command::Owner(OwnerCmd::Confirm {
+                    id: id.clone(),
+                    digest: None,
+                }),
+                ("confirm", [id, digest]) => Command::Owner(OwnerCmd::Confirm {
+                    id: id.clone(),
+                    digest: Some(digest.clone()),
+                }),
+                ("show", [id]) => Command::Owner(OwnerCmd::Show {
+                    id: id.clone(),
+                    path: None,
+                }),
+                ("show", [id, path]) => Command::Owner(OwnerCmd::Show {
+                    id: id.clone(),
+                    path: Some(path.clone()),
+                }),
+                ("show", _) => {
+                    return Err(
+                        "`owner show` takes an id, like PRC-3, and maybe one of its file paths"
+                            .into(),
+                    );
+                }
+                ("confirm", _) => {
+                    return Err(
+                        "`owner confirm` takes an id and, for a procedure, its digest".into(),
+                    );
                 }
                 (other, _) => return Err(format!("unknown `owner {other}` (try `flynnosd help`)")),
             }
@@ -544,6 +584,48 @@ mod tests {
         assert!(p(&["owner"]).is_err());
         assert!(p(&["owner", "add-category", "x"]).is_err());
         assert!(p(&["owner", "apply"]).is_err());
+        assert_eq!(
+            p(&["owner", "confirm", "RL-2"]).unwrap().command,
+            Command::Owner(OwnerCmd::Confirm {
+                id: "RL-2".into(),
+                digest: None
+            })
+        );
+        // a procedure is confirmed only with the digest read
+        assert!(
+            p(&["owner", "confirm", "PRC-2"])
+                .unwrap_err()
+                .contains("owner show")
+        );
+        assert_eq!(
+            p(&["owner", "show", "PRC-2"]).unwrap().command,
+            Command::Owner(OwnerCmd::Show {
+                id: "PRC-2".into(),
+                path: None
+            })
+        );
+        assert_eq!(
+            p(&["owner", "show", "PRC-2", "references/a.md"])
+                .unwrap()
+                .command,
+            Command::Owner(OwnerCmd::Show {
+                id: "PRC-2".into(),
+                path: Some("references/a.md".into())
+            })
+        );
+        assert!(p(&["owner", "show"]).is_err());
+        assert!(p(&["owner", "show", "a", "b", "c"]).is_err());
+        assert_eq!(
+            p(&["owner", "confirm", "PRC-2", "sha256:ab"])
+                .unwrap()
+                .command,
+            Command::Owner(OwnerCmd::Confirm {
+                id: "PRC-2".into(),
+                digest: Some("sha256:ab".into())
+            })
+        );
+        assert!(p(&["owner", "confirm"]).is_err());
+        assert!(p(&["owner", "confirm", "a", "b", "c"]).is_err());
         assert!(p(&["owner", "nope"]).unwrap_err().contains("unknown"));
     }
 
