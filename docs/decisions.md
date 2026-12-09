@@ -540,3 +540,11 @@ Round 2 is held until the reviewers' replies on Skills over MCP are in.
 3. **Closed list of record types:** Fable's thirteen (ticket, project, article, decision, rule, asset, place, person, service, device, checkpoint, open_loop, reading). A new type needs a decision record. Flynn: the flat, standard JSON structure "will help a lot".
 4. **No lead-lease build.** Flynn already runs teams on separate work, and claims fence tickets. Keep only the "other live sessions and what they hold" line in `brief` (part of F-060.2).
 5. Design repo as a nightly mirror written from FlynnOS: **pending**. Flynn asked for an ELI5 first.
+
+## F-062 (2026-12-08 19:33): Orientation round 3, and F-061.5
+0. (F-061.5) **FlynnOS becomes the original; the private design repo becomes its automatic nightly copy**, after the one-time import is proven. SO-1 is reworded to "capture into FlynnOS; the repo is the nightly copy". USB sticks hold a copy too.
+1. **Mac Touch ID owner key** (a Secure Enclave SSH key, pinned on ARCADE to owner-OK actions). Reuse the TOWER gate's earlier working code where possible. The iPhone passkey stays the OK for big and power changes. This revives FT-74.
+2. **Routes to hands-on work, in this order:** (A) a one-click link that opens a Code-tab session for a ticket; (B) a scheduled task in the Code tab; (C) the bg-agent headless loop.
+3. **Merge and deploy behind ARCADE** (a merge tool checking CI green, reviewer ≠ author and PR linked): the **final stage only**, once the whole system is built and tested, for upkeep after development.
+4. **GitHub status mirrored into FlynnOS permanently** (Flynn's direction: "makes orient stronger"): PRs, merges, CI runs, the queue and runners, as observed facts in `brief`, so agents needn't check GitHub and both teams see each other's merges. Sea is the single source of truth outside code and CI. Flynn's new want: **watch CI live in Home Assistant** (queue, running jobs, which runner, which code), read off ARCADE. The GitHub Projects retirement follows once the Portal shows status.
+5. **Power-change approval flow:** the tool call pauses with a link to the Portal approval page and the safety case. Flynn approves with Face ID on the iPhone. The approval is a chain record bound to that exact change. A timeout is retried later. Unattended workers escalate to "waiting on Flynn".
