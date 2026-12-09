@@ -173,6 +173,16 @@ jobs:
       - name: Server log
         if: failure()
         run: cat server.log
+      # R7 (2026-12-08): the paid mcp-friction run died at its seed because a
+      # newer rule (TK-003) refused it. Run the same seed here on every PR so a
+      # rule change that breaks it fails CI, not a paid run. Once is enough.
+      - name: The friction seed still applies
+        if: matrix.rev == '2026-07-28'
+        run: |
+          d="$RUNNER_TEMP/seed"
+          mkdir -p "$d"
+          python3 -I .github/scripts/mcp_seed.py "$PWD/target/debug/flynnos-mcp" "$d/ledger.seg"
+          pkill -f "flynnos-mcp .*--hub" -u "$(id -u)" || true
 
   # The one check branch protection requires. It fails if any job above
   # failed, was cancelled or was skipped.
