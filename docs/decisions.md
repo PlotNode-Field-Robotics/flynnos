@@ -574,3 +574,25 @@ Round 2 is held until the reviewers' replies on Skills over MCP are in.
    - it touches a chat site only on the clicked tab;
    - it holds a short-lived scoped token (capture, file upload to the Codex, digest read);
    - passkey sign-in stays on the Portal.
+
+## F-065 (2026-12-08 21:07–21:12): Portal round B, and the FlynnOS ↔ HA design
+1. **Approvals cover agent-proposed big changes only.** Flynn's own actions (in HA or the Portal) never need one. Keeps F-049.
+2. **Provenance display:**
+   - a quiet "who made this" mark;
+   - AI guesses shown with a dotted underline and a Confirm button;
+   - one swipe stack for unconfirmed items;
+   - undo by change set.
+3. **"Show me" follow mode: yes, ON by default.** Flynn: "a major feature and I want it." It is look-only and never used on approval pages. Later it extends to showing on TVs, tablets and laptops (ties to FT-36, cast to screens).
+4. **HA's Install button** may install the latest signed FlynnOS build on ARCADE, with rollback.
+5. Passkey library (webauthn-rs with OpenSSL vs our own small pure-Rust verifier): **open**. Flynn asked for the pros.
+6. A page-rule (CSP) violation is crash-class in the UI tour (keeps F-040): **leaning yes**. Flynn asked how it affects CI and deploy speed.
+7. **FlynnOS ↔ HA (final shape of F-063.3):**
+   - one "FlynnOS" summary device in HA (needs-you, due today, overdue, next due, backup age), plus a per-asset HA device for assets with a "show in HA" switch (vehicles, generators, solar gear, computers);
+   - HA's device registry *suggests* asset links and Flynn confirms by swipe; a linked asset shows live HA status and opens its HA page;
+   - health both ways (HA's disk wear, backups, low batteries and updates into FlynnOS; FlynnOS health into HA for alarms);
+   - events: allowlisted HA changes go onto asset timelines and can open tickets by rule; FlynnOS fires HA events when something needs Flynn;
+   - HA run-time counters become maintenance meter readings;
+   - places stay in sync (F-050.2);
+   - no device control from FlynnOS at first;
+   - one connection each way: HA WebSocket in as a non-admin user, MQTT out;
+   - only an allowlist of HA values comes across; whichever side is down greys out and shows its age.
