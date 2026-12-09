@@ -88,10 +88,15 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "brief",
             title: "Orient: what changed, who holds what, what is blocked",
-            description: "Start here: orient with a summary of state, what changed, who holds what, what is in progress and blocked, and suggested next work. Returns what changed since your marker, what is in progress and who holds it, what is blocked, and suggested next work, as ids and short rows (no bodies). Example: {} for the first look; then {\"since\":\"m:120\"} with the marker the last brief returned. Pass the session this returns on every call. Read-only.".into(),
+            description: "Start here: orient with state, changes since your last brief, who holds what, blocked work, open retractions (ack them) and suggested next work, as ids and short rows. First call mints your session: pass it on every call. Example: {} first; then {\"session\":\"s-1-ab12\",\"reconcile\":{\"ack\":[\"r:12:FT-3\"]}}. focus names a project or item id; budget caps tokens. Read-only.".into(),
             schema: obj(json!({
-                "since":{"type":"string","description":"A marker from an earlier brief, like \"m:120\". Omit for the latest changes."},
-                "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Rows per section (default 10)."}
+                "since":{"type":"string","description":"A marker from an earlier brief, like \"m:120\". Omit for what changed since your last brief."},
+                "focus":{"type":"string"},
+                "budget":{"type":"integer","minimum":500,"maximum":50000},
+                "reconcile":{"type":"object","additionalProperties":false,"properties":{
+                    "ack":{"type":"array","items":{"type":"string"}},
+                    "check":{"type":"array","items":{"type":"string"}},
+                    "wake":{"type":"string"}}}
             }), vec![]),
             read_only: true, destructive: false, idempotent: true, write: false, always_load: true,
         },

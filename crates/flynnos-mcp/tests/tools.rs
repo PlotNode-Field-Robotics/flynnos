@@ -102,10 +102,12 @@ impl T {
             .as_str()
             .unwrap_or("")
             .to_owned();
-        // the text mirror is the structured content, complete
+        // the text mirror is the structured content, complete (brief writes
+        // its keys in a fixed order, so it is compared as parsed JSON)
         let sc = r.structured_content.clone().unwrap_or(Value::Null);
         assert!(
-            text.contains(&sc.to_string()),
+            text.contains(&sc.to_string())
+                || serde_json::from_str::<Value>(&text).is_ok_and(|t| t == sc),
             "text mirror must carry the full structuredContent"
         );
         (sc, r.is_error.unwrap_or(false), text)
