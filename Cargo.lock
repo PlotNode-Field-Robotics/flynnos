@@ -1119,6 +1119,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-portal-api"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+]
+
+[[package]]
 name = "flynnos-preview"
 version = "0.1.0"
 dependencies = [
@@ -1238,6 +1255,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-mcp",
  "flynnos-platform",
+ "flynnos-portal-api",
  "flynnos-preview",
  "flynnos-records",
  "flynnos-sextant",

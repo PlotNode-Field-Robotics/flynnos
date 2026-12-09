@@ -1,0 +1,29 @@
+[package]
+name = "flynnos-portal-api"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The Portal's door into flynnosd: the /api/v1 JSON router, the command envelope and the /events change stream. Loopback only; every route but health and build refuses until sign-in lands (RL-57)."
+license.workspace = true
+
+[dependencies]
+# All of these are already in the tree through flynnos-mcp's remote listener.
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
+http = "1"
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+tokio-util = "0.7"
+# Reason: the SSE body is a channel receiver turned into a Stream, which is
+# all ReceiverStream does; already in the tree (a dependency of rmcp), no
+# default features.
+tokio-stream = { version = "0.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# Reads response bodies in tests (already in the tree through axum).
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util", "test-util"] }

@@ -76,6 +76,11 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         Ok(h) => handles.push(h),
         Err(e) => logging::warn("owner socket off", &[("error", &e)]),
     }
+    // the Portal API listener: off unless `[portal]` is set; loopback only
+    match crate::portal::start(rt) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("portal api off", &[("error", &e)]),
+    }
     if let Some(remote) = rt.config.remote.as_ref().filter(|r| r.enabled) {
         match serve_remote(rt, remote, system) {
             Ok(h) => handles.push(h),

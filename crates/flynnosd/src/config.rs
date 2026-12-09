@@ -33,6 +33,10 @@
 //! preselect = ["flynnos:read"]      # default: scopes
 //! enabled = true
 //!
+//! [portal]                          # the Portal's API listener (Stage 1); absent = off
+//! listen = "127.0.0.1:8791"         # loopback only; the reverse proxy connects here
+//! web_dir = "/opt/flynnos/web/current"  # optional: the web build in use (its build.json)
+//!
 //! [sextant]                         # orientation: sessions, the freshness gate, the signed card
 //! gate = "warn"                     # off | warn | enforce (needs a restart)
 //! stale_after_min = 240
@@ -202,6 +206,16 @@ impl Remote {
     }
 }
 
+/// `[portal]`: the Portal's API listener (`flynnos-portal-api`), off unless
+/// the section is present. Loopback only, checked when parsed (RL-57).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Portal {
+    pub listen: SocketAddr,
+    /// The web build in use (the updater's `current` link): its `build.json`
+    /// names the build id `GET /api/v1/build` reports.
+    pub web_dir: Option<PathBuf>,
+}
+
 pub use crate::gem::KEYS;
 
 /// The commented template written by `flynnosd install` when no config exists.
@@ -265,6 +279,13 @@ verify_on_start = true     # replay the whole hash chain at start
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
+# The Portal's API listener (off while this section is absent). Loopback only:
+# the reverse proxy (deploy/caddy) is the only door. Until sign-in lands every
+# route but health and build answers 401.
+# [portal]
+# listen = \"127.0.0.1:8791\"
+# web_dir = \"/opt/flynnos/web/current\"   # optional: names the web build in use
+#
 # [records]
 # quiet_min = 30
 # handoff_expire_h = 72
@@ -306,6 +327,8 @@ pub struct Config {
     pub recovery: Recovery,
     pub verify_on_start: bool,
     pub remote: Option<Remote>,
+    /// `[portal]`: the Portal API listener. Off when absent.
+    pub portal: Option<Portal>,
     /// `[[device]]`: the devices the hub serves (docs/design/devices.md).
     pub devices: Vec<flynnos_devices::DeviceConfig>,
     /// `[up]`: how often targets are checked (docs/design/plugins.md).
@@ -353,6 +376,7 @@ impl Default for Config {
             recovery: Recovery::TruncateTornTail,
             verify_on_start: true,
             remote: None,
+            portal: None,
             devices: Vec::new(),
             up: flynnos_devices::health::UpConfig::default(),
             targets: flynnos_devices::health::seed_targets(),
@@ -466,6 +490,31 @@ fn client(mut t: toml::Table, i: usize) -> Result<ClientConfig, ConfigError> {
         preselect,
         enabled,
     })
+}
+
+fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
+    let listen: SocketAddr = string(&mut t, "listen", "portal.listen")?
+        .ok_or_else(|| invalid("portal.listen", "set, like 127.0.0.1:8791"))?
+        .parse()
+        .map_err(|_| invalid("portal.listen", "an address like 127.0.0.1:8791"))?;
+    if !listen.ip().is_loopback() {
+        return Err(invalid(
+            "portal.listen",
+            "a loopback address (no listener beyond loopback without sign-in, RL-57)",
+        ));
+    }
+    let web_dir = match string(&mut t, "web_dir", "portal.web_dir")? {
+        None => None,
+        Some(d) => {
+            let p = PathBuf::from(d);
+            if !p.is_absolute() {
+                return Err(invalid("portal.web_dir", "an absolute path"));
+            }
+            Some(p)
+        }
+    };
+    no_leftovers(&t, "portal.")?;
+    Ok(Portal { listen, web_dir })
 }
 
 fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
@@ -808,6 +857,9 @@ impl Config {
         if root.contains_key("remote") {
             c.remote = Some(remote(section(&mut root, "remote")?)?);
         }
+        if root.contains_key("portal") {
+            c.portal = Some(portal(section(&mut root, "portal")?)?);
+        }
 
         let mut ssh = section(&mut root, "ssh")?;
         for (key, slot) in [
@@ -952,6 +1004,33 @@ mod tests {
         assert!(unknown("[log]\nno_such_key = 1"));
         assert!(unknown(
             "[remote]\npublic_url = \"https://m.example\"\nno_such_key = 1"
+        ));
+    }
+
+    #[test]
+    fn portal_is_off_when_absent_and_loopback_only() {
+        assert_eq!(Config::parse("").unwrap().portal, None);
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"\nweb_dir = \"/w/current\"")
+            .unwrap();
+        let p = c.portal.unwrap();
+        assert_eq!(p.listen, "127.0.0.1:8791".parse().unwrap());
+        assert_eq!(p.web_dir, Some(PathBuf::from("/w/current")));
+        for bad in [
+            "[portal]",
+            "[portal]\nlisten = \"0.0.0.0:8791\"",
+            "[portal]\nlisten = \"192.0.2.1:8791\"",
+            "[portal]\nlisten = \"nope\"",
+            "[portal]\nlisten = \"127.0.0.1:8791\"\nweb_dir = \"rel\"",
+            "portal = 1",
+        ] {
+            assert!(
+                matches!(Config::parse(bad), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"\nx = 1"),
+            Err(ConfigError::Unknown(_))
         ));
     }
 
