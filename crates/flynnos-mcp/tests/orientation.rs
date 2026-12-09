@@ -156,6 +156,25 @@ fn every_counter_from_synthetic_sessions_and_records() {
     let a = who("desk-a");
     let sa = r.brief(&a, None);
     r.brief(&who("desk-c"), None);
+    // desk-a writes under its session: an oriented writer (desk-c only reads)
+    let plan = r.call(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task","fields":{"subject":"x"}}],"session":sa}),
+        &a,
+    );
+    assert_ne!(plan.is_error, Some(true), "{:?}", plan.structured_content);
+    let applied = r.call(
+        "apply",
+        json!({"plan_id": plan.structured_content.unwrap()["plan_id"],
+               "idempotency_key":"orientation-write-1","session":sa}),
+        &a,
+    );
+    assert_ne!(
+        applied.is_error,
+        Some(true),
+        "{:?}",
+        applied.structured_content
+    );
     let cold = r.call(
         "plan",
         json!({"ops":[{"op":"create","kind":"task","fields":{"title":"x"}}]}),
@@ -168,9 +187,23 @@ fn every_counter_from_synthetic_sessions_and_records() {
     assert_eq!(o["enabled"], json!(true));
     assert_eq!(o["v"], json!(1));
     let w7 = &o["windows"]["7d"];
-    assert_eq!(w7["orient_first"]["oriented"], json!(2));
-    assert_eq!(w7["orient_first"]["unoriented"], json!(1));
-    near(&w7["orient_first"]["rate"], 2.0 / 3.0);
+    assert_eq!(w7["orient_first"]["oriented"], json!(1));
+    assert_eq!(w7["orient_first"]["cold"], json!(1));
+    assert_eq!(w7["orient_first"]["cold_writes"], json!(1));
+    assert_eq!(w7["orient_first"]["read_only_starts"], json!(1));
+    near(&w7["orient_first"]["rate"], 0.5);
+    // the sextant opened at T: the 7d window is whole, the 30d one is not,
+    // and gate numbers exist only from the day gate recording began
+    assert_eq!(w7["partial"], json!(false));
+    assert_eq!(o["gate_since_ms"], json!(T));
+    assert_eq!(o["capped"], json!(false));
+    assert_eq!(o["windows"]["30d"]["partial"], json!(true));
+    assert_eq!(
+        o["windows"]["30d"]["gate"],
+        json!({"refused": null, "warned": null})
+    );
+    assert_eq!(o["retractions_unacked"]["n"], json!(0));
+    assert_eq!(o["retractions_unacked"]["ended_sessions_n"], json!(0));
     assert_eq!(w7["gate"], json!({"refused": 1, "warned": 0}));
     assert_eq!(w7["refusal_sessions"], json!(1));
     assert_eq!(w7["rebriefs"], json!(1));
@@ -204,7 +237,7 @@ fn every_counter_from_synthetic_sessions_and_records() {
     // the compact line
     let line = o["line"].as_str().unwrap();
     assert!(line.starts_with("orientation 7d: "), "{line}");
-    assert!(line.contains("orient-first 67% (2 of 3)"), "{line}");
+    assert!(line.contains("orient-first 50% (1 of 2)"), "{line}");
     assert!(line.contains("gate refused 1"), "{line}");
     assert!(line.contains("ack n/a"), "{line}");
     assert!(line.contains("3 open, oldest 8d"), "{line}");
@@ -243,8 +276,14 @@ fn with_nothing_recorded_every_rate_is_null() {
     assert_eq!(o["open_loops"]["open"], json!(0));
     assert_eq!(o["open_loops"]["oldest_days"], Value::Null);
     assert_eq!(o["exam"], Value::Null);
-    assert_eq!(o["recording_since_ms"], Value::Null);
+    // recording began when the sextant opened, so every window is partial
+    // and has no gate numbers
+    assert_eq!(o["recording_since_ms"], json!(T));
+    assert_eq!(w["partial"], json!(true));
+    assert_eq!(w["gate"], json!({"refused": null, "warned": null}));
     let line = o["line"].as_str().unwrap();
+    assert!(line.contains("(partial)"), "{line}");
+    assert!(line.contains("gate refused n/a"), "{line}");
     assert!(line.contains("orient-first n/a"), "{line}");
     assert!(line.contains("exam n/a"), "{line}");
 }

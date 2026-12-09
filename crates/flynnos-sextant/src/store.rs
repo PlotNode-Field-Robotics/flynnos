@@ -409,6 +409,28 @@ pub enum Line {
         y: GateVerdict,
         t: i64,
     },
+    /// `h`: gate recording began at `t` (FT-193, format `z` 1). Written once
+    /// when a store first opens without one, and re-stated in today's file
+    /// when retention is about to prune the day it sits in, so "gate counts
+    /// are complete since `t`" survives.
+    GateOn { t: i64 },
+}
+
+impl Line {
+    /// When the line says it happened (a session snapshot and a read-log
+    /// row carry no event time).
+    pub fn at(&self) -> Option<i64> {
+        match self {
+            Line::Mint { t, .. }
+            | Line::Brief { t, .. }
+            | Line::Retract { t, .. }
+            | Line::Touch { t, .. }
+            | Line::Fail { t, .. }
+            | Line::Gate { t, .. }
+            | Line::GateOn { t } => Some(*t),
+            Line::Shown { .. } | Line::Snap(_) => None,
+        }
+    }
 }
 
 fn put(m: &mut Map<String, Value>, k: &str, v: impl Into<Value>) {
@@ -560,6 +582,11 @@ impl Line {
                 put(&mut m, "t", *t);
                 put(&mut m, "z", 1);
             }
+            Line::GateOn { t } => {
+                put(&mut m, "k", "h");
+                put(&mut m, "t", *t);
+                put(&mut m, "z", 1);
+            }
         }
         Value::Object(m).to_string()
     }
@@ -657,6 +684,10 @@ impl Line {
                 y: st("y")?,
                 t: t?,
             }),
+            // a `g` or `h` line of a format this reader does not know is
+            // skipped (and so counted in `ReplayStats::skipped`)
+            "g" | "h" if m.get("z").is_some_and(|z| z.as_u64() != Some(1)) => None,
+            "h" => Some(Line::GateOn { t: t? }),
             "g" => Some(Line::Gate {
                 a: st("a")?,
                 o: st("o")?,

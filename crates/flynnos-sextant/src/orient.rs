@@ -3,26 +3,28 @@
 //! ("the last 7 days") can be answered after a restart.
 //!
 //! Nothing here is stored on its own. Every event is derived from a line the
-//! sextant already writes (`s` mint, `b` brief, `f` fail, `x` retraction
-//! step) or from the `g` line (a gate verdict, format version 1) that this
-//! stage adds. Lines older than the retention window are pruned, so a window
-//! never reaches back further than the files do.
+//! sextant already writes (`s` mint, `b` brief, `c` touch, `f` fail, `x`
+//! retraction step) or from the `g` line (a gate verdict, format version 1)
+//! that this stage adds. Lines older than the retention window are pruned, so
+//! a window never reaches back further than the files do.
 
 use crate::model::FailWhy;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 /// The most events kept in memory (oldest dropped first).
 pub const EVENT_CAP: usize = 50_000;
 
 /// What happened.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvKind {
-    /// A session was minted by the agent's own `brief`.
-    OrientedStart,
+    /// A session (by id) was minted by the agent's own `brief`.
+    OrientedStart(String),
     /// A session was minted by the briefing inside a gate refusal.
     GateMint,
-    /// A gated write arrived without a usable session.
-    NoHandle(FailWhy),
+    /// A session that the agent's own `brief` started made its first write.
+    FirstWrite(String),
+    /// A gated write arrived without a usable session, by this agent.
+    NoHandle(FailWhy, String),
     /// The gate refused a write.
     GateRefused,
     /// The gate let a write through with a warning.
@@ -34,7 +36,7 @@ pub enum EvKind {
     Acked(i64),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ev {
     pub t: i64,
     pub kind: EvKind,
@@ -43,12 +45,15 @@ pub struct Ev {
 #[derive(Clone, Debug, Default)]
 pub struct EventLog {
     events: VecDeque<Ev>,
+    /// True once the cap has dropped an event: older windows are incomplete.
+    capped: bool,
 }
 
 impl EventLog {
     pub fn push(&mut self, t: i64, kind: EvKind) {
         if self.events.len() >= EVENT_CAP {
             self.events.pop_front();
+            self.capped = true;
         }
         self.events.push_back(Ev { t, kind });
     }
@@ -58,7 +63,11 @@ impl EventLog {
         self.events.iter().filter(move |e| e.t >= from_ms)
     }
 
-    /// The oldest event time still held (the log's reach), if any.
+    pub fn capped(&self) -> bool {
+        self.capped
+    }
+
+    /// The oldest event time still held, if any.
     pub fn oldest(&self) -> Option<i64> {
         self.events.iter().map(|e| e.t).min()
     }
@@ -68,12 +77,21 @@ impl EventLog {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowStats {
     pub from_ms: i64,
-    /// Sessions minted by the agent's own `brief`.
+    /// Sessions the agent's own `brief` started, in the window.
     pub oriented_starts: u64,
+    /// Of those, the ones with no write in the window (read-only starts,
+    /// counted on neither side of the orient-first rate).
+    pub read_only_starts: u64,
+    /// Sessions the agent's own `brief` started that made their first gated
+    /// write in the window: "briefed before the first write".
+    pub oriented_writers: u64,
+    /// Distinct agents that sent at least one gated write with no session
+    /// handle at all, counted once each however many writes.
+    pub cold_agents: u64,
+    /// The raw number of those writes.
+    pub cold_writes: u64,
     /// Sessions minted by a gate refusal's briefing.
     pub gate_mints: u64,
-    /// Gated writes with no handle at all.
-    pub unoriented_writes: u64,
     /// Gated writes with a handle the server does not know.
     pub unknown_handle_writes: u64,
     /// Gated writes with another agent's handle.
@@ -87,11 +105,11 @@ pub struct WindowStats {
 }
 
 impl WindowStats {
-    /// Oriented starts over oriented starts plus unoriented writes; `None`
-    /// when both are zero (no data is not 0% and not 100%).
+    /// oriented writers / (oriented writers + cold agents); `None` when both
+    /// are zero (no data is not 0% and not 100%).
     pub fn orient_first_rate(&self) -> Option<f64> {
-        let d = self.oriented_starts + self.unoriented_writes;
-        (d > 0).then(|| self.oriented_starts as f64 / d as f64)
+        let d = self.oriented_writers + self.cold_agents;
+        (d > 0).then(|| self.oriented_writers as f64 / d as f64)
     }
 
     /// The lower median of the acknowledgement times, ms.
@@ -111,19 +129,34 @@ impl EventLog {
             from_ms,
             ..WindowStats::default()
         };
+        let mut starts: BTreeSet<&str> = BTreeSet::new();
+        let mut wrote: BTreeSet<&str> = BTreeSet::new();
+        let mut cold: BTreeSet<&str> = BTreeSet::new();
         for e in self.since(from_ms) {
-            match e.kind {
-                EvKind::OrientedStart => w.oriented_starts += 1,
+            match &e.kind {
+                EvKind::OrientedStart(sid) => {
+                    w.oriented_starts += 1;
+                    starts.insert(sid);
+                }
+                EvKind::FirstWrite(sid) => {
+                    w.oriented_writers += 1;
+                    wrote.insert(sid);
+                }
                 EvKind::GateMint => w.gate_mints += 1,
-                EvKind::NoHandle(FailWhy::NoSession) => w.unoriented_writes += 1,
-                EvKind::NoHandle(FailWhy::UnknownSession) => w.unknown_handle_writes += 1,
-                EvKind::NoHandle(FailWhy::ForeignSession) => w.foreign_handle_writes += 1,
+                EvKind::NoHandle(FailWhy::NoSession, agent) => {
+                    w.cold_writes += 1;
+                    cold.insert(agent);
+                }
+                EvKind::NoHandle(FailWhy::UnknownSession, _) => w.unknown_handle_writes += 1,
+                EvKind::NoHandle(FailWhy::ForeignSession, _) => w.foreign_handle_writes += 1,
                 EvKind::GateRefused => w.gate_refused += 1,
                 EvKind::GateWarned => w.gate_warned += 1,
                 EvKind::Rebrief => w.rebriefs += 1,
-                EvKind::Acked(ms) => w.ack_latencies_ms.push(ms),
+                EvKind::Acked(ms) => w.ack_latencies_ms.push(*ms),
             }
         }
+        w.cold_agents = cold.len() as u64;
+        w.read_only_starts = starts.iter().filter(|s| !wrote.contains(*s)).count() as u64;
         w.ack_latencies_ms.sort_unstable();
         w
     }

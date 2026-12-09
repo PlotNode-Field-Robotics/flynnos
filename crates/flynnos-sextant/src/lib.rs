@@ -36,5 +36,5 @@ pub use model::{
     Seq, Session, SessionStatus, Shown,
 };
 pub use ojson::Ordered;
-pub use state::{AckResult, ReplayStats, Sextant, SextantConfig, Snapshot};
+pub use state::{AckResult, Coverage, ReplayStats, Sextant, SextantConfig, Snapshot, Unacked};
 pub use store::{FileStore, Line, MemOpStore, OpStore, SnapRec};
