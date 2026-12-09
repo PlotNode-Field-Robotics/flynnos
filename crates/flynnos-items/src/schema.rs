@@ -399,6 +399,12 @@ pub trait Schema: Send + Sync {
             _ => None,
         }
     }
+    /// Is `status` one of `kind`'s waiting statuses? Leaving one clears
+    /// `waiting_on` (a ticket that no longer waits waits on nothing).
+    /// Default: any status that starts with `waiting`.
+    fn is_waiting_status(&self, _kind: &KindSpec, status: &str) -> bool {
+        status.starts_with("waiting")
+    }
     /// The kind's first todo status: where a ticket goes back to when its
     /// wait ends and history has no status from before it. Default: `todo`
     /// when the kind has it, else its first status.
