@@ -23,12 +23,13 @@
 //! | RC-011 | a decided decision says when and has its words, a words article or a source |
 //! | RC-012 | only the owner writes or lowers an `owner` / `owner_confirmed` label |
 //! | RC-013 | `words` come with their `words_label` |
+//! | RC-014 | a legacy decision or a checkpoint is never changed after it is written |
 //! | RC-020 | a rule's `code` is unique (an instruction's, within its file) |
 //! | RC-021 | a rule's `scope` is `all`, `code`, `pm` or a live project id |
 //! | RC-022 | a safety rule never expires (no `review_on`) |
 //! | RC-023 | a `code` never changes |
 
-use crate::kinds::{DECISION, INSTRUCTION, RULE};
+use crate::kinds::{CHECKPOINT, DECISION, INSTRUCTION, LEGACY_DECISION, RULE};
 use flynnos_items::canon;
 use flynnos_items::model::ItemState;
 use flynnos_items::schema::FieldMap;
@@ -480,6 +481,26 @@ fn words_have_a_label(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         .then(|| Witness::at("words_label"))
 }
 
+/// RC-014: append-only kinds are never changed once written, by anyone. (The
+/// schema's `append_only` only makes a plain create merge-safe; this is what
+/// keeps the record itself fixed.)
+pub const RC_014: Rule = Rule {
+    id: "RC-014",
+    rev: 1,
+    says: "A legacy decision or a checkpoint is never changed after it is written",
+    fix: "write a new record; a correction to a decision is a new decision that supersedes it",
+    gem: "rules/RC-014",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(&[LEGACY_DECISION, CHECKPOINT], &[], &[]),
+    check: Check::Change(never_changed),
+};
+
+fn never_changed(c: &Change<'_>) -> Option<Witness> {
+    let b = c.before.items.get(&c.item)?;
+    matches!(b.kind.as_str(), LEGACY_DECISION | CHECKPOINT).then(|| Witness::at(c.field))
+}
+
 // ------------------------------------------------------------- rule fields
 
 /// RC-020: a code names one record.
@@ -636,6 +657,6 @@ mod tests {
         // RuleSet::add checks ids, says, fix and gem
         let mut set = flynnos_tron::clu::RuleSet::default();
         set.add(pack()).unwrap();
-        assert_eq!(set.rules().len(), 16);
+        assert_eq!(set.rules().len(), 17);
     }
 }

@@ -989,11 +989,43 @@ fn decisions_supersede_in_their_own_series_and_the_old_series_is_append_only() {
     // a legacy decision is never changed after it is written, by anyone
     for who in [agent(), owner(&t)] {
         assert!(
-            run(&t, &who, json!([upd(&t, "D-1", json!({"md":"edited"}))])).is_err(),
+            run(&t, &who, json!([upd(&t, "D-1", json!({"md":"edited"}))]))
+                .is_err_and(|e| e.contains("RC-014")),
             "legacy_decision is append-only"
         );
     }
     assert_eq!(field(&t, "D-1", "md"), json!("text"));
+    // nor hidden, and a checkpoint is the same
+    refused(
+        run(
+            &t,
+            &owner(&t),
+            json!([{"op":"void","id":"D-1","expected_version":ver(&t,"D-1")}]),
+        ),
+        &["RC-014"],
+    );
+    let c = ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"create","kind":"checkpoint","fields":{"summary":"s"}}]),
+    ));
+    let cp = flynnos_items::ids::display(c.created[0].0);
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([upd(&t, &cp, json!({"summary":"edited"}))]),
+        ),
+        &["RC-014"],
+    );
+    refused(
+        run(
+            &t,
+            &owner(&t),
+            json!([upd(&t, "D-1", json!({"md":"edited"}))]),
+        ),
+        &["RC-014"],
+    );
 }
 
 #[test]
