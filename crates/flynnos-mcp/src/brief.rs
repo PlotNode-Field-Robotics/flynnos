@@ -22,7 +22,7 @@ use flynnos_sextant::footer::{Safe, safe_from};
 use flynnos_sextant::gate::GateMode;
 use flynnos_sextant::retract::{self, CheckState};
 use flynnos_sextant::rules::{NoRules, RuleRow, RuleSource, gather, rules_json, rules_v};
-use flynnos_sextant::{AckResult, Ordered, RClass, Resolved, Retraction};
+use flynnos_sextant::{AckResult, Door, Ordered, RClass, Resolved, Retraction};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -442,7 +442,13 @@ where
         });
 
         // ---- health
-        let known = cfg.principals.is_empty()
+        // A remote grant's agent (`remote-<client>`) is named by the grant,
+        // not by `[sextant].principals` (which refuses such names), so the
+        // door is what makes it known.
+        let from_grant =
+            who.door == Door::Remote && agent.as_deref().is_some_and(|a| a.starts_with("remote-"));
+        let known = from_grant
+            || cfg.principals.is_empty()
             || agent
                 .as_deref()
                 .is_some_and(|a| cfg.principals.iter().any(|p| p == a));
