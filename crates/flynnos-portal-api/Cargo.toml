@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "The Portal's door into flynnosd: the /api/v1 JSON router, the command envelope and the /events change stream. Loopback only; every route but health and build refuses until sign-in lands (RL-57)."
+description = "The Portal's door into flynnosd: the /api/v1 JSON router, the command envelope and the /events change stream. Loopback only; every route but health and build needs a signed-in Portal session (RL-57); the /api/v1/auth routes sign in, enrol and revoke passkeys."
 license.workspace = true
 
 [dependencies]
@@ -22,8 +22,16 @@ tokio-util = "0.7"
 tokio-stream = { version = "0.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Sign-in: the session store, the passkey flows and the route guards. Both are
+# workspace crates (no new outside code); flynnos-webauthn is named here only
+# for its base64url helper and the relying-party type.
+flynnos-auth = { path = "../flynnos-auth" }
+flynnos-webauthn = { path = "../flynnos-webauthn" }
 
 [dev-dependencies]
+# The software authenticator and the predictable Rng for the sign-in flow tests.
+flynnos-auth = { path = "../flynnos-auth", features = ["test-util"] }
+flynnos-webauthn = { path = "../flynnos-webauthn", features = ["test-util"] }
 # Reads response bodies in tests (already in the tree through axum).
 http-body-util = "0.1"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util", "test-util"] }
