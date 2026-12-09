@@ -3,6 +3,7 @@
 //! 401 before it looks at the request body or any path detail.
 
 use crate::envelope::CommandEnvelope;
+use crate::guard::HostPolicy;
 use crate::hub::{Entry, Hub, Notice};
 use crate::{API_VERSION, EnvelopeError};
 use axum::Router;
@@ -91,6 +92,7 @@ pub struct ApiState {
     stop: CancellationToken,
     stream_life: Duration,
     heartbeat: Duration,
+    hosts: Arc<HostPolicy>,
 }
 
 impl ApiState {
@@ -108,7 +110,15 @@ impl ApiState {
             stop,
             stream_life: STREAM_MAX_LIFE,
             heartbeat: HEARTBEAT,
+            hosts: Arc::new(HostPolicy::new(&[])),
         }
+    }
+
+    /// The public host names the listener answers to besides the loopback
+    /// names (`[portal] hosts`). Any other `Host` is refused with 421.
+    pub fn with_hosts(mut self, hosts: &[String]) -> ApiState {
+        self.hosts = Arc::new(HostPolicy::new(hosts));
+        self
     }
 
     /// Other stream limits (tests use short ones).
@@ -134,10 +144,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/{*rest}", any(gated_unknown))
         .route("/events", get(events))
         .fallback(not_found)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state.hosts),
+            crate::guard::guard,
+        ))
         .with_state(state)
 }
 
-fn reply(status: StatusCode, body: Value) -> Response {
+pub(crate) fn reply(status: StatusCode, body: Value) -> Response {
     let mut r = (status, body.to_string()).into_response();
     let h = r.headers_mut();
     h.insert(
@@ -371,8 +385,23 @@ mod tests {
         )
     }
 
+    /// A request as the proxy would pass it: the Host header is set.
+    fn rq(method: &str, path: &str) -> http::request::Builder {
+        http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost")
+    }
+
+    /// A write as the Portal page sends it.
+    fn rq_write(method: &str, path: &str) -> http::request::Builder {
+        rq(method, path)
+            .header("sec-fetch-site", "same-origin")
+            .header("origin", "http://localhost")
+    }
+
     fn get_req(path: &str) -> http::Request<Body> {
-        http::Request::get(path).body(Body::empty()).unwrap()
+        rq("GET", path).body(Body::empty()).unwrap()
     }
 
     #[tokio::test]
@@ -396,14 +425,10 @@ mod tests {
         }
         // any method, and the command route, with or without a body
         for m in ["POST", "PUT", "DELETE", "PATCH"] {
-            let req = http::Request::builder()
-                .method(m)
-                .uri("/api/v1/items")
-                .body(Body::empty())
-                .unwrap();
+            let req = rq_write(m, "/api/v1/items").body(Body::empty()).unwrap();
             assert_eq!(call(&app, req).await.0, StatusCode::UNAUTHORIZED, "{m}");
         }
-        let req = http::Request::post("/api/v1/command")
+        let req = rq_write("POST", "/api/v1/command")
             .body(Body::from(
                 r#"{"v":1,"mode":"plan","ops":[{}],"idempotency_key":"k-12345678"}"#,
             ))
@@ -419,7 +444,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("build.json"), r#"{"build_id":"abc123"}"#).unwrap();
         let app = app(Arc::new(DenyAll), Arc::new(Hub::new(0)), Some(dir.clone()));
-        let req = http::Request::get("/api/v1/build")
+        let req = rq("GET", "/api/v1/build")
             .header(BUILD_HEADER, "old999")
             .body(Body::empty())
             .unwrap();
@@ -427,7 +452,7 @@ mod tests {
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["web"], "abc123");
         assert_eq!(v["client_stale"], true);
-        let req = http::Request::get("/api/v1/build")
+        let req = rq("GET", "/api/v1/build")
             .header(BUILD_HEADER, "abc123")
             .body(Body::empty())
             .unwrap();
@@ -445,15 +470,15 @@ mod tests {
     #[tokio::test]
     async fn a_gate_that_allows_reaches_the_envelope_check() {
         let app = app(Arc::new(AllowAll), Arc::new(Hub::new(0)), None);
-        let req = http::Request::post("/api/v1/command")
+        let req = rq_write("POST", "/api/v1/command")
             .body(Body::from("{}"))
             .unwrap();
         assert_eq!(call(&app, req).await.0, StatusCode::BAD_REQUEST);
-        let req = http::Request::post("/api/v1/command")
+        let req = rq_write("POST", "/api/v1/command")
             .body(Body::from(vec![b' '; MAX_COMMAND_BYTES + 1]))
             .unwrap();
         assert_eq!(call(&app, req).await.0, StatusCode::PAYLOAD_TOO_LARGE);
-        let req = http::Request::post("/api/v1/command")
+        let req = rq_write("POST", "/api/v1/command")
             .body(Body::from(
                 r#"{"v":1,"mode":"plan","ops":[{"op":"capture"}],"idempotency_key":"k-12345678"}"#,
             ))
@@ -489,7 +514,7 @@ mod tests {
         hub.publish("FT", "FT-1", 11);
         hub.publish("ledger", "", 12);
         let app = app(Arc::new(AllowAll), Arc::clone(&hub), None);
-        let req = http::Request::get("/events")
+        let req = rq("GET", "/events")
             .header("last-event-id", "11")
             .body(Body::empty())
             .unwrap();
@@ -514,7 +539,7 @@ mod tests {
         let hub = Arc::new(Hub::new(1000));
         let app = app(Arc::new(AllowAll), Arc::clone(&hub), None);
         for bad in ["3", "not-a-number"] {
-            let req = http::Request::get("/events")
+            let req = rq("GET", "/events")
                 .header("last-event-id", bad)
                 .body(Body::empty())
                 .unwrap();
@@ -571,5 +596,94 @@ mod tests {
         let (st, _, _) = call(&app, get_req("/events")).await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
         drop(first);
+    }
+
+    #[tokio::test]
+    async fn only_allowed_host_names_are_answered() {
+        let state = ApiState::new(
+            Arc::new(DenyAll),
+            Arc::new(Hub::new(0)),
+            BuildInfo {
+                server: "t".into(),
+                web_dir: None,
+            },
+            CancellationToken::new(),
+        )
+        .with_hosts(&["portal.example.invalid".to_string()]);
+        let app = router(state);
+        let with_host = |h: &str, path: &str| {
+            http::Request::get(path)
+                .header("host", h)
+                .body(Body::empty())
+                .unwrap()
+        };
+        for ok in ["portal.example.invalid", "localhost:8791", "127.0.0.1"] {
+            let (st, _, _) = call(&app, with_host(ok, "/api/v1/health")).await;
+            assert_eq!(st, StatusCode::OK, "{ok}");
+        }
+        for bad in ["evil.example", "portal.example.invalid.evil.example", ""] {
+            for path in ["/api/v1/health", "/api/v1/items", "/events", "/nope"] {
+                let (st, _, body) = call(&app, with_host(bad, path)).await;
+                assert_eq!(st, StatusCode::MISDIRECTED_REQUEST, "{bad:?} {path}");
+                assert!(body.contains("wrong_host"));
+            }
+        }
+        // no Host header at all
+        let req = http::Request::get("/api/v1/health")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(call(&app, req).await.0, StatusCode::MISDIRECTED_REQUEST);
+        // X-Forwarded-Host is never trusted
+        let req = http::Request::get("/api/v1/health")
+            .header("host", "evil.example")
+            .header("x-forwarded-host", "portal.example.invalid")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(call(&app, req).await.0, StatusCode::MISDIRECTED_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn writes_from_other_pages_are_refused_before_sign_in_is_asked() {
+        let app = app(Arc::new(DenyAll), Arc::new(Hub::new(0)), None);
+        let body = r#"{"v":1,"mode":"plan","ops":[{}],"idempotency_key":"k-12345678"}"#;
+        let post = |extra: &[(&str, &str)]| {
+            let mut b = rq("POST", "/api/v1/command");
+            for (k, v) in extra {
+                b = b.header(*k, *v);
+            }
+            b.body(Body::from(body)).unwrap()
+        };
+        for (extra, code) in [
+            (vec![], "no_origin"),
+            (vec![("sec-fetch-site", "cross-site")], "cross_site"),
+            (vec![("sec-fetch-site", "same-site")], "cross_site"),
+            (
+                vec![
+                    ("sec-fetch-site", "same-origin"),
+                    ("origin", "https://evil.example"),
+                ],
+                "bad_origin",
+            ),
+            (vec![("origin", "null")], "bad_origin"),
+        ] {
+            let (st, _, b) = call(&app, post(&extra)).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{extra:?}");
+            assert!(b.contains(code), "{extra:?} {b}");
+        }
+        // a same-origin page gets the sign-in answer
+        let (st, _, _) = call(
+            &app,
+            post(&[
+                ("sec-fetch-site", "same-origin"),
+                ("origin", "http://localhost"),
+            ]),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        // reads are not subject to the origin check
+        assert_eq!(
+            call(&app, get_req("/api/v1/health")).await.0,
+            StatusCode::OK
+        );
     }
 }

@@ -46,6 +46,14 @@ pub async fn serve(
     use hyper::server::conn::http1;
     use hyper_util::rt::{TokioIo, TokioTimer};
     use tower::ServiceExt;
+    // no listener beyond loopback without sign-in (RL-57): refused here too,
+    // whatever the caller bound
+    if !listener.local_addr()?.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the portal listener must be bound to a loopback address",
+        ));
+    }
     let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
     let mut conns = tokio::task::JoinSet::new();
     loop {
@@ -135,7 +143,7 @@ mod tests {
         ));
         let task = tokio::spawn(serve(listener, app, stop.clone(), Limits::default()));
         let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
-        c.write_all(b"GET /api/v1/items HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        c.write_all(b"GET /api/v1/items HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let mut out = String::new();
@@ -143,6 +151,29 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 401"), "{out}");
         stop.cancel();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_listener_beyond_loopback_is_refused() {
+        // the unspecified address is not loopback
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let app = router(ApiState::new(
+            Arc::new(DenyAll),
+            Arc::new(Hub::new(0)),
+            BuildInfo {
+                server: "t".into(),
+                web_dir: None,
+            },
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        let r = serve(
+            listener,
+            app,
+            tokio_util::sync::CancellationToken::new(),
+            Limits::default(),
+        )
+        .await;
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]
@@ -165,7 +196,7 @@ mod tests {
         };
         let task = tokio::spawn(serve(listener, app, stop.clone(), limits));
         let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
-        c.write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: x\r\n")
+        c.write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\n")
             .await
             .unwrap();
         // never finishes the headers: the server closes the connection

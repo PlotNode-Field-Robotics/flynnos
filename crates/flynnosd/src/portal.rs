@@ -37,15 +37,18 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     let start_seq = reader.head().map_or(0, |(seq, _)| seq);
     let hub = Arc::new(Hub::new(start_seq));
     let stop = tokio_util::sync::CancellationToken::new();
-    let app = flynnos_portal_api::router(ApiState::new(
-        Arc::new(DenyAll),
-        Arc::clone(&hub),
-        BuildInfo {
-            server: format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
-            web_dir: cfg.web_dir.clone(),
-        },
-        stop.clone(),
-    ));
+    let app = flynnos_portal_api::router(
+        ApiState::new(
+            Arc::new(DenyAll),
+            Arc::clone(&hub),
+            BuildInfo {
+                server: format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
+                web_dir: cfg.web_dir.clone(),
+            },
+            stop.clone(),
+        )
+        .with_hosts(&cfg.hosts),
+    );
     logging::info("portal api up", &[("listen", &cfg.listen.to_string())]);
 
     let mut handles = Vec::new();

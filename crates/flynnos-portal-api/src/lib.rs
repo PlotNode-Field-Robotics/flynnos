@@ -19,11 +19,13 @@
 #![forbid(unsafe_code)]
 
 mod envelope;
+mod guard;
 mod hub;
 mod routes;
 mod serve;
 
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
+pub use guard::HostPolicy;
 pub use hub::{Backlog, Hub, Notice};
 pub use routes::{ApiState, BuildInfo, DenyAll, Gate, router};
 pub use serve::{Limits, serve};

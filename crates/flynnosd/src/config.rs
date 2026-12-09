@@ -36,6 +36,7 @@
 //! [portal]                          # the Portal's API listener (Stage 1); absent = off
 //! listen = "127.0.0.1:8791"         # loopback only; the reverse proxy connects here
 //! web_dir = "/opt/flynnos/web/current"  # optional: the web build in use (its build.json)
+//! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
 //!
 //! [sextant]                         # orientation: sessions, the freshness gate, the signed card
 //! gate = "warn"                     # off | warn | enforce (needs a restart)
@@ -214,6 +215,9 @@ pub struct Portal {
     /// The web build in use (the updater's `current` link): its `build.json`
     /// names the build id `GET /api/v1/build` reports.
     pub web_dir: Option<PathBuf>,
+    /// The public host names the listener answers to besides the loopback
+    /// names (lowercase, no port). Any other `Host` header is refused (421).
+    pub hosts: Vec<String>,
 }
 
 pub use crate::gem::KEYS;
@@ -285,6 +289,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # [portal]
 # listen = \"127.0.0.1:8791\"
 # web_dir = \"/opt/flynnos/web/current\"   # optional: names the web build in use
+# hosts = [\"portal.example\"]            # Host names answered besides localhost
 #
 # [records]
 # quiet_min = 30
@@ -513,8 +518,28 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
             Some(p)
         }
     };
+    let hosts = strings(&mut t, "hosts", "portal.hosts")?.unwrap_or_default();
+    let want =
+        "a list of up to 8 host names (letters, digits, dots, dashes; no port, scheme or path)";
+    if hosts.len() > 8
+        || !hosts.iter().all(|h| {
+            !h.is_empty()
+                && h.len() <= 253
+                && !h.starts_with(['.', '-'])
+                && !h.ends_with(['.', '-'])
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        })
+    {
+        return Err(invalid("portal.hosts", want));
+    }
+    let hosts = hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect();
     no_leftovers(&t, "portal.")?;
-    Ok(Portal { listen, web_dir })
+    Ok(Portal {
+        listen,
+        web_dir,
+        hosts,
+    })
 }
 
 fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
@@ -1015,6 +1040,26 @@ mod tests {
         let p = c.portal.unwrap();
         assert_eq!(p.listen, "127.0.0.1:8791".parse().unwrap());
         assert_eq!(p.web_dir, Some(PathBuf::from("/w/current")));
+        assert!(p.hosts.is_empty());
+        let c = Config::parse(
+            "[portal]\nlisten = \"127.0.0.1:8791\"\nhosts = [\"Portal.Example\", \"b.example\"]",
+        )
+        .unwrap();
+        assert_eq!(c.portal.unwrap().hosts, vec!["portal.example", "b.example"]);
+        for bad in [
+            "hosts = [\"a.example:443\"]",
+            "hosts = [\"https://a.example\"]",
+            "hosts = [\"a.example/x\"]",
+            "hosts = [\"\"]",
+            "hosts = [\".a\"]",
+            "hosts = \"a.example\"",
+        ] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\n{bad}");
+            assert!(
+                matches!(Config::parse(&text), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
         for bad in [
             "[portal]",
             "[portal]\nlisten = \"0.0.0.0:8791\"",

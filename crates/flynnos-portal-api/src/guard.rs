@@ -1,0 +1,231 @@
+//! The page-rules half of the door: which Host names the listener answers to,
+//! and which pages may write.
+//!
+//! * **Host guard.** Every request must carry a `Host` on the allowlist, or it
+//!   is refused with 421 before routing. This is the DNS-rebinding guard: a
+//!   page on another site that makes a browser reach `127.0.0.1` still sends
+//!   its own site's name as `Host`. The loopback names (`localhost`,
+//!   `127.0.0.1`, `[::1]`) are always allowed so the box can check itself; the
+//!   Portal's public host name comes from `[portal] hosts`. Caddy's
+//!   `reverse_proxy` passes the browser's `Host` through unchanged, so the
+//!   public name arrives here as it is; do not set `header_up Host`.
+//!   `X-Forwarded-Host` is never read (a client can send anything there).
+//! * **Origin check.** A request that can change something (any method but
+//!   GET, HEAD and OPTIONS) must come from a page on an allowed host: its
+//!   `Sec-Fetch-Site` must be `same-origin` and, when it sends `Origin`, that
+//!   must name an allowed host (https, or http only for a loopback name). A
+//!   request with neither header is refused: the command route is for the
+//!   Portal page, and agents use the MCP door.
+
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::Response;
+use http::{HeaderMap, Method, StatusCode, header};
+
+/// Names that always count as this machine.
+const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
+
+/// The allowlist of Host names.
+#[derive(Clone, Debug, Default)]
+pub struct HostPolicy {
+    /// Lowercase names with no port, no scheme.
+    extra: Vec<String>,
+}
+
+/// Split a `Host` value (or an origin's authority) into a lowercase name and
+/// an optional port. `[::1]:8080` keeps its brackets in the name.
+fn split_host(v: &str) -> Option<(String, Option<&str>)> {
+    let v = v.trim();
+    if v.is_empty() || v.len() > 260 || v.contains(['/', '@', ' ', '\\']) {
+        return None;
+    }
+    let (name, port) = if let Some(rest) = v.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let after = &rest[end + 1..];
+        let port = match after {
+            "" => None,
+            p => Some(p.strip_prefix(':')?),
+        };
+        (format!("[{}]", &rest[..end]), port)
+    } else {
+        match v.rsplit_once(':') {
+            Some((n, p)) => (n.to_string(), Some(p)),
+            None => (v.to_string(), None),
+        }
+    };
+    if let Some(p) = port
+        && (p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some((name.to_ascii_lowercase(), port))
+}
+
+impl HostPolicy {
+    /// Loopback names plus `hosts` (names only; checked by the config).
+    pub fn new(hosts: &[String]) -> HostPolicy {
+        HostPolicy {
+            extra: hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+        }
+    }
+
+    fn name_ok(&self, name: &str) -> bool {
+        LOOPBACK.contains(&name) || self.extra.iter().any(|h| h == name)
+    }
+
+    /// Is this `Host` header value an allowed name?
+    pub fn host_ok(&self, host: &str) -> bool {
+        split_host(host).is_some_and(|(n, _)| self.name_ok(&n))
+    }
+
+    /// Is this `Origin` header value a page on an allowed host?
+    pub fn origin_ok(&self, origin: &str) -> bool {
+        let Some((scheme, rest)) = origin.split_once("://") else {
+            return false; // "null" and anything else
+        };
+        let Some((name, _)) = split_host(rest) else {
+            return false;
+        };
+        if !self.name_ok(&name) {
+            return false;
+        }
+        match scheme {
+            "https" => true,
+            "http" => LOOPBACK.contains(&name.as_str()),
+            _ => false,
+        }
+    }
+
+    /// May this request change something? `Err` carries the reason.
+    pub fn write_ok(&self, headers: &HeaderMap) -> Result<(), &'static str> {
+        let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+        let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+        match (site, origin) {
+            (None, None) => Err("no_origin"),
+            (Some(s), _) if s != "same-origin" => Err("cross_site"),
+            (_, Some(o)) if !self.origin_ok(o) => Err("bad_origin"),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn refuse(status: StatusCode, code: &str) -> Response {
+    crate::routes::reply(status, serde_json::json!({ "error": code }))
+}
+
+/// The middleware: Host first (421), then the origin check for writes (403).
+pub(crate) async fn guard(
+    State(p): State<std::sync::Arc<HostPolicy>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok());
+    if !host.is_some_and(|h| p.host_ok(h)) {
+        return refuse(StatusCode::MISDIRECTED_REQUEST, "wrong_host");
+    }
+    let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if !safe && let Err(code) = p.write_ok(req.headers()) {
+        return refuse(StatusCode::FORBIDDEN, code);
+    }
+    next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy() -> HostPolicy {
+        HostPolicy::new(&["portal.example.invalid".to_string()])
+    }
+
+    #[test]
+    fn hosts() {
+        let p = policy();
+        for ok in [
+            "portal.example.invalid",
+            "Portal.Example.Invalid:443",
+            "localhost",
+            "127.0.0.1:8791",
+            "[::1]:8791",
+        ] {
+            assert!(p.host_ok(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "evil.example",
+            "portal.example.invalid.evil.example",
+            "evil.example/portal.example.invalid",
+            "portal.example.invalid@evil.example",
+            "portal.example.invalid:",
+            "portal.example.invalid:80a",
+            "127.0.0.2",
+            "[::1",
+        ] {
+            assert!(!p.host_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn origins() {
+        let p = policy();
+        assert!(p.origin_ok("https://portal.example.invalid"));
+        assert!(p.origin_ok("http://localhost:5173"));
+        for bad in [
+            "null",
+            "http://portal.example.invalid",
+            "https://evil.example",
+            "ftp://localhost",
+            "https://portal.example.invalid.evil.example",
+            "",
+        ] {
+            assert!(!p.origin_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn writes_need_a_same_origin_page() {
+        let p = policy();
+        let h = |pairs: &[(&str, &str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.insert(
+                    http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    v.parse().unwrap(),
+                );
+            }
+            m
+        };
+        assert_eq!(p.write_ok(&h(&[])), Err("no_origin"));
+        assert!(
+            p.write_ok(&h(&[
+                ("sec-fetch-site", "same-origin"),
+                ("origin", "https://portal.example.invalid")
+            ]))
+            .is_ok()
+        );
+        assert!(p.write_ok(&h(&[("sec-fetch-site", "same-origin")])).is_ok());
+        assert!(
+            p.write_ok(&h(&[("origin", "https://portal.example.invalid")]))
+                .is_ok()
+        );
+        assert_eq!(
+            p.write_ok(&h(&[("sec-fetch-site", "cross-site")])),
+            Err("cross_site")
+        );
+        assert_eq!(
+            p.write_ok(&h(&[("sec-fetch-site", "none")])),
+            Err("cross_site")
+        );
+        assert_eq!(
+            p.write_ok(&h(&[
+                ("sec-fetch-site", "same-origin"),
+                ("origin", "https://evil.example")
+            ])),
+            Err("bad_origin")
+        );
+        assert_eq!(p.write_ok(&h(&[("origin", "null")])), Err("bad_origin"));
+    }
+}
