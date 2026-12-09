@@ -278,9 +278,12 @@ mod tests {
     fn the_prompt_names_no_answers() {
         let qs = questions(&[reading("FT-1", "FT-2", "partial", "F-070")], "runner");
         let p = prompt(&qs);
-        for a in ["FT-1", "FT-2", "F-070", "partial", "runner"] {
+        // ids and the examinee's name never appear; the safe question must
+        // list its three choices, so "partial" appears once, as a choice
+        for a in ["FT-1", "FT-2", "F-070", "runner"] {
             assert!(!p.contains(a), "{a} leaked into the prompt");
         }
+        assert_eq!(p.matches("partial").count(), 1, "partial only as a choice");
         assert!(p.contains("\"who\", \"next\", \"waiting\", \"decided\", \"safe\""));
     }
 
