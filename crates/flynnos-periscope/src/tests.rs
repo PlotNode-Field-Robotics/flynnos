@@ -793,3 +793,435 @@ fn a_hostile_saved_file_shows_only_clean_text() {
     let q = Periscope::from_saved(&only_state);
     assert_eq!(q.repos().len(), 1);
 }
+
+// ------------------------------------------------ jobs (FT-182)
+
+fn job(name: &str, status: &str, runner: &str) -> Value {
+    json!({"name": name, "status": status, "runner_name": runner,
+           "labels": ["ubuntu-latest"], "started_at": "2026-01-10T11:56:00Z"})
+}
+
+#[test]
+fn jobs_of_unfinished_runs_are_read_within_the_budget_and_saved() {
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([]),
+        json!([
+            run(
+                5,
+                "main",
+                "completed",
+                Some("success"),
+                "2026-01-10T11:50:00Z"
+            ),
+            run(6, "feature", "in_progress", None, "2026-01-10T11:55:00Z"),
+            run(7, "feature", "queued", None, "2026-01-10T11:56:00Z")
+        ]),
+        json!([]),
+    );
+    let cfg = RepoCfg::new("example/app", "core");
+    gh.put(
+        cfg.jobs_path(6),
+        json!({"jobs": [job("test", "in_progress", "runner-1"), job("lint", "completed", "runner-2")]})
+            .to_string(),
+    );
+    gh.put(
+        cfg.jobs_path(7),
+        json!({"jobs": [job("build", "queued", "")]}).to_string(),
+    );
+    // no budget (the default): the five lists only
+    let mut p = Periscope::new(vec![cfg.clone()]);
+    p.poll(&mut gh, ms(T0));
+    assert_eq!(gh.calls, 5);
+    assert!(p.state["example/app"].jobs.is_empty());
+    // a budget of one: only the newest unfinished run's jobs
+    let mut p = Periscope::new(vec![cfg.clone()]);
+    p.set_job_budget(1);
+    let before = gh.calls;
+    p.poll(&mut gh, ms(T0));
+    assert_eq!(gh.calls - before, 6);
+    let names: Vec<&str> = p.state["example/app"]
+        .jobs
+        .iter()
+        .map(|j| j.name.as_str())
+        .collect();
+    assert_eq!(names, ["build"]);
+    // enough budget: both runs; the finished run is never asked about
+    let mut p = Periscope::new(vec![cfg.clone()]);
+    p.set_job_budget(10);
+    let before = gh.calls;
+    p.poll(&mut gh, ms(T0));
+    assert_eq!(gh.calls - before, 7);
+    assert_eq!(p.state["example/app"].jobs.len(), 3);
+    // saved: unfinished jobs only, labelled outside, read back the same
+    let saved = p.to_json();
+    assert_eq!(
+        saved["provenance"],
+        "outside: GitHub, observed by PERISCOPE"
+    );
+    let jobs = saved["state"]["example/app"]["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2, "the completed job is not saved");
+    assert!(
+        jobs.iter()
+            .any(|j| j["runner"] == "runner-1" && j["job"] == "test")
+    );
+    let q = Periscope::from_saved(&saved);
+    assert_eq!(q.state["example/app"].jobs.len(), 2);
+    assert_eq!(q.to_json()["state"], saved["state"]);
+}
+
+#[test]
+fn a_job_list_that_fails_does_not_fail_the_repository() {
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([pr(2, "o", "open", None)]),
+        json!([run(
+            6,
+            "feature",
+            "in_progress",
+            None,
+            "2026-01-10T11:55:00Z"
+        )]),
+        json!([]),
+    );
+    // no jobs page: a 404
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    p.set_job_budget(5);
+    p.poll(&mut gh, ms(T0));
+    let st = &p.state["example/app"];
+    assert_eq!(st.error, None);
+    assert!(st.jobs.is_empty());
+    assert_eq!(st.open.len(), 1);
+}
+
+// ------------------------------------------------ ledger (FT-182, FT-185)
+
+mod ledger_writes {
+    use super::*;
+    use crate::ledger::*;
+
+    /// A PR whose branch lives in the repository itself.
+    fn own(mut p: Value) -> Value {
+        p["head"]["repo"] = json!({"full_name": "example/app"});
+        p["base"] = json!({"repo": {"full_name": "example/app"}});
+        p
+    }
+
+    /// A PR from a fork, by an author with this association.
+    fn fork(mut p: Value, assoc: &str) -> Value {
+        p["head"]["repo"] = json!({"full_name": "someone/app"});
+        p["base"] = json!({"repo": {"full_name": "example/app"}});
+        p["author_association"] = json!(assoc);
+        p
+    }
+
+    fn watched() -> (Periscope, Vec<Event>) {
+        let mut gh = Fake::default();
+        // pr(): every body says "Sea: FT-7"
+        gh.set(
+            "example/app",
+            json!([
+                pr(1, "add x (FT-5)", "closed", Some("2026-01-10T11:00:00Z")),
+                own(pr(2, "open one", "open", None)),
+                pr(3, "closed unmerged FT-9", "closed", None),
+                // a fork PR from anyone: never links while open
+                fork(pr(4, "fork names FT-8", "open", None), "NONE"),
+                // a fork PR from a collaborator: links
+                fork(pr(6, "helper FT-11", "open", None), "COLLABORATOR")
+            ]),
+            json!([run(
+                5,
+                "main",
+                "completed",
+                Some("failure"),
+                "2026-01-10T11:50:00Z"
+            )]),
+            json!([]),
+        );
+        let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+        let ev = p.poll(&mut gh, ms(T0));
+        (p, ev)
+    }
+
+    #[test]
+    fn a_pr_naming_tickets_links_them_and_a_merge_comments_its_number() {
+        let (p, ev) = watched();
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        let w = writes_for(&p, &ev, None);
+        let keys: Vec<&str> = w.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "link:FT-7:example/app#2",
+                "link:FT-11:example/app#6",
+                "link:FT-7:example/app#6",
+                "link:FT-5:example/app#1",
+                "link:FT-7:example/app#1",
+                "comment:FT-5:example/app#1:merged",
+                "comment:FT-7:example/app#1:merged",
+            ],
+            "a fork PR by anyone (#4) and an unmerged closed PR link nothing; no events \
+             ticket, no event lines"
+        );
+        assert_eq!(
+            w[5].1,
+            Write::Comment {
+                ticket: "FT-5".into(),
+                body: "PR example/app#1 merged (observed on GitHub by PERISCOPE; the title is \
+                       outside text): add x (FT-5)"
+                    .into(),
+            }
+        );
+        // with an events ticket: one line per meaningful event as well
+        let w = writes_for(&p, &ev, Some("FT-100"));
+        let lines: Vec<&Write> = w
+            .iter()
+            .filter(|(k, _)| k.starts_with("event:FT-100:"))
+            .map(|(_, w)| w)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(matches!(lines[1], Write::Comment { body, .. }
+            if body.contains("CI red on app's main (ci)") && body.ends_with("https://example.invalid/run/5")));
+        // a bad events ticket is ignored
+        assert_eq!(writes_for(&p, &ev, Some("FT-0x")).len(), 7);
+        // the trust survives a restart (brief and the ledger read the file)
+        // (only open pull requests are saved; merged ones are not needed again)
+        let q = Periscope::from_saved(&p.to_json());
+        let open_links = |x: &Periscope| -> Vec<(String, Write)> {
+            writes_for(x, &[], None)
+                .into_iter()
+                .filter(|(k, _)| !k.ends_with("#1"))
+                .collect()
+        };
+        assert_eq!(open_links(&p).len(), 3);
+        assert_eq!(open_links(&q), open_links(&p));
+        // a later poll with nothing new: links only (the outbox drops done ones)
+        assert!(
+            writes_for(&p, &[], None)
+                .iter()
+                .all(|(k, _)| k.starts_with("link:"))
+        );
+    }
+
+    #[test]
+    fn only_links_and_comments_exist_and_the_plan_holds_one_link_op() {
+        let plan = calls::plan_link("FT-5", "example/app", 1);
+        let ops = plan["ops"].as_array().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["op"], "link");
+        assert_eq!(ops[0]["type"], "references");
+        assert_eq!(ops[0]["to"], "gh:example/app#1");
+        let c = calls::comment("FT-5", "b", "comment:FT-5:x");
+        assert_eq!(c["idempotency_key"], idempotency_key("comment:FT-5:x"));
+        assert_ne!(idempotency_key("a"), idempotency_key("b"));
+        assert!(idempotency_key("x").len() <= 128);
+        let reply = json!({"items": [{"id": "FT-5", "links": [
+            {"type": "references", "to": "gh:example/app#1"}]}]});
+        assert!(calls::found(&reply));
+        assert!(calls::already_linked(&reply, "gh:example/app#1"));
+        assert!(!calls::already_linked(&reply, "gh:example/app#2"));
+        assert!(calls::gone(&json!({"error": {"code": "not_found"}})));
+        assert!(!calls::gone(&json!({"error": {"code": "conflict"}})));
+    }
+
+    #[test]
+    fn ticket_ids_are_checked() {
+        for ok in ["FT-1", "FT-123456789"] {
+            assert!(valid_ticket(ok), "{ok}");
+        }
+        for bad in [
+            "FT-",
+            "FT-0",
+            "FT-01",
+            "FT-1234567890",
+            "ft-1",
+            "FT-1 ",
+            "XX-1",
+        ] {
+            assert!(!valid_ticket(bad), "{bad}");
+        }
+    }
+
+    fn link(t: &str, pr: u64) -> Write {
+        Write::Link {
+            ticket: t.into(),
+            repo: "example/app".into(),
+            pr,
+        }
+    }
+
+    fn comment(t: &str) -> Write {
+        Write::Comment {
+            ticket: t.into(),
+            body: "b".into(),
+        }
+    }
+
+    #[test]
+    fn the_outbox_sends_each_write_once_and_gives_up_on_refusals() {
+        let mut o = Outbox::default();
+        assert!(o.offer("a".into(), link("FT-1", 1), 0).queued);
+        assert!(!o.offer("a".into(), link("FT-1", 1), 0).changed());
+        o.offer("b".into(), link("FT-2", 1), 0);
+        o.offer("c".into(), link("FT-3", 1), 0);
+        assert_eq!(o.pending().count(), 3);
+        // done: never queued again
+        assert!(!o.settle("a", &Outcome::Done, 0));
+        assert!(o.is_done("a"));
+        assert!(!o.offer("a".into(), link("FT-1", 1), 0).changed());
+        assert_eq!(o.pending().count(), 2);
+        // unreachable: kept as is
+        assert!(!o.settle("b", &Outcome::Unreachable, 0));
+        assert_eq!(o.pending().next().unwrap().tries, 0);
+        // refused: retried up to MAX_TRIES, then dropped and never offered again
+        for _ in 1..MAX_TRIES {
+            assert!(!o.settle("b", &Outcome::Refused { gone: false }, 0));
+        }
+        assert!(o.settle("b", &Outcome::Refused { gone: false }, 0));
+        assert!(o.is_done("b"));
+        // gone (no such ticket, or closed): dropped at once
+        assert!(o.settle("c", &Outcome::Refused { gone: true }, 0));
+        assert_eq!(o.pending().count(), 0);
+    }
+
+    #[test]
+    fn a_claimed_ticket_waits_without_spending_tries_until_too_old() {
+        let mut o = Outbox::default();
+        o.offer("a".into(), link("FT-1", 1), 1_000);
+        for _ in 0..(MAX_TRIES * 3) {
+            assert!(!o.settle("a", &Outcome::Wait, 2_000));
+        }
+        assert_eq!(o.pending().next().unwrap().tries, 0);
+        assert!(!o.settle("a", &Outcome::Wait, 1_000 + MAX_WAIT_MS));
+        assert!(o.settle("a", &Outcome::Wait, 1_001 + MAX_WAIT_MS));
+        assert!(o.is_done("a"));
+    }
+
+    #[test]
+    fn writes_waiting_on_claims_never_block_the_ones_behind() {
+        let mut o = Outbox::default();
+        for i in 0..(PER_TURN + 5) {
+            o.offer(format!("l{i}"), link("FT-1", i as u64 + 1), 0);
+        }
+        o.offer("c".into(), comment("FT-2"), 0);
+        // the first turn: every claimed link waits and goes to the back
+        for p in o.batch(1_000) {
+            assert!(!o.settle(&p.key, &Outcome::Wait, 1_000));
+        }
+        // the next turn, a minute later: the rest, the comment among them
+        let next: Vec<String> = o.batch(61_000).into_iter().map(|p| p.key).collect();
+        assert_eq!(next.len(), 6, "{next:?}");
+        assert!(next.contains(&"c".to_string()));
+        // the sat-out links come back once their wait is over
+        assert_eq!(o.batch(1_000 + WAIT_RETRY_MS).len(), PER_TURN);
+        // a saved write without its queue time counts as queued at load
+        let saved = json!({"outbox": 1, "done": [], "pending": [
+            {"w": "comment", "key": "k", "ticket": "FT-4", "body": "b"}]});
+        assert_eq!(
+            Outbox::from_json(&saved, 77)
+                .pending()
+                .next()
+                .unwrap()
+                .since_ms,
+            77
+        );
+    }
+
+    #[test]
+    fn a_full_queue_never_evicts_a_comment_for_a_link() {
+        let mut o = Outbox::default();
+        o.offer("c0".into(), comment("FT-1"), 0);
+        for i in 1..KEEP_PENDING {
+            o.offer(format!("l{i}"), link("FT-1", i as u64), 0);
+        }
+        assert_eq!(o.pending().count(), KEEP_PENDING);
+        // a new link is refused (the newest link goes; it comes back next poll)
+        let r = o.offer("lnew".into(), link("FT-2", 1), 0);
+        assert_eq!(
+            r,
+            Offered {
+                queued: false,
+                dropped: Some("lnew".into())
+            }
+        );
+        assert!(r.changed());
+        // a new comment evicts the oldest link, never the comment
+        let r = o.offer("c1".into(), comment("FT-2"), 0);
+        assert_eq!(r.dropped.as_deref(), Some("l1"));
+        assert!(o.pending().any(|p| p.key == "c0"));
+        assert!(o.pending().any(|p| p.key == "c1"));
+        assert_eq!(o.pending().count(), KEEP_PENDING);
+        assert_eq!(o.batch(0).len(), PER_TURN);
+        // only comments left: the oldest comment goes
+        let mut o = Outbox::default();
+        for i in 0..KEEP_PENDING {
+            o.offer(format!("c{i}"), comment("FT-1"), 0);
+        }
+        assert_eq!(
+            o.offer("cx".into(), comment("FT-1"), 0).dropped.as_deref(),
+            Some("c0")
+        );
+    }
+
+    #[test]
+    fn refusals_are_sorted_by_their_codes() {
+        let r = |v: Value| calls::refused(&v);
+        assert_eq!(
+            r(json!({"error": {"code": "not_found"}})),
+            Outcome::Refused { gone: true }
+        );
+        assert_eq!(
+            r(json!({"error": {"code": "illegal_state"}})),
+            Outcome::Refused { gone: true }
+        );
+        assert_eq!(
+            r(
+                json!({"error": {"code": "invalid_argument", "problems": [{"code": "illegal_state"}]}})
+            ),
+            Outcome::Refused { gone: true }
+        );
+        assert_eq!(r(json!({"error": {"code": "locked"}})), Outcome::Wait);
+        assert_eq!(
+            r(json!({"error": {"code": "conflict", "problems": [{"code": "locked"}]}})),
+            Outcome::Wait
+        );
+        assert_eq!(
+            r(json!({"error": {"code": "conflict"}})),
+            Outcome::Refused { gone: false }
+        );
+    }
+
+    #[test]
+    fn the_outbox_survives_a_restart_and_distrusts_its_file() {
+        let mut o = Outbox::default();
+        o.offer("a".into(), link("FT-1", 1), 5);
+        o.offer("b".into(), comment("FT-2"), 6);
+        o.settle("b", &Outcome::Refused { gone: false }, 7);
+        o.offer("c".into(), link("FT-3", 3), 8);
+        o.settle("c", &Outcome::Done, 9);
+        let text = o.to_json().to_string();
+        let back = Outbox::from_json(&serde_json::from_str(&text).unwrap(), 0);
+        assert_eq!(back, o);
+        // a tampered file: bad tickets, bad repos and bad kinds are dropped,
+        // and a repeated key does not hand its tries to another write
+        let bad = json!({"outbox": 1, "done": [], "pending": [
+            {"w": "link", "key": "x", "ticket": "FT-1; drop", "repo": "example/app", "pr": 1},
+            {"w": "link", "key": "y", "ticket": "FT-1", "repo": "../etc", "pr": 1},
+            {"w": "close", "key": "z", "ticket": "FT-1"},
+            {"w": "comment", "key": "ok", "ticket": "FT-4", "body": "b", "tries": 99},
+            {"w": "comment", "key": "two", "ticket": "FT-4", "body": "b", "tries": 1},
+            {"w": "comment", "key": "ok", "ticket": "FT-4", "body": "b", "tries": 0},
+        ]});
+        let o = Outbox::from_json(&bad, 0);
+        let keys: Vec<&str> = o.pending().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, ["ok", "two"]);
+        let tries: Vec<u32> = o.pending().map(|p| p.tries).collect();
+        assert_eq!(tries, [MAX_TRIES, 1]);
+        assert_eq!(
+            Outbox::from_json(&json!({"outbox": 2}), 0),
+            Outbox::default()
+        );
+    }
+}

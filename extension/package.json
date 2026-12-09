@@ -1,0 +1,26 @@
+{
+  "name": "flynnos-chrome-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "FlynnOS Portal companion: Manifest V3 Chrome extension (user-click only).",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "build": "node scripts/build.mjs",
+    "test": "vitest run",
+    "guard": "node scripts/manifest-guard.mjs",
+    "privacy": "node scripts/privacy-check.mjs",
+    "check": "npm run typecheck && npm run lint && npm run build && npm run guard && npm run privacy"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.0.0",
+    "@types/chrome": "^0.0.300",
+    "esbuild": "^0.28.0",
+    "eslint": "^9.0.0",
+    "typescript": "^5.7.0",
+    "typescript-eslint": "^8.0.0",
+    "vitest": "^5.1.2"
+  }
+}

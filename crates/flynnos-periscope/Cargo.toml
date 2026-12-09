@@ -11,7 +11,7 @@ license.workspace = true
 # The HTTPS transport, the config file and the `flynnos-periscope` binary.
 # Off by default, so the core (and `brief`, which reads the saved state) stays
 # std + serde_json.
-service = ["dep:ureq", "dep:rustls", "dep:toml", "dep:libc"]
+service = ["dep:ureq", "dep:rustls", "dep:toml", "dep:libc", "dep:flynnos-copy"]
 
 [[bin]]
 name = "flynnos-periscope"
@@ -20,6 +20,11 @@ required-features = ["service"]
 
 [dependencies]
 serde_json = "1"
+# The MCP door client (line JSON-RPC over an ssh child whose forced command
+# is `flynnos-mcp --agent periscope`), shared with flynnos-copy and
+# flynnos-exam: the ledger writes go through the normal write path, and no
+# new listener is opened (RL-57). Workspace crate; service feature only.
+flynnos-copy = { path = "../flynnos-copy", optional = true }
 # The service's config file (TOML).
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"], optional = true }
 # HTTPS to api.github.com. ureq is a small blocking client (no async runtime);

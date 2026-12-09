@@ -16,13 +16,19 @@
 //!   revocation and the access check.
 //! - [`store`]: the auth dir on disk (0700), atomic writes under a file lock.
 //! - [`limit`]: token buckets for rate limits.
+//! - [`portal_session`]: Portal sign-in (passkeys, `__Host-session` cookie
+//!   sessions, enrol and recovery links, route guards, the security page's
+//!   data). A second file in the auth dir (`portal.json`).
+//! - [`leak_scan`]: a scan for token-shaped strings in API responses (M6).
 
 #![forbid(unsafe_code)]
 
 pub mod client;
 pub mod engine;
+pub mod leak_scan;
 pub mod limit;
 pub mod pin;
+pub mod portal_session;
 pub mod scope;
 pub mod secret;
 pub mod state;

@@ -1,0 +1,48 @@
+# Caddy: the only door
+
+`Caddyfile.template` is the Portal's front door on ARCADE (Portal Stage 1, M1). It is a template: the host names, upstreams and the DNS token come from the environment, so no real domain, address or token is in this repository.
+
+## What it does
+
+- HTTPS only, with HSTS. Certificates come from the DNS challenge, so nothing is forwarded from the router and nothing is exposed through a public tunnel.
+- Three site blocks, one origin each (cookies are not separated by port): the Portal (`PORTAL_HOST`), the files host (`FILES_HOST`, empty until Stage 8) and Vaultwarden (`VAULT_HOST`).
+- On the Portal host: `/api/v1` and `/events` go to the daemon's loopback listener (`PORTAL_UPSTREAM`, the `[portal] listen` address in `flynnosd.toml`); everything else is the static web app from `/srv/flynnos-portal/current`, precompressed (`.br`, `.gz`, written by `npm run build`), with unknown paths falling back to `index.html`.
+- `/events` is proxied with `flush_interval -1`, so Server-Sent Events are not buffered. Both proxies set `keepalive 5s`, below the daemon's 10 s header-read timeout.
+- The build's hashed files are under `/_app/` and have their own handle: immutable caching, and a missing file is a 404, never `index.html`. Any other path with no file extension and no file is the app (a client-side route).
+- `/trial/` is a temporary handle for the Svelte trial (its own folder `/srv/flynnos-portal/trial`, its own page rules). It is removed before sign-in ships (FT-453); the app's service worker never touches it.
+- Headers use Caddy's deferred `>` form, so a proxied answer never carries one twice.
+- The strict page rules are sent on every Portal response: `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. The web CI serves the built app with exactly this line (it reads it from the template) and fails on any `securitypolicyviolation`.
+
+## Set up on ARCADE
+
+1. Install a Caddy built with the one DNS module (below), as `caddy.service`.
+2. Put the variables in a root-only environment file loaded by a systemd drop-in:
+
+   ```
+   PORTAL_HOST=...        PORTAL_UPSTREAM=127.0.0.1:PORT   (the [portal] listen address)
+   FILES_HOST=...         VAULT_HOST=...    VAULT_UPSTREAM=127.0.0.1:PORT
+   CF_API_TOKEN=...       (a DNS token scoped to the one zone; never written in the repo)
+   ```
+
+3. Copy the template to the Caddyfile and check it: `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`.
+4. The web app is installed by `scripts/arcade-update.sh` into `/srv/flynnos-portal/<build id>/` and the `current` link is flipped, so Caddy needs no reload for an update.
+
+5. In `flynnosd.toml`, list the Portal's public host name so the daemon answers to it: `[portal] hosts = ["<PORTAL_HOST>"]` (names only). The daemon refuses any other `Host` with 421. Caddy's `reverse_proxy` passes the browser's `Host` through unchanged, which is what makes this work; do not add `header_up Host`. `X-Forwarded-Host` is never read.
+
+The existing site uses `auto_https disable_redirects`; the template keeps it.
+
+## Building Caddy with the DNS module
+
+Caddy is built in CI (`.github/workflows/caddy-build.yml`, run by hand) with `xcaddy` and the Cloudflare DNS module, all pinned in that file: Go 1.26.12, xcaddy v0.4.7, Caddy v2.11.9, `caddy-dns/cloudflare` v0.2.4. The result is a static `linux/arm64` binary (`CGO_ENABLED=0`). Only a manual run on `main` is attested, by its own job; verify with the workflow and the ref, then install:
+
+```sh
+gh attestation verify caddy-linux-arm64 --repo PlotNode-Field-Robotics/flynnos \
+  --signer-workflow PlotNode-Field-Robotics/flynnos/.github/workflows/caddy-build.yml \
+  --source-ref refs/heads/main
+sudo install -m 0755 caddy-linux-arm64 /usr/bin/caddy
+sudo systemctl restart caddy
+```
+
+`deploy/caddy/test-routes.sh` runs a Caddy binary against the template on loopback (no certificates) and checks, with curl, that a missing file is a 404, a client-side route is the app, hashed files are immutable, `/trial/` is its own, and every answer, error pages included, carries the security headers once. `caddy-build.yml` runs it on the Caddy it builds.
+
+A Caddy upgrade is a change to the three version lines in the workflow, nothing else.

@@ -857,8 +857,13 @@ fn a_rollback_writes_the_master_copy_private() {
     std::fs::write(&e.master, BASE.replace("\"info\"", "\"warn\"")).unwrap();
     apply::apply(&e, &opts(2)).unwrap();
     let out = apply::rollback(&e, Some(1), &opts(3)).unwrap();
-    assert!(!out.saved.is_empty());
-    for p in &out.saved {
+    let mine: Vec<_> = out
+        .saved
+        .iter()
+        .filter(|p| p.starts_with(&e.state_dir))
+        .collect();
+    assert!(!mine.is_empty());
+    for p in mine {
         assert_eq!(
             std::fs::metadata(p).unwrap().permissions().mode() & 0o7777,
             0o600
@@ -894,8 +899,10 @@ fn a_hand_edit_is_kept_when_it_is_replaced() {
     t.push_str("\n[store]\nsync = \"manual\"\n");
     std::fs::write(&e.targets.flynnosd, &t).unwrap();
     let out = apply::apply(&e, &opts(2)).unwrap();
-    assert_eq!(out.saved.len(), 1);
+    // the state dir's copy of the hand edit, and the .prev beside the file
+    assert_eq!(out.saved.len(), 2);
     assert_eq!(read(&out.saved[0]), t);
+    assert_eq!(read(&out.saved[1]), t);
 }
 
 // ---- locks and the deadman ----

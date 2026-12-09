@@ -145,7 +145,8 @@ fn stem(t: &str) -> String {
 
 /// How alike two different tags are (§4.4): 0.95 when they match after
 /// dropping hyphens and a trailing `s`; else `1 - d/len` when within edit
-/// distance 2 and the distance is under half the longer tag; else none.
+/// distance 2 (two edits only when the longer tag has 7+ letters) and the
+/// distance is under half the longer tag; else none.
 pub fn tag_similarity(a: &str, b: &str) -> Option<f64> {
     if a == b {
         return None;
@@ -155,7 +156,8 @@ pub fn tag_similarity(a: &str, b: &str) -> Option<f64> {
     }
     let d = edits(a, b);
     let n = a.chars().count().max(b.chars().count());
-    (d <= 2 && d * 2 < n).then(|| 1.0 - d as f64 / n as f64)
+    // Short words differ by chance: two edits need at least 7 letters (FT-364).
+    (d <= 2 && d * 2 < n && (d < 2 || n >= 7)).then(|| 1.0 - d as f64 / n as f64)
 }
 
 impl Schema for TicketSchema {
@@ -642,6 +644,10 @@ mod tests {
     #[test]
     fn similar_tags() {
         assert!(tag_similarity("tagx", "tags").is_some());
+        // FT-364: short words two edits apart are not alike; plurals and typos are.
+        assert!(tag_similarity("tests", "tasks").is_none());
+        assert!(tag_similarity("test", "tests").is_some());
+        assert!(tag_similarity("friction", "fricton").is_some());
         assert!(tag_similarity("solar-panel", "solar-panels").is_some());
         assert!(tag_similarity("solarpanel", "solar-panel").is_some());
         assert!(tag_similarity("ui", "ux").is_none());

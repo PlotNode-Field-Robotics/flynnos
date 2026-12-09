@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "FlynnOS Portal",
+  "version": "0.1.0",
+  "description": "Pin chats, capture selections and files into FlynnOS, and insert the orient card. Acts only when you click.",
+  "minimum_chrome_version": "120",
+  "action": { "default_popup": "popup.html", "default_title": "FlynnOS" },
+  "options_page": "options.html",
+  "side_panel": { "default_path": "sidepanel.html" },
+  "background": { "service_worker": "background.js" },
+  "permissions": ["activeTab", "scripting", "storage", "identity", "sidePanel", "clipboardWrite"],
+  "host_permissions": ["__PORTAL_ORIGIN__/*"],
+  "optional_host_permissions": ["https://github.com/*"],
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src __PORTAL_ORIGIN__; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  }
+}
