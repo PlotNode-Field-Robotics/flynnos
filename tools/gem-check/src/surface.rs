@@ -152,7 +152,16 @@ fn plan_ops(v: &mut Vec<Item>) {
             flynnos_projects::ops::specs()
                 .into_iter()
                 .map(|o| (o, "projects")),
+        )
+        .chain(
+            flynnos_records::ops::specs()
+                .into_iter()
+                .map(|o| (o, "records")),
         );
+    // One page per op name: an op several plugins register (`confirm` is the
+    // assets' and the records') shares its page, and its spec lists each.
+    let mut by_name: std::collections::BTreeMap<&str, Vec<(String, &str)>> =
+        std::collections::BTreeMap::new();
     for (op, plugin) in plugin_ops {
         let roles: Vec<String> = op.roles.iter().map(|r| r.as_str().to_string()).collect();
         let spec = format!(
@@ -161,12 +170,16 @@ fn plan_ops(v: &mut Vec<Item>) {
             op.kinds.join(","),
             roles.join(",")
         );
-        v.push(Item::new(
-            "plan-op",
-            op.op,
-            format!("plan/apply op `{}` ({plugin} plugin)", op.op),
-            spec,
-        ));
+        by_name.entry(op.op).or_default().push((spec, plugin));
+    }
+    for (op, parts) in by_name {
+        let plugins: Vec<&str> = parts.iter().map(|(_, p)| *p).collect();
+        let spec: Vec<&str> = parts.iter().map(|(s, _)| s.as_str()).collect();
+        let title = match plugins.as_slice() {
+            [one] => format!("plan/apply op `{op}` ({one} plugin)"),
+            many => format!("plan/apply op `{op}` ({} plugins)", many.join(", ")),
+        };
+        v.push(Item::new("plan-op", op, title, spec.join("\n")));
     }
 }
 

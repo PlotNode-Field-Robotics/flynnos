@@ -15,6 +15,7 @@ serde_json = "1"
 
 [dev-dependencies]
 disc = { path = "../disc" }
+disc-sha256 = { path = "../disc-sha256" }
 disc-store-file = { path = "../disc-store-file" }
 flynnos-tickets = { path = "../flynnos-tickets" }
 flynnos-assets = { path = "../flynnos-assets" }

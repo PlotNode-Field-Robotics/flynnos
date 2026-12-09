@@ -1101,6 +1101,7 @@ name = "flynnos-records"
 version = "0.1.0"
 dependencies = [
  "disc",
+ "disc-sha256",
  "disc-store-file",
  "flynnos-assets",
  "flynnos-codex",

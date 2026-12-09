@@ -3,7 +3,10 @@
 
 use crate::kinds::ARTICLE;
 use crate::tags;
-use flynnos_tron::clu::{Change, Check, Hop, Mode, Role, Rule, RuleCode, RulePack, Watch, Witness};
+use flynnos_items::model::{ATTACHMENT, ItemState};
+use flynnos_tron::clu::{
+    Change, Check, Hop, ItemId, Look, Mode, Role, Rule, RuleCode, RulePack, Watch, Witness,
+};
 use serde_json::Value;
 
 /// CDX-001: a tag that is not on the starter list and not on another article
@@ -75,9 +78,161 @@ fn only_owner_pins(c: &Change<'_>) -> Option<Witness> {
     (was != now).then(|| Witness::at("pinned"))
 }
 
+fn is_words(it: &ItemState) -> bool {
+    it.kind == ARTICLE && it.fields.get("type").and_then(Value::as_str) == Some("words")
+}
+
+/// CDX-010: the stored parts of a `words` article stay (Stage 3 §4). Every
+/// way of taking a part away (`detach`, `unlink`, `revise`, `prune_files`)
+/// ends in the removal of its attachment link, so one rule covers them.
+pub const CDX_010: Rule = Rule {
+    id: "CDX-010",
+    rev: 1,
+    says: "Only the owner detaches a stored part of a words article: Flynn's words are never edited",
+    fix: "append a new part instead; ask Flynn if a part is wrong",
+    gem: "rules/CDX-010",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: Watch {
+        kinds: &[ARTICLE],
+        fields: &["links"],
+        links: &[],
+        hop: Hop::None,
+    },
+    check: Check::Change(parts_stay),
+};
+
+fn parts_stay(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "links" || c.role == Role::Owner {
+        return None;
+    }
+    let rec = c.before.links.get(c.link?)?;
+    let from = flynnos_items::model::id_of_ref(&rec.from)?;
+    let a = c.before.items.get(&from)?;
+    (rec.ty == ATTACHMENT && is_words(a)).then(|| Witness::at("links"))
+}
+
+/// CDX-011: the body, the file name and the type of a `words` article are
+/// fixed, and it is not hidden.
+pub const CDX_011: Rule = Rule {
+    id: "CDX-011",
+    rev: 1,
+    says: "Only the owner sets body, changes file or type, or voids a words article: its text lives in its parts",
+    fix: "leave body empty and append the text as a new part",
+    gem: "rules/CDX-011",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: Watch {
+        kinds: &[ARTICLE],
+        fields: &["type", "body", "file", "voided", "kind"],
+        links: &[],
+        hop: Hop::None,
+    },
+    check: Check::State(words_are_fixed),
+};
+
+fn words_are_fixed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let a = l.item(id)?;
+    let b = l.before(id);
+    let field = |it: &ItemState, f: &str| it.fields.get(f).cloned();
+    if let Some(b) = b.filter(|b| is_words(b)) {
+        if !is_words(a) {
+            return Some(Witness::at(if a.kind == ARTICLE { "type" } else { "kind" }));
+        }
+        if a.voided && !b.voided {
+            return Some(Witness::at("voided"));
+        }
+        if field(b, "file").is_some() && field(a, "file") != field(b, "file") {
+            return Some(Witness::at("file"));
+        }
+    }
+    if is_words(a) {
+        let had = b.and_then(|b| field(b, "body"));
+        let has = field(a, "body").filter(|v| v.as_str().is_none_or(|s| !s.is_empty()));
+        if has.is_some() && has != had {
+            return Some(Witness::at("body"));
+        }
+    }
+    None
+}
+
+/// CDX-012: an `owner` or `owner_confirmed` label is the owner's.
+pub const CDX_012: Rule = Rule {
+    id: "CDX-012",
+    rev: 1,
+    says: "Only the owner writes an owner or owner_confirmed label on an article, or changes one",
+    fix: "use relayed for words an agent wrote down; Flynn confirms them",
+    gem: "rules/CDX-012",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: Watch {
+        kinds: &[ARTICLE],
+        fields: &["label"],
+        links: &[],
+        hop: Hop::None,
+    },
+    check: Check::Change(label_is_the_owners),
+};
+
+fn label_is_the_owners(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "label" || c.role == Role::Owner {
+        return None;
+    }
+    let owned = |s: &str| matches!(s, "owner" | "owner_confirmed");
+    let was = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|b| b.fields.get("label"))
+        .and_then(Value::as_str);
+    let to = c.value.and_then(Value::as_str);
+    (to != was && (to.is_some_and(owned) || was.is_some_and(owned))).then(|| Witness::at("label"))
+}
+
+/// CDX-013: a repo file name belongs to one words article.
+pub const CDX_013: Rule = Rule {
+    id: "CDX-013",
+    rev: 1,
+    says: "A words article's file name is unique among words articles",
+    fix: "append to the existing words article for that file",
+    gem: "rules/CDX-013",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: Watch {
+        kinds: &[ARTICLE],
+        fields: &["file", "type", "voided"],
+        links: &[],
+        hop: Hop::None,
+    },
+    check: Check::State(file_unique),
+};
+
+fn file_unique(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    if it.voided || !is_words(it) {
+        return None;
+    }
+    let file = it.fields.get("file").and_then(Value::as_str)?;
+    let others: Vec<ItemId> = l
+        .items_with_prefix(crate::kinds::PREFIX)
+        .into_iter()
+        .filter(|c| {
+            c.id != id
+                && !c.voided
+                && is_words(c)
+                && c.fields.get("file").and_then(Value::as_str) == Some(file)
+        })
+        .map(|c| c.id)
+        .collect();
+    (!others.is_empty()).then(|| Witness::with("file", others))
+}
+
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "codex",
-        rules: vec![CDX_001, CDX_002],
+        rules: vec![CDX_001, CDX_002, CDX_010, CDX_011, CDX_012, CDX_013],
     }
 }

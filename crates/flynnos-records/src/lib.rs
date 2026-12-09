@@ -13,12 +13,15 @@
 //! - the minimal `person` (`PE-n`), `service` (`SV-n`) and `device` (`DV-n`).
 //!
 //! Payloads are flat (at most two levels) and every list is closed; the item
-//! store checks both. This stage only declares the model: the CLU rules and
-//! ops that make Class 2 records safe come in the next work package, and
-//! until then nothing here is served as a rule. The plugin never writes.
+//! store checks both. The CLU rules ([`rules`]) and ops ([`ops`]) make Class 2
+//! records safe: only the owner confirms, and nothing is served as a rule
+//! unless the owner's write and a matching content hash say so. The plugin
+//! never writes.
 #![forbid(unsafe_code)]
 
 pub mod kinds;
+pub mod ops;
+pub mod rules;
 pub mod types;
 
 use flynnos_items::model::View;
@@ -45,16 +48,13 @@ impl Default for RecordSchema {
     }
 }
 
-/// The records plugin, ready for `PluginsBuilder::add`. It has no ops and no
-/// CLU rules yet.
+/// The records plugin, ready for `PluginsBuilder::add`: the schema, the ops
+/// ([`ops`]) and the `RC-n` rules ([`rules`]).
 pub fn plugin() -> flynnos_tron::Plugin {
     flynnos_tron::Plugin {
         schema: Arc::new(RecordSchema::default()),
-        ops: Vec::new(),
-        rules: flynnos_tron::RulePack {
-            plugin: "records",
-            rules: Vec::new(),
-        },
+        ops: ops::specs(),
+        rules: rules::pack(),
     }
 }
 

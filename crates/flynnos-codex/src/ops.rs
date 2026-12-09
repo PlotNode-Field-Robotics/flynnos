@@ -100,6 +100,20 @@ fn rollback_article(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> 
 
 fn prune_files(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let it = article(ctx, op, &["op", "kind", "id"])?;
+    // the parts of a words article are never pruned (CDX-010 says the same
+    // for every way of detaching one)
+    if it.fields.get("type").and_then(Value::as_str) == Some("words")
+        && ctx.who.role() != Role::Owner
+    {
+        return Err(vec![
+            Problem::new(
+                format!("{}/id", ctx.path),
+                "not_permitted",
+                "the parts of a words article are Flynn's words and are never pruned",
+            )
+            .fix("append a new part instead"),
+        ]);
+    }
     let links: Vec<String> = files::files(ctx.view, it.id)
         .values()
         .flat_map(|v| files::prunable(v))
