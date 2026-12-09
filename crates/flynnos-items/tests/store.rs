@@ -310,7 +310,10 @@ fn renew_extends_a_live_lease_and_comments_are_never_locked() {
 #[test]
 fn a_warning_has_a_constructor_with_no_rule() {
     let w = flynnos_items::schema::Warning::new("/ops/0", "w_code", "msg");
-    assert_eq!(w.to_json(), json!({"path": "/ops/0", "code": "w_code", "message": "msg"}));
+    assert_eq!(
+        w.to_json(),
+        json!({"path": "/ops/0", "code": "w_code", "message": "msg"})
+    );
 }
 
 #[test]
