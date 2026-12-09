@@ -20,6 +20,11 @@ on:
   schedule:
     - cron: "17 5 * * *"
   workflow_dispatch:
+  # prove a change to the canary itself on its PR (scores only, files no issue)
+  pull_request:
+    paths:
+      - ".github/workflows/small-model-canary.yml"
+      - "tools/small-model-canary/**"
 
 permissions: {}
 
@@ -135,7 +140,7 @@ jobs:
 
   report:
     needs: [canary]
-    if: always()
+    if: always() && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
