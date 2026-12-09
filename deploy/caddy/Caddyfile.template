@@ -58,6 +58,12 @@
 	import common_headers
 	import portal_csp
 
+	# Host: reverse_proxy passes the browser's Host header through unchanged,
+	# so flynnosd sees the Portal's public name and checks it against
+	# `[portal] hosts` (421 for any other). Never add `header_up Host`, and
+	# flynnosd ignores X-Forwarded-Host. Writes must also come from this
+	# origin (Sec-Fetch-Site / Origin), which a browser sets by itself.
+
 	# the API: JSON, never cached
 	@api path /api/v1 /api/v1/*
 	handle @api {

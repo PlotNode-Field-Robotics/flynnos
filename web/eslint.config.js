@@ -21,6 +21,11 @@ export default ts.config(
     languageOptions: { globals: { ...globals.node } },
   },
   {
+    // the service worker runs in a worker scope
+    files: ['sw/**'],
+    languageOptions: { globals: { ...globals.serviceworker } },
+  },
+  {
     // The anti-skip rule (RL-43): a skipped or focused test is a failure.
     files: ['e2e/**'],
     rules: {
@@ -35,8 +40,6 @@ export default ts.config(
   },
   {
     rules: {
-      // the CSP forbids inline style attributes; classes only
-      'svelte/no-inline-styles': 'off',
       'svelte/no-at-html-tags': 'error',
     },
   },

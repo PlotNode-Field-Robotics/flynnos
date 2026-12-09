@@ -11,6 +11,7 @@ Rust stays the authority for data, rules, search and file parsing. The browser u
 - `src/styles/tokens.css`: the whole look as design tokens (ink `#0E1014`, cyan live, amber needs you, green up, red down; system font stack, 13.5 to 17 px). Components use these names only.
 - `src/lib/`: the shell (floating glass sidebar on a desktop, bottom bar on a phone, detail as a sheet), the router (view and sheet live in the URL), the build-id "update ready" check, the `/events` client and the hand-written API types (`types.ts`, matching `crates/flynnos-portal-api`).
 - `src/views/`: Home, Search, Capture, Assets, More. No fake data or motion: empty states say why they are empty (RL-16).
+- `sw/sw.template.js`: the hand-written service worker; the build fills in its file list (`dist/sw.js`, `dist/precache.json`). It caches the app shell only and never touches `/api/`, `/events` or `/trial/`.
 - `scripts/`: precompression (brotli and gzip with Node's own zlib), size report, privacy gate over `dist/`, OSV report, and `serve-dist.mjs`, the local static server the tests use (it sends Caddy's exact security headers, read from `deploy/caddy/Caddyfile.template`).
 - `e2e/`: Playwright on Chromium and WebKit at 1440 and 390 px. A CSP violation fails the run; axe and screenshots are report-only.
 

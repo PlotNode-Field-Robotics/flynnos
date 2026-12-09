@@ -24,6 +24,8 @@
 3. Copy the template to the Caddyfile and check it: `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`.
 4. The web app is installed by `scripts/arcade-update.sh` into `/srv/flynnos-portal/<build id>/` and the `current` link is flipped, so Caddy needs no reload for an update.
 
+5. In `flynnosd.toml`, list the Portal's public host name so the daemon answers to it: `[portal] hosts = ["<PORTAL_HOST>"]` (names only). The daemon refuses any other `Host` with 421. Caddy's `reverse_proxy` passes the browser's `Host` through unchanged, which is what makes this work; do not add `header_up Host`. `X-Forwarded-Host` is never read.
+
 The existing site uses `auto_https disable_redirects`; the template keeps it.
 
 ## Building Caddy with the DNS module

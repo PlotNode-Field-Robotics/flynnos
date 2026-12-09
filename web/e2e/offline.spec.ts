@@ -16,3 +16,19 @@ test('the installed shell opens with no network', async ({ page, context }) => {
   await expect(page.getByText('Not reachable')).toBeVisible();
   await context.setOffline(false);
 });
+
+test('the worker caches the shell only: never the API, the stream or /trial', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.ready;
+  });
+  const cached = await page.evaluate(async () => {
+    const urls: string[] = [];
+    for (const name of await caches.keys()) {
+      for (const r of await (await caches.open(name)).keys()) urls.push(new URL(r.url).pathname);
+    }
+    return urls;
+  });
+  expect(cached).toContain('/index.html');
+  for (const u of cached) expect(u).not.toMatch(/^\/(api|events|trial)/);
+});

@@ -1,6 +1,8 @@
-import { defineConfig, type Plugin } from 'vite';
+import { createHash } from 'node:crypto';
+import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { defineConfig, type Plugin, type ResolvedConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
-import { VitePWA } from 'vite-plugin-pwa';
 
 // The build id: the commit CI built (short), or "dev". It is compiled into the
 // app and written to dist/build.json, which the daemon reports from
@@ -25,6 +27,50 @@ function buildJson(): Plugin {
   };
 }
 
+// The offline shell: lists every file the build emitted (with a hash), writes
+// that list as dist/precache.json and bakes it into dist/sw.js from
+// sw/sw.template.js. No service-worker library: the worker is about 70 lines.
+function shell(): Plugin {
+  let config: ResolvedConfig;
+  const NOT_PRECACHED = new Set(['sw.js', 'build.json', 'precache.json']);
+  return {
+    name: 'flynnos-shell',
+    apply: 'build',
+    configResolved(c) {
+      config = c;
+    },
+    closeBundle() {
+      const dist = join(config.root, config.build.outDir);
+      const files: { url: string; hash: string }[] = [];
+      const walk = (dir: string) => {
+        for (const name of readdirSync(dir).sort()) {
+          const p = join(dir, name);
+          if (statSync(p).isDirectory()) walk(p);
+          else {
+            const rel = relative(dist, p).split('\\').join('/');
+            if (NOT_PRECACHED.has(rel) || /\.(br|gz|map)$/.test(rel)) continue;
+            const hash = createHash('sha256').update(readFileSync(p)).digest('base64url');
+            files.push({ url: '/' + rel, hash: hash.slice(0, 16) });
+          }
+        }
+      };
+      walk(dist);
+      if (!files.some((f) => f.url === '/index.html')) throw new Error('dist has no index.html');
+      writeFileSync(
+        join(dist, 'precache.json'),
+        JSON.stringify({ build_id: buildId, files }, null, 1) + '\n',
+      );
+      const template = readFileSync(join(config.root, 'sw/sw.template.js'), 'utf8');
+      writeFileSync(
+        join(dist, 'sw.js'),
+        template
+          .replace('__BUILD_ID__', buildId)
+          .replace('__PRECACHE__', JSON.stringify(files.map((f) => f.url))),
+      );
+    },
+  };
+}
+
 export default defineConfig({
   define: { __BUILD_ID__: JSON.stringify(buildId) },
   build: {
@@ -35,38 +81,5 @@ export default defineConfig({
     cssCodeSplit: true,
     reportCompressedSize: false,
   },
-  plugins: [
-    svelte(),
-    buildJson(),
-    VitePWA({
-      // main.ts registers the worker itself (no inline script under the CSP)
-      injectRegister: false,
-      registerType: 'prompt',
-      manifest: {
-        name: 'FlynnOS',
-        short_name: 'FlynnOS',
-        description: 'The FlynnOS Portal',
-        start_url: '/',
-        scope: '/',
-        display: 'standalone',
-        background_color: '#0E1014',
-        theme_color: '#0E1014',
-        icons: [
-          { src: '/icon-192.png', sizes: '192x192', type: 'image/png' },
-          { src: '/icon-512.png', sizes: '512x512', type: 'image/png' },
-          { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
-        ],
-      },
-      workbox: {
-        // the app shell only; the API and the event stream are never cached
-        globPatterns: ['**/*.{js,css,html,svg,png,webmanifest}'],
-        globIgnores: ['build.json'],
-        navigateFallback: '/index.html',
-        navigateFallbackDenylist: [/^\/api\//, /^\/events/],
-        cleanupOutdatedCaches: true,
-        clientsClaim: false,
-        skipWaiting: false,
-      },
-    }),
-  ],
+  plugins: [svelte(), buildJson(), shell()],
 });

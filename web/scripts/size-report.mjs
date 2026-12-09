@@ -22,8 +22,8 @@ const first = { raw: 0, gz: 0, br: 0 };
 for (const file of walk(dist)) {
   if (!COUNT.has(extname(file))) continue;
   const rel = relative(dist, file);
-  // the service worker and its runtime are not first-load weight
-  const worker = rel === 'sw.js' || rel.startsWith('workbox-');
+  // the service worker is not first-load weight
+  const worker = rel === 'sw.js';
   const data = readFileSync(file);
   const gz = gzipSync(data, { level: 9 }).length;
   const br = brotliCompressSync(data).length;
