@@ -28,6 +28,7 @@ pub const CODES: &[&str] = &[
     "too_many",
     "not_supported",
     "payload_too_large",
+    "orient_required",
 ];
 
 /// What to call next after a code. `args` is a hint, not a promise.
@@ -61,6 +62,10 @@ pub fn legal_next(code: &str) -> Vec<Value> {
         "too_many" => vec![t("find", "count what the filter matches, then narrow it")],
         "illegal_state" | "cycle" => vec![t("get", "read the current state")],
         "invalid_argument" => vec![],
+        "orient_required" => vec![t(
+            "brief",
+            "orient, then retry the call with the session the brief returns",
+        )],
         _ => vec![t("brief", "orient again")],
     }
 }
@@ -136,6 +141,45 @@ pub fn write_refused(
         "Not applied: {message}\nNothing was written.\n{}",
         mirror(&sc)
     );
+    let mut r = CallToolResult::structured_error(sc);
+    r.content = vec![ContentBlock::text(text)];
+    r
+}
+
+/// A gated write refused by the freshness gate (`enforce`): the same
+/// write-result/0.1 shape as [`write_refused`], with the briefing attached.
+/// The briefing already counted as the caller's orient, so a retry with
+/// `session` goes through, unless `ack_needed` lists safety retractions:
+/// those need `brief {"reconcile":{"ack":[...]}}` first.
+pub fn orient_required(
+    operation: &str,
+    reasons: &[&str],
+    session: Option<&str>,
+    ack_needed: &[String],
+    briefing: Value,
+    briefing_text: &str,
+) -> CallToolResult {
+    let mut message = format!(
+        "orient first ({}); the briefing is attached: retry with its session",
+        reasons.join(",")
+    );
+    if !ack_needed.is_empty() {
+        message.push_str("; acknowledge the listed retractions with brief reconcile.ack first");
+    }
+    let retry = match session {
+        Some(s) => format!("retry the same call with \"session\":\"{s}\""),
+        None => "retry the same call".to_owned(),
+    };
+    let mws = json!({"shape": "write-result/0.1", "outcome": "not_applied", "repeat": "read_first",
+        "operation": operation, "code": "orient_required", "message": message});
+    let err = json!({"code": "orient_required", "message": message, "reasons": reasons,
+    "session": session, "ack_needed": ack_needed,
+    "legal_next": [
+        {"tool": operation, "why": retry},
+        {"tool": "brief", "why": "acknowledge with reconcile.ack, then retry"},
+    ]});
+    let sc = json!({"mws": mws, "error": err, "briefing": briefing});
+    let text = format!("Not applied: {message}\n{briefing_text}");
     let mut r = CallToolResult::structured_error(sc);
     r.content = vec![ContentBlock::text(text)];
     r

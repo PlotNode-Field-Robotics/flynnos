@@ -1,0 +1,443 @@
+//! The freshness gate, the drift footer and the orientation card, wired into
+//! the tool core (Stage 2 WP-G). The decisions themselves are pure functions
+//! in `flynnos_sextant::{gate, footer, card}`; this module gathers their
+//! facts, acts on the outcome and renders the results.
+//!
+//! - Gate: `plan`, `apply`, `comment` and `claim` are gated. Not gated: reads,
+//!   `release`, `upload`, and an `apply` whose ops are only `mark_seen` or
+//!   read-only device ops (they change no item, so they cannot act on a stale
+//!   picture; `sessions::gated` is the one place that says so). Exempt:
+//!   humans, read-only connections and `exempt_agents`.
+//!   Mode `off` decides nothing, `warn` (the default) lets the write through
+//!   and shows `gate:warn(..)` in the footer, `enforce` refuses with
+//!   `orient_required` and attaches a briefing that counts as the caller's
+//!   orient.
+//! - Footer: one short text block appended last to every result.
+//! - Card: `get @card` and `resources/read flynn://orientation/card`.
+
+use crate::core::{Core, Ident};
+use crate::result;
+use crate::sessions::gated;
+use flynnos_items::plan::parse_id;
+use flynnos_sextant::card::{Card, CardInput, CardSafe};
+use flynnos_sextant::footer::{FooterIn, Safe, footer, safe_from};
+use flynnos_sextant::gate::{GateMode, GateOutcome, GateView, Targets, Verdict, decide, is_exempt};
+use flynnos_sextant::rules::gather;
+use flynnos_sextant::{Principal, Resolved, Retraction};
+use rmcp::model::{CallToolResult, ContentBlock};
+use serde_json::{Value, json};
+
+/// Budget of the briefing a refusal carries, in approximate tokens.
+pub const REFUSAL_BRIEF_BUDGET: usize = 3000;
+
+/// The resource that serves the card.
+pub const CARD_URI: &str = "flynn://orientation/card";
+
+/// What one call learned that the footer (and the refusal) need.
+#[derive(Debug, Default)]
+pub(crate) struct CallNote {
+    /// The `session` argument as sent (any value, good or not).
+    pub handle: Option<String>,
+    /// The handle, when it resolved to one of the caller's sessions.
+    pub session: Option<String>,
+    /// The gate's outcome for this call: only `Warn` and `Refuse` are kept.
+    pub gate: Option<GateOutcome>,
+}
+
+/// What a gated call touches, before it is resolved to ids.
+enum Touch {
+    Ids(Vec<u64>),
+    AnySafety,
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// The caller as the gate sees it, or `None` when the call is not gated
+    /// at all (gate off, no sextant, exempt principal, no identity).
+    fn gate_principal(&self, who: &Ident) -> Option<Principal> {
+        self.sextant.as_ref()?;
+        if self.brief_cfg.gate == GateMode::Off {
+            return None;
+        }
+        let p = self.principal_of(who)?;
+        (!is_exempt(&p, &self.brief_cfg.exempt_agents)).then_some(p)
+    }
+
+    /// Every item id a write's arguments name (`id`, `ids`, `parent`, the
+    /// keys of `targets`), for `comment`, `claim` and inline `apply`.
+    fn named_ids(&self, v: &Value, out: &mut Vec<u64>) {
+        let schema = self.store.schema();
+        let mut one = |s: &str| {
+            if let Ok(n) = parse_id(&**schema, s) {
+                out.push(n);
+            }
+        };
+        match v {
+            Value::Object(m) => {
+                let mut nested: Vec<&Value> = Vec::new();
+                for (k, x) in m {
+                    match (k.as_str(), x) {
+                        ("id" | "parent", Value::String(s)) => one(s),
+                        ("ids", Value::Array(a)) => {
+                            a.iter().filter_map(Value::as_str).for_each(&mut one)
+                        }
+                        ("targets", Value::Object(t)) => t.keys().for_each(|s| one(s)),
+                        _ => {}
+                    }
+                    nested.push(x);
+                }
+                for x in nested {
+                    if matches!(x, Value::Object(_) | Value::Array(_)) {
+                        self.named_ids(x, out);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| self.named_ids(x, out)),
+            _ => {}
+        }
+    }
+
+    /// Events by other sessions after the session's cursor. When the marker
+    /// distance is already within the limit it is returned as is (an upper
+    /// bound that cannot trip the limit), so the history scan runs only for
+    /// a session that is far behind.
+    fn events_by_others(&self, sid: &str, cursor: Option<u64>) -> u64 {
+        let Some(c) = cursor else { return 0 };
+        let limit = self.brief_cfg.stale_after_events;
+        self.store.read(|v, _| {
+            let dist = v.last_seq.saturating_sub(c);
+            if dist <= limit {
+                return dist;
+            }
+            let hist = v
+                .items
+                .values()
+                .flat_map(|it| it.history.iter())
+                .filter(|h| h.seq > c && h.meta.session != sid)
+                .count();
+            let notes = v
+                .comments
+                .values()
+                .flatten()
+                .filter(|n| n.seq > c && n.meta.session != sid)
+                .count();
+            (hist + notes) as u64
+        })
+    }
+
+    /// Decide one gated write and act on it. `None`: the call goes on (the
+    /// outcome, if it is a warning, is kept on `note` for the footer).
+    /// `Some`: the `orient_required` refusal to return instead.
+    fn gate_check(
+        &self,
+        name: &str,
+        who: &Ident,
+        note: &mut CallNote,
+        touch: Touch,
+    ) -> Option<CallToolResult> {
+        let p = self.gate_principal(who)?;
+        let sx = self.sextant.as_ref()?;
+        let cfg = &self.brief_cfg;
+        let resolved = sx.resolve(&p.agent, note.handle.as_deref());
+        let (events, open) = match &resolved {
+            Resolved::Ok(s) => (
+                self.events_by_others(&s.id, s.cursor),
+                sx.open_retractions(&s.id),
+            ),
+            _ => (0, Vec::new()),
+        };
+        let now = self.store.read(|_, now| now);
+        let view = GateView {
+            stale_after_min: cfg.stale_after_min,
+            stale_after_events: cfg.stale_after_events,
+            events_by_others_since_cursor: events,
+            retractions: &open,
+        };
+        let ids;
+        let targets = match &touch {
+            Touch::Ids(v) => {
+                ids = v.as_slice();
+                Targets::Items(ids)
+            }
+            Touch::AnySafety => Targets::AnySafety,
+        };
+        let out = decide(cfg.gate, &resolved, targets, now, &view);
+        if out.verdict == Verdict::Allow {
+            return None;
+        }
+        let reasons = out.reason_names();
+        // a missing or unknown handle already logged its own line when the
+        // call was opened (`sessions::open_call`)
+        let own_line = out
+            .reasons
+            .iter()
+            .any(|r| !matches!(r.as_str(), "no_session" | "unknown_session"));
+        let joined = reasons.join(",");
+        let mut refusal = None;
+        match out.verdict {
+            Verdict::Warn => {
+                sx.bump_gate_warned();
+                if own_line {
+                    self.gate_log("gate warned", &p.agent, name, &joined);
+                }
+            }
+            _ => {
+                sx.bump_gate_refused();
+                self.gate_log("gate refused", &p.agent, name, &joined);
+                // the briefing mints or refreshes the session and counts as
+                // the orient, so one retry with its handle passes
+                let (briefing, text) =
+                    self.briefing(who, note.handle.as_deref(), REFUSAL_BRIEF_BUDGET);
+                let session = briefing.get("session").and_then(Value::as_str);
+                refusal = Some(result::orient_required(
+                    name,
+                    &reasons,
+                    session,
+                    &out.ack_needed,
+                    briefing.clone(),
+                    &text,
+                ));
+            }
+        }
+        note.gate = Some(out);
+        refusal
+    }
+
+    fn gate_log(&self, msg: &str, agent: &str, tool: &str, reasons: &str) {
+        self.logs.log(
+            "sextant",
+            iotower::Level::Warn,
+            msg,
+            &[("agent", agent), ("tool", tool), ("reasons", reasons)],
+        );
+    }
+
+    /// The gate for every gated tool except `plan` (which gates after its
+    /// planner has run, see [`Core::gate_after_plan`]).
+    pub(crate) fn gate_pre(
+        &self,
+        name: &str,
+        args: &Value,
+        who: &Ident,
+        note: &mut CallNote,
+    ) -> Option<CallToolResult> {
+        if name == "plan" || !gated::<S>(name, args) || self.gate_principal(who).is_none() {
+            return None;
+        }
+        let touch = match (name, args.get("plan_id").and_then(Value::as_str)) {
+            ("apply", Some(pid)) => match self.sextant.as_ref()?.plan_targets(pid) {
+                Some((_, ids)) => Touch::Ids(ids),
+                // a plan this process does not remember (restart)
+                None => Touch::AnySafety,
+            },
+            _ => {
+                let mut ids = Vec::new();
+                self.named_ids(args, &mut ids);
+                ids.sort_unstable();
+                ids.dedup();
+                Touch::Ids(ids)
+            }
+        };
+        self.gate_check(name, who, note, touch)
+    }
+
+    /// The gate for `plan`, run on the planner's answer `r`: the targets are
+    /// the items the plan read plus the existing items its effects write. On
+    /// a refusal the plan id is not returned. A good plan is remembered
+    /// against the session so `apply {plan_id}` gates on the same targets.
+    pub(crate) fn gate_after_plan(
+        &self,
+        who: &Ident,
+        note: &mut CallNote,
+        r: CallToolResult,
+        targets: Vec<u64>,
+    ) -> CallToolResult {
+        if r.is_error == Some(true) {
+            return r;
+        }
+        if let Some(refusal) = self.gate_check("plan", who, note, Touch::Ids(targets.clone())) {
+            return refusal;
+        }
+        let pid = r
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("plan_id"))
+            .and_then(Value::as_str);
+        if let (Some(sx), Some(sid), Some(pid)) =
+            (self.sextant.as_ref(), note.session.as_deref(), pid)
+        {
+            let now = self.store.read(|_, now| now);
+            sx.remember_plan(pid, sid, targets, now + crate::core::PLAN_TTL_MS);
+        }
+        r
+    }
+
+    // ---------------------------------------------------------------- footer
+
+    /// `health.safe` for a caller: `no` for an open safety retraction or a
+    /// degraded store, `partial` for an open behavioural one, an unsigned
+    /// card or an unknown principal, else `yes` (same rule as `brief`).
+    fn health_safe(&self, agent: Option<&str>, ack_open: &[Retraction]) -> Safe {
+        let cfg = &self.brief_cfg;
+        let degraded = self.sextant.as_ref().is_some_and(|s| s.degraded());
+        let known = cfg.principals.is_empty()
+            || agent.is_some_and(|a| cfg.principals.iter().any(|p| p == a));
+        safe_from(ack_open, degraded, cfg.card_key.is_none() || !known)
+    }
+
+    /// Append the drift footer as the last content block (spec section 9).
+    /// `structured_content` is not touched. A core without a sextant has no
+    /// session or drift to report and adds nothing.
+    pub(crate) fn append_footer(
+        &self,
+        name: &str,
+        who: &Ident,
+        note: &CallNote,
+        r: &mut CallToolResult,
+    ) {
+        let Some(sx) = self.sextant.as_ref() else {
+            return;
+        };
+        let agent = who.actor.as_ref().map(|a| a.agent.as_str());
+        let sc = r.structured_content.as_ref();
+        // handles a result itself carries: a brief's own session, and the
+        // session a refusal's briefing minted
+        let top = (name == "brief")
+            .then(|| sc.and_then(|v| v.get("session")).and_then(Value::as_str))
+            .flatten();
+        let refused = sc
+            .and_then(|v| v.pointer("/error/session"))
+            .and_then(Value::as_str)
+            .filter(|_| {
+                sc.and_then(|v| v.pointer("/error/code"))
+                    .and_then(Value::as_str)
+                    == Some("orient_required")
+            });
+        let session = agent.and_then(|a| {
+            [
+                note.session.as_deref(),
+                top,
+                refused,
+                note.handle.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(|h| match sx.resolve(a, Some(h)) {
+                Resolved::Ok(s) => Some(s),
+                _ => None,
+            })
+        });
+        let head = self.store.read(|v, _| v.last_seq);
+        let open = session
+            .as_ref()
+            .map(|s| sx.open_retractions(&s.id))
+            .unwrap_or_default();
+        let ack_open: Vec<Retraction> = open
+            .iter()
+            .filter(|x| x.class.ack_required())
+            .cloned()
+            .collect();
+        let text = footer(&FooterIn {
+            head,
+            has_session: session.is_some(),
+            cursor: session.as_ref().and_then(|s| s.cursor),
+            open: &open,
+            safe: self.health_safe(agent, &ack_open),
+            drift_quiet: self.brief_cfg.drift_quiet,
+            gate: note.gate.as_ref(),
+        });
+        r.content.push(ContentBlock::text(text));
+    }
+
+    // ------------------------------------------------------------------ card
+
+    /// The card document `get @card` and the resource serve: the card for
+    /// the caller's session (`handle` must be one of the caller's own; else
+    /// the card has no session), the current key's `kid` and public key, and
+    /// the replaced keys' public halves.
+    ///
+    /// The replaced keys come from `BriefCfg::prev_keys`, which the daemon
+    /// fills; a core built without it serves an empty list.
+    pub(crate) fn card_doc(&self, who: &Ident, handle: Option<&str>) -> Value {
+        let cfg = &self.brief_cfg;
+        let agent = who.actor.as_ref().map(|a| a.agent.as_str());
+        let session = match (self.sextant.as_ref(), agent, handle) {
+            (Some(sx), Some(a), Some(h)) => match sx.resolve(a, Some(h)) {
+                Resolved::Ok(s) => Some(s),
+                _ => None,
+            },
+            _ => None,
+        };
+        let ack_open: Vec<Retraction> = match (self.sextant.as_ref(), session.as_ref()) {
+            (Some(sx), Some(s)) => sx
+                .open_retractions(&s.id)
+                .into_iter()
+                .filter(|r| r.class.ack_required())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let safe = match self.health_safe(agent, &ack_open) {
+            Safe::Yes => CardSafe::Yes,
+            Safe::Partial => CardSafe::Partial,
+            Safe::No => CardSafe::No,
+        };
+        let (rules, marker, now) = self
+            .store
+            .read(|v, now| (gather(&*cfg.rules, v), v.last_seq, now));
+        let marker_text = format!("m:{marker}");
+        let input = CardInput {
+            t: now.max(0) as u64,
+            marker: &marker_text,
+            session: session.as_ref().map(|s| s.id.as_str()),
+            actor: agent,
+            goal: &cfg.goal,
+            focus: session.as_ref().and_then(|s| s.focus.as_deref()),
+            rules: &rules,
+            checkpoint: None,
+            safe,
+        };
+        let card = match cfg.card_key.as_deref() {
+            Some(k) => Card::build_signed(&input, k),
+            None => Card::build_unsigned(&input),
+        }
+        .or_else(|_| Card::build_unsigned(&input));
+        let prev: Vec<Value> = cfg
+            .prev_keys
+            .iter()
+            .map(|(kid, pubkey)| json!({"kid": kid, "pubkey": pubkey}))
+            .collect();
+        json!({
+            "card": card.map_or(Value::Null, |c| c.to_value()),
+            "kid": cfg.card_key.as_deref().map(|k| k.kid()),
+            "pubkey": cfg.card_key.as_deref().map(|k| k.public_key_b64()),
+            "prev": prev,
+        })
+    }
+
+    /// `resources/read flynn://orientation/card[?session=<handle>]`: the
+    /// same document as `get @card`, as JSON text.
+    pub fn read_card(&self, uri: &str, who: &Ident) -> Result<String, crate::blobs::ReadErr> {
+        use crate::blobs::ReadErr;
+        if who.missing_scope(false).is_some() {
+            return Err(ReadErr::NotPermitted);
+        }
+        let rest = uri.strip_prefix(CARD_URI).ok_or(ReadErr::NotFound)?;
+        let handle = match rest {
+            "" => None,
+            q => {
+                let h = q
+                    .strip_prefix("?session=")
+                    .filter(|h| {
+                        !h.is_empty()
+                            && h.len() <= 48
+                            && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
+                    .ok_or(ReadErr::NotFound)?;
+                Some(h)
+            }
+        };
+        Ok(self.card_doc(who, handle).to_string())
+    }
+}

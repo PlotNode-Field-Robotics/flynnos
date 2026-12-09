@@ -1,0 +1,353 @@
+{
+ "config": {
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ]
+ },
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 0?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 1?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 2?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 3?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 4?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 5?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 6?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 7?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 8?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 9?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 10?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 11?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 12?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 13?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 14?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 15?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 16?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 17?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 18?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 19?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 20?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 21?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 22?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 23?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 24?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 25?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 26?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 27?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 28?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker 29?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     }
+    ]
+   },
+   "advance_ms": 864000000
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "budget": 800
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/needs_flynn_total",
+     "eq": 30
+    },
+    {
+     "ptr": "/needs_flynn/0/id",
+     "eq": "FT-1"
+    },
+    {
+     "ptr": "/cut",
+     "nonempty": true
+    }
+   ]
+  }
+ ]
+}

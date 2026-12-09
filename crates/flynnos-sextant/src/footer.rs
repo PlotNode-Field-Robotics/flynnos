@@ -67,8 +67,21 @@ pub struct FooterIn<'a> {
 /// dropped first).
 pub fn footer(f: &FooterIn<'_>) -> String {
     if !f.has_session {
+        // a write without a session still shows why the gate spoke
+        let gate = f
+            .gate
+            .filter(|g| g.verdict != Verdict::Allow)
+            .map(|g| {
+                let word = if g.verdict == Verdict::Warn {
+                    "warn"
+                } else {
+                    "refused"
+                };
+                format!(" · gate:{word}({})", g.reason_names().join(","))
+            })
+            .unwrap_or_default();
         return format!(
-            "DISC:{} · session:none · retractions:0 · safe:no · call brief",
+            "DISC:{} · session:none · retractions:0 · safe:no{gate} · call brief",
             f.head
         );
     }

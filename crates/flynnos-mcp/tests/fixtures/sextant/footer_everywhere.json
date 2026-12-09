@@ -1,0 +1,251 @@
+{
+ "config": {
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ]
+ },
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Wire the shed",
+       "status": "todo"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$s1": "/session"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "bogus": 1,
+    "session": "$s1"
+   },
+   "error": true
+  },
+  {
+   "as": "desk-a",
+   "call": "find",
+   "args": {
+    "queries": [
+     {
+      "count_only": true
+     }
+    ],
+    "session": "$s1"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "find",
+   "args": {
+    "bogus": 1,
+    "session": "$s1"
+   },
+   "error": true
+  },
+  {
+   "as": "desk-a",
+   "call": "get",
+   "args": {
+    "ids": [
+     "FT-1"
+    ],
+    "session": "$s1"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "get",
+   "args": {
+    "bogus": 1,
+    "session": "$s1"
+   },
+   "error": true
+  },
+  {
+   "as": "desk-a",
+   "call": "history",
+   "args": {
+    "id": "FT-1",
+    "session": "$s1"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "history",
+   "args": {
+    "bogus": 1,
+    "session": "$s1"
+   },
+   "error": true
+  },
+  {
+   "as": "desk-a",
+   "call": "plan",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Plan it",
+       "status": "todo"
+      }
+     }
+    ],
+    "session": "$s1"
+   },
+   "capture": {
+    "$p": "/plan_id"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "plan",
+   "args": {
+    "bogus": 1,
+    "session": "$s1"
+   },
+   "error": true
+  },
+  {
+   "as": "desk-a",
+   "call": "apply",
+   "args": {
+    "plan_id": "$p",
+    "session": "$s1"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "apply",
+   "args": {
+    "bogus": 1,
+    "session": "$s1"
+   },
+   "error": true
+  },
+  {
+   "as": "desk-a",
+   "call": "claim",
+   "args": {
+    "ids": [
+     "FT-1"
+    ],
+    "session": "$s1"
+   },
+   "capture": {
+    "$c": "/data/token"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "claim",
+   "args": {
+    "bogus": 1,
+    "session": "$s1"
+   },
+   "error": true
+  },
+  {
+   "as": "desk-a",
+   "call": "release",
+   "args": {
+    "claim": "cl-1",
+    "token": "$c",
+    "session": "$s1"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "release",
+   "args": {
+    "bogus": 1,
+    "session": "$s1"
+   },
+   "error": true
+  },
+  {
+   "as": "desk-a",
+   "call": "comment",
+   "args": {
+    "id": "FT-1",
+    "body": "noted",
+    "session": "$s1"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "comment",
+   "args": {
+    "bogus": 1,
+    "session": "$s1"
+   },
+   "error": true
+  },
+  {
+   "as": "desk-a",
+   "call": "upload",
+   "args": {
+    "files": [
+     {
+      "base64": "aGk=",
+      "filename": "hi.txt"
+     }
+    ],
+    "session": "$s1"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "upload",
+   "args": {
+    "bogus": 1,
+    "session": "$s1"
+   },
+   "error": true
+  },
+  {
+   "as": "desk-a",
+   "call": "get",
+   "args": {
+    "ids": [
+     "FT-1"
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "apply",
+   "args": {
+    "ops": [
+     {
+      "op": "capture",
+      "subject": "x"
+     }
+    ]
+   }
+  }
+ ]
+}

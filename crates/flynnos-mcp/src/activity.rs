@@ -419,6 +419,19 @@ where
         who: &Ident,
         meta: &CallMeta,
     ) -> CallToolResult {
+        let (mut r, note) = self.call_recorded(name, args, who, meta);
+        // the drift footer goes on every result, errors included
+        self.append_footer(name, who, &note, &mut r);
+        r
+    }
+
+    fn call_recorded(
+        &self,
+        name: &str,
+        args: Option<Map<String, Value>>,
+        who: &Ident,
+        meta: &CallMeta,
+    ) -> (CallToolResult, crate::gate::CallNote) {
         if !self.knows(name) {
             self.record_unknown_tool(who, meta);
             return self.dispatch(name, args, who);
@@ -447,7 +460,7 @@ where
             }
         }
 
-        let r = self.dispatch(name, args, who);
+        let (r, note) = self.dispatch(name, args, who);
 
         let sc = r.structured_content.as_ref();
         // the text mirror holds the whole result; its length is the size
@@ -462,7 +475,7 @@ where
         if r.is_error == Some(true) {
             let (code, message) = self.failure_of(sc);
             active.failed(code, message);
-            return r;
+            return (r, note);
         }
         let at = |p: &str| sc.and_then(|v| v.pointer(p));
         match name {
@@ -494,7 +507,7 @@ where
             }
             _ => active.finished(sc.map(summary_of).unwrap_or_default(), result_bytes, false),
         }
-        r
+        (r, note)
     }
 
     /// A call to a tool the server does not have, recorded the same way
@@ -541,6 +554,7 @@ fn fixed_sentence(code: &str) -> &'static str {
         "too_many" => "too many items",
         "not_supported" => "not supported",
         "payload_too_large" => "the request is too large",
+        "orient_required" => "orient with brief first",
         _ => "the tool reported an error",
     }
 }

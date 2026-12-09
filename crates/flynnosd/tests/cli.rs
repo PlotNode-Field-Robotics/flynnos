@@ -640,3 +640,55 @@ fn sextant_keygen_prints_only_the_kid_and_public_key_and_the_card_is_signed() {
     assert!(!log.contains(&seed2) && !log.contains(&seed), "{log}");
     assert!(log.contains("sextant open"), "{log}");
 }
+
+#[test]
+fn check_config_accepts_a_good_file_and_names_the_path() {
+    let b = Box_::new("chk-ok");
+    b.write_config(1);
+    let o = b.run(&["check-config"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let want = format!("ok: {}", b.root.join("config/flynnosd.toml").display());
+    assert!(text(&o).contains(&want), "{}", text(&o));
+    // --config names another file
+    let other = b.root.join("other.toml");
+    fs::write(&other, "[sextant]\nprincipals = [\"desk-a\"]\n").unwrap();
+    let o = b.run(&["check-config", "--config", other.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(text(&o).contains(&format!("ok: {}", other.display())));
+}
+
+#[test]
+fn check_config_refuses_a_remote_name_in_principals_like_run() {
+    let b = Box_::new("chk-principal");
+    fs::create_dir_all(b.root.join("config")).unwrap();
+    fs::write(
+        b.root.join("config/flynnosd.toml"),
+        "[sextant]\nprincipals = [\"desk-a\", \"remote-claude\"]\n",
+    )
+    .unwrap();
+    let o = b.run(&["check-config"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o).contains("sextant.principals"), "{}", text(&o));
+    // the same text `run` stops with
+    let r = b.run(&["run"]);
+    assert_eq!(r.status.code(), Some(1));
+    assert!(text(&r).contains("sextant.principals"), "{}", text(&r));
+}
+
+#[test]
+fn check_config_refuses_an_unknown_key() {
+    let b = Box_::new("chk-key");
+    fs::create_dir_all(b.root.join("config")).unwrap();
+    fs::write(
+        b.root.join("config/flynnosd.toml"),
+        "[log]\nlevle = \"info\"\n",
+    )
+    .unwrap();
+    let o = b.run(&["check-config"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        text(&o).contains("unknown config key `log.levle`"),
+        "{}",
+        text(&o)
+    );
+}

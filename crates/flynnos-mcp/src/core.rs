@@ -345,10 +345,18 @@ where
         name: &str,
         args: Option<Map<String, Value>>,
         who: &Ident,
-    ) -> CallToolResult {
-        let r = self.dispatch_inner(name, args, who);
+    ) -> (CallToolResult, crate::gate::CallNote) {
+        let mut note = crate::gate::CallNote {
+            handle: args
+                .as_ref()
+                .and_then(|m| m.get("session"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            ..Default::default()
+        };
+        let r = self.dispatch_inner(name, args, who, &mut note);
         self.log_refused(name, who, &r);
-        r
+        (r, note)
     }
 
     fn dispatch_inner(
@@ -356,6 +364,7 @@ where
         name: &str,
         args: Option<Map<String, Value>>,
         who: &Ident,
+        note: &mut crate::gate::CallNote,
     ) -> CallToolResult {
         let Some(def) = self.catalog.iter().find(|t| t.name == name) else {
             let names: Vec<&str> = self.catalog.iter().map(|t| t.name).collect();
@@ -410,13 +419,18 @@ where
         // the session argument is the sextant's: handlers never see it
         let handle = crate::sessions::take_handle(&mut args);
         let ctx = self.open_call(def, &args, who, handle.clone());
+        note.session = ctx.session.clone();
         let who = &ctx.who;
+        // the freshness gate (`gate.rs`); `plan` gates after its planner
+        if let Some(refusal) = self.gate_pre(name, &args, who, note) {
+            return refusal;
+        }
         let r = match name {
             "brief" => self.brief(&args, who, handle.as_deref()),
             "find" => self.with_seen(self.find(&args), &args, who, false),
             "get" => self.with_seen(self.get(&args, who), &args, who, true),
             "history" => self.history(&args),
-            "plan" => self.plan(&args, who),
+            "plan" => self.plan_with(&args, who, note),
             "apply" => self.apply(&args, who),
             "claim" => self.claim(&args, who),
             "release" => self.release(&args, who),
@@ -507,6 +521,14 @@ where
                 Some(json!({"id": id, "kind": "registry", "fields": snap}))
             }
             crate::logs::REGISTRY => Some(self.logs_registry()),
+            "@card" => {
+                let handle = who.actor.as_ref().map(|a| a.session.clone());
+                let mut f = self.card_doc(who, handle.as_deref());
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             crate::sessions::REGISTRY => {
                 let mut f = self.sessions_registry();
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
@@ -900,9 +922,9 @@ where
                 o["role"] = json!(r);
             }
             let mut reasons: Vec<&str> = Vec::new();
-            if let Some(m) = j.blob.get("reasons").and_then(Value::as_object) {
-                reasons.extend(m.values().filter_map(Value::as_str));
-            }
+            // only the reasons of the ops that touched this item (FT-347)
+            let mine = flynnos_items::store::reasons_of(&j.blob, id);
+            reasons.extend(mine.iter().map(String::as_str));
             if let Some(st) = j.blob.pointer("/intent/steps").and_then(Value::as_array) {
                 reasons.extend(
                     st.iter()

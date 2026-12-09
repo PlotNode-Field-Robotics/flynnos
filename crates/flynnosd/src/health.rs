@@ -58,6 +58,11 @@ impl Status {
         self.system.get().map(|s| s.json(true).to_string())
     }
 
+    /// Seconds since this process made its status.
+    pub fn uptime_s(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
     /// What the anchor card is: `off`, `unsigned` (no key) or `signed`.
     pub fn set_card(&self, state: crate::sextant::CardState) {
         let n = match state {
@@ -86,7 +91,7 @@ impl Status {
                 "starting"
             },
             env!("CARGO_PKG_VERSION"),
-            self.started.elapsed().as_secs(),
+            self.uptime_s(),
             self.records.load(Ordering::SeqCst),
             card = match self.card.load(Ordering::SeqCst) {
                 2 => "signed",

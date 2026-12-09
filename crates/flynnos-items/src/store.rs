@@ -31,7 +31,7 @@ use crate::rec::{WriteRec, events_for};
 use crate::schema::{Problem, Schema};
 use disc::{Ctx, Draft, LABEL_AI_GUESS, State, Store};
 use disc_sha256::Sha256Digest;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -958,6 +958,8 @@ where
         check(&g.view, &live, &recs)?;
         let evs = events_for(&g.view, &self.schema.link_table(), &recs)
             .map_err(|m| Failure::new("internal_error", m))?;
+        let mut journal = journal;
+        note_reasons_at(&mut journal, &live, &recs);
         let mut c = self.write(&mut g, actor, stamp, now, evs, journal)?;
         c.created = created;
         c.handles = handles;
@@ -1894,6 +1896,65 @@ fn drift_conflict(view: &View, id: u64, expected: u32, current: u32) -> Conflict
         changed,
         wanted: vec![],
         overlap: vec![],
+    }
+}
+
+/// Which items each op's reason belongs to (FT-347). The engine's journal
+/// record keeps `reasons` as request-op index -> text. This adds
+/// `reasons_at`: item id -> the op indexes whose write records touched that
+/// item, so history shows an op's reason on that op's items only. A record
+/// without `reasons_at` (written before this) is read the old way, see
+/// [`reasons_of`].
+fn note_reasons_at(journal: &mut Value, planned: &Planned, recs: &[WriteRec]) {
+    let Some(obj) = journal.as_object_mut() else {
+        return;
+    };
+    let Some(reasons) = obj.get("reasons").and_then(Value::as_object) else {
+        return;
+    };
+    let mut at: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for (i, rec) in recs.iter().enumerate() {
+        let top = planned
+            .effect_op
+            .get(i)
+            .and_then(|n| planned.ops.get(*n))
+            .and_then(|op| op.src.strip_prefix("/ops/"))
+            .and_then(|r| r.split('/').next())
+            .and_then(|n| n.parse::<u64>().ok());
+        let Some(top) = top else { continue };
+        if !reasons.contains_key(&top.to_string()) {
+            continue;
+        }
+        let ops = at.entry(crate::ids::display(rec.stream())).or_default();
+        if !ops.contains(&top) {
+            ops.push(top);
+        }
+    }
+    obj.insert("reasons_at".into(), json!(at));
+}
+
+/// The reasons a write gave for `item`: those of the ops that touched it when
+/// the record has `reasons_at`, else (a record from before FT-347) every
+/// reason of the write, as it was always shown.
+pub fn reasons_of(blob: &Value, item: u64) -> Vec<String> {
+    let Some(all) = blob.get("reasons").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let text = |k: &str| all.get(k).and_then(Value::as_str).map(str::to_owned);
+    match blob.get("reasons_at").and_then(Value::as_object) {
+        Some(at) => at
+            .get(&crate::ids::display(item))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .filter_map(|n| text(&n.to_string()))
+            .collect(),
+        None => all
+            .values()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
     }
 }
 

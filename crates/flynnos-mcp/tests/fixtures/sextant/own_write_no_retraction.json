@@ -1,0 +1,79 @@
+{
+ "config": {
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ]
+ },
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Wire the shed",
+       "status": "todo"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$s1": "/session"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "get",
+   "args": {
+    "ids": [
+     "FT-1"
+    ],
+    "session": "$s1"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "update",
+      "id": "FT-1",
+      "expected_version": "$v:FT-1",
+      "set": {
+       "subject": "Wire the shed (30A)"
+      }
+     }
+    ],
+    "session": "$s1"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/retractions",
+     "eq": []
+    }
+   ]
+  }
+ ]
+}
