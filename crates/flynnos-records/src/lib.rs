@@ -15,13 +15,14 @@
 //! Payloads are flat (at most two levels) and every list is closed; the item
 //! store checks both. The CLU rules ([`rules`]) and ops ([`ops`]) make Class 2
 //! records safe: only the owner confirms, and nothing is served as a rule
-//! unless the owner's write and a matching content hash say so. The plugin
-//! never writes.
+//! unless the owner's write and a matching content hash say so
+//! ([`source::RecordRules`]). The plugin never writes.
 #![forbid(unsafe_code)]
 
 pub mod kinds;
 pub mod ops;
 pub mod rules;
+pub mod source;
 pub mod types;
 
 use flynnos_items::model::View;
@@ -33,6 +34,7 @@ use kinds::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+pub use source::RecordRules;
 pub use types::{RECORD_TYPES, check_registry, class_of, type_of};
 
 /// The records model as the item store sees it.

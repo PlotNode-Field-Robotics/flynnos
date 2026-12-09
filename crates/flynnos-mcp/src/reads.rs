@@ -757,7 +757,10 @@ where
                                     *sizes.entry(vw).or_default() += size_of(&self.item_json(v, it, vw, &sel, now));
                                 }
                             }
-                            (id_str(self, v, *id), self.item_json(v, it, view, &sel, now))
+                            let mut j = self.item_json(v, it, view, &sel, now);
+                            // who wrote the item's text (FT-168): computed, never stored
+                            j["prov"] = json!(self.item_prov(v, it));
+                            (id_str(self, v, *id), j)
                         }
                     },
                 };

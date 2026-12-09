@@ -13,7 +13,17 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Fields whose change is never material.
-pub const IGNORED: [&str; 5] = ["category", "origin_note", "planned", "start", "tags"];
+///
+/// `prevented` is a rule record's counter (any role may bump it); a bump is
+/// not a change of the rule.
+pub const IGNORED: [&str; 6] = [
+    "category",
+    "origin_note",
+    "planned",
+    "start",
+    "tags",
+    "prevented",
+];
 
 /// Longest `was` / `is` text.
 pub const WAS_IS_MAX: usize = 120;
@@ -62,17 +72,24 @@ pub fn material_changes(ev: &Event) -> Option<Vec<String>> {
     }
 }
 
-/// Retraction class: `safety` if the item carries the tag `safety`;
-/// `behavioural` for kinds `decision` and `question`; else `informational`.
+/// Retraction class: `safety` if the item carries the tag `safety` or is a
+/// `rule` record of strength `safety`; `behavioural` for kinds `decision`,
+/// `legacy_decision`, `rule`, `instruction` and `question`; else
+/// `informational`.
 pub fn classify(item: &ItemState) -> RClass {
     let safety = item
         .fields
         .get("tags")
         .and_then(Value::as_array)
         .is_some_and(|t| t.iter().any(|x| x.as_str() == Some("safety")));
-    if safety {
+    let safety_rule = item.kind == "rule"
+        && item.fields.get("strength").and_then(Value::as_str) == Some("safety");
+    if safety || safety_rule {
         RClass::Safety
-    } else if item.kind == "decision" || item.kind == "question" {
+    } else if matches!(
+        item.kind.as_str(),
+        "decision" | "legacy_decision" | "rule" | "instruction" | "question"
+    ) {
         RClass::Behavioural
     } else {
         RClass::Informational
@@ -574,6 +591,23 @@ mod tests {
         );
         assert_eq!(
             classify(&item("task", json!({"tags":["a"]}), vec![])),
+            RClass::Informational
+        );
+        // records: a safety rule is safety, the other rules and the decision
+        // and instruction records are behavioural
+        assert_eq!(
+            classify(&item("rule", json!({"strength":"safety"}), vec![])),
+            RClass::Safety
+        );
+        for k in ["rule", "instruction", "decision", "legacy_decision"] {
+            assert_eq!(
+                classify(&item(k, json!({"strength":"must"}), vec![])),
+                RClass::Behavioural,
+                "{k}"
+            );
+        }
+        assert_eq!(
+            classify(&item("checkpoint", json!({}), vec![])),
             RClass::Informational
         );
         assert!(RClass::Safety.ack_required() && RClass::Behavioural.ack_required());

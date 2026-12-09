@@ -23,7 +23,7 @@ use flynnos_items::store::{Clock, OsRng, Rng, SystemClock};
 use flynnos_platform::Shutdown;
 use flynnos_sextant::Sextant;
 use flynnos_sextant::card::{Card, CardInput, CardKey, CardSafe, Seed};
-use flynnos_sextant::rules::{NoRules, RuleRow, RuleSource};
+use flynnos_sextant::rules::RuleRow;
 use flynnos_sextant::store::{FileStore, day_of};
 use serde_json::{Value, json};
 use std::fs;
@@ -156,6 +156,7 @@ pub fn brief_file(
         stale_after_events: u64::from(c.stale_after_events),
         exempt_agents: c.exempt_agents.clone(),
         prev_keys,
+        ..Default::default()
     }
 }
 
@@ -387,9 +388,10 @@ pub fn spawn(
         })
 }
 
-/// The rules of the card: none until the rule plugin exists (Stage 3).
+/// The rules of the daemon's own `card.json`: the live, owner-confirmed rule
+/// records of scope `all` (the file is for no one surface in particular).
 pub fn rules_now(view: &flynnos_items::model::View) -> Vec<RuleRow> {
-    flynnos_sextant::rules::gather(&NoRules as &dyn RuleSource, view)
+    flynnos_mcp::brief::card_file_rules(view)
 }
 
 // ---------------------------------------------------------------- keygen

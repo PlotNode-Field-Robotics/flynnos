@@ -1,0 +1,159 @@
+{
+ "config": {
+  "records": true,
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "code",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ],
+  "goal": "Keep the shed solar running."
+ },
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Wire the shed",
+       "status": "todo"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$s1": "/session",
+    "$m0": "/marker"
+   }
+  },
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "decision",
+      "fields": {
+       "title": "Use the 30A breaker",
+       "status": "proposed"
+      }
+     },
+     {
+      "op": "create",
+      "kind": "decision",
+      "fields": {
+       "title": "Owner said keep the pump on",
+       "words": "keep the pump on",
+       "words_label": "relayed"
+      }
+     },
+     {
+      "op": "create",
+      "kind": "legacy_decision",
+      "fields": {
+       "title": "An older choice about the shed"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1",
+    "since": "$m0"
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/decisions_since",
+     "len": 3
+    },
+    {
+     "ptr": "/decisions_since",
+     "has": {
+      "id": "F-001",
+      "status": "proposed",
+      "prov": "agent"
+     }
+    },
+    {
+     "ptr": "/decisions_since",
+     "has": {
+      "id": "F-002",
+      "words_label": "relayed",
+      "prov": "agent"
+     }
+    },
+    {
+     "ptr": "/decisions_since",
+     "has": {
+      "id": "D-001",
+      "status": "decided"
+     }
+    }
+   ]
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "expect": [
+    {
+     "ptr": "/decisions_since",
+     "len": 0
+    }
+   ]
+  },
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "update",
+      "id": "F-001",
+      "expected_version": "$v:F-001",
+      "set": {
+       "status": "discussing"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/decisions_since",
+     "len": 1
+    },
+    {
+     "ptr": "/decisions_since/0/id",
+     "eq": "F-001"
+    }
+   ]
+  }
+ ]
+}
