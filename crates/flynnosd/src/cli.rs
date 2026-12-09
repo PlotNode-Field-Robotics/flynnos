@@ -44,7 +44,10 @@ commands:
   version | help
 
 flags:
-  --config <file>     config file (default: <config dir>/flynnosd.toml; env FLYNNOS_CONFIG)
+  --config <file>     config file (default: <config dir>/flynnosd.toml; env FLYNNOS_CONFIG;
+                      on Linux, if that file is missing and /etc/flynnos/flynnosd.toml
+                      exists, that one is used; --config, FLYNNOS_CONFIG and
+                      --config-dir turn the fallback off)
   --data-dir <dir>    data dir (env FLYNNOS_DATA_DIR; beats the config file)
   --log-dir <dir>     log dir (env FLYNNOS_LOG_DIR)
   --config-dir <dir>  config dir (env FLYNNOS_CONFIG_DIR)

@@ -26,7 +26,8 @@ pub struct Ctx {
 
 /// The config file `install` writes for the system service on Linux.
 const SYSTEM_CONFIG: &str = "/etc/flynnos/flynnosd.toml";
-/// The system service's default data dir on Linux.
+/// The system service's default data dir on Linux, used only when the
+/// installed unit cannot be read.
 const SYSTEM_DATA_DIR: &str = "/var/lib/flynnos";
 
 /// With no `--config`, `FLYNNOS_CONFIG` or config dir given: the per-user
@@ -44,6 +45,34 @@ fn pick_config_file(
         (system_file.to_path_buf(), true)
     } else {
         (user_file, false)
+    }
+}
+
+/// Whether the config was named by `--config`, `FLYNNOS_CONFIG`,
+/// `--config-dir` or `FLYNNOS_CONFIG_DIR`; if so there is no system fallback.
+fn config_given(file: bool, dir_flag: bool, dir_env: bool) -> bool {
+    file || dir_flag || dir_env
+}
+
+/// The data dir: `--data-dir` / `FLYNNOS_DATA_DIR` (`explicit`, already in
+/// `current`) beat the config's `data_dir`, which beats what the installed
+/// service uses (only when the system config is in use), which beats the
+/// system default, which beats the OS default (`current`).
+fn pick_data_dir(
+    current: PathBuf,
+    explicit: bool,
+    config_dir: Option<&Path>,
+    from_system: bool,
+    installed: Option<PathBuf>,
+) -> PathBuf {
+    if explicit {
+        current
+    } else if let Some(d) = config_dir {
+        d.to_path_buf()
+    } else if from_system {
+        installed.unwrap_or_else(|| PathBuf::from(SYSTEM_DATA_DIR))
+    } else {
+        current
     }
 }
 
@@ -77,32 +106,34 @@ pub fn context_with_home(cli: &Cli, home: Option<PathBuf>) -> Result<Ctx, String
     let env_config_dir = std::env::var_os("FLYNNOS_CONFIG_DIR").is_some_and(|v| !v.is_empty());
     let explicit_config = cli.config.clone().or(env_config_file);
     let user_file = paths::config_file(&dirs.config);
-    let (config_file, from_system) = if explicit_config.is_none()
-        && cli.overrides.config.is_none()
-        && !env_config_dir
-        && cfg!(target_os = "linux")
-    {
-        pick_config_file(user_file, Path::new(SYSTEM_CONFIG), &|p| p.is_file())
-    } else {
-        (explicit_config.unwrap_or(user_file), false)
+    let config_explicit =
+        explicit_config.is_some() || cli.overrides.config.is_some() || env_config_dir;
+    let (config_file, from_system) = match explicit_config {
+        Some(f) => (f, false),
+        None if config_explicit || !cfg!(target_os = "linux") => (user_file, false),
+        None => pick_config_file(user_file, Path::new(SYSTEM_CONFIG), &|p| p.is_file()),
     };
     let config =
         Config::load(&config_file).map_err(|e| format!("{}: {e}", config_file.display()))?;
     let env_data = std::env::var_os("FLYNNOS_DATA_DIR").is_some_and(|v| !v.is_empty());
-    if cli.overrides.data.is_none() && !env_data {
-        if let Some(d) = &config.data_dir {
-            dirs.data = d.clone();
-        } else if from_system {
-            // The installed service's default data dir (`install` writes it
-            // into the unit; the system config rarely sets it).
-            dirs.data = PathBuf::from(SYSTEM_DATA_DIR);
-        }
-    }
+    let data_explicit = cli.overrides.data.is_some() || env_data;
+    let installed = if from_system && !data_explicit && config.data_dir.is_none() {
+        service::installed_data_dir()
+    } else {
+        None
+    };
+    dirs.data = pick_data_dir(
+        dirs.data,
+        data_explicit,
+        config.data_dir.as_deref(),
+        from_system,
+        installed,
+    );
     Ok(Ctx {
         dirs,
         config_file,
         config,
-        data_explicit: cli.overrides.data.is_some() || env_data,
+        data_explicit,
     })
 }
 
@@ -503,6 +534,57 @@ mod tests {
     fn user_default_kept_when_no_system_config() {
         let u = "/home/a/.config/flynnos/flynnosd.toml";
         assert_eq!(pick(u, &[]), (PathBuf::from(u), false));
+    }
+
+    #[test]
+    fn named_config_disables_fallback() {
+        assert!(!config_given(false, false, false));
+        assert!(config_given(true, false, false));
+        assert!(config_given(false, true, false));
+        assert!(config_given(false, false, true));
+    }
+
+    fn data(explicit: bool, cfg: Option<&str>, sys: bool, inst: Option<&str>) -> PathBuf {
+        pick_data_dir(
+            PathBuf::from("/home/a/.local/share/flynnos"),
+            explicit,
+            cfg.map(Path::new),
+            sys,
+            inst.map(PathBuf::from),
+        )
+    }
+
+    #[test]
+    fn explicit_data_dir_beats_everything() {
+        assert_eq!(
+            data(true, Some("/c"), true, Some("/i")),
+            PathBuf::from("/home/a/.local/share/flynnos")
+        );
+    }
+
+    #[test]
+    fn config_data_dir_beats_installed_and_constant() {
+        assert_eq!(
+            data(false, Some("/c"), true, Some("/i")),
+            PathBuf::from("/c")
+        );
+    }
+
+    #[test]
+    fn installed_data_dir_beats_constant_on_fallback() {
+        assert_eq!(data(false, None, true, Some("/i")), PathBuf::from("/i"));
+        assert_eq!(
+            data(false, None, true, None),
+            PathBuf::from(SYSTEM_DATA_DIR)
+        );
+    }
+
+    #[test]
+    fn no_fallback_keeps_os_default() {
+        assert_eq!(
+            data(false, None, false, Some("/i")),
+            PathBuf::from("/home/a/.local/share/flynnos")
+        );
     }
 
     #[test]
