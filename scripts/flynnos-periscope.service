@@ -1,0 +1,58 @@
+# PERISCOPE (Stage 5): polls GitHub read-only for PRs, CI runs and releases,
+# writes <state_dir>/state.json for the hub's `brief` and appends new events to
+# events.jsonl. Settings: /etc/flynnos/periscope.toml (`flynnos-periscope
+# check-config --config ...` before installing). GEM: flynnos-periscope run.
+#
+# It runs as the hub's user `flynnos`, which owns the read-only token file
+# (mode 0600) named by `token_file`; the token is never logged. It reaches only
+# api.github.com over HTTPS. GitHub's addresses change, so the unit does not
+# pin IP ranges; the program itself refuses any other host, redirects and proxies.
+[Unit]
+Description=FlynnOS: PERISCOPE, GitHub as observed facts
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
+After=network-online.target flynnosd.service
+Wants=network-online.target
+ConditionPathExists=/etc/flynnos/periscope.toml
+
+[Service]
+Type=simple
+User=flynnos
+Group=flynnos
+Environment=TZ=UTC
+ExecStart=/usr/local/bin/flynnos-periscope run --config /etc/flynnos/periscope.toml
+Restart=on-failure
+RestartSec=30s
+
+# --- sandbox -----------------------------------------------------------
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+# only its own state dir is writable; the rest of the hub's data is hidden
+StateDirectory=flynnos/periscope
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/flynnos/periscope
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+UMask=0027
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
