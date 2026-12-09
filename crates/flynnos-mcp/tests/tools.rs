@@ -1672,11 +1672,11 @@ fn find_titles(t: &T, filter: Value) -> Vec<String> {
         &who("a"),
     );
     assert!(!err, "{text}");
-    r["items"]
+    r["rows"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|i| i["fields"]["title"].as_str().unwrap().to_owned())
+        .map(|i| i["title"].as_str().unwrap().to_owned())
         .collect()
 }
 
