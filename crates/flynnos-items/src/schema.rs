@@ -129,6 +129,12 @@ pub struct Problem {
     pub message: String,
     /// How to fix it, with a valid example when there is one.
     pub fix: Option<String>,
+    /// The id of the rule that refused it (`TK-010`), when a rule did. Kept
+    /// out of `message`, which is plain words.
+    /// (Boxed: `Problem` is an error type and stays small.)
+    pub rule: Option<Box<str>>,
+    /// The GEM page of that rule (`rules/TK-010`).
+    pub gem: Option<Box<str>>,
 }
 
 impl Problem {
@@ -138,6 +144,8 @@ impl Problem {
             code,
             message: message.into(),
             fix: None,
+            rule: None,
+            gem: None,
         }
     }
     pub fn fix(mut self, f: impl Into<String>) -> Self {
@@ -148,6 +156,12 @@ impl Problem {
         let mut v = json!({"path": self.path, "code": self.code, "message": self.message});
         if let Some(f) = &self.fix {
             v["fix"] = json!(f);
+        }
+        if let Some(r) = &self.rule {
+            v["rule"] = json!(r);
+        }
+        if let Some(g) = &self.gem {
+            v["gem"] = json!(g);
         }
         v
     }
@@ -160,11 +174,21 @@ pub struct Warning {
     pub code: &'static str,
     pub message: String,
     pub score: Option<f64>,
+    /// The id of the rule behind it, when a rule raised it (not in `message`).
+    pub rule: Option<String>,
+    /// The GEM page of that rule.
+    pub gem: Option<String>,
 }
 
 impl Warning {
     pub fn to_json(&self) -> Value {
         let mut v = json!({"path": self.path, "code": self.code, "message": self.message});
+        if let Some(r) = &self.rule {
+            v["rule"] = json!(r);
+        }
+        if let Some(g) = &self.gem {
+            v["gem"] = json!(g);
+        }
         if let Some(s) = self.score {
             v["score"] = json!((s * 100.0).round() / 100.0);
         }
@@ -328,6 +352,19 @@ pub trait Schema: Send + Sync {
     /// tags already in `view`. `added` are the new tags; `path` points at
     /// the op.
     fn tag_warnings(&self, _view: &View, _added: &[String], _path: &str) -> Vec<Warning> {
+        Vec::new()
+    }
+    /// Warnings about tags a `tag` op adds to an item of `kind` (`new_tag`:
+    /// a tag nothing else uses yet). Only `tag` ops: a create or update
+    /// that sets `tags` is judged by the rules, which can ask for a reason
+    /// and refuse. Default none.
+    fn new_tag_warnings(
+        &self,
+        _view: &View,
+        _kind: &KindSpec,
+        _added: &[String],
+        _path: &str,
+    ) -> Vec<Warning> {
         Vec::new()
     }
     /// Names of the computed fields this schema adds (never stored). They
@@ -691,6 +728,133 @@ pub fn check_value(spec: &FieldSpec, v: &Value, path: &str) -> Vec<Problem> {
     check_type(&spec.name, &spec.ty, v, path)
 }
 
+/// Words that mean the same, most preferred first. An unknown value is looked
+/// up here before edit distance, so "doing" on a bug reads as `fixing` and
+/// "extreme" as `urgent`.
+const MEANING_GROUPS: &[&[&str]] = &[
+    &[
+        "doing",
+        "fixing",
+        "active",
+        "researching",
+        "in_progress",
+        "inprogress",
+        "wip",
+        "started",
+        "working",
+        "underway",
+        "in_work",
+    ],
+    &["review", "reviewing", "in_review", "qa", "testing"],
+    &[
+        "done",
+        "fixed",
+        "answered",
+        "received",
+        "complete",
+        "completed",
+        "finished",
+        "resolved",
+        "closed",
+    ],
+    &[
+        "canceled",
+        "cancelled",
+        "cancel",
+        "wont_fix",
+        "wontfix",
+        "dropped",
+        "skipped",
+        "abandoned",
+        "rejected",
+    ],
+    &[
+        "waiting", "asked", "blocked", "on_hold", "hold", "paused", "pending",
+    ],
+    &["backlog", "new", "wanted", "later", "icebox", "someday"],
+    &[
+        "todo",
+        "to_do",
+        "open",
+        "ready",
+        "confirmed",
+        "planned",
+        "scheduled",
+        "queued",
+    ],
+    &[
+        "urgent",
+        "critical",
+        "highest",
+        "extreme",
+        "emergency",
+        "asap",
+        "blocker",
+        "p0",
+        "top",
+        "max",
+        "severe",
+    ],
+    &["high", "important", "major", "p1", "elevated"],
+    &[
+        "normal", "medium", "med", "mid", "default", "average", "moderate", "p2",
+    ],
+    &["low", "minor", "trivial", "p3", "small", "lowest"],
+    &["none", "nothing", "no", "unset", "n/a"],
+];
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// The legal value closest to a refused one: first a word of the same
+/// meaning that this enum has, then the nearest by edit distance (a prefix
+/// counts as near), and only then the first value.
+pub fn closest_enum(bad: &str, values: &[String]) -> String {
+    let low = bad.trim().to_lowercase().replace(['-', ' '], "_");
+    if let Some(v) = values.iter().find(|v| v.to_lowercase() == low) {
+        return v.clone();
+    }
+    for g in MEANING_GROUPS {
+        if g.contains(&low.as_str())
+            && let Some(v) = g
+                .iter()
+                .find_map(|w| values.iter().find(|v| v.as_str() == *w))
+        {
+            return v.clone();
+        }
+    }
+    let n = low.chars().count();
+    let best = values
+        .iter()
+        .map(|v| {
+            let d = edit_distance(&low, &v.to_lowercase());
+            // one is a prefix of the other: as good as one edit
+            let d = if !low.is_empty() && (v.starts_with(&low) || low.starts_with(v.as_str())) {
+                d.min(1)
+            } else {
+                d
+            };
+            (d, v)
+        })
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    match best {
+        Some((d, v)) if d <= (n / 3).max(2) => v.clone(),
+        _ => values.first().cloned().unwrap_or_default(),
+    }
+}
+
 fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem> {
     let bad = |msg: String| Some(Problem::new(path, "invalid_argument", msg));
     let one = |p: Option<Problem>| p.into_iter().collect::<Vec<_>>();
@@ -720,7 +884,7 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
                 )
                 .fix(format!(
                     "use \"{}\"",
-                    values.first().map(String::as_str).unwrap_or("")
+                    closest_enum(v.as_str().unwrap_or(""), values)
                 )),
             ),
         }),
@@ -1073,6 +1237,8 @@ impl Schema for TestSchema {
                 code: "missing_acceptance",
                 message: "task has no description (no acceptance check written down)".into(),
                 score: None,
+                rule: None,
+                gem: None,
             }];
         }
         Vec::new()
@@ -1099,6 +1265,47 @@ pub fn similarity(a: &str, b: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vals(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// FT-353: a refused enum value suggests the closest legal one, by
+    /// meaning first and then by edit distance, not the first value.
+    #[test]
+    fn closest_enum_prefers_meaning_then_distance() {
+        let bug = vals(&[
+            "new",
+            "confirmed",
+            "fixing",
+            "review",
+            "waiting",
+            "fixed",
+            "wont_fix",
+        ]);
+        assert_eq!(closest_enum("doing", &bug), "fixing");
+        assert_eq!(closest_enum("in progress", &bug), "fixing");
+        assert_eq!(closest_enum("done", &bug), "fixed");
+        assert_eq!(closest_enum("fixd", &bug), "fixed");
+        assert_eq!(closest_enum("cancelled", &bug), "wont_fix");
+        let task = vals(&["todo", "doing", "done"]);
+        assert_eq!(closest_enum("in_progress", &task), "doing");
+        let prio = vals(&["none", "low", "normal", "high", "urgent"]);
+        assert_eq!(closest_enum("extreme", &prio), "urgent");
+        assert_eq!(closest_enum("critical", &prio), "urgent");
+        assert_eq!(closest_enum("medium", &prio), "normal");
+        assert_eq!(closest_enum("urgnt", &prio), "urgent");
+        let sev = vals(&["low", "normal", "high", "critical"]);
+        assert_eq!(closest_enum("extreme", &sev), "critical");
+        // nothing close: the first value is the fallback
+        assert_eq!(closest_enum("zzzzzzzz", &prio), "none");
+        let p = check_value(
+            &FieldSpec::new("priority", FieldType::Enum(prio.clone()), false, ""),
+            &json!("extreme"),
+            "/ops/0/fields/priority",
+        );
+        assert_eq!(p[0].fix.as_deref(), Some("use \"urgent\""));
+    }
 
     #[test]
     fn similarity_basics() {

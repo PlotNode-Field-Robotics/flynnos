@@ -263,7 +263,38 @@ impl Schema for CodexSchema {
                         "new tag {t} looks like the Codex tag {e}; use {e} (get @codex/tags)"
                     ),
                     score: Some(score),
+                    rule: None,
+                    gem: None,
                 })
+            })
+            .collect()
+    }
+    /// A `tag` op that adds a tag nothing uses yet, to an article: warn
+    /// `new_tag` and ask for a reason. A warning, not a refusal, so flows
+    /// that tag without one keep working; the plan drops it when the op
+    /// carries a `reason`.
+    fn new_tag_warnings(
+        &self,
+        view: &View,
+        kind: &KindSpec,
+        added: &[String],
+        path: &str,
+    ) -> Vec<Warning> {
+        if kind.name != kinds::ARTICLE {
+            return Vec::new();
+        }
+        added
+            .iter()
+            .filter(|t| !tags::known(view, t))
+            .map(|t| Warning {
+                path: path.to_owned(),
+                code: "new_tag",
+                message: format!(
+                    "new tag {t} is not on the starter list or on any article; a new tag needs a reason: add \"reason\": \"why\" to the op (or use a tag from get @codex/tags)"
+                ),
+                score: None,
+                rule: None,
+                gem: None,
             })
             .collect()
     }
