@@ -11,11 +11,13 @@
 //!   public name arrives here as it is; do not set `header_up Host`.
 //!   `X-Forwarded-Host` is never read (a client can send anything there).
 //! * **Origin check.** A request that can change something (any method but
-//!   GET, HEAD and OPTIONS) must come from a page on an allowed host: its
+//!   GET, HEAD and OPTIONS) must come from the Portal's own page: its
 //!   `Sec-Fetch-Site` must be `same-origin` and, when it sends `Origin`, that
-//!   must name an allowed host (https, or http only for a loopback name). A
-//!   request with neither header is refused: the command route is for the
-//!   Portal page, and agents use the MCP door.
+//!   must be exactly `https://<an allowed host>` (port 443 only), or
+//!   `http://<a loopback name>:<the listen port>` for the box itself. The
+//!   whole origin is compared, port included, so another service on the same
+//!   host name cannot write here. A request with neither header is refused:
+//!   the command route is for the Portal page, and agents use the MCP door.
 
 use axum::extract::{Request, State};
 use axum::middleware::Next;
@@ -30,6 +32,9 @@ const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 pub struct HostPolicy {
     /// Lowercase names with no port, no scheme.
     extra: Vec<String>,
+    /// The port the daemon listens on: the only port a loopback `http`
+    /// origin may name.
+    listen_port: u16,
 }
 
 /// Split a `Host` value (or an origin's authority) into a lowercase name and
@@ -62,10 +67,12 @@ fn split_host(v: &str) -> Option<(String, Option<&str>)> {
 }
 
 impl HostPolicy {
-    /// Loopback names plus `hosts` (names only; checked by the config).
-    pub fn new(hosts: &[String]) -> HostPolicy {
+    /// Loopback names plus `hosts` (names only; checked by the config), for a
+    /// daemon listening on `listen_port`.
+    pub fn new(hosts: &[String], listen_port: u16) -> HostPolicy {
         HostPolicy {
             extra: hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+            listen_port,
         }
     }
 
@@ -83,15 +90,17 @@ impl HostPolicy {
         let Some((scheme, rest)) = origin.split_once("://") else {
             return false; // "null" and anything else
         };
-        let Some((name, _)) = split_host(rest) else {
+        let Some((name, port)) = split_host(rest) else {
             return false;
         };
-        if !self.name_ok(&name) {
-            return false;
-        }
         match scheme {
-            "https" => true,
-            "http" => LOOPBACK.contains(&name.as_str()),
+            // the public name, on the default https port
+            "https" => self.extra.contains(&name) && matches!(port, None | Some("443")),
+            // the box itself, on the one port the daemon listens on
+            "http" => {
+                LOOPBACK.contains(&name.as_str())
+                    && port.is_some_and(|p| p.parse::<u16>().ok() == Some(self.listen_port))
+            }
             _ => false,
         }
     }
@@ -138,7 +147,7 @@ mod tests {
     use super::*;
 
     fn policy() -> HostPolicy {
-        HostPolicy::new(&["portal.example.invalid".to_string()])
+        HostPolicy::new(&["portal.example.invalid".to_string()], 8791)
     }
 
     #[test]
@@ -172,8 +181,16 @@ mod tests {
     fn origins() {
         let p = policy();
         assert!(p.origin_ok("https://portal.example.invalid"));
-        assert!(p.origin_ok("http://localhost:5173"));
+        assert!(p.origin_ok("https://portal.example.invalid:443"));
+        assert!(p.origin_ok("http://localhost:8791"));
+        assert!(p.origin_ok("http://[::1]:8791"));
         for bad in [
+            // another port on the same name is another service
+            "https://portal.example.invalid:8443",
+            "http://localhost:5173",
+            "http://localhost",
+            "https://localhost",
+            "http://127.0.0.1:99999",
             "null",
             "http://portal.example.invalid",
             "https://evil.example",

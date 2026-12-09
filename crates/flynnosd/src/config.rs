@@ -35,7 +35,7 @@
 //!
 //! [portal]                          # the Portal's API listener (Stage 1); absent = off
 //! listen = "127.0.0.1:8791"         # loopback only; the reverse proxy connects here
-//! web_dir = "/opt/flynnos/web/current"  # optional: the web build in use (its build.json)
+//! web_dir = "/srv/flynnos-portal/current"  # optional: the web build in use (its build.json)
 //! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
 //!
 //! [sextant]                         # orientation: sessions, the freshness gate, the signed card
@@ -281,16 +281,16 @@ verify_on_start = true     # replay the whole hash chain at start
 # [sextant.ssh_keys]                 # agent = fingerprint (ssh-keygen -lf key.pub)
 # code = \"SHA256:...\"
 #
-# Records: the mechanical checkpoint and who may update imported decisions
-# (defaults shown). A session that wrote and was quiet this long gets one.
 # The Portal's API listener (off while this section is absent). Loopback only:
 # the reverse proxy (deploy/caddy) is the only door. Until sign-in lands every
 # route but health and build answers 401.
 # [portal]
 # listen = \"127.0.0.1:8791\"
-# web_dir = \"/opt/flynnos/web/current\"   # optional: names the web build in use
-# hosts = [\"portal.example\"]            # Host names answered besides localhost
+# web_dir = \"/srv/flynnos-portal/current\"   # optional: names the web build in use
+# hosts = [\"portal.example\"]               # Host names answered besides localhost
 #
+# Records: the mechanical checkpoint and who may update imported decisions
+# (defaults shown). A session that wrote and was quiet this long gets one.
 # [records]
 # quiet_min = 30
 # handoff_expire_h = 72

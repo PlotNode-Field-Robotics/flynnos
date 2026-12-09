@@ -47,7 +47,7 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
             },
             stop.clone(),
         )
-        .with_hosts(&cfg.hosts),
+        .with_hosts(&cfg.hosts, cfg.listen.port()),
     );
     logging::info("portal api up", &[("listen", &cfg.listen.to_string())]);
 

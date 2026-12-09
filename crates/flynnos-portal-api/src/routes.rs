@@ -25,7 +25,9 @@ use tokio_util::sync::CancellationToken;
 pub const BUILD_HEADER: &str = "x-flynn-build";
 /// The largest command body.
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
-/// At most this many `/events` streams at once.
+/// At most this many `/events` streams at once, in all. Stage 2 must add a
+/// per-session cap as well: one signed-in session must not be able to use
+/// them all (and so lock the others out).
 pub const MAX_STREAMS: usize = 32;
 /// An `/events` stream ends after this long; the client reconnects with its
 /// last event id and loses nothing.
@@ -110,14 +112,15 @@ impl ApiState {
             stop,
             stream_life: STREAM_MAX_LIFE,
             heartbeat: HEARTBEAT,
-            hosts: Arc::new(HostPolicy::new(&[])),
+            hosts: Arc::new(HostPolicy::new(&[], 0)),
         }
     }
 
     /// The public host names the listener answers to besides the loopback
-    /// names (`[portal] hosts`). Any other `Host` is refused with 421.
-    pub fn with_hosts(mut self, hosts: &[String]) -> ApiState {
-        self.hosts = Arc::new(HostPolicy::new(hosts));
+    /// names (`[portal] hosts`), and the port it listens on. Any other `Host`
+    /// is refused with 421; a write must name exactly these origins.
+    pub fn with_hosts(mut self, hosts: &[String], listen_port: u16) -> ApiState {
+        self.hosts = Arc::new(HostPolicy::new(hosts, listen_port));
         self
     }
 
@@ -139,7 +142,9 @@ pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/build", get(build))
-        .route("/api/v1/command", post(command))
+        // other methods on this route are the same 401 as any unknown route,
+        // not a 405 that would name it
+        .route("/api/v1/command", post(command).fallback(gated_unknown))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(gated_unknown))
         .route("/events", get(events))
@@ -277,11 +282,14 @@ async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
             json!({"error": "too_many_streams"}),
         );
     };
-    // a Last-Event-ID that is not a number is from nowhere we know: resync
-    let last = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim().parse::<u64>().unwrap_or(u64::MAX));
+    // a Last-Event-ID that is not a number (or not even ASCII) is from
+    // nowhere we know: resync
+    let last = headers.get("last-event-id").map(|v| {
+        v.to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
+    });
     let (backlog, rx, skip) = s.hub.subscribe(last);
     let (tx, out) = mpsc::channel::<Result<Event, Infallible>>(16);
     let hub = Arc::clone(&s.hub);
@@ -363,15 +371,18 @@ mod tests {
     }
 
     fn app(gate: Arc<dyn Gate>, hub: Arc<Hub>, web_dir: Option<PathBuf>) -> Router {
-        router(ApiState::new(
-            gate,
-            hub,
-            BuildInfo {
-                server: "test-1".into(),
-                web_dir,
-            },
-            CancellationToken::new(),
-        ))
+        router(
+            ApiState::new(
+                gate,
+                hub,
+                BuildInfo {
+                    server: "test-1".into(),
+                    web_dir,
+                },
+                CancellationToken::new(),
+            )
+            .with_hosts(&[], 8791),
+        )
     }
 
     async fn call(app: &Router, req: http::Request<Body>) -> (StatusCode, HeaderMap, String) {
@@ -397,7 +408,7 @@ mod tests {
     fn rq_write(method: &str, path: &str) -> http::request::Builder {
         rq(method, path)
             .header("sec-fetch-site", "same-origin")
-            .header("origin", "http://localhost")
+            .header("origin", "http://localhost:8791")
     }
 
     fn get_req(path: &str) -> http::Request<Body> {
@@ -427,6 +438,14 @@ mod tests {
         for m in ["POST", "PUT", "DELETE", "PATCH"] {
             let req = rq_write(m, "/api/v1/items").body(Body::empty()).unwrap();
             assert_eq!(call(&app, req).await.0, StatusCode::UNAUTHORIZED, "{m}");
+        }
+        // the command route says nothing about itself to other methods: the
+        // same 401 as an unknown route, no 405 and no Allow header
+        for m in ["GET", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+            let req = rq_write(m, "/api/v1/command").body(Body::empty()).unwrap();
+            let (st, h, _) = call(&app, req).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{m}");
+            assert!(h.get("allow").is_none(), "{m}");
         }
         let req = rq_write("POST", "/api/v1/command")
             .body(Body::from(
@@ -538,7 +557,12 @@ mod tests {
     async fn a_client_too_far_behind_gets_resync() {
         let hub = Arc::new(Hub::new(1000));
         let app = app(Arc::new(AllowAll), Arc::clone(&hub), None);
-        for bad in ["3", "not-a-number"] {
+        for bad in [
+            http::HeaderValue::from_static("3"),
+            http::HeaderValue::from_static("not-a-number"),
+            // not ASCII
+            http::HeaderValue::from_bytes(&[0xe9, 0x31]).unwrap(),
+        ] {
             let req = rq("GET", "/events")
                 .header("last-event-id", bad)
                 .body(Body::empty())
@@ -609,7 +633,7 @@ mod tests {
             },
             CancellationToken::new(),
         )
-        .with_hosts(&["portal.example.invalid".to_string()]);
+        .with_hosts(&["portal.example.invalid".to_string()], 8791);
         let app = router(state);
         let with_host = |h: &str, path: &str| {
             http::Request::get(path)
@@ -675,7 +699,7 @@ mod tests {
             &app,
             post(&[
                 ("sec-fetch-site", "same-origin"),
-                ("origin", "http://localhost"),
+                ("origin", "http://localhost:8791"),
             ]),
         )
         .await;

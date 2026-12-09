@@ -17,6 +17,6 @@ hosts = ["portal.example"]
 
 Caddy must pass the browser's `Host` through unchanged, which `reverse_proxy` does by default: do not add `header_up Host`. `X-Forwarded-Host` is never read.
 
-The same guard makes any request that can change something (not GET, HEAD or OPTIONS) come from a page on an allowed host: `Sec-Fetch-Site` must be `same-origin` and `Origin`, when sent, must be https on an allowed name (or http on a loopback name). Otherwise it is refused with 403.
+The same guard makes any request that can change something (not GET, HEAD or OPTIONS) come from a page on an allowed host: `Sec-Fetch-Site` must be `same-origin` and `Origin`, when sent, must be exactly `https://<an allowed name>` (no other port) or `http://<a loopback name>:<the listen port>`. Otherwise it is refused with 403.
 
 Why: the daemon's door is on loopback, and the only name it should answer to is the Portal's own.
