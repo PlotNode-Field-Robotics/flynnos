@@ -31,7 +31,7 @@
 //! hello has no way to ask for more, and owner proof is never over MCP.
 
 use crate::cli::ok_name;
-use crate::core::{Config, Core};
+use crate::core::{Config, Core, Door};
 use crate::server::FlynnServer;
 use flynnos_items::model::Actor;
 use flynnos_platform::HomeZone;
@@ -283,6 +283,19 @@ pub struct Hello {
     pub session: String,
     pub read_only: bool,
     pub time_zone: HomeZone,
+    /// How the client was reached: `ssh` when its environment has
+    /// `SSH_CONNECTION`, else `local`. A hello without it means `local`, and
+    /// so does any value but `ssh` (a socket client cannot claim `remote` or
+    /// `http`).
+    pub door: Door,
+}
+
+/// The door of this process: `ssh` when `SSH_CONNECTION` is set and not empty.
+pub fn door_from_env() -> Door {
+    match std::env::var_os("SSH_CONNECTION") {
+        Some(v) if !v.is_empty() => Door::Ssh,
+        _ => Door::Local,
+    }
 }
 
 impl Hello {
@@ -294,6 +307,7 @@ impl Hello {
             "session": self.session,
             "read_only": self.read_only,
             "time_zone": self.time_zone.name(),
+            "door": self.door.as_str(),
         })
         .to_string();
         s.push('\n');
@@ -342,12 +356,17 @@ impl Hello {
             None => HomeZone::default(),
             Some(z) => HomeZone::parse(z).map_err(|e| format!("time_zone: {e}"))?,
         };
+        let door = match v.get("door").and_then(Value::as_str) {
+            Some("ssh") => Door::Ssh,
+            _ => Door::Local,
+        };
         Ok(Hello {
             agent,
             human,
             session,
             read_only,
             time_zone,
+            door,
         })
     }
 
@@ -489,7 +508,10 @@ where
             ch = core.changed() => if ch.is_err() { return Ok(()) },
         }
     };
-    let mine = Arc::new(base.for_client(hello.config(opts.read_only)));
+    let mine = Arc::new(
+        base.for_client(hello.config(opts.read_only))
+            .with_door(hello.door),
+    );
     send_line(
         &mut stream,
         json!({"ok": true, "pid": std::process::id(), "read_only": mine.cfg.read_only}),
@@ -1001,8 +1023,16 @@ mod tests {
             session: "s1".into(),
             read_only: true,
             time_zone: HomeZone::parse("Europe/Berlin").unwrap(),
+            door: Door::Ssh,
         };
         assert_eq!(Hello::parse(h.to_line().trim_end()).unwrap(), h);
+        // without a door the client is local; a socket cannot claim remote
+        let l = r#"{"flynnos_hub":1,"agent":"a","session":"s"}"#;
+        assert_eq!(Hello::parse(l).unwrap().door, Door::Local);
+        let l = r#"{"flynnos_hub":1,"agent":"a","session":"s","door":"remote"}"#;
+        assert_eq!(Hello::parse(l).unwrap().door, Door::Local);
+        let l = r#"{"flynnos_hub":1,"agent":"a","session":"s","door":"ssh"}"#;
+        assert_eq!(Hello::parse(l).unwrap().door, Door::Ssh);
         // a field asking for more is never read
         let l = r#"{"flynnos_hub":1,"agent":"a","session":"s","role":"owner","channel":"cli"}"#;
         let p = Hello::parse(l).unwrap();

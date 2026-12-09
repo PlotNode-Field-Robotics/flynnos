@@ -10,6 +10,8 @@ use flynnos_items::model::{Actor, HistEntry, ItemState, View};
 use flynnos_items::plan::{fmt_id, parse_id};
 use flynnos_items::store::ItemReader;
 use flynnos_platform::HomeZone;
+pub use flynnos_sextant::Door;
+use flynnos_sextant::Sextant;
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -36,13 +38,26 @@ pub struct Config {
 
 /// Who is calling. Self-asserted: from config (stdio) or request headers
 /// (HTTP). There is no authentication of the name yet.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Ident {
     pub actor: Option<Actor>,
+    /// How the caller reached the server. Set by the transport, never by an
+    /// argument; it is recorded on a session when one is minted.
+    pub door: Door,
     /// A remote caller's effective scopes (its grant ∩ its client's config),
     /// checked on every call. `None` for a local client (stdio, the hub
     /// socket, loopback HTTP), which only the server's `read_only` limits.
     pub scopes: Option<flynnos_auth::ScopeSet>,
+}
+
+impl Default for Ident {
+    fn default() -> Ident {
+        Ident {
+            actor: None,
+            door: Door::Local,
+            scopes: None,
+        }
+    }
 }
 
 impl Ident {
@@ -50,6 +65,7 @@ impl Ident {
     pub fn local(actor: Option<Actor>) -> Ident {
         Ident {
             actor,
+            door: Door::Local,
             scopes: None,
         }
     }
@@ -132,6 +148,13 @@ pub struct Core<S: disc::Store> {
     /// Where attachment previews come from (the host's preview service and
     /// cache). `None`: attachment rows carry no `preview`.
     pub previews: Option<Arc<dyn crate::blobs::PreviewSource>>,
+    /// Sessions and the read log (`sessions.rs`). `None`: this server keeps
+    /// none, a `session` argument is accepted and ignored, and every call
+    /// behaves as it did before sessions existed.
+    pub sextant: Option<Arc<Sextant>>,
+    /// How this core's stdio-style clients reached it (a hub client's hello,
+    /// else the process environment). HTTP and remote callers carry their own.
+    pub door: Door,
 }
 
 /// Counts one call in flight until dropped.
@@ -209,6 +232,8 @@ where
             uploads: None,
             viewer: None,
             previews: None,
+            sextant: None,
+            door: Door::Local,
         }
     }
 
@@ -232,6 +257,8 @@ where
             uploads: self.uploads.clone(),
             viewer: self.viewer.clone(),
             previews: self.previews.clone(),
+            sextant: self.sextant.clone(),
+            door: self.door,
         }
     }
 
@@ -344,7 +371,7 @@ where
                 &[],
             );
         }
-        let args = Value::Object(args.unwrap_or_default());
+        let mut args = Value::Object(args.unwrap_or_default());
         let mut errs = Vec::new();
         validate::check(&def.schema, &args, "", &mut errs);
         if !errs.is_empty() {
@@ -369,7 +396,11 @@ where
                 &[],
             );
         }
-        match name {
+        // the session argument is the sextant's: handlers never see it
+        let handle = crate::sessions::take_handle(&mut args);
+        let ctx = self.open_call(def, &args, who, handle);
+        let who = &ctx.who;
+        let r = match name {
             "brief" => self.brief(&args),
             "find" => self.with_seen(self.find(&args), &args, who, false),
             "get" => self.with_seen(self.get(&args, who), &args, who, true),
@@ -381,7 +412,9 @@ where
             "comment" => self.comment(&args, who),
             "upload" => self.upload(&args, who),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
-        }
+        };
+        self.log_reads(name, &ctx, &r);
+        r
     }
 
     /// A refused call goes to the log feed as one `mcp` line: tool, agent and
@@ -463,6 +496,13 @@ where
                 Some(json!({"id": id, "kind": "registry", "fields": snap}))
             }
             crate::logs::REGISTRY => Some(self.logs_registry()),
+            crate::sessions::REGISTRY => {
+                let mut f = self.sessions_registry();
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             "@activity" => {
                 let mut f = self.activity_registry(who, max_bytes);
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
@@ -1038,7 +1078,7 @@ pub(crate) fn size_of(v: &Value) -> usize {
 
 /// The server instructions (sent at initialize; counted in the token budget).
 pub fn server_instructions() -> String {
-    "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. plan and apply are INTERIM until the shared write engine lands. find: queries is a list of 1-10 (one is fine); text needs all words; count_only returns counts. filters: {field: value} or {field: {op: value}}; fields are item fields plus lane, ready, urgency, kind, parent, closed, claimed, blocked, has_children; ops eq ne in lt lte gt gte exists contains. plan: where {...} selects items (\"all\":true selects all; over 200 is too_many); for_each {values, template} repeats a template per value ({i}, {value}, {prev}); undo takes a receipt (\"rc-12\", within 15 min); max_bytes (default 24000) caps a read response. Errors carry legal_next. Agent identity is self-asserted (the --agent flag or x-flynnos-agent header) until per-agent auth exists, so plan and key binding to an agent is nominal.".into()
+    "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. plan and apply are INTERIM until the shared write engine lands. find: queries is a list of 1-10 (one is fine); text needs all words; count_only returns counts. filters: {field: value} or {field: {op: value}}; fields are item fields plus lane, ready, urgency, kind, parent, closed, claimed, blocked, has_children; ops eq ne in lt lte gt gte exists contains. plan: where {...} selects items (\"all\":true selects all; over 200 is too_many); for_each {values, template} repeats a template per value ({i}, {value}, {prev}); undo takes a receipt (\"rc-12\", within 15 min); max_bytes (default 24000) caps a read response. Errors carry legal_next. Call brief first; pass its session on every call.".into()
 }
 
 fn now_ms() -> i64 {
