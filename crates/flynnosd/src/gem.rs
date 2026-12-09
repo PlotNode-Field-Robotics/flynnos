@@ -131,6 +131,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "confirm a proposed rule, instruction or procedure as the owner (local root only); a procedure needs the digest from owner show",
     ),
     (
+        "owner portal-enrol-link",
+        "owner portal-enrol-link [--recovery] [--keep-other-passkeys]",
+        "print a one-time Portal enrol link as the owner (local root only): the first passkey, or with --recovery a way back in that signs out every session and removes the other passkeys",
+    ),
+    (
         "owner show",
         "owner show ID [PATH]",
         "print a procedure as the owner would confirm it: every file, digest, front-matter keys, hidden characters made visible (local root only)",
@@ -173,6 +178,14 @@ pub const FLAGS: &[(&str, &str)] = &[
     (
         "--rotate",
         ": sextant keygen, replace the card key and keep the old public key listed",
+    ),
+    (
+        "--recovery",
+        ": owner portal-enrol-link, make a recovery link (signs out every session and removes the other passkeys) instead of the first-passkey link",
+    ),
+    (
+        "--keep-other-passkeys",
+        ": owner portal-enrol-link --recovery, keep the existing passkeys (add a device) instead of removing them",
     ),
 ];
 
@@ -225,7 +238,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "portal.hosts",
-        "list of up to 8 host names, default none (loopback names only); any other Host header is refused with 421",
+        "list of up to 8 host names, default none (loopback names only); any other Host header is refused with 421; the first name is the sign-in host (the passkey relying party, https://NAME), and with none no one can sign in",
     ),
     (
         "ssh.source_address",

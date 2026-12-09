@@ -11,23 +11,40 @@
 //! * [`serve`]: the accept loop, with its own header, request, connection and
 //!   stream limits. The caller binds the listener and must bind loopback.
 //!
-//! **Nothing here signs anyone in.** Every route except `GET /api/v1/health`
-//! and `GET /api/v1/build` asks the [`Gate`] first, and the only gate that
-//! exists until Stage 2 is [`DenyAll`]: 401 (RL-57). The command route has the
-//! envelope type and the route, and answers 401 too.
+//! **Sign-in (Stage 2).** Every route except `GET /api/v1/health`,
+//! `GET /api/v1/build` and the four open sign-in routes asks the [`Gate`]
+//! first. The real gate is [`PortalAuth`]: a valid `__Host-session` cookie
+//! gives a signed-in person, anything else is 401 (an agent bearer token is
+//! refused outright, RL-57). [`DenyAll`] is the gate when no sign-in host is
+//! configured. The `/api/v1/auth` routes (`auth_routes`) sign in, enrol with
+//! a link, re-check and revoke. Writes through the command route are stamped
+//! from the session ([`Commands`]); no request field names a writer.
 
 #![forbid(unsafe_code)]
 
+mod auth;
+mod auth_routes;
+#[cfg(test)]
+mod auth_tests;
+mod commands;
 mod envelope;
+mod gate;
 mod guard;
 mod hub;
 mod routes;
 mod serve;
+#[cfg(test)]
+mod test_support;
 
+pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
+pub use commands::{CommandReply, Commands, NoCommands};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
+pub use gate::{Access, Denied, DenyAll, Gate};
 pub use guard::HostPolicy;
+/// The status type `CommandReply` carries, so a runner needs no `http` crate.
+pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice};
-pub use routes::{ApiState, BuildInfo, DenyAll, Gate, router};
+pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
 
 /// The API version in every `health` and `build` answer.

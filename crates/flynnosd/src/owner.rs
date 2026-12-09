@@ -30,9 +30,11 @@ use crate::commands::Ctx;
 use crate::logging;
 use crate::store::MCP_RUN_DIR;
 use disc_store_file::FileStore;
+use flynnos_auth::portal_session::{LinkKind, OwnerPath, PortalError};
 use flynnos_items::ids::display;
 use flynnos_items::store::{OsRng, Rng};
 use flynnos_platform::Shutdown;
+use flynnos_portal_api::{AuthError, PortalAuth};
 use flynnos_tron::interim::{ApplyErr, Done};
 use flynnos_tron::{OwnerProof, OwnerVerifier, Principal, Tron};
 use serde_json::{Value, json};
@@ -125,6 +127,7 @@ impl OwnerVerifier for LocalRoot {
 pub fn serve(
     tron: Arc<Tron<FileStore>>,
     verifier: Arc<LocalRoot>,
+    portal: Option<Arc<PortalAuth>>,
     data: &Path,
     shutdown: Shutdown,
 ) -> Result<JoinHandle<()>, String> {
@@ -158,7 +161,7 @@ pub fn serve(
                     }
                     // one at a time: a person at a prompt, and a peer that
                     // is not root is turned away before anything is read
-                    handle(stream, &tron, &verifier, &blobs);
+                    handle(stream, &tron, &verifier, &blobs, portal.as_deref());
                 }
             }
             let _ = std::fs::remove_file(&path);
@@ -170,10 +173,16 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
     flynnos_mcp::hub::peer_uid(stream)
 }
 
-fn handle(stream: UnixStream, tron: &Tron<FileStore>, verifier: &LocalRoot, blobs: &Path) {
+fn handle(
+    stream: UnixStream,
+    tron: &Tron<FileStore>,
+    verifier: &LocalRoot,
+    blobs: &Path,
+    portal: Option<&PortalAuth>,
+) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let reply = match respond(&stream, tron, verifier, blobs) {
+    let reply = match respond(&stream, tron, verifier, blobs, portal) {
         Ok(v) | Err(v) => v,
     };
     let mut s = &stream;
@@ -189,6 +198,7 @@ fn respond(
     tron: &Tron<FileStore>,
     verifier: &LocalRoot,
     blobs: &Path,
+    portal: Option<&PortalAuth>,
 ) -> Result<Value, Value> {
     match peer_uid(stream) {
         Some(uid) if is_owner_uid(uid) => {}
@@ -205,6 +215,12 @@ fn respond(
         .map_err(|e| refuse("invalid_argument", format!("cannot read the request: {e}")))?;
     let req: Value = serde_json::from_str(line.trim())
         .map_err(|e| refuse("invalid_argument", format!("the request is not JSON: {e}")))?;
+    // `owner portal-enrol-link`: a one-time Portal enrol link. The peer is
+    // root (checked above), which is what the owner path means (RL-55); no
+    // HTTP route can reach this socket.
+    if let Some(want) = req.get("portal_link") {
+        return portal_link(portal, want);
+    }
     // `owner show`: a read, for root only like every request here
     if let Some(id) = req.get("show") {
         let id = id.as_str().unwrap_or("");
@@ -273,6 +289,57 @@ fn respond(
     }
 }
 
+/// Mint the link and answer with it. The link is in this one reply and
+/// nowhere else: not in the ledger, not in the log.
+fn portal_link(portal: Option<&PortalAuth>, want: &Value) -> Result<Value, Value> {
+    let Some(portal) = portal else {
+        return Err(refuse(
+            "portal_off",
+            "Portal sign-in is off: set [portal] listen and hosts (the first name is the sign-in host) in the config, then restart the service",
+        ));
+    };
+    let recovery = want["recovery"] == json!(true);
+    let keep = want["keep_other_passkeys"] == json!(true);
+    if keep && !recovery {
+        return Err(refuse(
+            "invalid_argument",
+            "--keep-other-passkeys only applies with --recovery",
+        ));
+    }
+    let kind = if recovery {
+        LinkKind::Recovery
+    } else {
+        LinkKind::First
+    };
+    // this is the owner path: the peer was checked to be root
+    let owner = OwnerPath::from_local_owner_cli();
+    match portal.mint_link(&owner, kind, !keep) {
+        Ok(link) => {
+            logging::info(
+                "owner portal enrol link minted",
+                &[("kind", if recovery { "recovery" } else { "first" })],
+            );
+            Ok(json!({
+                "ok": true,
+                "link": link,
+                "origin": portal.rp().origin(),
+                "expires_in_s": flynnos_auth::portal_session::ENROL_LINK_TTL_MS / 1000,
+                "kind": if recovery { "recovery" } else { "first" },
+                "revokes_other_passkeys": recovery && !keep,
+            }))
+        }
+        Err(AuthError::Portal(PortalError::AlreadyEnrolled)) => Err(refuse(
+            "already_enrolled",
+            "a passkey already exists: use --recovery to add a device or to get back in",
+        )),
+        Err(AuthError::Portal(e)) => Err(refuse("refused", e.code())),
+        Err(AuthError::Unavailable) => Err(refuse(
+            "unavailable",
+            "the sign-in store cannot be read or written (see the service log)",
+        )),
+    }
+}
+
 // ---------------------------------------------------------------- client
 
 /// `flynnosd owner …`.
@@ -301,6 +368,23 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
                 ));
             }
             print!("{}", show_text(&reply["show"]));
+            return Ok(0);
+        }
+        OwnerCmd::PortalEnrolLink {
+            recovery,
+            keep_other_passkeys,
+        } => {
+            let req = json!({"v": 1, "portal_link": {
+                "recovery": recovery, "keep_other_passkeys": keep_other_passkeys}});
+            let reply = send_request(&socket_path(&ctx.dirs.data), &req)?;
+            if reply["ok"] != json!(true) {
+                return Err(format!(
+                    "{}: {}",
+                    clean(reply["code"].as_str().unwrap_or("refused")),
+                    clean(reply["message"].as_str().unwrap_or("refused"))
+                ));
+            }
+            println!("{}", enrol_link_text(&reply));
             return Ok(0);
         }
         OwnerCmd::Confirm { id, digest } => {
@@ -371,6 +455,31 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
         }
     }
     Err(msg)
+}
+
+/// What `owner portal-enrol-link` prints: the link, how long it lives and what
+/// using it does. The link is a secret: it appears once, here, on the
+/// owner's terminal.
+pub fn enrol_link_text(r: &Value) -> String {
+    let text = |v: &Value| clean(v.as_str().unwrap_or(""));
+    let minutes = r["expires_in_s"].as_u64().unwrap_or(0) / 60;
+    let what = match (
+        r["kind"].as_str(),
+        r["revokes_other_passkeys"] == json!(true),
+    ) {
+        (Some("recovery"), true) => {
+            "Using it signs out every session and removes every other passkey."
+        }
+        (Some("recovery"), false) => {
+            "Using it signs out every other session and keeps the existing passkeys."
+        }
+        _ => "Using it enrols the first passkey.",
+    };
+    format!(
+        "Open this link on the device to enrol (one time, {minutes} minutes):\n\n  {}/enrol#{}\n\n{what}\nAnyone with the link can enrol a passkey until it is used or expires: do not share it.",
+        text(&r["origin"]),
+        text(&r["link"]),
+    )
 }
 
 /// `s` with every control character (escape codes, newlines, NULs) turned
@@ -575,6 +684,27 @@ pub fn send_request(socket: &Path, req: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_enrol_link_text_names_the_effect_and_stays_plain() {
+        let first = json!({"ok": true, "link": "fos_el_abc", "origin": "https://p.example.test",
+            "expires_in_s": 900, "kind": "first", "revokes_other_passkeys": false});
+        let t = enrol_link_text(&first);
+        assert!(t.contains("https://p.example.test/enrol#fos_el_abc"), "{t}");
+        assert!(t.contains("15 minutes"), "{t}");
+        assert!(t.contains("enrols the first passkey"), "{t}");
+        let rec = json!({"ok": true, "link": "fos_el_abc", "origin": "https://p.example.test",
+            "expires_in_s": 900, "kind": "recovery", "revokes_other_passkeys": true});
+        assert!(enrol_link_text(&rec).contains("removes every other passkey"));
+        let keep = json!({"ok": true, "link": "fos_el_abc", "origin": "https://p.example.test",
+            "expires_in_s": 900, "kind": "recovery", "revokes_other_passkeys": false});
+        assert!(enrol_link_text(&keep).contains("keeps the existing passkeys"));
+        // a faked answer cannot put control codes on the screen
+        let evil = json!({"ok": true, "link": "x\u{1b}[2J", "origin": "o\u{7}",
+            "expires_in_s": 1, "kind": "first"});
+        let t = enrol_link_text(&evil);
+        assert!(!t.contains('\u{1b}') && !t.contains('\u{7}'), "{t:?}");
+    }
 
     #[test]
     fn show_text_flags_allowed_tools_and_cleans_lines() {

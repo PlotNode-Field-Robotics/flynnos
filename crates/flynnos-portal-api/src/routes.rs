@@ -1,8 +1,13 @@
-//! The routes. The rule of this file (RL-57): until sign-in exists, every
-//! route except `GET /api/v1/health` and `GET /api/v1/build` is refused with
-//! 401 before it looks at the request body or any path detail.
+//! The routes. The rule of this file (RL-57): every route except
+//! `GET /api/v1/health`, `GET /api/v1/build` and the four open sign-in routes
+//! under `/api/v1/auth` needs a signed-in Portal session, and a request
+//! without one is refused with 401 before it looks at the request body or any
+//! path detail. Agent tokens are not a way in here: the gate refuses them.
 
+use crate::auth::PortalAuth;
+use crate::commands::{Commands, NoCommands};
 use crate::envelope::CommandEnvelope;
+use crate::gate::{Access, Gate, with_cookie};
 use crate::guard::HostPolicy;
 use crate::hub::{Entry, Hub, Notice};
 use crate::{API_VERSION, EnvelopeError};
@@ -11,11 +16,14 @@ use axum::extract::{Request, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
+use flynnos_auth::portal_session::{Principal, Stamp};
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -25,10 +33,15 @@ use tokio_util::sync::CancellationToken;
 pub const BUILD_HEADER: &str = "x-flynn-build";
 /// The largest command body.
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
-/// At most this many `/events` streams at once, in all. Stage 2 must add a
-/// per-session cap as well: one signed-in session must not be able to use
-/// them all (and so lock the others out).
+/// At most this many `/events` streams at once, in all.
 pub const MAX_STREAMS: usize = 32;
+/// At most this many `/events` streams per session: one signed-in session
+/// (a runaway tab, a stolen cookie) must not use them all and lock the
+/// others out.
+pub const MAX_STREAMS_PER_SESSION: usize = 4;
+/// A stream asks the gate again this often and ends when its session is gone
+/// (signed out, revoked, expired), so a sign-out ends what it opened.
+pub const STREAM_RECHECK: Duration = Duration::from_secs(60);
 /// An `/events` stream ends after this long; the client reconnects with its
 /// last event id and loses nothing.
 pub const STREAM_MAX_LIFE: Duration = Duration::from_secs(30 * 60);
@@ -39,18 +52,49 @@ const SEND_STALL: Duration = Duration::from_secs(10);
 /// `build.json` in the web dir is read up to this size.
 const BUILD_FILE_MAX: u64 = 4096;
 
-/// Decides whether a request is from a signed-in person. Stage 2 supplies the
-/// real one (passkey session); until then only [`DenyAll`] exists.
-pub trait Gate: Send + Sync + 'static {
-    fn allow(&self, headers: &HeaderMap) -> bool;
+/// The peer address of the TCP connection a request came in on. The accept
+/// loop sets it; a request that arrives any other way has none, and is then
+/// treated as coming from a non-proxy address (so no header can pick the
+/// rate-limit key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerAddr(pub IpAddr);
+
+/// Open `/events` streams per session.
+#[derive(Default)]
+struct SessionStreams {
+    counts: Mutex<HashMap<String, usize>>,
 }
 
-/// Nobody is signed in: every gated route answers 401.
-pub struct DenyAll;
+/// One session's place among its streams; gives it back when dropped.
+struct StreamSlot {
+    reg: Arc<SessionStreams>,
+    session: String,
+}
 
-impl Gate for DenyAll {
-    fn allow(&self, _headers: &HeaderMap) -> bool {
-        false
+impl SessionStreams {
+    fn take(self: &Arc<Self>, session: &str, cap: usize) -> Option<StreamSlot> {
+        let mut m = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(session.to_string()).or_insert(0);
+        if *n >= cap {
+            return None;
+        }
+        *n += 1;
+        Some(StreamSlot {
+            reg: Arc::clone(self),
+            session: session.to_string(),
+        })
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut m = self.reg.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.session) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.session);
+            }
+        }
     }
 }
 
@@ -87,13 +131,19 @@ impl BuildInfo {
 /// Everything the routes share.
 #[derive(Clone)]
 pub struct ApiState {
-    gate: Arc<dyn Gate>,
+    pub(crate) gate: Arc<dyn Gate>,
+    /// The sign-in service behind the gate, when there is one.
+    pub(crate) auth: Option<Arc<PortalAuth>>,
+    commands: Arc<dyn Commands>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
+    session_streams: Arc<SessionStreams>,
+    per_session: usize,
     stop: CancellationToken,
     stream_life: Duration,
     heartbeat: Duration,
+    recheck: Duration,
     hosts: Arc<HostPolicy>,
 }
 
@@ -106,14 +156,46 @@ impl ApiState {
     ) -> ApiState {
         ApiState {
             gate,
+            auth: None,
+            commands: Arc::new(NoCommands),
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
+            session_streams: Arc::new(SessionStreams::default()),
+            per_session: MAX_STREAMS_PER_SESSION,
             stop,
             stream_life: STREAM_MAX_LIFE,
             heartbeat: HEARTBEAT,
+            recheck: STREAM_RECHECK,
             hosts: Arc::new(HostPolicy::new(&[], 0)),
         }
+    }
+
+    /// Real sign-in: `auth` becomes the gate (a valid session cookie, and
+    /// nothing else) and serves the `/api/v1/auth` routes.
+    pub fn with_auth(mut self, auth: Arc<PortalAuth>) -> ApiState {
+        self.gate = auth.clone();
+        self.auth = Some(auth);
+        self
+    }
+
+    /// What runs a signed-in person's command envelope. Without this the
+    /// command route answers 501 after the gate and the shape check.
+    pub fn with_commands(mut self, commands: Arc<dyn Commands>) -> ApiState {
+        self.commands = commands;
+        self
+    }
+
+    /// Streams one session may hold at once (default 4).
+    pub fn with_session_stream_cap(mut self, cap: usize) -> ApiState {
+        self.per_session = cap;
+        self
+    }
+
+    /// How often an open stream asks the gate whether its session lives.
+    pub fn with_stream_recheck(mut self, every: Duration) -> ApiState {
+        self.recheck = every;
+        self
     }
 
     /// The public host names the listener answers to besides the loopback
@@ -147,7 +229,7 @@ pub fn router(state: ApiState) -> Router {
         // itself tells the methods apart (a method router adds `Allow`)
         .route("/api/v1/command", any(command))
         .route("/api/v1", any(gated_unknown))
-        .route("/api/v1/{*rest}", any(gated_unknown))
+        .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))
         .fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(
@@ -172,11 +254,18 @@ pub(crate) fn reply(status: StatusCode, body: Value) -> Response {
     r
 }
 
-fn sign_in_required() -> Response {
-    reply(
-        StatusCode::UNAUTHORIZED,
-        json!({"error": "sign_in_required"}),
-    )
+/// Everything else under `/api/v1`: the `auth` routes, or an unknown path
+/// (one catch-all, so no route can shadow another).
+async fn api_rest(State(s): State<ApiState>, req: Request) -> Response {
+    if req.uri().path().starts_with("/api/v1/auth/") {
+        return crate::auth_routes::dispatch(s, req).await;
+    }
+    gated_unknown(State(s), req).await
+}
+
+/// The gate's answer for a request: the person, or the refusal to send.
+fn admit(s: &ApiState, headers: &HeaderMap) -> Result<Access, Response> {
+    s.gate.check(headers).map_err(|d| d.into_response())
 }
 
 async fn health() -> Response {
@@ -207,11 +296,14 @@ async fn build(State(s): State<ApiState>, headers: HeaderMap) -> Response {
 
 /// Any other `/api/v1` path or method. Signed out it is 401 whether or not
 /// the route exists, so the answer teaches nothing.
-async fn gated_unknown(State(s): State<ApiState>, req: Request) -> Response {
-    if !s.gate.allow(req.headers()) {
-        return sign_in_required();
+pub(crate) async fn gated_unknown(State(s): State<ApiState>, req: Request) -> Response {
+    match admit(&s, req.headers()) {
+        Err(r) => r,
+        Ok(a) => with_cookie(
+            reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
+            &a,
+        ),
     }
-    reply(StatusCode::NOT_FOUND, json!({"error": "not_found"}))
 }
 
 async fn not_found() -> Response {
@@ -224,9 +316,10 @@ async fn command(State(s): State<ApiState>, req: Request) -> Response {
         return gated_unknown(State(s), req).await;
     }
     // the gate first: a signed-out caller's body is never read
-    if !s.gate.allow(req.headers()) {
-        return sign_in_required();
-    }
+    let access = match admit(&s, req.headers()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
     let body = match axum::body::to_bytes(req.into_body(), MAX_COMMAND_BYTES).await {
         Ok(b) => b,
         Err(_) => {
@@ -236,19 +329,27 @@ async fn command(State(s): State<ApiState>, req: Request) -> Response {
             );
         }
     };
-    match CommandEnvelope::parse(&body) {
+    let r = match CommandEnvelope::parse(&body) {
         Err(e) => reply(
             StatusCode::BAD_REQUEST,
             json!({"error": "bad_envelope", "message": e.to_string(), "kind": kind_of(&e)}),
         ),
-        // Stage 2 calls plan/apply here, as the signed-in person. No gate
-        // lets anyone through before that, so this is not reachable in a
-        // running daemon.
-        Ok(_) => reply(
-            StatusCode::NOT_IMPLEMENTED,
-            json!({"error": "not_implemented"}),
-        ),
-    }
+        Ok(env) => {
+            // The writer is decided here, from the session alone: the stamp
+            // is made from the checked principal and nothing in the request
+            // (no field, no header) can name another identity (M5, FT-254).
+            let stamp = Stamp::new(Principal::Portal(access.principal.clone()), None);
+            let commands = Arc::clone(&s.commands);
+            match tokio::task::spawn_blocking(move || commands.run(&stamp, env)).await {
+                Ok(done) => reply(done.status, done.body),
+                Err(_) => reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "internal"}),
+                ),
+            }
+        }
+    };
+    with_cookie(r, &access)
 }
 
 fn kind_of(e: &EnvelopeError) -> &'static str {
@@ -277,9 +378,20 @@ fn resync(head: u64) -> Event {
 
 /// `GET /events`: the change stream.
 async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
-    if !s.gate.allow(&headers) {
-        return sign_in_required();
-    }
+    let access = match admit(&s, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    // this session's own cap first: one session cannot use up the rest
+    let Some(slot) = s
+        .session_streams
+        .take(access.principal.session_id(), s.per_session)
+    else {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error": "too_many_streams_for_session"}),
+        );
+    };
     let Ok(permit) = Arc::clone(&s.streams).try_acquire_owned() else {
         return reply(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -298,9 +410,15 @@ async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
     let (tx, out) = mpsc::channel::<Result<Event, Infallible>>(16);
     let hub = Arc::clone(&s.hub);
     let (stop, life) = (s.stop.clone(), s.stream_life);
+    let recheck = Recheck {
+        gate: Arc::clone(&s.gate),
+        headers: headers.clone(),
+        every: s.recheck,
+    };
     tokio::spawn(async move {
         let _permit = permit;
-        pump(hub, backlog, rx, skip, tx, stop, life).await;
+        let _slot = slot;
+        pump(hub, backlog, rx, skip, tx, stop, life, recheck).await;
     });
     let sse = Sse::new(ReceiverStream::new(out))
         .keep_alive(KeepAlive::new().interval(s.heartbeat).text("heartbeat"));
@@ -309,7 +427,14 @@ async fn events(State(s): State<ApiState>, headers: HeaderMap) -> Response {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     // belt and braces for any proxy that buffers by default
     h.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    r
+    with_cookie(r, &access)
+}
+
+/// What a stream needs to ask "is my session still alive".
+struct Recheck {
+    gate: Arc<dyn Gate>,
+    headers: HeaderMap,
+    every: Duration,
 }
 
 async fn send(tx: &mpsc::Sender<Result<Event, Infallible>>, e: Event) -> bool {
@@ -319,6 +444,7 @@ async fn send(tx: &mpsc::Sender<Result<Event, Infallible>>, e: Event) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)] // one flat call from the one place that spawns it
 async fn pump(
     hub: Arc<Hub>,
     backlog: crate::hub::Backlog,
@@ -327,6 +453,7 @@ async fn pump(
     tx: mpsc::Sender<Result<Event, Infallible>>,
     stop: CancellationToken,
     life: Duration,
+    recheck: Recheck,
 ) {
     if let Some(head) = backlog.resync {
         if !send(&tx, resync(head)).await {
@@ -341,11 +468,16 @@ async fn pump(
     }
     let end = tokio::time::sleep(life);
     tokio::pin!(end);
+    let every = recheck.every.max(Duration::from_millis(1));
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let ok = tokio::select! {
             _ = stop.cancelled() => return,
             _ = &mut end => return,
             _ = tx.closed() => return,
+            // the session may have ended (signed out, revoked, idle): stop
+            _ = tick.tick() => recheck.gate.check(&recheck.headers).is_ok(),
             r = rx.recv() => match r {
                 Ok(e) if e.ord <= skip => true,
                 Ok(e) => send(&tx, changed(&e.notice)).await,
@@ -363,16 +495,11 @@ async fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gate::DenyAll;
+    use crate::test_support::{Rig, get, phone, rq as srq, send};
     use axum::body::Body;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-
-    struct AllowAll;
-    impl Gate for AllowAll {
-        fn allow(&self, _: &HeaderMap) -> bool {
-            true
-        }
-    }
 
     fn app(gate: Arc<dyn Gate>, hub: Arc<Hub>, web_dir: Option<PathBuf>) -> Router {
         router(
@@ -491,56 +618,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_gate_that_allows_reaches_the_envelope_check() {
-        let app = app(Arc::new(AllowAll), Arc::new(Hub::new(0)), None);
-        let req = rq_write("POST", "/api/v1/command")
-            .body(Body::from("{}"))
-            .unwrap();
-        assert_eq!(call(&app, req).await.0, StatusCode::BAD_REQUEST);
-        let req = rq_write("POST", "/api/v1/command")
-            .body(Body::from(vec![b' '; MAX_COMMAND_BYTES + 1]))
-            .unwrap();
-        assert_eq!(call(&app, req).await.0, StatusCode::PAYLOAD_TOO_LARGE);
-        let req = rq_write("POST", "/api/v1/command")
-            .body(Body::from(
-                r#"{"v":1,"mode":"plan","ops":[{"op":"capture"}],"idempotency_key":"k-12345678"}"#,
-            ))
-            .unwrap();
-        assert_eq!(call(&app, req).await.0, StatusCode::NOT_IMPLEMENTED);
+    async fn a_signed_in_session_reaches_the_envelope_check() {
+        let rig = Rig::new();
+        let app = rig.app();
+        let c = rig.first_session(&app, &phone()).await;
+        let cmd = |body: String| {
+            srq("POST", "/api/v1/command")
+                .header("cookie", &c)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
         assert_eq!(
-            call(&app, get_req("/api/v1/nothing")).await.0,
+            send(&app, cmd("{}".into())).await.status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&app, cmd(" ".repeat(MAX_COMMAND_BYTES + 1)))
+                .await
+                .status,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        // no runner wired: the gate and the shape pass, then 501
+        let ok = r#"{"v":1,"mode":"plan","ops":[{"op":"capture"}],"idempotency_key":"k-12345678"}"#;
+        assert_eq!(
+            send(&app, cmd(ok.into())).await.status,
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            send(&app, get("/api/v1/nothing", Some(&c))).await.status,
             StatusCode::NOT_FOUND
+        );
+        // signed out, the same paths are 401
+        assert_eq!(
+            send(&app, get("/api/v1/nothing", None)).await.status,
+            StatusCode::UNAUTHORIZED
         );
     }
 
-    /// Read from a streaming body until `want` appears or it ends.
-    async fn read_until(body: &mut Body, want: &str) -> String {
-        let mut got = String::new();
-        // longer than the test heartbeat (20 s) and shorter than the test
-        // lifetime would matter: under paused time this is virtual, and with
-        // real time it only matters when something is wrong
-        let t = tokio::time::timeout(Duration::from_secs(40), async {
-            while let Some(f) = body.frame().await {
-                if let Ok(d) = f.unwrap().into_data() {
-                    got.push_str(&String::from_utf8_lossy(&d));
-                    if got.contains(want) {
-                        return;
-                    }
-                }
-            }
-        })
-        .await;
-        assert!(t.is_ok(), "waited for {want:?}, got {got:?}");
-        got
-    }
+    use crate::test_support::read_until;
 
     #[tokio::test]
     async fn the_stream_replays_then_goes_live_with_ledger_seq_ids() {
+        let rig = Rig::new();
         let hub = Arc::new(Hub::new(10));
         hub.publish("FT", "FT-1", 11);
         hub.publish("ledger", "", 12);
-        let app = app(Arc::new(AllowAll), Arc::clone(&hub), None);
-        let req = rq("GET", "/events")
+        let app = router(rig.state_with_hub(Arc::clone(&hub)));
+        let c = rig.first_session(&app, &phone()).await;
+        let req = srq("GET", "/events")
+            .header("cookie", &c)
             .header("last-event-id", "11")
             .body(Body::empty())
             .unwrap();
@@ -549,12 +676,12 @@ mod tests {
         assert_eq!(r.headers()["x-accel-buffering"], "no");
         let mut body = r.into_body();
         let got = read_until(&mut body, "id: 12").await;
-        assert!(got.contains("event: changed"));
+        assert!(got.contains("event: changed"), "{got}");
+        assert!(!got.contains("id: 11"), "{got}");
         assert!(
             got.contains(r#"{"id":"","kind":"ledger","seq":12}"#),
             "{got}"
         );
-        assert!(!got.contains("id: 11"));
         hub.publish("FT", "FT-2", 13);
         let got = read_until(&mut body, "id: 13").await;
         assert!(got.contains("FT-2"), "{got}");
@@ -562,15 +689,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_too_far_behind_gets_resync() {
-        let hub = Arc::new(Hub::new(1000));
-        let app = app(Arc::new(AllowAll), Arc::clone(&hub), None);
+        let rig = Rig::new();
+        let rig_hub = Arc::new(Hub::new(1000));
+        let app = router(rig.state_with_hub(Arc::clone(&rig_hub)));
+        let c = rig.first_session(&app, &phone()).await;
         for bad in [
             http::HeaderValue::from_static("3"),
             http::HeaderValue::from_static("not-a-number"),
             // not ASCII
             http::HeaderValue::from_bytes(&[0xe9, 0x31]).unwrap(),
         ] {
-            let req = rq("GET", "/events")
+            let req = srq("GET", "/events")
+                .header("cookie", &c)
                 .header("last-event-id", bad)
                 .body(Body::empty())
                 .unwrap();
@@ -583,20 +713,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_stream_sends_a_heartbeat_and_ends_at_its_lifetime() {
-        let hub = Arc::new(Hub::new(0));
-        let app = router(
-            ApiState::new(
-                Arc::new(AllowAll),
-                hub,
-                BuildInfo {
-                    server: "t".into(),
-                    web_dir: None,
-                },
-                CancellationToken::new(),
-            )
-            .with_stream_limits(2, Duration::from_secs(50), Duration::from_secs(20)),
-        );
-        let r = app.clone().oneshot(get_req("/events")).await.unwrap();
+        let rig = Rig::new();
+        let app = router(rig.state().with_stream_limits(
+            2,
+            Duration::from_secs(50),
+            Duration::from_secs(20),
+        ));
+        let c = rig.first_session(&app, &phone()).await;
+        let r = app.clone().oneshot(get_events(&c)).await.unwrap();
         let mut body = r.into_body();
         let got = read_until(&mut body, "heartbeat").await;
         assert!(got.starts_with(':'), "{got}");
@@ -608,24 +732,26 @@ mod tests {
         assert!(t.is_ok());
     }
 
+    fn get_events(cookie: &str) -> http::Request<Body> {
+        srq("GET", "/events")
+            .header("cookie", cookie)
+            .body(Body::empty())
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn streams_are_capped() {
-        let app = router(
-            ApiState::new(
-                Arc::new(AllowAll),
-                Arc::new(Hub::new(0)),
-                BuildInfo {
-                    server: "t".into(),
-                    web_dir: None,
-                },
-                CancellationToken::new(),
-            )
-            .with_stream_limits(1, Duration::from_secs(60), Duration::from_secs(20)),
-        );
-        let first = app.clone().oneshot(get_req("/events")).await.unwrap();
+    async fn streams_are_capped_in_all() {
+        let rig = Rig::new();
+        let app = router(rig.state().with_stream_limits(
+            1,
+            Duration::from_secs(60),
+            Duration::from_secs(20),
+        ));
+        let c = rig.first_session(&app, &phone()).await;
+        let first = app.clone().oneshot(get_events(&c)).await.unwrap();
         assert_eq!(first.status(), StatusCode::OK);
-        let (st, _, _) = call(&app, get_req("/events")).await;
-        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        let r = send(&app, get_events(&c)).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
         drop(first);
     }
 

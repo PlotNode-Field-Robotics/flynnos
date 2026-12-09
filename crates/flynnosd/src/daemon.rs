@@ -38,6 +38,9 @@ pub struct Runtime {
     /// Orientation: the operational store and the anchor card, if the store
     /// opened (the service runs on without it).
     pub sextant: Option<Arc<crate::sextant::Service>>,
+    /// Portal sign-in, when `[portal] hosts` names a sign-in host. Shared by
+    /// the Portal listener and the owner socket (which mints enrol links).
+    pub portal_auth: Option<Arc<flynnos_portal_api::PortalAuth>>,
 }
 
 /// How often the remote listener checks the config file for client changes.
@@ -70,6 +73,7 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     match crate::owner::serve(
         Arc::clone(&rt.tron),
         Arc::clone(&rt.local_root),
+        rt.portal_auth.clone(),
         &rt.dirs.data,
         rt.shutdown.clone(),
     ) {
@@ -609,6 +613,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
             .map_or(crate::sextant::CardState::Off, |s| s.card_state()),
     );
     status.set_store(opened.summary.records, opened.summary.head_seq);
+    let portal_auth = crate::portal::open_auth(&ctx.config, data);
     let rt = Runtime {
         tron: Arc::new(tron),
         status,
@@ -621,6 +626,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         up: flynnos_devices::health::Board::new(),
         local_root,
         sextant,
+        portal_auth,
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);

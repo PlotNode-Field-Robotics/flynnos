@@ -210,34 +210,34 @@ pub struct Portal {
 
 /// The rate-limit key for a request: the real client address.
 ///
-/// Behind Caddy the TCP peer is always loopback, so keying on it would put
-/// every client in one bucket. `x_forwarded_for` is therefore trusted ONLY
-/// when `peer` is a loopback address (the proxy on this machine; anything
-/// else could have written the header itself). The HTTP layer passes Caddy's
-/// whole `X-Forwarded-For` value, comma list and all; the LAST entry is used,
+/// `peer` is the typed TCP peer address (what the socket reports, never a
+/// string built from a header or an `ip:port` text). Behind Caddy the peer is
+/// always loopback, so keying on it would put every client in one bucket.
+/// `x_forwarded_for` is therefore trusted ONLY when `peer` is a loopback
+/// address (the proxy on this machine; anything else could have written the
+/// header itself). The HTTP layer passes Caddy's whole `X-Forwarded-For`
+/// value (several header lines joined with commas), comma list and all; the
+/// LAST entry is used,
 /// because Caddy appends the address it saw and earlier entries are whatever
 /// the client claimed. A missing or unparsable value falls back to the peer.
 /// IPv4-mapped IPv6 addresses are turned into plain IPv4 first, and IPv6
 /// clients are keyed by their /64, so one household cannot mint endless keys.
-pub fn client_key(peer: &str, x_forwarded_for: Option<&str>) -> String {
-    let peer_ip = peer.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
-    let from_proxy = peer_ip.is_some_and(|ip| ip.is_loopback());
-    let ip = if from_proxy {
+pub fn client_key(peer: IpAddr, x_forwarded_for: Option<&str>) -> String {
+    let peer_ip = peer.to_canonical();
+    let ip = if peer_ip.is_loopback() {
         x_forwarded_for
             .and_then(|h| h.rsplit(',').next())
             .and_then(|last| last.trim().parse::<IpAddr>().ok())
-            .map(|ip| ip.to_canonical())
-            .or(peer_ip)
+            .map_or(peer_ip, |ip| ip.to_canonical())
     } else {
         peer_ip
     };
     match ip {
-        Some(IpAddr::V6(v6)) => {
+        IpAddr::V6(v6) => {
             let s = v6.segments();
             format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
         }
-        Some(v4) => v4.to_string(),
-        None => peer.chars().take(64).collect(),
+        v4 => v4.to_string(),
     }
 }
 

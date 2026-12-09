@@ -61,7 +61,7 @@ pub async fn serve(
             _ = stop.cancelled() => break,
             p = slots.clone().acquire_owned() => p.expect("never closed"),
         };
-        let (stream, _peer) = tokio::select! {
+        let (stream, peer) = tokio::select! {
             _ = stop.cancelled() => break,
             r = listener.accept() => match r {
                 Ok(x) => x,
@@ -74,13 +74,17 @@ pub async fn serve(
         };
         let app = app.clone();
         let stop = stop.clone();
+        let peer = crate::routes::PeerAddr(peer.ip());
         conns.spawn(async move {
             let _permit = permit;
             let svc =
                 hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                     let app = app.clone();
                     async move {
-                        let req = req.map(Body::new);
+                        let mut req = req.map(Body::new);
+                        // the typed peer, set here and nowhere else: a
+                        // request cannot bring its own
+                        req.extensions_mut().insert(peer);
                         let resp =
                             match tokio::time::timeout(limits.request, app.oneshot(req)).await {
                                 Ok(r) => r.unwrap_or_else(|never| match never {}),

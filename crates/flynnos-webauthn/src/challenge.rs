@@ -198,10 +198,18 @@ impl ChallengeBook {
 /// i.e. after a fully valid answer, so only a passkey holder can add to the
 /// used set. It is pruned by expiry and bounded; if it were ever full the
 /// next sign-in is refused (fail closed) rather than allowing a replay.
+///
+/// Time only moves forward here (FT-454): the set remembers the highest
+/// `now_ms` it has been given and both the expiry check and the pruning use
+/// that, never the caller's clock alone. If the wall clock steps back, an
+/// answer that was already used stays used (its entry is not pruned early)
+/// and an expired challenge does not come back to life.
 pub struct StatelessChallenges {
     key: hmac::Key,
     ttl_ms: i64,
     used: Vec<([u8; 16], i64)>,
+    /// The highest time seen by `open` or `finish`.
+    high_ms: i64,
 }
 
 /// Valid sign-ins inside one expiry window, at most.
@@ -228,7 +236,14 @@ impl StatelessChallenges {
             key: hmac::Key::new(hmac::HMAC_SHA256, key),
             ttl_ms,
             used: Vec::new(),
+            high_ms: i64::MIN,
         }
+    }
+
+    /// The caller's time, or the highest time seen so far if that is later.
+    fn clock(&mut self, now_ms: i64) -> i64 {
+        self.high_ms = self.high_ms.max(now_ms);
+        self.high_ms
     }
 
     pub fn issue(&self, nonce: &[u8; 16], purpose: Purpose, binding: &str, now_ms: i64) -> Issued {
@@ -276,6 +291,7 @@ impl ChallengeSource for StatelessChallenges {
         now_ms: i64,
     ) -> Result<[u8; 32], Error> {
         let (nonce, expiry) = self.parse(id, purpose, binding)?;
+        let now_ms = self.clock(now_ms);
         if now_ms > expiry {
             return Err(Error::ChallengeExpired);
         }
@@ -297,6 +313,7 @@ impl ChallengeSource for StatelessChallenges {
         }
         let nonce: [u8; 16] = raw[..16].try_into().unwrap();
         let expiry = i64::from_be_bytes(raw[16..24].try_into().unwrap());
+        let now_ms = self.clock(now_ms);
         self.used.retain(|(_, e)| *e >= now_ms);
         if self.used.iter().any(|(n, _)| *n == nonce) || self.used.len() >= MAX_USED {
             return Err(Error::ChallengeUnknown);
@@ -424,6 +441,32 @@ mod tests {
                 Err(Error::ChallengeUnknown)
             );
         }
+    }
+
+    #[test]
+    fn stateless_time_never_goes_back() {
+        let mut c = StatelessChallenges::new(&[7; 32], 1000);
+        let a = c.issue(&[1; 16], Purpose::SignIn, "", 0);
+        c.finish(&a.id, 500).unwrap();
+        // a later sign-in moves the high-water mark past a's expiry (1000)...
+        let b = c.issue(&[2; 16], Purpose::SignIn, "", 5000);
+        c.finish(&b.id, 5001).unwrap();
+        assert_eq!(c.used_len(), 1, "a was pruned against the high mark");
+        // ...then the wall clock steps back: a stays expired, so it cannot
+        // be replayed even though its entry is gone
+        assert_eq!(
+            c.open(&a.id, Purpose::SignIn, "", 10),
+            Err(Error::ChallengeExpired)
+        );
+        // an entry that is still live is not pruned early by a backward step
+        let d = c.issue(&[3; 16], Purpose::SignIn, "", 5002);
+        c.finish(&d.id, 5003).unwrap();
+        assert_eq!(c.finish(&d.id, 1), Err(Error::ChallengeUnknown));
+        assert_eq!(
+            c.open(&d.id, Purpose::SignIn, "", 1),
+            Err(Error::ChallengeUnknown)
+        );
+        assert_eq!(c.used_len(), 2, "a backward clock pruned nothing");
     }
 
     #[test]
