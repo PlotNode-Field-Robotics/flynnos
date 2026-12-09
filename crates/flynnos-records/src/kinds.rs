@@ -490,9 +490,14 @@ fn person() -> KindSpec {
         prefix: PERSON_PREFIX.into(),
         parent_kinds: Vec::new(),
         fields: vec![
-            f("name", sensitive(text(120)), true, "their name"),
+            f("full_name", sensitive(text(120)), true, "their name"),
             f("relation", text(80), false, "how they relate to the owner"),
-            f("notes", sensitive(md(4 * 1024)), false, "private notes"),
+            f(
+                "private_notes",
+                sensitive(md(4 * 1024)),
+                false,
+                "private notes",
+            ),
             tags(),
         ],
     }

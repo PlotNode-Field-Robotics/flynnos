@@ -92,7 +92,8 @@ fn title_field(kind: &str) -> &'static str {
         CHECKPOINT => "summary",
         HANDOFF => "objective",
         INSTRUCTION => "code",
-        PERSON | SERVICE | DEVICE => "name",
+        PERSON => "full_name",
+        SERVICE | DEVICE => "name",
         _ => "title",
     }
 }
@@ -121,7 +122,8 @@ impl Schema for RecordSchema {
             CHECKPOINT => &["summary", "project", "by_kind"],
             HANDOFF => &["objective", "receiver", "state"],
             OPEN_LOOP => &["text", "owes", "state"],
-            PERSON | SERVICE | DEVICE => &["name"],
+            PERSON => &["relation"],
+            SERVICE | DEVICE => &["name"],
             _ => &["title"],
         };
         f.iter().map(|s| (*s).to_owned()).collect()

@@ -294,3 +294,32 @@ fn class_two_records_start_proposed() {
     assert_eq!(flynnos_records::class_of("decision"), Some(1));
     assert_eq!(flynnos_records::class_of("gizmo"), None);
 }
+
+/// Masking works by field name across every kind (`Core::is_sensitive_name`),
+/// so a name that is sensitive in one kind must be sensitive in all of them.
+#[test]
+fn a_sensitive_field_name_is_sensitive_in_every_kind() {
+    let p = plugins();
+    let schema = p.schema().clone();
+    let mut sensitive: BTreeSet<String> = BTreeSet::new();
+    for k in schema.kinds() {
+        for f in &k.fields {
+            if flynnos_items::schema::is_sensitive(&f.ty) {
+                sensitive.insert(f.name.clone());
+            }
+        }
+    }
+    assert!(sensitive.contains("full_name"));
+    for k in schema.kinds() {
+        for f in &k.fields {
+            if sensitive.contains(&f.name) {
+                assert!(
+                    flynnos_items::schema::is_sensitive(&f.ty),
+                    "{}.{} is not sensitive, but the same name is in another kind",
+                    k.name,
+                    f.name
+                );
+            }
+        }
+    }
+}
