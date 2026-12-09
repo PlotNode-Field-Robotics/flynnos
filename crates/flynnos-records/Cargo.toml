@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "FlynnOS record types (Stage 3 WP-A): the closed list of thirteen record types and the new kinds inside them (decision F-n and legacy_decision D-n, rule RL-n and instruction IN-n, checkpoint and handoff CP-n, open_loop OL-n, person PE-n, service SV-n, device DV-n), flat payloads with closed lists the server checks, and the registry check that every kind belongs to a type. Writes only through TRON."
+description = "FlynnOS record types (Stage 3 WP-A): the closed list of thirteen record types and the new kinds inside them (decision F-n and legacy_decision D-n, rule RL-n and instruction IN-n, procedure PRC-n, checkpoint and handoff CP-n, open_loop OL-n, person PE-n, service SV-n, device DV-n), flat payloads with closed lists the server checks, and the registry check that every kind belongs to a type. Writes only through TRON."
 license.workspace = true
 
 [dependencies]

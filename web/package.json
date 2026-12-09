@@ -1,0 +1,35 @@
+{
+  "name": "flynnos-web",
+  "private": true,
+  "version": "0.1.0",
+  "description": "The FlynnOS Portal web app: a Svelte 5 single-page app built on GitHub and served by Caddy.",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && node scripts/precompress.mjs",
+    "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "lint": "eslint .",
+    "size": "node scripts/size-report.mjs",
+    "privacy": "node scripts/privacy-check.mjs",
+    "serve:dist": "node scripts/serve-dist.mjs",
+    "e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.10.0",
+    "@eslint/js": "^10.0.0",
+    "@playwright/test": "^1.55.0",
+    "@sveltejs/vite-plugin-svelte": "^7.0.0",
+    "eslint": "^10.0.0",
+    "eslint-plugin-svelte": "^3.12.0",
+    "globals": "^17.0.0",
+    "svelte": "^5.40.0",
+    "svelte-check": "^4.3.0",
+    "typescript": "~6.0.2",
+    "typescript-eslint": "^8.40.0",
+    "vite": "^8.0.0"
+  }
+}

@@ -68,8 +68,9 @@ Use this to install `flynnos-copy` and its systemd timer on ARCADE for the first
    Add two lines to the `flynnos` account's `~/.ssh/authorized_keys` (one line each; `restrict` and `from` pin the key to a local forced command with no shell):
    ```
    restrict,from="127.0.0.1",command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent copy --read-only true" <door-copy.pub contents>
-   restrict,from="127.0.0.1",command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent copy-notify --read-only false" <door-notify.pub contents>
+   restrict,from="127.0.0.1",command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent copy-notify --read-only false --allow-tools brief,comment" <door-notify.pub contents>
    ```
+   The notify door is a narrow door (`--allow-tools`, GEM `flynnos-mcp --allow-tools`): it can orient and comment, nothing else, so a leaked notify key cannot edit, close or link anything.
    A third key, agent `importer`, is only for the real import. Do not make it now; when the owner approves the real import, make it, add it with `--read-only false` the same way, use it once, and remove its line again.
 
    Pin this machine's own host key for the doors (root-owned, like everything the copy trusts):
