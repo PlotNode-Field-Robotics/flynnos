@@ -54,8 +54,12 @@ mod config;
 mod error;
 mod exif;
 mod id;
+mod ingest;
+mod origin;
+mod photo;
 mod preview;
 mod record;
+pub mod serve;
 mod sniff;
 mod store;
 mod thumb;
@@ -65,8 +69,14 @@ pub use blob::{BlobStore, PutOutcome};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::StoreConfig;
 pub use error::{Error, Result};
-pub use exif::{Gps, gps_from_jpeg};
+pub use exif::{Gps, gps_from_jpeg, orientation_from_jpeg};
 pub use id::BlobId;
+pub use ingest::{IngestOptions, Ingested, ingest, ingest_and_attach, upload_limit};
+pub use origin::Origin;
+pub use photo::{
+    DisplayImage, HeicDecoder, HeicError, NOT_CONVERTED_MESSAGE, NotConverted, apply_orientation,
+    display_image, heic_to_jpeg,
+};
 pub use preview::{Preview, make_preview};
 pub use record::{Attachment, AttachmentId, MAX_ADDED_BY, MAX_CAPTION, MAX_FILENAME};
 pub use sniff::sniff_media_type;

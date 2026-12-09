@@ -2,7 +2,7 @@ mod common;
 use common::*;
 use flynnos_blobs::{
     AttachOptions, Attachment, AttachmentId, AttachmentStore, BlobId, BlobStore, Error,
-    ManualClock, Preview, StoreConfig, gps_from_jpeg, sniff_media_type,
+    ManualClock, Origin, Preview, StoreConfig, gps_from_jpeg, sniff_media_type,
 };
 use std::io::Read;
 use std::sync::Arc;
@@ -255,6 +255,7 @@ fn sample() -> Attachment {
         gps_microdeg: Some((-12_500_000, 45_250_000)),
         forgotten: false,
         added_at_untrusted: true,
+        origin: Origin::WebClip,
     }
 }
 
@@ -267,6 +268,39 @@ fn record_roundtrip() {
     b.forgotten = true;
     b.caption.clear();
     assert_eq!(Attachment::decode(&b.encode()).unwrap(), b);
+}
+
+#[test]
+fn version_1_records_still_decode_as_outside() {
+    // A version 1 record is today's encoding without the origin byte.
+    let mut v1 = sample().encode();
+    v1[4] = 1;
+    v1.pop();
+    let a = Attachment::decode(&v1).unwrap();
+    let mut want = sample();
+    want.origin = Origin::Outside;
+    assert_eq!(a, want);
+    // and a new record keeps its origin
+    assert_eq!(
+        Attachment::decode(&sample().encode()).unwrap().origin,
+        Origin::WebClip
+    );
+}
+
+#[test]
+fn attach_keeps_the_origin_label() {
+    let d = TempDir::new();
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
+    let opts = AttachOptions {
+        origin: Origin::PdfText,
+        ..AttachOptions::default()
+    };
+    let a = s
+        .attach(&b"clip text"[..], "c.txt", "", "t", &opts)
+        .unwrap();
+    assert_eq!(a.origin, Origin::PdfText);
+    assert_eq!(s.get(a.id).unwrap().origin, Origin::PdfText);
+    assert_eq!(attach(&s, b"mine", "m.txt").origin, Origin::Own);
 }
 
 #[test]
@@ -566,7 +600,10 @@ fn jpeg_gps_is_reported_but_not_stored_by_default() {
         p => panic!("{p:?}"),
     }
     // Opt in, for a place-tied ticket.
-    let on = AttachOptions { keep_gps: true };
+    let on = AttachOptions {
+        keep_gps: true,
+        ..AttachOptions::default()
+    };
     let b = s.attach(&bytes[..], "photo.jpg", "", "me", &on).unwrap();
     assert_eq!(b.gps_microdeg, Some((12_500_000, -45_250_000)));
 }

@@ -33,6 +33,7 @@ pub mod client;
 pub mod html;
 pub mod jail;
 pub mod job;
+pub mod pages;
 #[cfg(feature = "worker")]
 pub mod pdf;
 #[cfg(feature = "worker")]

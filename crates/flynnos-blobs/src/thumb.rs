@@ -33,15 +33,16 @@ pub(crate) fn is_image(media_type: &str) -> bool {
     format_for(media_type).is_some()
 }
 
-/// Make a thumbnail no bigger than `max_dim` on its longest side. Refuses
-/// images over `max_pixels` before decoding (reading only the header).
-pub(crate) fn make_thumbnail<R: Read + Seek>(
+/// Decode an image under the caps: the header is read first and an image
+/// over `max_pixels` is refused before any pixel memory is allocated; the
+/// decode then runs with an allocation cap as a second line of defence.
+/// Returns the image and its original size.
+pub(crate) fn decode_capped<R: Read + Seek>(
     mut src: R,
     media_type: &str,
-    max_dim: u32,
     max_pixels: u64,
     max_alloc: u64,
-) -> Result<Thumbnail> {
+) -> Result<(DynamicImage, u32, u32)> {
     let fmt = format_for(media_type).ok_or_else(|| Error::Image("not a supported image".into()))?;
     let img_err = |e: image::ImageError| Error::Image(e.to_string());
 
@@ -64,6 +65,20 @@ pub(crate) fn make_thumbnail<R: Read + Seek>(
     limits.max_alloc = Some(max_alloc);
     reader.limits(limits);
     let img = reader.decode().map_err(img_err)?;
+    Ok((img, w, h))
+}
+
+/// Make a thumbnail no bigger than `max_dim` on its longest side. Refuses
+/// images over `max_pixels` before decoding (reading only the header).
+pub(crate) fn make_thumbnail<R: Read + Seek>(
+    src: R,
+    media_type: &str,
+    max_dim: u32,
+    max_pixels: u64,
+    max_alloc: u64,
+) -> Result<Thumbnail> {
+    let img_err = |e: image::ImageError| Error::Image(e.to_string());
+    let (img, w, h) = decode_capped(src, media_type, max_pixels, max_alloc)?;
     let small = img.thumbnail(max_dim.max(1), max_dim.max(1));
     // PNG can store 8 and 16 bit grey/rgb(a); normalise everything else.
     let small = DynamicImage::ImageRgba8(small.to_rgba8());
