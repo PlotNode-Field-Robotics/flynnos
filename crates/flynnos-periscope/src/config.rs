@@ -1,19 +1,34 @@
-//! The service's config file and the token file.
+//! The service's config file and the token files.
 //!
 //! ```toml
 //! interval_s = 60                                   # 30..=3600
 //! state_dir = "/var/lib/flynnos-periscope"          # absolute
-//! token_file = "/etc/flynnos/secrets/github-readonly"  # absolute; mode 0600 or 0400, ours
+//! [[tokens]]                                        # one read-only token per GitHub owner
+//! owner = "example-org"
+//! token_file = "/etc/flynnos/secrets/github-example-org"  # absolute; mode 0600 or 0400, ours
+//! [[tokens]]
+//! owner = "example-user"
+//! token_file = "/etc/flynnos/secrets/github-example-user"
 //! [repos]
 //! "example-org/app" = "core"                        # owner/name = team; 1..=20
+//! "example-user/tool" = "lab"
 //! ```
 //!
-//! Unknown keys are errors. The config names the token file only; the token
-//! itself is read by [`read_token`] and lives in a [`Secret`] that never
+//! A fine-grained GitHub token covers one owner, so each `[[tokens]]` entry
+//! names the owner (user or organisation, compared case-blind) whose
+//! repositories it reads. A top-level `token_file` is the default token: it
+//! reads every repository whose owner has no entry of its own (a config with
+//! only `token_file` is the older one-token form and still works). Every
+//! repository must end up with exactly one token, and every token must be
+//! used by at least one repository.
+//!
+//! Unknown keys are errors. The config names the token files only; each
+//! token is read by [`read_token`] and lives in a [`Secret`] that never
 //! prints.
 
 use crate::RepoCfg;
-pub use crate::{valid_repo, valid_team};
+pub use crate::{owner_of, valid_owner, valid_repo, valid_team};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -22,7 +37,10 @@ pub const INTERVAL_MAX: u64 = 3600;
 pub const MAX_REPOS: usize = 20;
 /// The token file is one line; anything larger is not a token.
 pub const MAX_TOKEN_FILE: u64 = 4096;
-/// GitHub allows 5000 authenticated requests an hour; stay well inside it.
+/// GitHub allows 5000 authenticated requests an hour per user account, and
+/// every token that account made (fine-grained ones for an organisation too)
+/// draws on that one pool. So the cap is for all tokens together; stay well
+/// inside it.
 pub const MAX_REQUESTS_PER_HOUR: u64 = 4000;
 
 /// Requests an hour for `repos` repositories polled every `interval_s`
@@ -31,20 +49,97 @@ pub fn requests_per_hour(repos: usize, interval_s: u64) -> u64 {
     (repos as u64 * 5 * 3600).div_ceil(interval_s.max(1))
 }
 
+/// Which token a repository is read with.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TokenId {
+    /// A `[[tokens]]` entry; the owner in lower case.
+    Owner(String),
+    /// The top-level `token_file`.
+    Default,
+}
+
+impl TokenId {
+    /// For log lines and errors: `owner example-org` or `the default token`.
+    /// Never the token.
+    pub fn label(&self) -> String {
+        match self {
+            TokenId::Owner(o) => format!("owner {o}"),
+            TokenId::Default => "the default token".into(),
+        }
+    }
+}
+
+/// One `[[tokens]]` entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnerToken {
+    /// As written in the config.
+    pub owner: String,
+    pub token_file: PathBuf,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub interval_s: u64,
     pub state_dir: PathBuf,
-    pub token_file: PathBuf,
+    /// The default token (top-level `token_file`), for every repository whose
+    /// owner has no `[[tokens]]` entry.
+    pub token_file: Option<PathBuf>,
+    pub tokens: Vec<OwnerToken>,
     pub repos: Vec<RepoCfg>,
 }
 
-fn abs_path(t: &mut toml::Table, key: &str) -> Result<PathBuf, String> {
+fn abs_path(t: &mut toml::Table, key: &str) -> Result<Option<PathBuf>, String> {
     match t.remove(key) {
-        Some(toml::Value::String(s)) if Path::new(&s).is_absolute() => Ok(PathBuf::from(s)),
+        Some(toml::Value::String(s)) if Path::new(&s).is_absolute() => Ok(Some(PathBuf::from(s))),
         Some(_) => Err(format!("`{key}` must be an absolute path")),
-        None => Err(format!("`{key}` is required")),
+        None => Ok(None),
     }
+}
+
+fn required(p: Option<PathBuf>, key: &str) -> Result<PathBuf, String> {
+    p.ok_or_else(|| format!("`{key}` is required"))
+}
+
+fn parse_tokens(v: Option<toml::Value>) -> Result<Vec<OwnerToken>, String> {
+    let shape = || "`[[tokens]]` must be tables of `owner` and `token_file`".to_string();
+    let list = match v {
+        None => return Ok(Vec::new()),
+        Some(toml::Value::Array(a)) => a,
+        Some(_) => return Err(shape()),
+    };
+    let mut out: Vec<OwnerToken> = Vec::new();
+    for (i, item) in list.into_iter().enumerate() {
+        let n = i + 1;
+        let toml::Value::Table(mut t) = item else {
+            return Err(shape());
+        };
+        let owner = match t.remove("owner") {
+            Some(toml::Value::String(o)) if valid_owner(&o) => o,
+            // the value is never echoed: a token pasted here must not reach a log
+            Some(toml::Value::String(_)) => {
+                return Err(format!(
+                    "tokens: entry {n}: `owner` is not a GitHub owner (letters, digits and inner \
+                     hyphens; up to 39)"
+                ));
+            }
+            Some(_) => return Err(shape()),
+            None => return Err(format!("tokens: entry {n} needs `owner`")),
+        };
+        let token_file = abs_path(&mut t, "token_file")
+            .map_err(|e| format!("tokens: owner {owner}: {e}"))?
+            .ok_or_else(|| format!("tokens: owner {owner}: `token_file` is required"))?;
+        if let Some(k) = t.keys().next() {
+            return Err(format!(
+                "tokens: owner {owner}: unknown key `{}`",
+                crate::clean(k)
+            ));
+        }
+        if out.iter().any(|o| o.owner.eq_ignore_ascii_case(&owner)) {
+            return Err(format!("tokens: owner {owner} is listed twice"));
+        }
+        out.push(OwnerToken { owner, token_file });
+    }
+    Ok(out)
 }
 
 impl Config {
@@ -64,8 +159,9 @@ impl Config {
                 ));
             }
         };
-        let state_dir = abs_path(&mut t, "state_dir")?;
+        let state_dir = required(abs_path(&mut t, "state_dir")?, "state_dir")?;
         let token_file = abs_path(&mut t, "token_file")?;
+        let tokens = parse_tokens(t.remove("tokens"))?;
         let repos = match t.remove("repos") {
             Some(toml::Value::Table(r)) => r,
             Some(_) => return Err("`[repos]` must be a table of \"owner/name\" = \"team\"".into()),
@@ -99,21 +195,115 @@ impl Config {
         if let Some(k) = t.keys().next() {
             return Err(format!("unknown key `{}`", crate::clean(k)));
         }
-        let rate = requests_per_hour(out.len(), interval_s);
-        if rate > MAX_REQUESTS_PER_HOUR {
-            let min_interval = (out.len() as u64 * 5 * 3600).div_ceil(MAX_REQUESTS_PER_HOUR);
-            return Err(format!(
-                "{} repositories every {interval_s}s is {rate} requests an hour (5 lists each), \
-                 over the limit of {MAX_REQUESTS_PER_HOUR}; use `interval_s` of {min_interval} or more, or fewer repositories",
-                out.len()
-            ));
-        }
-        Ok(Config {
+        let cfg = Config {
             interval_s,
             state_dir,
             token_file,
+            tokens,
             repos: out,
-        })
+        };
+        cfg.check_tokens()?;
+        cfg.check_rate()?;
+        Ok(cfg)
+    }
+
+    /// The token `repo` is read with: its owner's `[[tokens]]` entry
+    /// (case-blind), else the default `token_file`, else none.
+    pub fn token_id(&self, repo: &str) -> Option<TokenId> {
+        let owner = owner_of(repo);
+        if self
+            .tokens
+            .iter()
+            .any(|o| o.owner.eq_ignore_ascii_case(owner))
+        {
+            Some(TokenId::Owner(owner.to_ascii_lowercase()))
+        } else {
+            self.token_file.as_ref().map(|_| TokenId::Default)
+        }
+    }
+
+    /// Every token and its file, owners first (in config order), then the
+    /// default.
+    pub fn token_files(&self) -> Vec<(TokenId, &Path)> {
+        let mut v: Vec<(TokenId, &Path)> = self
+            .tokens
+            .iter()
+            .map(|o| {
+                (
+                    TokenId::Owner(o.owner.to_ascii_lowercase()),
+                    o.token_file.as_path(),
+                )
+            })
+            .collect();
+        if let Some(f) = &self.token_file {
+            v.push((TokenId::Default, f.as_path()));
+        }
+        v
+    }
+
+    /// The file of one token.
+    pub fn token_path(&self, id: &TokenId) -> Option<&Path> {
+        self.token_files()
+            .into_iter()
+            .find(|(i, _)| i == id)
+            .map(|(_, p)| p)
+    }
+
+    /// How many repositories each token reads.
+    pub fn repos_per_token(&self) -> BTreeMap<TokenId, usize> {
+        let mut m = BTreeMap::new();
+        for r in &self.repos {
+            if let Some(id) = self.token_id(&r.repo) {
+                *m.entry(id).or_insert(0) += 1;
+            }
+        }
+        m
+    }
+
+    /// Every repository has a token and every token reads a repository.
+    pub fn check_tokens(&self) -> Result<(), String> {
+        for r in &self.repos {
+            if self.token_id(&r.repo).is_none() {
+                return Err(format!(
+                    "repos: {} has no token: add a `[[tokens]]` entry with owner = \"{}\" \
+                     (or a top-level `token_file` for every owner without one)",
+                    r.repo,
+                    owner_of(&r.repo)
+                ));
+            }
+        }
+        let used = self.repos_per_token();
+        for (id, _) in self.token_files() {
+            if !used.contains_key(&id) {
+                return Err(match id {
+                    TokenId::Owner(o) => {
+                        format!("tokens: owner {o} has no repository in `[repos]`")
+                    }
+                    TokenId::Default => "`token_file` reads no repository (every owner in \
+                                         `[repos]` has its own `[[tokens]]` entry); remove it"
+                        .into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The rate cap, for all tokens together (they may share one account's
+    /// pool): every repository x 5 lists x polls an hour must stay within
+    /// [`MAX_REQUESTS_PER_HOUR`].
+    pub fn check_rate(&self) -> Result<(), String> {
+        let n = self.repos.len();
+        let rate = requests_per_hour(n, self.interval_s);
+        if rate > MAX_REQUESTS_PER_HOUR {
+            let min_interval = (n as u64 * 5 * 3600).div_ceil(MAX_REQUESTS_PER_HOUR);
+            return Err(format!(
+                "{n} repositories every {}s is {rate} requests an hour (5 lists each, all \
+                 tokens together), over the limit of {MAX_REQUESTS_PER_HOUR}; use `interval_s` \
+                 of {min_interval} or more, or fewer repositories",
+                self.interval_s
+            ));
+        }
+        Ok(())
     }
 
     pub fn load(path: &Path) -> Result<Config, String> {
@@ -225,6 +415,75 @@ pub fn read_token(path: &Path) -> Result<Secret, String> {
     token_from_text(&text)
 }
 
+/// The tokens in use, each under its [`TokenId`], and which ids the config
+/// declares (so routing follows [`Config::token_id`]: an owner with its own
+/// entry never falls back to the default). `Debug` names the ids, never a
+/// token.
+#[derive(Clone, Default)]
+pub struct Tokens {
+    declared: BTreeSet<TokenId>,
+    held: BTreeMap<TokenId, Secret>,
+}
+
+impl fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.held.keys().map(TokenId::label))
+            .finish()
+    }
+}
+
+impl Tokens {
+    /// No token held yet; `declared` are the config's ids
+    /// ([`Config::token_files`]).
+    pub fn new(declared: impl IntoIterator<Item = TokenId>) -> Tokens {
+        Tokens {
+            declared: declared.into_iter().collect(),
+            held: BTreeMap::new(),
+        }
+    }
+
+    /// Add or replace one token.
+    pub fn set(&mut self, id: TokenId, secret: Secret) {
+        self.held.insert(id, secret);
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &TokenId> {
+        self.held.keys()
+    }
+
+    /// The token for a request path `/repos/{owner}/…`: the owner's own
+    /// (case-blind) when the config declares one, else the default when it
+    /// declares that; then only if that exact token is held. `None` means
+    /// the request is not sent.
+    pub fn for_path(&self, path: &str) -> Option<(&TokenId, &Secret)> {
+        let owner = path.strip_prefix("/repos/")?.split('/').next()?;
+        if owner.is_empty() {
+            return None;
+        }
+        let own = TokenId::Owner(owner.to_ascii_lowercase());
+        let id = if self.declared.contains(&own) {
+            own
+        } else if self.declared.contains(&TokenId::Default) {
+            TokenId::Default
+        } else {
+            return None;
+        };
+        self.held.get_key_value(&id)
+    }
+}
+
+/// Read every token file of `cfg` with [`read_token`]. An error names the
+/// token's owner (or the default token), never the token.
+pub fn read_tokens(cfg: &Config) -> Result<Tokens, String> {
+    let mut t = Tokens::new(cfg.token_files().into_iter().map(|(id, _)| id));
+    for (id, path) in cfg.token_files() {
+        let s = read_token(path).map_err(|e| format!("{}: {e}", id.label()))?;
+        t.set(id, s);
+    }
+    Ok(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +563,306 @@ token_file = "/etc/flynnos/secrets/github-readonly"
         assert!(Config::parse(&at(89)).is_err());
         assert_eq!(requests_per_hour(1, 30), 600);
         assert_eq!(requests_per_hour(2, 60), 600);
+    }
+
+    const TWO: &str = r#"
+interval_s = 60
+state_dir = "/var/lib/flynnos-periscope"
+[[tokens]]
+owner = "example-org"
+token_file = "/etc/flynnos/secrets/github-example-org"
+[[tokens]]
+owner = "Example-User"
+token_file = "/etc/flynnos/secrets/github-example-user"
+[repos]
+"example-org/app" = "core"
+"Example-Org/site" = "core"
+"example-user/tool" = "lab"
+"#;
+
+    #[test]
+    fn one_token_per_owner_parses_and_routes_case_blind() {
+        let c = Config::parse(TWO).unwrap();
+        assert_eq!(c.token_file, None);
+        assert_eq!(c.tokens.len(), 2);
+        let org = TokenId::Owner("example-org".into());
+        let user = TokenId::Owner("example-user".into());
+        assert_eq!(c.token_id("example-org/app"), Some(org.clone()));
+        assert_eq!(c.token_id("Example-Org/site"), Some(org.clone()));
+        assert_eq!(c.token_id("example-user/tool"), Some(user.clone()));
+        assert_eq!(c.token_id("someone-else/x"), None);
+        assert_eq!(
+            c.repos_per_token(),
+            BTreeMap::from([(org.clone(), 2), (user.clone(), 1)])
+        );
+        assert_eq!(
+            c.token_path(&user),
+            Some(Path::new("/etc/flynnos/secrets/github-example-user"))
+        );
+        assert_eq!(c.token_path(&TokenId::Default), None);
+    }
+
+    #[test]
+    fn the_single_token_file_is_the_default_for_owners_without_one() {
+        // the older one-token form: every repository reads with it
+        let c = Config::parse(OK).unwrap();
+        assert_eq!(
+            c.token_file,
+            Some(PathBuf::from("/etc/flynnos/secrets/github-readonly"))
+        );
+        assert!(c.tokens.is_empty());
+        assert_eq!(c.token_id("example-org/app"), Some(TokenId::Default));
+        assert_eq!(c.token_files().len(), 1);
+        // mixed: one owner has its own, the rest fall back to the default
+        let mixed = TWO.replace(
+            "[[tokens]]\nowner = \"Example-User\"\ntoken_file = \"/etc/flynnos/secrets/github-example-user\"\n",
+            "",
+        );
+        let mixed = mixed.replace(
+            "state_dir = \"/var/lib/flynnos-periscope\"\n",
+            "state_dir = \"/var/lib/flynnos-periscope\"\ntoken_file = \"/etc/flynnos/secrets/github-default\"\n",
+        );
+        let c = Config::parse(&mixed).unwrap();
+        assert_eq!(
+            c.token_id("example-org/app"),
+            Some(TokenId::Owner("example-org".into()))
+        );
+        assert_eq!(c.token_id("example-user/tool"), Some(TokenId::Default));
+        assert_eq!(
+            c.token_files()
+                .into_iter()
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>(),
+            vec![TokenId::Owner("example-org".into()), TokenId::Default]
+        );
+    }
+
+    #[test]
+    fn bad_token_tables_are_refused_with_the_reason() {
+        let refuse = |src: &str, want: &str| {
+            let e = Config::parse(src).unwrap_err();
+            assert!(e.contains(want), "{want:?} not in {e:?}");
+        };
+        // the same owner twice, in any case
+        refuse(
+            &TWO.replace("owner = \"Example-User\"", "owner = \"EXAMPLE-ORG\""),
+            "owner EXAMPLE-ORG is listed twice",
+        );
+        // a repository whose owner has no token, and no default: names the repo
+        let no_user = TWO.replace(
+            "[[tokens]]\nowner = \"Example-User\"\ntoken_file = \"/etc/flynnos/secrets/github-example-user\"\n",
+            "",
+        );
+        let e = Config::parse(&no_user).unwrap_err();
+        assert!(e.contains("example-user/tool has no token"), "{e}");
+        assert!(
+            !e.contains("/etc/flynnos"),
+            "names the repo, not a file: {e}"
+        );
+        // an owner that is not a GitHub login
+        for bad in ["-x", "x-", "a b", "a/b", "", &"o".repeat(40)] {
+            refuse(
+                &TWO.replace("owner = \"Example-User\"", &format!("owner = {bad:?}")),
+                "is not a GitHub owner",
+            );
+        }
+        // an owner with no repository (a typo would otherwise go unnoticed)
+        refuse(
+            &TWO.replace("owner = \"Example-User\"", "owner = \"example-usr\""),
+            "example-user/tool has no token",
+        );
+        let extra = TWO.replace(
+            "[repos]",
+            "[[tokens]]\nowner = \"example-other\"\ntoken_file = \"/t\"\n[repos]",
+        );
+        refuse(&extra, "owner example-other has no repository");
+        // a default nobody uses
+        refuse(
+            &TWO.replace(
+                "interval_s = 60\n",
+                "interval_s = 60\ntoken_file = \"/etc/flynnos/secrets/github-default\"\n",
+            ),
+            "`token_file` reads no repository",
+        );
+        // shape: relative path, missing parts, unknown keys, not a table
+        refuse(
+            &TWO.replace(
+                "\"/etc/flynnos/secrets/github-example-org\"",
+                "\"relative\"",
+            ),
+            "owner example-org: `token_file` must be an absolute path",
+        );
+        refuse(
+            &TWO.replace(
+                "token_file = \"/etc/flynnos/secrets/github-example-org\"\n",
+                "",
+            ),
+            "owner example-org: `token_file` is required",
+        );
+        refuse(
+            &TWO.replace("owner = \"example-org\"\n", ""),
+            "needs `owner`",
+        );
+        refuse(
+            &TWO.replace(
+                "owner = \"example-org\"\n",
+                "owner = \"example-org\"\ntoken = \"x\"\n",
+            ),
+            "owner example-org: unknown key `token`",
+        );
+        refuse(
+            &TWO.replace("owner = \"example-org\"", "owner = 7"),
+            "must be tables",
+        );
+        refuse(
+            "state_dir = \"/x\"\ntokens = \"/y\"\n[repos]\n\"o/r\" = \"t\"\n",
+            "must be tables",
+        );
+        refuse(
+            "state_dir = \"/x\"\ntokens = [\"/y\"]\n[repos]\n\"o/r\" = \"t\"\n",
+            "must be tables",
+        );
+        // no token at all
+        refuse(
+            "state_dir = \"/x\"\n[repos]\n\"o/r\" = \"t\"\n",
+            "o/r has no token",
+        );
+    }
+
+    #[test]
+    fn the_rate_cap_counts_all_tokens_together() {
+        // GitHub's limit is per account and every token of it shares the
+        // pool: 10 + 10 repositories on two tokens at 60s is 6000 in all
+        let mut repos = String::new();
+        for i in 0..10 {
+            repos.push_str(&format!("\"example-org/r{i}\" = \"t\"\n"));
+            repos.push_str(&format!("\"example-user/r{i}\" = \"t\"\n"));
+        }
+        let tokens = "[[tokens]]\nowner = \"example-org\"\ntoken_file = \"/a\"\n\
+                      [[tokens]]\nowner = \"example-user\"\ntoken_file = \"/b\"\n";
+        let at = |interval: u64| {
+            format!("interval_s = {interval}\nstate_dir = \"/x\"\n{tokens}[repos]\n{repos}")
+        };
+        let e = Config::parse(&at(60)).unwrap_err();
+        assert!(e.starts_with("20 repositories every 60s"), "{e}");
+        assert!(e.contains("6000 requests an hour"), "{e}");
+        assert!(e.contains("`interval_s` of 90 or more"), "{e}");
+        assert!(Config::parse(&at(89)).is_err());
+        assert!(Config::parse(&at(90)).is_ok());
+    }
+
+    #[test]
+    fn tokens_route_by_owner_case_blind_and_never_print() {
+        let mut t = Tokens::new([
+            TokenId::Owner("example-org".into()),
+            TokenId::Owner("example-user".into()),
+        ]);
+        t.set(
+            TokenId::Owner("example-org".into()),
+            Secret::new("tok-SYNTHETIC-ORG"),
+        );
+        t.set(
+            TokenId::Owner("example-user".into()),
+            Secret::new("tok-SYNTHETIC-USER"),
+        );
+        let pick = |t: &Tokens, p: &str| {
+            t.for_path(p)
+                .map(|(i, s)| (i.clone(), s.expose().to_string()))
+        };
+        assert_eq!(
+            pick(&t, "/repos/Example-Org/app/pulls?state=open"),
+            Some((
+                TokenId::Owner("example-org".into()),
+                "tok-SYNTHETIC-ORG".into()
+            ))
+        );
+        assert_eq!(
+            pick(&t, "/repos/example-user/tool/releases"),
+            Some((
+                TokenId::Owner("example-user".into()),
+                "tok-SYNTHETIC-USER".into()
+            ))
+        );
+        // an owner with no token and no default: nothing is sent
+        assert_eq!(pick(&t, "/repos/example-other/x/releases"), None);
+        assert_eq!(pick(&t, "/repos//x"), None);
+        assert_eq!(pick(&t, "/user"), None);
+        // a default held but not declared by the config is never used
+        t.set(TokenId::Default, Secret::new("tok-SYNTHETIC-DEFAULT"));
+        assert_eq!(pick(&t, "/repos/example-other/x/releases"), None);
+        let d = format!("{t:?}");
+        assert!(
+            d.contains("owner example-org") && !d.contains("SYNTHETIC"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn an_owner_with_its_own_entry_never_falls_back_to_the_default() {
+        let org = TokenId::Owner("example-org".into());
+        let mut t = Tokens::new([org.clone(), TokenId::Default]);
+        t.set(TokenId::Default, Secret::new("tok-SYNTHETIC-DEFAULT"));
+        // the org's own token is not held: its requests are refused, not
+        // sent with the default
+        assert!(t.for_path("/repos/example-org/app/pulls").is_none());
+        assert!(t.for_path("/repos/Example-Org/app/pulls").is_none());
+        // owners without an entry use the default
+        assert_eq!(
+            t.for_path("/repos/example-user/tool/pulls")
+                .map(|(i, _)| i.clone()),
+            Some(TokenId::Default)
+        );
+        t.set(org.clone(), Secret::new("tok-SYNTHETIC-ORG"));
+        assert_eq!(
+            t.for_path("/repos/example-org/app/pulls")
+                .map(|(_, s)| s.expose()),
+            Some("tok-SYNTHETIC-ORG")
+        );
+    }
+
+    #[test]
+    fn a_bad_owner_is_reported_by_entry_never_echoed() {
+        let src = TWO.replace("owner = \"Example-User\"", "owner = \"ghp_SYNTHETIC/x\"");
+        let e = Config::parse(&src).unwrap_err();
+        assert!(e.contains("entry 2"), "{e}");
+        assert!(!e.contains("SYNTHETIC") && !e.contains("ghp_"), "{e}");
+        let e = Config::parse(&TWO.replace("owner = \"example-org\"\n", "")).unwrap_err();
+        assert!(e.contains("entry 1 needs `owner`"), "{e}");
+    }
+
+    #[test]
+    fn every_token_file_is_read_and_an_error_names_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("periscope-toks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&a, "tok-SYNTHETIC-A\n").unwrap();
+        std::fs::write(&b, "tok-SYNTHETIC-B\n").unwrap();
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let src = format!(
+            "state_dir = \"/x\"\n\
+             [[tokens]]\nowner = \"example-org\"\ntoken_file = {:?}\n\
+             [[tokens]]\nowner = \"example-user\"\ntoken_file = {:?}\n\
+             [repos]\n\"example-org/app\" = \"t\"\n\"example-user/tool\" = \"t\"\n",
+            a.to_str().unwrap(),
+            b.to_str().unwrap()
+        );
+        let c = Config::parse(&src).unwrap();
+        // the second file is too open: the error names its owner, no token
+        let e = read_tokens(&c).unwrap_err();
+        assert!(e.starts_with("owner example-user: "), "{e}");
+        assert!(e.contains("0600") && !e.contains("SYNTHETIC"), "{e}");
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let t = read_tokens(&c).unwrap();
+        assert_eq!(t.ids().count(), 2);
+        assert_eq!(
+            t.for_path("/repos/example-user/tool/releases")
+                .map(|(_, s)| s.expose()),
+            Some("tok-SYNTHETIC-B")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

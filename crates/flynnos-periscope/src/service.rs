@@ -7,12 +7,19 @@
 //! the process. Every file write is a temp file and a rename (or one
 //! appended line), and the sleep is cut into one-second slices, so a stop
 //! between polls loses nothing.
+//!
+//! Each token (one per GitHub owner, or the default) has its own schedule:
+//! trouble on one token's repositories (a 401, 403, 429, 5xx or a network
+//! error) backs off that token's repositories only, and a 401 reads that
+//! token's file again; the other tokens' repositories keep their interval.
 
-use crate::config::{Config, MAX_REQUESTS_PER_HOUR, open_nofollow, read_limited, read_token};
-use crate::https::Https;
+use crate::config::{
+    Config, Secret, TokenId, open_nofollow, read_limited, read_token, read_tokens,
+};
+use crate::https::{Authed, Transport, https};
 use crate::{Event, Http, Periscope, Resp};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -42,6 +49,10 @@ pub struct Trouble {
     pub any: bool,
     /// The longest `Retry-After` (seconds) the replies asked for.
     pub retry_after_s: Option<u64>,
+    /// A rate-limit reply (a 429, or a 403 that asks for a wait): GitHub's
+    /// limit is per account and the tokens may share it, so every token
+    /// backs off, not just this one.
+    pub rate_limited: bool,
 }
 
 /// Whether a status asks the whole loop to back off.
@@ -49,30 +60,48 @@ pub fn backs_off(status: u16) -> bool {
     matches!(status, 401 | 403 | 429 | 500..=599)
 }
 
-/// Wraps a transport and notes the trouble its replies show.
+impl Trouble {
+    /// Add what one reply (or transport error) shows.
+    pub fn note(&mut self, r: &Result<Resp, String>) {
+        match r {
+            Err(_) => self.any = true,
+            Ok(resp) => {
+                if resp.status == 401 {
+                    self.unauthorized = true;
+                }
+                if resp.status == 429 || (resp.status == 403 && resp.retry_after_s.is_some()) {
+                    self.rate_limited = true;
+                }
+                if backs_off(resp.status) {
+                    self.any = true;
+                    if matches!(resp.status, 403 | 429)
+                        && let Some(s) = resp.retry_after_s
+                    {
+                        self.retry_after_s = self.retry_after_s.max(Some(s));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The token a request path `/repos/{owner}/…` is sent with, by `cfg`.
+pub fn token_of_path(cfg: &Config, path: &str) -> Option<TokenId> {
+    cfg.token_id(path.strip_prefix("/repos/")?)
+}
+
+/// Wraps a transport and notes, per token, the trouble its replies show.
 pub struct Watch<'a> {
     pub inner: &'a mut dyn Http,
-    pub trouble: Trouble,
+    pub cfg: &'a Config,
+    pub trouble: BTreeMap<TokenId, Trouble>,
 }
 
 impl Http for Watch<'_> {
     fn get(&mut self, path: &str, etag: Option<&str>) -> Result<Resp, String> {
         let r = self.inner.get(path, etag);
-        match &r {
-            Err(_) => self.trouble.any = true,
-            Ok(resp) => {
-                if resp.status == 401 {
-                    self.trouble.unauthorized = true;
-                }
-                if backs_off(resp.status) {
-                    self.trouble.any = true;
-                    if matches!(resp.status, 403 | 429)
-                        && let Some(s) = resp.retry_after_s
-                    {
-                        self.trouble.retry_after_s = self.trouble.retry_after_s.max(Some(s));
-                    }
-                }
-            }
+        if let Some(id) = token_of_path(self.cfg, path) {
+            self.trouble.entry(id).or_default().note(&r);
         }
         r
     }
@@ -180,23 +209,45 @@ pub fn append_events(cfg: &Config, events: &[Event]) -> std::io::Result<()> {
     fs::set_permissions(cfg.events_file(), fs::Permissions::from_mode(FILE_MODE))
 }
 
-/// One poll, its files and its log lines. Returns the trouble seen.
-pub fn poll_once(cfg: &Config, p: &mut Periscope, http: &mut dyn Http, now_ms: i64) -> Trouble {
+/// One poll of the repositories whose token is in `due`, its files and its
+/// log lines. Returns the trouble seen, for every token in `due`.
+pub fn poll_once(
+    cfg: &Config,
+    p: &mut Periscope,
+    http: &mut dyn Http,
+    now_ms: i64,
+    due: &BTreeSet<TokenId>,
+) -> BTreeMap<TokenId, Trouble> {
     let mut w = Watch {
         inner: http,
-        trouble: Trouble::default(),
+        cfg,
+        trouble: due
+            .iter()
+            .map(|id| (id.clone(), Trouble::default()))
+            .collect(),
     };
+    let polled = cfg
+        .repos
+        .iter()
+        .filter(|c| cfg.token_id(&c.repo).is_some_and(|id| due.contains(&id)))
+        .count();
     let before: BTreeMap<String, Option<String>> = p
         .state
         .iter()
         .map(|(r, s)| (r.clone(), s.error.clone()))
         .collect();
-    let events = p.poll(&mut w, now_ms);
-    let trouble = w.trouble;
-    let errors = p.state.values().filter(|s| s.error.is_some()).count();
+    let events = p.poll_where(&mut w, now_ms, &|c| {
+        cfg.token_id(&c.repo).is_some_and(|id| due.contains(&id))
+    });
+    let mut trouble = w.trouble;
+    trouble.retain(|id, _| due.contains(id));
+    let errors = p
+        .state
+        .iter()
+        .filter(|(r, s)| s.error.is_some() && cfg.token_id(r).is_some_and(|id| due.contains(&id)))
+        .count();
     println!(
-        "periscope: poll repos={} new_events={} errors={errors}",
-        cfg.repos.len(),
+        "periscope: poll repos={polled} new_events={} errors={errors}",
         events.len()
     );
     // a repository's error is logged when it changes, not on every poll
@@ -236,39 +287,139 @@ fn sleep_s(s: u64) {
     }
 }
 
+/// When one token's repositories are polled next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub id: TokenId,
+    /// The last wait, for the doubling backoff.
+    pub delay_s: u64,
+    /// Seconds on the loop's clock.
+    pub due_s: u64,
+}
+
+/// One slot per token of `cfg`, all due at once.
+pub fn slots(cfg: &Config) -> Vec<Slot> {
+    cfg.token_files()
+        .into_iter()
+        .map(|(id, _)| Slot {
+            id,
+            delay_s: cfg.interval_s,
+            due_s: 0,
+        })
+        .collect()
+}
+
+/// One turn of the loop at `now_s` (seconds on a monotonic clock): poll
+/// the repositories of every token that is due, re-read through `reload`
+/// the token of each one that got a 401 (only that one), and set each
+/// polled token's next poll from its own trouble. A rate-limit reply on
+/// any token backs off every token (polled now or not), since they may
+/// share one account's limit. Returns the earliest `due_s`.
+pub fn turn<T: Transport>(
+    cfg: &Config,
+    p: &mut Periscope,
+    http: &mut Authed<T>,
+    slots: &mut [Slot],
+    now_s: u64,
+    now_ms: i64,
+    reload: &mut dyn FnMut(&TokenId) -> Result<Secret, String>,
+) -> u64 {
+    let due: BTreeSet<TokenId> = slots
+        .iter()
+        .filter(|s| s.due_s <= now_s)
+        .map(|s| s.id.clone())
+        .collect();
+    if !due.is_empty() {
+        let troubles = poll_once(cfg, p, http, now_ms, &due);
+        let limited: Option<Trouble> = troubles
+            .values()
+            .filter(|t| t.rate_limited)
+            .copied()
+            .reduce(|a, b| Trouble {
+                retry_after_s: a.retry_after_s.max(b.retry_after_s),
+                ..a
+            })
+            .map(|t| Trouble {
+                unauthorized: false,
+                any: true,
+                retry_after_s: t.retry_after_s,
+                rate_limited: true,
+            });
+        if limited.is_some() {
+            println!("periscope: rate limited: every token backs off");
+        }
+        for s in slots.iter_mut().filter(|s| !due.contains(&s.id)) {
+            if let Some(g) = &limited {
+                s.delay_s = delay_after(cfg.interval_s, s.delay_s, g);
+                s.due_s = s.due_s.max(now_s + s.delay_s);
+            }
+        }
+        for s in slots.iter_mut().filter(|s| due.contains(&s.id)) {
+            let mut t = troubles.get(&s.id).copied().unwrap_or_default();
+            if let Some(g) = &limited {
+                t.any = true;
+                t.retry_after_s = t.retry_after_s.max(g.retry_after_s);
+            }
+            let who = s.id.label();
+            if t.unauthorized {
+                match reload(&s.id) {
+                    Ok(tok) => {
+                        http.set_token(s.id.clone(), tok);
+                        println!("periscope: HTTP 401 for {who}: token file read again");
+                    }
+                    Err(e) => eprintln!("periscope: HTTP 401 for {who} and {e}"),
+                }
+            }
+            s.delay_s = delay_after(cfg.interval_s, s.delay_s, &t);
+            s.due_s = now_s + s.delay_s;
+            if t.any {
+                println!(
+                    "periscope: trouble for {who}, its repositories next in {}s",
+                    s.delay_s
+                );
+            }
+        }
+    }
+    slots
+        .iter()
+        .map(|s| s.due_s)
+        .min()
+        .unwrap_or(now_s + cfg.interval_s)
+}
+
 /// `flynnos-periscope run`: never returns unless the start fails.
 pub fn run(cfg: &Config) -> Result<(), String> {
-    let rate = crate::config::requests_per_hour(cfg.repos.len(), cfg.interval_s);
-    if rate > MAX_REQUESTS_PER_HOUR {
-        return Err(format!("{rate} requests an hour is over the limit"));
-    }
+    cfg.check_tokens()?;
+    cfg.check_rate()?;
     make_state_dir(&cfg.state_dir)
         .map_err(|e| format!("cannot make the state directory ({:?})", e.kind()))?;
-    let mut https = Https::new(read_token(&cfg.token_file)?);
+    let mut http = https(read_tokens(cfg)?);
     let mut p = load_state(cfg);
+    let mut slots = slots(cfg);
     println!(
-        "periscope: start repos={} interval_s={} saved_events={}",
+        "periscope: start repos={} tokens={} interval_s={} saved_events={}",
         cfg.repos.len(),
+        slots.len(),
         cfg.interval_s,
         p.events().count()
     );
-    let mut delay = cfg.interval_s;
+    let mut reload = |id: &TokenId| match cfg.token_path(id) {
+        Some(path) => read_token(path),
+        None => Err("no token file for it".to_string()),
+    };
+    let start = Instant::now();
     loop {
-        let t = poll_once(cfg, &mut p, &mut https, now_ms());
-        if t.unauthorized {
-            match read_token(&cfg.token_file) {
-                Ok(tok) => {
-                    https.set_token(tok);
-                    println!("periscope: HTTP 401: token file read again");
-                }
-                Err(e) => eprintln!("periscope: HTTP 401 and {e}"),
-            }
-        }
-        delay = delay_after(cfg.interval_s, delay, &t);
-        if t.any {
-            println!("periscope: trouble, next poll in {delay}s");
-        }
-        sleep_s(delay);
+        let now_s = start.elapsed().as_secs();
+        let next = turn(
+            cfg,
+            &mut p,
+            &mut http,
+            &mut slots,
+            now_s,
+            now_ms(),
+            &mut reload,
+        );
+        sleep_s(next.saturating_sub(start.elapsed().as_secs()));
     }
 }
 
@@ -315,9 +466,18 @@ mod tests {
         Config {
             interval_s: 60,
             state_dir: dir.clone(),
-            token_file: dir.join("token"),
+            token_file: Some(dir.join("token")),
+            tokens: vec![],
             repos: vec![RepoCfg::new("example/app", "core")],
         }
+    }
+
+    /// One poll of every repository of a one-token (default) config.
+    fn once(cfg: &Config, p: &mut Periscope, http: &mut dyn Http, now_ms: i64) -> Trouble {
+        let due = BTreeSet::from([TokenId::Default]);
+        let mut t = poll_once(cfg, p, http, now_ms, &due);
+        assert_eq!(t.len(), 1);
+        t.remove(&TokenId::Default).unwrap()
     }
 
     #[test]
@@ -339,7 +499,7 @@ mod tests {
             (422, false, false),
         ] {
             let mut p = Periscope::new(cfg.repos.clone());
-            let t = poll_once(&cfg, &mut p, &mut Canned(status), 1_000);
+            let t = once(&cfg, &mut p, &mut Canned(status), 1_000);
             assert_eq!(t.unauthorized, unauth, "{status}");
             assert_eq!(t.any, any, "{status}");
         }
@@ -359,7 +519,7 @@ mod tests {
         };
         // a poll that reads empty lists: clean, saved, mode 0640
         let mut ok = Canned(200);
-        let t = poll_once(&cfg, &mut p, &mut RunsOk(&mut ok), 1_000);
+        let t = once(&cfg, &mut p, &mut RunsOk(&mut ok), 1_000);
         assert!(!t.any);
         let m = fs::metadata(cfg.state_file()).unwrap();
         assert_eq!(m.permissions().mode() & 0o777, 0o640);
@@ -397,7 +557,7 @@ mod tests {
         let cfg = tmp_cfg("per-repo");
         let mut p = Periscope::new(cfg.repos.clone());
         // 404: the repo records an error, the loop is not troubled
-        let t = poll_once(&cfg, &mut p, &mut Canned(404), 1_000);
+        let t = once(&cfg, &mut p, &mut Canned(404), 1_000);
         assert!(!t.any && !t.unauthorized);
         assert!(p.state["example/app"].error.is_some());
         assert_eq!(delay_after(60, 60, &t), 60, "the normal interval goes on");
@@ -413,10 +573,10 @@ mod tests {
                 })
             }
         }
-        let t = poll_once(&cfg, &mut p, &mut Junk, 2_000);
+        let t = once(&cfg, &mut p, &mut Junk, 2_000);
         assert!(!t.any);
         // a 503 does slow the loop
-        let t = poll_once(&cfg, &mut p, &mut Canned(503), 3_000);
+        let t = once(&cfg, &mut p, &mut Canned(503), 3_000);
         assert!(t.any);
         assert_eq!(delay_after(60, 60, &t), 120);
         let _ = fs::remove_dir_all(&cfg.state_dir);
@@ -426,7 +586,7 @@ mod tests {
     fn retry_after_is_a_minimum_backoff_on_403_and_429_only() {
         let cfg = tmp_cfg("retry");
         let mut p = Periscope::new(cfg.repos.clone());
-        let t = poll_once(&cfg, &mut p, &mut Canned(429), 1_000);
+        let t = once(&cfg, &mut p, &mut Canned(429), 1_000);
         assert_eq!(t.retry_after_s, Some(120));
         assert_eq!(delay_after(60, 60, &t), 120);
         let long = Trouble {
@@ -444,6 +604,7 @@ mod tests {
             any: false,
             retry_after_s: Some(500),
             unauthorized: false,
+            rate_limited: false,
         };
         assert_eq!(delay_after(60, 900, &clean), 60);
         // a Retry-After on a 503 is not read
@@ -458,7 +619,7 @@ mod tests {
                 })
             }
         }
-        let t = poll_once(&cfg, &mut p, &mut Five, 2_000);
+        let t = once(&cfg, &mut p, &mut Five, 2_000);
         assert!(t.any);
         assert_eq!(t.retry_after_s, None);
         let _ = fs::remove_dir_all(&cfg.state_dir);
@@ -503,5 +664,318 @@ mod tests {
             }
             Ok(r)
         }
+    }
+
+    const ORG: &str = "example-org";
+    const USER: &str = "example-user";
+
+    fn org() -> TokenId {
+        TokenId::Owner(ORG.into())
+    }
+    fn user() -> TokenId {
+        TokenId::Owner(USER.into())
+    }
+
+    /// Two owners, each with its own token file (never read here: the
+    /// tokens are handed in, synthetic).
+    fn two_cfg(name: &str) -> Config {
+        let mut cfg = tmp_cfg(name);
+        cfg.token_file = None;
+        cfg.tokens = vec![
+            crate::config::OwnerToken {
+                owner: ORG.into(),
+                token_file: cfg.state_dir.join("org"),
+            },
+            crate::config::OwnerToken {
+                owner: "Example-User".into(),
+                token_file: cfg.state_dir.join("user"),
+            },
+        ];
+        cfg.repos = vec![
+            RepoCfg::new("example-org/app", "core"),
+            RepoCfg::new("example-user/tool", "lab"),
+        ];
+        cfg.check_tokens().unwrap();
+        cfg
+    }
+
+    fn two_tokens() -> crate::config::Tokens {
+        let mut t = crate::config::Tokens::new([org(), user()]);
+        t.set(org(), Secret::new("tok-SYNTHETIC-ORG"));
+        t.set(user(), Secret::new("tok-SYNTHETIC-USER"));
+        t
+    }
+
+    /// A transport that answers by token and records, per request, the
+    /// owner in the path and the (synthetic) token it carried.
+    struct ByToken {
+        /// token text -> status (0: a network error); 200 otherwise
+        status: BTreeMap<&'static str, u16>,
+        sent: Vec<(String, String)>,
+    }
+    impl ByToken {
+        fn new(status: &[(&'static str, u16)]) -> ByToken {
+            ByToken {
+                status: status.iter().copied().collect(),
+                sent: Vec::new(),
+            }
+        }
+        fn owners(&self) -> BTreeSet<String> {
+            self.sent.iter().map(|(o, _)| o.clone()).collect()
+        }
+    }
+    impl Transport for ByToken {
+        fn send(&mut self, path: &str, _: Option<&str>, token: &Secret) -> Result<Resp, String> {
+            let owner = path["/repos/".len()..].split('/').next().unwrap();
+            self.sent
+                .push((owner.to_string(), token.expose().to_string()));
+            let s = self.status.get(token.expose()).copied().unwrap_or(200);
+            if s == 0 {
+                return Err("connection failed".into());
+            }
+            let body = match s {
+                200 if path.contains("/actions/runs") => "{\"workflow_runs\": []}".into(),
+                200 => "[]".into(),
+                _ => String::new(),
+            };
+            Ok(Resp {
+                status: s,
+                etag: None,
+                body,
+                retry_after_s: None,
+            })
+        }
+    }
+
+    fn no_reload(_: &TokenId) -> Result<Secret, String> {
+        panic!("no 401 here")
+    }
+
+    #[test]
+    fn each_repo_is_read_with_its_owners_token() {
+        let cfg = two_cfg("route");
+        let mut p = Periscope::new(cfg.repos.clone());
+        let mut http = Authed::new(two_tokens(), ByToken::new(&[]));
+        let mut slots = slots(&cfg);
+        assert_eq!(slots.len(), 2);
+        let next = turn(
+            &cfg,
+            &mut p,
+            &mut http,
+            &mut slots,
+            0,
+            1_000,
+            &mut no_reload,
+        );
+        assert_eq!(next, 60);
+        let sent = &http.inner().sent;
+        assert_eq!(sent.len(), 10, "five lists for each of the two repos");
+        for (owner, tok) in sent {
+            let want = if owner == ORG {
+                "tok-SYNTHETIC-ORG"
+            } else {
+                "tok-SYNTHETIC-USER"
+            };
+            assert_eq!(tok, want, "{owner}");
+        }
+        assert!(p.state.values().all(|s| s.error.is_none()));
+        let _ = fs::remove_dir_all(&cfg.state_dir);
+    }
+
+    #[test]
+    fn one_tokens_trouble_backs_off_only_its_own_repos() {
+        // (a 429 is a rate limit, which backs off every token: see below)
+        for bad in [503, 500, 403, 0] {
+            let cfg = two_cfg(&format!("iso-{bad}"));
+            let mut p = Periscope::new(cfg.repos.clone());
+            let mut http = Authed::new(two_tokens(), ByToken::new(&[("tok-SYNTHETIC-USER", bad)]));
+            let mut slots = slots(&cfg);
+            // t=0: both polled; the user's token is in trouble
+            let next = turn(
+                &cfg,
+                &mut p,
+                &mut http,
+                &mut slots,
+                0,
+                1_000,
+                &mut no_reload,
+            );
+            assert_eq!(next, 60, "{bad}");
+            let by_id = |s: &[Slot], id: &TokenId| s.iter().find(|x| &x.id == id).unwrap().clone();
+            assert_eq!(by_id(&slots, &org()).due_s, 60, "{bad}");
+            assert_eq!(by_id(&slots, &user()).due_s, 120, "{bad}");
+            assert!(p.state["example-user/tool"].error.is_some());
+            let user_polled = p.state["example-user/tool"].polled_ms;
+            // t=60: only the org's repos are read
+            http.inner_mut().sent.clear();
+            let next = turn(
+                &cfg,
+                &mut p,
+                &mut http,
+                &mut slots,
+                60,
+                61_000,
+                &mut no_reload,
+            );
+            assert_eq!(next, 120, "{bad}");
+            assert_eq!(http.inner().owners(), BTreeSet::from([ORG.to_string()]));
+            assert_eq!(p.state["example-org/app"].polled_ms, Some(61_000));
+            assert_eq!(p.state["example-user/tool"].polled_ms, user_polled);
+            // t=120: both due again; the user's trouble goes on and doubles
+            http.inner_mut().sent.clear();
+            turn(
+                &cfg,
+                &mut p,
+                &mut http,
+                &mut slots,
+                120,
+                121_000,
+                &mut no_reload,
+            );
+            assert_eq!(
+                http.inner().owners(),
+                BTreeSet::from([ORG.to_string(), USER.to_string()])
+            );
+            assert_eq!(by_id(&slots, &org()).due_s, 180, "{bad}");
+            assert_eq!(by_id(&slots, &user()).due_s, 120 + 240, "{bad}");
+            let _ = fs::remove_dir_all(&cfg.state_dir);
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_on_one_token_backs_off_every_token() {
+        let cfg = two_cfg("limit");
+        let mut p = Periscope::new(cfg.repos.clone());
+        let mut http = Authed::new(two_tokens(), ByToken::new(&[("tok-SYNTHETIC-USER", 503)]));
+        let mut slots = super::slots(&cfg);
+        let due = |s: &[Slot], id: &TokenId| s.iter().find(|x| &x.id == id).unwrap().due_s;
+        // t=0: the user's token has a 5xx: only it backs off
+        turn(
+            &cfg,
+            &mut p,
+            &mut http,
+            &mut slots,
+            0,
+            1_000,
+            &mut no_reload,
+        );
+        assert_eq!((due(&slots, &org()), due(&slots, &user())), (60, 120));
+        // t=60: the org's token hits the rate limit; the user's, not polled
+        // now, is pushed back too (its doubled wait from now)
+        http.inner_mut().status.insert("tok-SYNTHETIC-ORG", 429);
+        http.inner_mut().status.remove("tok-SYNTHETIC-USER");
+        http.inner_mut().sent.clear();
+        turn(
+            &cfg,
+            &mut p,
+            &mut http,
+            &mut slots,
+            60,
+            61_000,
+            &mut no_reload,
+        );
+        assert_eq!(http.inner().owners(), BTreeSet::from([ORG.to_string()]));
+        assert_eq!(due(&slots, &org()), 180);
+        assert_eq!(due(&slots, &user()), 60 + 240);
+        let _ = fs::remove_dir_all(&cfg.state_dir);
+        // a 403 without a wait is a permission problem: per token only
+        let cfg = two_cfg("limit-403");
+        let mut p = Periscope::new(cfg.repos.clone());
+        let mut http = Authed::new(two_tokens(), ByToken::new(&[("tok-SYNTHETIC-ORG", 403)]));
+        let mut slots = super::slots(&cfg);
+        turn(
+            &cfg,
+            &mut p,
+            &mut http,
+            &mut slots,
+            0,
+            1_000,
+            &mut no_reload,
+        );
+        assert_eq!((due(&slots, &org()), due(&slots, &user())), (120, 60));
+        let _ = fs::remove_dir_all(&cfg.state_dir);
+    }
+
+    #[test]
+    fn a_rate_limited_403_is_told_from_a_forbidden_one() {
+        let ok = |status, retry| -> Result<Resp, String> {
+            Ok(Resp {
+                status,
+                etag: None,
+                body: String::new(),
+                retry_after_s: retry,
+            })
+        };
+        let mut t = Trouble::default();
+        t.note(&ok(403, None));
+        assert!(t.any && !t.rate_limited);
+        t.note(&ok(403, Some(30)));
+        assert!(t.rate_limited);
+        let mut t = Trouble::default();
+        t.note(&ok(429, None));
+        assert!(t.rate_limited);
+        let mut t = Trouble::default();
+        t.note(&ok(503, Some(30)));
+        t.note(&Err("connection failed".into()));
+        assert!(t.any && !t.rate_limited);
+    }
+
+    #[test]
+    fn a_401_reads_only_that_tokens_file_again() {
+        let cfg = two_cfg("reauth");
+        let mut p = Periscope::new(cfg.repos.clone());
+        let mut http = Authed::new(two_tokens(), ByToken::new(&[("tok-SYNTHETIC-USER", 401)]));
+        let mut slots = slots(&cfg);
+        let reloaded: std::cell::RefCell<Vec<TokenId>> = Default::default();
+        let mut reload = |id: &TokenId| {
+            reloaded.borrow_mut().push(id.clone());
+            // the path is the one the config names for that owner
+            assert_eq!(
+                cfg.token_path(id),
+                Some(cfg.state_dir.join("user").as_path())
+            );
+            Ok(Secret::new("tok-SYNTHETIC-USER-NEW"))
+        };
+        turn(&cfg, &mut p, &mut http, &mut slots, 0, 1_000, &mut reload);
+        assert_eq!(*reloaded.borrow(), vec![user()]);
+        // the next poll of the user's repo carries the new token, the org's
+        // the old one
+        http.inner_mut().sent.clear();
+        turn(
+            &cfg,
+            &mut p,
+            &mut http,
+            &mut slots,
+            120,
+            121_000,
+            &mut reload,
+        );
+        let toks: BTreeSet<(String, String)> = http.inner().sent.iter().cloned().collect();
+        assert_eq!(
+            toks,
+            BTreeSet::from([
+                (ORG.to_string(), "tok-SYNTHETIC-ORG".to_string()),
+                (USER.to_string(), "tok-SYNTHETIC-USER-NEW".to_string()),
+            ])
+        );
+        assert_eq!(
+            *reloaded.borrow(),
+            vec![user()],
+            "the new token is not refused"
+        );
+        let _ = fs::remove_dir_all(&cfg.state_dir);
+    }
+
+    #[test]
+    fn trouble_is_counted_against_the_token_of_the_path() {
+        let cfg = two_cfg("watch");
+        assert_eq!(
+            token_of_path(&cfg, "/repos/Example-User/tool/pulls"),
+            Some(user())
+        );
+        assert_eq!(token_of_path(&cfg, "/repos/example-org/app"), Some(org()));
+        assert_eq!(token_of_path(&cfg, "/repos/example-other/x"), None);
+        assert_eq!(token_of_path(&cfg, "/user"), None);
+        let _ = fs::remove_dir_all(&cfg.state_dir);
     }
 }

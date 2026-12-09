@@ -85,13 +85,7 @@ pub fn valid_repo(s: &str) -> bool {
     let Some((owner, name)) = s.split_once('/') else {
         return false;
     };
-    let owner_ok = !owner.is_empty()
-        && owner.len() <= 39
-        && !owner.starts_with('-')
-        && !owner.ends_with('-')
-        && owner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let owner_ok = valid_owner(owner);
     let name_ok = !name.is_empty()
         && name.len() <= 100
         && name != "."
@@ -99,6 +93,23 @@ pub fn valid_repo(s: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     owner_ok && name_ok
+}
+
+/// A GitHub owner (user or organisation login): letters, digits and inner
+/// hyphens, up to 39.
+pub fn valid_owner(owner: &str) -> bool {
+    !owner.is_empty()
+        && owner.len() <= 39
+        && !owner.starts_with('-')
+        && !owner.ends_with('-')
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// The owner part of `owner/name`.
+pub fn owner_of(repo: &str) -> &str {
+    repo.split_once('/').map_or(repo, |(o, _)| o)
 }
 
 /// A team name: letters, digits, `.`, `_`, `-`, up to 32.
@@ -649,8 +660,20 @@ impl Periscope {
     /// the kept list), oldest first. A repository that fails keeps its old
     /// projection and records the error.
     pub fn poll(&mut self, http: &mut dyn Http, now_ms: i64) -> Vec<Event> {
+        self.poll_where(http, now_ms, &|_| true)
+    }
+
+    /// [`Periscope::poll`] for the repositories `due` picks only; the others
+    /// keep their projection untouched (the service skips the repositories
+    /// of a token that is backing off).
+    pub fn poll_where(
+        &mut self,
+        http: &mut dyn Http,
+        now_ms: i64,
+        due: &dyn Fn(&RepoCfg) -> bool,
+    ) -> Vec<Event> {
         let mut out = Vec::new();
-        for cfg in self.repos.clone() {
+        for cfg in self.repos.clone().into_iter().filter(|c| due(c)) {
             let got = self.read_repo(http, &cfg);
             let st = self.state.entry(cfg.repo.clone()).or_default();
             match got {
@@ -1030,12 +1053,12 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "run",
         "run --config FILE",
-        "poll the configured GitHub repositories every interval_s seconds with the read-only token, keep state.json and append new events to events.jsonl in state_dir",
+        "poll the configured GitHub repositories every interval_s seconds, each with its owner's read-only token, keep state.json and append new events to events.jsonl in state_dir",
     ),
     (
         "check-config",
         "check-config --config FILE",
-        "check the config file and the token file's owner and mode, print a one-line summary, never the token",
+        "check the config file and every token file's owner and mode, print a one-line summary, never a token",
     ),
 ];
 

@@ -4,8 +4,9 @@
 # check-config --config ...` before installing). GEM: flynnos-periscope run.
 #
 # It runs as its own user `flynnos-periscope`, which alone owns the read-only
-# token file (mode 0600) named by `token_file`; the token is never logged. The
-# hub's data dir is hidden from it, and the hub cannot read the token. The hub's
+# token files (mode 0600, one per GitHub owner under `[[tokens]]`, or the
+# default `token_file`); no token is ever logged. The hub's data dir is hidden
+# from it, and the hub cannot read the tokens. The hub's
 # user `flynnos` is in the `flynnos-periscope` group, so it can read the state
 # (0640, dir 0750). The config's `state_dir` must be /var/lib/flynnos-periscope
 # (the only writable place) and flynnosd's periscope_state

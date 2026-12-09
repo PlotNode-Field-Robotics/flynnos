@@ -1,11 +1,13 @@
 //! The HTTPS transport: `ureq` with rustls (ring provider, webpki-roots)
-//! against `https://api.github.com` only, read-only GETs. The token is placed
-//! in the `Authorization` header here and nowhere else; error text carries
+//! against `https://api.github.com` only, read-only GETs. [`Authed`] picks
+//! each request's token by the owner in its path (see
+//! [`Tokens::for_path`]); [`Net`] places it in the `Authorization` header
+//! and nowhere else; error text carries
 //! the kind of failure only, never the URL, a header, the token or a body.
 //! Redirects are never followed (a 3xx comes back as a status the core
 //! reports), so the token never leaves the API host.
 
-use crate::config::Secret;
+use crate::config::{Secret, TokenId, Tokens};
 use crate::{Http, Resp};
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,6 +61,31 @@ pub fn retry_after_seconds(v: &str) -> Option<u64> {
         .flatten()
 }
 
+/// The wait a 403 or 429 asks for, as `Retry-After` seconds. GitHub's
+/// primary limit answers with `X-RateLimit-Remaining: 0` and the reset time
+/// (`X-RateLimit-Reset`, epoch seconds) instead of `Retry-After`: that
+/// becomes the seconds until the reset (at least 1; 60 when the reset is
+/// missing), so the loop treats it as a rate limit too.
+pub fn rate_limit_wait(
+    status: u16,
+    retry_after_s: Option<u64>,
+    remaining: Option<&str>,
+    reset: Option<&str>,
+    now_s: u64,
+) -> Option<u64> {
+    if !matches!(status, 403 | 429) {
+        return retry_after_s;
+    }
+    if retry_after_s.is_some() || remaining.map(str::trim) != Some("0") {
+        return retry_after_s;
+    }
+    Some(
+        reset
+            .and_then(retry_after_seconds)
+            .map_or(60, |r| r.saturating_sub(now_s).max(1)),
+    )
+}
+
 /// The reason text for a ureq error: the kind only, never the URL, a header
 /// or a body.
 pub fn why(e: &ureq::Error) -> String {
@@ -75,23 +102,29 @@ pub fn why(e: &ureq::Error) -> String {
     }
 }
 
-pub struct Https {
-    token: Secret,
+/// What sends one GET with a given token: [`Net`] on ARCADE, a fake in
+/// tests (so the token routing above it is the code that runs for real).
+pub trait Transport {
+    fn send(&mut self, path: &str, etag: Option<&str>, token: &Secret) -> Result<Resp, String>;
+}
+
+/// The network: one ureq agent for every token.
+pub struct Net {
     agent: ureq::Agent,
 }
 
-impl std::fmt::Debug for Https {
+impl std::fmt::Debug for Net {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Https(api.github.com)")
+        f.write_str("Net(api.github.com)")
     }
 }
 
-impl Https {
+impl Net {
     // rustls marks the ring provider deprecated only because it has no
     // post-quantum key exchange; classical TLS 1.2/1.3 is all we need, and
     // ring is the provider chosen for FlynnOS (no aws-lc, no cmake).
     #[allow(deprecated)]
-    pub fn new(token: Secret) -> Https {
+    pub fn new() -> Net {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(TIMEOUT_S)))
             // 304, 401, 403, 429 come back as statuses for the loop to read
@@ -113,23 +146,24 @@ impl Https {
             .user_agent(USER_AGENT)
             .build()
             .into();
-        Https { token, agent }
-    }
-
-    /// Use a new token (after the file changed, on a 401).
-    pub fn set_token(&mut self, token: Secret) {
-        self.token = token;
+        Net { agent }
     }
 }
 
-impl Http for Https {
-    fn get(&mut self, path: &str, etag: Option<&str>) -> Result<Resp, String> {
+impl Default for Net {
+    fn default() -> Net {
+        Net::new()
+    }
+}
+
+impl Transport for Net {
+    fn send(&mut self, path: &str, etag: Option<&str>, token: &Secret) -> Result<Resp, String> {
         if !path_ok(path) {
             return Err("bad request path".into());
         }
         let url = format!("{API}{path}");
         let mut req = self.agent.get(&url);
-        for (k, v) in headers(&self.token, etag) {
+        for (k, v) in headers(token, etag) {
             req = req.header(k, v);
         }
         let mut resp = req.call().map_err(|e| why(&e))?;
@@ -145,6 +179,17 @@ impl Http for Https {
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(retry_after_seconds);
+        let header = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok());
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let retry_after_s = rate_limit_wait(
+            status,
+            retry_after_s,
+            header("x-ratelimit-remaining"),
+            header("x-ratelimit-reset"),
+            now_s,
+        );
         let body = if status == 200 {
             resp.body_mut()
                 .with_config()
@@ -162,6 +207,62 @@ impl Http for Https {
             retry_after_s,
         })
     }
+}
+
+/// The core's [`Http`]: each request goes out with its owner's token. A
+/// path that is not a plain `/repos/…` path, or whose owner has no token
+/// (and there is no default), is refused before the transport sees it; the
+/// error names neither the path nor a token. `Debug` names the token ids
+/// only.
+pub struct Authed<T: Transport> {
+    tokens: Tokens,
+    inner: T,
+}
+
+impl<T: Transport> std::fmt::Debug for Authed<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Authed(api.github.com, tokens: {:?})", self.tokens)
+    }
+}
+
+impl<T: Transport> Authed<T> {
+    pub fn new(tokens: Tokens, inner: T) -> Authed<T> {
+        Authed { tokens, inner }
+    }
+
+    /// Use a new token for one owner (after its file changed, on a 401).
+    pub fn set_token(&mut self, id: TokenId, token: Secret) {
+        self.tokens.set(id, token);
+    }
+
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+
+    pub fn inner_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
+
+impl<T: Transport> Http for Authed<T> {
+    fn get(&mut self, path: &str, etag: Option<&str>) -> Result<Resp, String> {
+        if !path_ok(path) {
+            return Err("bad request path".into());
+        }
+        let (_, token) = self
+            .tokens
+            .for_path(path)
+            .ok_or("no token for this repository's owner")?;
+        self.inner.send(path, etag, token)
+    }
+}
+
+/// The transport on ARCADE.
+pub type Https = Authed<Net>;
+
+/// The HTTPS transport holding `tokens`.
+pub fn https(tokens: Tokens) -> Https {
+    Authed::new(tokens, Net::new())
 }
 
 #[cfg(test)]
@@ -184,15 +285,45 @@ mod tests {
     }
 
     #[test]
+    fn a_spent_primary_limit_reads_as_a_wait() {
+        // Retry-After wins
+        assert_eq!(
+            rate_limit_wait(429, Some(30), Some("0"), Some("999"), 0),
+            Some(30)
+        );
+        // remaining 0: until the reset, at least 1, 60 without one
+        assert_eq!(
+            rate_limit_wait(403, None, Some("0"), Some("1300"), 1000),
+            Some(300)
+        );
+        assert_eq!(
+            rate_limit_wait(403, None, Some("0"), Some("900"), 1000),
+            Some(1)
+        );
+        assert_eq!(rate_limit_wait(429, None, Some("0"), None, 1000), Some(60));
+        // a 403 with requests left is a permission problem, not a limit
+        assert_eq!(
+            rate_limit_wait(403, None, Some("12"), Some("1300"), 1000),
+            None
+        );
+        assert_eq!(rate_limit_wait(403, None, None, None, 1000), None);
+        // other statuses are left alone
+        assert_eq!(
+            rate_limit_wait(200, None, Some("0"), Some("1300"), 1000),
+            None
+        );
+    }
+
+    #[test]
     fn environment_proxies_are_ignored() {
         // ureq's default config reads the proxy from the environment; ours
         // must not, so the token never travels through one
         // SAFETY: this is the only test in the crate that touches the
         // environment, and it restores it.
         unsafe { std::env::set_var("HTTPS_PROXY", "http://proxy.invalid:3128") };
-        let https = Https::new(Secret::new("tok-SYNTHETIC"));
+        let net = Net::new();
         unsafe { std::env::remove_var("HTTPS_PROXY") };
-        assert!(https.agent.config().proxy().is_none());
+        assert!(net.agent.config().proxy().is_none());
     }
 
     #[test]
@@ -255,12 +386,86 @@ mod tests {
         }
     }
 
+    fn one_token() -> Tokens {
+        let mut t = Tokens::new([
+            TokenId::Owner("example-org".into()),
+            TokenId::Owner("example-user".into()),
+        ]);
+        t.set(
+            TokenId::Owner("example-org".into()),
+            Secret::new("tok-SYNTHETIC"),
+        );
+        t
+    }
+
     /// Refused before any network: the error names no path and no token.
     #[test]
     fn a_bad_path_is_refused_before_the_network() {
-        let mut h = Https::new(Secret::new("tok-SYNTHETIC"));
+        let mut h = https(one_token());
         let e = h.get("/user", None).unwrap_err();
         assert_eq!(e, "bad request path");
         assert!(!format!("{h:?}").contains("SYNTHETIC"));
+        let e = Net::new()
+            .send("/user", None, &Secret::new("tok-SYNTHETIC"))
+            .unwrap_err();
+        assert_eq!(e, "bad request path");
+    }
+
+    /// Records which token each request carried (test tokens are synthetic).
+    #[derive(Debug, Default)]
+    struct Record(Vec<(String, String)>);
+    impl Transport for Record {
+        fn send(&mut self, path: &str, _: Option<&str>, token: &Secret) -> Result<Resp, String> {
+            self.0.push((path.to_string(), token.expose().to_string()));
+            Ok(Resp {
+                status: 200,
+                etag: None,
+                body: "[]".into(),
+                retry_after_s: None,
+            })
+        }
+    }
+
+    #[test]
+    fn each_request_carries_its_owners_token() {
+        let mut t = one_token();
+        t.set(
+            TokenId::Owner("example-user".into()),
+            Secret::new("tok-SYNTHETIC-USER"),
+        );
+        let mut h = Authed::new(t, Record::default());
+        h.get("/repos/example-org/app/releases?per_page=5", None)
+            .unwrap();
+        h.get("/repos/Example-User/tool/releases?per_page=5", None)
+            .unwrap();
+        // an owner with no token: refused before the transport, nothing named
+        let e = h
+            .get("/repos/example-other/x/releases?per_page=5", None)
+            .unwrap_err();
+        assert_eq!(e, "no token for this repository's owner");
+        assert_eq!(
+            h.inner().0,
+            vec![
+                (
+                    "/repos/example-org/app/releases?per_page=5".to_string(),
+                    "tok-SYNTHETIC".to_string()
+                ),
+                (
+                    "/repos/Example-User/tool/releases?per_page=5".to_string(),
+                    "tok-SYNTHETIC-USER".to_string()
+                ),
+            ]
+        );
+        // a new token for one owner leaves the other alone
+        h.set_token(
+            TokenId::Owner("example-user".into()),
+            Secret::new("tok-SYNTHETIC-USER-2"),
+        );
+        h.get("/repos/example-user/tool/pulls", None).unwrap();
+        h.get("/repos/example-org/app/pulls", None).unwrap();
+        let sent: Vec<&str> = h.inner().0[2..].iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(sent, ["tok-SYNTHETIC-USER-2", "tok-SYNTHETIC"]);
+        let d = format!("{h:?}");
+        assert!(!d.contains("tok-"), "{d}");
     }
 }

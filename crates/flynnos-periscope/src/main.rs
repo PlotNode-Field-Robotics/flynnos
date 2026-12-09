@@ -6,7 +6,7 @@
 //! ```
 
 use flynnos_periscope::COMMANDS;
-use flynnos_periscope::config::{Config, read_token};
+use flynnos_periscope::config::{Config, TokenId, read_tokens};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -43,12 +43,21 @@ fn main() -> ExitCode {
         "check-config" => config_arg(&args[1..])
             .and_then(|p| Config::load(&p))
             .and_then(|c| {
-                read_token(&c.token_file)?;
+                let tokens = read_tokens(&c)?;
+                let names: Vec<String> = tokens
+                    .ids()
+                    .map(|id| match id {
+                        TokenId::Owner(o) => o.clone(),
+                        TokenId::Default => "default".into(),
+                    })
+                    .collect();
                 println!(
-                    "ok: {} repositories, every {}s, state in {}; the token file is private",
+                    "ok: {} repositories, every {}s, state in {}; {} token files ({}), each private",
                     c.repos.len(),
                     c.interval_s,
-                    c.state_dir.display()
+                    c.state_dir.display(),
+                    names.len(),
+                    names.join(", ")
                 );
                 Ok(())
             }),
