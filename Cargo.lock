@@ -940,6 +940,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-bridge"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-codex"
 version = "0.1.0"
 dependencies = [
@@ -1358,6 +1365,7 @@ version = "0.1.0"
 dependencies = [
  "disc-sha256",
  "flynnos-assets",
+ "flynnos-bridge",
  "flynnos-codex",
  "flynnos-config",
  "flynnos-items",
