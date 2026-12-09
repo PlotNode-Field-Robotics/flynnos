@@ -10,6 +10,8 @@ import { parsePrUrl, type PrStatusReply, type PrStatusRequest } from "../github"
 const HOST_ID = "flynnos-sea-badge";
 const DEBOUNCE_MS = 600;
 const CACHE_MS = 30_000;
+const RETRY_MS = 3200; // just past the worker's 3 s gap
+let retried = false;
 
 let box: HTMLElement | null = null;
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -49,7 +51,16 @@ function lookup(): void {
   const req: PrStatusRequest = { type: "pr-status", repo: ref.repo, pr: ref.pr };
   chrome.runtime.sendMessage(req, (reply: PrStatusReply | undefined) => {
     if (chrome.runtime.lastError || !reply) return show("Sea: no answer from the extension.");
-    if (!reply.ok) return show(`Sea: ${reply.message}`);
+    if (!reply.ok) {
+      if (reply.retryable && !retried) {
+        retried = true;
+        show("Sea: checking...");
+        clearTimeout(timer);
+        timer = setTimeout(lookup, RETRY_MS);
+        return;
+      }
+      return show(`Sea: ${reply.message}`);
+    }
     const text = reply.tickets.length === 0
       ? "Sea: no ticket links to this PR."
       : reply.tickets.map((t) => `${t.id} [${t.status}] ${t.title}`).join("\n");
@@ -59,6 +70,7 @@ function lookup(): void {
 }
 
 function schedule(): void {
+  retried = false;
   clearTimeout(timer);
   timer = setTimeout(lookup, DEBOUNCE_MS);
 }

@@ -99,7 +99,10 @@ describe("sender and host checks", () => {
   const id = "abcdefghijklmnop";
   it("accepts only our own extension pages for connect", () => {
     expect(isOwnExtensionPage({ id, url: `chrome-extension://${id}/popup.html` }, id)).toBe(true);
-    expect(isOwnExtensionPage({ id, tab: {}, url: `chrome-extension://${id}/popup.html` }, id)).toBe(false);
+    // The options page opens in a tab, so a tab being set is fine.
+    expect(isOwnExtensionPage({ id, tab: {}, url: `chrome-extension://${id}/options.html` }, id)).toBe(true);
+    // A content script has our id but the web page's URL.
+    expect(isOwnExtensionPage({ id, tab: {}, url: "https://example.invalid/page" }, id)).toBe(false);
     expect(isOwnExtensionPage({ id, url: "https://github.com/o/r/pull/1" }, id)).toBe(false);
     expect(isOwnExtensionPage({ id: "other", url: `chrome-extension://${id}/x` }, id)).toBe(false);
     expect(isOwnExtensionPage({ id }, id)).toBe(false);

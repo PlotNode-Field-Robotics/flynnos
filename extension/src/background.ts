@@ -59,7 +59,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse: (r
   const tabId = sender.tab?.id ?? -1;
   const now = Date.now();
   if (now - (lastLookup.get(tabId) ?? 0) < MIN_GAP_MS) {
-    sendResponse({ ok: false, message: "Too many lookups; try again in a moment." });
+    sendResponse({ ok: false, message: "Too many lookups; try again in a moment.", retryable: true });
     return false;
   }
   lastLookup.set(tabId, now);

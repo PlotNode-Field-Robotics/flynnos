@@ -32,4 +32,4 @@ export interface PrStatusRequest {
 }
 export type PrStatusReply =
   | { ok: true; tickets: { id: string; title: string; status: string }[] }
-  | { ok: false; message: string };
+  | { ok: false; message: string; retryable?: boolean };
