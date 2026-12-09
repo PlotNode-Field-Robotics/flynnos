@@ -1118,9 +1118,12 @@ async fn a_stream_does_not_keep_its_session_alive() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    // several rechecks later nothing was renewed behind the stream's back
+    // opening the stream touched the session (last seen: now). An hour on,
+    // several rechecks run; none of them may slide the idle limit
+    rig.advance(61 * 60 * 1000);
     tokio::time::sleep(Duration::from_millis(250)).await;
-    rig.advance(30 * DAY_MS);
+    // just past last-seen + 30 days (the expiry test is strict)
+    rig.advance(30 * DAY_MS - 61 * 60 * 1000 + 1000);
     assert!(
         rig.auth.peek(&h).is_err(),
         "the stream's checks must not slide the idle limit"

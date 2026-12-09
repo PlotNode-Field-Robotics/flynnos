@@ -261,7 +261,8 @@ fn done(r: Result<Done<ApplyOk>, ApplyErr>) -> CommandReply {
 /// The MCP core the Portal's command route borrows its checks from: the same
 /// code, the same blob store beside the ledger. When the blob store cannot be
 /// opened, a proposed procedure is refused (its files cannot be read), never
-/// let through unchecked.
+/// let through unchecked. (That holds for content never checked before: the
+/// check remembers a pass by name and hash for the life of the process.)
 fn guard_core(rt: &Runtime) -> Arc<Core<FileStore>> {
     let core = Core::new(
         Arc::clone(&rt.tron),
@@ -580,9 +581,13 @@ mod tests {
 
     #[test]
     fn with_no_blob_store_a_proposal_is_refused_not_waved_through() {
-        // the same Core without uploads: the files cannot be read
+        // The same Core without uploads: the files cannot be read. A refusal
+        // holds only for content never checked before: a pass is remembered
+        // process-wide by name and hash, so this test uses a name and text no
+        // other test uses (tests share the process and run in any order).
         let t0 = t("noblobs");
-        let blob = t0.upload(SKILL, "SKILL.md", "key-nb-0001");
+        let skill = "---\nname: no-blob-skill\ndescription: Used by one test only.\n---\n# Never uploaded elsewhere\n";
+        let blob = t0.upload(skill, "SKILL.md", "key-nb-0001");
         let tron = Arc::clone(&t0.cmds.core.tron);
         let core = Core::new(
             tron,
@@ -597,7 +602,7 @@ mod tests {
             core: Arc::new(core),
         };
         let body = json!({"v": 1, "mode": "plan", "idempotency_key": "key-nb-0002",
-            "ops": [{"op": "propose", "name": "work-ticket",
+            "ops": [{"op": "propose", "name": "no-blob-skill",
                 "files": [{"path": "SKILL.md", "sha256": blob}]}]});
         let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
         let r = cmds.run_as("flynn", "portal:s-test-1", env);
