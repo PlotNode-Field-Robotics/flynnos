@@ -15,7 +15,7 @@ use flynnos_devices::secrets::SecretStore;
 use flynnos_sextant::card::{CardKey, Seed};
 use flynnos_sextant::gate::GateMode;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The settings file the service writes beside the day files.
@@ -38,6 +38,8 @@ const MAX_PRINCIPALS: usize = 32;
 const MAX_PREV_KEYS: usize = 16;
 /// The longest kid or public key text read from the file.
 const MAX_KEY_TEXT: usize = 128;
+/// The longest path read from the file.
+const MAX_PATH_TEXT: usize = 1024;
 
 /// The `[sextant]` keys that `brief` uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +69,9 @@ pub struct BriefFile {
     /// `[sextant].ssh_keys`: `(agent, SHA256 fingerprint)`. Public fingerprints
     /// only.
     pub keys: Vec<(String, String)>,
+    /// `[sextant].periscope_state`: PERISCOPE's saved `state.json` (an
+    /// absolute path). `None`: no `github` block.
+    pub periscope_state: Option<PathBuf>,
 }
 
 impl Default for BriefFile {
@@ -87,13 +92,14 @@ impl Default for BriefFile {
             handoff_expire_h: d.handoff_expire_h,
             key_identity: d.keys.mode,
             keys: Vec::new(),
+            periscope_state: None,
         }
     }
 }
 
 impl BriefFile {
     pub fn to_json(&self) -> String {
-        json!({
+        let mut v = json!({
             "v": 1,
             "goal": self.goal,
             "budget_default": self.budget_default,
@@ -118,9 +124,12 @@ impl BriefFile {
                 .iter()
                 .map(|(a, fp)| (a.clone(), json!(fp)))
                 .collect::<serde_json::Map<String, Value>>(),
-        })
-        .to_string()
-            + "\n"
+        });
+        // written only when set, so a file without it reads exactly as before
+        if let Some(p) = &self.periscope_state {
+            v["periscope_state"] = json!(p.to_string_lossy());
+        }
+        v.to_string() + "\n"
     }
 
     /// Parse leniently: a wrong or missing key takes its default.
@@ -205,6 +214,14 @@ impl BriefFile {
                 .take(MAX_PRINCIPALS)
                 .collect();
         }
+        if let Some(p) = v["periscope_state"]
+            .as_str()
+            .filter(|p| p.len() <= MAX_PATH_TEXT)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            f.periscope_state = Some(p);
+        }
         if let Some(p) = v["prev"].as_array() {
             f.prev_keys = p
                 .iter()
@@ -252,6 +269,7 @@ pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
         mode: f.key_identity,
         keys: f.keys.clone(),
     };
+    c.periscope_state = f.periscope_state.clone();
     c
 }
 

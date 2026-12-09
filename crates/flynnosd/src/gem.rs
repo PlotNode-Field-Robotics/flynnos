@@ -278,6 +278,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "table of agent = \"SHA256:...\" (ssh-keygen -lf key.pub), default empty: which SSH key is which surface, one key each; flynn = the --human door",
     ),
     (
+        "sextant.periscope_state",
+        "absolute path, default none: PERISCOPE's state.json; when set, brief shows a github block from it",
+    ),
+    (
         "records.quiet_min",
         "1..10080 minutes, default 30: a session that wrote and was quiet this long gets one mechanical checkpoint",
     ),

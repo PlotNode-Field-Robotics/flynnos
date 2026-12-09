@@ -48,7 +48,7 @@ STATE_DIR=${STATE_DIR:-/usr/local/share/flynnos}
 REQUIRE_ATTESTATION=${REQUIRE_ATTESTATION:-1}
 FORCE=${FORCE:-0}
 STATUS_TRIES=${STATUS_TRIES:-10}
-BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy"
+BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope"
 # The one libpdfium build ARCADE runs: bblanchon/pdfium-binaries chromium/8193
 # (linux-arm64) lib/libpdfium.so. Same pin as arcade-build.yml and
 # flynnos-platform (PDFIUM_SHA256, which `flynnosd install` checks).
@@ -188,6 +188,10 @@ for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
 sudo install -d -m 0755 -o root -g root "$LIB_DIR"
 sudo install -m 0644 -o root -g root "$src/libpdfium.so" "$LIB_DIR/.libpdfium.so.new"
 sudo mv -f "$LIB_DIR/.libpdfium.so.new" "$LIB_DIR/libpdfium.so"
+# PERISCOPE (its own unit, installed by hand) runs the new binary from now
+if systemctl cat flynnos-periscope.service > /dev/null 2>&1; then
+  sudo systemctl try-restart flynnos-periscope.service || err "note: flynnos-periscope.service did not restart"
+fi
 # the preview service (socket-activated) picks up the new worker and library
 # on its next start; restart it now if it is running
 if systemctl cat flynnos-preview.service > /dev/null 2>&1; then
@@ -211,6 +215,9 @@ else
     for b in $BINS; do [ ! -f "$BIN_DIR/.$b.new" ] || sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
     for b in $fresh; do sudo rm -f "$BIN_DIR/$b"; done
     if sudo systemctl restart "$SERVICE" && wait_for plain_ok; then rollback_ok=1; fi
+    if systemctl cat flynnos-periscope.service > /dev/null 2>&1; then
+      sudo systemctl try-restart flynnos-periscope.service || err "note: flynnos-periscope.service did not restart"
+    fi
     # the preview service runs the restored worker from its next start
     if systemctl cat flynnos-preview.service > /dev/null 2>&1; then
       sudo systemctl try-restart flynnos-preview.service || err "note: flynnos-preview.service did not restart"

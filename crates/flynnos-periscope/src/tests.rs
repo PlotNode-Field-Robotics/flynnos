@@ -62,6 +62,7 @@ impl Http for Fake {
                 status: 502,
                 etag: None,
                 body: String::new(),
+                retry_after_s: None,
             });
         }
         let Some((e, b)) = self.pages.get(path) else {
@@ -69,6 +70,7 @@ impl Http for Fake {
                 status: 404,
                 etag: None,
                 body: String::new(),
+                retry_after_s: None,
             });
         };
         if etag == Some(e.as_str()) {
@@ -77,12 +79,14 @@ impl Http for Fake {
                 status: 304,
                 etag: Some(e.clone()),
                 body: String::new(),
+                retry_after_s: None,
             });
         }
         Ok(Resp {
             status: 200,
             etag: Some(e.clone()),
             body: b.clone(),
+            retry_after_s: None,
         })
     }
 }
@@ -639,4 +643,153 @@ fn events_round_trip_through_json() {
     };
     assert_eq!(Event::from_json(&e.to_json()), Some(e));
     assert_eq!(Event::from_json(&json!({"kind": "other"})), None);
+}
+
+/// `brief` has no config at hand: the saved file alone gives the repos,
+/// their teams and the unfinished runs.
+#[test]
+fn a_saved_file_alone_gives_the_same_brief_block() {
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([
+            pr(1, "m", "closed", Some("2026-01-10T11:00:00Z")),
+            pr(2, "o", "open", None)
+        ]),
+        json!([
+            run(
+                5,
+                "main",
+                "completed",
+                Some("failure"),
+                "2026-01-10T11:50:00Z"
+            ),
+            run(6, "feature", "in_progress", None, "2026-01-10T11:55:00Z"),
+            run(7, "feature", "queued", None, "2026-01-10T11:56:00Z")
+        ]),
+        json!([]),
+    );
+    gh.set(
+        "example/lab",
+        json!([pr(5, "l", "open", None)]),
+        json!([]),
+        json!([]),
+    );
+    let mut p = Periscope::new(two());
+    p.poll(&mut gh, ms(T0));
+    let saved: Value = serde_json::from_str(&p.to_json().to_string()).unwrap();
+    let q = Periscope::from_saved(&saved);
+    assert_eq!(q.repos(), two().as_slice());
+    let now = ms(T0) + 5_000;
+    assert_eq!(
+        q.brief_section(0, now, None),
+        p.brief_section(0, now, None),
+        "the saved file shows what the live watcher shows"
+    );
+    assert_eq!(
+        q.brief_section(0, now, None)["runs"],
+        json!({"running": 1, "queued": 1})
+    );
+    // an older file without "repos": teams come from the events
+    let mut old = saved.clone();
+    old.as_object_mut().unwrap().remove("repos");
+    let r = Periscope::from_saved(&old);
+    assert_eq!(r.repos().len(), 2);
+    assert_eq!(
+        r.repos()
+            .iter()
+            .find(|c| c.repo == "example/app")
+            .map(|c| c.team.as_str()),
+        Some("core")
+    );
+    // nothing readable: an empty watcher, never a panic
+    assert!(Periscope::from_saved(&json!("junk")).repos().is_empty());
+}
+
+#[test]
+fn repo_names_refuse_dots_dots_anywhere() {
+    for ok in ["example/app", "a-b/c_d.e", "a/b.c", "a/.hidden"] {
+        assert!(valid_repo(ok), "{ok}");
+    }
+    for bad in [
+        "a/..", "a/b..c", "../b", "a../b", "a/..b", "a/b..", "a/b/c", "a/b\n", "a/b%2e", "",
+    ] {
+        assert!(!valid_repo(bad), "{bad:?}");
+    }
+    assert!(valid_team("core") && !valid_team("a b") && !valid_team(""));
+}
+
+#[test]
+fn the_saved_file_does_not_keep_author_or_branch() {
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([pr(2, "o", "open", None)]),
+        json!([]),
+        json!([]),
+    );
+    let mut p = Periscope::new(two());
+    p.poll(&mut gh, ms(T0));
+    let text = p.to_json().to_string();
+    assert!(text.contains("\"open_prs\""));
+    assert!(!text.contains("\"author\"") && !text.contains("\"branch\""));
+    assert!(!text.contains("bot") && !text.contains("b-2"));
+}
+
+#[test]
+fn event_lines_carry_the_dedupe_key() {
+    let e = Event {
+        repo: "example/app".into(),
+        team: "core".into(),
+        at_ms: 5,
+        seen_ms: 9,
+        kind: EventKind::Release { tag: "v1".into() },
+    };
+    assert_eq!(e.to_json()["key"], json!("example/app@v1"));
+}
+
+/// A saved file is outside text: `brief` must show only validated repos and
+/// cleaned strings, whatever the file says.
+#[test]
+fn a_hostile_saved_file_shows_only_clean_text() {
+    let evil = "x\u{202e}\n\u{1b}[31mred\u{0}";
+    let saved = json!({
+        "periscope": 2,
+        "repos": [
+            {"repo": "example/app", "team": evil, "main": "main"},
+            {"repo": "../../etc/passwd", "team": "core"},
+            {"repo": "no-slash", "team": "core"},
+            {"repo": "a/b..c", "team": "core"},
+            {"repo": "example/lab", "team": "lab", "main": "bad branch\n"},
+        ],
+        "state": {
+            "example/app": {
+                "polled": 1000, "error": evil,
+                "open_prs": [{"pr": 1, "title": evil, "draft": false}],
+                "runs": [],
+            },
+        },
+        "main": {},
+        "seen": [],
+        "events": [{"repo": "example/app", "team": evil, "at": 5, "seen": 9,
+                    "kind": "merged", "pr": 1, "title": evil, "refs": []}],
+    });
+    let p = Periscope::from_saved(&saved);
+    let names: Vec<&str> = p.repos().iter().map(|c| c.repo.as_str()).collect();
+    assert_eq!(names, ["example/app", "example/lab"]);
+    assert_eq!(p.repos()[1].main, "main", "a bad branch name is dropped");
+    let section = p.brief_section(0, 10_000, None).to_string();
+    let lines: Vec<String> = p.events().map(Event::line).collect();
+    for text in std::iter::once(section).chain(lines) {
+        assert!(
+            !text.contains('\u{202e}') && !text.contains('\u{1b}'),
+            "{text}"
+        );
+        assert!(!text.contains("\\n") && !text.contains("\\u00"), "{text}");
+    }
+    // the repo list rebuilt from the state keys is validated too
+    let only_state = json!({"periscope": 2, "state": {
+        "example/app": {"polled": 1}, "../x/y": {"polled": 1}, "bad": {"polled": 1}}});
+    let q = Periscope::from_saved(&only_state);
+    assert_eq!(q.repos().len(), 1);
 }

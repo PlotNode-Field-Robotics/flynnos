@@ -124,7 +124,8 @@ jobs:
           command: check
 
   # The workspace test run does not turn on optional features. The recurrence
-  # engine's stored format (serde) is frozen by tests that only build with it.
+  # engine's stored format (serde) is frozen by tests that only build with it,
+  # and PERISCOPE's HTTPS transport, config and loop build only with `service`.
   recur-serde:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -137,6 +138,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy -p flynnos-recur --all-targets --features serde --locked -- -D warnings
       - run: cargo test -p flynnos-recur --features serde --locked
+      - run: cargo clippy -p flynnos-periscope --all-targets --features service --locked -- -D warnings
+      - run: cargo test -p flynnos-periscope --features service --locked
 
   # The official MCP conformance suite (pinned in ci/mcp-conformance) against
   # the built server over Streamable HTTP, once per spec revision. Known
