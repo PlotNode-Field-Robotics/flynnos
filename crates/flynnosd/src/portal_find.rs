@@ -27,6 +27,11 @@ const TITLE_FIELDS: [&str; 3] = ["title", "subject", "name"];
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_TAGS: usize = 16;
 const MAX_TAG_CHARS: usize = 40;
+/// Kinds that never go into the browser index. People records are the
+/// strictest privacy class (RL-53), and the index is cached in the browser, so
+/// the default is out until Flynn decides otherwise (FT-456). Not a setting:
+/// a change is a code change with a decision behind it.
+pub const HIDDEN_KINDS: [&str; 1] = ["person"];
 
 /// The item index over the store's read model.
 pub struct StoreIndex<S: disc::Store>
@@ -34,6 +39,9 @@ where
     S::Error: std::fmt::Debug,
 {
     reader: ItemReader<S>,
+    /// Random per start: a restore needs a restart, so every restore (and
+    /// every deploy) makes the browsers' markers void and they list again.
+    boot: String,
 }
 
 impl<S: disc::Store> StoreIndex<S>
@@ -41,8 +49,42 @@ where
     S::Error: std::fmt::Debug,
 {
     pub fn new(reader: ItemReader<S>) -> Self {
-        StoreIndex { reader }
+        let mut b = [0u8; 4];
+        flynnos_items::store::Rng::fill(&flynnos_items::store::OsRng, &mut b);
+        Self::with_boot(reader, b)
     }
+
+    /// With a chosen boot id (tests).
+    pub fn with_boot(reader: ItemReader<S>, boot: [u8; 4]) -> Self {
+        StoreIndex {
+            reader,
+            boot: boot.iter().map(|b| format!("{b:02x}")).collect(),
+        }
+    }
+}
+
+/// A short fingerprint of everything in the model that decides what a row
+/// holds: per kind, whether each field the index reads is absent, plain or
+/// sensitive, and the hidden kinds. A schema change that marks a field
+/// sensitive (or anything else the rows depend on) changes it.
+pub fn model_fingerprint(schema: &dyn flynnos_items::Schema) -> String {
+    let mut t = format!(
+        "index/1|{}|hidden:{}",
+        schema.name(),
+        HIDDEN_KINDS.join(",")
+    );
+    for k in schema.kinds() {
+        t.push_str(&format!("|{}", k.name));
+        for f in TITLE_FIELDS.iter().chain(&["status", "tags"]) {
+            let c = match k.field(f) {
+                None => '-',
+                Some(f) if is_sensitive(&f.ty) => 's',
+                Some(_) => 'p',
+            };
+            t.push_str(&format!(",{f}:{c}"));
+        }
+    }
+    flynnos_items::canon::sha256_hex(t.as_bytes())[..8].to_string()
 }
 
 /// A text field of `it` that the kind does not mark sensitive.
@@ -62,23 +104,28 @@ fn changed_at(it: &ItemState) -> u64 {
     it.history.last().map_or(0, |h| h.seq + 1)
 }
 
+/// The row for an item that is gone: its id and nothing else.
+fn gone_row(n: u64) -> IndexRow {
+    IndexRow {
+        n,
+        id: flynnos_items::ids::display(n),
+        gone: true,
+        kind: None,
+        title: None,
+        status: None,
+        tags: Vec::new(),
+        updated: None,
+        v: None,
+    }
+}
+
 /// One index row for an item, by the allowlist. `spec` is the item's kind in
 /// the schema; without it only the id and the kind are given.
 pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
-    let id = flynnos_items::ids::display(n);
     if it.voided {
-        return IndexRow {
-            n,
-            id,
-            gone: true,
-            kind: None,
-            title: None,
-            status: None,
-            tags: Vec::new(),
-            updated: None,
-            v: None,
-        };
+        return gone_row(n);
     }
+    let id = flynnos_items::ids::display(n);
     let mut row = IndexRow {
         n,
         id,
@@ -118,6 +165,14 @@ where
             .read(|v, _| if v.any_entry { v.last_seq + 1 } else { 0 })
     }
 
+    fn epoch(&self) -> String {
+        format!(
+            "{}{}",
+            self.boot,
+            model_fingerprint(&**self.reader.schema())
+        )
+    }
+
     fn page(&self, q: &IndexQuery) -> IndexPage {
         let schema = self.reader.schema().clone();
         self.reader.read(|v, _| {
@@ -128,6 +183,11 @@ where
             let mut rows = Vec::new();
             let mut more = false;
             for (n, it) in v.items.range((from, Bound::Unbounded)) {
+                // never listed, and no row of any kind for them, not even a
+                // `gone` one (that would still name the record)
+                if HIDDEN_KINDS.contains(&it.kind.as_str()) {
+                    continue;
+                }
                 let wanted = match since {
                     Some(s) => changed_at(it) > s,
                     None => !it.voided,
@@ -198,11 +258,11 @@ pub fn refusal_reply(status: StatusCode, r: &Refused) -> CommandReply {
 mod tests {
     use super::*;
     use disc_store_file::MemStore;
-    use flynnos_items::TestSchema;
     use flynnos_items::model::Meta;
     use flynnos_items::plan::Conflict;
     use flynnos_items::schema::{FieldSpec, FieldType, Problem};
     use flynnos_items::store::{CounterRng, ManualClock};
+    use flynnos_items::{Schema, TestSchema};
     use flynnos_tron::{Plugins, Principal, Tron, TronConfig};
     use std::sync::Arc;
 
@@ -386,6 +446,145 @@ mod tests {
         let r = idx.page(&q(Some(head + 1000), None, 10));
         assert!(r.reset);
         assert_eq!(r.rows.len(), 4);
+    }
+
+    /// TestSchema plus a `person` kind that a capture may name.
+    struct WithPerson {
+        inner: TestSchema,
+        kinds: Vec<KindSpec>,
+    }
+
+    impl WithPerson {
+        fn new() -> Self {
+            let inner = TestSchema::default().with_capture();
+            let mut kinds = inner.kinds().to_vec();
+            kinds.push(KindSpec {
+                name: "person".into(),
+                prefix: "PE".into(),
+                parent_kinds: vec![],
+                fields: vec![
+                    FieldSpec::new("title", FieldType::Text { max: 200 }, true, "name"),
+                    FieldSpec::new(
+                        "tags",
+                        FieldType::TextList {
+                            max_items: 20,
+                            max_len: 40,
+                        },
+                        false,
+                        "tags",
+                    ),
+                ],
+            });
+            WithPerson { inner, kinds }
+        }
+    }
+
+    impl Schema for WithPerson {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn kinds(&self) -> &[KindSpec] {
+            &self.kinds
+        }
+        fn link_types(&self) -> &[flynnos_items::schema::LinkType] {
+            self.inner.link_types()
+        }
+        fn summary_fields(&self) -> &[&str] {
+            self.inner.summary_fields()
+        }
+        fn capture_kind(&self) -> Option<&str> {
+            self.inner.capture_kind()
+        }
+        fn capture_kinds(&self) -> Vec<&str> {
+            vec!["task", "person"]
+        }
+    }
+
+    fn person_tron() -> Tron<MemStore> {
+        Tron::boot(
+            MemStore::new(),
+            Plugins::schema_only(Arc::new(WithPerson::new())),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(10_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn person_records_stay_out_of_the_index_by_default() {
+        let t = person_tron();
+        let me = Principal::human("flynn", "portal:test");
+        t.apply_inline(
+            &me,
+            &json!([
+                {"op": "capture", "title": "a task"},
+                {"op": "capture", "kind": "person", "title": "synthetic person", "tags": ["family"]}
+            ]),
+            "key-person-0001",
+        )
+        .unwrap();
+        let idx = StoreIndex::with_boot(t.reader(), [1, 2, 3, 4]);
+        let q = IndexQuery {
+            since: None,
+            after: None,
+            limit: 10,
+        };
+        let page = idx.page(&q);
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].title.as_deref(), Some("a task"));
+        let text = serde_json::to_string(&page.rows).unwrap();
+        assert!(!text.contains("synthetic person") && !text.contains("family"));
+        assert!(!text.contains("PE-"));
+        // nor in a delta from before it was written
+        let delta = idx.page(&IndexQuery {
+            since: Some(0),
+            ..q
+        });
+        assert!(delta.rows.iter().all(|r| !r.id.starts_with("PE-")));
+        assert!(
+            delta
+                .rows
+                .iter()
+                .any(|r| r.title.as_deref() == Some("a task"))
+        );
+    }
+
+    struct Fp(Vec<KindSpec>);
+    impl Schema for Fp {
+        fn name(&self) -> &str {
+            "fp/1"
+        }
+        fn kinds(&self) -> &[KindSpec] {
+            &self.0
+        }
+        fn link_types(&self) -> &[flynnos_items::schema::LinkType] {
+            &[]
+        }
+        fn summary_fields(&self) -> &[&str] {
+            &[]
+        }
+    }
+
+    #[test]
+    fn the_epoch_changes_with_the_boot_and_with_what_a_row_holds() {
+        let t = tron();
+        let a = StoreIndex::with_boot(t.reader(), [1, 2, 3, 4]).epoch();
+        let a2 = StoreIndex::with_boot(t.reader(), [1, 2, 3, 4]).epoch();
+        let b = StoreIndex::with_boot(t.reader(), [9, 9, 9, 9]).epoch();
+        assert_eq!(a, a2);
+        assert_ne!(a, b, "a restart is a new epoch");
+        assert!(a.len() <= 32 && a.bytes().all(|c| c.is_ascii_alphanumeric()));
+        // a field that becomes sensitive changes the model fingerprint
+        let plain = Fp(vec![spec()]);
+        let mut s2 = spec();
+        s2.fields[0].ty = FieldType::Sensitive(Box::new(FieldType::Text { max: 200 }));
+        let marked = Fp(vec![s2]);
+        assert_ne!(model_fingerprint(&plain), model_fingerprint(&marked));
+        // a field the index does not read does not
+        let mut s3 = spec();
+        s3.fields[3].ty = FieldType::Sensitive(Box::new(FieldType::Text { max: 4000 }));
+        assert_eq!(model_fingerprint(&plain), model_fingerprint(&Fp(vec![s3])));
     }
 
     #[test]

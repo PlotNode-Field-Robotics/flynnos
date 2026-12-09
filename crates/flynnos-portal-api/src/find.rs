@@ -16,11 +16,16 @@
 //!
 //! | name    | meaning |
 //! |---------|---------|
-//! | `since` | a `head` from an earlier answer: only items changed after it (and `gone` rows for items voided after it) |
+//! | `since` | a `head` from an earlier answer: only items changed after it (and `gone` rows for items voided after it). Must come with the `epoch` of that answer; without it, or with another, the answer is a full listing with `reset: true` |
+//! | `epoch` | the `epoch` of the answer `since` came from |
 //! | `after` | the `next` of the previous page: continue after that item |
 //! | `limit` | rows per page, 1 to [`MAX_LIMIT`] (default [`DEFAULT_LIMIT`]) |
 //!
-//! Answer: `{"head": N, "rows": [...], "next": "123"|null, "reset": bool}`.
+//! Answer: `{"epoch": "...", "head": N, "rows": [...], "next": "123"|null, "reset": bool}`.
+//! `epoch` says which history and model the positions belong to: it changes
+//! when the daemon restarts (a restore needs one) and when the model changes
+//! what a row holds, so a copy cached before either is dropped, not trusted.
+//! The client keeps `epoch` and `head` together as its marker.
 //! `head` is the ledger position the answer was read at. A client that walks
 //! pages keeps the `head` of the FIRST page as its marker (anything that
 //! changes while it walks has a later position, so the next delta brings it).
@@ -33,7 +38,7 @@
 //! are ever sent, whatever the item holds. A field a kind marks sensitive is
 //! never used for the title or the tags, and no other field is looked at.
 //!
-//! Caching: the answer carries an `ETag` made from the head and the query; a
+//! Caching: the answer carries an `ETag` made from the epoch, the head and the query; a
 //! request with a matching `If-None-Match` gets 304 with no body and no
 //! work. The page sets that header itself (the answer is `no-store`, so the
 //! browser's own cache never holds it). The body is gzip when the client
@@ -115,7 +120,8 @@ pub struct IndexRow {
 /// What the route asks the source for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexQuery {
-    /// Only what changed after this ledger position.
+    /// Only what changed after this ledger position. The route has already
+    /// checked the epoch: a `since` that reaches the source belongs to it.
     pub since: Option<u64>,
     /// Continue after this order key.
     pub after: Option<u64>,
@@ -142,6 +148,11 @@ pub struct IndexPage {
 pub trait ItemIndex: Send + Sync + 'static {
     /// The ledger position now. Cheap: the route uses it to answer 304.
     fn head(&self) -> u64;
+    /// Which history and model the positions belong to: letters and digits,
+    /// 1 to 32. It changes whenever a browser's copy can no longer be trusted
+    /// (the daemon restarted, which a restore needs, or the model changed what
+    /// a row holds). A marker from another epoch is not a marker.
+    fn epoch(&self) -> String;
     /// One page. Blocking.
     fn page(&self, q: &IndexQuery) -> IndexPage;
 }
@@ -155,7 +166,8 @@ fn digits(v: &str) -> Option<u64> {
 
 /// Parse the query string: only `since`, `after` and `limit`, digits only.
 /// Anything else is refused, so a typo is not silently a full listing.
-fn parse_query(q: Option<&str>) -> Result<IndexQuery, String> {
+fn parse_query(q: Option<&str>) -> Result<(IndexQuery, Option<String>), String> {
+    let mut epoch = None;
     let mut out = IndexQuery {
         since: None,
         after: None,
@@ -163,6 +175,13 @@ fn parse_query(q: Option<&str>) -> Result<IndexQuery, String> {
     };
     for pair in q.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == "epoch" {
+            if v.is_empty() || v.len() > 32 || !v.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err("epoch must be 1 to 32 letters and digits".into());
+            }
+            epoch = Some(v.to_string());
+            continue;
+        }
         let n = digits(v).ok_or_else(|| format!("{k} must be digits"))?;
         match k {
             "since" => out.since = Some(n),
@@ -176,12 +195,17 @@ fn parse_query(q: Option<&str>) -> Result<IndexQuery, String> {
             _ => return Err(format!("unknown parameter {k}")),
         }
     }
-    Ok(out)
+    Ok((out, epoch))
 }
 
-fn etag(head: u64, q: &IndexQuery) -> String {
+fn etag(epoch: &str, head: u64, q: &IndexQuery) -> String {
     let f = |o: Option<u64>| o.map_or("-".to_string(), |n| n.to_string());
-    format!("W/\"i{head}.{}.{}.{}\"", f(q.since), f(q.after), q.limit)
+    format!(
+        "W/\"i{epoch}.{head}.{}.{}.{}\"",
+        f(q.since),
+        f(q.after),
+        q.limit
+    )
 }
 
 fn matches_etag(headers: &HeaderMap, tag: &str) -> bool {
@@ -248,7 +272,7 @@ pub(crate) async fn index(State(s): State<ApiState>, req: Request) -> Response {
             &access,
         );
     };
-    let q = match parse_query(req.uri().query()) {
+    let (q, supplied) = match parse_query(req.uri().query()) {
         Ok(q) => q,
         Err(m) => {
             return crate::gate::with_cookie(
@@ -262,12 +286,21 @@ pub(crate) async fn index(State(s): State<ApiState>, req: Request) -> Response {
     };
     let headers = req.headers().clone();
     let r = tokio::task::spawn_blocking(move || {
-        let tag = etag(source.head(), &q);
+        let mut q = q;
+        let epoch = source.epoch();
+        // a marker from another epoch (restart, restore, model change) is no
+        // marker: answer with everything and say so
+        let stale = q.since.is_some() && supplied.as_deref() != Some(epoch.as_str());
+        if stale {
+            q.since = None;
+        }
+        let tag = etag(&epoch, source.head(), &q);
         if matches_etag(&headers, &tag) {
             return no_store(StatusCode::NOT_MODIFIED.into_response(), Some(&tag));
         }
-        let page = source.page(&q);
-        index_response(&headers, &q, page)
+        let mut page = source.page(&q);
+        page.reset |= stale;
+        index_response(&headers, &q, &epoch, page)
     })
     .await
     .unwrap_or_else(|_| {
@@ -279,7 +312,12 @@ pub(crate) async fn index(State(s): State<ApiState>, req: Request) -> Response {
     crate::gate::with_cookie(r, &access)
 }
 
-fn index_response(headers: &HeaderMap, q: &IndexQuery, mut page: IndexPage) -> Response {
+fn index_response(
+    headers: &HeaderMap,
+    q: &IndexQuery,
+    epoch: &str,
+    mut page: IndexPage,
+) -> Response {
     page.rows.truncate(q.limit);
     // keep rows while the JSON stays inside the byte budget
     let mut kept = 0;
@@ -297,8 +335,9 @@ fn index_response(headers: &HeaderMap, q: &IndexQuery, mut page: IndexPage) -> R
     let next = (page.more || trimmed)
         .then(|| page.rows.last().map(|r| r.n.to_string()))
         .flatten();
-    let tag = etag(page.head, q);
+    let tag = etag(epoch, page.head, q);
     let body = json!({
+        "epoch": epoch,
         "head": page.head,
         "rows": page.rows,
         "next": next,
@@ -445,8 +484,12 @@ pub(crate) async fn capture(State(s): State<ApiState>, req: Request) -> Response
 /// A source over fixed rows, for the route tests: `since` compares against
 /// each row's `seq`.
 #[cfg(test)]
+use std::sync::Mutex;
+
+#[cfg(test)]
 pub(crate) struct FixedIndex {
     pub head: u64,
+    pub epoch: Mutex<String>,
     /// (row, ledger seq of its last change)
     pub rows: Vec<(IndexRow, u64)>,
 }
@@ -455,6 +498,9 @@ pub(crate) struct FixedIndex {
 impl ItemIndex for FixedIndex {
     fn head(&self) -> u64 {
         self.head
+    }
+    fn epoch(&self) -> String {
+        self.epoch.lock().unwrap().clone()
     }
     fn page(&self, q: &IndexQuery) -> IndexPage {
         let reset = q.since.is_some_and(|s| s > self.head);

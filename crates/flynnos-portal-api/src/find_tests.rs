@@ -87,6 +87,7 @@ impl Commands for Recorder {
 }
 
 struct Rigged {
+    idx: Arc<FixedIndex>,
     rig: Rig,
     app: Router,
     cookie: String,
@@ -96,13 +97,19 @@ struct Rigged {
 async fn rigged(head: u64, rows: Vec<(IndexRow, u64)>) -> Rigged {
     let rig = Rig::new();
     let rec = Arc::new(Recorder::default());
+    let idx = Arc::new(FixedIndex {
+        head,
+        epoch: Mutex::new("e1".into()),
+        rows,
+    });
     let app = router(
         rig.state()
             .with_commands(rec.clone())
-            .with_index(Arc::new(FixedIndex { head, rows })),
+            .with_index(idx.clone()),
     );
     let cookie = rig.first_session(&app, &phone()).await;
     Rigged {
+        idx,
         rig,
         app,
         cookie,
@@ -142,7 +149,7 @@ async fn signed_out_the_find_and_capture_routes_are_401() {
     let r = rigged(10, five()).await;
     for (m, p) in [
         ("GET", "/api/v1/index"),
-        ("GET", "/api/v1/index?since=3"),
+        ("GET", "/api/v1/index?since=3&epoch=e1"),
         ("GET", "/api/v1/index?nonsense"),
         ("POST", "/api/v1/index"),
         ("POST", "/api/v1/capture"),
@@ -201,7 +208,7 @@ async fn a_delta_brings_only_what_changed_and_what_went_away() {
     rows[1].1 = 8;
     rows[3] = (gone(4), 9);
     let r = rigged(10, rows).await;
-    let resp = send(&r.app, index_req("?since=7", &r.cookie, &[])).await;
+    let resp = send(&r.app, index_req("?since=7&epoch=e1", &r.cookie, &[])).await;
     let v = resp.json();
     let ids: Vec<&str> = v["rows"]
         .as_array()
@@ -214,7 +221,7 @@ async fn a_delta_brings_only_what_changed_and_what_went_away() {
     assert_eq!(tomb["gone"], true);
     assert!(tomb.get("title").is_none() && tomb.get("kind").is_none());
     // nothing since the head: empty
-    let resp = send(&r.app, index_req("?since=10", &r.cookie, &[])).await;
+    let resp = send(&r.app, index_req("?since=10&epoch=e1", &r.cookie, &[])).await;
     assert_eq!(resp.json()["rows"].as_array().unwrap().len(), 0);
     // a full listing leaves out what is gone
     let resp = send(&r.app, index_req("", &r.cookie, &[])).await;
@@ -225,7 +232,7 @@ async fn a_delta_brings_only_what_changed_and_what_went_away() {
 #[tokio::test]
 async fn a_marker_ahead_of_the_server_resets_to_a_full_listing() {
     let r = rigged(10, five()).await;
-    let resp = send(&r.app, index_req("?since=999", &r.cookie, &[])).await;
+    let resp = send(&r.app, index_req("?since=999&epoch=e1", &r.cookie, &[])).await;
     let v = resp.json();
     assert_eq!(v["reset"], true);
     assert_eq!(v["rows"].as_array().unwrap().len(), 5);
@@ -250,12 +257,12 @@ async fn a_row_holds_only_the_allowed_fields() {
 #[tokio::test]
 async fn the_answer_is_etagged_and_a_matching_etag_is_304_with_no_body() {
     let r = rigged(10, five()).await;
-    let first = send(&r.app, index_req("?since=3", &r.cookie, &[])).await;
+    let first = send(&r.app, index_req("?since=3&epoch=e1", &r.cookie, &[])).await;
     let tag = first.headers["etag"].to_str().unwrap().to_string();
     assert_eq!(first.headers["cache-control"], "no-store");
     let again = send(
         &r.app,
-        index_req("?since=3", &r.cookie, &[("if-none-match", &tag)]),
+        index_req("?since=3&epoch=e1", &r.cookie, &[("if-none-match", &tag)]),
     )
     .await;
     assert_eq!(again.status, StatusCode::NOT_MODIFIED);
@@ -263,12 +270,12 @@ async fn the_answer_is_etagged_and_a_matching_etag_is_304_with_no_body() {
     // another query is not covered by that tag
     let other = send(
         &r.app,
-        index_req("?since=4", &r.cookie, &[("if-none-match", &tag)]),
+        index_req("?since=4&epoch=e1", &r.cookie, &[("if-none-match", &tag)]),
     )
     .await;
     assert_eq!(other.status, StatusCode::OK);
     // a 304 is still behind the gate
-    let req = rq("GET", "/api/v1/index?since=3")
+    let req = rq("GET", "/api/v1/index?since=3&epoch=e1")
         .header("if-none-match", &tag)
         .body(Body::empty())
         .unwrap();
@@ -352,6 +359,9 @@ async fn bad_queries_are_400() {
         "?after=",
         "?other=1",
         "?since=1&since=x",
+        "?epoch=",
+        "?epoch=has-dash",
+        "?epoch=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     ] {
         let resp = send(&r.app, index_req(q, &r.cookie, &[])).await;
         assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{q}");
@@ -550,4 +560,46 @@ async fn an_agent_token_is_no_way_into_find_or_capture() {
             .unwrap();
         assert_eq!(send(&r.app, req).await.status, StatusCode::UNAUTHORIZED);
     }
+}
+
+#[tokio::test]
+async fn a_marker_from_another_epoch_resets_and_is_never_a_delta() {
+    let mut rows = five();
+    rows[1].1 = 8;
+    let r = rigged(10, rows).await;
+    // the answer names its epoch
+    let v = send(&r.app, index_req("", &r.cookie, &[])).await.json();
+    assert_eq!(v["epoch"], "e1");
+    // same epoch: a delta
+    let ok = send(&r.app, index_req("?since=7&epoch=e1", &r.cookie, &[])).await;
+    assert_eq!(ok.json()["reset"], false);
+    assert_eq!(ok.json()["rows"].as_array().unwrap().len(), 1);
+    // no epoch, or another one (a restore, a restart): everything, reset
+    for q in ["?since=7", "?since=7&epoch=old1"] {
+        let v = send(&r.app, index_req(q, &r.cookie, &[])).await.json();
+        assert_eq!(v["reset"], true, "{q}");
+        assert_eq!(v["rows"].as_array().unwrap().len(), 5, "{q}");
+        assert_eq!(v["epoch"], "e1");
+    }
+    // the epoch changes on the server (model change): the old marker resets
+    *r.idx.epoch.lock().unwrap() = "e2".into();
+    let v = send(&r.app, index_req("?since=7&epoch=e1", &r.cookie, &[]))
+        .await
+        .json();
+    assert_eq!(v["reset"], true);
+    assert_eq!(v["epoch"], "e2");
+}
+
+#[tokio::test]
+async fn the_etag_holds_the_epoch_so_a_model_change_never_answers_304() {
+    let r = rigged(10, five()).await;
+    let first = send(&r.app, index_req("", &r.cookie, &[])).await;
+    let tag = first.headers["etag"].to_str().unwrap().to_string();
+    assert!(tag.contains("e1"), "{tag}");
+    let same = send(&r.app, index_req("", &r.cookie, &[("if-none-match", &tag)])).await;
+    assert_eq!(same.status, StatusCode::NOT_MODIFIED);
+    *r.idx.epoch.lock().unwrap() = "e2".into();
+    let after = send(&r.app, index_req("", &r.cookie, &[("if-none-match", &tag)])).await;
+    assert_eq!(after.status, StatusCode::OK);
+    assert_ne!(after.headers["etag"].to_str().unwrap(), tag);
 }
