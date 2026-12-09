@@ -270,6 +270,22 @@ pub const KEYS: &[(&str, &str)] = &[
         "secret name, default sextant-card-key: the card signing key in the secrets store (never the key)",
     ),
     (
+        "records.quiet_min",
+        "1..10080 minutes, default 30: a session that wrote and was quiet this long gets one mechanical checkpoint",
+    ),
+    (
+        "records.handoff_expire_h",
+        "1..8760 hours, default 72: an open handoff older than this shows as expired",
+    ),
+    (
+        "records.import_agents",
+        "list of agent names, default copy and importer: the agents that may update imported legacy decisions",
+    ),
+    (
+        "records.rule_scopes",
+        "table of principal = list of scopes (all, code, pm or PJ-n), default desk-a/desk-b/phone all+pm, code/hook/runner all+code",
+    ),
+    (
         "device[].id",
         "string, required: the device's id (lower-case words)",
     ),

@@ -692,3 +692,32 @@ fn check_config_refuses_an_unknown_key() {
         text(&o)
     );
 }
+
+#[test]
+fn check_config_checks_the_records_section() {
+    let b = Box_::new("chk-records");
+    fs::create_dir_all(b.root.join("config")).unwrap();
+    let cfg = b.root.join("config/flynnosd.toml");
+    // a good section
+    fs::write(
+        &cfg,
+        "[records]\nquiet_min = 45\nhandoff_expire_h = 24\nimport_agents = [\"copy\"]\n[records.rule_scopes]\ndesk-a = [\"all\", \"pm\", \"PJ-2\"]\n",
+    )
+    .unwrap();
+    let o = b.run(&["check-config"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    // an unknown key
+    fs::write(&cfg, "[records]\nquiet_mins = 30\n").unwrap();
+    let o = b.run(&["check-config"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        text(&o).contains("unknown config key `records.quiet_mins`"),
+        "{}",
+        text(&o)
+    );
+    // a value out of range
+    fs::write(&cfg, "[records]\nquiet_min = 0\n").unwrap();
+    let o = b.run(&["check-config"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o).contains("records.quiet_min"), "{}", text(&o));
+}

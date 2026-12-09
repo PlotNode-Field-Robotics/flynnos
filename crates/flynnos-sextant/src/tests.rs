@@ -517,6 +517,32 @@ fn touch_counts_every_call_but_logs_once_a_minute() {
 }
 
 #[test]
+fn quiet_sessions_are_writers_past_the_quiet_time_and_inside_the_window() {
+    let r = rig();
+    let writer = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let reader = r.sx.mint("desk-b", Door::Ssh, "stdio");
+    let late = r.sx.mint("code", Door::Ssh, "stdio");
+    r.sx.touch(&writer.id, true);
+    r.sx.touch(&reader.id, false);
+    r.clock.advance(20 * MIN);
+    r.sx.touch(&late.id, true);
+    // nobody has been quiet for 30 minutes yet
+    assert!(r.sx.quiet_sessions(30 * MIN, 48 * H).is_empty());
+    r.clock.advance(11 * MIN);
+    let ids: Vec<String> =
+        r.sx.quiet_sessions(30 * MIN, 48 * H)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+    // the writer, never the reader (no writes) and never the one that is
+    // only 11 minutes quiet
+    assert_eq!(ids, vec![writer.id.clone()]);
+    // past the window it is no longer listed
+    r.clock.advance(48 * H);
+    assert!(r.sx.quiet_sessions(30 * MIN, 48 * H).is_empty());
+}
+
+#[test]
 fn status_thresholds_live_idle_ended() {
     let r = rig();
     let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
