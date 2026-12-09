@@ -2,7 +2,7 @@
 id: brief
 kind: mcp-tool
 summary: Orient: what changed, who holds what, what is blocked
-spec_hash: f71fc9e64b825718
+spec_hash: d48a92362127bdcd
 ---
 
 # brief
@@ -20,6 +20,8 @@ Arguments (five): `since` (a marker; wins over everything), `session`, `focus` (
 Why: Start here so you are not working from a stale picture of the ledger.
 
 The changes are counted from, in order: `since`, your session's last brief, the newest brief of any session of yours (a new chat after a crash picks up where the last one stopped; `drift.basis` says which), or the last 40 events. A caller that gets sessions (a writer that is not the owner as a person) is minted one on its first brief; the owner's own app and read-only connections get `session: null` and no side effects. A brief delivers: it moves your cursor, records what it showed, and marks the retractions it lists as delivered. `model` is sent on a call without `since`, on the first call of a session and when its `model_v` changes; a call with `since` on a session that already has this `model_v` leaves it out.
+
+Pass the `session` this returns on every later call, to every tool: a write without one is warned about (or refused, when the gate is enforcing) and a read without one is not counted as seen.
 
 `session` (optional, every tool): pass the session handle a `brief` gave you on every call. Write calls made with a good handle are stamped with it in the item history; a handle that is not yours, or unknown, is ignored. A caller that sends none is served exactly as before. `get {"ids":["@sessions"]}` lists the live sessions.
 

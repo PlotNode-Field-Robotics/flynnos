@@ -124,6 +124,7 @@ fn build_core<S>(
     store: S,
     o: &Opts,
     sextant: Option<Arc<flynnos_sextant::Sextant>>,
+    brief: Option<flynnos_mcp::brief::BriefCfg>,
 ) -> Result<Arc<Core<S>>, Box<dyn std::error::Error>>
 where
     S: Store + Send + 'static,
@@ -186,6 +187,10 @@ where
         Some(x) => core.with_sextant(x),
         None => core,
     };
+    let core = match brief {
+        Some(b) => core.with_brief_cfg(b),
+        None => core,
+    };
     Ok(Arc::new(core))
 }
 
@@ -194,7 +199,7 @@ where
     S: Store + Send + 'static,
     S::Error: std::fmt::Debug,
 {
-    let core = build_core(store, o, None)?;
+    let core = build_core(store, o, None, None)?;
     let server = FlynnServer { core };
     match o.http {
         None => {
@@ -371,16 +376,20 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
     }
 }
 
+/// The data dir of a ledger file: its parent.
+fn data_dir_of(ledger: &std::path::Path) -> std::path::PathBuf {
+    match ledger.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    }
+}
+
 /// Open the sextant store beside the ledger (`<data dir>/sextant`) with the
 /// default config. A store that cannot open is reported and the hub runs on
 /// without orientation.
 fn open_sextant(ledger: &std::path::Path) -> Option<Arc<flynnos_sextant::Sextant>> {
     use flynnos_items::store::{Clock, OsRng, SystemClock};
-    let dir = match ledger.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => std::path::PathBuf::from("."),
-    }
-    .join("sextant");
+    let dir = data_dir_of(ledger).join("sextant");
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let opened = flynnos_sextant::FileStore::open(&dir, Arc::clone(&clock)).and_then(|s| {
         flynnos_sextant::Sextant::open(
@@ -498,13 +507,15 @@ async fn run_hub(o: &Opts) -> ! {
     let mut ho = o.clone();
     ho.agent = None;
     ho.human = false;
-    // Orientation: the forked hub (no flynnosd) uses the default sextant
-    // config and the same day-file store under its data dir.
+    // Orientation: the forked hub (no flynnosd) uses the same day-file store
+    // under its data dir.
     let sextant = open_sextant(&path);
+    // The service's `[sextant]` settings (its brief.json) and card key.
+    let brief = flynnos_mcp::brief_cfg::for_hub(&data_dir_of(&path));
     let booted = tokio::task::spawn_blocking(move || {
         let fs = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse)
             .map_err(|e| format!("ledger does not open: {e}"))?;
-        build_core(fs, &ho, sextant).map_err(|e| e.to_string())
+        build_core(fs, &ho, sextant, Some(brief)).map_err(|e| e.to_string())
     })
     .await;
     let path = std::path::absolute(p).unwrap_or_default();

@@ -139,6 +139,18 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// The `[sextant]` keys that `brief` uses.
+pub fn brief_file(c: &crate::config::Sextant) -> flynnos_mcp::brief_cfg::BriefFile {
+    flynnos_mcp::brief_cfg::BriefFile {
+        goal: c.goal.clone(),
+        budget_default: c.budget_default as usize,
+        gate: c.gate,
+        principals: c.principals.clone(),
+        drift_quiet: u64::from(c.drift_quiet),
+        card_key: c.card_key.clone(),
+    }
+}
+
 /// Whether the card file should be rewritten now: the first time, or when the
 /// ledger head moved and the last write is at least a minute old.
 pub fn card_due(last: Option<(i64, u64)>, now_ms: i64, head: u64) -> bool {
@@ -152,8 +164,10 @@ pub fn card_due(last: Option<(i64, u64)>, now_ms: i64, head: u64) -> bool {
 pub struct Service {
     pub sextant: Arc<Sextant>,
     dir: PathBuf,
-    key: Option<CardKey>,
+    key: Option<Arc<CardKey>>,
     goal: String,
+    /// What `brief` uses: the `[sextant]` keys and the key, one value for both Cores.
+    brief: flynnos_mcp::brief::BriefCfg,
     /// When `card.json` was last written and the head it carried.
     last_card: Mutex<Option<(i64, u64)>>,
     last_day: Mutex<i64>,
@@ -226,10 +240,25 @@ impl Service {
                 ("card", if key.is_some() { "signed" } else { "unsigned" }),
             ],
         );
+        let key = key.map(Arc::new);
+        let file = brief_file(&config.sextant);
+        let brief = flynnos_mcp::brief_cfg::build(&file, key.clone());
+        // The forked hub reads the same settings from this file (no key in it).
+        if let Err(e) = write_atomic(
+            &d.join(flynnos_mcp::brief_cfg::BRIEF_FILE),
+            file.to_json().as_bytes(),
+            0o644,
+        ) {
+            logging::warn(
+                "sextant brief settings not written",
+                &[("error", &e.to_string())],
+            );
+        }
         Ok(Service {
             sextant: Arc::new(sextant),
             dir: d,
             key,
+            brief,
             goal: config.sextant.goal.clone(),
             last_card: Mutex::new(None),
             last_day: Mutex::new(day_of(clock.now_ms())),
@@ -244,9 +273,15 @@ impl Service {
         }
     }
 
+    /// The `brief` configuration for a Core: the `[sextant]` keys and the
+    /// card key. Rules stay empty until the rule source exists.
+    pub fn brief_cfg(&self) -> flynnos_mcp::brief::BriefCfg {
+        self.brief.clone()
+    }
+
     /// The loaded key's id, if any.
     pub fn kid(&self) -> Option<&str> {
-        self.key.as_ref().map(CardKey::kid)
+        self.key.as_deref().map(CardKey::kid)
     }
 
     pub fn dir(&self) -> &Path {
@@ -630,6 +665,40 @@ mod tests {
         verify_value(&v, &public).unwrap();
         // no temporary file is left behind
         assert!(!dir(&c.dirs.data).join(format!(".{CARD_FILE}.tmp")).exists());
+    }
+
+    #[test]
+    fn the_sextant_section_fills_the_brief_cfg_and_the_hub_file() {
+        let mut c = ctx("sx-briefcfg");
+        c.config.sextant.goal = "keep the lights on".into();
+        c.config.sextant.budget_default = 4321;
+        c.config.sextant.drift_quiet = 9;
+        c.config.sextant.principals = vec!["desk-a".into()];
+        c.config.sextant.gate = flynnos_sextant::gate::GateMode::Off;
+        let svc = service(&c, None);
+        let b = svc.brief_cfg();
+        assert_eq!(b.goal, "keep the lights on");
+        assert_eq!(b.budget_default, 4321);
+        assert_eq!(b.drift_quiet, 9);
+        assert_eq!(b.principals, vec!["desk-a".to_string()]);
+        assert_eq!(b.gate, flynnos_sextant::gate::GateMode::Off);
+        assert!(b.card_key.is_none());
+        // the hub's settings file carries the same values and no key
+        let text = fs::read_to_string(dir(&c.dirs.data).join("brief.json")).unwrap();
+        let f = flynnos_mcp::brief_cfg::BriefFile::from_json(&text);
+        assert_eq!(f, brief_file(&c.config.sextant));
+        assert_eq!(f.budget_default, 4321);
+    }
+
+    #[test]
+    fn a_loaded_key_reaches_the_brief_cfg() {
+        let c = ctx("sx-briefkey");
+        run_keygen(&c, false, 1).0.unwrap();
+        let key = stored_key(&c);
+        let kid = key.kid().to_string();
+        let svc = service(&c, Some(key));
+        let b = svc.brief_cfg();
+        assert_eq!(b.card_key.as_ref().map(|k| k.kid().to_string()), Some(kid));
     }
 
     #[test]

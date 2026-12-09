@@ -1,0 +1,187 @@
+//! `BriefCfg` filled from the `[sextant]` settings and the card key: the
+//! values reach `brief`, a key signs the embedded card, no key leaves it
+//! unsigned, and a forked hub reads the same settings and key from disk.
+
+use disc_store_file::MemStore;
+use flynnos_devices::secrets::SecretStore;
+use flynnos_items::TestSchema;
+use flynnos_items::model::Actor;
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::brief_cfg::{BriefFile, KeyProblem, build, for_hub, load_key};
+use flynnos_mcp::{Config, Core, Ident};
+use flynnos_platform::HomeZone;
+use flynnos_sextant::card::{CardKey, Seed, verify_value};
+use flynnos_sextant::gate::GateMode;
+use flynnos_sextant::{Door, MemOpStore, Sextant, SextantConfig};
+use flynnos_tron::{Plugins, Tron, TronConfig};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn key(byte: u8) -> CardKey {
+    CardKey::from_seed(&Seed::from_bytes([byte; 32])).unwrap()
+}
+
+fn file() -> BriefFile {
+    BriefFile {
+        goal: "ship the glue".into(),
+        budget_default: 3000,
+        gate: GateMode::Enforce,
+        principals: vec!["desk-a".into()],
+        drift_quiet: 7,
+        card_key: "sextant-card-key".into(),
+    }
+}
+
+fn core(cfg: flynnos_mcp::brief::BriefCfg) -> Core<MemStore> {
+    let clock = Arc::new(ManualClock::new(10_000_000));
+    let tron = Tron::boot(
+        MemStore::new(),
+        Plugins::schema_only(Arc::new(TestSchema::default())),
+        TronConfig::default(),
+        clock.clone(),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let sx = Sextant::open(
+        Box::new(MemOpStore::new(clock.clone())),
+        clock,
+        Arc::new(CounterRng::default()),
+        SextantConfig::default(),
+    )
+    .unwrap();
+    Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: HomeZone::default(),
+        },
+    )
+    .with_sextant(Arc::new(sx))
+    .with_brief_cfg(cfg)
+}
+
+fn brief(c: &Core<MemStore>, agent: &str) -> Value {
+    let who = Ident {
+        actor: Some(Actor {
+            agent: agent.into(),
+            session: format!("{agent}-conn"),
+        }),
+        door: Door::Local,
+        scopes: None,
+    };
+    let r = c.call("brief", json!({}).as_object().cloned(), &who);
+    assert_ne!(r.is_error, Some(true));
+    r.structured_content.clone().unwrap()
+}
+
+#[test]
+fn the_settings_reach_brief() {
+    let c = core(build(&file(), None));
+    let sc = brief(&c, "desk-a");
+    assert_eq!(sc["goal"], "ship the glue");
+    assert_eq!(sc["health"]["gate"], "enforce");
+    assert_eq!(sc["actor"]["known"], true);
+    assert_eq!(sc["card"]["goal"], "ship the glue");
+    // a surface that is not listed is flagged
+    let sc = brief(&c, "stranger");
+    assert_eq!(sc["actor"]["known"], false);
+    assert!(
+        sc["health"]["why"]
+            .to_string()
+            .contains("unknown_principal")
+    );
+}
+
+#[test]
+fn the_settings_land_in_the_cfg() {
+    let c = build(&file(), None);
+    assert_eq!(c.budget_default, 3000);
+    assert_eq!(c.drift_quiet, 7);
+    assert_eq!(c.principals, vec!["desk-a".to_string()]);
+    assert!(c.card_key.is_none());
+}
+
+#[test]
+fn with_a_key_the_card_is_signed_and_verifies() {
+    let k = key(5);
+    let public = *k.public_key();
+    let c = core(build(&file(), Some(Arc::new(k))));
+    let sc = brief(&c, "desk-a");
+    assert_eq!(sc["health"]["card"], "signed");
+    assert!(sc["card"]["sig"].is_string());
+    verify_value(&sc["card"], &public).unwrap();
+}
+
+#[test]
+fn without_a_key_the_card_is_unsigned() {
+    let c = core(build(&file(), None));
+    let sc = brief(&c, "desk-a");
+    assert_eq!(sc["health"]["card"], "unsigned");
+    assert_eq!(sc["card"]["sig"], Value::Null);
+}
+
+#[test]
+fn the_settings_file_round_trips_and_bad_values_take_defaults() {
+    assert_eq!(BriefFile::from_json(&file().to_json()), file());
+    let d = BriefFile::default();
+    assert_eq!(BriefFile::from_json("not json"), d);
+    let odd = BriefFile::from_json(r#"{"gate":"loud","budget_default":"x","card_key":""}"#);
+    assert_eq!(odd, d);
+    assert!(!file().to_json().contains("seed"));
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("flynnos-mcp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(p.join("sextant")).unwrap();
+    p
+}
+
+#[test]
+fn a_forked_hub_reads_the_settings_file_and_the_key() {
+    let data = tmp("hub-signed");
+    std::fs::write(data.join("sextant/brief.json"), file().to_json()).unwrap();
+    let store = SecretStore::open(data.join("secrets").join("values")).unwrap();
+    let k = key(9);
+    let kid = k.kid().to_string();
+    let seed = Seed::from_bytes([9; 32]).expose_b64();
+    store.add("sextant-card-key", "key", &seed).unwrap();
+    let cfg = for_hub(&data);
+    assert_eq!(cfg.budget_default, 3000);
+    assert_eq!(cfg.gate, GateMode::Enforce);
+    assert_eq!(
+        cfg.card_key.as_ref().map(|k| k.kid().to_string()),
+        Some(kid)
+    );
+    let sc = brief(&core(cfg), "desk-a");
+    assert_eq!(sc["health"]["card"], "signed");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn a_forked_hub_with_nothing_on_disk_uses_defaults_and_creates_nothing() {
+    let data = tmp("hub-empty");
+    let cfg = for_hub(&data);
+    assert!(cfg.card_key.is_none());
+    assert_eq!(cfg.budget_default, 8000);
+    assert!(!data.join("secrets").exists());
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn a_bad_seed_is_unusable_and_the_problem_text_has_no_key() {
+    let data = tmp("hub-bad");
+    let store = SecretStore::open(data.join("secrets").join("values")).unwrap();
+    store
+        .add("sextant-card-key", "key", "not-a-seed-not-a-seed")
+        .unwrap();
+    let e = load_key(&store, "sextant-card-key").err().unwrap();
+    assert!(matches!(e, KeyProblem::Unusable(_)));
+    assert!(!format!("{e:?}").contains("not-a-seed"));
+    assert_eq!(load_key(&store, "absent").err(), Some(KeyProblem::Missing));
+    assert!(for_hub(&data).card_key.is_none());
+    let _ = std::fs::remove_dir_all(&data);
+}

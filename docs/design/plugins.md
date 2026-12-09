@@ -60,7 +60,7 @@ NUC, the Solar Pi, PiKVM) has only the first.
 | **Down (why)** | not reachable, or a real read failed; the line says why ("connection refused", "timed out") |
 | **Key failed** | reachable, but the key was refused |
 | **Stale** | works, but the data is too old |
-| **Updating** | the plugin says the device is being updated or restarted on purpose; shown as such, never as broken |
+| **Updating** | the plugin says the device is being updated or restarted on purpose; shown as such, never as broken (but see the 30-minute limit below) |
 | **Off** | the target is configured but switched off (`enabled = false`) |
 
 Worst first means: Down, then Key failed, then Stale, then Updating, then Up,
@@ -68,7 +68,7 @@ then Off, and within a state the important targets come first.
 
 ### When, and how often (F-046.5)
 
-- Every **30 to 60 s** (`[up] interval_s`, default 30).
+- Every **`[up] interval_s`** seconds (default 30; 30 to 60 is the useful range).
 - A failure is **confirmed once** after a few seconds before the state changes,
   so one lost packet does not flip a light.
 - While something is **down, checks back off** (doubling, up to
@@ -79,18 +79,24 @@ then Off, and within a state the important targets come first.
 
 - The **latest** result of every target (for the list and for `get @health`).
 - **Transitions** (Up to Down and so on) go in the ledger as a text reading on
-  the target's asset; a probe that changes nothing is not recorded.
+  the target's asset; a probe that changes nothing is not recorded. A target
+  that flaps gets at most one such reading every 5 minutes (a Down to Up after
+  an alert is always recorded, and where a flap settled is written once the 5
+  minutes are over); every change still goes in the daemon log.
 - Each asset gets a **last seen** time: the last moment a check passed.
 - **Important** targets (the EG4s, Home Assistant) that stay bad for longer than
   `down_alert_s` (default 5 minutes) put a question in **waiting on Flynn**. It
-  closes by itself when the target is Up again. A phone push through ntfy comes
-  later.
+  closes by itself when the target is Up again (or is updating). **Updating for
+  more than 30 minutes** counts as down for this alert only: the line still says
+  Updating, but an important target then puts the question in waiting on Flynn.
+  A phone push through ntfy comes later.
 
 ### Where it shows
 
 - **PORTAL, System panel, left, under the status section:** one line each,
-  `● HA Yellow · Up · 18 ms · just now`. A failure line says why. A letter opens
-  details (version, last change, the GEM page).
+  `● HA Yellow · Up · 18 ms · just now`. A failure line says why. A capital
+  letter opens details (version, last change, the `get @health/<id>` that reads
+  the same). The list shows up to 16 lines, but only the first 8 have a letter.
 - **MCP:** `get @health` lists every target with its state, latency, last seen
   and last change, so Claude and Grok see the same thing Flynn does.
 
