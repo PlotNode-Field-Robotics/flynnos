@@ -346,6 +346,18 @@ fn extra(name: &str) -> Vec<FieldSpec> {
                 false,
                 "the owner's answer, verbatim (owner only)",
             ),
+            FieldSpec::new(
+                "import_key",
+                text(200),
+                false,
+                "where an import found it: repo:path#anchor",
+            ),
+            FieldSpec::new(
+                "import_hash",
+                text(64),
+                false,
+                "sha256 of the imported bytes",
+            ),
         ],
         "epic" => vec![
             FieldSpec::new("goal", text(500), false, "what it is for"),

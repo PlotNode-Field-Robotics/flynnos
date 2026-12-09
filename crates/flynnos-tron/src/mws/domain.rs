@@ -553,7 +553,7 @@ fn problems_of(ps: Vec<ItemProblem>, only: Option<usize>) -> Vec<Problem> {
                     (fix, Some(r), Some(g)) => {
                         format!("{} [rule {r}, GEM {g}]", fix.unwrap_or_default())
                     }
-                    (fix, _, _) => fix.unwrap_or_default(),
+                    (fix, _, _) => fix.unwrap_or_default().into(),
                 },
             }
         })

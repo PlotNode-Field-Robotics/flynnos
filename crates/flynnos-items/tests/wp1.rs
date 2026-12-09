@@ -59,6 +59,14 @@ impl Tix {
                 tags(),
                 FieldSpec::new("estimate", FieldType::Int { min: 0, max: 100 }, false, ""),
                 text("body", 500, false),
+                FieldSpec::new(
+                    "see",
+                    FieldType::Ref {
+                        namespaces: vec!["FT".into(), "D".into(), "F".into()],
+                    },
+                    false,
+                    "",
+                ),
             ],
         };
         let bug = KindSpec {
@@ -1413,4 +1421,99 @@ fn commit_checked_refuses_an_id_of_the_wrong_prefix_for_its_kind() {
         other => panic!("expected a refusal, got {:?}", other.map(|c| c.no)),
     }
     assert!(s.read(|v, _| v.items.is_empty()));
+}
+
+/// FT-381c: a Ref field takes the padded display form of a padded prefix
+/// (`D-006`) and stores it canonical (`D-6`), on create and on update.
+#[test]
+fn a_ref_field_takes_the_padded_form_and_stores_it_canonical() {
+    let s = mem();
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"x","see":"D-006"}}]),
+    );
+    assert_eq!(fields(&s, "FT-1")["see"], "D-6");
+    run(
+        &s,
+        "a",
+        json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"see":"F-058"}}]),
+    );
+    assert_eq!(fields(&s, "FT-1")["see"], "F-58");
+    // an unpadded form and an unpadded prefix are unchanged; zeros are
+    // still refused where display does not pad
+    run(
+        &s,
+        "a",
+        json!([{"op":"update","id":"FT-1","expected_version":"v:2","set":{"see":"FT-12"}}]),
+    );
+    assert_eq!(fields(&s, "FT-1")["see"], "FT-12");
+    let bad = s.plan(
+        &actor("a"),
+        None,
+        &json!([{"op":"update","id":"FT-1","expected_version":"v:3","set":{"see":"FT-012"}}]),
+    );
+    assert!(bad.is_err());
+}
+
+/// FT-382: a create's preview row carries the id it would get, marked
+/// advisory, and the plan keeps the list for apply to re-check.
+#[test]
+fn a_plan_says_which_ids_it_would_assign() {
+    let s = mem();
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"first"}}]),
+    );
+    let p = s
+        .plan(
+            &actor("a"),
+            None,
+            &json!([
+                {"op":"create","kind":"task","fields":{"subject":"two"}},
+                {"op":"create","kind":"asset","fields":{"name":"Pump"}},
+                {"op":"create","kind":"bug","fields":{"subject":"three"}},
+            ]),
+        )
+        .unwrap();
+    let rows: Vec<(&str, bool)> = p
+        .preview
+        .iter()
+        .filter(|r| r["op"] == "create")
+        .map(|r| (r["would_assign"].as_str().unwrap(), r["advisory"] == true))
+        .collect();
+    assert_eq!(rows, [("FT-2", true), ("AS-1", true), ("FT-3", true)]);
+    assert_eq!(p.would_assign.len(), 3);
+    // another writer takes FT-2 first: the plan's advice moved
+    run(
+        &s,
+        "b",
+        json!([{"op":"create","kind":"task","fields":{"subject":"other"}}]),
+    );
+    let c = s
+        .commit(&actor("a"), &Stamp::AI_GUESS, None, &p, json!({}))
+        .unwrap();
+    let got: Vec<u64> = c.created.iter().map(|(i, _)| *i).collect();
+    assert_ne!(got, p.would_assign);
+}
+
+/// The planner's size limit is one problem at `/ops` with machine-readable
+/// `limit` and `got`, and a fix text that names both limits.
+#[test]
+fn the_size_limit_problem_carries_limit_and_got() {
+    let s = mem();
+    let ops: Vec<Value> = (0..51)
+        .map(|i| json!({"op":"create","kind":"task","fields":{"subject":format!("t{i}")}}))
+        .collect();
+    let e = s.plan(&actor("a"), None, &Value::Array(ops)).unwrap_err();
+    let p = e.problems.iter().find(|p| p.path == "/ops").unwrap();
+    let j = p.to_json();
+    assert_eq!(j["limit"], json!({"creates": 50, "links": 100}));
+    assert_eq!(j["got"], json!({"creates": 51, "links": 0}));
+    let fix = j["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("50 creates") && fix.contains("100 links"),
+        "{fix}"
+    );
 }

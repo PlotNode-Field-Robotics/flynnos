@@ -128,13 +128,16 @@ pub struct Problem {
     pub code: &'static str,
     pub message: String,
     /// How to fix it, with a valid example when there is one.
-    pub fix: Option<String>,
+    pub fix: Option<Box<str>>,
     /// The id of the rule that refused it (`TK-010`), when a rule did. Kept
     /// out of `message`, which is plain words.
     /// (Boxed: `Problem` is an error type and stays small.)
     pub rule: Option<Box<str>>,
     /// The GEM page of that rule (`rules/TK-010`).
     pub gem: Option<Box<str>>,
+    /// Machine-readable fields merged into the problem's JSON (never into
+    /// `message`), e.g. a limit and what the caller sent.
+    pub extra: Option<Box<Value>>,
 }
 
 impl Problem {
@@ -146,14 +149,25 @@ impl Problem {
             fix: None,
             rule: None,
             gem: None,
+            extra: None,
         }
     }
     pub fn fix(mut self, f: impl Into<String>) -> Self {
-        self.fix = Some(f.into());
+        self.fix = Some(f.into().into_boxed_str());
+        self
+    }
+    /// Attach machine-readable fields (a JSON object) to the problem.
+    pub fn extra(mut self, v: Value) -> Self {
+        self.extra = Some(Box::new(v));
         self
     }
     pub fn to_json(&self) -> Value {
         let mut v = json!({"path": self.path, "code": self.code, "message": self.message});
+        if let Some(Value::Object(m)) = self.extra.as_deref() {
+            for (k, x) in m {
+                v[k.as_str()] = x.clone();
+            }
+        }
         if let Some(f) = &self.fix {
             v["fix"] = json!(f);
         }
@@ -667,7 +681,54 @@ fn valid_amount(s: &str, dec: usize) -> bool {
     int_ok && frac_ok && !(s.starts_with('-') && zero)
 }
 
+/// A ref in its canonical form: the padded display form of a padded prefix
+/// (`D-006`, `F-058`) loses its zeros, as `plan::parse_id` does. Anything
+/// else comes back unchanged.
+pub fn canon_ref(s: &str) -> std::borrow::Cow<'_, str> {
+    if let Some((p, n)) = s.split_once('-') {
+        let w = crate::ids::pad_width(p);
+        if w > 0 && n.len() == w && n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()) {
+            let t = n.trim_start_matches('0');
+            if !t.is_empty() {
+                return format!("{p}-{t}").into();
+            }
+        }
+    }
+    s.into()
+}
+
+/// Store every ref field of `kind` in `fields` canonically (see [`canon_ref`]).
+pub fn canon_refs(kind: &KindSpec, fields: &mut FieldMap) {
+    fn walk(ty: &FieldType, v: &mut Value) {
+        match (ty, v) {
+            (FieldType::Ref { .. }, Value::String(s)) => {
+                if let std::borrow::Cow::Owned(c) = canon_ref(s) {
+                    *s = c;
+                }
+            }
+            (FieldType::Sensitive(t), v) => walk(t, v),
+            (FieldType::List { item, .. }, Value::Array(a)) => {
+                a.iter_mut().for_each(|x| walk(item, x));
+            }
+            (FieldType::Object { fields }, Value::Object(o)) => {
+                for f in fields {
+                    if let Some(x) = o.get_mut(&f.name) {
+                        walk(&f.ty, x);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for f in &kind.fields {
+        if let Some(v) = fields.get_mut(&f.name) {
+            walk(&f.ty, v);
+        }
+    }
+}
+
 fn valid_ref(s: &str, namespaces: &[String]) -> bool {
+    let s = canon_ref(s);
     let Some((p, n)) = s.split_once('-') else {
         return false;
     };

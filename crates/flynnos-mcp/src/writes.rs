@@ -1054,6 +1054,17 @@ where
                 if let Some(h) = undo_hint {
                     data["undo"] = h;
                 }
+                // the plan's would_assign ids were advisory: say which moved
+                let moved: Vec<Value> = done
+                    .would_assign
+                    .iter()
+                    .zip(c.created.iter())
+                    .filter(|(w, (got, _))| *w != got)
+                    .map(|(w, (got, _))| json!({"was": flynnos_items::ids::display(*w), "now": flynnos_items::ids::display(*got)}))
+                    .collect();
+                if !moved.is_empty() {
+                    data["would_assign_moved"] = json!(moved);
+                }
                 write_done(
                     mws,
                     data,
