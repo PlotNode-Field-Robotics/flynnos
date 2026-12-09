@@ -29,8 +29,18 @@
 //! | RC-021 | a rule's `scope` is `all`, `code`, `pm` or a live project id |
 //! | RC-022 | a safety rule never expires (no `review_on`) |
 //! | RC-023 | a `code` never changes |
+//! | RC-030 | a procedure's digest is the digest of its name, version, focus_on and files |
+//! | RC-031 | every file of a procedure is a blob this ledger recorded, at its size |
+//! | RC-032 | a live or retired procedure's content never changes, by anyone |
+//! | RC-033 | a procedure's name and version name one record |
+//! | RC-034 | `proposed_by` is the creating writer's agent and never changes; `confirmed_by` is the owner's |
+//! | RC-035 | a non-owner's procedure version is at most one past the highest of its name |
+//! | RC-036 | a live or retired procedure changes only by the owner, and he only retires a live one |
+//!
+//! A procedure (Stage 4) is Class 2 like a rule: RC-001..008 hold for it,
+//! its `confirmed_hash` being the full manifest digest ([`content_hash`]).
 
-use crate::kinds::{CHECKPOINT, DECISION, INSTRUCTION, LEGACY_DECISION, RULE};
+use crate::kinds::{CHECKPOINT, DECISION, INSTRUCTION, LEGACY_DECISION, PROCEDURE, RULE};
 use flynnos_items::canon;
 use flynnos_items::model::ItemState;
 use flynnos_items::schema::FieldMap;
@@ -67,7 +77,7 @@ fn by_importer(l: &Look<'_>) -> bool {
 }
 
 /// The Class 2 kinds the confirm path protects.
-const CLASS2: &[&str] = &[RULE, INSTRUCTION];
+const CLASS2: &[&str] = &[RULE, INSTRUCTION, PROCEDURE];
 
 const fn watch(
     kinds: &'static [&'static str],
@@ -117,9 +127,14 @@ fn gated(kind: &str) -> &'static [&'static str] {
             "decisions",
             "goes_live",
         ],
+        PROCEDURE => PROCEDURE_CONTENT,
         _ => &["file", "code", "md", "goes_live"],
     }
 }
+
+/// A procedure's content: what the owner confirmed and the brief and
+/// `@skill` serve. It never changes once the procedure is live (RC-032).
+const PROCEDURE_CONTENT: &[&str] = &["name", "version", "files", "digest", "focus_on"];
 
 fn changed_field(before: &ItemState, after: &ItemState) -> Option<&'static str> {
     gated(&after.kind)
@@ -131,12 +146,15 @@ fn changed_field(before: &ItemState, after: &ItemState) -> Option<&'static str> 
 /// The content hash a record is confirmed under: `c-` and the first 8 hex
 /// digits of the SHA-256 of the canonical JSON (RFC 8785) of
 /// `{code, text, strength, scope}` for a rule and `{file, code, md}` for an
-/// instruction. `None` for another kind or when a field is missing. The
-/// owner's `confirm` writes it; `RC-004` and the brief's rule source check it.
+/// instruction. For a procedure it is the full manifest digest
+/// ([`crate::procedure::digest_of`]). `None` for another kind or when a field
+/// is missing. The owner's `confirm` writes it; `RC-004` and the brief's rule
+/// source check it.
 pub fn content_hash(kind: &str, fields: &FieldMap) -> Option<String> {
     let names: &[&str] = match kind {
         RULE => &["code", "text", "strength", "scope"],
         INSTRUCTION => &["file", "code", "md"],
+        PROCEDURE => return crate::procedure::digest_of(fields),
         _ => return None,
     };
     let mut o = serde_json::Map::new();
@@ -152,8 +170,8 @@ pub fn content_hash(kind: &str, fields: &FieldMap) -> Option<String> {
 /// RC-001: only the owner makes a record confirmed, live or retired.
 pub const RC_001: Rule = Rule {
     id: "RC-001",
-    rev: 1,
-    says: "Only the owner confirms, goes live or retires a rule or an instruction",
+    rev: 2,
+    says: "Only the owner confirms, goes live or retires a rule, an instruction or a procedure",
     fix: "leave state as proposed and ask the owner to confirm; a confirmed on_switch record goes live with switch_live and a reason",
     gem: "rules/RC-001",
     code: RuleCode::NotPermitted,
@@ -187,7 +205,7 @@ fn state_is_the_owners(c: &Change<'_>) -> Option<Witness> {
 /// puts it back to proposed in the same batch.
 pub const RC_002: Rule = Rule {
     id: "RC-002",
-    rev: 1,
+    rev: 2,
     says: "A confirmed or live rule or instruction changes only by the owner, or goes back to proposed with the edit",
     fix: "set state to proposed in the same update; the owner confirms the new text",
     gem: "rules/RC-002",
@@ -205,6 +223,11 @@ pub const RC_002: Rule = Rule {
             "goes_live",
             "file",
             "md",
+            "name",
+            "version",
+            "files",
+            "digest",
+            "focus_on",
         ],
         &[],
     ),
@@ -228,7 +251,7 @@ fn edit_drops_to_proposed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 /// RC-003: `confirmed_hash` is the owner's field.
 pub const RC_003: Rule = Rule {
     id: "RC-003",
-    rev: 1,
+    rev: 2,
     says: "Only the owner writes confirmed_hash",
     fix: "leave confirmed_hash alone; the owner's confirm writes it",
     gem: "rules/RC-003",
@@ -245,7 +268,7 @@ fn hash_is_the_owners(c: &Change<'_>) -> Option<Witness> {
 /// RC-004: what is confirmed is what was read: the hash matches the content.
 pub const RC_004: Rule = Rule {
     id: "RC-004",
-    rev: 1,
+    rev: 2,
     says: "A confirmed or live rule or instruction carries the hash of its current content",
     fix: "confirm it again (the owner's confirm sets the hash), or set state to proposed",
     gem: "rules/RC-004",
@@ -262,6 +285,8 @@ pub const RC_004: Rule = Rule {
             "scope",
             "file",
             "md",
+            "name",
+            "files",
         ],
         &[],
     ),
@@ -281,7 +306,7 @@ fn hash_matches(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 /// RC-005: a retired record says which decision retired it.
 pub const RC_005: Rule = Rule {
     id: "RC-005",
-    rev: 1,
+    rev: 2,
     says: "A retired rule or instruction names the decision that retired it (retired_by)",
     fix: "use the retire op with by: the decision id",
     gem: "rules/RC-005",
@@ -328,7 +353,7 @@ fn project_confirm_is_the_owners(c: &Change<'_>) -> Option<Witness> {
 /// safety rule is the owner's alone.
 pub const RC_007: Rule = Rule {
     id: "RC-007",
-    rev: 1,
+    rev: 2,
     says: "A live rule is not pulled back to proposed without an edit, and a confirmed or live safety rule changes only by the owner",
     fix: "propose a new rule instead, or ask the owner to change it",
     gem: "rules/RC-007",
@@ -346,6 +371,11 @@ pub const RC_007: Rule = Rule {
             "goes_live",
             "file",
             "md",
+            "name",
+            "version",
+            "files",
+            "digest",
+            "focus_on",
         ],
         &[],
     ),
@@ -376,7 +406,7 @@ fn no_quiet_demotion(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 /// RC-008: the owner's records are not hidden, closed or retyped by others.
 pub const RC_008: Rule = Rule {
     id: "RC-008",
-    rev: 1,
+    rev: 2,
     says: "Only the owner voids, closes or retypes a confirmed, live or retired rule or instruction",
     fix: "propose a replacement; the owner retires the old one",
     gem: "rules/RC-008",
@@ -399,7 +429,7 @@ fn owners_records_stay(c: &Change<'_>) -> Option<Witness> {
 /// RC-009: import bookkeeping of a protected record is the importer's.
 pub const RC_009: Rule = Rule {
     id: "RC-009",
-    rev: 1,
+    rev: 2,
     says: "Only an importer changes the import key or hash of a confirmed, live or retired rule or instruction",
     fix: "leave import_key and import_hash alone; the importer keeps them",
     gem: "rules/RC-009",
@@ -577,7 +607,7 @@ fn never_changed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 /// RC-020: a code names one record.
 pub const RC_020: Rule = Rule {
     id: "RC-020",
-    rev: 1,
+    rev: 2,
     says: "A rule's code is unique (an instruction's code is unique within its file)",
     fix: "use the next free code, or change the existing record",
     gem: "rules/RC-020",
@@ -660,7 +690,7 @@ fn safety_never_expires(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 /// RC-023: a code never changes.
 pub const RC_023: Rule = Rule {
     id: "RC-023",
-    rev: 1,
+    rev: 2,
     says: "A rule's or instruction's code never changes",
     fix: "add a new record with the new code and retire this one",
     gem: "rules/RC-023",
@@ -678,13 +708,250 @@ fn code_fixed(c: &Change<'_>) -> Option<Witness> {
     (c.value.and_then(Value::as_str) != Some(was)).then(|| Witness::at("code"))
 }
 
+// -------------------------------------------------------------- procedures
+
+const PROC: &[&str] = &[PROCEDURE];
+
+fn files_of_item(it: &ItemState) -> Option<Vec<crate::procedure::ManifestFile>> {
+    crate::procedure::files_of(it.fields.get("files")?).ok()
+}
+
+/// RC-030: the digest is what the files say, on every write path.
+pub const RC_030: Rule = Rule {
+    id: "RC-030",
+    rev: 2,
+    says: "A procedure's digest is the digest of its name, version, focus_on and files (digest mismatch is refused)",
+    fix: "use the propose op, which works the digest out, or send the manifest's digest",
+    gem: "rules/RC-030",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(
+        PROC,
+        &["name", "version", "focus_on", "files", "digest"],
+        &[],
+    ),
+    check: Check::State(digest_is_the_manifests),
+};
+
+fn digest_is_the_manifests(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let a = l.item(id)?;
+    if a.voided || a.kind != PROCEDURE {
+        return None;
+    }
+    let want = crate::procedure::digest_of(&a.fields);
+    (want.is_none() || want.as_deref() != text(a, "digest")).then(|| Witness::at("digest"))
+}
+
+/// RC-031: a procedure names only bytes this ledger holds.
+pub const RC_031: Rule = Rule {
+    id: "RC-031",
+    rev: 1,
+    says: "Every file of a procedure is a blob this ledger recorded, with the size it was recorded at",
+    fix: "upload each file first, then propose with the sha256 upload returned",
+    gem: "rules/RC-031",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(PROC, &["files"], &[]),
+    check: Check::State(files_are_recorded_blobs),
+};
+
+fn files_are_recorded_blobs(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let a = l.item(id)?;
+    if a.voided || a.kind != PROCEDURE {
+        return None;
+    }
+    // uploads are their own batch, so the state before this one has them
+    let blobs = &l.prev().blobs;
+    let Some(files) = files_of_item(a) else {
+        return Some(Witness::at("files"));
+    };
+    files
+        .iter()
+        .any(|f| blobs.get(&f.sha256).is_none_or(|b| b.size != f.size))
+        .then(|| Witness::at("files"))
+}
+
+/// RC-032: what the owner confirmed is what is served, forever: a change is
+/// a new version.
+pub const RC_032: Rule = Rule {
+    id: "RC-032",
+    rev: 1,
+    says: "A live or retired procedure's name, version, files, digest and focus_on never change, by anyone",
+    fix: "propose a new version (the propose op); the owner confirms it",
+    gem: "rules/RC-032",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(PROC, PROCEDURE_CONTENT, &[]),
+    check: Check::State(confirmed_procedure_is_fixed),
+};
+
+fn confirmed_procedure_is_fixed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let (b, a) = (l.before(id)?, l.item(id)?);
+    if b.kind != PROCEDURE || state_of(b) == "proposed" {
+        return None;
+    }
+    PROCEDURE_CONTENT
+        .iter()
+        .copied()
+        .find(|f| b.fields.get(*f) != a.fields.get(*f))
+        .map(Witness::at)
+}
+
+/// RC-033: one record per version of a name.
+pub const RC_033: Rule = Rule {
+    id: "RC-033",
+    rev: 1,
+    says: "A procedure's name and version name one record",
+    fix: "use the next version number (the propose op picks it)",
+    gem: "rules/RC-033",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(PROC, &["name", "version", "voided", "kind"], &[]),
+    check: Check::State(version_unique),
+};
+
+fn version_unique(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    if it.voided || it.kind != PROCEDURE {
+        return None;
+    }
+    let (name, version) = (text(it, "name")?, it.fields.get("version")?);
+    let others: Vec<ItemId> = l
+        .items_with_prefix(&prefix_of(id)?)
+        .into_iter()
+        .filter(|c| {
+            c.id != id
+                && !c.voided
+                && c.kind == PROCEDURE
+                && text(c, "name") == Some(name)
+                && c.fields.get("version") == Some(version)
+        })
+        .map(|c| c.id)
+        .collect();
+    (!others.is_empty()).then(|| Witness::with("version", others))
+}
+
+/// RC-034: who proposed and who confirmed say what the ledger says.
+pub const RC_034: Rule = Rule {
+    id: "RC-034",
+    rev: 1,
+    says: "A procedure's proposed_by is the agent that created it and never changes; confirmed_by is written only by the owner",
+    fix: "leave proposed_by to the propose op and confirmed_by to the owner's confirm",
+    gem: "rules/RC-034",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(PROC, &["proposed_by", "confirmed_by"], &[]),
+    check: Check::State(who_is_the_ledgers),
+};
+
+fn who_is_the_ledgers(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let a = l.item(id)?;
+    if a.kind != PROCEDURE {
+        return None;
+    }
+    let b = l.before(id);
+    let was = |f: &str| b.and_then(|b| b.fields.get(f));
+    if a.fields.get("confirmed_by") != was("confirmed_by") && l.role() != Role::Owner {
+        return Some(Witness::at("confirmed_by"));
+    }
+    let now = a.fields.get("proposed_by");
+    match b {
+        // created in this batch: blank or the writer's own agent name
+        None => now
+            .is_some_and(|v| v.as_str() != Some(l.agent()))
+            .then(|| Witness::at("proposed_by")),
+        Some(_) => (now != was("proposed_by")).then(|| Witness::at("proposed_by")),
+    }
+}
+
+/// RC-035: the next version is the next number, so no proposal can jump
+/// ahead of every later one (and use up the numbers).
+pub const RC_035: Rule = Rule {
+    id: "RC-035",
+    rev: 1,
+    says: "A procedure version written by anyone but the owner is at most one past the highest version of its name",
+    fix: "use the propose op, which picks the next version",
+    gem: "rules/RC-035",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(PROC, &["name", "version"], &[]),
+    check: Check::State(version_is_next),
+};
+
+fn version_is_next(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let a = l.item(id)?;
+    if a.voided || a.kind != PROCEDURE {
+        return None;
+    }
+    // only a write that sets the name or version is judged
+    if let Some(b) = l.before(id)
+        && b.fields.get("name") == a.fields.get("name")
+        && b.fields.get("version") == a.fields.get("version")
+    {
+        return None;
+    }
+    let name = text(a, "name")?;
+    let v = a.fields.get("version")?.as_i64()?;
+    let top = l
+        .items_with_prefix(&prefix_of(id)?)
+        .into_iter()
+        .filter(|c| c.id != id && !c.voided && c.kind == PROCEDURE && text(c, "name") == Some(name))
+        .filter_map(|c| c.fields.get("version").and_then(Value::as_i64))
+        .max()
+        .unwrap_or(0);
+    (v > top + 1).then(|| Witness::at("version"))
+}
+
+/// RC-036: once the owner confirmed a version, it is his: nobody else
+/// changes any field or its state (a retired one cannot be pulled back to
+/// proposed and rewritten under his hash), and he only retires a live one.
+pub const RC_036: Rule = Rule {
+    id: "RC-036",
+    rev: 1,
+    says: "A live or retired procedure changes only by the owner, and the owner only moves it from live to retired",
+    fix: "propose a new version; the owner confirms it and retires the old one",
+    gem: "rules/RC-036",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(PROC, &[], &[]),
+    check: Check::State(confirmed_procedure_is_the_owners),
+};
+
+fn confirmed_procedure_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let (b, a) = (l.before(id)?, l.item(id)?);
+    let was = state_of(b);
+    if b.kind != PROCEDURE || !matches!(was, "live" | "retired") {
+        return None;
+    }
+    let now = state_of(a);
+    if l.role() == Role::Owner {
+        return (now != was && !(was == "live" && now == "retired")).then(|| Witness::at("state"));
+    }
+    if now != was {
+        return Some(Witness::at("state"));
+    }
+    if a.kind != b.kind {
+        return Some(Witness::at("kind"));
+    }
+    let mut keys: Vec<&String> = b.fields.keys().chain(a.fields.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .find(|k| b.fields.get(*k) != a.fields.get(*k))
+        .map(|k| Witness::at(k.as_str()))
+}
+
 /// The records plugin's rule pack.
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "records",
         rules: vec![
             RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
-            RC_012, RC_013, RC_014, RC_020, RC_021, RC_022, RC_023,
+            RC_012, RC_013, RC_014, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031, RC_032, RC_033,
+            RC_034, RC_035, RC_036,
         ],
     }
 }
@@ -728,6 +995,6 @@ mod tests {
         // RuleSet::add checks ids, says, fix and gem
         let mut set = flynnos_tron::clu::RuleSet::default();
         set.add(pack()).unwrap();
-        assert_eq!(set.rules().len(), 18);
+        assert_eq!(set.rules().len(), 25);
     }
 }

@@ -207,3 +207,123 @@ fn a_faked_answer_cannot_put_control_codes_on_the_screen() {
     assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
     assert!(out.contains("m?]0;pwn?"), "{out:?}");
 }
+
+// ------------------------------------------------ portal-enrol-link (FT-253)
+
+/// A box whose config has a Portal listener and a sign-in host.
+fn portal_box(name: &str) -> (Box_, u16) {
+    let b = Box_::new(name);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let path = b.root.join("config/flynnosd.toml");
+    let mut cfg = fs::read_to_string(&path).unwrap();
+    cfg.push_str(&format!(
+        "[portal]\nlisten = \"127.0.0.1:{port}\"\nhosts = [\"portal.example.test\"]\n"
+    ));
+    fs::write(&path, cfg).unwrap();
+    (b, port)
+}
+
+/// One HTTP/1.1 request to the Portal listener, the whole answer as text.
+fn http(port: u16, req: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
+#[test]
+fn portal_enrol_link_says_when_sign_in_is_off() {
+    let mut b = Box_::new("plnk0");
+    let u = uid();
+    b.start(Some(&u));
+    let o = b.owner(&["portal-enrol-link"], Some(&u));
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o).contains("portal_off"), "{}", text(&o));
+}
+
+#[test]
+fn portal_enrol_link_prints_a_link_only_for_root_and_the_listener_signs_in() {
+    let (mut b, port) = portal_box("plnk1");
+    let u = uid();
+    b.start(Some(&u));
+
+    // the first-passkey link, once on the terminal
+    let o = b.owner(&["portal-enrol-link"], Some(&u));
+    assert!(o.status.success(), "{}", text(&o));
+    let out = text(&o);
+    assert!(
+        out.contains("https://portal.example.test/enrol#fos_el_"),
+        "{out}"
+    );
+    assert!(out.contains("enrols the first passkey"), "{out}");
+    // recovery says what it will do
+    let o = b.owner(&["portal-enrol-link", "--recovery"], Some(&u));
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("removes every other passkey"),
+        "{}",
+        text(&o)
+    );
+    let o = b.owner(
+        &["portal-enrol-link", "--recovery", "--keep-other-passkeys"],
+        Some(&u),
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("keeps the existing passkeys"),
+        "{}",
+        text(&o)
+    );
+    // a flag that does not make sense alone: a usage error, exit 2 like every
+    // other parse error of the CLI (tests/cli.rs)
+    let o = b.owner(&["portal-enrol-link", "--keep-other-passkeys"], Some(&u));
+    assert_eq!(o.status.code(), Some(2));
+    assert!(text(&o).contains("--recovery"), "{}", text(&o));
+
+    // the listener is live: no cookie, no way in; the open routes answer
+    let r = http(
+        port,
+        "GET /api/v1/auth/security HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert!(r.starts_with("HTTP/1.1 401"), "{r}");
+    let r = http(
+        port,
+        &format!(
+            "POST /api/v1/auth/signin/begin HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    );
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert!(r.contains("\"rpId\":\"portal.example.test\""), "{r}");
+    assert!(r.contains("\"userVerification\":\"required\""), "{r}");
+    // an agent bearer token is no way in
+    let r = http(
+        port,
+        "GET /api/v1/items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fos_at_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\nConnection: close\r\n\r\n",
+    );
+    assert!(r.starts_with("HTTP/1.1 401"), "{r}");
+    // a cross-site POST is refused before anything else
+    let r = http(
+        port,
+        "POST /api/v1/auth/signout HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+}
+
+#[test]
+fn portal_enrol_link_is_refused_to_a_peer_that_is_not_root() {
+    if running_as_root() {
+        return;
+    }
+    let (mut b, _) = portal_box("plnk2");
+    b.start(None);
+    let o = b.owner(&["portal-enrol-link"], Some(&uid()));
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o).contains("not_permitted"), "{}", text(&o));
+}
