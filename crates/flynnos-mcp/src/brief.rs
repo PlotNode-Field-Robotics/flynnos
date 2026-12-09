@@ -122,6 +122,8 @@ pub fn default_rule_scopes() -> Vec<(String, Vec<String>)> {
     };
     let mut v = set(&["desk-a", "desk-b", "phone"], &["all", "pm"]);
     v.extend(set(&["code", "hook", "runner"], &["all", "code"]));
+    // by name: the settings file is a JSON object, which reads back sorted
+    v.sort();
     v
 }
 

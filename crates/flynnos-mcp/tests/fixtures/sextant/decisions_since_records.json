@@ -14,6 +14,22 @@
  },
  "steps": [
   {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Wire the shed",
+       "status": "todo"
+      }
+     }
+    ]
+   }
+  },
+  {
    "as": "desk-a",
    "call": "brief",
    "args": {},

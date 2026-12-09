@@ -408,14 +408,19 @@ fn run_step(w: &World, i: usize, step: &Value, args: Value) -> Out {
             };
             let who = w.tron.owner(&cli, &proof).expect("a valid owner proof");
             let key = format!("k-gold-{i:03}");
-            let (sc, is_error) = match w.tron.apply_inline(&who, &args["ops"], &key) {
+            let done = w
+                .tron
+                .plan(&who, &args["ops"], None)
+                .map_err(|r| format!("{:?}", r.problems))
+                .and_then(|p| w.tron.apply(&who, p.n, &key).map_err(|e| format!("{e:?}")));
+            let (sc, is_error) = match done {
                 Ok(Done::Applied(a)) => (
                     json!({"created": a.committed.created.iter()
                         .map(|c| flynnos_items::ids::display(c.0)).collect::<Vec<_>>()}),
                     false,
                 ),
                 Ok(_) => (json!({"error": "not applied"}), true),
-                Err(e) => (json!({"error": format!("{e:?}")}), true),
+                Err(e) => (json!({"error": e}), true),
             };
             Out {
                 texts: Vec::new(),
