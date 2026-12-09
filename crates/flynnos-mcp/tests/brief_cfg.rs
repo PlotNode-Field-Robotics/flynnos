@@ -321,8 +321,13 @@ fn make_task(c: &Core<MemStore>, agent: &str) -> String {
 
 #[test]
 fn any_agent_name_is_labelled_agent_in_get_and_brief() {
-    // only desk-a is listed: the others are unknown principals
-    let c = core(build(&file(), None));
+    // only desk-a is listed: the others are unknown principals (gate off so
+    // the writes need no orient first)
+    let f = BriefFile {
+        gate: GateMode::Off,
+        ..file()
+    };
+    let c = core(build(&f, None));
     let names = ["desk-a", "remote-claude", "claude", "stranger"];
     let ids: Vec<(String, String)> = names
         .iter()
