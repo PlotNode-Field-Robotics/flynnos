@@ -14,6 +14,10 @@ pub const RULE: &str = "rule";
 pub const RULE_PREFIX: &str = "RL";
 pub const INSTRUCTION: &str = "instruction";
 pub const INSTRUCTION_PREFIX: &str = "IN";
+/// A procedure (a skill): an instruction-record subtype, one record per
+/// version (Stage 4, F-061.1).
+pub const PROCEDURE: &str = "procedure";
+pub const PROCEDURE_PREFIX: &str = "PRC";
 pub const CHECKPOINT: &str = "checkpoint";
 pub const HANDOFF: &str = "handoff";
 /// Checkpoints and handoffs share one counter.
@@ -44,6 +48,9 @@ pub const RULE_GROUPS: &[&str] = &["W", "D", "C", "S", "H", "A", "T"];
 pub const STRENGTHS: &[&str] = &["safety", "must", "should"];
 /// The state of a rule or an instruction; the first is the default.
 pub const RULE_STATES: &[&str] = &["proposed", "confirmed", "live", "retired"];
+/// The state of a procedure; the first is the default. No `confirmed`: a
+/// procedure goes live on the owner's confirm.
+pub const PROCEDURE_STATES: &[&str] = &["proposed", "live", "retired"];
 /// When a confirmed rule goes live; the first is the default.
 pub const GOES_LIVE: &[&str] = &["on_confirm", "on_switch"];
 /// The instruction files that are chained into FlynnOS.
@@ -60,8 +67,8 @@ pub const PLANS: &[&str] = &["free", "paid", "none"];
 
 /// Every id prefix a loop's `item` may point at.
 pub const ANY_ITEM: &[&str] = &[
-    "FT", "CAT", "AS", "PL", "RD", "CDX", "PJ", "ST", "SP", "F", "D", "RL", "IN", "CP", "OL", "PE",
-    "SV", "DV",
+    "FT", "CAT", "AS", "PL", "RD", "CDX", "PJ", "ST", "SP", "F", "D", "RL", "IN", "PRC", "CP",
+    "OL", "PE", "SV", "DV",
 ];
 
 fn text(max: usize) -> FieldType {
@@ -381,6 +388,95 @@ fn instruction() -> KindSpec {
     }
 }
 
+/// A procedure version: the manifest of its blobs and its digest, and the
+/// confirm path. `confirmed_hash` holds the full digest the owner confirmed.
+fn procedure() -> KindSpec {
+    use crate::procedure::{MAX_FILE_SIZE, MAX_FILES, MAX_NAME, MAX_PATH};
+    KindSpec {
+        name: PROCEDURE.into(),
+        prefix: PROCEDURE_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f(
+                "name",
+                text(MAX_NAME),
+                true,
+                "the skill name: lowercase letters, digits, hyphens",
+            ),
+            f(
+                "version",
+                int(1, 1_000_000),
+                true,
+                "1, 2, ...: one record per version",
+            ),
+            f(
+                "files",
+                FieldType::List {
+                    item: Box::new(FieldType::Object {
+                        fields: vec![
+                            f("path", text(MAX_PATH), true, "SKILL.md or references/x.md"),
+                            f("sha256", text(64), true, "the blob's sha256, 64 hex"),
+                            f("size", int(0, MAX_FILE_SIZE), true, "bytes"),
+                        ],
+                    }),
+                    max_items: MAX_FILES,
+                },
+                true,
+                "the manifest: every file as a blob",
+            ),
+            f(
+                "digest",
+                text(71),
+                true,
+                "sha256: and the manifest's digest, the content hash",
+            ),
+            f(
+                "focus_on",
+                list(10, 54),
+                false,
+                "kinds or tag:<tag> a brief focus names it for",
+            ),
+            f(
+                "state",
+                one_of(PROCEDURE_STATES),
+                false,
+                "default proposed; only the owner confirms",
+            ),
+            f(
+                "confirmed_hash",
+                text(71),
+                false,
+                "the digest the owner confirmed; written only by the owner",
+            ),
+            f(
+                "confirm_note",
+                text(500),
+                false,
+                "the owner's words of the yes, quoted",
+            ),
+            f(
+                "confirmed_by",
+                text(80),
+                false,
+                "who confirmed, and the proof's session; the owner's",
+            ),
+            f(
+                "proposed_by",
+                text(80),
+                false,
+                "the agent that proposed it; set at create",
+            ),
+            f(
+                "retired_by",
+                text(40),
+                false,
+                "the decision or newer version that retired it",
+            ),
+            tags(),
+        ],
+    }
+}
+
 fn checkpoint() -> KindSpec {
     KindSpec {
         name: CHECKPOINT.into(),
@@ -558,6 +654,7 @@ pub fn kind_specs() -> Vec<KindSpec> {
         legacy_decision(),
         rule(),
         instruction(),
+        procedure(),
         checkpoint(),
         handoff(),
         open_loop(),

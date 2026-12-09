@@ -63,6 +63,16 @@ fn open_private(path: &Path, write: bool, create: bool) -> io::Result<File> {
     o.open(path)
 }
 
+/// Only a plain file name may be addressed in the auth dir.
+fn plain_name(name: &str) -> Result<(), StoreError> {
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+        return Err(StoreError::Unsafe(format!(
+            "{name:?} is not a plain file name"
+        )));
+    }
+    Ok(())
+}
+
 fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     // under the exclusive lock, so a leftover temp file is stale: remove it
     // and create a fresh one 0600 (never reuse a file someone else made)
@@ -238,6 +248,50 @@ impl AuthDir {
         let l = self.lock()?;
         l.lock()?;
         let r = self.rmw(f);
+        drop(l);
+        r
+    }
+
+    /// A named file in the auth dir, read under the shared lock. `None` if it
+    /// does not exist. `name` is a plain file name.
+    pub fn read_file(&self, name: &str) -> Result<Option<String>, StoreError> {
+        plain_name(name)?;
+        let l = self.lock()?;
+        l.lock_shared()?;
+        let r = match fs::read_to_string(self.dir.join(name)) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        };
+        drop(l);
+        r
+    }
+
+    /// Read-modify-write a named file under the exclusive lock (the same lock
+    /// as the grant store, so the two never interleave). `f` gets the current
+    /// text and returns a result plus the new bytes to write (`None` = no
+    /// change). Written atomically, 0600. An `Err` from `f` is a damaged file
+    /// (fail closed).
+    pub fn update_file<R>(
+        &self,
+        name: &str,
+        f: impl FnOnce(Option<&str>) -> Result<(R, Option<Vec<u8>>), String>,
+    ) -> Result<R, StoreError> {
+        plain_name(name)?;
+        let l = self.lock()?;
+        l.lock()?;
+        let r = (|| {
+            let cur = match fs::read_to_string(self.dir.join(name)) {
+                Ok(s) => Some(s),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            let (r, new) = f(cur.as_deref()).map_err(StoreError::Corrupt)?;
+            if let Some(bytes) = new {
+                write_atomic(&self.dir, name, &bytes)?;
+            }
+            Ok(r)
+        })();
         drop(l);
         r
     }

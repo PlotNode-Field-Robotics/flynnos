@@ -808,3 +808,37 @@ fn the_view_cache_is_capped() {
     .sum::<usize>();
     assert_eq!(n, 0, "every entry over the cap was removed");
 }
+
+/// A photo marked "turn 90 degrees" is shown upright by the jailed worker's
+/// image page job (FT-290): a 40x20 JPEG comes back 20 wide and 40 tall.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_worker_turns_an_exif_rotated_photo_upright() {
+    use flynnos_preview::viewer::Viewer;
+    let d = TempDir::new();
+    let v = Viewer::new(Some(worker()), d.path().join("cache"));
+    let mut raw = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(40, 20, image::Rgb([9, 99, 9])))
+        .write_to(&mut raw, image::ImageFormat::Jpeg)
+        .unwrap();
+    let raw = raw.into_inner();
+    // big-endian TIFF with one SHORT entry: orientation 6
+    let mut seg =
+        b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
+    let mut jpg = raw[..2].to_vec();
+    jpg.extend_from_slice(&[0xff, 0xe1]);
+    jpg.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
+    jpg.append(&mut seg);
+    jpg.extend_from_slice(&raw[2..]);
+    let id = flynnos_blobs::BlobId::of(&jpg);
+    let o = v.page(&opener(&d, "p.jpg", &jpg), &id, "image/jpeg", 1, 64);
+    let r = result(&o);
+    assert_eq!(r["kind"], "page", "{r}");
+    assert_eq!(
+        (r["width"].as_u64(), r["height"].as_u64()),
+        (Some(20), Some(40)),
+        "{r}"
+    );
+    assert_eq!(r["orig_width"], 40);
+    assert!(o.thumbnail_png().unwrap().starts_with(b"\x89PNG"));
+}

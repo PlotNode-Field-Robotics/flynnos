@@ -1,0 +1,6 @@
+{
+  "permissions": ["activeTab", "scripting", "storage", "identity", "sidePanel", "clipboardWrite"],
+  "host_permissions": ["PORTAL"],
+  "optional_permissions": [],
+  "optional_host_permissions": ["https://github.com/*"]
+}

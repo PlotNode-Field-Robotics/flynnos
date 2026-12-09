@@ -5,6 +5,8 @@ use crate::archive::ArchiveLimits;
 pub struct StoreConfig {
     /// Largest single file accepted.
     pub max_file_bytes: u64,
+    /// Largest upload the ingester takes (never more than `max_file_bytes`).
+    pub max_upload_bytes: u64,
     /// Total bytes of blobs the store will hold.
     pub max_total_bytes: u64,
     /// How long an unreferenced blob survives before GC removes it.
@@ -31,6 +33,7 @@ impl Default for StoreConfig {
     fn default() -> Self {
         StoreConfig {
             max_file_bytes: 512 * 1024 * 1024,
+            max_upload_bytes: 512 * 1024 * 1024,
             max_total_bytes: 32 * 1024 * 1024 * 1024,
             gc_grace_secs: 30 * 24 * 60 * 60,
             archive: ArchiveLimits::default(),

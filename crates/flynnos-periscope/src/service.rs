@@ -231,6 +231,9 @@ pub fn poll_once(
         .iter()
         .filter(|c| cfg.token_id(&c.repo).is_some_and(|id| due.contains(&id)))
         .count();
+    // the job reads of this poll: its share of the hourly headroom, so
+    // tokens on their own schedules never add up past the cap
+    p.set_job_budget(cfg.job_budget_for(polled));
     let before: BTreeMap<String, Option<String>> = p
         .state
         .iter()
@@ -264,6 +267,10 @@ pub fn poll_once(
     for e in &events {
         println!("periscope: event {}", e.line());
     }
+    // the writes this poll calls for, queued before the state that marks
+    // these events seen is saved: a stop in between re-derives them, and
+    // the outbox skips what it already holds
+    crate::deliver::queue(cfg, p, &events, now_ms);
     if let Err(e) = append_events(cfg, &events) {
         eprintln!("periscope: cannot append events.jsonl ({:?})", e.kind());
     }
@@ -395,13 +402,16 @@ pub fn run(cfg: &Config) -> Result<(), String> {
         .map_err(|e| format!("cannot make the state directory ({:?})", e.kind()))?;
     let mut http = https(read_tokens(cfg)?);
     let mut p = load_state(cfg);
+    let mut session: Option<String> = None;
     let mut slots = slots(cfg);
     println!(
-        "periscope: start repos={} tokens={} interval_s={} saved_events={}",
+        "periscope: start repos={} tokens={} interval_s={} saved_events={} job_reads={} ledger={}",
         cfg.repos.len(),
         slots.len(),
         cfg.interval_s,
-        p.events().count()
+        p.events().count(),
+        cfg.job_budget(),
+        if cfg.ledger.is_some() { "on" } else { "off" }
     );
     let mut reload = |id: &TokenId| match cfg.token_path(id) {
         Some(path) => read_token(path),
@@ -419,6 +429,8 @@ pub fn run(cfg: &Config) -> Result<(), String> {
             now_ms(),
             &mut reload,
         );
+        // the ledger writes waiting (none unless `[ledger]` is set)
+        crate::deliver::turn(cfg, &mut session, now_ms());
         sleep_s(next.saturating_sub(start.elapsed().as_secs()));
     }
 }
@@ -469,6 +481,7 @@ mod tests {
             token_file: Some(dir.join("token")),
             tokens: vec![],
             repos: vec![RepoCfg::new("example/app", "core")],
+            ledger: None,
         }
     }
 
@@ -977,5 +990,104 @@ mod tests {
         assert_eq!(token_of_path(&cfg, "/repos/example-other/x"), None);
         assert_eq!(token_of_path(&cfg, "/user"), None);
         let _ = fs::remove_dir_all(&cfg.state_dir);
+    }
+
+    /// Every repository always has unfinished runs, so every poll would
+    /// read job lists if its budget let it; counts every request.
+    struct Busy {
+        sent: usize,
+        jobs: usize,
+    }
+    impl Transport for Busy {
+        fn send(&mut self, path: &str, _: Option<&str>, _: &Secret) -> Result<Resp, String> {
+            self.sent += 1;
+            let body = if path.contains("/jobs") {
+                self.jobs += 1;
+                "{\"jobs\": []}".to_string()
+            } else if path.contains("/actions/runs") {
+                let runs: Vec<serde_json::Value> = (1..=5)
+                    .map(|i| {
+                        json!({"id": i, "name": "ci", "head_branch": "f", "event": "push",
+                                   "status": "in_progress", "conclusion": null,
+                                   "created_at": "2026-01-10T12:00:00Z",
+                                   "updated_at": "2026-01-10T12:00:00Z", "html_url": ""})
+                    })
+                    .collect();
+                json!({"workflow_runs": runs}).to_string()
+            } else {
+                "[]".to_string()
+            };
+            Ok(Resp {
+                status: 200,
+                etag: None,
+                body,
+                retry_after_s: None,
+            })
+        }
+    }
+
+    /// Three owners' tokens on drifted schedules: the job reads of each
+    /// poll are its share of the headroom, so an hour stays within the cap.
+    fn drifted(repos: usize, interval_s: u64, name: &str) -> (usize, usize) {
+        let owners = ["example-a", "example-b", "example-c"];
+        let mut cfg = tmp_cfg(name);
+        cfg.token_file = None;
+        cfg.interval_s = interval_s;
+        cfg.tokens = owners
+            .iter()
+            .map(|o| crate::config::OwnerToken {
+                owner: (*o).into(),
+                token_file: cfg.state_dir.join(o),
+            })
+            .collect();
+        cfg.repos = (0..repos)
+            .map(|i| RepoCfg::new(&format!("{}/r{i}", owners[i % 3]), "core"))
+            .collect();
+        cfg.check_tokens().unwrap();
+        cfg.check_rate().unwrap();
+        let mut tokens =
+            crate::config::Tokens::new(owners.iter().map(|o| TokenId::Owner((*o).into())));
+        for o in owners {
+            tokens.set(TokenId::Owner(o.into()), Secret::new("tok-SYNTHETIC"));
+        }
+        let mut p = Periscope::new(cfg.repos.clone());
+        let mut http = Authed::new(tokens, Busy { sent: 0, jobs: 0 });
+        let mut slots = slots(&cfg);
+        for (k, s) in slots.iter_mut().enumerate() {
+            s.due_s = k as u64 * 23; // drifted apart
+        }
+        for now_s in 0..3600 {
+            if slots.iter().any(|s| s.due_s <= now_s) {
+                turn(
+                    &cfg,
+                    &mut p,
+                    &mut http,
+                    &mut slots,
+                    now_s,
+                    1_000,
+                    &mut no_reload,
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&cfg.state_dir);
+        (http.inner().sent, http.inner().jobs)
+    }
+
+    #[test]
+    fn drifted_tokens_stay_within_the_hourly_cap() {
+        // 15 repositories, 3 owners, every 70 s: the lists alone are near
+        // the cap; a whole job budget per poll per token would pass it
+        let (sent, _) = drifted(15, 70, "drift-tight");
+        assert!(
+            sent as u64 <= crate::config::MAX_REQUESTS_PER_HOUR,
+            "{sent}"
+        );
+        // with room to spare the jobs are read, and the cap still holds
+        let (sent, jobs) = drifted(15, 300, "drift-room");
+        assert!(jobs > 0);
+        assert!(
+            sent as u64 <= crate::config::MAX_REQUESTS_PER_HOUR,
+            "{sent}"
+        );
     }
 }

@@ -29,6 +29,9 @@ pub struct AttachOptions {
     /// Store the photo's GPS position in the record. Default false: GPS is
     /// reported by previews but not kept (F-009: only for place-tied tickets).
     pub keep_gps: bool,
+    /// Where the content came from; kept on the record and shown with the
+    /// outside label (FT-293). Default `Own`.
+    pub origin: crate::origin::Origin,
 }
 
 /// What a GC sweep did.
@@ -324,6 +327,7 @@ impl AttachmentStore {
             added_by: added_by.to_string(),
             added_at: self.clock.now_secs(),
             added_at_untrusted: !self.time_ok(),
+            origin: opts.origin,
             gps_microdeg: gps,
             forgotten: false,
         };
@@ -554,9 +558,9 @@ impl AttachmentStore {
 }
 
 /// For a record that failed to decode: the blob hash it names, if its header
-/// is a readable version 1 one (magic, version, id, then the 32 byte hash).
+/// is a readable version 1 or 2 one (magic, version, id, then the 32 byte hash).
 fn blob_of_damaged(bytes: &[u8]) -> Option<BlobId> {
-    if bytes.get(0..4)? != MAGIC || *bytes.get(4)? != VERSION {
+    if bytes.get(0..4)? != MAGIC || !matches!(*bytes.get(4)?, 1..=VERSION) {
         return None;
     }
     let h: [u8; 32] = bytes.get(13..45)?.try_into().ok()?;

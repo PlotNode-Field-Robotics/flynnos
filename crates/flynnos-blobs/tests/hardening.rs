@@ -360,7 +360,7 @@ fn unreadable_quarantine_blocks_all_deletion() {
         .unwrap()
         .path();
     let mut b = std::fs::read(&rec).unwrap();
-    b[4] = 2;
+    b[4] = 3; // one past the current format (v2)
     std::fs::write(&rec, b).unwrap();
     assert!(open(&d2, &c).gc().unwrap().quarantine_blocked);
 }

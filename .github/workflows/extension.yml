@@ -1,0 +1,53 @@
+# Chrome extension (Portal stage 9): build the unpacked folder and upload it.
+# The checks (typecheck, lint, tests, manifest guard, privacy) run in the
+# required `ci` workflow; this one only makes the downloadable artifact.
+name: extension
+
+on:
+  pull_request:
+    paths:
+      - "extension/**"
+      - ".github/workflows/extension.yml"
+  push:
+    branches: [main]
+    paths:
+      - "extension/**"
+      - ".github/workflows/extension.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extension-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: extension
+
+jobs:
+  artifact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - name: Install (lockfile, no scripts)
+        run: npm ci --ignore-scripts
+      - name: Build (placeholder Portal address)
+        run: npm run build
+      - name: Upload the unpacked extension
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flynnos-extension-unpacked
+          path: extension/dist
+          if-no-files-found: error
+          retention-days: 14
