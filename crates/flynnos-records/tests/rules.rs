@@ -995,7 +995,33 @@ fn decisions_supersede_in_their_own_series_and_the_old_series_is_append_only() {
         );
     }
     assert_eq!(field(&t, "D-1", "md"), json!("text"));
-    // nor hidden, and a checkpoint is the same
+    // nor a "new import" by hand: only a record that came from an import, with
+    // a new import_hash, takes a newer copy of its section
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([upd(&t, "D-1", json!({"md":"x","import_hash":"abc"}))]),
+        ),
+        &["RC-014"],
+    );
+    let c = ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"create","kind":"legacy_decision","fields":{"title":"imported","md":"v1",
+            "import_key":"ea:docs/decisions.md#D-002","import_hash":"h1"}}]),
+    ));
+    let d2 = flynnos_items::ids::display(c.created[0].0);
+    refused(
+        run(&t, &agent(), json!([upd(&t, &d2, json!({"md":"v2"}))])),
+        &["RC-014"],
+    );
+    ok(run(
+        &t,
+        &agent(),
+        json!([upd(&t, &d2, json!({"md":"v2","import_hash":"h2"}))]),
+    ));
+    // nor hidden, and a checkpoint is never changed
     refused(
         run(
             &t,

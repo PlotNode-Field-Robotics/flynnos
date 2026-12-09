@@ -481,24 +481,40 @@ fn words_have_a_label(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         .then(|| Witness::at("words_label"))
 }
 
-/// RC-014: append-only kinds are never changed once written, by anyone. (The
-/// schema's `append_only` only makes a plain create merge-safe; this is what
-/// keeps the record itself fixed.)
+/// RC-014: append-only kinds are not changed once written. (The schema's
+/// `append_only` only makes a plain create merge-safe; this keeps the record
+/// itself fixed.) A checkpoint is never changed. A legacy decision changes
+/// only when the importer brings in a newer copy of the same section: the
+/// record has an `import_key` and the change carries a new `import_hash`
+/// (the nightly copy keeps the repo and FlynnOS in step). That is a guard
+/// against hand edits, not against a determined agent.
 pub const RC_014: Rule = Rule {
     id: "RC-014",
     rev: 1,
-    says: "A legacy decision or a checkpoint is never changed after it is written",
+    says: "A checkpoint is never changed after it is written, and a legacy decision changes only by a new import of its section",
     fix: "write a new record; a correction to a decision is a new decision that supersedes it",
     gem: "rules/RC-014",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
     watch: watch(&[LEGACY_DECISION, CHECKPOINT], &[], &[]),
-    check: Check::Change(never_changed),
+    check: Check::State(never_changed),
 };
 
-fn never_changed(c: &Change<'_>) -> Option<Witness> {
-    let b = c.before.items.get(&c.item)?;
-    matches!(b.kind.as_str(), LEGACY_DECISION | CHECKPOINT).then(|| Witness::at(c.field))
+fn never_changed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let (b, a) = (l.before(id)?, l.item(id)?);
+    let same = b.fields == a.fields
+        && b.voided == a.voided
+        && b.closed.is_some() == a.closed.is_some()
+        && b.kind == a.kind;
+    if same {
+        return None;
+    }
+    let reimport = b.kind == LEGACY_DECISION
+        && a.kind == LEGACY_DECISION
+        && !a.voided
+        && present(b, "import_key")
+        && text(b, "import_hash") != text(a, "import_hash");
+    (!reimport).then(|| Witness::at("md"))
 }
 
 // ------------------------------------------------------------- rule fields
