@@ -659,3 +659,24 @@ fn a_stuck_random_source_refuses_a_plan_instead_of_hanging() {
     assert_eq!(e.problems.len(), 1);
     assert_eq!(e.problems[0].code, "unavailable");
 }
+
+#[test]
+fn inline_apply_records_a_reason_on_capture_and_create() {
+    let t = boot(MemStore::new());
+    seed(&t);
+    let a = Principal::mcp("a", "s");
+    let ops = json!([{"op": "capture", "subject": "an idea", "reason": "asked in chat"}]);
+    t.apply_inline(&a, &ops, "inline-why-1").unwrap();
+    t.reader().read(|v, _| {
+        let j = v.journal.values().last().unwrap();
+        assert_eq!(j.blob["reasons"]["0"], "asked in chat");
+    });
+    // a blank reason is still refused, at the op's reason
+    let bad = json!([{"op": "capture", "subject": "another", "reason": "  "}]);
+    match t.apply_inline(&a, &bad, "inline-why-2") {
+        Err(flynnos_tron::ApplyErr::Refused(r)) => {
+            assert_eq!(r.problems[0].path, "/ops/0/reason")
+        }
+        _ => panic!("blank reason should be refused"),
+    }
+}
