@@ -1672,3 +1672,56 @@ fn an_op_that_inherits_a_stale_read_still_conflicts_on_fields_changed_since() {
     assert!(s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({})).is_err());
     assert_eq!(fields(&s, "FT-1")["subject"], json!("b again"));
 }
+
+#[test]
+fn update_append_body_adds_text_and_set_body_that_drops_most_warns() {
+    let s = mem();
+    let long = "line one of a long synthetic body. ".repeat(4);
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"x","body":long}}]),
+    );
+    let a = actor("a");
+    // append_body keeps the old text and adds the new after a newline, no warning
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"update","id":"FT-1","expected_version":"v:1","append_body":"extra"}]),
+        )
+        .unwrap_or_else(|e| panic!("plan refused: {:?}", e.problems));
+    assert!(!p.warnings.iter().any(|w| w.code == "body_shrinks"));
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({})).unwrap();
+    assert_eq!(fields(&s, "FT-1")["body"], json!(format!("{long}\nextra")));
+    // set.body much shorter than the old body warns, and still plans
+    let v = format!("v:{}", version(&s, "FT-1"));
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"body":"tiny"}}]),
+        )
+        .unwrap();
+    assert!(p.warnings.iter().any(|w| w.code == "body_shrinks"));
+    // a modest edit does not warn
+    let keep = "line one of a long synthetic body. ".repeat(3);
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"body":keep}}]),
+        )
+        .unwrap();
+    assert!(!p.warnings.iter().any(|w| w.code == "body_shrinks"));
+    // append_body together with set.body is refused
+    let e = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"body":"a"},"append_body":"b"}]),
+        )
+        .unwrap_err();
+    assert_eq!(e.problems[0].code, "invalid_argument");
+}
+
