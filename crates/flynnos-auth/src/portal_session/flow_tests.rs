@@ -681,38 +681,49 @@ fn guessing_enrol_links_costs_nothing_and_finds_nothing() {
 
 #[test]
 fn the_client_key_is_the_real_address() {
+    fn ck(peer: &str, xff: Option<&str>) -> String {
+        client_key(peer.parse::<std::net::IpAddr>().unwrap(), xff)
+    }
     // from the proxy on this machine: the last X-Forwarded-For entry is the
     // one Caddy added
     assert_eq!(
-        client_key("127.0.0.1", Some("203.0.113.9, 192.0.2.44")),
+        ck("127.0.0.1", Some("203.0.113.9, 192.0.2.44")),
         "192.0.2.44"
     );
-    assert_eq!(client_key("127.0.0.1", Some("192.0.2.44")), "192.0.2.44");
-    assert_eq!(client_key("::1", Some("192.0.2.44")), "192.0.2.44");
+    assert_eq!(ck("127.0.0.1", Some("192.0.2.44")), "192.0.2.44");
+    assert_eq!(ck("::1", Some("192.0.2.44")), "192.0.2.44");
     assert_eq!(
-        client_key("::ffff:127.0.0.1", Some("192.0.2.44")),
+        ck("::ffff:127.0.0.1", Some("192.0.2.44")),
         "192.0.2.44",
         "a mapped loopback peer is still the proxy"
     );
     // junk or missing header: the peer
-    assert_eq!(client_key("127.0.0.1", Some("not an ip")), "127.0.0.1");
-    assert_eq!(client_key("127.0.0.1", None), "127.0.0.1");
+    assert_eq!(ck("127.0.0.1", Some("not an ip")), "127.0.0.1");
+    assert_eq!(ck("127.0.0.1", None), "127.0.0.1");
     // a peer that is not the proxy cannot choose its own key
-    assert_eq!(client_key("192.0.2.7", Some("203.0.113.9")), "192.0.2.7");
+    assert_eq!(ck("192.0.2.7", Some("203.0.113.9")), "192.0.2.7");
     // IPv4-mapped IPv6 clients key like their IPv4 address
-    assert_eq!(
-        client_key("127.0.0.1", Some("::ffff:192.0.2.44")),
-        "192.0.2.44"
-    );
-    assert_eq!(client_key("::ffff:192.0.2.7", None), "192.0.2.7");
+    assert_eq!(ck("127.0.0.1", Some("::ffff:192.0.2.44")), "192.0.2.44");
+    assert_eq!(ck("::ffff:192.0.2.7", None), "192.0.2.7");
     // IPv6 clients share a bucket per /64
     assert_eq!(
-        client_key("::1", Some("2001:db8:1:2:aaaa::1")),
-        client_key("::1", Some("2001:db8:1:2:bbbb::9"))
+        ck("::1", Some("2001:db8:1:2:aaaa::1")),
+        ck("::1", Some("2001:db8:1:2:bbbb::9"))
     );
+    // the whole header value, several hops: the last entry still wins, and
+    // padding around it does not matter
+    assert_eq!(
+        ck(
+            "127.0.0.1",
+            Some("198.51.100.1,203.0.113.9 ,  192.0.2.44  ")
+        ),
+        "192.0.2.44"
+    );
+    // a trailing comma leaves an empty last entry: not an address, so the peer
+    assert_eq!(ck("127.0.0.1", Some("192.0.2.44,")), "127.0.0.1");
     assert_ne!(
-        client_key("::1", Some("2001:db8:1:2::1")),
-        client_key("::1", Some("2001:db8:1:3::1"))
+        ck("::1", Some("2001:db8:1:2::1")),
+        ck("::1", Some("2001:db8:1:3::1"))
     );
 }
 

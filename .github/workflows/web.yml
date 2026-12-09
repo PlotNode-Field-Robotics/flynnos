@@ -1,0 +1,160 @@
+# CI for the Portal web app (web/). All of it runs on GitHub (SO-4).
+#
+# - `check`: install from the lockfile with install scripts off, svelte-check
+#   (warnings fail), ESLint, build, bundle-size report (a report, not a gate:
+#   D-009 #8), and the privacy gate over dist/.
+# - `e2e`: Playwright on Chromium and WebKit, each at 1440 px and 390 px,
+#   against the built shell served by a local static server that sends the
+#   same security headers as Caddy (read from deploy/caddy/Caddyfile.template).
+#   Any securitypolicyviolation fails the run (F-065.6, crash-class). Axe and
+#   screenshots are report-only (F-040).
+# - `audit`: npm audit and OSV over the lockfile, report only.
+#
+# This workflow is called by ci.yml when web/** or deploy/caddy/** changes, so
+# `check` and `e2e` are part of the required `ci` check (RL-44: a CSP violation
+# blocks). It can also be run by hand.
+name: web
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: web
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install from the lockfile, scripts off
+        run: npm ci --ignore-scripts
+
+      - name: svelte-check (warnings fail)
+        run: npm run check
+
+      - name: ESLint (includes the anti-skip rule for e2e/)
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Bundle size (report)
+        run: |
+          {
+            echo "### Bundle size"
+            echo
+            npm run --silent size
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Privacy gate over dist/
+        run: npm run --silent privacy
+
+      - name: The build id is the commit
+        run: |
+          id=$(node -p "require('./dist/build.json').build_id")
+          echo "build id: $id"
+          test "$id" = "${GITHUB_SHA::12}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  e2e:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install from the lockfile, scripts off
+        run: npm ci --ignore-scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Playwright browsers (Chromium and WebKit)
+        run: npx playwright install --with-deps chromium webkit
+
+      - name: Run the shell tests at 1440 and 390
+        # a CSP violation, a failed check or a skipped test fails this step
+        run: npx playwright test
+
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo "### Playwright"
+            echo
+            echo "Axe findings are attached to each run in the report (report only)."
+            echo "Screenshots are in the \`web-e2e-report\` artifact under screens/."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: web-e2e-report
+          path: |
+            web/e2e-report
+            web/test-results
+          if-no-files-found: ignore
+          retention-days: 7
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true # report only, never blocks (RL-37)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: npm audit (report)
+        run: |
+          {
+            echo "### npm audit"
+            echo
+            echo '```'
+            npm audit --package-lock-only 2>&1 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: OSV (report)
+        run: |
+          {
+            echo "### OSV"
+            echo
+            node scripts/osv-report.mjs
+          } >> "$GITHUB_STEP_SUMMARY"

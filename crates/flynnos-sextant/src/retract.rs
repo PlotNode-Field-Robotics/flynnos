@@ -88,7 +88,7 @@ pub fn classify(item: &ItemState) -> RClass {
         RClass::Safety
     } else if matches!(
         item.kind.as_str(),
-        "decision" | "legacy_decision" | "rule" | "instruction" | "question"
+        "decision" | "legacy_decision" | "rule" | "instruction" | "procedure" | "question"
     ) {
         RClass::Behavioural
     } else {
@@ -599,7 +599,13 @@ mod tests {
             classify(&item("rule", json!({"strength":"safety"}), vec![])),
             RClass::Safety
         );
-        for k in ["rule", "instruction", "decision", "legacy_decision"] {
+        for k in [
+            "rule",
+            "instruction",
+            "procedure",
+            "decision",
+            "legacy_decision",
+        ] {
             assert_eq!(
                 classify(&item(k, json!({"strength":"must"}), vec![])),
                 RClass::Behavioural,
