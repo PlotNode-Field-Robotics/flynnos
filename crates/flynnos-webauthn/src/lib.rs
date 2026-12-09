@@ -10,6 +10,11 @@
 //! required. No HTTP, no storage, no clock, no randomness: callers pass
 //! `now_ms` and random bytes, so every rule is testable.
 //!
+//! The HTTP stage must ask the browser for attestation `"none"` (the
+//! `attestation` option of `navigator.credentials.create`), set
+//! `userVerification: "required"`, and list only ES256 (-7) and EdDSA (-8) in
+//! `pubKeyCredParams`. This crate refuses anything else regardless.
+//!
 //! - [`cbor`]: the CBOR subset WebAuthn uses. Fuzzed.
 //! - [`client_data`]: clientDataJSON. Fuzzed.
 //! - [`authdata`], [`key`]: authenticatorData and COSE keys.

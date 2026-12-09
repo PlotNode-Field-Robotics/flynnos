@@ -64,6 +64,15 @@ pub struct EnrolLink {
     pub expires: i64,
     /// Failed enrol attempts; the link dies at [`super::MAX_LINK_TRIES`].
     pub tries: u32,
+    /// Recovery links: when used, remove every passkey that existed before.
+    /// Added after the first v1 files existed: a file without it reads as
+    /// true (the safe default), so no migration is needed.
+    #[serde(default = "default_true")]
+    pub revoke_other_passkeys: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +147,10 @@ mod tests {
         assert_eq!(s.generation, 4);
         assert_eq!(s.passkeys[0].label, "test phone");
         assert_eq!(s.enrol_links[0].kind, LinkKind::Recovery);
+        assert!(
+            s.enrol_links[0].revoke_other_passkeys,
+            "a v1 file without the field reads as true"
+        );
         let again = PortalState::from_json(std::str::from_utf8(&s.to_json()).unwrap()).unwrap();
         assert_eq!(again, s);
     }

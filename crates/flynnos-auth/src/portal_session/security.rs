@@ -6,9 +6,11 @@
 //! scanner over it.
 
 use super::model::PortalState;
-use super::service::PortalError;
+use super::principal::PortalPrincipal;
+use super::service::{Portal, PortalError};
 use crate::engine::revoke_grant;
 use crate::state::State;
+use flynnos_webauthn::VerifiedAssertion;
 use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -103,10 +105,19 @@ pub fn security_page(portal: &PortalState, grants: &State, current_session: &str
     }
 }
 
-/// Remove a passkey and every session it started. Refuses the last one
-/// (recovery is an owner-minted link, which needs no passkey, but a lone
-/// passkey is never removed by one tap).
-pub fn revoke_passkey(st: &mut PortalState, id: &str) -> Result<(), PortalError> {
+/// Remove a passkey and every session it started. Needs a fresh passkey
+/// check bound to this session (`Portal::finish_reauth`), which it consumes:
+/// a stolen cookie alone cannot delete the owner's passkeys. Refuses the
+/// last one (recovery is an owner-minted link, which needs no passkey, but a
+/// lone passkey is never removed by one tap).
+pub fn revoke_passkey(
+    st: &mut PortalState,
+    who: &PortalPrincipal,
+    proof: VerifiedAssertion,
+    id: &str,
+    now: i64,
+) -> Result<(), PortalError> {
+    Portal::check_proof(st, who, &proof, now)?;
     let i = st
         .passkeys
         .iter()
@@ -142,7 +153,21 @@ pub fn sign_out_everywhere(st: &mut PortalState) -> usize {
     n
 }
 
-/// Revoke one agent grant from the page.
-pub fn revoke_token(grants: &mut State, id: &str, now: i64) -> bool {
-    revoke_grant(grants, id, "revoked on the security page", now)
+/// Revoke one agent grant from the page. Needs the same fresh passkey check
+/// as `revoke_passkey`, consumed here. `Ok(false)`: no such live grant.
+pub fn revoke_token(
+    portal: &PortalState,
+    grants: &mut State,
+    who: &PortalPrincipal,
+    proof: VerifiedAssertion,
+    id: &str,
+    now: i64,
+) -> Result<bool, PortalError> {
+    Portal::check_proof(portal, who, &proof, now)?;
+    Ok(revoke_grant(
+        grants,
+        id,
+        "revoked on the security page",
+        now,
+    ))
 }

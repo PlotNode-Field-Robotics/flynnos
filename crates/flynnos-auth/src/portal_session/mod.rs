@@ -30,7 +30,16 @@
 //!    session is never an approval (approvals run their own fresh ceremony).
 //! 7. Portal routes accept only the cookie, agent routes only the bearer
 //!    token; the writer name is decided from the credential alone.
-//! 8. Sign-in work is rate limited per address and overall.
+//! 8. Sign-in work is rate limited per client address (spent on every call;
+//!    the key is the real client IP from Caddy, see [`client_key`]) and
+//!    overall (spent only by failed finishes, so strangers cannot lock Flynn
+//!    out). Enrol links are checked before anything is spent. The limiter
+//!    clock is monotonic.
+//!    Revoking a passkey or an agent token needs a fresh passkey check
+//!    bound to the session; sign out everywhere needs only the cookie.
+//!
+//! The HTTP stage must request attestation `"none"` and user verification
+//! `"required"` from the browser (see `flynnos-webauthn`).
 //! 9. Nothing the security page returns is token-shaped ([`leak_scan`]).
 
 pub mod model;
@@ -46,7 +55,7 @@ pub use principal::{
 };
 pub use service::{
     AssertionAnswer, Authenticated, OwnerPath, Portal, PortalConfig, PortalError,
-    RegistrationAnswer, SignedIn,
+    RegistrationAnswer, SignedIn, client_key,
 };
 pub use store::PortalStore;
 

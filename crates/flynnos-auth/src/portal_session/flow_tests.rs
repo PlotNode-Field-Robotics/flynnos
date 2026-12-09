@@ -5,7 +5,7 @@ use super::security::*;
 use super::*;
 use crate::CounterRng;
 use flynnos_webauthn::synth::{Authenticator, Fmt};
-use flynnos_webauthn::{RelyingParty, b64};
+use flynnos_webauthn::{RelyingParty, VerifiedAssertion, b64};
 
 const NOW: i64 = 1_000_000;
 const ADDR: &str = "192.0.2.10";
@@ -14,8 +14,11 @@ fn rp() -> RelyingParty {
     RelyingParty::new("portal.example.test", "https://portal.example.test").unwrap()
 }
 
+/// Roomy per-address limits: most tests make many calls from one address.
 fn portal() -> Portal {
-    Portal::new(PortalConfig::new(rp()))
+    let mut cfg = PortalConfig::new(rp());
+    cfg.per_addr_burst = 1000;
+    Portal::new(cfg)
 }
 
 fn owner() -> OwnerPath {
@@ -104,6 +107,34 @@ fn who(
     )
 }
 
+/// A fresh passkey check for this session (the proof for add/revoke).
+fn reauth(
+    p: &mut Portal,
+    st: &mut PortalState,
+    rng: &CounterRng,
+    a: &mut Authenticator,
+    me: &PortalPrincipal,
+    now: i64,
+) -> VerifiedAssertion {
+    let i = p.begin_reauth(st, me, rng, now, ADDR).unwrap();
+    let ch = b64::decode(&i.challenge_b64).unwrap();
+    let x = a.assert(&rp(), &ch);
+    p.finish_reauth(
+        st,
+        me,
+        &AssertionAnswer {
+            challenge_id: &i.id,
+            credential_id: &x.credential_id,
+            authenticator_data: &x.authenticator_data,
+            client_data_json: &x.client_data_json,
+            signature: &x.signature,
+        },
+        now,
+        ADDR,
+    )
+    .unwrap()
+}
+
 /// A state with one enrolled passkey and its signed-in session.
 fn enrolled() -> (Portal, PortalState, CounterRng, Authenticator, SignedIn) {
     let mut p = portal();
@@ -111,7 +142,7 @@ fn enrolled() -> (Portal, PortalState, CounterRng, Authenticator, SignedIn) {
     let rng = CounterRng::default();
     let mut a = phone();
     let link = p
-        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, NOW)
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, false, NOW)
         .unwrap();
     let s = enrol(&mut p, &mut st, &rng, &link, &a, NOW).unwrap();
     a.counter = 0;
@@ -153,7 +184,7 @@ fn a_link_works_once_and_a_stranger_gets_nothing() {
     let mut st = PortalState::default();
     let rng = CounterRng::default();
     let link = p
-        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, NOW)
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, false, NOW)
         .unwrap();
     // a made-up link, a link-shaped guess, no link
     for bad in ["", "nonsense", &format!("{ENROL_LINK}{}", "A".repeat(43))] {
@@ -176,10 +207,10 @@ fn first_link_only_while_no_passkey_exists() {
     let mut st = PortalState::default();
     let rng = CounterRng::default();
     let l1 = p
-        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, NOW)
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, false, NOW)
         .unwrap();
     let l2 = p
-        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, NOW)
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, false, NOW)
         .unwrap();
     enrol(&mut p, &mut st, &rng, &l1, &phone(), NOW).unwrap();
     // the other first-link died with the first enrol
@@ -188,7 +219,7 @@ fn first_link_only_while_no_passkey_exists() {
         Some(PortalError::BadLink)
     );
     assert_eq!(
-        p.mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, NOW + 2)
+        p.mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, false, NOW + 2)
             .err(),
         Some(PortalError::AlreadyEnrolled)
     );
@@ -200,7 +231,7 @@ fn links_expire_and_die_after_failed_tries() {
     let mut st = PortalState::default();
     let rng = CounterRng::default();
     let link = p
-        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, NOW)
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, false, NOW)
         .unwrap();
     let late = NOW + ENROL_LINK_TTL_MS + 1;
     assert_eq!(
@@ -354,7 +385,7 @@ fn recovery_enrols_a_passkey_and_signs_everyone_else_out() {
     let (mut p, mut st, rng, mut a, s) = enrolled();
     let s_other = signin(&mut p, &mut st, &rng, &mut a, None, NOW + 2).unwrap();
     let link = p
-        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::Recovery, NOW + 3)
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::Recovery, false, NOW + 3)
         .unwrap();
     let new = laptop();
     let s_new = enrol(&mut p, &mut st, &rng, &link, &new, NOW + 4).unwrap();
@@ -372,7 +403,7 @@ fn recovery_enrols_a_passkey_and_signs_everyone_else_out() {
 fn the_same_credential_cannot_be_enrolled_twice() {
     let (mut p, mut st, rng, a, _) = enrolled();
     let link = p
-        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::Recovery, NOW + 3)
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::Recovery, false, NOW + 3)
         .unwrap();
     assert_eq!(
         enrol(&mut p, &mut st, &rng, &link, &a, NOW + 4).err(),
@@ -413,10 +444,10 @@ fn sign_out_revoke_and_everywhere() {
 }
 
 #[test]
-fn revoking_a_passkey_ends_its_sessions_but_never_the_last() {
+fn revoking_a_passkey_needs_a_fresh_check_ends_its_sessions_but_never_the_last() {
     let (mut p, mut st, rng, _a, s) = enrolled();
     let link = p
-        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::Recovery, NOW + 3)
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::Recovery, false, NOW + 3)
         .unwrap();
     let mut second = laptop();
     let s2 = enrol(&mut p, &mut st, &rng, &link, &second, NOW + 4).unwrap();
@@ -427,19 +458,98 @@ fn revoking_a_passkey_ends_its_sessions_but_never_the_last() {
     let mut a = phone();
     a.counter = st.passkeys[0].counter;
     let s1 = signin(&mut p, &mut st, &rng, &mut a, None, NOW + 6).unwrap();
-    assert!(who(&p, &st, &s1, NOW + 7).is_ok());
+    let me = who(&p, &st, &s1, NOW + 7).unwrap().principal;
 
-    revoke_passkey(&mut st, &second_id).unwrap();
-    assert!(who(&p, &st, &s2, NOW + 8).is_err(), "its session ended");
-    assert!(who(&p, &st, &s1, NOW + 8).is_ok());
+    // a stale proof is refused and nothing is removed
+    let old = reauth(&mut p, &mut st, &rng, &mut a, &me, NOW + 8);
     assert_eq!(
-        revoke_passkey(&mut st, &first_id),
+        revoke_passkey(&mut st, &me, old, &second_id, NOW + 8 + REAUTH_FRESH_MS + 1),
+        Err(PortalError::NeedsExistingPasskey)
+    );
+    assert_eq!(st.passkeys.len(), 2);
+
+    let proof = reauth(&mut p, &mut st, &rng, &mut a, &me, NOW + 9);
+    revoke_passkey(&mut st, &me, proof, &second_id, NOW + 9).unwrap();
+    assert!(who(&p, &st, &s2, NOW + 10).is_err(), "its session ended");
+    assert!(who(&p, &st, &s1, NOW + 10).is_ok());
+
+    let proof = reauth(&mut p, &mut st, &rng, &mut a, &me, NOW + 11);
+    assert_eq!(
+        revoke_passkey(&mut st, &me, proof, &first_id, NOW + 11),
         Err(PortalError::LastPasskey)
     );
-    assert_eq!(revoke_passkey(&mut st, "nope"), Err(PortalError::NotFound));
+    let proof = reauth(&mut p, &mut st, &rng, &mut a, &me, NOW + 12);
+    assert_eq!(
+        revoke_passkey(&mut st, &me, proof, "nope", NOW + 12),
+        Err(PortalError::NotFound)
+    );
     // a revoked passkey cannot sign in
-    let r = signin(&mut p, &mut st, &rng, &mut second, None, NOW + 9);
+    let r = signin(&mut p, &mut st, &rng, &mut second, None, NOW + 13);
     assert_eq!(r.err(), Some(PortalError::UnknownCredential));
+}
+
+/// A proof made for one session cannot revoke from another session.
+#[test]
+fn a_revoke_proof_is_bound_to_its_session() {
+    let (mut p, mut st, rng, mut a, s) = enrolled();
+    let me = who(&p, &st, &s, NOW + 1).unwrap().principal;
+    let s2 = signin(&mut p, &mut st, &rng, &mut a, None, NOW + 2).unwrap();
+    let other = who(&p, &st, &s2, NOW + 3).unwrap().principal;
+    let proof = reauth(&mut p, &mut st, &rng, &mut a, &me, NOW + 4);
+    let mut grants = crate::State::default();
+    assert_eq!(
+        revoke_token(&st, &mut grants, &other, proof, "x", NOW + 5),
+        Err(PortalError::NeedsExistingPasskey)
+    );
+}
+
+#[test]
+fn recovery_removes_the_old_passkeys_unless_told_not_to() {
+    // default (true): the old passkey stops working
+    let (mut p, mut st, rng, mut a, _s) = enrolled();
+    let link = p
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::Recovery, true, NOW + 3)
+        .unwrap();
+    let new = laptop();
+    let s_new = enrol(&mut p, &mut st, &rng, &link, &new, NOW + 4).unwrap();
+    assert_eq!(st.passkeys.len(), 1);
+    assert_eq!(st.passkeys[0].id, s_new.passkey_id);
+    let r = signin(&mut p, &mut st, &rng, &mut a, None, NOW + 5);
+    assert_eq!(r.err(), Some(PortalError::UnknownCredential));
+    // a first-passkey link never removes anything, whatever the flag says
+    let mut st2 = PortalState::default();
+    let l = p
+        .mint_enrol_link(&owner(), &mut st2, &rng, LinkKind::First, true, NOW)
+        .unwrap();
+    assert!(!st2.enrol_links[0].revoke_other_passkeys);
+    enrol(&mut p, &mut st2, &rng, &l, &phone(), NOW + 6).unwrap();
+}
+
+#[test]
+fn absolute_lifetime_is_off_by_default_and_enforced_when_set() {
+    let (p, st, _rng, _a, s) = enrolled();
+    assert!(p.config().absolute_ms.is_none());
+    assert!(who(&p, &st, &s, NOW + 29 * DAY_MS).is_ok());
+
+    let mut cfg = PortalConfig::new(rp());
+    cfg.absolute_ms = Some(10 * DAY_MS);
+    let mut p = Portal::new(cfg);
+    let mut st = PortalState::default();
+    let rng = CounterRng::default();
+    let link = p
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, false, NOW)
+        .unwrap();
+    let s = enrol(&mut p, &mut st, &rng, &link, &phone(), NOW).unwrap();
+    assert!(s.set_cookie().contains(&format!("Max-Age={}", 10 * 86_400)));
+    // used every day, still ends at 10 days
+    for d in 1..=10 {
+        assert!(p.touch(&mut st, &s.session_id, NOW + d * DAY_MS));
+        assert!(who(&p, &st, &s, NOW + d * DAY_MS).is_ok(), "day {d}");
+    }
+    assert_eq!(
+        who(&p, &st, &s, NOW + 10 * DAY_MS + 1),
+        Err(RouteRefusal::Expired)
+    );
 }
 
 #[test]
@@ -457,7 +567,7 @@ fn counter_going_back_is_refused_and_zero_counters_are_fine() {
     let mut synced = phone();
     synced.counts = false;
     let link = p
-        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, NOW)
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, false, NOW)
         .unwrap();
     enrol(&mut p, &mut st, &rng, &link, &synced, NOW).unwrap();
     for t in 1..4 {
@@ -481,9 +591,9 @@ fn unknown_credentials_and_wrong_keys_get_nothing() {
 }
 
 #[test]
-fn sign_in_is_rate_limited_per_address_and_overall() {
+fn sign_in_is_rate_limited_per_address_on_a_monotonic_clock() {
     let rng = CounterRng::default();
-    let mut p = portal();
+    let mut p = Portal::new(PortalConfig::new(rp()));
     for _ in 0..10 {
         assert!(p.begin_signin(&rng, NOW, "192.0.2.1").is_ok());
     }
@@ -495,25 +605,114 @@ fn sign_in_is_rate_limited_per_address_and_overall() {
         p.begin_signin(&rng, NOW, "192.0.2.2").is_ok(),
         "another address is not blocked"
     );
-    assert!(
-        p.begin_signin(&rng, NOW + 60_000, "192.0.2.1").is_ok(),
-        "it refills"
-    );
-
-    let mut cfg = PortalConfig::new(rp());
-    cfg.overall_burst = 3;
-    cfg.overall_per_min = 1;
-    let mut p = Portal::new(cfg);
-    for i in 0..3 {
-        assert!(
-            p.begin_signin(&rng, NOW, &format!("198.51.100.{i}"))
-                .is_ok()
-        );
-    }
+    // the wall clock `now` does not refill the bucket; the monotonic one does
     assert!(matches!(
-        p.begin_signin(&rng, NOW, "198.51.100.77"),
+        p.begin_signin(&rng, NOW + 10 * DAY_MS, "192.0.2.1"),
         Err(PortalError::RateLimited(_))
     ));
+    p.advance_mono(60_000);
+    assert!(p.begin_signin(&rng, NOW, "192.0.2.1").is_ok());
+}
+
+#[test]
+fn strangers_cannot_lock_the_owner_out_with_failures() {
+    let (mut p, mut st, rng, mut a, _) = {
+        let mut cfg = PortalConfig::new(rp());
+        cfg.overall_burst = 3;
+        cfg.overall_per_min = 1;
+        let mut p = Portal::new(cfg);
+        let mut st = PortalState::default();
+        let rng = CounterRng::default();
+        let link = p
+            .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, false, NOW)
+            .unwrap();
+        let a = phone();
+        let s = enrol(&mut p, &mut st, &rng, &link, &a, NOW).unwrap();
+        (p, st, rng, a, s)
+    };
+    // failures from many addresses use up the overall bucket
+    let mut codes = Vec::new();
+    for i in 0..5 {
+        let mut forger = Authenticator::ed25519(8, b"phone-credential-id-0001");
+        let ip = format!("198.51.100.{i}");
+        let b = p.begin_signin(&rng, NOW, &ip).unwrap();
+        let ch = b64::decode(&b.challenge_b64).unwrap();
+        let x = forger.assert(&rp(), &ch);
+        let r = p.finish_signin(
+            &mut st,
+            &AssertionAnswer {
+                challenge_id: &b.id,
+                credential_id: &x.credential_id,
+                authenticator_data: &x.authenticator_data,
+                client_data_json: &x.client_data_json,
+                signature: &x.signature,
+            },
+            None,
+            &rng,
+            NOW,
+            &ip,
+        );
+        codes.push(r.err().map(PortalError::code));
+    }
+    assert_eq!(codes[0], Some("bad_signature"));
+    assert_eq!(codes[4], Some("rate_limited"), "the flood is slowed");
+    // ...but the real owner still signs in
+    let s = signin(&mut p, &mut st, &rng, &mut a, None, NOW + 1).unwrap();
+    assert!(who(&p, &st, &s, NOW + 2).is_ok());
+}
+
+#[test]
+fn guessing_enrol_links_costs_nothing_and_finds_nothing() {
+    let mut p = portal();
+    let mut st = PortalState::default();
+    let rng = CounterRng::default();
+    let link = p
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::First, false, NOW)
+        .unwrap();
+    for _ in 0..50 {
+        let guess = format!("{ENROL_LINK}{}", "Z".repeat(43));
+        assert_eq!(
+            p.begin_enrol(&st, &guess, &rng, NOW, ADDR).err(),
+            Some(PortalError::BadLink)
+        );
+    }
+    assert!(
+        p.begin_enrol(&st, &link, &rng, NOW, ADDR).is_ok(),
+        "no token was spent"
+    );
+}
+
+#[test]
+fn the_client_key_is_the_real_address() {
+    // behind the proxy: the last X-Forwarded-For entry is the one Caddy added
+    assert_eq!(
+        client_key("127.0.0.1", Some("203.0.113.9, 192.0.2.44"), true),
+        "192.0.2.44"
+    );
+    assert_eq!(
+        client_key("127.0.0.1", Some("192.0.2.44"), true),
+        "192.0.2.44"
+    );
+    // junk or missing header: the peer
+    assert_eq!(
+        client_key("127.0.0.1", Some("not an ip"), true),
+        "127.0.0.1"
+    );
+    assert_eq!(client_key("127.0.0.1", None, true), "127.0.0.1");
+    // not behind the proxy: the header is ignored
+    assert_eq!(
+        client_key("192.0.2.7", Some("203.0.113.9"), false),
+        "192.0.2.7"
+    );
+    // IPv6 clients share a bucket per /64
+    assert_eq!(
+        client_key("::1", Some("2001:db8:1:2:aaaa::1"), true),
+        client_key("::1", Some("2001:db8:1:2:bbbb::9"), true)
+    );
+    assert_ne!(
+        client_key("::1", Some("2001:db8:1:2::1"), true),
+        client_key("::1", Some("2001:db8:1:3::1"), true)
+    );
 }
 
 #[test]
@@ -572,7 +771,7 @@ fn state_survives_the_store() {
     let mut p = portal();
     let rng = CounterRng::default();
     let link = store
-        .update(|st| p.mint_enrol_link(&owner(), st, &rng, LinkKind::First, NOW))
+        .update(|st| p.mint_enrol_link(&owner(), st, &rng, LinkKind::First, false, NOW))
         .unwrap()
         .unwrap();
     let s = store
@@ -640,7 +839,16 @@ fn security_page_lists_everything_and_leaks_nothing() {
         vec!["$.tokens[0].label".to_string()]
     );
 
-    assert!(revoke_token(&mut grants, "0123456789ab", NOW + 9));
+    let me = who(&p, &st, &s, NOW + 8).unwrap().principal;
+    let proof = reauth(&mut p, &mut st, &rng, &mut a, &me, NOW + 9);
+    assert_eq!(
+        revoke_token(&st, &mut grants, &me, proof, "0123456789ab", NOW + 9),
+        Ok(true)
+    );
     assert!(security_page(&st, &grants, "").tokens.is_empty());
-    assert!(!revoke_token(&mut grants, "0123456789ab", NOW + 9));
+    let proof = reauth(&mut p, &mut st, &rng, &mut a, &me, NOW + 10);
+    assert_eq!(
+        revoke_token(&st, &mut grants, &me, proof, "0123456789ab", NOW + 10),
+        Ok(false)
+    );
 }

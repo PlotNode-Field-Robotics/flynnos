@@ -26,12 +26,29 @@ pub enum Role {
     Agent,
 }
 
-/// A checked Portal session. Only [`super::Portal::authenticate`] makes one.
+/// A checked Portal session. Only [`super::Portal::authenticate`] makes one
+/// (the fields are private, so nobody can build or edit one elsewhere).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct PortalPrincipal {
-    pub session_id: String,
-    pub passkey_id: String,
+    session_id: String,
+    passkey_id: String,
+}
+
+impl PortalPrincipal {
+    pub(super) fn new(session_id: String, passkey_id: String) -> PortalPrincipal {
+        PortalPrincipal {
+            session_id,
+            passkey_id,
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn passkey_id(&self) -> &str {
+        &self.passkey_id
+    }
 }
 
 /// A checked agent token's owner. Made by whoever validated the token
@@ -42,14 +59,15 @@ pub struct AgentPrincipal {
 }
 
 impl AgentPrincipal {
-    /// `None` for an empty name or the reserved `flynn`.
+    /// `None` unless `name` passes the same check as a client's agent name
+    /// (1 to 48 ASCII letters, digits, `.`, `_`, `-`: no spaces, no zero-width
+    /// or look-alike characters) and is not the reserved `flynn`.
     pub fn new(name: &str) -> Option<AgentPrincipal> {
-        let n = name.trim();
-        if n.is_empty() || n.eq_ignore_ascii_case(FLYNN) {
+        if !crate::client::name_ok(name) || name.eq_ignore_ascii_case(FLYNN) {
             return None;
         }
         Some(AgentPrincipal {
-            name: n.to_string(),
+            name: name.to_string(),
         })
     }
 
@@ -380,10 +398,7 @@ mod tests {
         assert_eq!(s.self_reported(), Some("flynn"));
         assert_eq!(s.role(), Role::Agent);
 
-        let p = Principal::Portal(PortalPrincipal {
-            session_id: "s".into(),
-            passkey_id: "p".into(),
-        });
+        let p = Principal::Portal(PortalPrincipal::new("s".into(), "p".into()));
         let s = Stamp::new(p, Some("someone-else"));
         assert_eq!(s.writer_name(), "flynn");
         assert_eq!(s.role(), Role::Human);
@@ -393,6 +408,10 @@ mod tests {
     fn flynn_is_reserved() {
         assert!(AgentPrincipal::new("flynn").is_none());
         assert!(AgentPrincipal::new(" Flynn ").is_none());
+        assert!(AgentPrincipal::new("fl\u{200b}ynn").is_none(), "zero-width");
+        assert!(AgentPrincipal::new("flynn\u{200b}").is_none());
+        assert!(AgentPrincipal::new("f\u{0430}ke").is_none(), "look-alike");
+        assert!(AgentPrincipal::new(&"a".repeat(49)).is_none());
         assert!(AgentPrincipal::new("").is_none());
         assert!(AgentPrincipal::new("code").is_some());
     }

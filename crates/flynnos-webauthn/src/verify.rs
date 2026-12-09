@@ -109,21 +109,45 @@ pub struct Registered {
     pub attestation: Attestation,
 }
 
-/// Proof that an assertion verified. Other crates cannot build one
-/// (`#[non_exhaustive]`, and only [`verify_assertion`] makes it), so a
-/// function that takes `&VerifiedAssertion` knows a real check happened, for
-/// this purpose and binding, just now.
+/// Proof that an assertion verified. Other crates cannot build one (fields
+/// are private and only [`verify_assertion`] makes it) and cannot edit one
+/// after the check, so a function that takes `&VerifiedAssertion` knows a real
+/// check happened, for this purpose and binding, just now. Not `Clone`.
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct VerifiedAssertion {
-    pub credential_id: Vec<u8>,
+    credential_id: Vec<u8>,
+    new_counter: u32,
+    backup_eligible: bool,
+    backed_up: bool,
+    purpose: Purpose,
+    binding: String,
+    at_ms: i64,
+}
+
+impl VerifiedAssertion {
+    pub fn credential_id(&self) -> &[u8] {
+        &self.credential_id
+    }
     /// Store this as the credential's new counter.
-    pub new_counter: u32,
-    pub backup_eligible: bool,
-    pub backed_up: bool,
-    pub purpose: Purpose,
-    pub binding: String,
-    pub at_ms: i64,
+    pub fn new_counter(&self) -> u32 {
+        self.new_counter
+    }
+    pub fn backup_eligible(&self) -> bool {
+        self.backup_eligible
+    }
+    pub fn backed_up(&self) -> bool {
+        self.backed_up
+    }
+    pub fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+    /// The `now_ms` the check ran at.
+    pub fn at_ms(&self) -> i64 {
+        self.at_ms
+    }
 }
 
 pub struct RegistrationInput<'a> {

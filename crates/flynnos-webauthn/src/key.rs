@@ -75,6 +75,18 @@ impl PublicKey {
         if !matches!(v, Value::Map(_)) {
             return Err(Error::BadKey);
         }
+        // Only the parameters we use: anything else (a private key `-4`, key
+        // ops, odd extras) is refused rather than ignored.
+        let Value::Map(entries) = v else {
+            return Err(Error::BadKey);
+        };
+        let allowed: &[i64] = &[1, 3, -1, -2, -3];
+        if entries
+            .iter()
+            .any(|(k, _)| !matches!(k, Value::Int(i) if allowed.contains(i)))
+        {
+            return Err(Error::BadKey);
+        }
         let kty = v.get_int(1).and_then(Value::as_int).ok_or(Error::BadKey)?;
         let alg = v.get_int(3).and_then(Value::as_int).ok_or(Error::BadKey)?;
         let crv = v.get_int(-1).and_then(Value::as_int).ok_or(Error::BadKey)?;
@@ -97,7 +109,12 @@ impl PublicKey {
                 k[33..].copy_from_slice(y);
                 Ok(PublicKey::Es256(k))
             }
-            (1, COSE_EDDSA, 6) => Ok(PublicKey::Ed25519(x.try_into().map_err(|_| Error::BadKey)?)),
+            (1, COSE_EDDSA, 6) => {
+                if v.get_int(-3).is_some() {
+                    return Err(Error::BadKey);
+                }
+                Ok(PublicKey::Ed25519(x.try_into().map_err(|_| Error::BadKey)?))
+            }
             (2 | 1, _, _) => Err(Error::UnsupportedAlgorithm),
             _ => Err(Error::BadKey),
         }
@@ -154,5 +171,18 @@ mod tests {
         assert!(PublicKey::from_cose(&rsa).is_err());
         assert!(PublicKey::from_cose(&[0x01]).is_err());
         assert!(PublicKey::from_cose(&[]).is_err());
+        // an OKP key carrying a private part (-4) is refused, not ignored
+        let mut with_d = vec![0xa5, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20];
+        with_d.extend_from_slice(&[7; 32]);
+        with_d.extend_from_slice(&[0x23, 0x58, 0x20]);
+        with_d.extend_from_slice(&[9; 32]);
+        assert_eq!(PublicKey::from_cose(&with_d), Err(Error::BadKey));
+        // the same key without it is fine
+        let mut ok = vec![0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20];
+        ok.extend_from_slice(&[7; 32]);
+        assert_eq!(
+            PublicKey::from_cose(&ok).unwrap(),
+            PublicKey::Ed25519([7; 32])
+        );
     }
 }

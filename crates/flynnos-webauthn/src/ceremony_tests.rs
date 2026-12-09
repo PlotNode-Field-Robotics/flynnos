@@ -164,9 +164,9 @@ fn registration_needs_its_binding_and_purpose() {
 fn good_sign_in_both_algorithms() {
     for mut a in both() {
         let v = signin(&mut a, 0).unwrap();
-        assert_eq!(v.new_counter, 1);
-        assert_eq!(v.credential_id, a.credential_id);
-        assert_eq!(v.purpose, Purpose::SignIn);
+        assert_eq!(v.new_counter(), 1);
+        assert_eq!(v.credential_id(), a.credential_id.as_slice());
+        assert_eq!(v.purpose(), Purpose::SignIn);
     }
 }
 
@@ -311,7 +311,7 @@ fn signature_covers_client_data() {
 }
 
 #[test]
-fn another_credentials_key_is_refused() {
+fn an_assertion_for_another_credential_id_is_refused() {
     let mut a = Authenticator::ed25519(1, b"cred-ed25519-0123456789");
     let mut book = ChallengeBook::default();
     let (id, ch) = begin(&mut book, Purpose::SignIn, "", 7);
@@ -360,8 +360,8 @@ fn counter_rules() {
     // synced passkeys report 0 forever
     let mut s = Authenticator::ed25519(2, b"cred-ed25519-0123456789");
     s.counts = false;
-    assert_eq!(signin(&mut s, 0).unwrap().new_counter, 0);
-    assert_eq!(signin(&mut s, 0).unwrap().new_counter, 0);
+    assert_eq!(signin(&mut s, 0).unwrap().new_counter(), 0);
+    assert_eq!(signin(&mut s, 0).unwrap().new_counter(), 0);
     // zero after a non-zero value is a decrease
     assert_eq!(signin(&mut s, 3).err(), Some(Error::CounterRegressed));
 }
@@ -480,7 +480,9 @@ fn bad_fixtures_are_reported_not_trusted() {
 #[test]
 fn replays_recorded_fixtures() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    for f in fixture::load_dir(&dir).unwrap() {
+    let all = fixture::load_dir(&dir).unwrap();
+    assert!(all.len() >= 4, "the committed fixtures are there");
+    for f in all {
         fixture::replay(&f).unwrap();
     }
 }

@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "name": "synthetic registration (eddsa, self attestation)",
+  "device": "synthetic (software authenticator, not a real device)",
+  "rp_id": "portal.example.test",
+  "origin": "https://portal.example.test",
+  "kind": "registration",
+  "challenge": "ERERERERERERERERERERERERERERERERERERERERERE",
+  "binding": "synthetic-link",
+  "now_ms": 1000,
+  "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRSIsIm9yaWdpbiI6Imh0dHBzOi8vcG9ydGFsLmV4YW1wbGUudGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+  "attestation_object": "o2NmbXRmcGFja2VkZ2F0dFN0bXSiY2FsZydjc2lnWEDGczIf84x0XT95ysIVhQeHb_lhJQZ4oCGDkbkOpWXvrg026fhHBzQXlBWbsDOIADC060oQTObXrycMhFZpfosEaGF1dGhEYXRhWHuq1Rb77aduN3kzoFmY58ySRFWr8ar697OuErCSITTXWEUAAAAAWlpaWlpaWlpaWlpaWlpaWgAac3ludGhldGljLWVkZHNhLWNyZWRlbnRpYWykAQEDJyAGIVggbnoc3Smwt4_ROvTFWY_v9O8qlxZuPKby5Pv8zYBQW_E",
+  "credential_id": null,
+  "authenticator_data": null,
+  "signature": null,
+  "public_key": null,
+  "stored_counter": 0,
+  "expect": "ok"
+}

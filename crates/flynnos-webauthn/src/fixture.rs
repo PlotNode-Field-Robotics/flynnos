@@ -20,7 +20,11 @@
 //!
 //! Real fixtures must hold only a throwaway test passkey made for this
 //! purpose (never Flynn's own), and go in `tests/fixtures/`; the test
-//! `replays_recorded_fixtures` runs every `*.json` there. A change of the
+//! `replays_recorded_fixtures` runs every `*.json` there and fails if there
+//! are none. The committed `synthetic-*.json` files were made by the software
+//! authenticator (`cargo run -p flynnos-webauthn --features test-util --example
+//! record_synthetic -- crates/flynnos-webauthn/tests/fixtures`); they are not
+//! device recordings. A change of the
 //! format bumps `format` and ships a migration of the old files (RL-80).
 
 use crate::b64;
@@ -172,11 +176,10 @@ pub fn replay(f: &Fixture) -> Result<(), String> {
     }
 }
 
-/// Every `*.json` in `dir`, sorted by file name. A missing directory is empty.
+/// Every `*.json` in `dir`, sorted by file name. A missing or unreadable
+/// directory is an error (a replay test must never pass on nothing).
 pub fn load_dir(dir: &Path) -> Result<Vec<Fixture>, String> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Ok(Vec::new());
-    };
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut paths: Vec<_> = rd
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "json"))

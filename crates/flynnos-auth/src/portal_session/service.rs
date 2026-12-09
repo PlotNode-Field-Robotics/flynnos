@@ -17,6 +17,8 @@ use flynnos_webauthn::{
     AssertionInput, ChallengeBook, Issued, Purpose, RegistrationInput, RelyingParty,
     StoredCredential, VerifiedAssertion, b64, verify_assertion, verify_registration,
 };
+use std::net::IpAddr;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortalError {
@@ -91,9 +93,18 @@ pub struct PortalConfig {
     pub rp: RelyingParty,
     /// A session unused this long ends.
     pub idle_ms: i64,
+    /// Optional hard cap on a session's age since sign-in, however busy.
+    /// `None` (the default) means only the idle limit applies.
+    pub absolute_ms: Option<i64>,
     pub enrol_link_ttl_ms: i64,
+    /// Per client address, spent by every begin and finish call. The key must
+    /// be the real client address (see [`client_key`]), never the proxy's.
     pub per_addr_per_min: u32,
     pub per_addr_burst: u32,
+    /// Spent only by FAILED finish calls, from any address. It never blocks a
+    /// successful sign-in (the answer is checked first), so strangers cannot
+    /// lock Flynn out by making noise; it only turns a flood of failures into
+    /// plain `RateLimited` answers.
     pub overall_per_min: u32,
     pub overall_burst: u32,
 }
@@ -103,6 +114,7 @@ impl PortalConfig {
         PortalConfig {
             rp,
             idle_ms: i64::from(DEFAULT_IDLE_DAYS) * DAY_MS,
+            absolute_ms: None,
             enrol_link_ttl_ms: ENROL_LINK_TTL_MS,
             per_addr_per_min: 6,
             per_addr_burst: 10,
@@ -184,6 +196,37 @@ pub struct Portal {
     book: ChallengeBook,
     per_addr: Limiter,
     overall: Limiter,
+    /// The limiter clock is monotonic (`Instant`), never the wall clock.
+    start: Instant,
+    skew_ms: u64,
+}
+
+/// The rate-limit key for a request: the real client address.
+///
+/// Behind Caddy the TCP peer is always 127.0.0.1, so keying on it would put
+/// every client in one bucket. With `behind_trusted_proxy` the LAST entry of
+/// `X-Forwarded-For` is used: Caddy appends the address it saw, and earlier
+/// entries are whatever the client claimed. A missing or unparsable value
+/// falls back to the peer. IPv6 clients are keyed by their /64, so one
+/// household cannot mint endless addresses. Never trust the header when the
+/// request did not come from the proxy (`behind_trusted_proxy = false`).
+pub fn client_key(peer: &str, x_forwarded_for: Option<&str>, behind_trusted_proxy: bool) -> String {
+    let ip = if behind_trusted_proxy {
+        x_forwarded_for
+            .and_then(|h| h.rsplit(',').next())
+            .and_then(|last| last.trim().parse::<IpAddr>().ok())
+            .or_else(|| peer.parse::<IpAddr>().ok())
+    } else {
+        peer.parse::<IpAddr>().ok()
+    };
+    match ip {
+        Some(IpAddr::V6(v6)) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        Some(v4) => v4.to_string(),
+        None => peer.chars().take(64).collect(),
+    }
 }
 
 impl Portal {
@@ -195,6 +238,8 @@ impl Portal {
             book: ChallengeBook::default(),
             per_addr,
             overall,
+            start: Instant::now(),
+            skew_ms: 0,
         }
     }
 
@@ -202,25 +247,53 @@ impl Portal {
         &self.cfg
     }
 
-    /// One token from the address's bucket and one from the overall bucket.
-    /// Every begin and finish call spends them, so guessing is bounded.
-    fn rate(&mut self, addr: &str, now: i64) -> Result<(), PortalError> {
-        let t = u64::try_from(now).unwrap_or(0);
+    fn mono(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX) + self.skew_ms
+    }
+
+    /// Test hook: move the limiter clock forward.
+    #[cfg(test)]
+    pub(super) fn advance_mono(&mut self, ms: u64) {
+        self.skew_ms += ms;
+    }
+
+    /// One token from this client address's bucket.
+    fn spend_addr(&mut self, addr: &str) -> Result<(), PortalError> {
+        let t = self.mono();
         self.per_addr
             .take(addr, t)
-            .map_err(PortalError::RateLimited)?;
-        self.overall.take("*", t).map_err(PortalError::RateLimited)
+            .map_err(PortalError::RateLimited)
+    }
+
+    /// Called on every failed finish: one token from the overall bucket; when
+    /// it is empty the failure is reported as `RateLimited` (no detail).
+    fn note_failure(&mut self, e: PortalError) -> PortalError {
+        if matches!(e, PortalError::RateLimited(_)) {
+            return e;
+        }
+        let t = self.mono();
+        match self.overall.take("*", t) {
+            Ok(()) => e,
+            Err(wait) => PortalError::RateLimited(wait),
+        }
     }
 
     // ---------------------------------------------------------------- links
 
     /// Mint a one-time enrol link secret (shown once, by the owner CLI).
+    ///
+    /// `revoke_other_passkeys` (recovery links only; the owner path's default
+    /// is TRUE): when the link is used, every passkey that existed before it
+    /// is removed, so a lost or stolen device's passkey stops working. Pass
+    /// false to add a device while keeping the others. Either way every other
+    /// session is signed out.
     pub fn mint_enrol_link(
         &self,
         _owner: &OwnerPath,
         st: &mut PortalState,
         rng: &dyn Rng,
         kind: LinkKind,
+        revoke_other_passkeys: bool,
         now: i64,
     ) -> Result<String, PortalError> {
         if kind == LinkKind::First && !st.passkeys.is_empty() {
@@ -237,6 +310,7 @@ impl Portal {
             created: now,
             expires: now.saturating_add(self.cfg.enrol_link_ttl_ms),
             tries: 0,
+            revoke_other_passkeys: kind == LinkKind::Recovery && revoke_other_passkeys,
         });
         Ok(link)
     }
@@ -276,9 +350,11 @@ impl Portal {
         now: i64,
         addr: &str,
     ) -> Result<Issued, PortalError> {
-        self.rate(addr, now)?;
+        // the 256-bit link is checked before anything is spent: a wrong guess
+        // costs nobody a token (and cannot be brute-forced)
         let i = Self::find_link(st, link, now)?;
         Self::link_usable(st, i)?;
+        self.spend_addr(addr)?;
         Ok(self.book.issue(
             &random48(rng),
             Purpose::Register,
@@ -301,10 +377,11 @@ impl Portal {
         now: i64,
         addr: &str,
     ) -> Result<SignedIn, PortalError> {
-        self.rate(addr, now)?;
         let i = Self::find_link(st, link, now)?;
         Self::link_usable(st, i)?;
+        self.spend_addr(addr)?;
         let kind = st.enrol_links[i].kind;
+        let revoke_others = st.enrol_links[i].revoke_other_passkeys;
         let binding = st.enrol_links[i].hash.clone();
         let result = self.register(st, answer, &binding, label, rng, now);
         match result {
@@ -314,6 +391,9 @@ impl Portal {
                 st.enrol_links.retain(|l| l.kind != LinkKind::First);
                 if kind == LinkKind::Recovery {
                     st.sessions.clear();
+                    if revoke_others {
+                        st.passkeys.retain(|p| p.id == passkey_id);
+                    }
                 }
                 Ok(self.new_session(st, &passkey_id, addr, rng, now))
             }
@@ -322,7 +402,7 @@ impl Portal {
                 if st.enrol_links[i].tries >= MAX_LINK_TRIES {
                     st.enrol_links.remove(i);
                 }
-                Err(e)
+                Err(self.note_failure(e))
             }
         }
     }
@@ -379,7 +459,7 @@ impl Portal {
         now: i64,
         addr: &str,
     ) -> Result<Issued, PortalError> {
-        self.rate(addr, now)?;
+        self.spend_addr(addr)?;
         Ok(self.book.issue(&random48(rng), Purpose::SignIn, "", now))
     }
 
@@ -435,7 +515,7 @@ impl Portal {
             },
         )?;
         let p = &mut st.passkeys[i];
-        p.counter = v.new_counter;
+        p.counter = v.new_counter();
         p.last_used = Some(now);
         Ok((i, v))
     }
@@ -453,8 +533,11 @@ impl Portal {
         now: i64,
         addr: &str,
     ) -> Result<SignedIn, PortalError> {
-        self.rate(addr, now)?;
-        let (i, _) = self.assert_with(st, a, Purpose::SignIn, "", now)?;
+        self.spend_addr(addr)?;
+        let (i, _) = match self.assert_with(st, a, Purpose::SignIn, "", now) {
+            Ok(x) => x,
+            Err(e) => return Err(self.note_failure(e)),
+        };
         if let Some(old) = old_cookie {
             let h = secret::hash(old);
             st.sessions
@@ -473,7 +556,9 @@ impl Portal {
         now: i64,
     ) -> SignedIn {
         let idle = self.cfg.idle_ms;
-        st.sessions.retain(|s| now - s.last_seen <= idle);
+        let absolute = self.cfg.absolute_ms;
+        st.sessions
+            .retain(|s| now - s.last_seen <= idle && absolute.is_none_or(|a| now - s.created <= a));
         while st.sessions.len() >= MAX_SESSIONS {
             if let Some(oldest) = st
                 .sessions
@@ -499,7 +584,7 @@ impl Portal {
             session_id: id,
             passkey_id: passkey_id.to_string(),
             secret,
-            max_age_s: idle / 1000,
+            max_age_s: self.max_age_s(),
         }
     }
 
@@ -519,17 +604,16 @@ impl Portal {
             .iter()
             .find(|s| ct_eq(s.hash.as_bytes(), h.as_bytes()))
             .ok_or(RouteRefusal::BadCredential)?;
-        if now - s.last_seen > self.cfg.idle_ms {
+        if now - s.last_seen > self.cfg.idle_ms
+            || self.cfg.absolute_ms.is_some_and(|a| now - s.created > a)
+        {
             return Err(RouteRefusal::Expired);
         }
         if st.passkey(&s.passkey_id).is_none() {
             return Err(RouteRefusal::BadCredential);
         }
         Ok(Authenticated {
-            principal: PortalPrincipal {
-                session_id: s.id.clone(),
-                passkey_id: s.passkey_id.clone(),
-            },
+            principal: PortalPrincipal::new(s.id.clone(), s.passkey_id.clone()),
             touch: now - s.last_seen >= TOUCH_EVERY_MS,
         })
     }
@@ -548,7 +632,17 @@ impl Portal {
     /// The `Set-Cookie` value that renews a session's cookie lifetime. The
     /// caller has the secret from the request's cookie.
     pub fn renew_cookie(&self, cookie_secret: &str) -> String {
-        super::set_cookie(cookie_secret, self.cfg.idle_ms / 1000)
+        super::set_cookie(cookie_secret, self.max_age_s())
+    }
+
+    /// Cookie `Max-Age`: the idle limit, or the absolute limit if shorter.
+    /// (The server enforces both regardless of what the browser keeps.)
+    fn max_age_s(&self) -> i64 {
+        let ms = self
+            .cfg
+            .absolute_ms
+            .map_or(self.cfg.idle_ms, |a| a.min(self.cfg.idle_ms));
+        ms / 1000
     }
 
     // ---------------------------------------------------- add a passkey
@@ -562,13 +656,13 @@ impl Portal {
         now: i64,
         addr: &str,
     ) -> Result<Issued, PortalError> {
-        self.rate(addr, now)?;
-        if !st.sessions.iter().any(|s| s.id == who.session_id) {
+        self.spend_addr(addr)?;
+        if !st.sessions.iter().any(|s| s.id == who.session_id()) {
             return Err(PortalError::NeedsExistingPasskey);
         }
         Ok(self
             .book
-            .issue(&random48(rng), Purpose::Reauth, &who.session_id, now))
+            .issue(&random48(rng), Purpose::Reauth, who.session_id(), now))
     }
 
     /// Verify the re-check. The result is the proof [`Portal::begin_add_passkey`]
@@ -582,24 +676,29 @@ impl Portal {
         now: i64,
         addr: &str,
     ) -> Result<VerifiedAssertion, PortalError> {
-        self.rate(addr, now)?;
-        let (_, v) = self.assert_with(st, a, Purpose::Reauth, &who.session_id, now)?;
-        Ok(v)
+        self.spend_addr(addr)?;
+        match self.assert_with(st, a, Purpose::Reauth, who.session_id(), now) {
+            Ok((_, v)) => Ok(v),
+            Err(e) => Err(self.note_failure(e)),
+        }
     }
 
-    fn check_proof(
+    /// Is `proof` a fresh (under [`REAUTH_FRESH_MS`]) passkey check, from an
+    /// enrolled passkey, bound to this very session? Used for adding a
+    /// passkey and for revoking a passkey or an agent token.
+    pub(super) fn check_proof(
         st: &PortalState,
         who: &PortalPrincipal,
         proof: &VerifiedAssertion,
         now: i64,
     ) -> Result<(), PortalError> {
-        let cid = b64::encode(&proof.credential_id);
-        let fresh = (0..=REAUTH_FRESH_MS).contains(&(now - proof.at_ms));
-        if proof.purpose != Purpose::Reauth
-            || proof.binding != who.session_id
+        let cid = b64::encode(proof.credential_id());
+        let fresh = (0..=REAUTH_FRESH_MS).contains(&(now - proof.at_ms()));
+        if proof.purpose() != Purpose::Reauth
+            || proof.binding() != who.session_id()
             || !fresh
             || !st.passkeys.iter().any(|p| p.credential_id == cid)
-            || !st.sessions.iter().any(|s| s.id == who.session_id)
+            || !st.sessions.iter().any(|s| s.id == who.session_id())
         {
             return Err(PortalError::NeedsExistingPasskey);
         }
@@ -615,11 +714,11 @@ impl Portal {
         now: i64,
         addr: &str,
     ) -> Result<Issued, PortalError> {
-        self.rate(addr, now)?;
+        self.spend_addr(addr)?;
         Self::check_proof(st, who, proof, now)?;
         Ok(self
             .book
-            .issue(&random48(rng), Purpose::Register, &who.session_id, now))
+            .issue(&random48(rng), Purpose::Register, who.session_id(), now))
     }
 
     /// Verify the new passkey's registration and store it. Consumes `proof`.
@@ -635,8 +734,9 @@ impl Portal {
         now: i64,
         addr: &str,
     ) -> Result<String, PortalError> {
-        self.rate(addr, now)?;
+        self.spend_addr(addr)?;
         Self::check_proof(st, who, &proof, now)?;
-        self.register(st, answer, &who.session_id, label, rng, now)
+        self.register(st, answer, who.session_id(), label, rng, now)
+            .map_err(|e| self.note_failure(e))
     }
 }
