@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "name": "synthetic registration (es256, self attestation)",
+  "device": "synthetic (software authenticator, not a real device)",
+  "rp_id": "portal.example.test",
+  "origin": "https://portal.example.test",
+  "kind": "registration",
+  "challenge": "ERERERERERERERERERERERERERERERERERERERERERE",
+  "binding": "synthetic-link",
+  "now_ms": 1000,
+  "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRSIsIm9yaWdpbiI6Imh0dHBzOi8vcG9ydGFsLmV4YW1wbGUudGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+  "attestation_object": "o2NmbXRmcGFja2VkZ2F0dFN0bXSiY2FsZyZjc2lnWEgwRgIhAMiYCXSpiXaXDd_NWtuOsawWEGH4L5MTiSdeBKxEprpXAiEAx1DQ9NtfVP8hDAlyPo9lQ8HdopzYBnZV45BuV5J05LFoYXV0aERhdGFYnqrVFvvtp243eTOgWZjnzJJEVavxqvr3s64SsJIhNNdYRQAAAABaWlpaWlpaWlpaWlpaWlpaABpzeW50aGV0aWMtZXMyNTYtY3JlZGVudGlhbKUBAgMmIAEhWCADjIdgPLhjKZH50BIcxsycphdU4V-N8JBurNOi8J3zGiJYIEJEanMUM8PIFnzfnLDTErrv1QR_XIFz10-Sx5v-PK0a",
+  "credential_id": null,
+  "authenticator_data": null,
+  "signature": null,
+  "public_key": null,
+  "stored_counter": 0,
+  "expect": "ok"
+}

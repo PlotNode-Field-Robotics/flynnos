@@ -448,6 +448,31 @@ impl Drop for ReadSlot {
     }
 }
 
+/// The stored bytes of blob `hex` in the store at `dir`, at most `max`,
+/// checked against the hash (the owner's `show`, which runs in the service
+/// beside the store, not through a connection).
+pub fn read_stored(dir: &Path, hex: &str, max: u64) -> Result<Vec<u8>, String> {
+    let id: flynnos_blobs::BlobId = format!("sha256:{hex}")
+        .parse()
+        .map_err(|_| "not a sha256".to_owned())?;
+    let p = flynnos_blobs::BlobStore::path_in(dir, &id);
+    let f = open_nofollow(&p).map_err(|_| "the stored bytes are missing".to_owned())?;
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("the stored bytes are missing".into());
+    }
+    let mut bytes = Vec::new();
+    f.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if bytes.len() as u64 > max {
+        return Err(format!("the file is over {max} bytes"));
+    }
+    if flynnos_blobs::BlobId::of(&bytes) != id {
+        return Err("the stored bytes do not match their hash".into());
+    }
+    Ok(bytes)
+}
+
 /// Why a blob read was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadErr {

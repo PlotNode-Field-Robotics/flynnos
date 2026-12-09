@@ -1,4 +1,4 @@
-/// Media type from the first bytes. The filename and its extension are never
+/// Media type from the first bytes (`image/heic` for iPhone photos). The filename and its extension are never
 /// consulted. Unknown binary is `application/octet-stream`; short text with no
 /// control bytes is `text/plain`.
 pub fn sniff_media_type(head: &[u8]) -> &'static str {
@@ -11,6 +11,8 @@ pub fn sniff_media_type(head: &[u8]) -> &'static str {
         "image/gif"
     } else if h.len() >= 12 && &h[0..4] == b"RIFF" && &h[8..12] == b"WEBP" {
         "image/webp"
+    } else if is_heic(h) {
+        "image/heic"
     } else if h.starts_with(b"%PDF-") {
         "application/pdf"
     } else if h.starts_with(b"PK\x03\x04") || h.starts_with(b"PK\x05\x06") {
@@ -36,6 +38,17 @@ pub fn sniff_media_type(head: &[u8]) -> &'static str {
     }
 }
 
+/// An ISO base media file whose major brand is one of the HEIC/HEIF ones
+/// (iPhone photos). AVIF has its own brands and is not matched.
+fn is_heic(h: &[u8]) -> bool {
+    h.len() >= 12
+        && &h[4..8] == b"ftyp"
+        && matches!(
+            &h[8..12],
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"mif1" | b"msf1"
+        )
+}
+
 fn looks_like_text(h: &[u8]) -> bool {
     if h.is_empty() {
         return false;
@@ -48,4 +61,27 @@ fn looks_like_text(h: &[u8]) -> bool {
     };
     s.chars()
         .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sniff_media_type;
+
+    #[test]
+    fn heic_is_named_and_svg_is_only_text() {
+        assert_eq!(
+            sniff_media_type(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic"),
+            "image/heic"
+        );
+        assert_eq!(
+            sniff_media_type(b"\0\0\0\x18ftypavif\0\0\0\0"),
+            "application/octet-stream"
+        );
+        // sniffing never says svg or html: markup is just text, and the files
+        // host (serve.rs) is what refuses to show it inline
+        assert_eq!(
+            sniff_media_type(b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>1</script></svg>"),
+            "text/plain"
+        );
+    }
 }

@@ -19,3 +19,13 @@ serde_json = "1"
 # The owner PIN hash (Argon2id). RustCrypto, pure Rust, MIT OR Apache-2.0.
 # Only the raw `hash_password_into` API is used; the PHC string is written here.
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+# Portal sign-in: the WebAuthn verifier (passkeys). Its `VerifiedAssertion`
+# can only be made by a real check, which the enrol rules rely on.
+flynnos-webauthn = { path = "../flynnos-webauthn" }
+# The Portal session store's JSON form (derive). Same serde the rest of the
+# workspace already builds.
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+# Synthetic authenticators for the sign-in and enrol tests.
+flynnos-webauthn = { path = "../flynnos-webauthn", features = ["test-util"] }
