@@ -393,3 +393,111 @@ fn ssh_key_settings_round_trip_and_fail_closed() {
     let none = flynnos_mcp::brief_cfg::enforce_floor(BriefFile::default(), false);
     assert_eq!(none.key_identity, KeyMode::Warn);
 }
+
+/// A synthetic PERISCOPE state file (`example/app`, team `core`): one merge
+/// noticed, main red, one run going, one open PR.
+fn periscope_state() -> Value {
+    json!({
+        "periscope": 2,
+        "repos": [{"repo": "example/app", "team": "core", "main": "main"}],
+        "state": {"example/app": {
+            "polled": 9_990_000, "error": null,
+            "open_prs": [{"pr": 4, "title": "open thing", "author": "bot", "branch": "b-4",
+                          "draft": false, "updated": 9_000_000, "refs": []}],
+            "runs": [{"id": 1, "workflow": "ci", "status": "in_progress"}],
+        }},
+        "main": {"example/app\u{1f}ci": {"red": true, "at": 9_990_000}},
+        "seen": ["example/app#3:merged"],
+        "events": [{"repo": "example/app", "team": "core", "at": 9_980_000,
+                    "seen": 9_990_000, "kind": "merged", "pr": 3,
+                    "title": "glue lands", "refs": ["FT-7"]}],
+    })
+}
+
+#[test]
+fn brief_shows_github_from_periscope_state_and_omits_it_when_unset() {
+    let data = tmp("periscope");
+    let state = data.join("state.json");
+    std::fs::write(&state, periscope_state().to_string()).unwrap();
+    let f = BriefFile {
+        periscope_state: Some(state.clone()),
+        ..file()
+    };
+    // the path survives the settings file the hub reads
+    assert_eq!(BriefFile::from_json(&f.to_json()), f);
+    let sc = brief(&core(build(&f, None)), "desk-a");
+    let gh = &sc["github"];
+    assert!(gh.is_object(), "no github block: {sc}");
+    assert!(gh["source"].as_str().unwrap().contains("outside text"));
+    assert_eq!(gh["since"].as_array().unwrap().len(), 1);
+    assert!(
+        gh["since"][0]["line"]
+            .as_str()
+            .unwrap()
+            .contains("PR #3 merged in app (core): glue lands")
+    );
+    assert_eq!(gh["main_red"], json!([{"repo": "app", "workflow": "ci"}]));
+    assert_eq!(gh["runs"], json!({"running": 1, "queued": 0}));
+    assert_eq!(gh["open_prs_total"], 1);
+    assert_eq!(gh["open_prs"][0]["pr"], 4);
+
+    // unset: no block; set but missing or junk: no block, never an error
+    assert!(
+        brief(&core(build(&file(), None)), "desk-a")
+            .get("github")
+            .is_none()
+    );
+    let gone = BriefFile {
+        periscope_state: Some(data.join("missing.json")),
+        ..file()
+    };
+    assert!(
+        brief(&core(build(&gone, None)), "desk-a")
+            .get("github")
+            .is_none()
+    );
+    std::fs::write(&state, "{junk").unwrap();
+    assert!(
+        brief(&core(build(&f, None)), "desk-a")
+            .get("github")
+            .is_none()
+    );
+    // a relative path in the settings file is ignored
+    let rel = BriefFile::from_json(r#"{"periscope_state":"state.json"}"#);
+    assert_eq!(rel.periscope_state, None);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn a_small_budget_trims_the_github_lists() {
+    let data = tmp("periscope-cut");
+    let state = data.join("state.json");
+    let mut s = periscope_state();
+    s["state"]["example/app"]["open_prs"] = json!(
+        (0..40)
+            .map(|i| json!({"pr": 100 + i, "title": format!("a long open pull request title number {i}"),
+                            "author": "bot", "branch": "b", "draft": false, "updated": 1, "refs": []}))
+            .collect::<Vec<_>>()
+    );
+    std::fs::write(&state, s.to_string()).unwrap();
+    let f = BriefFile {
+        periscope_state: Some(state),
+        ..file()
+    };
+    let c = core(build(&f, None));
+    let r = c.call(
+        "brief",
+        json!({"budget": 500}).as_object().cloned(),
+        &who("desk-a"),
+    );
+    let sc = r.structured_content.unwrap();
+    assert!(
+        sc["github"]["open_prs"].as_array().unwrap().len() < 10,
+        "{}",
+        sc["github"]
+    );
+    assert!(sc["cut"].to_string().contains("github.open_prs"));
+    // the total still says how many there are
+    assert_eq!(sc["github"]["open_prs_total"], 40);
+    let _ = std::fs::remove_dir_all(&data);
+}

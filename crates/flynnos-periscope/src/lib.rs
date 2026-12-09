@@ -811,6 +811,10 @@ impl Periscope {
                             "branch": p.branch, "draft": p.draft, "updated": p.updated_ms,
                             "refs": p.refs,
                         })).collect::<Vec<_>>(),
+                        // only unfinished runs: what the queue counts
+                        "runs": s.runs.iter().filter(|r| r.status != "completed").map(|r| json!({
+                            "id": r.id, "workflow": r.workflow, "status": r.status,
+                        })).collect::<Vec<_>>(),
                     }),
                 )
             })
@@ -822,6 +826,9 @@ impl Periscope {
             .collect();
         json!({
             "periscope": 2,
+            "repos": self.repos.iter().map(|c| json!({
+                "repo": c.repo, "team": c.team, "main": c.main,
+            })).collect::<Vec<_>>(),
             "state": state,
             "main": main,
             "seen": self.seen.0,
@@ -886,10 +893,30 @@ impl Periscope {
                     })
                 })
                 .collect();
+            let runs = s["runs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| {
+                    Some(Run {
+                        id: x["id"].as_u64()?,
+                        workflow: str_of(x, "workflow"),
+                        branch: String::new(),
+                        event: String::new(),
+                        head_repo: String::new(),
+                        status: str_of(x, "status"),
+                        conclusion: None,
+                        created_ms: 0,
+                        updated_ms: 0,
+                        url: String::new(),
+                    })
+                })
+                .collect();
             p.state.insert(
                 r.clone(),
                 RepoState {
                     open,
+                    runs,
                     polled_ms: s["polled"].as_i64(),
                     error: s["error"].as_str().map(str::to_string),
                     ..RepoState::default()
@@ -899,11 +926,67 @@ impl Periscope {
         p
     }
 
+    /// A read-only view of a saved [`to_json`] with no configuration at
+    /// hand (`brief` uses it): the repositories come from the saved
+    /// `"repos"` list, or, for an older file without it, from the saved
+    /// state's keys with each one's team taken from its events.
+    ///
+    /// [`to_json`]: Periscope::to_json
+    pub fn from_saved(v: &Value) -> Periscope {
+        let mut repos: Vec<RepoCfg> = v["repos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let mut cfg = RepoCfg::new(c["repo"].as_str()?, c["team"].as_str().unwrap_or(""));
+                if let Some(m) = c["main"].as_str().filter(|m| !m.is_empty()) {
+                    cfg.main = m.to_string();
+                }
+                Some(cfg)
+            })
+            .collect();
+        if repos.is_empty() {
+            for r in v["state"].as_object().into_iter().flatten().map(|(r, _)| r) {
+                let team = v["events"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|e| e["repo"].as_str() == Some(r))
+                    .and_then(|e| e["team"].as_str())
+                    .unwrap_or("");
+                repos.push(RepoCfg::new(r, team));
+            }
+        }
+        Periscope::from_json(repos, v)
+    }
+
     /// The kept events, in the order they were noticed.
     pub fn events(&self) -> impl Iterator<Item = &Event> {
         self.events.iter()
     }
 }
+
+/// The `flynnos-periscope` commands (name, synopsis, help), for the GEM
+/// pages. The binary is built with the `service` feature.
+pub const COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "run",
+        "run --config FILE",
+        "poll the configured GitHub repositories every interval_s seconds with the read-only token, keep state.json and append new events to events.jsonl in state_dir",
+    ),
+    (
+        "check-config",
+        "check-config --config FILE",
+        "check the config file and the token file's owner and mode, print a one-line summary, never the token",
+    ),
+];
+
+#[cfg(feature = "service")]
+pub mod config;
+#[cfg(feature = "service")]
+pub mod https;
+#[cfg(feature = "service")]
+pub mod service;
 
 #[cfg(test)]
 mod tests;

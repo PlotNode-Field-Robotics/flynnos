@@ -89,6 +89,9 @@ pub struct BriefCfg {
     /// Stage 6: which SSH key is which agent, and what a mismatch does
     /// (`[sextant].ssh_keys`, `[sextant].ssh_identity`).
     pub keys: crate::keyid::KeyTable,
+    /// PERISCOPE's saved `state.json` (`[sextant].periscope_state`). When
+    /// set and readable, `brief` shows its `github` block. `None`: off.
+    pub periscope_state: Option<std::path::PathBuf>,
     /// Session handle to the model hash last sent to it (memory only: after a
     /// restart the model is simply sent again).
     model_sent: Arc<Mutex<HashMap<String, String>>>,
@@ -111,9 +114,29 @@ impl Default for BriefCfg {
             handoff_expire_h: 72,
             card_key: None,
             keys: crate::keyid::KeyTable::default(),
+            periscope_state: None,
             model_sent: Arc::default(),
         }
     }
+}
+
+/// PERISCOPE's saved state is small; a file larger than this is not read.
+pub const MAX_PERISCOPE_STATE: u64 = 16 * 1024 * 1024;
+
+/// The `github` block from PERISCOPE's saved `state.json`: what it noticed
+/// since `since_ms`, main's red workflows, the run queue and the open pull
+/// requests. `None` when the file is missing, too large or not a PERISCOPE
+/// state (brief then simply has no `github` block).
+pub fn github_block(state: &std::path::Path, since_ms: i64, now_ms: i64) -> Option<Value> {
+    if std::fs::metadata(state).ok()?.len() > MAX_PERISCOPE_STATE {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(state).ok()?).ok()?;
+    let p = flynnos_periscope::Periscope::from_saved(&v);
+    if p.repos().is_empty() {
+        return None;
+    }
+    Some(p.brief_section(since_ms, now_ms, None))
 }
 
 /// The default `[records].rule_scopes`: the Claude surfaces that plan get the
@@ -656,6 +679,15 @@ where
         o.push("others", json!(g.others));
         for (k, x) in &g.needs {
             o.push(k.clone(), x.clone());
+        }
+        // GitHub as PERISCOPE saw it, since this session's last brief (all
+        // it kept for a fresh session); off unless configured
+        if let Some(gh) = cfg
+            .periscope_state
+            .as_deref()
+            .and_then(|p| github_block(p, prior_brief_ms.unwrap_or(0), g.now))
+        {
+            o.push("github", gh);
         }
         o.push("projects", json!(g.projects));
         if let Some((row, items, _)) = &g.focus {
@@ -1294,6 +1326,8 @@ fn cut_to_budget(o: &mut Ordered, budget: usize, tail_keys: &[String]) -> Vec<St
         ("focus_items", 0),
         ("projects", 0),
         ("others", 0),
+        ("github.open_prs", 0),
+        ("github.since", 0),
         ("needs_flynn", NEEDS_FLOOR),
         ("you", 0),
     ]);
@@ -1301,16 +1335,18 @@ fn cut_to_budget(o: &mut Ordered, budget: usize, tail_keys: &[String]) -> Vec<St
         if !over(o) {
             break;
         }
-        let nested = name == "changes.recent";
-        let key = if nested { "changes" } else { name };
+        // `block.list`: a list inside an object (changes.recent, github.since)
+        let (key, sub) = match name.split_once('.') {
+            Some((k, s)) => (k, Some(s)),
+            None => (name, None),
+        };
         let Some(mut holder) = o.get(key).cloned() else {
             continue;
         };
         let len = |h: &Value| -> Option<usize> {
-            if nested {
-                h.get("recent")?.as_array().map(Vec::len)
-            } else {
-                h.as_array().map(Vec::len)
+            match sub {
+                Some(s) => h.get(s)?.as_array().map(Vec::len),
+                None => h.as_array().map(Vec::len),
             }
         };
         let Some(before) = len(&holder) else {
@@ -1318,16 +1354,15 @@ fn cut_to_budget(o: &mut Ordered, budget: usize, tail_keys: &[String]) -> Vec<St
         };
         let mut n = before;
         while n > floor {
-            let list = if nested {
-                holder.get_mut("recent").and_then(Value::as_array_mut)
-            } else {
-                holder.as_array_mut()
+            let list = match sub {
+                Some(s) => holder.get_mut(s).and_then(Value::as_array_mut),
+                None => holder.as_array_mut(),
             };
             if let Some(l) = list {
                 l.pop();
             }
             n -= 1;
-            if nested {
+            if name == "changes.recent" {
                 holder["shown"] = json!(n);
             }
             o.push(key, holder.clone());

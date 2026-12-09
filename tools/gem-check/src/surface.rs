@@ -312,6 +312,14 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-bridge command: {synopsis} | {help}"),
         ));
     }
+    for (name, synopsis, help) in flynnos_periscope::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            format!("flynnos-periscope {name}"),
+            format!("flynnos-periscope {synopsis}"),
+            format!("flynnos-periscope command: {synopsis} | {help}"),
+        ));
+    }
     for (f, value, help) in flynnos_mcp::cli::FLAGS {
         v.push(Item::new(
             "cli",
