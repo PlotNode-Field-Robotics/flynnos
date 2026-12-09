@@ -59,7 +59,7 @@ pub struct BriefCfg {
     pub goal: String,
     /// Default `budget`, in tokens.
     pub budget_default: usize,
-    /// Shown as `health.gate`, and the freshness gate's mode (`gate.rs`).
+    /// Shown as `health.gate_mode`, and the freshness gate's mode (`gate.rs`).
     pub gate: GateMode,
     /// Gate: minutes since a session's last brief after which a write is
     /// `stale_time` (`[sextant].stale_after_min`).
@@ -619,7 +619,7 @@ where
         o.push("today", json!(g.today));
         o.push(
             "health",
-            json!({"safe": safe.as_str(), "why": why_list, "gate": cfg.gate.as_str(),
+            json!({"safe": safe.as_str(), "why": why_list, "gate_mode": cfg.gate.as_str(),
                    "card": if card_signed { "signed" } else { "unsigned" },
                    "verified_to": null}),
         );

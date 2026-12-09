@@ -105,7 +105,11 @@ fn the_settings_reach_brief() {
     let c = core(build(&file(), None));
     let sc = brief(&c, "desk-a");
     assert_eq!(sc["goal"], "ship the glue");
-    assert_eq!(sc["health"]["gate"], "enforce");
+    assert_eq!(sc["health"]["gate_mode"], "enforce");
+    assert!(
+        sc["health"].get("gate").is_none(),
+        "the mode is not a gate problem (FT-435)"
+    );
     assert_eq!(sc["actor"]["known"], true);
     assert_eq!(sc["card"]["goal"], "ship the glue");
     // a surface that is not listed is flagged
