@@ -33,72 +33,112 @@
 	}
 }
 
-# Headers every site sends. HTTPS only, with HSTS.
+# Headers every site sends. HTTPS only, with HSTS. The `>` prefix sets a
+# header after the upstream has answered, replacing its copy, so a proxied
+# response never carries one of these twice.
 (common_headers) {
 	header {
-		Strict-Transport-Security "max-age=31536000"
-		X-Content-Type-Options "nosniff"
-		Referrer-Policy "no-referrer"
-		Cross-Origin-Opener-Policy "same-origin"
-		Cross-Origin-Resource-Policy "same-origin"
-		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		>Strict-Transport-Security "max-age=31536000"
+		>X-Content-Type-Options "nosniff"
+		>Referrer-Policy "no-referrer"
+		>Cross-Origin-Opener-Policy "same-origin"
+		>Cross-Origin-Resource-Policy "same-origin"
+		>Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
 		-Server
 	}
 }
 
 # The page rules (M3). The web CI serves dist/ with exactly this value
-# (web/scripts/serve-dist.mjs reads it from this file) and fails on any
-# securitypolicyviolation, so the policy is tested as shipped.
+# (web/scripts/serve-dist.mjs reads the first such line in this file) and
+# fails on any securitypolicyviolation, so the policy is tested as shipped.
+# No `data:` images: the app has none.
 (portal_csp) {
-	header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 }
 
 {$PORTAL_HOST} {
 	import tls_dns
 	import common_headers
-	import portal_csp
 
 	# Host: reverse_proxy passes the browser's Host header through unchanged,
 	# so flynnosd sees the Portal's public name and checks it against
 	# `[portal] hosts` (421 for any other). Never add `header_up Host`, and
 	# flynnosd ignores X-Forwarded-Host. Writes must also come from this
 	# origin (Sec-Fetch-Site / Origin), which a browser sets by itself.
+	#
+	# keepalive 5s: Caddy closes an idle upstream connection before the
+	# daemon's 10 s header-read timeout can, so a reused connection is never
+	# one the daemon has already dropped.
 
-	# the API: JSON, never cached
+	# the API: JSON, never cached (the daemon sends no-store itself; this only
+	# makes sure of it, without a second copy)
 	@api path /api/v1 /api/v1/*
 	handle @api {
-		header Cache-Control "no-store"
-		reverse_proxy {$PORTAL_UPSTREAM}
+		import portal_csp
+		header >Cache-Control "no-store"
+		reverse_proxy {$PORTAL_UPSTREAM} {
+			transport http {
+				keepalive 5s
+			}
+		}
 	}
 
 	# the change stream: Server-Sent Events. flush_interval -1 turns response
 	# buffering off, so each notice and each heartbeat leaves at once.
 	@events path /events
 	handle @events {
-		header Cache-Control "no-store"
-		header X-Accel-Buffering "no"
+		import portal_csp
+		header >Cache-Control "no-store"
+		header >X-Accel-Buffering "no"
 		reverse_proxy {$PORTAL_UPSTREAM} {
 			flush_interval -1
 			transport http {
 				versions 1.1
+				keepalive 5s
 			}
 		}
 	}
 
-	# the app: static files, built on GitHub and installed by the updater
-	# (scripts/arcade-update.sh); `current` is a symlink to the build in use
-	handle {
-		root * /srv/flynnos-portal/current
-
-		# hashed files never change; the shell, the worker and the build id are
-		# always revalidated so an update shows at once
-		@hashed path /assets/*
-		header @hashed Cache-Control "public, max-age=31536000, immutable"
-		@shell not path /assets/*
-		header @shell Cache-Control "no-cache"
-
-		# unknown paths without a file are the app (client-side routes)
+	# TEMPORARY (FT-453): the Svelte trial lives at /trial/ on this host until
+	# sign-in ships, then this block is removed. Its own folder, its own page
+	# rules (blob: for workers and images the trial needs), and nothing of the
+	# app's service worker touches it. It must never be served from the app's
+	# `current` folder.
+	redir /trial /trial/ 308
+	handle_path /trial/* {
+		root * /srv/flynnos-portal/trial
+		header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		header >Cache-Control "no-cache"
 		try_files {path} /index.html
+		file_server {
+			precompressed br gzip
+		}
+	}
+
+	# the build's hashed files (/_app/*): immutable, and a missing one is a
+	# plain 404, never the app's index.html (which would be cached as a script)
+	handle /_app/* {
+		import portal_csp
+		root * /srv/flynnos-portal/current
+		header >Cache-Control "public, max-age=31536000, immutable"
+		file_server {
+			precompressed br gzip
+		}
+	}
+
+	# the app: static files, built on GitHub and installed by the updater
+	# (scripts/arcade-update.sh); `current` is a symlink to the build in use.
+	# The shell, the worker and the build id are always revalidated so an
+	# update shows at once.
+	handle {
+		import portal_csp
+		root * /srv/flynnos-portal/current
+		header >Cache-Control "no-cache"
+
+		# a path with no file extension and no file is a client-side route and
+		# is the app; a missing file (with an extension) is a 404
+		@route not path_regexp \.[A-Za-z0-9]+$
+		try_files @route {path} /index.html
 		file_server {
 			precompressed br gzip
 		}
@@ -110,7 +150,7 @@
 {$FILES_HOST} {
 	import tls_dns
 	import common_headers
-	header Content-Security-Policy "default-src 'none'; sandbox"
+	header >Content-Security-Policy "default-src 'none'; sandbox"
 	respond "not in use yet" 404
 }
 

@@ -10,30 +10,17 @@
 #   screenshots are report-only (F-040).
 # - `audit`: npm audit and OSV over the lockfile, report only.
 #
-# The required check is still `ci`; these jobs are separate so a web change
-# does not wait for the Rust matrix and the Rust jobs do not wait for npm.
+# This workflow is called by ci.yml when web/** or deploy/caddy/** changes, so
+# `check` and `e2e` are part of the required `ci` check (RL-44: a CSP violation
+# blocks). It can also be run by hand.
 name: web
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "web/**"
-      - "deploy/caddy/**"
-      - ".github/workflows/web.yml"
-  pull_request:
-    paths:
-      - "web/**"
-      - "deploy/caddy/**"
-      - ".github/workflows/web.yml"
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: web-${{ github.ref }}
-  cancel-in-progress: true
 
 defaults:
   run:

@@ -203,6 +203,12 @@ jobs:
           test "$id" = "${GITHUB_SHA::12}"
           test -f dist/index.html
 
+      - name: Shell tests on the build that ships (a CSP violation stops the release)
+        working-directory: web
+        run: |
+          npx playwright install --with-deps chromium webkit
+          npx playwright test
+
       - name: Package
         env:
           SHORT: ${{ steps.meta.outputs.shortsha }}

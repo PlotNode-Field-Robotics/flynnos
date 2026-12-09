@@ -22,7 +22,7 @@ const template = readFileSync(
   new URL('../../deploy/caddy/Caddyfile.template', import.meta.url),
   'utf8',
 );
-const found = template.match(/^\s*header Content-Security-Policy "([^"]+)"$/m);
+const found = template.match(/^\s*header >?Content-Security-Policy "([^"]+)"$/m);
 if (!found?.[1]?.includes("default-src 'none'")) {
   throw new Error('no Content-Security-Policy line found in deploy/caddy/Caddyfile.template');
 }
@@ -80,17 +80,20 @@ const server = createServer((req, res) => {
   }
   if (p.startsWith('/api/v1') || p === '/events') return json(res, 401, { error: 'sign_in_required' });
 
-  // static files; an unknown path without an extension is the app (SPA)
+  // static files, as Caddy serves them (deploy/caddy/Caddyfile.template):
+  // /_app/* is the build's hashed files, a missing one is a 404 and never the
+  // app; elsewhere a missing path with no file extension is the app (a
+  // client-side route) and a missing file is a 404
   let file = normalize(join(dist, p));
   if (!file.startsWith(dist)) return json(res, 400, { error: 'bad_path' });
   if (!existsSync(file) || statSync(file).isDirectory()) {
-    if (extname(p)) return json(res, 404, { error: 'not_found' });
+    if (p.startsWith('/_app/') || extname(p)) return json(res, 404, { error: 'not_found' });
     file = join(dist, 'index.html');
   }
   const ext = extname(file);
   const headers = { ...HEADERS, 'Content-Type': TYPES[ext] ?? 'application/octet-stream' };
   // the shell files are revalidated; hashed assets never change
-  headers['Cache-Control'] = file.includes('/assets/')
+  headers['Cache-Control'] = file.startsWith(join(dist, '_app') + '/')
     ? 'public, max-age=31536000, immutable'
     : 'no-cache';
   res.writeHead(200, headers);

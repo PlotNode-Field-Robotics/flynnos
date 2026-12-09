@@ -66,6 +66,22 @@ test('detail opens as a sheet from the URL and closes with Escape', async ({ pag
   await expect(page).toHaveURL(/\/more$/);
 });
 
+test('a missing hashed file is a 404, never the app', async ({ page }) => {
+  for (const path of ['/_app/missing.js', '/_app/x/y.css', '/missing.js']) {
+    const res = await page.request.get(path);
+    expect(res.status(), path).toBe(404);
+    expect(res.headers()['content-type'] ?? '').not.toContain('text/html');
+    expect(res.headers()['cache-control'] ?? '').not.toContain('immutable');
+  }
+  // a real one is immutable
+  const html = await (await page.request.get('/')).text();
+  const hashed = /\/_app\/[^"']+\.js/.exec(html)?.[0];
+  expect(hashed).toBeTruthy();
+  const ok = await page.request.get(hashed ?? '');
+  expect(ok.status()).toBe(200);
+  expect(ok.headers()['cache-control']).toContain('immutable');
+});
+
 test('an unknown path is a plain not-found page, not a blank screen', async ({ page }) => {
   await openShell(page, '/no/such/page');
   await expect(page.getByRole('heading', { name: 'Not found' })).toBeVisible();

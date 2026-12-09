@@ -150,9 +150,15 @@ if [ "$WEB" = 1 ]; then
   done
   web_id=$(sed -n 's/.*"build_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._-]\{1,64\}\)".*/\1/p' "$src/web/build.json")
   [ -n "$web_id" ] || die "web/build.json has no usable build_id"
-  case "$web_id" in . | .. | .* | placeholder) die "unusable web build id: $web_id" ;; esac
+  case "$web_id" in . | .. | .* | placeholder | current | previous | trial) die "unusable web build id: $web_id" ;; esac
   [ "$WEB_KEEP" -ge 2 ] 2> /dev/null || die "WEB_KEEP must be a number, 2 or more"
-  [ -d "$WEB_ROOT" ] || die "$WEB_ROOT does not exist (create it, or WEB=0)"
+  [ -d "$WEB_ROOT" ] && [ ! -L "$WEB_ROOT" ] || die "$WEB_ROOT does not exist or is a link (create it, or WEB=0)"
+  # Caddy serves from here as root's files: only root may be able to put
+  # something in it, so a build cannot be swapped under the updater.
+  web_owner=$(stat -c '%u' "$WEB_ROOT") || die "cannot read $WEB_ROOT"
+  web_mode=$(stat -c '%a' "$WEB_ROOT") || die "cannot read $WEB_ROOT"
+  [ "$web_owner" = 0 ] || die "$WEB_ROOT must be owned by root (it is uid $web_owner)"
+  [ $((0$web_mode & 0022)) -eq 0 ] || die "$WEB_ROOT must not be writable by group or others (mode $web_mode)"
 fi
 
 # libpdfium: the pinned build only, whatever the tarball's own file says
@@ -205,7 +211,18 @@ plain_ok() { sudo systemctl is-active --quiet "$SERVICE" && "$BIN_DIR/flynnosd" 
 # id is a commit, so a folder that is already there holds the same files.
 old_web=""
 if [ "$WEB" = 1 ]; then
-  old_web=$(readlink -f "$WEB_ROOT/current" 2> /dev/null || true)
+  # the folder `current` names now, to go back to if the update fails. On a
+  # first install there is none (or a dangling link): then there is nothing to
+  # go back to, and never `current` or `previous` themselves (a link to a link
+  # would loop).
+  old_web=""
+  if [ -L "$WEB_ROOT/current" ]; then
+    old_web=$(readlink -e "$WEB_ROOT/current" 2> /dev/null || true)
+  fi
+  case "$old_web" in
+    "$WEB_ROOT/current" | "$WEB_ROOT/current"/* | "$WEB_ROOT/previous" | "$WEB_ROOT/previous"/*) old_web="" ;;
+  esac
+  case "$old_web" in "$WEB_ROOT"/*) ;; *) old_web="" ;; esac
   if [ -d "$WEB_ROOT/$web_id" ]; then
     say "Web build $web_id is already installed"
   else

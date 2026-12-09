@@ -78,6 +78,9 @@ export default defineConfig({
     sourcemap: false,
     // nothing inlined: the CSP allows img-src data: but there is no need
     assetsInlineLimit: 0,
+    // the hashed files live under /_app/, which Caddy serves with its own
+    // rules (immutable, and a missing file is a 404, never the app)
+    assetsDir: '_app',
     cssCodeSplit: true,
     reportCompressedSize: false,
   },

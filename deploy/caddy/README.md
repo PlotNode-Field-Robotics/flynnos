@@ -7,8 +7,11 @@
 - HTTPS only, with HSTS. Certificates come from the DNS challenge, so nothing is forwarded from the router and nothing is exposed through a public tunnel.
 - Three site blocks, one origin each (cookies are not separated by port): the Portal (`PORTAL_HOST`), the files host (`FILES_HOST`, empty until Stage 8) and Vaultwarden (`VAULT_HOST`).
 - On the Portal host: `/api/v1` and `/events` go to the daemon's loopback listener (`PORTAL_UPSTREAM`, the `[portal] listen` address in `flynnosd.toml`); everything else is the static web app from `/srv/flynnos-portal/current`, precompressed (`.br`, `.gz`, written by `npm run build`), with unknown paths falling back to `index.html`.
-- `/events` is proxied with `flush_interval -1`, so Server-Sent Events are not buffered.
-- The strict page rules are sent on every Portal response: `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. The web CI serves the built app with exactly this line (it reads it from the template) and fails on any `securitypolicyviolation`.
+- `/events` is proxied with `flush_interval -1`, so Server-Sent Events are not buffered. Both proxies set `keepalive 5s`, below the daemon's 10 s header-read timeout.
+- The build's hashed files are under `/_app/` and have their own handle: immutable caching, and a missing file is a 404, never `index.html`. Any other path with no file extension and no file is the app (a client-side route).
+- `/trial/` is a temporary handle for the Svelte trial (its own folder `/srv/flynnos-portal/trial`, its own page rules). It is removed before sign-in ships (FT-453); the app's service worker never touches it.
+- Headers use Caddy's deferred `>` form, so a proxied answer never carries one twice.
+- The strict page rules are sent on every Portal response: `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. The web CI serves the built app with exactly this line (it reads it from the template) and fails on any `securitypolicyviolation`.
 
 ## Set up on ARCADE
 
@@ -30,10 +33,12 @@ The existing site uses `auto_https disable_redirects`; the template keeps it.
 
 ## Building Caddy with the DNS module
 
-Caddy is built in CI (`.github/workflows/caddy-build.yml`, run by hand) with `xcaddy` and the Cloudflare DNS module, all three versions pinned in that file: xcaddy v0.4.7, Caddy v2.11.9, `caddy-dns/cloudflare` v0.2.4. The result is a static `linux/arm64` binary (`CGO_ENABLED=0`) with a build attestation. Verify and install:
+Caddy is built in CI (`.github/workflows/caddy-build.yml`, run by hand) with `xcaddy` and the Cloudflare DNS module, all pinned in that file: Go 1.26.12, xcaddy v0.4.7, Caddy v2.11.9, `caddy-dns/cloudflare` v0.2.4. The result is a static `linux/arm64` binary (`CGO_ENABLED=0`). Only a manual run on `main` is attested, by its own job; verify with the workflow and the ref, then install:
 
 ```sh
-gh attestation verify caddy-linux-arm64 --repo PlotNode-Field-Robotics/flynnos
+gh attestation verify caddy-linux-arm64 --repo PlotNode-Field-Robotics/flynnos \
+  --signer-workflow PlotNode-Field-Robotics/flynnos/.github/workflows/caddy-build.yml \
+  --source-ref refs/heads/main
 sudo install -m 0755 caddy-linux-arm64 /usr/bin/caddy
 sudo systemctl restart caddy
 ```
