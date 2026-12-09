@@ -1283,7 +1283,7 @@ fn owner_set_fields_need_a_reason_and_answers_are_the_owners() {
         json!({"op":"update","id":q,"expected_version":t.v(&q),"unset":["answer"]}),
         json!({"op":"update","id":q,"expected_version":t.v(&q),"unset":["answer"],"reason":"stale"}),
         json!({"op":"update","id":q,"expected_version":t.v(&q),"set":{"answer":"a"},"reason":"typo"}),
-        json!({"op":"update","id":q,"expected_version":t.v(&q),"set":{"kind":"decision"},"reason":"a decision"}),
+        json!({"op":"update","id":q,"expected_version":t.v(&q),"set":{"kind":"epic"},"reason":"an epic"}),
     ] {
         let r = t.refused(&a, json!([op.clone()]));
         assert!(f025(&r), "{op}: {:?}", r.problems);
@@ -1319,7 +1319,9 @@ fn registries_and_model_text() {
     let t = boot();
     let k = t.registry("@kinds");
     let kinds = k["kinds"].as_array().unwrap();
-    assert_eq!(kinds.len(), 11);
+    assert_eq!(kinds.len(), 10);
+    assert!(kinds.iter().all(|x| x["type"] == json!("ticket")));
+    assert!(kinds.iter().all(|x| x["kind"] != json!("decision")));
     let bug = kinds.iter().find(|x| x["kind"] == json!("bug")).unwrap();
     assert_eq!(bug["statuses"][5], json!(["fixed", "done"]));
     assert!(

@@ -694,6 +694,57 @@ fn diff(want: &str, got: &str) -> String {
     out
 }
 
+/// In a brief's text, replace the value of the top-level `"model"` key (a
+/// few KB of prose that changes with every ticket-kind edit) by a fixed
+/// placeholder built from the response's own `model_v`. `model_v` stays in the
+/// golden, so a model change is a one-line diff. Any other text is returned
+/// untouched.
+fn mask_model(text: &str) -> String {
+    if !text.starts_with("{\"v\":\"brief/") {
+        return text.to_owned();
+    }
+    let Some(v_at) = text.find("\"model_v\":\"") else {
+        return text.to_owned();
+    };
+    let v_start = v_at + "\"model_v\":\"".len();
+    let Some(v_len) = text[v_start..].find('"') else {
+        return text.to_owned();
+    };
+    let model_v = &text[v_start..v_start + v_len];
+    let key = "\"model\":\"";
+    let after_v = v_start + v_len + 1;
+    // the model key follows model_v directly in the stable block
+    let Some(rest) = text[after_v..]
+        .strip_prefix(',')
+        .and_then(|r| r.strip_prefix(key))
+    else {
+        return text.to_owned();
+    };
+    let body_start = text.len() - rest.len();
+    // find the closing quote, skipping escapes
+    let mut esc = false;
+    let mut end = None;
+    for (i, c) in rest.char_indices() {
+        match (esc, c) {
+            (true, _) => esc = false,
+            (false, '\\') => esc = true,
+            (false, '"') => {
+                end = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return text.to_owned();
+    };
+    format!(
+        "{}<model {model_v}>\"{}",
+        &text[..body_start],
+        &text[body_start + end + 1..]
+    )
+}
+
 fn golden_text(sc: &Value, outs: &[Out]) -> Option<String> {
     let parts: Vec<String> = sc["steps"]
         .as_array()
@@ -701,7 +752,15 @@ fn golden_text(sc: &Value, outs: &[Out]) -> Option<String> {
         .iter()
         .zip(outs)
         .filter(|(s, _)| s["golden"] == json!(true))
-        .map(|(_, o)| o.text())
+        .map(|(_, o)| {
+            // a block may hold a prose line and then the brief (a refusal
+            // that embeds its briefing), so mask line by line
+            o.text()
+                .split('\n')
+                .map(mask_model)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
         .collect();
     (!parts.is_empty()).then(|| parts.join(SEP))
 }
@@ -811,4 +870,17 @@ fn the_footer_matcher_and_the_diff_work() {
     let d = diff("{\"a\":1,\"b\":2}", "{\"a\":1,\"b\":3}");
     assert!(d.contains("- \"b\":2}") && d.contains("+ \"b\":3}"), "{d}");
     let _ = Map::new();
+}
+
+#[test]
+fn the_model_text_is_masked_by_its_version() {
+    let t = "{\"v\":\"brief/2\",\"model_v\":\"mv-0123abcd\",\"model\":\"a \\\"q\\\" b\",\"rules_v\":\"r-1\"}";
+    assert_eq!(
+        mask_model(t),
+        "{\"v\":\"brief/2\",\"model_v\":\"mv-0123abcd\",\"model\":\"<model mv-0123abcd>\",\"rules_v\":\"r-1\"}"
+    );
+    // no model key (a since-brief), or not a brief: untouched
+    let n = "{\"v\":\"brief/2\",\"model_v\":\"mv-1\",\"rules_v\":\"r\"}";
+    assert_eq!(mask_model(n), n);
+    assert_eq!(mask_model("DISC:1"), "DISC:1");
 }

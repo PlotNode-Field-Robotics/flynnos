@@ -13,7 +13,19 @@ pub const ARTICLE: &str = "article";
 pub const PREFIX: &str = "CDX";
 
 /// What sort of article it is (the editor's kind menu).
-pub const TYPES: &[&str] = &["manual", "job", "how-to", "reference", "note", "file"];
+pub const TYPES: &[&str] = &[
+    "manual",
+    "job",
+    "how-to",
+    "reference",
+    "note",
+    "file",
+    "words",
+];
+/// Who stands behind the words of a `words` article (Stage 3 §1.4): typed
+/// under owner proof, written by an agent and confirmed under owner proof,
+/// or an agent's record not yet confirmed.
+pub const WORD_LABELS: &[&str] = &["owner", "owner_confirmed", "relayed"];
 /// How sure a claim is, and where it comes from.
 pub const MARKS: &[&str] = &["source-says", "flynn-saw", "tested", "disputed"];
 
@@ -94,7 +106,7 @@ fn article() -> KindSpec {
                 "type",
                 FieldType::Enum(TYPES.iter().map(|m| (*m).to_owned()).collect()),
                 false,
-                "manual, job, how-to, reference, note or file; default note",
+                "manual, job, how-to, reference, note, file or words (the owner's verbatim words, in parts); default note",
             ),
             FieldSpec::new(
                 "area",
@@ -152,6 +164,45 @@ fn article() -> KindSpec {
                 "agents read pinned articles first (brief); Flynn's preferences",
             ),
             FieldSpec::new("favorite", FieldType::Bool, false, "starred by Flynn"),
+            FieldSpec::new(
+                "label",
+                FieldType::Enum(WORD_LABELS.iter().map(|m| (*m).to_owned()).collect()),
+                false,
+                "words only: owner, owner_confirmed or relayed (default relayed)",
+            ),
+            FieldSpec::new(
+                "file",
+                text(120),
+                false,
+                "words only: the file name in the repo, unique among words articles",
+            ),
+            FieldSpec::new(
+                "said_on",
+                FieldType::When,
+                false,
+                "words only: the day the words were said",
+            ),
+            FieldSpec::new(
+                "import_key",
+                text(200),
+                false,
+                "where an import found it: repo:path#anchor",
+            ),
+            FieldSpec::new(
+                "import_hash",
+                text(64),
+                false,
+                "sha256 of the imported bytes",
+            ),
+            FieldSpec::new(
+                "import_len",
+                FieldType::Int {
+                    min: 0,
+                    max: 100_000_000,
+                },
+                false,
+                "words only: how many bytes the stored parts hold",
+            ),
             FieldSpec::new(
                 "extracted",
                 FieldType::List {

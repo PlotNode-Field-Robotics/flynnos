@@ -142,6 +142,7 @@ where
         Arc::new(SystemClock),
         Arc::new(OsRng),
     )?);
+    flynnos_mcp::check_ledger(&tron)?;
     let default_actor = o.agent.as_ref().map(|a| Actor {
         agent: a.clone(),
         session: o.session.clone(),

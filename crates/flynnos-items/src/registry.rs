@@ -289,6 +289,24 @@ impl Schema for Registry {
         }
     }
     fn registry(&self, view: &View, now: i64, name: &str) -> Option<serde_json::Value> {
+        if name == "@kinds" {
+            // every plugin that has kind rows adds them: the first answer is
+            // the base, the others' `kinds` rows are appended to it
+            let mut answers = self
+                .plugins
+                .iter()
+                .filter_map(|p| p.registry(view, now, name));
+            let mut base = answers.next()?;
+            for more in answers {
+                let rows = more.get("kinds").and_then(|k| k.as_array()).cloned();
+                if let (Some(rows), Some(mine)) =
+                    (rows, base.get_mut("kinds").and_then(|k| k.as_array_mut()))
+                {
+                    mine.extend(rows);
+                }
+            }
+            return Some(base);
+        }
         self.plugins
             .iter()
             .find_map(|p| p.registry(view, now, name))

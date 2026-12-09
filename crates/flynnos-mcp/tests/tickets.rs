@@ -171,7 +171,7 @@ fn registries_computed_fields_and_brief() {
     let g = ok(&c, "get", json!({"ids":["@kinds","@categories","@tags"]}));
     let items = g["items"].as_array().unwrap();
     assert_eq!(items.len(), 3, "{g}");
-    assert_eq!(items[0]["fields"]["kinds"].as_array().unwrap().len(), 11);
+    assert_eq!(items[0]["fields"]["kinds"].as_array().unwrap().len(), 10);
     assert_eq!(items[1]["fields"]["default"], json!("unsorted"));
     assert_eq!(items[2]["fields"]["tags"][0], json!(["solar", 1]));
     // computed fields filter, show and order
@@ -220,4 +220,45 @@ fn categories_stay_out_of_plain_finds() {
     );
     let f = find(&c, json!({"count_only":true}));
     assert_eq!(f["counts"]["total"], json!(1));
+}
+
+/// FT-342: a plan preview shows long text as a compact diff by default,
+/// the full from/to with `preview:"full"`; the digest does not change.
+#[test]
+fn plan_preview_is_compact_for_long_text_and_full_on_request() {
+    let c = core();
+    let body = "x".repeat(900);
+    plan_apply(
+        &c,
+        json!([{"op":"create","kind":"task","fields":{"subject":"long one","status":"todo","body":body}}]),
+        "k-prev-0001",
+    );
+    let got = ok(&c, "get", json!({"ids":["FT-1"]}));
+    let v = got["items"][0]["v"].clone();
+    let longer = format!("{body}\nnote one\nnote two");
+    let ops = json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"body":longer,"subject":"renamed"}}]);
+
+    let compact = ok(&c, "plan", json!({"ops": ops}));
+    let rows = compact["preview"][0]["changes"].as_array().unwrap();
+    let b = rows.iter().find(|r| r["field"] == "body").unwrap();
+    assert_eq!(b["from_len"], 900);
+    assert_eq!(b["to_len"], 918);
+    assert_eq!(b["appended"], "\nnote one\nnote two");
+    assert!(b.get("from").is_none() && b.get("to").is_none());
+    let s = rows.iter().find(|r| r["field"] == "subject").unwrap();
+    assert_eq!(
+        (s["from"].as_str(), s["to"].as_str()),
+        (Some("long one"), Some("renamed"))
+    );
+
+    let full = ok(&c, "plan", json!({"ops": ops, "preview": "full"}));
+    let b = full["preview"][0]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["field"] == "body")
+        .unwrap();
+    assert_eq!(b["from"].as_str().unwrap().len(), 900);
+    assert_eq!(b["to"].as_str().unwrap().len(), 918);
+    assert_eq!(compact["digest"], full["digest"]);
 }

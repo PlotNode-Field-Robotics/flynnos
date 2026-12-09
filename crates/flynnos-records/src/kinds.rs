@@ -1,0 +1,571 @@
+//! The new record kinds and their fields (Stage 3 §2 to §6).
+//!
+//! Every list here is closed: the server refuses a value that is not in it,
+//! and adding one is a spec change. Payloads are flat: a scalar, a list of
+//! scalars, a flat object or a list of flat objects.
+
+use flynnos_items::schema::{FieldSpec, FieldType, KindSpec};
+
+pub const DECISION: &str = "decision";
+pub const DECISION_PREFIX: &str = "F";
+pub const LEGACY_DECISION: &str = "legacy_decision";
+pub const LEGACY_PREFIX: &str = "D";
+pub const RULE: &str = "rule";
+pub const RULE_PREFIX: &str = "RL";
+pub const INSTRUCTION: &str = "instruction";
+pub const INSTRUCTION_PREFIX: &str = "IN";
+pub const CHECKPOINT: &str = "checkpoint";
+pub const HANDOFF: &str = "handoff";
+/// Checkpoints and handoffs share one counter.
+pub const CHECKPOINT_PREFIX: &str = "CP";
+pub const OPEN_LOOP: &str = "open_loop";
+pub const OPEN_LOOP_PREFIX: &str = "OL";
+pub const PERSON: &str = "person";
+pub const PERSON_PREFIX: &str = "PE";
+pub const SERVICE: &str = "service";
+pub const SERVICE_PREFIX: &str = "SV";
+pub const DEVICE: &str = "device";
+pub const DEVICE_PREFIX: &str = "DV";
+
+/// The id prefixes whose numbers display padded to three digits, so every
+/// doc, commit and chat that cites `F-058` still finds it.
+pub const PADDED: [(&str, usize); 2] = [(DECISION_PREFIX, 3), (LEGACY_PREFIX, 3)];
+
+/// A decision's status; the first is a new decision's default. Superseded
+/// is worked out from links, never stored.
+pub const DECISION_STATUSES: &[&str] =
+    &["proposed", "discussing", "decided", "rejected", "withdrawn"];
+/// Who said the words: typed under owner proof, written by an agent and
+/// confirmed under owner proof, or an agent's record not yet confirmed.
+pub const LABELS: &[&str] = &["owner", "owner_confirmed", "relayed"];
+/// The groups of the canonical rules.
+pub const RULE_GROUPS: &[&str] = &["W", "D", "C", "S", "H", "A", "T"];
+/// How hard a rule binds.
+pub const STRENGTHS: &[&str] = &["safety", "must", "should"];
+/// The state of a rule or an instruction; the first is the default.
+pub const RULE_STATES: &[&str] = &["proposed", "confirmed", "live", "retired"];
+/// When a confirmed rule goes live; the first is the default.
+pub const GOES_LIVE: &[&str] = &["on_confirm", "on_switch"];
+/// The instruction files that are chained into FlynnOS.
+pub const INSTRUCTION_FILES: &[&str] =
+    &["RULES.md", "STANDING-ORDERS.md", "AGENTS.md", "CLAUDE.md"];
+/// Who wrote a checkpoint.
+pub const CHECKPOINT_BY: &[&str] = &["written", "mechanical"];
+/// The state of a handoff; the first is the default.
+pub const HANDOFF_STATES: &[&str] = &["open", "accepted", "expired"];
+/// The state of an open loop; the first is the default.
+pub const LOOP_STATES: &[&str] = &["open", "closed", "handed_back"];
+/// What a service costs.
+pub const PLANS: &[&str] = &["free", "paid", "none"];
+
+/// Every id prefix a loop's `item` may point at.
+pub const ANY_ITEM: &[&str] = &[
+    "FT", "CAT", "AS", "PL", "RD", "CDX", "PJ", "ST", "SP", "F", "D", "RL", "IN", "CP", "OL", "PE",
+    "SV", "DV",
+];
+
+fn text(max: usize) -> FieldType {
+    FieldType::Text { max }
+}
+
+fn md(max: usize) -> FieldType {
+    FieldType::Markdown { max }
+}
+
+fn one_of(v: &[&str]) -> FieldType {
+    FieldType::Enum(v.iter().map(|s| (*s).to_owned()).collect())
+}
+
+fn list(max_items: usize, max_len: usize) -> FieldType {
+    FieldType::TextList { max_items, max_len }
+}
+
+fn int(min: i64, max: i64) -> FieldType {
+    FieldType::Int { min, max }
+}
+
+fn refs(prefixes: &[&str]) -> FieldType {
+    FieldType::Ref {
+        namespaces: prefixes.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+fn sensitive(t: FieldType) -> FieldType {
+    FieldType::Sensitive(Box::new(t))
+}
+
+fn tags() -> FieldSpec {
+    FieldSpec::new("tags", FieldType::SlugList { max_items: 20 }, false, "tags")
+}
+
+fn f(name: &str, ty: FieldType, required: bool, what: &str) -> FieldSpec {
+    FieldSpec::new(name, ty, required, what)
+}
+
+fn import_fields() -> Vec<FieldSpec> {
+    vec![
+        f(
+            "import_key",
+            text(200),
+            false,
+            "where an import found it: repo:path#anchor",
+        ),
+        f(
+            "import_hash",
+            text(64),
+            false,
+            "sha256 of the imported bytes",
+        ),
+    ]
+}
+
+/// An addendum to a decision: a later note on it, kept apart from the text.
+fn addenda() -> FieldSpec {
+    f(
+        "addenda",
+        FieldType::List {
+            item: Box::new(FieldType::Object {
+                fields: vec![
+                    f("at", FieldType::When, false, "when it was added"),
+                    f("title", text(200), true, "what it is"),
+                    f("body", md(16 * 1024), true, "the note"),
+                ],
+            }),
+            max_items: 10,
+        },
+        false,
+        "later notes: an addendum, a status update",
+    )
+}
+
+fn decision() -> KindSpec {
+    let mut fields = vec![
+        f("title", text(200), true, "what was decided or asked"),
+        f(
+            "status",
+            one_of(DECISION_STATUSES),
+            false,
+            "default proposed",
+        ),
+        f(
+            "decided_at",
+            FieldType::When,
+            false,
+            "when it was decided (home zone)",
+        ),
+        f(
+            "when_text",
+            text(40),
+            false,
+            "the heading time when it is not a When",
+        ),
+        f("question", text(1000), false, "what was asked"),
+        f(
+            "words",
+            md(8 * 1024),
+            false,
+            "the owner's exact words only; never edited after create",
+        ),
+        f(
+            "words_label",
+            one_of(LABELS),
+            false,
+            "who said the words; needed when words is set",
+        ),
+        f(
+            "reading",
+            md(8 * 1024),
+            false,
+            "the agent's reading, kept apart from the words",
+        ),
+        f("options", list(8, 200), false, "the options"),
+        f(
+            "outcome",
+            text(2000),
+            false,
+            "one paragraph: what was decided",
+        ),
+        f(
+            "body",
+            md(64 * 1024),
+            false,
+            "the decided points as written",
+        ),
+        addenda(),
+        f("amends", list(20, 40), false, "parts it changes: F-004.5"),
+        f(
+            "source",
+            text(300),
+            false,
+            "where it came from: chat date and surface, an import",
+        ),
+        f(
+            "file_pos",
+            int(0, 100_000),
+            false,
+            "position in the source file",
+        ),
+    ];
+    fields.extend(import_fields());
+    fields.push(tags());
+    KindSpec {
+        name: DECISION.into(),
+        prefix: DECISION_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields,
+    }
+}
+
+fn legacy_decision() -> KindSpec {
+    let mut fields = vec![
+        f("title", text(200), true, "the decision's title"),
+        f(
+            "decided_at",
+            FieldType::When,
+            false,
+            "when it was decided (home zone)",
+        ),
+        f(
+            "when_text",
+            text(40),
+            false,
+            "the heading time when it is not a When",
+        ),
+        f("who", text(40), false, "who decided"),
+        f("heading", text(300), false, "the heading line, verbatim"),
+        f("md", md(64 * 1024), false, "the section body, verbatim"),
+        f(
+            "group_of",
+            refs(&[LEGACY_PREFIX]),
+            false,
+            "a member of a grouped heading points at the first",
+        ),
+        addenda(),
+        f(
+            "file_pos",
+            int(0, 100_000),
+            false,
+            "position in the source file",
+        ),
+    ];
+    fields.extend(import_fields());
+    KindSpec {
+        name: LEGACY_DECISION.into(),
+        prefix: LEGACY_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields,
+    }
+}
+
+/// The fields a rule and an instruction share: the confirm path.
+fn confirm_fields() -> Vec<FieldSpec> {
+    vec![
+        f(
+            "state",
+            one_of(RULE_STATES),
+            false,
+            "default proposed; only the owner confirms",
+        ),
+        f(
+            "goes_live",
+            one_of(GOES_LIVE),
+            false,
+            "default on_confirm; on_switch waits for the switch",
+        ),
+        f(
+            "confirmed_hash",
+            text(11),
+            false,
+            "c- and 8 hex of the content; written only by the owner",
+        ),
+        f(
+            "confirm_note",
+            text(500),
+            false,
+            "the owner's words of the yes, quoted",
+        ),
+        f(
+            "label",
+            one_of(LABELS),
+            false,
+            "who stands behind the words",
+        ),
+        f(
+            "retired_by",
+            text(40),
+            false,
+            "the decision that retired it",
+        ),
+    ]
+}
+
+fn rule() -> KindSpec {
+    let mut fields = vec![
+        f("code", text(16), true, "RULE-S-01; unique, never changes"),
+        f("group", one_of(RULE_GROUPS), true, "W D C S H A T"),
+        f("text", text(300), true, "the rule, one short statement"),
+        f(
+            "strength",
+            one_of(STRENGTHS),
+            true,
+            "safety, must or should",
+        ),
+        f(
+            "scope",
+            text(40),
+            true,
+            "all, code, pm, or a project id PJ-n",
+        ),
+        f(
+            "decisions",
+            list(10, 40),
+            true,
+            "the decisions it comes from; the first is its source",
+        ),
+        f("sources", text(300), false, "the raw source cell"),
+        f(
+            "review_on",
+            FieldType::When,
+            false,
+            "review date; never on a safety rule",
+        ),
+        f(
+            "gotcha",
+            FieldType::Bool,
+            false,
+            "a trap that was fallen into once",
+        ),
+        f(
+            "prevented",
+            int(0, 1_000_000_000),
+            false,
+            "times it stopped a mistake; count_prevented bumps it",
+        ),
+    ];
+    fields.extend(confirm_fields());
+    fields.extend(import_fields());
+    KindSpec {
+        name: RULE.into(),
+        prefix: RULE_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields,
+    }
+}
+
+fn instruction() -> KindSpec {
+    let mut fields = vec![
+        f(
+            "file",
+            one_of(INSTRUCTION_FILES),
+            true,
+            "the instruction file it is a section of",
+        ),
+        f("code", text(16), true, "R5, P1, SO-1, AGENTS-9, head"),
+        f(
+            "md",
+            md(16 * 1024),
+            true,
+            "the section, verbatim, heading included",
+        ),
+        f("file_pos", int(0, 100_000), false, "position in the file"),
+    ];
+    fields.extend(confirm_fields());
+    fields.extend(import_fields());
+    KindSpec {
+        name: INSTRUCTION.into(),
+        prefix: INSTRUCTION_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields,
+    }
+}
+
+fn checkpoint() -> KindSpec {
+    KindSpec {
+        name: CHECKPOINT.into(),
+        prefix: CHECKPOINT_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f("project", refs(&["PJ"]), false, "the project it is about"),
+            f("summary", text(300), true, "one line"),
+            f("done", list(20, 200), false, "what was finished"),
+            f("decided", list(20, 200), false, "decision ids"),
+            f("next", list(20, 200), false, "what comes next"),
+            f(
+                "blocked",
+                list(20, 200),
+                false,
+                "what is stuck, and on what",
+            ),
+            f("loops", list(20, 20), false, "open loop ids"),
+            f(
+                "from_m",
+                int(0, i64::MAX / 2),
+                false,
+                "first marker covered",
+            ),
+            f("to_m", int(0, i64::MAX / 2), false, "last marker covered"),
+            f("session", text(48), false, "the session that wrote it"),
+            f(
+                "by_kind",
+                one_of(CHECKPOINT_BY),
+                false,
+                "written or mechanical",
+            ),
+        ],
+    }
+}
+
+fn handoff() -> KindSpec {
+    KindSpec {
+        name: HANDOFF.into(),
+        prefix: CHECKPOINT_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f(
+                "objective",
+                text(300),
+                true,
+                "what the next session is to do",
+            ),
+            f("established", list(20, 200), false, "what is settled"),
+            f("remaining", list(20, 200), false, "what is left"),
+            f("constraints", list(20, 200), false, "what must hold"),
+            f("claim", text(20), false, "the claim the work is under"),
+            f("worktree", text(200), false, "where the code is"),
+            f("branch", text(120), false, "the branch"),
+            f(
+                "cursor",
+                int(0, i64::MAX / 2),
+                false,
+                "the marker to wake from",
+            ),
+            f(
+                "card_hash",
+                text(16),
+                false,
+                "the card it was written under",
+            ),
+            f(
+                "receiver",
+                text(80),
+                false,
+                "desk-a, code, next-chat or any",
+            ),
+            f("state", one_of(HANDOFF_STATES), false, "default open"),
+            f("accepted_by", text(48), false, "the session that took it"),
+        ],
+    }
+}
+
+fn open_loop() -> KindSpec {
+    KindSpec {
+        name: OPEN_LOOP.into(),
+        prefix: OPEN_LOOP_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f("text", text(300), true, "what is owed"),
+            f(
+                "owes",
+                text(80),
+                false,
+                "who owes it: owner, agent:<name> or a note",
+            ),
+            f(
+                "from_session",
+                text(48),
+                false,
+                "the session that opened it",
+            ),
+            f("item", refs(ANY_ITEM), false, "the item it is about"),
+            f("due", FieldType::When, false, "when it is due"),
+            f("state", one_of(LOOP_STATES), false, "default open"),
+            f("closed_note", text(300), false, "how it ended"),
+        ],
+    }
+}
+
+fn person() -> KindSpec {
+    KindSpec {
+        name: PERSON.into(),
+        prefix: PERSON_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f("full_name", sensitive(text(120)), true, "their name"),
+            f("relation", text(80), false, "how they relate to the owner"),
+            f(
+                "private_notes",
+                sensitive(md(4 * 1024)),
+                false,
+                "private notes",
+            ),
+            tags(),
+        ],
+    }
+}
+
+fn service() -> KindSpec {
+    KindSpec {
+        name: SERVICE.into(),
+        prefix: SERVICE_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f("name", text(120), true, "the service"),
+            f("provider", text(80), false, "who runs it"),
+            f("url", text(300), false, "its address"),
+            f("plan", one_of(PLANS), false, "free, paid or none"),
+            f(
+                "limit_note",
+                text(300),
+                false,
+                "the free-tier limit to watch",
+            ),
+            tags(),
+        ],
+    }
+}
+
+fn device() -> KindSpec {
+    KindSpec {
+        name: DEVICE.into(),
+        prefix: DEVICE_PREFIX.into(),
+        parent_kinds: Vec::new(),
+        fields: vec![
+            f("name", text(120), true, "the device"),
+            f("asset", refs(&["AS"]), false, "the asset it is"),
+            f(
+                "plugin",
+                FieldType::Slug,
+                false,
+                "the device plugin that serves it",
+            ),
+            f(
+                "config_id",
+                FieldType::Slug,
+                false,
+                "its id in the config file",
+            ),
+            tags(),
+        ],
+    }
+}
+
+/// Every new kind as the item store sees it.
+pub fn kind_specs() -> Vec<KindSpec> {
+    vec![
+        decision(),
+        legacy_decision(),
+        rule(),
+        instruction(),
+        checkpoint(),
+        handoff(),
+        open_loop(),
+        person(),
+        service(),
+        device(),
+    ]
+}
+
+/// Kinds that are never changed after they are written.
+pub fn is_append_only(kind: &str) -> bool {
+    matches!(kind, LEGACY_DECISION | CHECKPOINT)
+}

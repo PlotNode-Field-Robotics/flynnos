@@ -560,6 +560,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         Arc::new(OsRng),
     )
     .map_err(|e| format!("the kernel did not start: {e}"))?;
+    flynnos_mcp::check_ledger(&tron).map_err(|e| format!("the ledger is not usable: {e}"))?;
     logging::info(
         "store open",
         &[

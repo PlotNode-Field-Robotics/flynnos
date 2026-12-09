@@ -2,9 +2,15 @@
 id: task
 kind: item-kind
 summary: item kind `task`
-spec_hash: 1874dd5999e8314f
+spec_hash: 4e8e2eebb8fde0c8
 ---
 
 # task
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+A task (`FT-n`) is one piece of work to do.
+
+All ticket kinds share the fields `subject`* (one line), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on` (required while waiting). `get @kinds` lists each kind's statuses and extra fields.
+
+Statuses: backlog, todo, doing, waiting, done, canceled. Example: `{"op":"create","kind":"task","fields":{"subject":"Fix the gate latch"}}`.
+
+Why: the everyday kind, with the shared statuses most work needs.

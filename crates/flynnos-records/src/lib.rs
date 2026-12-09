@@ -1,0 +1,243 @@
+//! FlynnOS record types (Stage 3 WP-A; F-061.3).
+//!
+//! The thirteen record types are a closed list ([`types::RECORD_TYPES`]);
+//! a kind inside a type is data. This crate registers the new kinds:
+//!
+//! - `decision` (`F-n`) and the append-only `legacy_decision` (`D-n`): the
+//!   decision registers, with the owner's words kept apart from the reading;
+//!   both keep their old numbers and display padded (`F-058`);
+//! - `rule` (`RL-n`) and `instruction` (`IN-n`): Class 2, proposed until the
+//!   owner confirms;
+//! - `checkpoint` and `handoff` (`CP-n`, one counter) and `open_loop`
+//!   (`OL-n`);
+//! - the minimal `person` (`PE-n`), `service` (`SV-n`) and `device` (`DV-n`).
+//!
+//! Payloads are flat (at most two levels) and every list is closed; the item
+//! store checks both. This stage only declares the model: the CLU rules and
+//! ops that make Class 2 records safe come in the next work package, and
+//! until then nothing here is served as a rule. The plugin never writes.
+#![forbid(unsafe_code)]
+
+pub mod kinds;
+pub mod types;
+
+use flynnos_items::model::View;
+use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema};
+use kinds::{
+    CHECKPOINT, DECISION, DECISION_STATUSES, DEVICE, GOES_LIVE, HANDOFF, HANDOFF_STATES,
+    INSTRUCTION, LEGACY_DECISION, LOOP_STATES, OPEN_LOOP, PERSON, RULE, RULE_STATES, SERVICE,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub use types::{RECORD_TYPES, check_registry, class_of, type_of};
+
+/// The records model as the item store sees it.
+pub struct RecordSchema {
+    kinds: Vec<KindSpec>,
+}
+
+impl Default for RecordSchema {
+    fn default() -> Self {
+        RecordSchema {
+            kinds: kinds::kind_specs(),
+        }
+    }
+}
+
+/// The records plugin, ready for `PluginsBuilder::add`. It has no ops and no
+/// CLU rules yet.
+pub fn plugin() -> flynnos_tron::Plugin {
+    flynnos_tron::Plugin {
+        schema: Arc::new(RecordSchema::default()),
+        ops: Vec::new(),
+        rules: flynnos_tron::RulePack {
+            plugin: "records",
+            rules: Vec::new(),
+        },
+    }
+}
+
+/// The start-up checks over a ledger's view: no ticket of the removed kind
+/// `decision` may be there (R7: the kind moved to its own series), and no
+/// item may have a kind that is in none of the thirteen types.
+pub fn check_view(view: &View, schema: &dyn Schema) -> Result<(), String> {
+    for it in view.items.values().filter(|i| !i.voided) {
+        let (prefix, _) = flynnos_items::ids::split_id(it.id).unwrap_or_default();
+        if it.kind == DECISION && prefix == "FT" {
+            return Err(format!(
+                "{} is a ticket of the removed kind decision; decisions are F-n records now",
+                flynnos_items::ids::display(it.id)
+            ));
+        }
+        if schema.kind(&it.kind).is_some() && type_of(&it.kind).is_none() {
+            return Err(format!(
+                "{} has kind {}, which is in none of the record types",
+                flynnos_items::ids::display(it.id),
+                it.kind
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn bad(path: String, msg: impl Into<String>) -> Problem {
+    Problem::new(path, "invalid_argument", msg)
+}
+
+/// The one field that names an item of each kind in a compact row.
+fn title_field(kind: &str) -> &'static str {
+    match kind {
+        RULE | OPEN_LOOP => "text",
+        CHECKPOINT => "summary",
+        HANDOFF => "objective",
+        INSTRUCTION => "code",
+        PERSON => "full_name",
+        SERVICE | DEVICE => "name",
+        _ => "title",
+    }
+}
+
+impl Schema for RecordSchema {
+    fn name(&self) -> &str {
+        "records/1"
+    }
+    fn kinds(&self) -> &[KindSpec] {
+        &self.kinds
+    }
+    /// Decisions and the rest use the standard link table (`supersedes`,
+    /// `references`, `relates`).
+    fn link_types(&self) -> &[LinkType] {
+        &[]
+    }
+    fn summary_fields(&self) -> &[&str] {
+        &["title", "status"]
+    }
+    fn summary_fields_of(&self, kind: &str) -> Vec<String> {
+        let f: &[&str] = match kind {
+            DECISION => &["title", "status", "decided_at"],
+            LEGACY_DECISION => &["title", "decided_at"],
+            RULE => &["code", "strength", "scope", "state", "text"],
+            INSTRUCTION => &["file", "code", "state"],
+            CHECKPOINT => &["summary", "project", "by_kind"],
+            HANDOFF => &["objective", "receiver", "state"],
+            OPEN_LOOP => &["text", "owes", "state"],
+            PERSON => &["relation"],
+            SERVICE | DEVICE => &["name"],
+            _ => &["title"],
+        };
+        f.iter().map(|s| (*s).to_owned()).collect()
+    }
+    fn validate(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
+        let key = title_field(&kind.name);
+        let blank = fields
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().is_empty());
+        if blank {
+            vec![bad(
+                format!("{path}/{key}"),
+                format!("{key} must not be blank"),
+            )]
+        } else {
+            Vec::new()
+        }
+    }
+    /// Only kinds a person types by hand look for likely duplicates:
+    /// checkpoints, instructions and imported text repeat on purpose, and a
+    /// person's name stays out of warnings.
+    fn text_key(&self, kind: &KindSpec, fields: &FieldMap) -> Option<String> {
+        match kind.name.as_str() {
+            DECISION | RULE | OPEN_LOOP | SERVICE | DEVICE => fields
+                .get(title_field(&kind.name))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            _ => None,
+        }
+    }
+    fn create_defaults(&self, kind: &KindSpec) -> FieldMap {
+        let mut m = FieldMap::new();
+        match kind.name.as_str() {
+            DECISION => {
+                m.insert("status".into(), json!(DECISION_STATUSES[0]));
+            }
+            RULE | INSTRUCTION => {
+                m.insert("state".into(), json!(RULE_STATES[0]));
+                m.insert("goes_live".into(), json!(GOES_LIVE[0]));
+            }
+            HANDOFF => {
+                m.insert("state".into(), json!(HANDOFF_STATES[0]));
+            }
+            OPEN_LOOP => {
+                m.insert("state".into(), json!(LOOP_STATES[0]));
+            }
+            _ => {}
+        }
+        m
+    }
+    fn append_only(&self, kind: &str) -> bool {
+        kinds::is_append_only(kind)
+    }
+    /// Records are read with their kind named (`find {"kinds":["rule"]}`):
+    /// the ticket views list tickets only, and the brief serves records
+    /// through its own sections (the next work package).
+    fn listed(&self, _kind: &str) -> bool {
+        false
+    }
+    /// The records' own rows of `@kinds`; the registry joins them to the
+    /// ticket rows.
+    fn registry(&self, _view: &View, _now: i64, name: &str) -> Option<Value> {
+        if name != "@kinds" {
+            return None;
+        }
+        let rows: Vec<Value> = self
+            .kinds
+            .iter()
+            .map(|k| {
+                let ty = type_of(&k.name).unwrap_or("");
+                json!({
+                    "kind": k.name,
+                    "prefix": k.prefix,
+                    "type": ty,
+                    "class": class_of(ty),
+                    "append_only": kinds::is_append_only(&k.name),
+                    "fields": k.fields.iter().map(|f| if f.required { format!("{}*", f.name) } else { f.name.clone() }).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        Some(json!({ "kinds": rows }))
+    }
+    fn describe(&self) -> String {
+        format!(
+            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), checkpoint and handoff CP-N, open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
+            self.name()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_stays_small() {
+        let d = RecordSchema::default().describe();
+        assert!(d.len() < 700, "describe is {} bytes", d.len());
+    }
+
+    #[test]
+    fn the_registry_row_of_every_kind_names_its_type() {
+        let s = RecordSchema::default();
+        let r = s.registry(&View::default(), 0, "@kinds").unwrap();
+        let rows = r["kinds"].as_array().unwrap();
+        assert_eq!(rows.len(), s.kinds().len());
+        for row in rows {
+            assert!(
+                RECORD_TYPES.contains(&row["type"].as_str().unwrap()),
+                "{row}"
+            );
+        }
+        assert!(s.registry(&View::default(), 0, "@tags").is_none());
+        assert!(s.registries().is_empty());
+    }
+}
