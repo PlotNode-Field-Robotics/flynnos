@@ -38,6 +38,45 @@ Tests run on GitHub (Linux x86_64, Linux aarch64, macOS arm64). Locally,
 `cargo build`, `cargo fmt --check` and `cargo clippy` are enough. Commit
 `Cargo.lock` changes; CI uses `--locked`.
 
+### Refreshing golden fixtures (no local tests)
+
+Golden files (`crates/flynnos-mcp/tests/fixtures/sextant/*.expected.txt`,
+`crates/flynnos-platform/tests/golden/*`) change only by running tests, so
+bless them on GitHub:
+
+1. Push the branch, then dispatch the `golden-bless` workflow on it:
+   `gh workflow run golden-bless.yml --ref <branch>` (REST only; the workflow
+   file must already be on `main` for a dispatch).
+2. Find the run (`gh run list --workflow golden-bless.yml --branch <branch>`)
+   and fetch the artifact into a fresh directory:
+   `gh run download <run id> -n golden-bless -D "$(mktemp -d)"`.
+3. Apply it: `git apply <dir>/golden.patch`, or copy the files under
+   `<dir>/files/` over the repo. Read the diff, then commit it.
+
+A failing normal CI run also uploads `golden-actual-<os>` (only the
+mismatching sextant actuals) if you want one file.
+
+### Dev tools (not built by default)
+
+The token-budget tool needs its feature, so a bare `cargo run` is refused by
+cargo with the required-features hint:
+
+```sh
+cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- estimate
+```
+
+(`estimate` rewrites `tool-tokens.json` and needs no key; the real count
+uses the `tool-budget-refresh` workflow
+with its key, so you rarely run this.)
+
+### GEM pages after a tool-spec change
+
+`cargo run -p gem-check -- pr --base origin/main` says which pages are stale.
+When a spec change touches every page of one kind and the text needs no
+change, one command restamps them all:
+`cargo run -p gem-check -- --stamp-kind mcp-tool --text-unchanged "why"`
+(omit the reason when you did edit the text). Then `cargo xtask gem-files`.
+
 ## PR flow
 
 branch -> PR -> CI green -> one independent review -> merge.
