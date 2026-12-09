@@ -508,3 +508,11 @@ Flynn: "If we can pull this off on Arcade, with the exact same level of detail i
 4. The "orient" code-word and the wake contract return, carried by the FlynnOS Claude Project and by the Claude desktop app's app-level instructions (which apply to every Claude), since all work should flow through FlynnOS.
 5. Start as close to the IsoKron setup as possible (rules, CLAUDE.md, skills, project instructions, memory seed, hooks, the whole set), then improve it for what exists today (current Claude app features, deep links, skills, workflows).
 6. External round on this before answering Portal questions 6–18: the four reviewers get everything, personal details included (old system, current system, the workflow and this discussion).
+
+## F-059 (2026-12-08 17:46): The Claude bridge (local MCP over a forced-command SSH key)
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md`, 17:46 entry. Draft ideas: everything-app `docs/design/claude-bridge.md`.
+1. Running `claude -p` workers on his own Max accounts is fine. Flynn checked with Anthropic support years ago; it is dropped as a question.
+2. Narrow named tools (deploy, logs, status, backup now) are built **in addition to** the full shell, not instead of it. Once the narrow tools are proven to meet his needs, the full shell is made harder to reach. It is not removed.
+3. The same bridge goes on all of his machines eventually. The server Mac waits; it becomes a FlynnOS plugin later.
+4. Cloud sessions getting FlynnOS tools through the Mac: yes. Finish the remote MCP (mcp.plotnode.io, FT-60) tonight.
+5. Desktop chat files jobs that bg-agent Claude Code workers do: yes, a favourite. Workers may run on either the Max accounts or API credits, switchable as he likes. Phased later in the build.
