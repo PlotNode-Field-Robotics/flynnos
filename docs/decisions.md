@@ -628,3 +628,8 @@ Flynn: "Let's just do this in phase 3 when its ready, this is putting the cart b
 5. **The private-data report goes to Sea, not the design repo.** F-037.5's interim clause ("Claude manages agents' Sea tickets until the internet MCP is live") has expired.
 6. **SO-1 new wording approved** (FT-167; live once the Stage 3 import is proven): "Everything Flynn says about FlynnOS is captured into FlynnOS: his exact words as owner-word records, decisions as decision records, work as Sea tickets. The private design repo is FlynnOS's automatic nightly copy."
 7. **Most important directive:** keep the build going all night, so Flynn comes back to an orientation build as close to 100% built and ready to use as possible.
+
+## F-070 (2026-12-08 23:12): Standing approval for FlynnOS to reach the home network; gate stays on warn
+
+1. **FlynnOS services may reach the home network for in-spec features, and this is a standing approval ("forever").** Claude may open a FlynnOS service's network sandbox to the home LAN (and do other actions in the same lane) when an approved feature needs it, for example the Up checker (F-046) reaching Home Assistant and the other home devices. Everything outside the home LAN stays denied. The exact addresses live only in ARCADE's local config, never in this repo.
+2. **The freshness gate stays in `warn` until at least 10:00 on 2026-12-09 (Phoenix).** Switching to `enforce` is still Flynn's switch (Stage 2 spec).
