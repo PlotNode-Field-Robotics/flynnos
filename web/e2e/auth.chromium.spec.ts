@@ -1,5 +1,5 @@
 import { expect, test } from './fixtures';
-import { LINK, addVirtualAuthenticator, mockApi } from './mockapi';
+import { LINK, addVirtualAuthenticator, mockApi, newState } from './mockapi';
 
 // The passkey steps against Chromium's virtual authenticator (a DevTools
 // feature, so this file runs on the two Chromium projects only; see
@@ -38,6 +38,7 @@ test('enrol, sign out, discoverable sign-in, add and remove with a fresh check, 
   // back where the person was heading
   await expect(page.getByRole('heading', { name: 'Security' })).toBeVisible();
   expect(state.calls.slice(0, 2)).toEqual(['POST /auth/signin/begin', 'POST /auth/signin/finish']);
+  expect(state.lastAllow).toEqual([]); // discoverable: no list was sent
 
   // 4. remove a passkey: a fresh check comes first, then the removal
   state.calls.length = 0;
@@ -95,4 +96,34 @@ test('a removal with no fresh check is refused by the server and the page says s
   await expect(page.getByRole('alert')).toContainText('fresh Face ID check');
   // still signed in, still listed
   await expect(page.getByText('Synthetic laptop').first()).toBeVisible();
+});
+
+test('sign-in also works when the server sends the full allow list (residentKey preferred)', async ({ page }) => {
+  const held = await addVirtualAuthenticator(page);
+  const state = await mockApi(page, newState({ discoverable: false }));
+  await page.goto(`/enrol#${LINK}`);
+  await page.getByRole('button', { name: 'Make the passkey' }).click();
+  await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
+  state.allowIds = await held();
+  expect(state.allowIds.length).toBe(1);
+  await page.goto('/security');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(page).toHaveURL(/\/signin$/);
+  await page.getByRole('button', { name: 'Sign in with a passkey' }).click();
+  await expect(page.getByRole('heading', { name: 'Security' })).toBeVisible();
+  expect(state.lastAllow).toEqual(state.allowIds);
+});
+
+test('a device name of only spaces is refused in the Security add form too', async ({ page }) => {
+  await addVirtualAuthenticator(page);
+  const state = await mockApi(page);
+  await page.goto(`/enrol#${LINK}`);
+  await page.getByRole('button', { name: 'Make the passkey' }).click();
+  await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
+  await page.goto('/security');
+  await page.getByRole('button', { name: 'Add a passkey' }).click();
+  await page.getByLabel('Name the new device').fill('   ');
+  await page.getByRole('button', { name: 'Add with Face ID' }).click();
+  await expect(page.getByRole('alert')).toContainText('name');
+  expect(state.calls).not.toContain('POST /auth/reauth/begin');
 });

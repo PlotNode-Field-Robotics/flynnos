@@ -29,7 +29,12 @@
   onMount(() => {
     // one place for "the server says sign in": any screen that gets a 401
     // (sign_in_required) from the API drops back to the sign-in page
-    setSignedOutHandler(() => void checkSession());
+    // set the answer directly: asking the server again would get the same
+    // 401 and call this again, forever
+    setSignedOutHandler(() => {
+      status.auth = 'signed_out';
+      status.reach = 'up';
+    });
     void checkBuild();
     void checkSession();
     void startWorker();
@@ -46,12 +51,12 @@
 
   // Signed-out routing. Every screen except sign-in and enrol needs a session.
   // Signed out on any other path: remember the path, go to sign-in. Signed in
-  // on sign-in or enrol: go where the person was heading.
+  // on sign-in: go where the person was heading.
   $effect(() => {
     if (status.auth === 'signed_out' && !open) {
       status.returnTo = here();
       redirect('signin');
-    } else if (signedIn && open) {
+    } else if (signedIn && route.view === 'signin') {
       const to = status.returnTo;
       status.returnTo = null;
       goTo(to);

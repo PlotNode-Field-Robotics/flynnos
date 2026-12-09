@@ -21,6 +21,8 @@
   import type { SecurityPage } from '../lib/types';
   import { passkeysSupported } from '../lib/webauthn';
 
+  class NameMissing extends Error {}
+
   type Pending =
     | { kind: 'passkey' | 'token' | 'session'; id: string }
     | { kind: 'everywhere' }
@@ -95,7 +97,7 @@
       pending = null;
       await load();
     } catch (e) {
-      problem = sayError(e);
+      problem = e instanceof NameMissing ? 'Give the new device a name first.' : sayError(e);
     } finally {
       busy = false;
     }
@@ -109,7 +111,11 @@
       if (p.kind === 'passkey') await revokePasskey(p.id);
       else if (p.kind === 'token') await revokeToken(p.id);
       else if (p.kind === 'session') await revokeSession(p.id);
-      else if (p.kind === 'add') await addPasskey(newLabel.trim());
+      else if (p.kind === 'add') {
+        const name = newLabel.trim();
+        if (!name) throw new NameMissing();
+        await addPasskey(name);
+      }
       else {
         await signOutEverywhere();
         await checkSession();

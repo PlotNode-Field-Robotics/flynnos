@@ -7,8 +7,8 @@
   import { onMount } from 'svelte';
   import AuthFrame from '../lib/AuthFrame.svelte';
   import { enrol, sayError } from '../lib/auth';
-  import { navigate } from '../lib/router.svelte';
-  import { checkSession } from '../lib/status.svelte';
+  import { goTo, navigate } from '../lib/router.svelte';
+  import { checkSession, status } from '../lib/status.svelte';
   import { passkeysSupported } from '../lib/webauthn';
 
   /** What a link looks like: letters, digits, dash, underscore. */
@@ -18,6 +18,7 @@
   let found = $state<'checking' | 'yes' | 'none' | 'malformed'>('checking');
   let label = $state('This device');
   let busy = $state(false);
+  let done = $state(false);
   let problem = $state('');
   const supported = passkeysSupported();
 
@@ -36,12 +37,21 @@
   async function go(e: SubmitEvent) {
     e.preventDefault();
     if (!link || busy) return;
+    const name = label.trim();
+    if (!name) {
+      problem = 'Give this device a name first.';
+      return;
+    }
     busy = true;
     problem = '';
     try {
-      await enrol(link, label.trim());
+      await enrol(link, name);
       link = null; // used up
-      await checkSession(); // the cookie is set; the app moves on
+      done = true;
+      await checkSession(); // the cookie is set
+      const to = status.returnTo;
+      status.returnTo = null;
+      goTo(to);
     } catch (err) {
       problem = sayError(err);
     } finally {
@@ -52,7 +62,16 @@
 
 <AuthFrame>
   <h2 class="title">Make a passkey on this device</h2>
-  {#if found === 'yes'}
+  {#if status.auth === 'signed_in' && !done}
+    <p class="hint" role="status">
+      You are already signed in here, so this link was not used. To add a passkey for another
+      device, open Security, then Add a passkey. To recover after losing a device, the owner makes
+      a recovery link, and you open it on a signed-out device.
+    </p>
+    <button class="btn btn-primary" type="button" onclick={() => navigate('security')}>
+      Open Security
+    </button>
+  {:else if found === 'yes'}
     <form class="form" onsubmit={go}>
       <label class="field">
         <span>Name this device</span>

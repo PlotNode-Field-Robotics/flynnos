@@ -1,5 +1,5 @@
 import { expect, openShell, test } from './fixtures';
-import { LINK, mockApi } from './mockapi';
+import { LINK, mockApi, newState } from './mockapi';
 
 // Sign-in, enrol and the Security page against the mocked auth API
 // (mockapi.ts). Everything here needs no authenticator, so it runs on WebKit too
@@ -89,4 +89,31 @@ test('a 401 from the server mid-session sends the person to sign-in', async ({ p
   await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
   // no personal list was left on screen
   await expect(page.getByText('Synthetic phone')).toHaveCount(0);
+});
+
+test('signed out, the page does not poll the session check in a loop', async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto('/security'); // signed out: goes to sign-in
+  await expect(page).toHaveURL(/\/signin$/);
+  await page.waitForTimeout(1500);
+  const checks = state.calls.filter((c) => c === 'GET /auth/security').length;
+  expect(checks, state.calls.join(', ')).toBeLessThanOrEqual(2);
+});
+
+test('a signed-in device that opens an enrol link stays on /enrol and is told what to do', async ({ page }) => {
+  const state = await mockApi(page, newState({ signedIn: true }));
+  await page.goto(`/enrol#${LINK}`);
+  await expect(page).toHaveURL(/\/enrol$/);
+  await expect(page.getByRole('status')).toContainText('already signed in');
+  await expect(page.getByRole('button', { name: 'Open Security' })).toBeVisible();
+  expect(state.calls.filter((c) => c.startsWith('POST'))).toEqual([]);
+});
+
+test('a device name of only spaces is refused before anything is sent', async ({ page }) => {
+  const state = await mockApi(page);
+  await page.goto(`/enrol#${LINK}`);
+  await page.getByLabel('Name this device').fill('   ');
+  await page.getByRole('button', { name: 'Make the passkey' }).click();
+  await expect(page.getByRole('alert')).toContainText('name');
+  expect(state.calls.filter((c) => c.startsWith('POST'))).toEqual([]);
 });

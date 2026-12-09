@@ -26,6 +26,16 @@ export interface MockState {
   /** The challenge each begin handed out, by challenge id. */
   challenges: Map<string, string>;
   seq: number;
+  /**
+   * How signin/begin answers. `discoverable`: an empty allowCredentials and
+   * residentKey required (the hardened server). Otherwise the full list in
+   * `allowIds` and residentKey preferred (the server on main today). The page
+   * must work with both.
+   */
+  discoverable: boolean;
+  allowIds: string[];
+  /** The allowCredentials of the last sign-in or re-check begin. */
+  lastAllow: string[] | null;
 }
 
 const T0 = 1_760_000_000_000;
@@ -50,6 +60,9 @@ export function newState(over: Partial<MockState> = {}): MockState {
     bodies: [],
     challenges: new Map(),
     seq: 0,
+    discoverable: true,
+    allowIds: [],
+    lastAllow: null,
     ...over,
   };
 }
@@ -90,10 +103,17 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
 
   const requestOptions = () => {
     const c = challenge();
+    const allow = state.discoverable ? [] : state.allowIds.map((id) => ({ type: 'public-key', id }));
+    state.lastAllow = allow.map((a) => a.id);
     return {
       challenge_id: c.id,
-      // discoverable: no allowCredentials (the hardened server sends none)
-      publicKey: { challenge: c.value, rpId: RP_ID, timeout: 60000, userVerification: 'required', allowCredentials: [] },
+      publicKey: {
+        challenge: c.value,
+        rpId: RP_ID,
+        timeout: 60000,
+        userVerification: 'required',
+        allowCredentials: allow,
+      },
     };
   };
 
@@ -111,7 +131,11 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         ],
         timeout: 60000,
         attestation: 'none',
-        authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
+        authenticatorSelection: {
+          residentKey: state.discoverable ? 'required' : 'preferred',
+          requireResidentKey: state.discoverable,
+          userVerification: 'required',
+        },
         excludeCredentials: [],
       },
     };
@@ -197,8 +221,11 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (await deny()) return;
         if (!state.fresh) return json(route, 403, { error: 'reauth_required' });
         state.fresh = false;
-        if (path.includes('tokens')) state.tokens = state.tokens.filter((t) => t.id !== body.id);
-        else {
+        if (path.includes('tokens')) {
+          if (!state.tokens.some((t) => t.id === body.id)) return json(route, 404, { error: 'not_found' });
+          state.tokens = state.tokens.filter((t) => t.id !== body.id);
+        } else {
+          if (!state.passkeys.some((p) => p.id === body.id)) return json(route, 404, { error: 'not_found' });
           if (state.passkeys.length <= 1) return json(route, 409, { error: 'last_passkey' });
           state.passkeys = state.passkeys.filter((p) => p.id !== body.id);
         }
@@ -225,10 +252,10 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
 }
 
 /** A virtual authenticator (Chromium only, over CDP): Face ID stand-in that always passes. */
-export async function addVirtualAuthenticator(page: Page): Promise<void> {
+export async function addVirtualAuthenticator(page: Page): Promise<() => Promise<string[]>> {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('WebAuthn.enable');
-  await cdp.send('WebAuthn.addVirtualAuthenticator', {
+  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
     options: {
       protocol: 'ctap2',
       transport: 'internal',
@@ -238,4 +265,9 @@ export async function addVirtualAuthenticator(page: Page): Promise<void> {
       automaticPresenceSimulation: true,
     },
   });
+  // the ids of the credentials it holds, base64url (for an allow list)
+  return async () => {
+    const { credentials } = await cdp.send('WebAuthn.getCredentials', { authenticatorId });
+    return credentials.map((c) => c.credentialId.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''));
+  };
 }
