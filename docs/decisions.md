@@ -557,3 +557,20 @@ Round 2 is held until the reviewers' replies on Skills over MCP are in.
 5. Notifications: **both, tested**. Smart routing: browser push on the desktop, the HA Companion app on the phone. Plus Flynn's asks:
    - **HA sidebar restructure**: not one "FlynnOS" entry, but sections such as Homestead and FlynnOS, organised by areas / locations.
    - **Research a FlynnOS Chrome extension**: a Claude agent is researching it.
+
+## F-064 (2026-12-08 20:45): FlynnOS Chrome extension
+1. **Yes, build it** (Portal build, after the Portal sign-in and token work). It is user-click only.
+2. **v1 features:**
+   - pin this chat (save the chat link and title to a ticket or decision);
+   - capture selected text as a decision or review record (word for word; a decision still needs Flynn's OK);
+   - one-click insert of the orient card or saved snippets into any chat box;
+   - a side panel with the digest and power tiles;
+   - capture a page, a selection, **a PDF, a photo or any file straight into the Codex** (Flynn: "an awesome feature");
+   - Sea ticket status on GitHub PRs.
+3. **Skip for now:** automatically collecting replies from AI sites (their terms ban it). "Send brief to all four" opens the tabs and puts the brief on the clipboard.
+4. **Install:** "Load unpacked" from a folder that updates from GitHub, as long as it works.
+5. **Security:**
+   - the extension talks only to the Portal's address;
+   - it touches a chat site only on the clicked tab;
+   - it holds a short-lived scoped token (capture, file upload to the Codex, digest read);
+   - passkey sign-in stays on the Portal.
