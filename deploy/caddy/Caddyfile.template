@@ -1,0 +1,117 @@
+# Caddy is the only door into ARCADE (Portal Stage 1, M1). This is a TEMPLATE:
+# the host names come from the environment, so no real domain lives in this
+# repository. Set them in a systemd drop-in for caddy.service, with the DNS
+# token the same way (an EnvironmentFile that only root can read):
+#
+#   PORTAL_HOST=portal.example.invalid     the Portal (static files and the API)
+#   FILES_HOST=files.example.invalid       uploaded files, a different origin
+#   VAULT_HOST=vault.example.invalid       Vaultwarden, a different origin
+#   VAULT_UPSTREAM=127.0.0.1:PORT          where Vaultwarden listens
+#   PORTAL_UPSTREAM=127.0.0.1:PORT         the flynnosd `[portal] listen` address
+#   CF_API_TOKEN=...                       DNS token for the one zone (never here)
+#
+# Three host names, because cookies are not separated by port: the Portal, the
+# files host (Stage 8) and the vault each get their own origin (S-should-7).
+#
+# Needs a Caddy built with the one DNS module (deploy/caddy/README.md).
+# Check a change with:  caddy validate --config Caddyfile --adapter caddyfile
+# (with the variables above set to any values).
+
+{
+	# certificates only through the DNS challenge; no router port-forward, no
+	# Funnel; the redirect listener stays off, as on ARCADE today
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+}
+
+# The DNS challenge: one token scoped to one zone.
+(tls_dns) {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+}
+
+# Headers every site sends. HTTPS only, with HSTS.
+(common_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		-Server
+	}
+}
+
+# The page rules (M3). The web CI serves dist/ with exactly this value
+# (web/scripts/serve-dist.mjs reads it from this file) and fails on any
+# securitypolicyviolation, so the policy is tested as shipped.
+(portal_csp) {
+	header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
+
+{$PORTAL_HOST} {
+	import tls_dns
+	import common_headers
+	import portal_csp
+
+	# the API: JSON, never cached
+	@api path /api/v1 /api/v1/*
+	handle @api {
+		header Cache-Control "no-store"
+		reverse_proxy {$PORTAL_UPSTREAM}
+	}
+
+	# the change stream: Server-Sent Events. flush_interval -1 turns response
+	# buffering off, so each notice and each heartbeat leaves at once.
+	@events path /events
+	handle @events {
+		header Cache-Control "no-store"
+		header X-Accel-Buffering "no"
+		reverse_proxy {$PORTAL_UPSTREAM} {
+			flush_interval -1
+			transport http {
+				versions 1.1
+			}
+		}
+	}
+
+	# the app: static files, built on GitHub and installed by the updater
+	# (scripts/arcade-update.sh); `current` is a symlink to the build in use
+	handle {
+		root * /srv/flynnos-portal/current
+
+		# hashed files never change; the shell, the worker and the build id are
+		# always revalidated so an update shows at once
+		@hashed path /assets/*
+		header @hashed Cache-Control "public, max-age=31536000, immutable"
+		@shell not path /assets/*
+		header @shell Cache-Control "no-cache"
+
+		# unknown paths without a file are the app (client-side routes)
+		try_files {path} /index.html
+		file_server {
+			precompressed br gzip
+		}
+	}
+}
+
+# Uploaded files (Stage 8): a different origin from the Portal, sandboxed so a
+# file can never run as a page. Nothing is served here until that stage.
+{$FILES_HOST} {
+	import tls_dns
+	import common_headers
+	header Content-Security-Policy "default-src 'none'; sandbox"
+	respond "not in use yet" 404
+}
+
+# Vaultwarden: its own origin and its own page rules (the web vault needs its
+# own scripts, so the Portal's strict CSP is not applied here).
+{$VAULT_HOST} {
+	import tls_dns
+	import common_headers
+	reverse_proxy {$VAULT_UPSTREAM}
+}
