@@ -6,7 +6,7 @@ use flynnos_items::model::Actor;
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::{Config, Core, Ident};
 use flynnos_platform::HomeZone;
-use flynnos_tron::{Tron, TronConfig};
+use flynnos_tron::{Done, OwnerProof, OwnerVerifier, Principal, Tron, TronConfig};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -22,6 +22,60 @@ fn core() -> Core<MemStore> {
         Arc::new(CounterRng::default()),
     )
     .unwrap();
+    Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    )
+}
+
+struct Verifier;
+impl OwnerVerifier for Verifier {
+    fn verify(&self, session: &str, p: &OwnerProof) -> bool {
+        p.key_id == "owner-key" && p.signature == b"ok" && p.signed == session.as_bytes()
+    }
+}
+
+/// A core whose model already has the area `home`, added by the owner (only
+/// the owner adds a top-level category, TK-010).
+fn core_with_home_area() -> Core<MemStore> {
+    let zone = HomeZone::default();
+    let z = zone.clone();
+    let plugins = flynnos_tickets::default_plugins(Arc::new(move |ms| z.date(ms))).unwrap();
+    let tron = Tron::boot(
+        MemStore::new(),
+        plugins,
+        TronConfig {
+            owner_verifier: Some(Arc::new(Verifier)),
+            exporter: None,
+            devices: None,
+        },
+        Arc::new(ManualClock::new(1_796_472_000_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let cli = Principal::cli("owner", "cli-1");
+    let proof = OwnerProof {
+        key_id: "owner-key".into(),
+        signed: b"cli-1".to_vec(),
+        signature: b"ok".to_vec(),
+    };
+    let owner = tron.owner(&cli, &proof).expect("a valid proof");
+    let p = tron
+        .plan(
+            &owner,
+            &json!([{"op":"add_category","code":"home","label":"Home"}]),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        tron.apply(&owner, p.n, "k-fl-0090"),
+        Ok(Done::Applied(_))
+    ));
     Core::new(
         Arc::new(tron),
         Config {
@@ -169,18 +223,19 @@ fn capture_takes_a_kind_and_an_idea_closes_done_or_dropped() {
     assert_eq!(status_of(&c, "FT-4"), json!("dropped"));
 }
 
-/// FT-447: capture takes category and priority, validated like create,
-/// and still applies without a plan.
+/// FT-447: capture takes category and priority, validated like create
+/// (the category must be a live one, TK-005), and still applies without a
+/// plan.
 #[test]
 fn capture_takes_category_and_priority() {
-    let c = core();
+    let c = core_with_home_area();
     ok(
         &c,
         "apply",
-        json!({"ops":[{"op":"capture","subject":"a","category":"home.solar","priority":"high"}],"idempotency_key":"k-fl-0020"}),
+        json!({"ops":[{"op":"capture","subject":"a","category":"home","priority":"high"}],"idempotency_key":"k-fl-0020"}),
     );
     let g = ok(&c, "get", json!({"ids":["FT-1"]}));
-    assert_eq!(g["items"][0]["fields"]["category"], json!("home.solar"), "{g}");
+    assert_eq!(g["items"][0]["fields"]["category"], json!("home"), "{g}");
     assert_eq!(g["items"][0]["fields"]["priority"], json!("high"), "{g}");
     let (r, err) = call(
         &c,
@@ -192,6 +247,13 @@ fn capture_takes_category_and_priority() {
         &c,
         "apply",
         json!({"ops":[{"op":"capture","subject":"c","category":"Not A Code"}],"idempotency_key":"k-fl-0022"}),
+    );
+    assert!(err, "{r}");
+    // a well-formed code that is not in @categories is refused too
+    let (r, err) = call(
+        &c,
+        "apply",
+        json!({"ops":[{"op":"capture","subject":"d","category":"garden"}],"idempotency_key":"k-fl-0023"}),
     );
     assert!(err, "{r}");
 }

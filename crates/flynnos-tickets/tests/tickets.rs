@@ -829,11 +829,11 @@ fn ft339_capture_takes_body_tags_and_parent() {
         Err(ApplyErr::Refused(r)) => assert_eq!(codes(&r), ["not_found"], "{:?}", r.problems),
         other => panic!("{other:?}"),
     }
-    // other fields still go through create, and an explicit create with more
-    // than the subject still needs a plan
+    // fields beyond the capture extras (body, tags, category, priority) are
+    // refused, and an explicit create with more than the subject needs a plan
     match t.tron.apply_inline(
         &a,
-        &json!([{"op":"capture","subject":"x","priority":"high"}]),
+        &json!([{"op":"capture","subject":"x","status":"parked"}]),
         &t.key(),
     ) {
         Err(ApplyErr::Refused(r)) => assert_eq!(codes(&r), ["invalid_argument"]),
