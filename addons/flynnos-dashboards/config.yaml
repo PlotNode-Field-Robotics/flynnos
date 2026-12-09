@@ -1,0 +1,22 @@
+name: FlynnOS Dashboards
+version: "0.3.4"
+slug: flynnos_dashboards
+description: Installs the FlynnOS Lovelace cards, fonts and the plotnode theme into the Home Assistant config folder, then exits.
+url: https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/addons/flynnos-dashboards
+image: ghcr.io/plotnode-field-robotics/{arch}-addon-flynnos-dashboards
+arch:
+  - aarch64
+  - amd64
+# Runs once per Home Assistant start, copies the files, exits cleanly. It has
+# no long-running work, so it does not stay up idle (that would waste a
+# container and show as "started" while doing nothing).
+startup: once
+boot: auto
+init: false
+# New-style map key (it was `config` before the 2025 rename). Mounted at
+# /homeassistant, read-write, so it can write /www and /themes.
+map:
+  - type: homeassistant_config
+    read_only: false
+options: {}
+schema: {}

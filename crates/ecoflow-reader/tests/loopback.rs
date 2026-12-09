@@ -1,0 +1,189 @@
+//! The whole link over a real TCP socket on the loopback interface, against a
+//! fake unit that replays the scrubbed real frames and reacts to one write.
+
+use ecoflow_reader::config::Config;
+use ecoflow_reader::crc::crc16;
+use ecoflow_reader::device::testing::Recorder;
+use ecoflow_reader::device::{Engine, LinkEnd, open, run_link};
+use ecoflow_reader::frame::{FrameReader, from_hex};
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, mpsc::Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn fixtures() -> Vec<(String, Vec<u8>)> {
+    include_str!("fixtures/delta_pro_frames.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let (n, h) = l.split_once(' ').unwrap();
+            (n.to_string(), from_hex(h).unwrap())
+        })
+        .collect()
+}
+
+fn with_crc(mut f: Vec<u8>) -> Vec<u8> {
+    let n = f.len();
+    let c = crc16(&f[..n - 2]);
+    f[n - 2..].copy_from_slice(&c.to_le_bytes());
+    f
+}
+
+/// Replays the pushed frames every 100 ms. After it sees the AC-output-off
+/// write it pushes an inverter frame that reports AC off.
+fn fake_unit(listener: TcpListener, serve_frames: bool, wrote: Sender<Vec<u8>>) {
+    let (mut s, _) = listener.accept().unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let frames = fixtures();
+    let mut ac_off = false;
+    let mut reader = FrameReader::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(6) {
+        if serve_frames {
+            for (name, f) in &frames {
+                if name.starts_with("serial") || name == "cpu_id" || name.starts_with("dc_in") {
+                    continue;
+                }
+                let mut f = f.clone();
+                if name == "inv" && ac_off {
+                    f[16 + 45] = 0;
+                    f = with_crc(f);
+                }
+                if s.write_all(&f).is_err() {
+                    return;
+                }
+            }
+        }
+        let mut buf = [0u8; 512];
+        match s.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                reader.push(&buf[..n]);
+                while let Some(f) = reader.next_frame() {
+                    if (f.dst, f.cmd_set, f.cmd_id) == (4, 32, 66) && f.payload[0] == 0 {
+                        ac_off = true;
+                        let _ = wrote.send(f.payload.clone());
+                    }
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => return,
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn cfg(stale: u64) -> Config {
+    Config::parse(&format!(
+        r#"{{"host": "127.0.0.1", "allow_writes": true, "stale_timeout_s": {stale}, "write_timeout_s": 5}}"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn reads_then_writes_and_confirms_over_tcp() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (wtx, wrx) = mpsc::channel();
+    let unit = thread::spawn(move || fake_unit(l, true, wtx));
+
+    let (ctx, crx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = Arc::clone(&stop);
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(1500));
+        ctx.send(("ac_out".to_string(), "OFF".to_string())).unwrap();
+        thread::sleep(Duration::from_millis(2500));
+        stop2.store(true, Ordering::Relaxed);
+    });
+
+    let mut stream = open("127.0.0.1", port).unwrap();
+    let mut engine = Engine::new(
+        cfg(20),
+        Recorder::default(),
+        "homeassistant",
+        Instant::now(),
+    );
+    engine.connected(Instant::now());
+    let end = run_link(
+        &mut engine,
+        &mut stream,
+        &crx,
+        &AtomicU64::new(1),
+        &stop,
+        Duration::from_secs(20),
+    );
+    assert_eq!(end, LinkEnd::Stop);
+    let payload = wrx.try_recv().expect("the fake unit saw the write");
+    assert_eq!(payload, vec![0, 255, 255, 255, 255, 255, 255]);
+    assert!(engine.is_online());
+    assert_eq!(engine.pending_writes(), 0);
+    assert_eq!(engine.last_write(), "ac_out OFF: confirmed");
+    let st = engine
+        .sink()
+        .last("ecoflow_reader/ecoflow_delta_pro/state")
+        .unwrap();
+    assert!(st.contains("\"ac_out\":false"), "{st}");
+    drop(stream);
+    unit.join().unwrap();
+}
+
+#[test]
+fn a_silent_unit_is_detected_as_stale() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (wtx, _wrx) = mpsc::channel();
+    let unit = thread::spawn(move || fake_unit(l, false, wtx));
+    let mut stream = open("127.0.0.1", port).unwrap();
+    let mut engine = Engine::new(cfg(5), Recorder::default(), "homeassistant", Instant::now());
+    engine.connected(Instant::now());
+    let (_ctx, crx) = mpsc::channel();
+    let end = run_link(
+        &mut engine,
+        &mut stream,
+        &crx,
+        &AtomicU64::new(1),
+        &AtomicBool::new(false),
+        Duration::from_secs(1),
+    );
+    assert_eq!(end, LinkEnd::Stale);
+    engine.disconnected();
+    assert!(!engine.is_online());
+    assert_eq!(
+        engine.sink().last("ecoflow_reader/ecoflow_delta_pro/link"),
+        Some("OFF")
+    );
+    drop(stream);
+    unit.join().unwrap();
+}
+
+#[test]
+fn a_closed_connection_ends_the_link() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let t = thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        drop(s);
+    });
+    let mut stream = open("127.0.0.1", port).unwrap();
+    t.join().unwrap();
+    let mut engine = Engine::new(
+        cfg(20),
+        Recorder::default(),
+        "homeassistant",
+        Instant::now(),
+    );
+    let (_ctx, crx) = mpsc::channel();
+    let end = run_link(
+        &mut engine,
+        &mut stream,
+        &crx,
+        &AtomicU64::new(1),
+        &AtomicBool::new(false),
+        Duration::from_secs(20),
+    );
+    assert!(matches!(end, LinkEnd::Closed | LinkEnd::Io(_)));
+}

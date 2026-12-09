@@ -211,7 +211,15 @@ pub fn handle(s: &UnixStream, cfg: &Config) {
             &json!({"v": wire::V, "pdfium_id": cfg.pdfium_id,
                 "deriver_version": crate::DERIVER_VERSION}),
         ),
-        Some("preview") => {
+        Some(op @ ("preview" | "job")) => {
+            let job = if op == "preview" {
+                crate::Job::Preview
+            } else {
+                match crate::Job::from_json(&req["job"]) {
+                    Some(j) => j,
+                    None => return answer(s, &refuse("unknown or bad job")),
+                }
+            };
             let media = req["media"].as_str().unwrap_or("");
             if !media_ok(media) {
                 return answer(s, &refuse("media is not a media type"));
@@ -229,7 +237,7 @@ pub fn handle(s: &UnixStream, cfg: &Config) {
             if !f.metadata().is_ok_and(|m| m.is_file()) {
                 return answer(s, &refuse("the descriptor is not a regular file"));
             }
-            let o = cfg.worker.run(f, media);
+            let o = cfg.worker.run_job(f, media, &job);
             let mut v = o.to_json();
             v["v"] = json!(wire::V);
             answer(s, &v);

@@ -24,6 +24,64 @@ struct Globals {
     atlas: [f32; 2],
 }
 
+/// One image quad: pixel rect and normalised texture coordinates.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ImageInst {
+    rect: [f32; 4],
+    uv: [f32; 4],
+}
+
+/// An image to draw this frame: its pixels (uploaded once per key) and
+/// where it goes.
+#[derive(Clone, Debug)]
+pub struct ImageQuad {
+    pub key: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<Vec<u8>>,
+    pub inst: ImageInst,
+}
+
+/// The images of `info`, placed in pixels: each fills its cells' width with
+/// its `src` part; the height follows the image's aspect, cut at the cells'
+/// last row.
+pub fn image_quads(info: &RenderInfo, cell: [f32; 2], origin: [f32; 2]) -> Vec<ImageQuad> {
+    info.images
+        .iter()
+        .filter(|d| d.image.width > 0 && d.image.height > 0 && d.image.src[2] > 0.0)
+        .map(|d| {
+            let im = &d.image;
+            let [sx, sy, sw, sh] = im.src;
+            let w = f32::from(d.cols) * cell[0];
+            let full_h = sh * w / sw;
+            let max_h = f32::from(d.rows) * cell[1];
+            // cut at the last row: take only the part of the source that fits
+            let (h, sh) = if full_h > max_h {
+                (max_h, sh * max_h / full_h)
+            } else {
+                (full_h, sh)
+            };
+            let (iw, ih) = (im.width as f32, im.height as f32);
+            ImageQuad {
+                key: im.key,
+                width: im.width,
+                height: im.height,
+                rgba: std::sync::Arc::clone(&im.rgba),
+                inst: ImageInst {
+                    rect: [
+                        origin[0] + f32::from(d.x) * cell[0],
+                        origin[1] + f32::from(d.y) * cell[1],
+                        w,
+                        h,
+                    ],
+                    uv: [sx / iw, sy / ih, (sx + sw) / iw, (sy + sh) / ih],
+                },
+            }
+        })
+        .collect()
+}
+
 const KIND_SOLID: f32 = 0.0;
 const KIND_GLYPH: f32 = 1.0;
 const KIND_GLOW: f32 = 2.0;
@@ -37,6 +95,8 @@ pub struct Frame {
     pub glow_start: u32,
     pub glyph_start: u32,
     pub clear: [f64; 3],
+    /// Real images, drawn after the cells (over their half-block stand-ins).
+    pub images: Vec<ImageQuad>,
 }
 
 fn rgba(c: Color, fallback: [u8; 3], alpha: f32) -> [f32; 4] {
@@ -231,6 +291,7 @@ pub fn build_frame(
     let glyph_start = quads.len() as u32;
     quads.extend(glyph_quads);
     Frame {
+        images: image_quads(info, [cell.w, cell.h], origin),
         quads,
         glow_start,
         glyph_start,
@@ -242,7 +303,24 @@ pub fn build_frame(
     }
 }
 
+/// The most image textures kept on the GPU.
+const MAX_TEXTURES: usize = 4;
+
+/// A texture of one image, kept while frames keep drawing it.
+struct ImageTex {
+    bind: wgpu::BindGroup,
+    used: u64,
+}
+
 pub struct Renderer {
+    image_pipe: wgpu::RenderPipeline,
+    image_layout: wgpu::BindGroupLayout,
+    image_sampler: wgpu::Sampler,
+    image_inst: wgpu::Buffer,
+    image_cap: u64,
+    image_globals: wgpu::BindGroup,
+    textures: std::collections::HashMap<u64, ImageTex>,
+    frame_no: u64,
     alpha: wgpu::RenderPipeline,
     additive: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
@@ -383,7 +461,106 @@ impl Renderer {
         });
         let capacity = 4096;
         let instances = Self::instance_buffer(device, capacity);
+
+        // images: the globals (group 0) and one texture + sampler (group 1)
+        let ishader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("portal images"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("image.wgsl").into()),
+        });
+        let glayout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("image globals"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let image_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("image"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let ipl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("images"),
+            bind_group_layouts: &[Some(&glayout), Some(&image_layout)],
+            immediate_size: 0,
+        });
+        let iattrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
+        let image_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("images"),
+            layout: Some(&ipl),
+            vertex: wgpu::VertexState {
+                module: &ishader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<ImageInst>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &iattrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &ishader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let image_globals = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("image globals"),
+            layout: &glayout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            }],
+        });
+        let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("image"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let image_cap = 4;
+        let image_inst = Self::image_buffer(device, image_cap);
         Renderer {
+            image_pipe,
+            image_layout,
+            image_sampler,
+            image_inst,
+            image_cap,
+            image_globals,
+            textures: std::collections::HashMap::new(),
+            frame_no: 0,
             alpha,
             additive,
             globals,
@@ -391,6 +568,112 @@ impl Renderer {
             bind,
             instances,
             capacity,
+        }
+    }
+
+    fn image_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("image quads"),
+            size: capacity * std::mem::size_of::<ImageInst>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Makes sure every image of the frame has its texture (uploaded once
+    /// per key), and forgets textures no frame has drawn for a while.
+    fn prepare_images(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &Frame) {
+        self.frame_no += 1;
+        for im in &frame.images {
+            if let Some(t) = self.textures.get_mut(&im.key) {
+                t.used = self.frame_no;
+                continue;
+            }
+            let limit = device.limits().max_texture_dimension_2d;
+            if im.width > limit
+                || im.height > limit
+                || im.rgba.len() as u64 != u64::from(im.width) * u64::from(im.height) * 4
+            {
+                continue;
+            }
+            let size = wgpu::Extent3d {
+                width: im.width,
+                height: im.height,
+                depth_or_array_layers: 1,
+            };
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("image"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &im.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(im.width * 4),
+                    rows_per_image: None,
+                },
+                size,
+            );
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("image"),
+                layout: &self.image_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                    },
+                ],
+            });
+            self.textures.insert(
+                im.key,
+                ImageTex {
+                    bind,
+                    used: self.frame_no,
+                },
+            );
+        }
+        // At most MAX_TEXTURES (each can be ~21 MB): window drags and zoom
+        // make new width keys, so textures this frame does not draw go first,
+        // least recently used first; their pixels stay cached in the viewer.
+        let now = self.frame_no;
+        while self.textures.len() > MAX_TEXTURES {
+            let Some(old) = self
+                .textures
+                .iter()
+                .filter(|(_, t)| t.used < now)
+                .min_by_key(|(_, t)| t.used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            self.textures.remove(&old);
+        }
+        let n = frame.images.len() as u64;
+        if n > self.image_cap {
+            self.image_cap = n.next_power_of_two();
+            self.image_inst = Self::image_buffer(device, self.image_cap);
+        }
+        if n > 0 {
+            let insts: Vec<ImageInst> = frame.images.iter().map(|i| i.inst).collect();
+            queue.write_buffer(&self.image_inst, 0, bytemuck::cast_slice(&insts));
         }
     }
 
@@ -450,6 +733,7 @@ impl Renderer {
                 atlas: [ATLAS_SIZE as f32, ATLAS_SIZE as f32],
             }),
         );
+        self.prepare_images(device, queue, frame);
         let n = frame.quads.len() as u64;
         if n > self.capacity {
             self.capacity = n.next_power_of_two();
@@ -476,17 +760,29 @@ impl Renderer {
             })],
             ..Default::default()
         });
-        if n == 0 {
-            return;
+        if n > 0 {
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_vertex_buffer(0, self.instances.slice(..));
+            pass.set_pipeline(&self.alpha);
+            pass.draw(0..6, 0..frame.glow_start);
+            pass.set_pipeline(&self.additive);
+            pass.draw(0..6, frame.glow_start..frame.glyph_start);
+            pass.set_pipeline(&self.alpha);
+            pass.draw(0..6, frame.glyph_start..n as u32);
         }
-        pass.set_bind_group(0, &self.bind, &[]);
-        pass.set_vertex_buffer(0, self.instances.slice(..));
-        pass.set_pipeline(&self.alpha);
-        pass.draw(0..6, 0..frame.glow_start);
-        pass.set_pipeline(&self.additive);
-        pass.draw(0..6, frame.glow_start..frame.glyph_start);
-        pass.set_pipeline(&self.alpha);
-        pass.draw(0..6, frame.glyph_start..n as u32);
+        // the real images, over the half-block cells that stand in for them
+        if !frame.images.is_empty() {
+            pass.set_pipeline(&self.image_pipe);
+            pass.set_bind_group(0, &self.image_globals, &[]);
+            pass.set_vertex_buffer(0, self.image_inst.slice(..));
+            for (i, im) in frame.images.iter().enumerate() {
+                if let Some(t) = self.textures.get(&im.key) {
+                    pass.set_bind_group(1, &t.bind, &[]);
+                    let i = i as u32;
+                    pass.draw(0..6, i..i + 1);
+                }
+            }
+        }
     }
 }
 
@@ -581,5 +877,37 @@ mod tests {
                 y + h
             );
         }
+    }
+
+    /// An image fills its cells' width; its height follows its aspect and
+    /// is cut at the last row (and the source with it).
+    #[test]
+    fn image_quads_fill_the_width_and_cut_at_the_last_row() {
+        let img = flynnos_ui_core::view::ImageRef {
+            key: 7,
+            width: 1000,
+            height: 2000,
+            rgba: std::sync::Arc::new(vec![0; 1000 * 2000 * 4]),
+            src: [0.0, 100.0, 1000.0, 2000.0],
+        };
+        let mut info = RenderInfo::default();
+        info.images.push(flynnos_ui_tui::ImageDraw {
+            image: img,
+            x: 2,
+            y: 3,
+            cols: 50,
+            rows: 10,
+        });
+        let q = image_quads(&info, [10.0, 20.0], [5.0, 6.0]);
+        assert_eq!(q.len(), 1);
+        let r = q[0].inst.rect;
+        assert_eq!(r, [25.0, 66.0, 500.0, 200.0]);
+        // 200 px of a 1000 px drawn height: a fifth of the source shown
+        let uv = q[0].inst.uv;
+        assert!(
+            (uv[1] - 0.05).abs() < 1e-4 && (uv[3] - (0.05 + 0.2)).abs() < 1e-4,
+            "{uv:?}"
+        );
+        assert_eq!((uv[0], uv[2]), (0.0, 1.0));
     }
 }

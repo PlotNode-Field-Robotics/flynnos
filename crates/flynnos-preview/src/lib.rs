@@ -70,7 +70,8 @@ pub const DERIVER_VERSION: u32 = 2;
 /// The viewer's jobs (pages, text) key their cache entries with this.
 pub const VIEW_DERIVER: &str = "flynnos-view";
 /// Version 2: HTML escaped to inert Markdown, page numbers checked first.
-pub const VIEW_DERIVER_VERSION: u32 = 2;
+/// Version 3: a PDF's text has plain newlines (pdfium's CR LF made LF).
+pub const VIEW_DERIVER_VERSION: u32 = 3;
 /// The largest answer a viewer job may send (a page PNG in base64).
 pub const VIEW_MAX_OUTPUT: usize = 16 * 1024 * 1024;
 /// Wire format version of the worker's answer.
@@ -708,6 +709,24 @@ impl Cache {
             Ok(f) => self.job_or_run(w, f, blob, media, &Job::Preview),
             Err(e) => failed(format!("blob unreadable: {e}")),
         }
+    }
+
+    /// The cached result of `job`, or `make` it (once) and cache a final
+    /// result; `pdfium` is the build that makes it (part of the key).
+    pub fn job_or_with(
+        &self,
+        blob: &flynnos_blobs::BlobId,
+        media: &str,
+        pdfium: Option<&str>,
+        job: &Job,
+        make: impl FnOnce() -> Outcome,
+    ) -> Outcome {
+        if let Some(o) = self.get_job(blob, media, pdfium, job) {
+            return o;
+        }
+        let o = make();
+        let _ = self.put_job(blob, media, pdfium, job, &o);
+        o
     }
 
     /// The cached result of `job`, or run the worker once on `file` (the

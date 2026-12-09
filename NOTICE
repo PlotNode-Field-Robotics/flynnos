@@ -16,3 +16,20 @@ crates/portal/assets/fonts holds IBM Plex Mono (Regular and Bold), Copyright
 2017 IBM Corp., with Reserved Font Name "Plex", under the SIL Open Font License
 1.1 (crates/portal/assets/fonts/OFL.txt). It is embedded unmodified in the
 portal binary.
+
+addons/flynnos-dashboards/fonts holds Latin-subset web fonts: IBM Plex Mono and
+IBM Plex Sans (Copyright 2017 IBM Corp., Reserved Font Name "Plex") and Chakra
+Petch (Copyright 2018 The Chakra Petch Project Authors), all under the SIL Open
+Font License 1.1 (addons/flynnos-dashboards/fonts/OFL.txt, also installed next
+to the fonts).
+
+crates/eg4-reader (and its Home Assistant add-on in addons/eg4-reader) uses the
+EG4 3000EHV-48 register map from HotNoob's PythonProtocolGateway (Apache-2.0,
+protocols/eg4/eg4_3000ehv_v1.holding_registry_map.csv): register numbers, names,
+scales, enumerations and fault and warning bits, reworded in places. The
+license text is crates/eg4-reader/LICENSE-HotNoob-Apache-2.0.
+
+crates/ecoflow-reader (and its Home Assistant add-on in addons/ecoflow-reader) uses
+protocol facts for the EcoFlow DELTA Pro's local Wi-Fi port, read from
+vwt12eh8/hassio-ecoflow (MIT) and rabits/ha-ef-ble (Apache-2.0). No source text
+was copied. Details and license texts: crates/ecoflow-reader/NOTICE.

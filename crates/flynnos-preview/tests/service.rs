@@ -360,3 +360,225 @@ fn the_service_refuses_an_unpinned_or_loose_libpdfium() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+/// A one-page PDF saying "Hello FlynnOS" (as in tests/worker.rs).
+fn tiny_pdf() -> Vec<u8> {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        "<< /Length 44 >>\nstream\nBT /F1 18 Tf 10 40 Td (Hello FlynnOS) Tj ET\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// The viewer (PORTAL's pages and text) goes through the service when it is
+/// told to, as `Viewer::discover` does on a box with the socket (ARCADE,
+/// #255): pages and text come from the service's workers and pdfium, and
+/// the viewer's own (absent) worker is never needed.
+#[test]
+fn the_viewer_renders_through_the_service() {
+    use flynnos_preview::viewer::{Format, Viewer, outcome_json};
+    let s = start();
+    let d = TempDir::new();
+    let mut v = Viewer::new(None, d.path().join("cache"));
+    assert!(!v.can_run());
+    v.use_service(PreviewClient::new(&s.socket)).unwrap();
+    assert!(v.can_run() && v.no_worker.is_empty());
+    let open = |name: &str, b: &[u8]| {
+        let p = d.path().join(name);
+        std::fs::write(&p, b).unwrap();
+        move || std::fs::File::open(&p)
+    };
+    let png = data("pic.png");
+    let id = flynnos_blobs::BlobId::of(&png);
+    let o = v.page(&open("i.png", &png), &id, "image/png", 1, 40);
+    let r = outcome_json(&o);
+    assert_eq!(r["kind"], "page", "{r}");
+    assert!(o.thumbnail_png().unwrap().starts_with(b"\x89PNG"));
+    let html = b"<h1>Pump</h1><p>Turn the <b>valve</b>.</p>";
+    let o = v.text(
+        &open("p.html", html),
+        &flynnos_blobs::BlobId::of(html),
+        "text/plain",
+        Format::Html,
+    );
+    assert_eq!(outcome_json(&o)["text"], "# Pump\n\nTurn the **valve**.");
+    let pdf = tiny_pdf();
+    let pid = flynnos_blobs::BlobId::of(&pdf);
+    let o = v.page(&open("d.pdf", &pdf), &pid, "application/pdf", 1, 300);
+    let r = outcome_json(&o);
+    if std::env::var_os("FLYNNOS_PDFIUM_LIB").is_none() {
+        assert_eq!(r["kind"], "deferred", "{r}");
+        return;
+    }
+    assert_eq!(r["kind"], "page", "{r}");
+    assert!(r["text"].as_str().unwrap().contains("Hello FlynnOS"), "{r}");
+    let o = v.text(&open("d.pdf", &pdf), &pid, "application/pdf", Format::Pdf);
+    let r = outcome_json(&o);
+    assert_eq!(r["kind"], "pdf_text", "{r}");
+    assert!(
+        r["texts"][0].as_str().unwrap().contains("Hello FlynnOS"),
+        "{r}"
+    );
+    // page 2 of 1 is refused before anything renders
+    let o = v.page(&open("d.pdf", &pdf), &pid, "application/pdf", 2, 300);
+    assert_eq!(outcome_json(&o)["kind"], "error");
+}
+
+/// The service refuses a job it does not know.
+#[test]
+fn the_service_refuses_a_bad_job() {
+    use std::os::fd::AsRawFd;
+    let s = start();
+    let d = TempDir::new();
+    let f = file(&d, "x", b"x");
+    for job in [
+        r#"{"kind":"page","page":0,"width":100}"#,
+        r#"{"kind":"page","page":1,"width":99999}"#,
+        r#"{"kind":"text","format":"rtf"}"#,
+        r#"{"kind":"format_disk"}"#,
+    ] {
+        let line = format!(r#"{{"v":1,"op":"job","media":"image/png","job":{job}}}"#);
+        let r = raw(&s.socket, &line, &[f.as_raw_fd()]);
+        assert_eq!(r["kind"], "failed", "{job}: {r}");
+    }
+}
+
+/// A box with the service's socket never falls back to a local worker:
+/// when the service does not answer, the viewer refuses, saying why (#261).
+#[test]
+fn the_viewer_fails_closed_when_the_service_is_down() {
+    use flynnos_preview::viewer::Viewer;
+    let d = TempDir::new();
+    let mut v = Viewer::new(
+        Some(flynnos_preview::Worker::new(
+            PathBuf::from(env!("CARGO_BIN_EXE_flynnos-preview")),
+            flynnos_preview::Limits::default(),
+        )),
+        d.path().join("cache"),
+    );
+    v.service_or_closed(PreviewClient::new(d.path().join("gone.sock")));
+    assert!(v.worker.is_none());
+    assert!(v.no_worker.contains("not answering"), "{}", v.no_worker);
+    let png = data("pic.png");
+    let p = d.path().join("i.png");
+    std::fs::write(&p, &png).unwrap();
+    let o = v.page(
+        &|| std::fs::File::open(&p),
+        &flynnos_blobs::BlobId::of(&png),
+        "image/png",
+        1,
+        40,
+    );
+    assert!(
+        matches!(&o, Outcome::Failed { reason } if reason.contains("not reachable")),
+        "{o:?}"
+    );
+}
+
+/// A stand-in service whose pdfium build changes between hellos, and which
+/// answers every job with an image page; how many hellos it got.
+fn fake_service(sock: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let l = UnixListener::bind(sock).unwrap();
+    let hellos = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hellos.clone();
+    let mut png = Vec::new();
+    image::DynamicImage::new_rgb8(40, 20)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let b64 = flynnos_preview::b64::encode(&png);
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { continue };
+            let mut b = [0u8; 4096];
+            let n = c.read(&mut b).unwrap_or(0);
+            let a = if String::from_utf8_lossy(&b[..n]).contains("hello") {
+                let k = h.fetch_add(1, SeqCst);
+                format!(r#"{{"v":1,"pdfium_id":"pdfium-{k}","deriver_version":2}}"#)
+            } else {
+                format!(
+                    r#"{{"v":1,"jail":{{"rlimits":true,"landlock":"none","seccomp":"allowlist"}},"result":{{"kind":"page","page":1,"pages":1,"width":40,"height":20,"png":"{b64}"}}}}"#
+                )
+            };
+            let _ = c.write_all(a.as_bytes());
+        }
+    });
+    hellos
+}
+
+/// On a cache miss the viewer asks the service which pdfium it runs now.
+#[test]
+fn the_viewer_learns_the_services_pdfium_again_on_a_miss() {
+    use flynnos_preview::viewer::Viewer;
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = TempDir::new();
+    let sock = d.path().join("fake.sock");
+    let hellos = fake_service(&sock);
+    let mut v = Viewer::new(None, d.path().join("cache"));
+    v.use_service(PreviewClient::new(&sock)).unwrap();
+    let png = data("pic.png");
+    let p = d.path().join("i.png");
+    std::fs::write(&p, &png).unwrap();
+    let id = flynnos_blobs::BlobId::of(&png);
+    let o = v.page(&|| std::fs::File::open(&p), &id, "image/png", 1, 40);
+    assert_eq!(o.kind(), "page", "{o:?}");
+    assert_eq!(
+        hellos.load(SeqCst),
+        2,
+        "one at use_service, one on the miss"
+    );
+    let pid = v.service.as_ref().unwrap().1.lock().unwrap().clone();
+    assert_eq!(pid.as_deref(), Some("pdfium-1"));
+    // a hit asks nothing
+    let o = v.page(&|| std::fs::File::open(&p), &id, "image/png", 1, 40);
+    assert_eq!(o.kind(), "page");
+    assert_eq!(hellos.load(SeqCst), 2);
+}
+
+/// One deadline for the whole answer: a service that dribbles bytes is cut
+/// off at the client's timeout, not reset by every byte.
+#[test]
+fn a_dribbling_service_is_cut_off_at_the_deadline() {
+    let d = TempDir::new();
+    let sock = d.path().join("slow.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut c, _)) = l.accept() {
+            let mut b = [0u8; 4096];
+            let _ = c.read(&mut b);
+            for _ in 0..100 {
+                if c.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+    let mut c = PreviewClient::new(&sock);
+    c.timeout = Duration::from_millis(800);
+    let t = Instant::now();
+    let r = c.hello();
+    assert!(r.is_err());
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+}

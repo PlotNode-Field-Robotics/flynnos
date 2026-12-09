@@ -27,6 +27,7 @@ pub(crate) fn lenses_over(
     vec![
         Box::new(crate::system::SystemLens {
             shared: shared.clone(),
+            detail: None,
         }),
         Box::new(crate::tickets::TicketsLens {
             shared: shared.clone(),

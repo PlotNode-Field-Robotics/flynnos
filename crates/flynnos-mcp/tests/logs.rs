@@ -80,6 +80,7 @@ fn who() -> Ident {
             agent: "a".into(),
             session: "s".into(),
         }),
+        door: flynnos_sextant::Door::Local,
         scopes: None,
     }
 }

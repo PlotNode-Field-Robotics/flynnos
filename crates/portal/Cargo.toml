@@ -22,6 +22,6 @@ swash = { version = "0.2", default-features = false, features = ["scale", "rende
 bytemuck = { version = "1", features = ["derive"] }
 # Default features minus wayland-csd-adwaita (it pulls ttf-parser, unmaintained).
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
-pollster = "0.4"
+pollster = "1.0"
 serde_json = { version = "1", optional = true }
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }

@@ -41,6 +41,21 @@ pub const BOOT_ART: [&str; 6] = [
 pub struct RenderInfo {
     /// Regions whose lit glyphs should glow (the load-screen art).
     pub glow: Vec<Rect>,
+    /// Images a shell that can should draw, sharp, over their cells (the
+    /// cells hold a half-block fallback).
+    pub images: Vec<ImageDraw>,
+}
+
+/// An image to draw over a block of cells: `cols` x `rows` cells from
+/// (`x`, `y`). The image's `src` part fills their width; its height follows
+/// the image's aspect, cut at the last row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageDraw {
+    pub image: flynnos_ui_core::view::ImageRef,
+    pub x: u16,
+    pub y: u16,
+    pub cols: u16,
+    pub rows: u16,
 }
 
 /// Converts a theme colour to a ratatui colour.
@@ -119,8 +134,18 @@ pub fn render(vm: &ViewModel, theme: &Theme, buf: &mut Buffer) -> RenderInfo {
         ScreenVm::Boot(boot) => render_boot(boot, theme, buf, &mut info),
         ScreenVm::Main(main) => render_main(main, theme, buf),
     }
-    if let Some(overlay) = &vm.overlay {
-        render_overlay(overlay, theme, buf);
+    match &vm.overlay {
+        // the viewer floats over the whole screen and may carry a real image
+        Some(OverlayVm::Lens {
+            body: Some(Body::Viewer(v)),
+            ..
+        }) => {
+            if let Some(img) = viewer::render_viewer_image(v, buf.area, theme, buf) {
+                info.images.push(img);
+            }
+        }
+        Some(overlay) => render_overlay(overlay, theme, buf),
+        None => {}
     }
     for h in &vm.hints {
         render_hint(h, &vm.hint_typed, theme, buf);

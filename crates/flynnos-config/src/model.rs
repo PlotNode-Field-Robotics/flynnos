@@ -53,7 +53,9 @@ const TOP_KEYS: &[&str] = &[
     "machine",
 ];
 const OVERLAY_KEYS: &[&str] = &["runs", "home", "service", "device", "connectors", "portal"];
-const SERVICE_KEYS: &[&str] = &["data_dir", "log", "health", "store", "remote", "ssh"];
+const SERVICE_KEYS: &[&str] = &[
+    "data_dir", "log", "health", "store", "remote", "ssh", "sextant",
+];
 
 /// Why a file was refused: where, and what is wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -358,7 +360,9 @@ fn is_uuid(s: &str) -> bool {
 }
 
 fn secret_key(k: &str) -> bool {
-    if k == "credential" {
+    // `credential` and `[sextant].card_key` hold a secret's NAME; the daemon
+    // checks that it is a name (letters, digits, . _ -) and not a key.
+    if k == "credential" || k == "card_key" {
         return false;
     }
     let seg: Vec<String> = k

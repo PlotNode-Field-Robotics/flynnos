@@ -31,7 +31,7 @@
 //! hello has no way to ask for more, and owner proof is never over MCP.
 
 use crate::cli::ok_name;
-use crate::core::{Config, Core};
+use crate::core::{Config, Core, Door};
 use crate::server::FlynnServer;
 use flynnos_items::model::Actor;
 use flynnos_platform::HomeZone;
@@ -66,6 +66,13 @@ const RESPAWN: Duration = Duration::from_secs(1);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(300);
 /// The hub's exit code when another process already holds the ledger lock.
 pub const EXIT_BUSY: i32 = 3;
+/// The hub's exit code when flynnosd serves (or is taking over) this data
+/// dir: the client waits for flynnosd's socket, up to [`FLYNNOSD_PATIENCE`].
+pub const EXIT_FLYNNOSD: i32 = 4;
+/// How long a client waits for flynnosd (a restart replays the ledger).
+pub const FLYNNOSD_PATIENCE: Duration = Duration::from_secs(120);
+/// How often a client checks again by starting a hub while it waits for flynnosd.
+const FLYNNOSD_RESPAWN: Duration = Duration::from_secs(5);
 
 /// The run directory of a ledger: the full file name with `.mcp` appended.
 pub fn run_dir(ledger: &Path) -> PathBuf {
@@ -127,6 +134,56 @@ pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
         // SAFETY: both out-pointers are valid; fd is open.
         let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
         (rc == 0).then_some(uid)
+    }
+}
+
+/// The refusal a client prints when this user cannot reach the ledger's data
+/// dir (or the run directory in it): names the data dir and says what to do,
+/// because an MCP client only shows "Connection closed" and hides stderr.
+fn no_access(ledger: &Path, why: &str) -> String {
+    let data_dir = ledger.parent().unwrap_or(Path::new("."));
+    format!(
+        "this user (uid {}) cannot use the data dir {}: {why}. Run flynnos-mcp as the service user \
+         that owns the data dir, or connect with the dedicated key (the remote/HTTP endpoint) \
+         instead of opening the ledger files directly",
+        euid(),
+        data_dir.display()
+    )
+}
+
+/// Check, before any hub is started, that this user can reach the ledger's
+/// data dir and its run directory, so a permission problem is a clear refusal
+/// naming the data dir and not an unexplained exit (R7: the 12-06 Stage 0
+/// bridge "Connection closed").
+pub fn preflight(ledger: &Path) -> Result<(), String> {
+    let run = run_dir(ledger);
+    match std::fs::symlink_metadata(&run) {
+        Ok(m) if m.uid() != euid() => Err(no_access(
+            ledger,
+            &format!("{} belongs to another user", run.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // the run directory is made on first start: the data dir must be writable
+            let dir = ledger.parent().unwrap_or(Path::new("."));
+            let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())
+                .map_err(|e| e.to_string())?;
+            // SAFETY: `c` is a valid NUL-terminated path for the call.
+            let ok = unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } == 0;
+            if ok {
+                Ok(())
+            } else {
+                Err(no_access(
+                    ledger,
+                    &format!(
+                        "cannot create {} ({})",
+                        run.display(),
+                        io::Error::last_os_error()
+                    ),
+                ))
+            }
+        }
+        Err(e) => Err(no_access(ledger, &format!("{}: {e}", run.display()))),
     }
 }
 
@@ -226,6 +283,19 @@ pub struct Hello {
     pub session: String,
     pub read_only: bool,
     pub time_zone: HomeZone,
+    /// How the client was reached: `ssh` when its environment has
+    /// `SSH_CONNECTION`, else `local`. A hello without it means `local`, and
+    /// so does any value but `ssh` (a socket client cannot claim `remote` or
+    /// `http`).
+    pub door: Door,
+}
+
+/// The door of this process: `ssh` when `SSH_CONNECTION` is set and not empty.
+pub fn door_from_env() -> Door {
+    match std::env::var_os("SSH_CONNECTION") {
+        Some(v) if !v.is_empty() => Door::Ssh,
+        _ => Door::Local,
+    }
 }
 
 impl Hello {
@@ -237,6 +307,7 @@ impl Hello {
             "session": self.session,
             "read_only": self.read_only,
             "time_zone": self.time_zone.name(),
+            "door": self.door.as_str(),
         })
         .to_string();
         s.push('\n');
@@ -285,12 +356,17 @@ impl Hello {
             None => HomeZone::default(),
             Some(z) => HomeZone::parse(z).map_err(|e| format!("time_zone: {e}"))?,
         };
+        let door = match v.get("door").and_then(Value::as_str) {
+            Some("ssh") => Door::Ssh,
+            _ => Door::Local,
+        };
         Ok(Hello {
             agent,
             human,
             session,
             read_only,
             time_zone,
+            door,
         })
     }
 
@@ -432,7 +508,10 @@ where
             ch = core.changed() => if ch.is_err() { return Ok(()) },
         }
     };
-    let mine = Arc::new(base.for_client(hello.config(opts.read_only)));
+    let mine = Arc::new(
+        base.for_client(hello.config(opts.read_only))
+            .with_door(hello.door),
+    );
     send_line(
         &mut stream,
         json!({"ok": true, "pid": std::process::id(), "read_only": mine.cfg.read_only}),
@@ -597,8 +676,10 @@ pub struct Connected {
 pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
     let sock = socket_path(&opts.ledger);
     path_fits(&sock).map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + opts.patience;
+    let mut deadline = Instant::now() + opts.patience;
     let mut child: Option<Started> = None;
+    // a hub said flynnosd serves this data dir: wait for its socket
+    let mut for_flynnosd = false;
     let mut last_start: Option<Instant> = None;
     // Since when a started hub has found the ledger held with nobody
     // answering. A hub on its way up binds its socket at once, so a lock
@@ -624,6 +705,12 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
                     // start may have begun a new section of the log
                     busy_why = hub_log_tail(&opts.ledger).or(busy_why);
                 }
+                Some(EXIT_FLYNNOSD) => {
+                    if !for_flynnosd {
+                        for_flynnosd = true;
+                        deadline = deadline.max(Instant::now() + FLYNNOSD_PATIENCE);
+                    }
+                }
                 None | Some(0) => {}
                 Some(code) => {
                     let why = hub_log_tail(&opts.ledger).unwrap_or_else(|| format!("exit {code}"));
@@ -637,7 +724,13 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
             Attempt::Lost => busy = None,
             Attempt::Nobody => {
                 // after a busy exit, start again at most once a second
-                let due = busy.is_none() || last_start.is_none_or(|t| t.elapsed() >= RESPAWN);
+                let every = if for_flynnosd {
+                    FLYNNOSD_RESPAWN
+                } else {
+                    RESPAWN
+                };
+                let due = (busy.is_none() && !for_flynnosd)
+                    || last_start.is_none_or(|t| t.elapsed() >= every);
                 if child.is_none() && due && Instant::now() < deadline {
                     child = start_hub(opts)
                         .map_err(|e| format!("cannot start the ledger service: {e}"))?;
@@ -646,6 +739,12 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
             }
         }
         let held = busy.is_some_and(|t| t.elapsed() >= BUSY_PATIENCE);
+        if Instant::now() >= deadline && for_flynnosd {
+            return Err(format!(
+                "flynnosd did not answer on {} (it serves this data dir); check `systemctl status flynnosd`",
+                sock.display()
+            ));
+        }
         if held || Instant::now() >= deadline {
             let base = format!("no ledger service answered on {}", sock.display());
             let said = if busy.is_some() {
@@ -924,8 +1023,16 @@ mod tests {
             session: "s1".into(),
             read_only: true,
             time_zone: HomeZone::parse("Europe/Berlin").unwrap(),
+            door: Door::Ssh,
         };
         assert_eq!(Hello::parse(h.to_line().trim_end()).unwrap(), h);
+        // without a door the client is local; a socket cannot claim remote
+        let l = r#"{"flynnos_hub":1,"agent":"a","session":"s"}"#;
+        assert_eq!(Hello::parse(l).unwrap().door, Door::Local);
+        let l = r#"{"flynnos_hub":1,"agent":"a","session":"s","door":"remote"}"#;
+        assert_eq!(Hello::parse(l).unwrap().door, Door::Local);
+        let l = r#"{"flynnos_hub":1,"agent":"a","session":"s","door":"ssh"}"#;
+        assert_eq!(Hello::parse(l).unwrap().door, Door::Ssh);
         // a field asking for more is never read
         let l = r#"{"flynnos_hub":1,"agent":"a","session":"s","role":"owner","channel":"cli"}"#;
         let p = Hello::parse(l).unwrap();

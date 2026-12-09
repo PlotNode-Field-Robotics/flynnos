@@ -11,6 +11,60 @@ use crate::keys::KeyPress;
 use crate::lens::LensOutcome;
 
 pub(super) const OV_JUMP: &str = "tickets.jump";
+pub(super) const OV_ATTACH: &str = "tickets.attach";
+
+/// A path that may hold a secret: SSH and GnuPG folders, keychains, `.env`
+/// files, keys and certificates by name. Attaching one needs a second enter.
+pub(super) fn looks_secret(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let name = p.rsplit('/').next().unwrap_or(&p);
+    [
+        ".ssh/",
+        ".gnupg/",
+        "keychains/",
+        ".aws/",
+        ".kube/",
+        ".docker/config",
+    ]
+    .iter()
+    .any(|d| p.contains(d))
+        || name == ".env"
+        || name.starts_with(".env.")
+        || name.ends_with(".env")
+        || [
+            ".pem",
+            ".p12",
+            ".pfx",
+            ".key",
+            ".keychain",
+            ".keychain-db",
+            ".kdbx",
+        ]
+        .iter()
+        .any(|e| name.ends_with(e))
+        || name.contains("key")
+        || name.contains("secret")
+        || name.contains("token")
+        || name.starts_with("id_")
+}
+
+/// The longest prefix every string in `v` shares (by characters).
+fn common_prefix(v: &[String]) -> String {
+    let Some(first) = v.first() else {
+        return String::new();
+    };
+    let mut n = first.chars().count();
+    for s in &v[1..] {
+        n = n.min(
+            first
+                .chars()
+                .zip(s.chars())
+                .take_while(|(a, b)| a == b)
+                .count(),
+        );
+    }
+    first.chars().take(n).collect()
+}
 pub(super) const OV_VIEWS: &str = "tickets.views";
 pub(super) const OV_SAVEVIEW: &str = "tickets.saveview";
 
@@ -55,6 +109,130 @@ pub fn parse_ticket_ref(input: &str) -> Option<String> {
 }
 
 impl State {
+    // ---- attach a file -----------------------------------------------------
+
+    /// `a`: the attach dialog for the open (or selected) ticket.
+    pub(super) fn open_attach(&mut self) -> LensOutcome {
+        if self.current_id().is_none() {
+            return msg("select a ticket first");
+        }
+        self.modal = Modal::Attach {
+            input: String::new(),
+            error: None,
+            matches: Vec::new(),
+            armed: None,
+        };
+        open(OV_ATTACH)
+    }
+
+    /// Typing, and tab: complete the path from this machine's files.
+    pub(super) fn attach_text_key(&mut self, key: KeyPress) -> Option<LensOutcome> {
+        let Modal::Attach {
+            input,
+            error,
+            matches,
+            armed,
+        } = &mut self.modal
+        else {
+            return None;
+        };
+        if key.key == crate::keys::Key::Tab && key.mods.is_empty() {
+            let found = self.backend.complete_path(input);
+            let Modal::Attach {
+                input,
+                error,
+                matches,
+                ..
+            } = &mut self.modal
+            else {
+                return None;
+            };
+            *error = None;
+            match found.len() {
+                0 => {
+                    *error = Some("no file or folder starts like that".into());
+                    matches.clear();
+                }
+                1 => {
+                    *input = found[0].clone();
+                    matches.clear();
+                }
+                _ => {
+                    let p = common_prefix(&found);
+                    if p.chars().count() > input.chars().count() {
+                        *input = p;
+                    }
+                    *matches = found;
+                }
+            }
+            return Some(LensOutcome::None);
+        }
+        type_into(input, key, false).then(|| {
+            *error = None;
+            *armed = None;
+            matches.clear();
+            LensOutcome::None
+        })
+    }
+
+    /// Enter: read, upload and attach the file in one go. A path that looks
+    /// like a secret, or a plan with warnings, is shown first and needs a
+    /// second enter.
+    pub(super) fn attach_go(&mut self) -> LensOutcome {
+        let Modal::Attach { input, armed, .. } = &self.modal else {
+            return LensOutcome::None;
+        };
+        let path = input.trim().to_string();
+        let confirmed = armed.as_deref() == Some(path.as_str());
+        let warn = |s: &mut Self, e: String, arm: bool| {
+            if let Modal::Attach { error, armed, .. } = &mut s.modal {
+                *error = Some(e);
+                *armed = arm.then(|| path.clone());
+            }
+            LensOutcome::None
+        };
+        if path.is_empty() || path.ends_with('/') {
+            return warn(
+                self,
+                "type the path of a file (tab completes)".into(),
+                false,
+            );
+        }
+        if !confirmed && looks_secret(&path) {
+            return warn(
+                self,
+                "this looks like a secret (keys, .env, keychains): enter again to attach it anyway"
+                    .into(),
+                true,
+            );
+        }
+        let Some(id) = self.current_id().map(str::to_owned) else {
+            return warn(self, "no ticket is selected".into(), false);
+        };
+        let key = self.new_key();
+        match self.backend.attach_file(&id, &path, &key, confirmed) {
+            Ok(name) => {
+                self.modal = Modal::None;
+                self.reload(Some(&id));
+                let m = format!("attached {name} to {id}");
+                self.last = Last::Done(m.clone());
+                seq(vec![close(), msg(m)])
+            }
+            Err(e) if e.code == "confirm" => warn(
+                self,
+                format!("{} · enter again to attach anyway", e.message),
+                true,
+            ),
+            Err(e) => {
+                let m = match e.fix {
+                    Some(f) => format!("{} ({f})", e.message),
+                    None => e.message,
+                };
+                warn(self, format!("not attached: {m}"), false)
+            }
+        }
+    }
+
     // ---- jump --------------------------------------------------------------
 
     pub(super) fn open_jump(&mut self) -> LensOutcome {

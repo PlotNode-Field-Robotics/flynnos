@@ -12,11 +12,12 @@
 //! - **HTML:** turned into sanitised Markdown in the worker
 //!   ([`crate::html`]); it is never shown live.
 //!
-//! **One way to run the worker.** [`Viewer`] is a thin adapter: it calls
-//! [`crate::Worker`] (through [`crate::Cache`]) and nothing else, so when the
-//! separate-uid preview service and its client (`flynnos_preview::client`,
-//! #223) land, only [`Viewer::page`] and [`Viewer::text`] change to call the
-//! client; MCP and PORTAL keep calling the viewer.
+//! **Where the worker runs.** On a box with the preview service (ARCADE:
+//! `flynnos-previewd`, its own user, socket
+//! [`crate::client::DEFAULT_SOCKET`]) every job goes to it through
+//! [`crate::client::PreviewClient::job`], with the service's pdfium. Without
+//! one (a dev box), the `flynnos-preview` worker beside this program runs
+//! the job directly. Either way through [`Viewer::job`] and the cache.
 //!
 //! The sniffed media type decides what a file is; the attachment's filename
 //! only tells plain text from Markdown and HTML (sniffing calls all three
@@ -95,6 +96,13 @@ pub fn bucket_width(w: u32) -> u32 {
 /// the cache.
 #[derive(Debug, Clone)]
 pub struct Viewer {
+    /// The preview service, and the pdfium build it last said it runs
+    /// (asked again on every cache miss). When set, it is the only way jobs
+    /// run: never the local worker.
+    pub service: Option<(
+        crate::client::PreviewClient,
+        std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    )>,
     pub worker: Option<Worker>,
     /// Why there is no worker, for the "can't render here" message.
     pub no_worker: String,
@@ -115,7 +123,62 @@ impl Viewer {
                 "no preview worker is installed beside this server".into()
             },
             worker,
+            service: None,
             cache: Cache::new(cache_dir),
+        }
+    }
+
+    /// Run every job through this preview service (it says which pdfium it
+    /// runs). Refused, changing nothing, when the service does not answer.
+    pub fn use_service(&mut self, client: crate::client::PreviewClient) -> Result<(), String> {
+        let info = client.hello()?;
+        self.service = Some((
+            client,
+            std::sync::Arc::new(std::sync::Mutex::new(info.pdfium_id)),
+        ));
+        self.no_worker.clear();
+        Ok(())
+    }
+
+    /// Use this service; if it does not answer now, keep it anyway (each
+    /// job asks it again) and run nothing else.
+    pub fn service_or_closed(&mut self, client: crate::client::PreviewClient) {
+        if let Err(e) = self.use_service(client.clone()) {
+            self.service = Some((client, std::sync::Arc::new(std::sync::Mutex::new(None))));
+            self.no_worker = format!("the preview service is not answering ({e})");
+        }
+        self.worker = None;
+    }
+
+    /// Can this viewer run jobs at all?
+    pub fn can_run(&self) -> bool {
+        self.service.is_some() || self.worker.is_some()
+    }
+
+    /// The cached result of `job` on `file` (the open blob), or have it made
+    /// (by the service, else the local worker) and cache a final result.
+    pub fn job(&self, file: File, blob: &flynnos_blobs::BlobId, media: &str, job: &Job) -> Outcome {
+        if let Some((c, pid)) = &self.service {
+            let known = pid.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(o) = self.cache.get_job(blob, media, known.as_deref(), job) {
+                return o;
+            }
+            // a miss: ask the service which pdfium it runs now (it may have
+            // restarted with another), so the answer is cached under it
+            let now = match c.hello() {
+                Ok(i) => i.pdfium_id,
+                Err(m) => return failed(m),
+            };
+            *pid.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
+            return self
+                .cache
+                .job_or_with(blob, media, now.as_deref(), job, || {
+                    c.job(&file, media, job)
+                });
+        }
+        match &self.worker {
+            Some(w) => self.cache.job_or_run(w, file, blob, media, job),
+            None => failed(self.no_worker.clone()),
         }
     }
 
@@ -126,6 +189,13 @@ impl Viewer {
     /// rendered on this box, and say so.
     pub fn discover(cache_dir: impl Into<PathBuf>) -> Viewer {
         let mut v = Viewer::new(None, cache_dir);
+        // the preview service, when this box runs one (ARCADE): then it is
+        // the only way, even when it does not answer now (fail closed: never
+        // the local, unpinned worker as flynnosd's own user)
+        if cfg!(target_os = "linux") && Path::new(crate::client::DEFAULT_SOCKET).exists() {
+            v.service_or_closed(crate::client::PreviewClient::system());
+            return v;
+        }
         if !cfg!(target_os = "linux") {
             v.no_worker =
                 "pages are rendered on Linux only for now (the worker's jail); open it on ARCADE"
@@ -157,7 +227,6 @@ impl Viewer {
     /// worker runs once per file for it), 1 for an image.
     fn page_count(
         &self,
-        w: &Worker,
         open: &dyn Fn() -> std::io::Result<File>,
         blob: &flynnos_blobs::BlobId,
         media: &str,
@@ -166,7 +235,7 @@ impl Viewer {
             return Ok(1);
         }
         let file = open().map_err(|e| failed(format!("blob unreadable: {e}")))?;
-        match self.cache.job_or_run(w, file, blob, media, &Job::Preview) {
+        match self.job(file, blob, media, &Job::Preview) {
             Outcome::Done { result, .. } if result["kind"] == "pdf" => Ok(result["pages"]
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
@@ -190,10 +259,10 @@ impl Viewer {
         if !matches!(format_of(media, None), Format::Pdf | Format::Image) {
             return failed(format!("{media} has no pages to render"));
         }
-        let Some(w) = &self.worker else {
+        if !self.can_run() {
             return failed(self.no_worker.clone());
-        };
-        let pages = match self.page_count(w, open, blob, media) {
+        }
+        let pages = match self.page_count(open, blob, media) {
             Ok(n) => n,
             Err(o) => return o,
         };
@@ -208,7 +277,7 @@ impl Viewer {
             width: bucket_width(width),
         };
         match open() {
-            Ok(file) => self.cache.job_or_run(w, file, blob, media, &job),
+            Ok(file) => self.job(file, blob, media, &job),
             Err(e) => failed(format!("blob unreadable: {e}")),
         }
     }
@@ -229,9 +298,9 @@ impl Viewer {
         match format {
             Format::Text | Format::Markdown => read_text(file, format),
             Format::Pdf | Format::Html => {
-                let Some(w) = &self.worker else {
+                if !self.can_run() {
                     return failed(self.no_worker.clone());
-                };
+                }
                 let job = Job::Text {
                     format: if format == Format::Html {
                         "html".into()
@@ -239,7 +308,7 @@ impl Viewer {
                         "plain".into()
                     },
                 };
-                self.cache.job_or_run(w, file, blob, media, &job)
+                self.job(file, blob, media, &job)
             }
             _ => failed(format!("{media} has no text to show")),
         }

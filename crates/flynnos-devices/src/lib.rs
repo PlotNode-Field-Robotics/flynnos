@@ -20,6 +20,7 @@
 pub mod ca;
 pub mod config;
 pub mod fake;
+pub mod health;
 pub mod holds;
 pub mod hub;
 pub mod linux_host;
@@ -35,5 +36,5 @@ pub use holds::{DeviceHolds, Held};
 pub use hub::{Call, Checked, Hub, HubError};
 pub use plugin::{
     Credentials, Ctx, DevicePlugin, Door, DoorSpec, Grant, NoCredentials, OpSpec, Outcome, Preview,
-    Problem, Risk, Scope, Secret,
+    Problem, Risk, Scope, Secret, Step,
 };

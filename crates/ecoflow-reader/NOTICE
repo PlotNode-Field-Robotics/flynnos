@@ -1,0 +1,14 @@
+ecoflow-reader
+
+The protocol facts used by src/layout.rs, src/controls.rs and
+docs/design/ecoflow-wifi.md (frame format, checksums, field order and scaling,
+the request frames for each control) were read from two open source projects.
+No source text was copied; the frame tables were checked against frames from a
+real DELTA Pro.
+
+- vwt12eh8/hassio-ecoflow (MIT), the Home Assistant integration for this local
+  protocol: https://github.com/vwt12eh8/hassio-ecoflow
+  License text: LICENSE-vwt12eh8-MIT.
+- rabits/ha-ef-ble (Apache-2.0), the Bluetooth integration that decodes the
+  same raw structs: https://github.com/rabits/ha-ef-ble
+  License text: LICENSE-rabits-Apache-2.0.

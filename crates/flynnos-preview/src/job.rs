@@ -38,6 +38,35 @@ impl Job {
         }
     }
 
+    /// The job on the preview service's wire (`op: "job"`).
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Job::Preview => serde_json::json!({"kind": "preview"}),
+            Job::Page { page, width } => {
+                serde_json::json!({"kind": "page", "page": page, "width": width})
+            }
+            Job::Text { format } => serde_json::json!({"kind": "text", "format": format}),
+        }
+    }
+
+    /// A job from the wire; `None` for anything not exactly one of these
+    /// (page from 1, width up to [`MAX_WIDTH`], text format plain or html).
+    pub fn from_json(v: &serde_json::Value) -> Option<Job> {
+        let num = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok());
+        match v["kind"].as_str()? {
+            "preview" => Some(Job::Preview),
+            "page" => {
+                let (page, width) = (num("page")?, num("width")?);
+                (page >= 1 && (1..=MAX_WIDTH).contains(&width)).then_some(Job::Page { page, width })
+            }
+            "text" => match v["format"].as_str()? {
+                f @ ("plain" | "html") => Some(Job::Text { format: f.into() }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The part of the cache key that names the job.
     pub fn key(&self) -> String {
         match self {

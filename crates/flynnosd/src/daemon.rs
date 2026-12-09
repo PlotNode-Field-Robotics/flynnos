@@ -31,8 +31,13 @@ pub struct Runtime {
     pub config_file: PathBuf,
     /// The device hub, if any `[[device]]` is configured.
     pub devices: Option<Arc<flynnos_devices::Hub>>,
+    /// The latest "Up" results (`get @health`, PORTAL's System panel).
+    pub up: flynnos_devices::health::Board,
     /// The interim owner proof: local root on the owner socket.
     pub local_root: Arc<crate::owner::LocalRoot>,
+    /// Orientation: the operational store and the anchor card, if the store
+    /// opened (the service runs on without it).
+    pub sextant: Option<Arc<crate::sextant::Service>>,
 }
 
 /// How often the remote listener checks the config file for client changes.
@@ -72,6 +77,28 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
             Err(e) => logging::error("remote MCP off", &[("error", &e)]),
         }
     }
+    // "Up": the health of every enabled [[target]] (docs/design/plugins.md)
+    {
+        let monitor = flynnos_devices::health::Monitor::new(
+            rt.config.up.clone(),
+            rt.config.targets.clone(),
+            crate::up::now_ms(),
+        );
+        let sink = crate::up::LedgerSink::new(
+            Arc::clone(&rt.tron),
+            &format!("up-{}", crate::up::now_ms()),
+        );
+        let enabled = rt.config.targets.iter().filter(|t| t.enabled).count();
+        handles.extend(crate::up::spawn(
+            monitor,
+            rt.devices.clone(),
+            Arc::new(flynnos_devices::health::TcpReach),
+            Box::new(sink),
+            rt.up.clone(),
+            rt.shutdown.clone(),
+        ));
+        logging::info("up checker", &[("enabled_targets", &enabled.to_string())]);
+    }
     if rt.config.health_enabled {
         let addr = rt.config.health_listen;
         let listener = health::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
@@ -89,6 +116,17 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         ));
     }
     handles.extend(start_log_sources(rt));
+    if let Some(svc) = &rt.sextant {
+        let reader = rt.tron.reader();
+        let head = Box::new(move || reader.read(|v, _| (v.last_seq, crate::sextant::rules_now(v))));
+        match crate::sextant::spawn(Arc::clone(svc), head, rt.shutdown.clone()) {
+            Ok(h) => handles.push(h),
+            Err(e) => logging::warn(
+                "sextant card thread did not start",
+                &[("error", &e.to_string())],
+            ),
+        }
+    }
     Ok(handles)
 }
 
@@ -128,6 +166,10 @@ fn serve_mcp_socket(
     )
     .with_logs(Arc::clone(&rt.logs))
     .with_system(system, true);
+    let core = match &rt.sextant {
+        Some(x) => core.with_sextant(Arc::clone(&x.sextant)),
+        None => core,
+    };
     // the blob store beside the ledger; base64 uploads only (no path roots
     // are configured on the service yet)
     let core = match ledger.parent() {
@@ -165,8 +207,8 @@ fn serve_mcp_socket(
         _ => core,
     };
     let core = Arc::new(match &rt.devices {
-        Some(h) => core.with_devices(Arc::clone(h)),
-        None => core,
+        Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
+        None => core.with_up(rt.up.clone()),
     });
 
     logging::info(
@@ -247,9 +289,13 @@ fn serve_remote(
     )
     .with_logs(Arc::clone(&rt.logs))
     .with_system(system, true);
-    let core = Arc::new(match &rt.devices {
-        Some(h) => core.with_devices(Arc::clone(h)),
+    let core = match &rt.sextant {
+        Some(x) => core.with_sextant(Arc::clone(&x.sextant)),
         None => core,
+    };
+    let core = Arc::new(match &rt.devices {
+        Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
+        None => core.with_up(rt.up.clone()),
     });
 
     let state = Arc::new(remote::Remote::new(
@@ -437,6 +483,10 @@ fn poll_system(system: Arc<recognizer::SystemStatus>, shutdown: Shutdown) -> Joi
     })
 }
 
+/// How long flynnosd waits for a `flynnos-mcp --hub` to hand the data dir
+/// over.
+pub const HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 pub fn run(ctx: &Ctx) -> Result<(), String> {
     let logs = Arc::new(iotower::LogBus::system());
     logging::attach(Arc::clone(&logs));
@@ -456,15 +506,26 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
             ("config", &ctx.config_file.display().to_string()),
         ],
     );
-    let lock = DataLock::acquire(data).map_err(|e| {
-        format!(
-            "{e} (a flynnos-mcp ledger service also holds it while it serves clients; it exits after 60 s with none)"
-        )
-    })?;
+    let lock = DataLock::acquire_taking_over(
+        data,
+        HANDOFF_WAIT,
+        |pid, signalled| match signalled {
+            Ok(()) => logging::info(
+                "taking the data dir over from a flynnos-mcp ledger service",
+                &[("pid", &pid.to_string())],
+            ),
+            Err(e) => logging::warn(
+                "cannot ask the flynnos-mcp ledger service holding the data dir to stop; waiting for it",
+                &[("pid", &pid.to_string()), ("reason", &e.to_string())],
+            ),
+        },
+    )?;
     // The ledger's own lock, the one flynnos-mcp takes: while this service
     // starts, a client's `flynnos-mcp --hub` finds it held and waits for
     // the socket instead of failing.
-    let _ledger_lock = lock_ledger(data)?;
+    let _ledger_lock = lock_ledger(data);
+    let _ = std::fs::remove_file(data.join(flynnos_platform::lock::STARTING_FILE));
+    let _ledger_lock = _ledger_lock?;
     if crate::archive::import_unfinished(data) {
         return Err(format!(
             "{} holds an unfinished import (IMPORT-INCOMPLETE); empty the directory and import again",
@@ -497,7 +558,21 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         ],
     );
 
+    // Orientation: sessions' operational store and the signed card. A store
+    // that cannot open turns it off; the rest of the service runs on.
+    let sextant = match crate::sextant::Service::open(data, &ctx.config) {
+        Ok(s) => Some(Arc::new(s)),
+        Err(e) => {
+            logging::error("sextant off", &[("error", &e)]);
+            None
+        }
+    };
     let status = Status::new();
+    status.set_card(
+        sextant
+            .as_ref()
+            .map_or(crate::sextant::CardState::Off, |s| s.card_state()),
+    );
     status.set_store(opened.summary.records, opened.summary.head_seq);
     let rt = Runtime {
         tron: Arc::new(tron),
@@ -508,7 +583,9 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         logs,
         config_file: ctx.config_file.clone(),
         devices,
+        up: flynnos_devices::health::Board::new(),
         local_root,
+        sextant,
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);

@@ -49,6 +49,7 @@ fn who(n: &str) -> Ident {
             agent: n.into(),
             session: format!("{n}-s"),
         }),
+        door: flynnos_sextant::Door::Local,
         scopes: None,
     }
 }
@@ -101,10 +102,12 @@ impl T {
             .as_str()
             .unwrap_or("")
             .to_owned();
-        // the text mirror is the structured content, complete
+        // the text mirror is the structured content, complete (brief writes
+        // its keys in a fixed order, so it is compared as parsed JSON)
         let sc = r.structured_content.clone().unwrap_or(Value::Null);
         assert!(
-            text.contains(&sc.to_string()),
+            text.contains(&sc.to_string())
+                || serde_json::from_str::<Value>(&text).is_ok_and(|t| t == sc),
             "text mirror must carry the full structuredContent"
         );
         (sc, r.is_error.unwrap_or(false), text)
@@ -1642,6 +1645,7 @@ fn seen_markers_through_get_find_and_mark_seen() {
         json!({"ids": ["FT-1"], "seen": true}),
         &Ident {
             actor: None,
+            door: flynnos_sextant::Door::Local,
             scopes: None,
         },
     );

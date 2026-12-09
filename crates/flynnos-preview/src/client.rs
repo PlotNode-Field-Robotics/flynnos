@@ -28,8 +28,12 @@ use std::time::Duration;
 /// `flynnos-preview.socket`).
 pub const DEFAULT_SOCKET: &str = "/run/flynnos-preview/preview.sock";
 
-/// The largest answer read from the service: the worker's cap plus room.
-pub const MAX_ANSWER: usize = 1024 * 1024 + 4096;
+/// Room for what the service adds around a worker's answer (the jail
+/// report, the wire version, JSON escaping of rebuilt fields).
+pub const ANSWER_HEADROOM: usize = 64 * 1024;
+/// The largest preview answer read from the service: the worker's cap plus
+/// headroom.
+pub const MAX_ANSWER: usize = 1024 * 1024 + ANSWER_HEADROOM;
 
 /// What the service says about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,10 +74,16 @@ impl PreviewClient {
 
     #[cfg(target_os = "linux")]
     fn ask(&self, req: &Value, fd: Option<&File>) -> Result<Value, String> {
+        self.ask_max(req, fd, MAX_ANSWER)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ask_max(&self, req: &Value, fd: Option<&File>, max: usize) -> Result<Value, String> {
         use std::os::fd::AsRawFd;
         let s = std::os::unix::net::UnixStream::connect(&self.socket)
             .map_err(|e| format!("the preview service is not reachable: {e}"))?;
-        s.set_read_timeout(Some(self.timeout)).ok();
+        // one deadline for the whole request and answer
+        let deadline = std::time::Instant::now() + self.timeout;
         s.set_write_timeout(Some(self.timeout)).ok();
         let mut line = req.to_string().into_bytes();
         line.push(b'\n');
@@ -84,7 +94,7 @@ impl PreviewClient {
         )
         .map_err(|e| format!("send to the preview service: {e}"))?;
         let _ = s.shutdown(std::net::Shutdown::Write);
-        let b = wire::read_answer(&s, MAX_ANSWER)
+        let b = wire::read_answer(&s, max, deadline)
             .map_err(|e| format!("answer from the preview service: {e}"))?;
         let v: Value =
             serde_json::from_slice(&b).map_err(|_| "the preview service's answer is not JSON")?;
@@ -95,7 +105,12 @@ impl PreviewClient {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn ask(&self, _: &Value, _: Option<&File>) -> Result<Value, String> {
+    fn ask(&self, r: &Value, f: Option<&File>) -> Result<Value, String> {
+        self.ask_max(r, f, MAX_ANSWER)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn ask_max(&self, _: &Value, _: Option<&File>, _: usize) -> Result<Value, String> {
         Err("previews are made on Linux only for now".into())
     }
 
@@ -111,10 +126,23 @@ impl PreviewClient {
     /// One preview: `blob` is an open stored blob, `media` its sniffed type.
     /// The descriptor is passed to the service; nothing is decoded here.
     pub fn preview(&self, blob: &File, media: &str) -> Outcome {
-        let v = match self.ask(
-            &json!({"v": wire::V, "op": "preview", "media": media}),
-            Some(blob),
-        ) {
+        self.job(blob, media, &crate::Job::Preview)
+    }
+
+    /// One job of the viewer (a page at a width, or the text) or the
+    /// preview, made by the service, checked here like the preview.
+    pub fn job(&self, blob: &File, media: &str, job: &crate::Job) -> Outcome {
+        let (req, max) = match job {
+            crate::Job::Preview => (
+                json!({"v": wire::V, "op": "preview", "media": media}),
+                MAX_ANSWER,
+            ),
+            _ => (
+                json!({"v": wire::V, "op": "job", "media": media, "job": job.to_json()}),
+                crate::VIEW_MAX_OUTPUT + ANSWER_HEADROOM,
+            ),
+        };
+        let v = match self.ask_max(&req, Some(blob), max) {
             Ok(v) => v,
             Err(m) => return failed(m),
         };
@@ -127,7 +155,7 @@ impl PreviewClient {
         if !validate::jail_ok(&v["jail"]) {
             return failed("the preview service's jail report falls short of policy");
         }
-        match validate::result(media, &v["result"]) {
+        match validate::job_result(media, job, &v["result"]) {
             Ok(result) => Outcome::Done {
                 result,
                 jail: validate::jail_report(&v["jail"]),

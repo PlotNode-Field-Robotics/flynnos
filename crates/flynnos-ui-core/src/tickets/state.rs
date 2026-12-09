@@ -213,6 +213,16 @@ pub(super) enum Modal {
         input: String,
         error: Option<String>,
     },
+    /// `a`: a file on this machine to attach (path, tab completes).
+    Attach {
+        input: String,
+        error: Option<String>,
+        /// The candidates the last tab found, when it found several.
+        matches: Vec<String>,
+        /// A warning was shown for this path (it looks like a secret, or
+        /// the plan warned): the next enter goes ahead.
+        armed: Option<String>,
+    },
     Views {
         sel: usize,
     },
@@ -244,6 +254,7 @@ impl Modal {
             Modal::Reason(_) => OV_REASON,
             Modal::Capture(_) => OV_CAPTURE,
             Modal::Jump { .. } => OV_JUMP,
+            Modal::Attach { .. } => super::bulk::OV_ATTACH,
             Modal::Views { .. } => OV_VIEWS,
             Modal::SaveView { .. } => OV_SAVEVIEW,
             Modal::Question(_) => OV_QUESTION,
@@ -1105,7 +1116,12 @@ impl State {
         let cur = t.show_field(def.name);
         let editor = match (def.name, def.ty) {
             ("status", _) => {
-                let info = kind_info(&t.row.kind).expect("kind");
+                let Some(info) = kind_info(&t.row.kind) else {
+                    return msg(format!(
+                        "“{}” is a kind the tickets view cannot change here",
+                        t.row.kind
+                    ));
+                };
                 let items: Vec<String> = info
                     .statuses
                     .iter()
@@ -1632,7 +1648,12 @@ impl State {
         if t.row.group.finished() {
             return msg(format!("{} is already closed", t.row.id));
         }
-        let info = kind_info(&t.row.kind).expect("kind");
+        let Some(info) = kind_info(&t.row.kind) else {
+            return msg(format!(
+                "“{}” is a kind the tickets view cannot change here",
+                t.row.kind
+            ));
+        };
         let mut options = Vec::new();
         let mut note = None;
         for r in RESOLUTIONS {

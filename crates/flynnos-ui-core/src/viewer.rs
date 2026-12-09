@@ -86,16 +86,31 @@ pub struct ViewDoc {
 pub struct Picture {
     pub width: u32,
     pub height: u32,
-    pub rgb: Vec<u8>,
+    /// RGBA, 4 bytes a pixel, row by row; shared with the shell that
+    /// uploads it as a GPU texture.
+    pub rgba: std::sync::Arc<Vec<u8>>,
 }
 
 impl Picture {
+    /// A picture from RGB pixels (3 bytes each).
+    pub fn from_rgb(width: u32, height: u32, rgb: &[u8]) -> Picture {
+        let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
+        for p in rgb.chunks_exact(3) {
+            rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+        Picture {
+            width,
+            height,
+            rgba: std::sync::Arc::new(rgba),
+        }
+    }
+
     fn px(&self, x: u32, y: u32) -> [u8; 3] {
         if x >= self.width || y >= self.height {
             return [0, 0, 0];
         }
-        let i = ((y * self.width + x) * 3) as usize;
-        match self.rgb.get(i..i + 3) {
+        let i = (y as usize * self.width as usize + x as usize) * 4;
+        match self.rgba.get(i..i + 3) {
             Some(p) => [p[0], p[1], p[2]],
             None => [0, 0, 0],
         }
@@ -296,6 +311,8 @@ pub struct Viewer {
     /// The editor's live preview is shown.
     pub preview: bool,
     screen: (u16, u16),
+    /// The shell's cell size in device pixels, when it draws real images.
+    cell_px: Option<(u16, u16)>,
     status: Option<(String, Role)>,
     /// This window's own number, in its saves' idempotency keys (a save in
     /// another window, or after reopening, is a new request).
@@ -315,7 +332,7 @@ pub struct Viewer {
 type Laid = (usize, String, u64, std::rc::Rc<Vec<Line>>);
 
 /// The pictures a window keeps.
-const PICS_KEPT: usize = 4;
+const PICS_KEPT: usize = 3;
 
 static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -345,6 +362,7 @@ impl Viewer {
             edit: None,
             preview: true,
             screen: (0, 0),
+            cell_px: None,
             status: None,
             nonce: NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             version: 0,
@@ -379,9 +397,15 @@ impl Viewer {
         };
         match src.view_open(&it.blob) {
             Ok(d) => {
-                // nothing to draw as a picture here: show the text
-                self.text_mode = d.format == ViewFormat::Pdf && d.note.is_some();
+                // A PDF opens as its text (Flynn, 2026-12-07): the half-block
+                // picture is too coarse to read until PORTAL draws real
+                // images (FT-79). `t` shows the picture.
+                let pdf = d.format == ViewFormat::Pdf;
+                self.text_mode = pdf;
                 self.doc = Some(d);
+                // the other pages' text is fetched when it is first needed
+                // (J/K, search), not here: opening a big PDF stays quick
+                let _ = pdf;
             }
             Err(e) => self.err = Some(e),
         }
@@ -393,10 +417,37 @@ impl Viewer {
         (c.max(8), r.saturating_sub(2).max(1))
     }
 
-    /// The picture width (pixels = cells) the window wants now.
-    fn want_width(&self) -> u32 {
+    /// The picture's width on screen, in cells, at this zoom.
+    fn target_cols(&self) -> u32 {
         let (c, _) = self.area();
         (u32::from(c) * self.zoom / 100).max(8)
+    }
+
+    /// The width, in pixels, a page is asked for: the window's real pixel
+    /// width at this zoom when the shell draws images (Retina included),
+    /// one pixel per cell otherwise (the half-block fallback), at most
+    /// [`MAX_PAGE_WIDTH`].
+    fn want_width(&self) -> u32 {
+        let t = self.target_cols();
+        match self.cell_px {
+            Some((w, _)) => (t * u32::from(w)).min(MAX_PAGE_WIDTH),
+            None => t,
+        }
+    }
+
+    /// Cell height over width: how many image pixels (per pixel of width)
+    /// one text row covers. 2 for the half-block fallback (a cell is two
+    /// square pixels), the font's own ratio when the shell draws images.
+    fn aspect(&self) -> f32 {
+        match self.cell_px {
+            Some((w, h)) if w > 0 => f32::from(h) / f32::from(w),
+            _ => 2.0,
+        }
+    }
+
+    /// The shell draws real images: its cell size in device pixels.
+    pub fn set_cell_px(&mut self, w: u16, h: u16) {
+        self.cell_px = (w > 0 && h > 0).then_some((w, h));
     }
 
     fn shows_picture(&self) -> bool {
@@ -525,8 +576,8 @@ impl Viewer {
         }
         if self.shows_picture() {
             return self.cur_pic().map_or(0, |p| {
-                let scale = p.width as f32 / self.want_width() as f32;
-                ((p.height as f32 / scale.max(0.01)) / 2.0).ceil() as usize
+                let scale = p.width as f32 / self.target_cols() as f32;
+                ((p.height as f32 / scale.max(0.01)) / self.aspect()).ceil() as usize
             });
         }
         self.text_rows(usize::from(c)).len()
@@ -556,7 +607,7 @@ impl Viewer {
             return self.run_edit(name, src);
         }
         let out = self.run_view(name, src);
-        let max_pan = (self.want_width() as usize).saturating_sub(usize::from(self.area().0));
+        let max_pan = (self.target_cols() as usize).saturating_sub(usize::from(self.area().0));
         self.pan = self.pan.min(max_pan);
         out
     }
@@ -584,8 +635,8 @@ impl Viewer {
             }
             "left" => self.pan = self.pan.saturating_sub(8),
             "right" => self.pan += 8,
-            "page.next" => return self.go_page(self.page + 1),
-            "page.prev" => return self.go_page(self.page.saturating_sub(1)),
+            "page.next" => return self.go_page(self.page + 1, src),
+            "page.prev" => return self.go_page(self.page.saturating_sub(1), src),
             "zoom.in" => return self.zoom_step(1),
             "zoom.out" => return self.zoom_step(-1),
             "zoom.fit" if self.zoom == 100 => {
@@ -617,7 +668,7 @@ impl Viewer {
         LensOutcome::None
     }
 
-    fn go_page(&mut self, p: u32) -> LensOutcome {
+    fn go_page(&mut self, p: u32, src: &mut dyn ViewSource) -> LensOutcome {
         let pages = self.pages();
         if p == 0 || p > pages {
             return self.say(
@@ -627,6 +678,10 @@ impl Viewer {
         }
         self.page = p;
         self.scroll = 0;
+        // a PDF's other pages in its text view: their text, once
+        if self.text_mode && p > 1 {
+            let _ = self.ensure_texts(src);
+        }
         LensOutcome::None
     }
 
@@ -1122,14 +1177,40 @@ impl Viewer {
         if self.shows_picture() {
             match (self.cur_pic(), &self.pic_err) {
                 (Some(pic), _) => {
-                    vm.picture = Some(cells(
+                    let mut c = cells(
                         pic,
-                        self.want_width(),
+                        self.target_cols(),
                         self.scroll,
                         self.pan,
                         cols,
                         rows,
-                    ));
+                        self.aspect(),
+                        self.cell_px.is_some(),
+                    );
+                    if self.cell_px.is_some() {
+                        // the shell draws the page itself, sharp, over the cells
+                        let s = pic.width as f32 / self.target_cols() as f32;
+                        let a = self.aspect();
+                        c.image = Some(crate::view::ImageRef {
+                            key: fnv(format!(
+                                "{}:{}:{}",
+                                self.blob().unwrap_or(""),
+                                self.page,
+                                pic.width
+                            )
+                            .as_bytes()),
+                            width: pic.width,
+                            height: pic.height,
+                            rgba: std::sync::Arc::clone(&pic.rgba),
+                            src: [
+                                self.pan as f32 * s,
+                                self.scroll as f32 * a * s,
+                                f32::from(c.cols) * s,
+                                f32::from(c.rows) * a * s,
+                            ],
+                        });
+                    }
+                    vm.picture = Some(c);
                 }
                 (_, Some((_, _, m))) => {
                     vm.lines = vec![
@@ -1174,6 +1255,7 @@ impl Viewer {
             vm.lines = vec![vec![Span::new(
                 match d.format {
                     ViewFormat::Other => "nothing to show for this kind of file (yet)",
+                    ViewFormat::Pdf => "this page has no text (a scan?) · t shows the picture",
                     _ => "(empty)",
                 },
                 Role::TextDim,
@@ -1261,22 +1343,39 @@ fn cut_cells(s: &str, left: usize, w: usize) -> String {
     out
 }
 
+/// The widest page asked for (the preview service's own cap).
+pub const MAX_PAGE_WIDTH: u32 = 2048;
+
 /// A picture sampled to `target` cells wide, then cut to the window: rows
-/// from `scroll`, columns from `pan`.
-fn cells(p: &Picture, target: u32, scroll: usize, pan: usize, cols: u16, rows: u16) -> CellPicture {
+/// from `scroll`, columns from `pan`. A row covers `aspect` times a cell's
+/// width of the picture. `fast`: the shell draws the real image over these
+/// cells, so one sample per half cell is enough.
+#[allow(clippy::too_many_arguments)]
+fn cells(
+    p: &Picture,
+    target: u32,
+    scroll: usize,
+    pan: usize,
+    cols: u16,
+    rows: u16,
+    aspect: f32,
+    fast: bool,
+) -> CellPicture {
     let scale = p.width as f32 / target.max(1) as f32;
-    let full_rows = ((p.height as f32 / scale.max(0.01)) / 2.0).ceil() as usize;
+    let full_rows = ((p.height as f32 / scale.max(0.01)) / aspect).ceil() as usize;
     let w = (target as usize).saturating_sub(pan).min(usize::from(cols));
     let h = full_rows.saturating_sub(scroll).min(usize::from(rows));
     let mut out = Vec::with_capacity(w * h);
     // each output pixel is the average of the source pixels it covers
     // (a box filter), so thin lines and small text stay visible
+    let half = aspect / 2.0 * scale;
     let avg = |x0: f32, y0: f32| -> [u8; 3] {
         let (xa, ya) = (x0 as u32, y0 as u32);
+        if fast {
+            return p.px(xa, ya);
+        }
         let xb = ((x0 + scale).ceil() as u32).max(xa + 1).min(p.width.max(1));
-        let yb = ((y0 + scale).ceil() as u32)
-            .max(ya + 1)
-            .min(p.height.max(1));
+        let yb = ((y0 + half).ceil() as u32).max(ya + 1).min(p.height.max(1));
         let (mut sum, mut n) = ([0u32; 3], 0u32);
         for y in ya..yb.max(ya + 1) {
             for x in xa..xb.max(xa + 1) {
@@ -1293,8 +1392,8 @@ fn cells(p: &Picture, target: u32, scroll: usize, pan: usize, cols: u16, rows: u
     for r in 0..h {
         for c in 0..w {
             let x = (c + pan) as f32 * scale;
-            let y0 = ((r + scroll) * 2) as f32 * scale;
-            let y1 = ((r + scroll) * 2 + 1) as f32 * scale;
+            let y0 = (r + scroll) as f32 * aspect * scale;
+            let y1 = y0 + half;
             out.push((avg(x, y0), avg(x, y1)));
         }
     }
@@ -1302,6 +1401,7 @@ fn cells(p: &Picture, target: u32, scroll: usize, pan: usize, cols: u16, rows: u
         cols: w as u16,
         rows: h as u16,
         cells: out,
+        image: None,
     }
 }
 
@@ -1495,17 +1595,80 @@ mod tests {
                 rgb.extend_from_slice(if y < 2 { &[255, 0, 0] } else { &[0, 0, 255] });
             }
         }
-        let p = Picture {
-            width: 4,
-            height: 4,
-            rgb,
-        };
-        let c = cells(&p, 4, 0, 0, 10, 10);
+        let p = Picture::from_rgb(4, 4, &rgb);
+        let c = cells(&p, 4, 0, 0, 10, 10, 2.0, false);
         assert_eq!((c.cols, c.rows), (4, 2));
         assert_eq!(c.cells[0], ([255, 0, 0], [255, 0, 0]));
         assert_eq!(c.cells[4], ([0, 0, 255], [0, 0, 255]));
         // cut to the window
-        let c = cells(&p, 4, 1, 2, 10, 10);
+        let c = cells(&p, 4, 1, 2, 10, 10, 2.0, false);
         assert_eq!((c.cols, c.rows), (2, 1));
+    }
+
+    /// A shell that draws images gets the page at its real pixel width (at
+    /// most MAX_PAGE_WIDTH) and an image reference over the cells; rows
+    /// follow the font's cell ratio.
+    #[test]
+    fn a_gpu_shell_gets_the_page_at_its_pixel_width_as_an_image() {
+        struct Src(std::cell::Cell<u32>);
+        impl ViewSource for Src {
+            fn view_open(&mut self, _b: &str) -> Result<ViewDoc, String> {
+                Ok(ViewDoc {
+                    format: ViewFormat::Pdf,
+                    media: "application/pdf".into(),
+                    size: 1,
+                    pages: 1,
+                    text: Some("page text".into()),
+                    editable: false,
+                    note: None,
+                })
+            }
+            fn view_page(&mut self, _b: &str, _p: u32, width: u32) -> Result<Picture, String> {
+                self.0.set(width);
+                let h = width * 22 / 17;
+                Ok(Picture::from_rgb(
+                    width,
+                    h,
+                    &vec![255; (width * h * 3) as usize],
+                ))
+            }
+        }
+        let mut src = Src(std::cell::Cell::new(0));
+        let item = Item {
+            blob: "blob:sha256:aa".into(),
+            filename: "m.pdf".into(),
+            lk: "LK-1".into(),
+            owner: "FT-1".into(),
+        };
+        let mut v = Viewer::new(vec![item], 0);
+        v.load(&mut src);
+        assert!(v.text_mode, "a PDF opens as its text");
+        v.set_cell_px(8, 17);
+        v.run("text", &mut src);
+        v.sync(&mut src, 120, 40);
+        let (cols, _) = v.area();
+        assert_eq!(src.0.get(), u32::from(cols) * 8, "the window's pixel width");
+        let vm = v.vm();
+        let p = vm.picture.expect("a picture");
+        let im = p.image.expect("an image for the GPU");
+        assert_eq!(im.width, src.0.get());
+        assert_eq!(im.src[0], 0.0);
+        assert!((im.src[2] - im.width as f32).abs() < 1.0, "{:?}", im.src);
+        // one row covers 17/8 of a cell's width of the picture
+        assert!(
+            (im.src[3] / f32::from(p.rows) - 17.0).abs() < 0.5,
+            "{:?}",
+            im.src
+        );
+        // a cell-only shell (no pixel size): one pixel per cell, no image
+        v.set_cell_px(0, 0);
+        v.sync(&mut src, 120, 40);
+        assert_eq!(src.0.get(), u32::from(cols));
+        assert!(v.vm().picture.unwrap().image.is_none());
+        // wide windows are capped
+        v.set_cell_px(40, 80);
+        v.run("zoom.in", &mut src);
+        v.sync(&mut src, 120, 40);
+        assert_eq!(src.0.get(), MAX_PAGE_WIDTH);
     }
 }

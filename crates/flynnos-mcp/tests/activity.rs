@@ -71,6 +71,7 @@ fn who(agent: &str) -> Ident {
             agent: agent.into(),
             session: "s".into(),
         }),
+        door: flynnos_sextant::Door::Local,
         scopes: None,
     }
 }
@@ -95,6 +96,7 @@ fn call_as(c: &Core<MemStore>, w: &Ident, name: &str, args: Value) -> (Value, bo
 /// call), so `get @activity` shows it only its own agent's events.
 fn remote(agent: &str) -> Ident {
     Ident {
+        door: flynnos_sextant::Door::Local,
         scopes: Some(flynnos_auth::ScopeSet::full_agent()),
         ..who(agent)
     }
@@ -574,6 +576,7 @@ fn a_remote_caller_sees_only_its_own_agents_events() {
     // a remote caller with no name sees nothing
     let anon = Ident {
         actor: None,
+        door: flynnos_sextant::Door::Local,
         scopes: Some(flynnos_auth::ScopeSet::full_agent()),
     };
     let f = read_feed(&c, &anon, json!({}));

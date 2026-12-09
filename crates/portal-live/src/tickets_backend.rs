@@ -288,13 +288,39 @@ fn link_err(e: LinkError) -> BackendError {
 fn refusal(body: &Value) -> BackendError {
     let e = &body["error"];
     let code = e["code"].as_str().unwrap_or("error");
-    let msg = e["message"]
-        .as_str()
-        .or_else(|| e["argument_errors"][0]["message"].as_str())
-        .unwrap_or("refused");
+    // a refused plan's own words: each problem's message (the summary line,
+    // "1 problem(s); no plan was made", says nothing about what is wrong)
+    let problems: Vec<&Value> = e["problems"]
+        .as_array()
+        .map(|a| a.iter().filter(|p| p["message"].is_string()).collect())
+        .unwrap_or_default();
+    let said: Vec<&str> = problems
+        .iter()
+        .take(3)
+        .filter_map(|p| p["message"].as_str())
+        .collect();
+    let joined;
+    let msg = if said.is_empty() {
+        e["message"]
+            .as_str()
+            .or_else(|| e["argument_errors"][0]["message"].as_str())
+            .unwrap_or("refused")
+    } else {
+        joined = if problems.len() > said.len() {
+            format!(
+                "{} (and {} more)",
+                said.join("; "),
+                problems.len() - said.len()
+            )
+        } else {
+            said.join("; ")
+        };
+        &joined
+    };
     let mut be = BackendError::new(code, msg);
     if let Some(f) = e["fix"]
         .as_str()
+        .or_else(|| problems.first().and_then(|p| p["fix"].as_str()))
         .or_else(|| e["legal_next"][0]["why"].as_str())
     {
         be = be.fix(f);
@@ -861,20 +887,19 @@ fn ticket_of(item: &Value, hist: &Value) -> Ticket {
             }
         }
     }
+    // the view names the link type and the other end itself; the label is
+    // the link's own note. Attachments are listed in their own section.
     let mut links: Vec<LinkVm> = item["links"]
         .as_array()
         .map(|a| {
             a.iter()
+                .filter(|l| l["type"] != "attachment")
                 .map(|l| LinkVm {
                     id: l["lk"].as_str().unwrap_or("").to_string(),
                     ty: l["type"].as_str().unwrap_or("link").to_string(),
                     inward: false,
                     other: l["to"].as_str().unwrap_or("").to_string(),
-                    label: format!(
-                        "{} {}",
-                        l["says"].as_str().unwrap_or(""),
-                        l["to"].as_str().unwrap_or("")
-                    ),
+                    label: l["note"].as_str().unwrap_or("").to_string(),
                 })
                 .collect()
         })
@@ -884,16 +909,13 @@ fn ticket_of(item: &Value, hist: &Value) -> Ticket {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|l| l["type"] != "attachment")
             .map(|l| LinkVm {
                 id: l["lk"].as_str().unwrap_or("").to_string(),
                 ty: l["type"].as_str().unwrap_or("link").to_string(),
                 inward: true,
                 other: l["from"].as_str().unwrap_or("").to_string(),
-                label: format!(
-                    "{} {}",
-                    l["says"].as_str().unwrap_or(""),
-                    l["from"].as_str().unwrap_or("")
-                ),
+                label: l["note"].as_str().unwrap_or("").to_string(),
             }),
     );
     // the server's full get carries the count and the last comment
@@ -1013,6 +1035,15 @@ const MAX_PICTURE_PX: u64 = 2048 * 4096;
 
 /// A PNG from GRID as RGB, under size caps.
 fn decode_png(png: &[u8]) -> Result<Picture, String> {
+    // the size from the header first: nothing is allocated for a picture
+    // over the caps (a decompression bomb)
+    let (w, h) =
+        image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png)
+            .into_dimensions()
+            .map_err(|e| format!("the page picture has no readable size: {e}"))?;
+    if w > 2048 || h > 4096 || u64::from(w) * u64::from(h) > MAX_PICTURE_PX {
+        return Err(format!("the page picture is {w}x{h}, over the cap"));
+    }
     let mut r = image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
     let mut lim = image::Limits::default();
     lim.max_image_width = Some(2048);
@@ -1022,11 +1053,11 @@ fn decode_png(png: &[u8]) -> Result<Picture, String> {
     let img = r
         .decode()
         .map_err(|e| format!("the page picture does not decode: {e}"))?
-        .to_rgb8();
+        .to_rgba8();
     Ok(Picture {
         width: img.width(),
         height: img.height(),
-        rgb: img.into_raw(),
+        rgba: std::sync::Arc::new(img.into_raw()),
     })
 }
 
@@ -1333,19 +1364,50 @@ impl TicketsBackend for McpTickets {
         if let Some(c) = &query.cursor {
             q["cursor"] = json!(c);
         }
-        let r = self.find_one(q)?;
-        let rows: Vec<Row> = r["rows"]
-            .as_array()
-            .map(|a| a.iter().map(row_of).collect())
-            .unwrap_or_default();
-        Ok(Page {
-            count: r["counts"]["total"]
-                .as_u64()
-                .map_or(rows.len(), |n| n as usize),
-            next_cursor: if windowed { None } else { s(&r["next_cursor"]) },
-            truncated: r["truncated"].as_bool().unwrap_or(false),
-            rows,
-        })
+        // only tickets: the ledger also holds Codex articles, projects and
+        // steps (their own views; no lanes, no ticket links). `find` takes
+        // at most 10 kinds, fewer than the tickets plugin has, so the rest
+        // are dropped here. A page left empty by that, with more to come,
+        // reads the next one (a few at most).
+        let mut dropped_any = false;
+        let mut pages_read = 0;
+        loop {
+            let r = self.find_one(q.clone())?;
+            pages_read += 1;
+            let all = r["rows"].as_array().map_or(0, Vec::len);
+            let rows: Vec<Row> = r["rows"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(row_of)
+                        .filter(|row| data::kind_info(&row.kind).is_some())
+                        .collect()
+                })
+                .unwrap_or_default();
+            dropped_any |= rows.len() < all;
+            let next = if windowed { None } else { s(&r["next_cursor"]) };
+            if rows.is_empty()
+                && pages_read < 5
+                && let Some(c) = &next
+            {
+                q["cursor"] = json!(c);
+                continue;
+            }
+            return Ok(Page {
+                // the server's total counts other kinds too: when some were
+                // dropped, claim only what is listed (more come by cursor)
+                count: if dropped_any {
+                    rows.len()
+                } else {
+                    r["counts"]["total"]
+                        .as_u64()
+                        .map_or(rows.len(), |n| n as usize)
+                },
+                next_cursor: next,
+                truncated: r["truncated"].as_bool().unwrap_or(false),
+                rows,
+            });
+        }
     }
 
     fn get(&mut self, id: &str) -> Res<Ticket> {
@@ -1440,6 +1502,49 @@ impl TicketsBackend for McpTickets {
         }
         let b = self.call("release", args)?;
         Ok(receipt_of(&b, "released", false))
+    }
+
+    fn complete_path(&mut self, partial: &str) -> Vec<String> {
+        crate::local_files::complete(partial)
+    }
+
+    fn attach_file(&mut self, id: &str, path: &str, key: &str, confirmed: bool) -> Res<String> {
+        let (name, bytes) = crate::local_files::read_for_upload(path)
+            .map_err(|m| BackendError::new("invalid_argument", m))?;
+        let up = self.call(
+            "upload",
+            json!({"files": [{"base64": b64_encode(&bytes), "filename": name}],
+                "idempotency_key": format!("{key}-up")}),
+        )?;
+        let blob = up["data"]["blobs"][0]["blob"]
+            .as_str()
+            .ok_or_else(|| BackendError::new("unavailable", "the upload returned no blob"))?
+            .to_owned();
+        let plan = self.call(
+            "plan",
+            json!({"ops": [{"op": "attach", "id": id, "blob": blob, "filename": name}]}),
+        )?;
+        let Some(plan_id) = plan["plan_id"].as_str().map(str::to_owned) else {
+            return Err(BackendError::new("unexpected", "the server made no plan"));
+        };
+        // warnings are shown, and applied only once Flynn confirms
+        let warnings: Vec<String> = plan["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w["message"].as_str().map(str::to_owned))
+            .collect();
+        if !warnings.is_empty() && !confirmed {
+            return Err(BackendError::new("confirm", warnings.join("; ")));
+        }
+        let r = self.call("apply", json!({"plan_id": plan_id, "idempotency_key": key}))?;
+        if r["mws"]["replayed"] != true && r["mws"]["applied_count"].as_u64().unwrap_or(0) == 0 {
+            return Err(BackendError::new(
+                "unavailable",
+                "the server attached nothing",
+            ));
+        }
+        Ok(name)
     }
 
     fn mark_seen(&mut self, items: Option<&[(String, u32)]>, key: &str) -> Res<usize> {
@@ -1566,7 +1671,37 @@ impl flynnos_ui_core::Lens for LiveTicketsLens {
     fn tick(&mut self, ms: u64) {
         self.inner.tick(ms);
     }
+    fn cell_px(&mut self, w: u16, h: u16) {
+        self.inner.cell_px(w, h);
+    }
     fn screen_size(&mut self, cols: u16, rows: u16) {
         self.inner.screen_size(cols, rows);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #255: a refused plan shows what is wrong (each problem's message and
+    /// its fix), not "1 problem(s); no plan was made".
+    #[test]
+    fn a_refused_plan_shows_its_problems() {
+        let body = json!({"error": {"code": "illegal_state",
+            "message": "1 problem(s); no plan was made, nothing was written",
+            "problems": [{"path": "/ops/0/id", "code": "illegal_state",
+                "message": "FT-7 is closed", "fix": "reopen it first"}]}});
+        let e = refusal(&body);
+        assert_eq!(e.message, "FT-7 is closed");
+        assert_eq!(e.fix.as_deref(), Some("reopen it first"));
+        let many: Vec<Value> = (1..=5)
+            .map(|i| json!({"message": format!("p{i}")}))
+            .collect();
+        let e =
+            refusal(&json!({"error": {"code": "x", "message": "5 problem(s)", "problems": many}}));
+        assert_eq!(e.message, "p1; p2; p3 (and 2 more)");
+        // no problems: the message as before
+        let e = refusal(&json!({"error": {"code": "x", "message": "plain"}}));
+        assert_eq!(e.message, "plain");
     }
 }

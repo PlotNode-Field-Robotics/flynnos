@@ -439,6 +439,29 @@ pub trait TicketsBackend: crate::viewer::ViewSource {
         reason: &str,
         idempotency_key: &str,
     ) -> Result<Receipt>;
+    /// Completions of a file path typed on this machine (`~` allowed): the
+    /// candidates in the same form, directories ending in `/`. PORTAL reads
+    /// its own disk; a service without one offers none.
+    fn complete_path(&mut self, _partial: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// Reads the file at `path` on this machine, uploads it and attaches it
+    /// to `id` in one go (`upload`, then plan/apply `attach`). Returns the
+    /// file name attached. Unless `confirmed`, a plan with warnings is not
+    /// applied: the error (code `confirm`) carries them, to be shown and
+    /// confirmed first.
+    fn attach_file(
+        &mut self,
+        _id: &str,
+        _path: &str,
+        _idempotency_key: &str,
+        _confirmed: bool,
+    ) -> Result<String> {
+        Err(BackendError::new(
+            "not_supported",
+            "attaching files is not available on this connection",
+        ))
+    }
     /// Moves Flynn's seen markers forward (`apply mark_seen`, inline, no
     /// plan, never conflicts, not undoable; spec 11.4). Each item is
     /// `(id, version)`: the version Flynn actually looked at, so a change

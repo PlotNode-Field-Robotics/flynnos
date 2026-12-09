@@ -2,7 +2,7 @@
 //! registry) and routes them to the state.
 
 use super::backend::TicketsBackend;
-use super::bulk::{OV_JUMP, OV_SAVEVIEW, OV_VIEWS};
+use super::bulk::{OV_ATTACH, OV_JUMP, OV_SAVEVIEW, OV_VIEWS};
 use super::capture::{OV_CAPTURE, OV_QUESTION};
 use super::seen::OV_CLASH;
 use super::state::{
@@ -247,7 +247,7 @@ impl Lens for TicketsLens {
                 .footer("edit"),
             panel("tickets.comment", "Comment on the ticket").key("c"),
             panel("tickets.link", "Link the ticket to another").key("L"),
-            panel("tickets.attach", "Attach a file (needs the viewer)").key("a"),
+            panel("tickets.attach", "Attach a file from this Mac").key("a"),
             panel(
                 "tickets.attachment.open",
                 "Open an attachment in the viewer",
@@ -343,6 +343,7 @@ impl Lens for TicketsLens {
             )
             .key("e"),
             overlay("tickets.jump.go", "Jump to the ticket", OV_JUMP).key("enter"),
+            overlay("tickets.attach.go", "Upload and attach the file", OV_ATTACH).key("enter"),
             overlay("tickets.saveview.go", "Save the view", OV_SAVEVIEW).key("enter"),
             overlay("tickets.views.next", "Next view", OV_VIEWS)
                 .key("j")
@@ -440,6 +441,12 @@ impl Lens for TicketsLens {
         self.s.modal = Modal::None;
     }
 
+    fn cell_px(&mut self, w: u16, h: u16) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.set_cell_px(w, h);
+        }
+    }
+
     fn screen_size(&mut self, cols: u16, rows: u16) {
         if let Some(v) = self.viewer.as_mut() {
             v.sync(&mut *self.s.backend, cols, rows);
@@ -467,6 +474,7 @@ impl Lens for TicketsLens {
         match overlay {
             OV_VIEWER => self.viewer.as_ref().is_some_and(|v| v.wants_text()),
             OV_JUMP => matches!(self.s.modal, Modal::Jump { .. }),
+            OV_ATTACH => matches!(self.s.modal, Modal::Attach { .. }),
             OV_SAVEVIEW => matches!(self.s.modal, Modal::SaveView { .. }),
             OV_FILTER | OV_COMMENT | OV_PICK => matches!(
                 (&self.s.modal, overlay),
@@ -503,6 +511,7 @@ impl Lens for TicketsLens {
                 })
             }
             (Modal::Jump { .. }, OV_JUMP) => self.s.jump_text_key(key),
+            (Modal::Attach { .. }, OV_ATTACH) => self.s.attach_text_key(key),
             (Modal::SaveView { .. }, OV_SAVEVIEW) => self.s.save_view_text_key(key),
             (Modal::Edit(_), OV_EDIT) => self.s.edit_text_key(key),
             (Modal::New(_), OV_NEW) => self.s.new_text_key(key),
@@ -591,12 +600,8 @@ impl Lens for TicketsLens {
             "tickets.edit" => return s.open_fields(),
             "tickets.comment" => return s.open_comment(),
             "tickets.link" => return s.open_link_picker(),
-            "tickets.attach" => {
-                return LensOutcome::Message(
-                    "attaching from PORTAL comes later; Claude attaches with upload + attach"
-                        .into(),
-                );
-            }
+            "tickets.attach" => return s.open_attach(),
+            "tickets.attach.go" => return s.attach_go(),
             "tickets.close" => return s.open_close(),
             "tickets.reopen" => return s.reopen(),
             "tickets.release" => return s.release(),
