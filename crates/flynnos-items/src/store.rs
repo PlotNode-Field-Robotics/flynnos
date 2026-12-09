@@ -157,10 +157,6 @@ pub struct ReleaseAs {
     /// The caller is the owner (a verified owner principal; never from the
     /// request): may release any claim without its token.
     pub owner: bool,
-    /// The caller's agent and session when the caller proved it holds that
-    /// session (FT-440). A claim made by exactly this actor may then be
-    /// released without its token. Never taken from the request.
-    pub holder: Option<Actor>,
     /// Why, recorded with the release and shown in history.
     pub reason: Option<String>,
 }
@@ -1321,14 +1317,6 @@ where
                     format!("claim cl-{claim} does not exist"),
                 )
             })?,
-            None if how
-                .holder
-                .as_ref()
-                .zip(g.view.claims.get(&claim))
-                .is_some_and(|(h, c)| c.holder == *h) =>
-            {
-                &g.view.claims[&claim]
-            }
             _ => {
                 if !g.view.claims.contains_key(&claim) {
                     return Err(Failure::new(
@@ -1338,7 +1326,7 @@ where
                 }
                 return Err(Failure::new(
                     "not_permitted",
-                    "a claim is released with its token; only the owner, or the session that holds it, may release one without it",
+                    "a claim is released with its token; only the owner may release one without it",
                 ));
             }
         };

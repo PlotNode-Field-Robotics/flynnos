@@ -520,7 +520,7 @@ where
 
         // ---- everything the read model gives, under one read
         let limit = req.limit;
-        let g = self.store.read(|v, now| {
+        let mut g = self.store.read(|v, now| {
             self.gather(
                 v,
                 now,
@@ -533,6 +533,14 @@ where
                 &shown,
             )
         });
+        // a session whose last brief was on an empty ledger reads "from the
+        // start", shown as before: m:0 (the count still includes seq 0)
+        if basis_name == "session" && basis == Some(BEFORE_FIRST) {
+            g.changes["since"] = json!("m:0");
+            if let Some(d) = g.drift.as_mut() {
+                d["since"] = json!("m:0");
+            }
+        }
 
         // ---- deliver: retractions, then list what is open
         let mut open: Vec<Retraction> = Vec::new();

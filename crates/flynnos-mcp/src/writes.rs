@@ -71,18 +71,6 @@ where
         }
     }
 
-    /// The caller for a release: when its session is a live session of this
-    /// agent (a handle the sextant minted for it, so a bare connection id or
-    /// another agent's handle never qualifies), the session holding a claim
-    /// may release it without the token (FT-440).
-    fn releaser(&self, a: &Actor) -> Principal {
-        let p = self.principal(a);
-        match self.sextant.as_ref().and_then(|sx| sx.session(&a.session)) {
-            Some(s) if s.agent == a.agent => p.with_verified_session(),
-            _ => p,
-        }
-    }
-
     fn ledger(c: &Committed) -> Value {
         json!({"receipt": format!("rc-{}", c.no), "first_seq": c.first_seq, "records": c.count, "head": crate::result::short_head(&c.head)})
     }
@@ -588,7 +576,7 @@ where
                     "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}});
                 write_done(
                     mws,
-                    json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; if you lose it, release (without token) from the same session.", "generations": gens,
+                    json!({"claim": format!("cl-{}", g.claim), "token": g.token, "token_note": "keep it: it is needed to write and renew. The same call with the same idempotency_key returns it again while the lease is live and the server has not restarted; a lost token cannot release: let the lease run out, or ask the owner to release it.", "generations": gens,
                         "ttl_s": ttl_ms / 1000, "expires_in_s": (g.expires_ms - g.committed.t) / 1000, "ledger": Self::ledger(&g.committed)}),
                     &format!(
                         "Applied: claimed {} as cl-{} for {} s.\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
@@ -636,7 +624,7 @@ where
         };
         let key = Self::key_of(args);
         match self.tron.release(
-            &self.releaser(&actor),
+            &self.principal(&actor),
             n,
             args["token"].as_str(),
             args["reason"].as_str(),
@@ -697,7 +685,7 @@ where
         let ids: Vec<u64> = list.iter().map(|(c, _)| *c).collect();
         match self
             .tron
-            .release_many(&self.releaser(actor), &list, args["reason"].as_str(), &key)
+            .release_many(&self.principal(actor), &list, args["reason"].as_str(), &key)
         {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),

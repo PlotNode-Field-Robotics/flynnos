@@ -74,9 +74,6 @@ pub struct Principal {
     session: String,
     role: Role,
     channel: Channel,
-    /// The caller's session was checked by the transport (FT-440): it is a
-    /// live session of this agent, not just a name the caller sent.
-    session_verified: bool,
 }
 
 impl Principal {
@@ -132,19 +129,7 @@ impl Principal {
             session: session.into(),
             role,
             channel: ch,
-            session_verified: false,
         }
-    }
-
-    /// The same caller, with its session vouched for by the transport (the
-    /// MCP server resolved the handle to one of this agent's sessions).
-    pub fn with_verified_session(mut self) -> Self {
-        self.session_verified = true;
-        self
-    }
-
-    pub fn session_verified(&self) -> bool {
-        self.session_verified
     }
 
     pub fn agent(&self) -> &str {

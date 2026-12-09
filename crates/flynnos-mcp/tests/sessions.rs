@@ -301,11 +301,11 @@ fn get_sessions_lists_live_and_idle_sessions() {
     assert_eq!(sc["items"][0]["fields"]["enabled"], false);
 }
 
-// FT-440: the session that holds a claim can release it without the token
-// (it may have lost it); no other session or agent can, and the token is
-// never shown.
+// FT-440 (owner decision FT-458): a release always needs its token. No
+// session, not even the holder's own handle, releases without it, and the
+// token is never shown.
 #[test]
-fn holding_session_releases_without_token_and_nobody_else_can() {
+fn release_without_the_token_is_refused_even_for_the_holding_session() {
     let t = t(true);
     let a = who("desk-a");
     let b = who("desk-b");
@@ -353,9 +353,11 @@ fn holding_session_releases_without_token_and_nobody_else_can() {
     );
     assert!(got["items"][0]["claim"].is_object(), "{got}");
     assert!(!got.to_string().contains(&token));
-    // the holding session releases without it
-    let done = try_release(&a, Some(&s1.id), "key-ft440-0007");
-    assert_eq!(done["mws"]["outcome"], "applied", "{done}");
+    // the holding session's own handle is refused too: handles are visible
+    assert_eq!(
+        code(&try_release(&a, Some(&s1.id), "key-ft440-0007")),
+        "not_permitted"
+    );
     let got = t.ok("get", json!({"ids":["FT-1"],"view":"work"}), &a);
-    assert_eq!(got["items"][0]["claim"], Value::Null);
+    assert!(got["items"][0]["claim"].is_object(), "{got}");
 }

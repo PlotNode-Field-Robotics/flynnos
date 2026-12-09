@@ -445,7 +445,7 @@ fn session_cursor_on_empty_ledger_does_not_skip_seq_zero() {
     t.create("first ever", "key-ft393-0001", &b);
 
     let next = t.ok("brief", json!({"session": s}), &a);
-    assert_eq!(next["changes"]["since"], "m:none", "{next}");
+    assert_eq!(next["changes"]["since"], "m:0", "{next}");
     let seqs: Vec<u64> = next["changes"]["recent"]
         .as_array()
         .unwrap()
