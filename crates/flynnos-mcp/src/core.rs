@@ -539,6 +539,12 @@ where
                         .is_some_and(|l| l.iter().any(|f| f == "history"));
                 let mut snap = self.system.json(history);
                 snap["collector"] = json!(if self.system_shared { "gridd" } else { "own" });
+                // the ledger's chain head in full: write results show its
+                // first 12 characters (write-result/0.2)
+                snap["ledger"] = self
+                    .store
+                    .head()
+                    .map_or(Value::Null, |(seq, head)| json!({"seq": seq, "head": head}));
                 // the device hub's head count (configured devices only: the
                 // hub reads configuration and never contacts a device); null
                 // when this connection may not read devices

@@ -592,10 +592,14 @@ fn apply_without_a_plan_takes_only_merge_safe_ops() {
         Err(ApplyErr::Refused(r)) => r,
         other => panic!("{ops}: {other:?}"),
     };
-    // an update, a non-idea create, a create with more than the subject, a
+    // an update that is not one guarded field set (an unset, no version, a
+    // second op), a non-idea create, a create with more than the subject, a
     // versioned tag: all need plan then apply
     for ops in [
-        json!([{"op":"update","id":task,"expected_version":t.v(&task),"set":{"priority":"high"}}]),
+        json!([{"op":"update","id":task,"expected_version":t.v(&task),"unset":["priority"]}]),
+        json!([{"op":"update","id":task,"set":{"priority":"high"}}]),
+        json!([{"op":"update","id":task,"expected_version":t.v(&task),"set":{"priority":"high"}},{"op":"capture","subject":"x"}]),
+        json!([{"op":"update","targets":{(task.clone()):t.v(&task)},"set":{"priority":"high"}}]),
         json!([{"op":"create","kind":"task","fields":{"subject":"x"}}]),
         json!([{"op":"create","kind":"idea","fields":{"subject":"x","body":"more"}}]),
         json!([{"op":"create","kind":"idea","as":"$i","fields":{"subject":"x"}}]),
@@ -646,6 +650,29 @@ fn apply_without_a_plan_takes_only_merge_safe_ops() {
         v.comments.get(&id).map_or(0, Vec::len)
     });
     assert_eq!(n, 2);
+}
+
+/// FT-343: one guarded field update is planned and committed in one call,
+/// under every guard plan then apply has (here the version check).
+#[test]
+fn ft343_one_guarded_update_applies_in_one_call() {
+    let t = boot();
+    let a = agent();
+    let task = t.create(&a, "task", json!({"subject":"a task"}));
+    let v = t.v(&task);
+    let ops = json!([{"op":"update","id":task,"expected_version":v,"set":{"priority":"high"},"reason":"bump"}]);
+    let done = t.tron.apply_inline(&a, &ops, &t.key()).unwrap();
+    assert!(matches!(done, Done::Applied(_)));
+    assert_eq!(t.item(&task).fields["priority"], json!("high"));
+    // the version it was sent at is stale now and the field overlaps: a
+    // conflict, and nothing is written
+    let before = t.item(&task).version;
+    let again = json!([{"op":"update","id":task,"expected_version":v,"set":{"priority":"high"}}]);
+    match t.tron.apply_inline(&a, &again, &t.key()) {
+        Err(ApplyErr::Refused(r)) => assert!(!r.conflicts.is_empty(), "{:?}", r.problems),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(t.item(&task).version, before);
 }
 
 // ------------------------------------------------- plan ergonomics (FT-336)

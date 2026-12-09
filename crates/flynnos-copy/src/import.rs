@@ -572,7 +572,7 @@ pub struct Outcome {
 }
 
 fn touched(body: &Value) -> BTreeMap<String, String> {
-    body["data"]["touched"]
+    body["mws"]["items"]
         .as_array()
         .map(|a| {
             a.iter()

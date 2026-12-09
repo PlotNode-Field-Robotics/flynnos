@@ -679,12 +679,12 @@ where
                     }
                 }
                 let blobs = rows(&existed);
-                let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": op,
+                let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op,
                     "applied_count": blobs.len(), "changed": ["/blobs"],
                     "items": blobs.iter().map(|b| json!({"id": b["blob"], "outcome": "applied"})).collect::<Vec<_>>()});
                 write_done(
                     mws,
-                    json!({"ledger": {"receipt": format!("rc-{}", c.no), "first_seq": c.first_seq, "records": c.count, "head": c.head}, "blobs": blobs}),
+                    json!({"ledger": {"receipt": format!("rc-{}", c.no), "first_seq": c.first_seq, "records": c.count, "head": crate::result::short_head(&c.head)}, "blobs": blobs}),
                     &format!(
                         "Stored {} file(s). Attach one with plan: {{\"op\":\"attach\",\"id\":\"FT-1\",\"blob\":\"<blob>\",\"filename\":\"<name>\"}}.\nSend the call again only with the same idempotency_key {key:?}.",
                         recs.len()
@@ -694,7 +694,7 @@ where
             }
             Ok(Done::Replay { rc, .. }) => {
                 let blobs = rows(&vec![true; recs.len()]);
-                let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true,
+                let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true,
                     "first_receipt": format!("rc-{rc}")});
                 write_done(
                     mws,

@@ -498,3 +498,51 @@ fn history_shows_the_writers_role_and_reason() {
     assert!(s.contains("\"role\":\"agent\""), "{h}");
     assert!(s.contains("\"reason\":\"the label says genset\""), "{h}");
 }
+
+/// FT-343: one inline update keeps the sensitive-field checks: a placeholder
+/// is refused, a stale version is a conflict whose answer holds no secret,
+/// and a good update applies without echoing the value.
+#[test]
+fn an_inline_update_keeps_the_sensitive_field_checks() {
+    let c = core();
+    let (p, _, _) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"create","kind":"asset","fields":{"name":"gen","serial":"SECRET-1"}}]}),
+    );
+    call(
+        &c,
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "key-sens-2001"}),
+    );
+    // a read mask or the replan placeholder is not a value
+    let (sc, err, _) = call(
+        &c,
+        "apply",
+        json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"<sensitive>"}}],
+            "idempotency_key": "key-sens-2002"}),
+    );
+    assert!(err);
+    assert_eq!(sc["error"]["code"], "invalid_argument");
+    // a good one applies in one call and the result holds no secret
+    let (sc, err, text) = call(
+        &c,
+        "apply",
+        json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"SECRET-2"}}],
+            "idempotency_key": "key-sens-2003"}),
+    );
+    assert!(!err, "{text}");
+    assert_eq!(sc["mws"]["items"][0]["version"], "v:2");
+    assert!(!text.contains("SECRET"), "{text}");
+    // the same stale version again overlaps: a conflict with a masked value
+    let (sc, err, text) = call(
+        &c,
+        "apply",
+        json!({"ops":[{"op":"update","id":"AS-1","expected_version":"v:1","set":{"serial":"SECRET-3"}}],
+            "idempotency_key": "key-sens-2004"}),
+    );
+    assert!(err);
+    assert_eq!(sc["error"]["code"], "conflict", "{text}");
+    assert_eq!(sc["error"]["conflicts"][0]["overlap"][0]["field"], "serial");
+    assert!(!text.contains("SECRET"), "{text}");
+}

@@ -231,13 +231,13 @@ fn epic_with_children_is_one_plan_and_one_apply() {
         &a,
     );
     assert_eq!(r["mws"]["outcome"], "applied");
-    assert_eq!(r["mws"]["shape"], "write-result/0.1");
+    assert_eq!(r["mws"]["shape"], "write-result/0.2");
     assert_eq!(
         r["data"]["created_ids"],
         json!(["FT-1", "FT-2", "FT-3", "FT-4"])
     );
     assert_eq!(r["data"]["created"]["$e"], "FT-1");
-    assert!(r["data"]["ledger"]["head"].as_str().unwrap().len() == 64);
+    assert_eq!(r["data"]["ledger"]["head"].as_str().unwrap().len(), 12);
     let w = t.ok("get", json!({"ids": ["FT-1"], "view": "work"}), &a);
     assert_eq!(w["items"][0]["children"].as_array().unwrap().len(), 3);
     let w = t.ok("get", json!({"ids": ["FT-3"], "view": "work"}), &a);
@@ -405,7 +405,8 @@ fn concurrent_agents_on_other_fields_both_apply_and_on_the_same_field_conflict()
     assert_eq!(c["changed"], json!(["/fields/status"]));
     // the field both changed, its value now and who wrote it
     assert_eq!(c["overlap"][0]["field"], "status");
-    assert_eq!(c["overlap"][0]["value"], "done");
+    // its value is in current_state once, not again in the overlap row
+    assert!(c["overlap"][0].get("value").is_none(), "{c}");
     assert_eq!(c["overlap"][0]["by"]["agent"], "claude-a");
     assert_eq!(
         c["current_state"]["fields"]["status"], "done",

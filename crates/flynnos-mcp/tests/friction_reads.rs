@@ -171,7 +171,8 @@ fn relates_reads_from_both_ends_and_moves_no_version() {
         "apply",
         json!({"plan_id":plan["plan_id"],"idempotency_key":"k-rl-0003"}),
     );
-    let touched: Vec<&Value> = r["data"]["touched"].as_array().unwrap().iter().collect();
+    // write-result/0.2: the touched items are `mws.items` (FT-349)
+    let touched: Vec<&Value> = r["mws"]["items"].as_array().unwrap().iter().collect();
     assert!(touched.is_empty(), "{touched:?}");
     let ga = d.ok("get", json!({"ids":[a,b],"view":"work"}));
     let (la, lb) = (&ga["items"][0], &ga["items"][1]);

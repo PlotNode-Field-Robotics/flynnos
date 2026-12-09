@@ -72,7 +72,7 @@ where
     }
 
     fn ledger(c: &Committed) -> Value {
-        json!({"receipt": format!("rc-{}", c.no), "first_seq": c.first_seq, "records": c.count, "head": c.head})
+        json!({"receipt": format!("rc-{}", c.no), "first_seq": c.first_seq, "records": c.count, "head": crate::result::short_head(&c.head)})
     }
 
     fn key_of(args: &Value) -> String {
@@ -103,11 +103,11 @@ where
         let mut problems: Vec<Value> = f.problems.iter().map(|p| p.to_json()).collect();
         self.humanize_lock_times(&mut problems, now);
         if f.unknown {
-            let mws = json!({"shape": "write-result/0.1", "outcome": "unknown", "repeat": "same_key", "operation": op, "code": code, "message": f.message,
+            let mws = json!({"shape": "write-result/0.2", "outcome": "unknown", "repeat": "same_key", "operation": op, "code": code, "message": f.message,
                 "read_with": {"tool": "history", "arguments": {"limit": 20}}});
             return write_done(
                 mws,
-                json!({"error": {"code": code, "message": f.message}}),
+                json!({}),
                 &format!("Outcome unknown: {}", f.message),
                 true,
             );
@@ -136,14 +136,20 @@ where
             }
             extra["held_by"] = held;
         }
-        let items: Vec<Value> = f.problems.iter().map(|p| json!({"step": p.path, "outcome": "not_applied", "code": code_of(p.code), "message": p.message})).collect();
-        write_refused(
-            op,
-            code,
-            f.message,
-            extra,
-            json!({"items": items, "argument_errors": f.problems.iter().filter(|p| p.code == "invalid_argument").map(|p| json!({"argument": p.path, "code": p.code, "message": p.message})).collect::<Vec<_>>()}),
-        )
+        // the problems are in `error.problems` once; `mws` repeats only the
+        // argument errors its shape names
+        let argument_errors: Vec<Value> = f
+            .problems
+            .iter()
+            .filter(|p| p.code == "invalid_argument")
+            .map(|p| json!({"argument": p.path, "code": p.code, "message": p.message}))
+            .collect();
+        let mws_extra = if argument_errors.is_empty() {
+            json!({})
+        } else {
+            json!({"argument_errors": argument_errors})
+        };
+        write_refused(op, code, f.message, extra, mws_extra)
     }
 
     /// Replace the value of every Sensitive field in the ops' `set` and
@@ -211,21 +217,63 @@ where
         ops: Option<&Value>,
         presented: Option<&Presented>,
     ) -> CallToolResult {
-        let (list, ids) = self.store.read(|v, now| {
-            let mut ids = Vec::new();
-            let list: Vec<Value> = conflicts
-                .iter()
-                .map(|c| {
-                    let it = v.items.get(&c.id);
-                    ids.push(id_str(self, v, c.id));
-                    json!({
-                        "id": id_str(self, v, c.id), "at": c.path, "expected_version": vtok(c.expected), "current_version": vtok(c.current),
-                        "changed_by": c.changed_by, "changed": c.changed, "wanted": c.wanted, "overlap": c.overlap,
-                        "current_state": it.map(|i| self.item_json(v, i, "full", &None, now)).unwrap_or(Value::Null)
+        // current_state once per item, trimmed to what the stale ops wanted
+        // plus id, kind, v and status; the whole item is one `get` away
+        let (list, ids, items) = self.store.read(|v, now| {
+            let mut ids: Vec<String> = Vec::new();
+            let mut items: Vec<Value> = Vec::new();
+            let mut list: Vec<Value> = Vec::new();
+            for c in conflicts {
+                let label = id_str(self, v, c.id);
+                let first = !ids.contains(&label);
+                let state = match (first, v.items.get(&c.id)) {
+                    (true, Some(it)) => {
+                        let mut names: Vec<String> = Vec::new();
+                        for k in conflicts.iter().filter(|k| k.id == c.id) {
+                            names.extend(k.wanted.iter().map(|w| flynnos_items::plan::field_name(w)));
+                        }
+                        names.push("status".into());
+                        names.sort();
+                        names.dedup();
+                        let mut j = self.item_json(v, it, "summary", &Some(names), now);
+                        if let Some(o) = j.as_object_mut() {
+                            for k in ["state", "parent", "held_by"] {
+                                o.remove(k);
+                            }
+                        }
+                        Some(j)
+                    }
+                    _ => None,
+                };
+                // an overlapping field's value is in current_state.fields
+                let overlap: Vec<Value> = c
+                    .overlap
+                    .iter()
+                    .map(|o| {
+                        let mut o = o.clone();
+                        let shown = state
+                            .as_ref()
+                            .is_some_and(|s| s["fields"].get(o["field"].as_str().unwrap_or("")).is_some());
+                        if shown && let Some(m) = o.as_object_mut() {
+                            m.remove("value");
+                        }
+                        o
                     })
-                })
-                .collect();
-            (list, ids)
+                    .collect();
+                let mut row = json!({
+                    "id": label, "at": c.path, "expected_version": vtok(c.expected),
+                    "changed_by": c.changed_by, "changed": c.changed, "wanted": c.wanted, "overlap": overlap
+                });
+                if let Some(st) = state {
+                    row["current_state"] = st;
+                }
+                list.push(row);
+                if first {
+                    ids.push(label.clone());
+                    items.push(json!({"id": label, "outcome": "not_applied", "code": "conflict", "version": vtok(c.current)}));
+                }
+            }
+            (list, ids, items)
         });
         // Re-plan: bump a version only where the other writer touched none of the fields this op wants.
         let mut replan = Value::Null;
@@ -284,30 +332,16 @@ where
                 }
             }
         }
-        let first = &list[0];
-        let mws = json!({
-            "shape": "write-result/0.1", "outcome": "not_applied", "repeat": "read_first", "operation": op, "code": "conflict", "message": msg,
-            "conflict": {"current_version": first["current_version"], "checked_by": "server", "current_state": first["current_state"]},
-            "items": list.iter().map(|c| json!({"id": c["id"], "outcome": "not_applied", "code": "conflict", "version": c["current_version"]})).collect::<Vec<_>>(),
+        // write-result/0.2: the stale items and the read that fixes them are
+        // in `mws`; the per-op detail and the one current_state per item are
+        // in `error.conflicts`
+        let mws_extra = json!({
+            "items": items,
             "read_with": {"tool": "get", "arguments": {"ids": ids, "view": "full"}}, "version_argument": "expected_version"
         });
         let extra =
             json!({"conflicts": list, "problems": problems, "replan": replan, "replan_note": why});
-        let mut r = write_refused(
-            op,
-            "conflict",
-            msg.to_owned(),
-            extra,
-            mws.as_object()
-                .cloned()
-                .map(Value::Object)
-                .unwrap_or(json!({})),
-        );
-        // The conflict state is JSON in structuredContent and in the text mirror.
-        if let Some(sc) = r.structured_content.as_mut() {
-            sc["mws"] = mws;
-        }
-        r
+        write_refused(op, "conflict", msg.to_owned(), extra, mws_extra)
     }
 
     // -------------------------------------------------------------- comment
@@ -399,7 +433,7 @@ where
                 let mut uniq = labels.clone();
                 uniq.sort();
                 uniq.dedup();
-                let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "comment",
+                let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "comment",
                     "applied_count": list.len(), "changed": ["/comments"],
                     "items": uniq.iter().map(|l| json!({"id": l, "outcome": "applied"})).collect::<Vec<_>>(),
                     "read_with": {"tool": "get", "arguments": {"ids": uniq, "view": "work"}}});
@@ -428,7 +462,7 @@ where
                     .map(|x| x.no),
             )
         });
-        let mut mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "comment",
+        let mut mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "comment",
             "object": {"type": "comment", "id": no.map(|n| format!("cm-{n}")), "parent": {"type": "item", "id": label}},
             "changed": ["/comments"], "read_with": {"tool": "get", "arguments": {"ids": [label], "view": "work"}}});
         if replayed {
@@ -511,7 +545,7 @@ where
                 Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
                 Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
                 Ok(Done::Applied((exp, c))) => {
-                    let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "claim", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/expires"]});
+                    let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "claim", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/expires"]});
                     write_done(
                         mws,
                         json!({"claim": format!("cl-{n}"), "expires_in_s": (exp - c.t) / 1000, "ledger": Self::ledger(&c)}),
@@ -536,7 +570,7 @@ where
                         .collect::<serde_json::Map<_, _>>()
                 });
                 let labels: Vec<&String> = gens.keys().collect();
-                let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "claim",
+                let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "claim",
                     "object": {"type": "claim", "id": format!("cl-{}", g.claim)},
                     "items": gens.iter().map(|(k, n)| json!({"id": k, "version": n.as_u64().map(|g| vtok(g as u32)), "outcome": "applied"})).collect::<Vec<_>>(),
                     "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}});
@@ -599,7 +633,7 @@ where
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(c)) => {
-                let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "release", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/released"]});
+                let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "release", "object": {"type": "claim", "id": format!("cl-{n}")}, "changed": ["/released"]});
                 write_done(
                     mws,
                     json!({"ledger": Self::ledger(&c)}),
@@ -657,7 +691,7 @@ where
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(c)) => {
                 let labels: Vec<String> = ids.iter().map(|n| format!("cl-{n}")).collect();
-                let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "release",
+                let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "release",
                     "applied_count": ids.len(), "changed": ["/released"],
                     "items": labels.iter().map(|l| json!({"id": l, "outcome": "applied"})).collect::<Vec<_>>()});
                 write_done(
@@ -708,7 +742,7 @@ where
             }
             let live_claim = v.claims.values().any(|c| c.rc == rc && c.live(now));
             let claim = v.claims.values().find(|c| c.rc == rc).map(|c| format!("cl-{}", c.no)).or_else(|| j.and_then(|j| j.blob.get("claim")).and_then(Value::as_u64).map(|n| format!("cl-{n}")));
-            let mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
+            let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": op, "replayed": true, "items": items,
                 "object": claim.as_ref().map(|c| json!({"type": "claim", "id": c}))});
             let created_ids: Vec<&String> = created.keys().collect();
             let data = json!({"created": created, "created_ids": created_ids, "claim": claim, "ledger": ledger, "note": "this call applied nothing; the answer describes the first call with this key. A claim token is repeated only while the lease is live and the server has not restarted."});
@@ -759,7 +793,7 @@ where
             (false, Some(_)) => "applied",
             (false, None) => "no_change",
         };
-        let mws = json!({"shape": "write-result/0.1", "outcome": outcome,
+        let mws = json!({"shape": "write-result/0.2", "outcome": outcome,
             "repeat": "same_key", "operation": op, "applied_count": o.moved});
         let shown = if seen.len() > 50 {
             json!({"count": seen.len()})
@@ -1054,13 +1088,42 @@ where
         if inline.is_none() && self.tron.is_device_plan(n) {
             return self.apply_device_ops(Ok(n), &key, who, &self.principal(&actor));
         }
+        // one guarded update may carry the claim the caller holds (the same
+        // claim argument a plan takes); a stale one's re-plan keeps it
+        let inline_claim = inline
+            .filter(|ops| flynnos_tron::Tron::<S>::is_inline_update(ops))
+            .and_then(|_| args.get("claim"))
+            .and_then(|c| {
+                parse_prefixed(c["id"].as_str().unwrap_or(""), "cl-").map(|n| Presented {
+                    claim: n,
+                    token: c["token"].as_str().unwrap_or("").to_owned(),
+                })
+            });
         let result = match inline {
-            Some(ops) => self.tron.apply_inline(&self.principal(&actor), ops, &key),
+            Some(ops) => self.tron.apply_inline_claimed(
+                &self.principal(&actor),
+                ops,
+                &key,
+                inline_claim.clone(),
+            ),
             None => self.tron.apply(&self.principal(&actor), n, &key),
         };
         let done = match result {
             Err(ApplyErr::Refused(r)) => {
                 let problems: Vec<Value> = r.problems.iter().map(|p| p.to_json()).collect();
+                // an inline update planned on a stale version: the same
+                // conflict answer as a stale plan
+                if !r.conflicts.is_empty() {
+                    let msg = format!("{} problem(s); nothing was written", problems.len());
+                    return self.conflict_result(
+                        op,
+                        &msg,
+                        &r.conflicts,
+                        &problems,
+                        inline,
+                        inline_claim.as_ref(),
+                    );
+                }
                 let code = code_of(
                     r.lead
                         .or_else(|| r.problems.first().map(|p| p.code))
@@ -1129,7 +1192,7 @@ where
                     .store
                     .read(|v, _| receipt_undoable(v, &c))
                     .then(|| json!({"op": "undo", "receipt": format!("rc-{}", c.no), "within_s": flynnos_tron::UNDO_WINDOW_MS / 1000}));
-                let mut mws = json!({"shape": "write-result/0.1", "outcome": "applied", "repeat": "same_key", "operation": "apply", "items": items,
+                let mut mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "apply", "items": items,
                     "applied_count": done.ops, "read_with": {"tool": "get", "arguments": {"ids": labels, "view": "work"}}, "version_argument": "expected_version"});
                 if items.len() == 1 {
                     mws["object"] = json!({"type": "item", "id": items[0]["id"], "version": items[0]["version"]});
@@ -1143,8 +1206,16 @@ where
                             .unwrap_or_default()
                     }));
                 }
-                let mut data = json!({"created": created, "created_ids": ids_created, "touched": items, "ledger": Self::ledger(&c), "warnings": done.warnings,
-                    "replanned": c.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>()});
+                // the touched items and their versions are `mws.items` only;
+                // empty lists are left out (write-result/0.2)
+                let mut data = json!({"created": created, "created_ids": ids_created, "ledger": Self::ledger(&c)});
+                if !done.warnings.is_empty() {
+                    data["warnings"] = json!(done.warnings);
+                }
+                if !c.replanned.is_empty() {
+                    data["replanned"] =
+                        json!(c.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>());
+                }
                 if let Some(h) = undo_hint {
                     data["undo"] = h;
                 }
