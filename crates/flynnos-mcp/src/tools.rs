@@ -126,7 +126,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "get",
             title: "Get items by id (several at once)",
-            description: "Get (read, open, load) up to 50 items by id: details, current version. views: summary (default), work (to act: links, blockers, children, claim, last comment), full (every field), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. @system: this machine's CPU, memory, disk, power, links (full: sparklines). @logs: log counts. @devices: device list; @device/<id>: its ops. @view/sha256:<hex>: a stored file (/page/N, /text). Also @kinds, @categories, @tags, @sessions. Read-only.".into(),
+            description: "Get (read, open, load) up to 50 items by id: details, current version. views: summary (default), work (to act: links, blockers, children, claim, last comment), full (every field), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. @system: this machine's CPU, memory, disk, power, links (full: sparklines). @logs: log counts. @devices: device list; @device/<id>: its ops. @view/sha256:<hex>: a stored file (/page/N, /text). Also @kinds, @categories, @tags, @sessions, @orientation (orientation counters). Read-only.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "view":{"type":"string","enum":["summary","work","full","history"]},

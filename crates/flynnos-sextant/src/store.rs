@@ -3,7 +3,7 @@
 //! One flat JSON object per line, short keys, append-only, one file per UTC
 //! day (`YYYY-MM-DD.jsonl`). Operational data, off the chain.
 
-use crate::model::{Door, RClass, Seq};
+use crate::model::{Door, GateVerdict, RClass, Seq};
 use flynnos_items::store::Clock;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -364,6 +364,9 @@ pub enum Line {
         /// The SSH key fingerprint the session signed in with (Stage 6);
         /// absent in older lines.
         kf: Option<String>,
+        /// Minted by the briefing inside a gate refusal (`"o":"g"`, FT-193);
+        /// absent in older lines, which then count as the agent's own brief.
+        gate: bool,
     },
     /// `b`: brief delivered.
     Brief {
@@ -372,6 +375,8 @@ pub enum Line {
         t: i64,
         f: Option<String>,
         w: Option<String>,
+        /// Delivered by a gate refusal's briefing (`"o":"g"`, FT-193).
+        gate: bool,
     },
     /// `r`: item shown.
     Shown { s: String, i: u64, v: u32, m: Seq },
@@ -396,6 +401,14 @@ pub enum Line {
         y: String,
         t: i64,
     },
+    /// `g`: the gate decided on a write (FT-193, format `z` 1): `y` is `r`
+    /// (refused) or `w` (warned).
+    Gate {
+        a: String,
+        o: String,
+        y: GateVerdict,
+        t: i64,
+    },
 }
 
 fn put(m: &mut Map<String, Value>, k: &str, v: impl Into<Value>) {
@@ -407,7 +420,15 @@ impl Line {
     pub fn encode(&self) -> String {
         let mut m = Map::new();
         match self {
-            Line::Mint { s, a, d, c, t, kf } => {
+            Line::Mint {
+                s,
+                a,
+                d,
+                c,
+                t,
+                kf,
+                gate,
+            } => {
                 put(&mut m, "k", "s");
                 put(&mut m, "s", s.as_str());
                 put(&mut m, "a", a.as_str());
@@ -417,8 +438,18 @@ impl Line {
                 if let Some(v) = kf {
                     put(&mut m, "kf", v.as_str());
                 }
+                if *gate {
+                    put(&mut m, "o", "g");
+                }
             }
-            Line::Brief { s, m: mk, t, f, w } => {
+            Line::Brief {
+                s,
+                m: mk,
+                t,
+                f,
+                w,
+                gate,
+            } => {
                 put(&mut m, "k", "b");
                 put(&mut m, "s", s.as_str());
                 put(&mut m, "m", *mk);
@@ -428,6 +459,9 @@ impl Line {
                 }
                 if let Some(w) = w {
                     put(&mut m, "w", w.as_str());
+                }
+                if *gate {
+                    put(&mut m, "o", "g");
                 }
             }
             Line::Shown { s, i, v, m: mk } => {
@@ -511,6 +545,21 @@ impl Line {
                 put(&mut m, "y", y.as_str());
                 put(&mut m, "t", *t);
             }
+            Line::Gate { a, o, y, t } => {
+                put(&mut m, "k", "g");
+                put(&mut m, "a", a.as_str());
+                put(&mut m, "o", o.as_str());
+                put(
+                    &mut m,
+                    "y",
+                    match y {
+                        GateVerdict::Refused => "r",
+                        GateVerdict::Warned => "w",
+                    },
+                );
+                put(&mut m, "t", *t);
+                put(&mut m, "z", 1);
+            }
         }
         Value::Object(m).to_string()
     }
@@ -532,6 +581,7 @@ impl Line {
                 c: st("c").unwrap_or_default(),
                 t: t?,
                 kf: st("kf"),
+                gate: st("o").as_deref() == Some("g"),
             }),
             "b" => Some(Line::Brief {
                 s: st("s")?,
@@ -539,6 +589,7 @@ impl Line {
                 t: t?,
                 f: st("f"),
                 w: st("w"),
+                gate: st("o").as_deref() == Some("g"),
             }),
             "r" => Some(Line::Shown {
                 s: st("s")?,
@@ -604,6 +655,16 @@ impl Line {
                 a: st("a")?,
                 o: st("o")?,
                 y: st("y")?,
+                t: t?,
+            }),
+            "g" => Some(Line::Gate {
+                a: st("a")?,
+                o: st("o")?,
+                y: match m.get("y")?.as_str()? {
+                    "r" => GateVerdict::Refused,
+                    "w" => GateVerdict::Warned,
+                    _ => return None,
+                },
                 t: t?,
             }),
             _ => None,

@@ -585,6 +585,13 @@ where
                 }
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
+            crate::orientation::REGISTRY => {
+                let mut f = self.orientation_registry();
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             "@activity" => {
                 let mut f = self.activity_registry(who, max_bytes);
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {

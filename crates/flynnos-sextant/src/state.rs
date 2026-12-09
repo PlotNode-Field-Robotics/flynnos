@@ -5,12 +5,13 @@
 //! Every persisted change goes through one path ([`Inner::commit`]): build a
 //! [`Line`], append it, apply it to the state. Replay applies the same lines
 //! through the same function, so a replayed state equals the live one (apart
-//! from call counts between logged touches, and the two gate counters, which
-//! are not persisted).
+//! from call counts between logged touches).
 
 use crate::model::{
-    Counters, Door, FailWhy, RState, Resolved, Retraction, Seq, Session, SessionStatus, Shown,
+    Cause, Counters, Door, FailWhy, GateVerdict, RState, Resolved, Retraction, Seq, Session,
+    SessionStatus, Shown,
 };
+use crate::orient::{EvKind, EventLog, WindowStats};
 use crate::store::{Line, MS_PER_DAY, OpStore, RDetail, RStep, SnapRec, day_of};
 use flynnos_items::store::{Clock, Rng};
 use std::collections::{BTreeMap, HashMap};
@@ -72,6 +73,8 @@ struct State {
     plans: HashMap<String, (String, Vec<u64>, i64)>,
     next_n: u64,
     counters: Counters,
+    /// What the orientation counters count, by time (see [`crate::orient`]).
+    events: EventLog,
     degraded: bool,
 }
 
@@ -109,7 +112,15 @@ pub fn parse_handle(h: &str) -> Option<u64> {
 
 fn apply_line(st: &mut State, line: Line) {
     match line {
-        Line::Mint { s, a, d, c, t, kf } => {
+        Line::Mint {
+            s,
+            a,
+            d,
+            c,
+            t,
+            kf,
+            gate,
+        } => {
             if st.sessions.contains_key(&s) {
                 return; // carried-forward duplicate
             }
@@ -117,6 +128,14 @@ fn apply_line(st: &mut State, line: Line) {
                 st.next_n = st.next_n.max(n + 1);
             }
             st.counters.minted += 1;
+            st.events.push(
+                t,
+                if gate {
+                    EvKind::GateMint
+                } else {
+                    EvKind::OrientedStart
+                },
+            );
             st.sessions.insert(
                 s.clone(),
                 Session {
@@ -138,8 +157,18 @@ fn apply_line(st: &mut State, line: Line) {
                 },
             );
         }
-        Line::Brief { s, m, t, f, w } => {
+        Line::Brief {
+            s,
+            m,
+            t,
+            f,
+            w,
+            gate,
+        } => {
             if let Some(x) = st.sessions.get_mut(&s) {
+                if !gate && x.briefs >= 1 {
+                    st.events.push(t, EvKind::Rebrief);
+                }
                 x.cursor = Some(m);
                 x.last_brief_ms = Some(t);
                 x.last_call_ms = x.last_call_ms.max(t);
@@ -200,7 +229,11 @@ fn apply_line(st: &mut State, line: Line) {
                         x.state = RState::Acknowledged;
                         x.acked_ms = Some(t);
                         if x.class.ack_required() {
+                            let lat = x.delivered_ms.map(|d| (t - d).max(0));
                             st.counters.acked += 1;
+                            if let Some(l) = lat {
+                                st.events.push(t, EvKind::Acked(l));
+                            }
                         }
                     }
                 }
@@ -249,11 +282,22 @@ fn apply_line(st: &mut State, line: Line) {
                 },
             );
         }
-        Line::Fail { y, .. } => {
-            if FailWhy::parse(&y).is_some() {
+        Line::Fail { y, t, .. } => {
+            if let Some(why) = FailWhy::parse(&y) {
                 st.counters.writes_no_session += 1;
+                st.events.push(t, EvKind::NoHandle(why));
             }
         }
+        Line::Gate { y, t, .. } => match y {
+            GateVerdict::Refused => {
+                st.counters.gate_refused += 1;
+                st.events.push(t, EvKind::GateRefused);
+            }
+            GateVerdict::Warned => {
+                st.counters.gate_warned += 1;
+                st.events.push(t, EvKind::GateWarned);
+            }
+        },
     }
 }
 
@@ -466,6 +510,19 @@ impl Sextant {
 
     /// [`Sextant::mint`], recording the SSH key the session signed in with.
     pub fn mint_keyed(&self, agent: &str, door: Door, conn: &str, key_fp: Option<&str>) -> Session {
+        self.mint_caused(agent, door, conn, key_fp, Cause::Brief)
+    }
+
+    /// [`Sextant::mint_keyed`], saying whether the agent's own `brief` or a
+    /// gate refusal's briefing minted it (the orient-first counter).
+    pub fn mint_caused(
+        &self,
+        agent: &str,
+        door: Door,
+        conn: &str,
+        key_fp: Option<&str>,
+        cause: Cause,
+    ) -> Session {
         let (mut g, now) = self.enter();
         let n = g.st.next_n.max(1);
         let mut raw = [0u8; 4];
@@ -482,6 +539,7 @@ impl Sextant {
             c: conn.to_string(),
             t: now,
             kf: key_fp.map(str::to_string),
+            gate: cause == Cause::Gate,
         });
         g.st.sessions[&id].clone()
     }
@@ -542,6 +600,19 @@ impl Sextant {
         focus: Option<&str>,
         wake: Option<&str>,
     ) -> bool {
+        self.record_brief_caused(handle, marker, focus, wake, Cause::Brief)
+    }
+
+    /// [`Sextant::record_brief`], saying whether the agent asked for it or a
+    /// gate refusal delivered it (only the first can be a re-orient).
+    pub fn record_brief_caused(
+        &self,
+        handle: &str,
+        marker: Seq,
+        focus: Option<&str>,
+        wake: Option<&str>,
+        cause: Cause,
+    ) -> bool {
         let (mut g, now) = self.enter();
         if !g.st.sessions.contains_key(handle) {
             return false;
@@ -552,6 +623,7 @@ impl Sextant {
             t: now,
             f: focus.map(str::to_string),
             w: wake.map(str::to_string),
+            gate: cause == Cause::Gate,
         });
         true
     }
@@ -772,12 +844,44 @@ impl Sextant {
         self.lock().st.counters
     }
 
-    pub fn bump_gate_warned(&self) {
-        self.lock().st.counters.gate_warned += 1;
+    /// The gate refused or warned about a write: `g` line and counter.
+    pub fn note_gate(&self, agent: &str, tool: &str, verdict: GateVerdict) {
+        let (mut g, now) = self.enter();
+        g.commit(Line::Gate {
+            a: agent.to_string(),
+            o: tool.to_string(),
+            y: verdict,
+            t: now,
+        });
     }
 
-    pub fn bump_gate_refused(&self) {
-        self.lock().st.counters.gate_refused += 1;
+    /// The orientation counts for events at or after `from_ms`.
+    pub fn window(&self, from_ms: i64) -> WindowStats {
+        self.lock().st.events.window(from_ms)
+    }
+
+    /// The oldest orientation event still held: how far back windows reach.
+    pub fn events_reach(&self) -> Option<i64> {
+        self.lock().st.events.oldest()
+    }
+
+    /// Safety and behavioural retractions delivered and not yet acknowledged:
+    /// how many, and the age (ms) of the oldest, as of `now_ms`.
+    pub fn unacked(&self, now_ms: i64) -> (u64, Option<i64>) {
+        let g = self.lock();
+        let mut n = 0;
+        let mut oldest: Option<i64> = None;
+        for r in g.st.retractions.values().flat_map(|m| m.values()) {
+            if r.state == RState::Delivered
+                && r.class.ack_required()
+                && let Some(d) = r.delivered_ms
+            {
+                n += 1;
+                let age = (now_ms - d).max(0);
+                oldest = Some(oldest.map_or(age, |o| o.max(age)));
+            }
+        }
+        (n, oldest)
     }
 
     /// True while the last append failed (`health.why` store_degraded).

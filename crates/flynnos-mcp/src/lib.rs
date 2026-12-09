@@ -26,6 +26,7 @@ pub mod gem_pages;
 pub mod hub;
 pub mod keyid;
 pub mod logs;
+pub mod orientation;
 pub mod reads;
 pub mod remote;
 pub mod result;

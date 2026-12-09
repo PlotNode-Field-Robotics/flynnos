@@ -110,6 +110,7 @@ fn sample_lines() -> Vec<Line> {
             c: "stdio".into(),
             t: 5,
             kf: Some("SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0".into()),
+            gate: false,
         },
         Line::Brief {
             s: "s-1-0123".into(),
@@ -117,6 +118,7 @@ fn sample_lines() -> Vec<Line> {
             t: 6,
             f: Some("PJ-2".into()),
             w: Some("wake-1".into()),
+            gate: false,
         },
         Line::Brief {
             s: "s-1-0123".into(),
@@ -124,6 +126,7 @@ fn sample_lines() -> Vec<Line> {
             t: 7,
             f: None,
             w: None,
+            gate: false,
         },
         Line::Shown {
             s: "s-1-0123".into(),
@@ -171,6 +174,35 @@ fn sample_lines() -> Vec<Line> {
             o: "apply".into(),
             y: "no_session".into(),
             t: 12,
+        },
+        Line::Mint {
+            s: "s-2-0456".into(),
+            a: "desk-b".into(),
+            d: Door::Ssh,
+            c: "stdio".into(),
+            t: 13,
+            kf: None,
+            gate: true,
+        },
+        Line::Brief {
+            s: "s-2-0456".into(),
+            m: 1256,
+            t: 14,
+            f: None,
+            w: None,
+            gate: true,
+        },
+        Line::Gate {
+            a: "desk-a".into(),
+            o: "apply".into(),
+            y: GateVerdict::Refused,
+            t: 15,
+        },
+        Line::Gate {
+            a: "desk-a".into(),
+            o: "claim".into(),
+            y: GateVerdict::Warned,
+            t: 16,
         },
         Line::Snap(Box::new(SnapRec {
             s: "s-1-0123".into(),
@@ -224,6 +256,7 @@ fn lines_are_flat_json_with_short_keys() {
         c: "stdio".into(),
         t: 5,
         kf: None,
+        gate: false,
     };
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&mint.encode()).unwrap(),
@@ -755,14 +788,17 @@ fn note_fail_logs_and_counts() {
 }
 
 #[test]
-fn gate_counters_are_in_memory_only() {
+fn gate_counters_are_persisted_and_replayed() {
     let r = rig();
-    r.sx.bump_gate_warned();
-    r.sx.bump_gate_warned();
-    r.sx.bump_gate_refused();
+    r.sx.note_gate("desk-a", "apply", GateVerdict::Warned);
+    r.sx.note_gate("desk-a", "apply", GateVerdict::Warned);
+    r.sx.note_gate("desk-a", "claim", GateVerdict::Refused);
     let c = r.sx.counters();
     assert_eq!((c.gate_warned, c.gate_refused), (2, 1));
-    assert!(r.mem.lines().is_empty());
+    assert_eq!(kinds(&r.mem, "g"), 3);
+    let again = open_over(&r.clock, &r.mem);
+    let c = again.counters();
+    assert_eq!((c.gate_warned, c.gate_refused), (2, 1));
 }
 
 #[test]
@@ -886,6 +922,7 @@ fn replay_skips_torn_unknown_and_orphan_lines() {
         c: "stdio".into(),
         t: t0(),
         kf: None,
+        gate: false,
     };
     mem.push_raw(today, "{\"k\":\"b\",\"s\":\"s-9-orph\"");
     mem.push_raw(today, &mint.encode());
@@ -898,6 +935,7 @@ fn replay_skips_torn_unknown_and_orphan_lines() {
             t: t0(),
             f: None,
             w: None,
+            gate: false,
         }
         .encode(),
     );
@@ -938,6 +976,7 @@ fn start_prunes_old_days_and_keeps_live_sessions_findable() {
             c: "stdio".into(),
             t: t0() - 91 * MS_PER_DAY,
             kf: None,
+            gate: false,
         }
         .encode(),
     );
@@ -1040,4 +1079,107 @@ fn ordered_writer_replaces_a_repeated_key_in_place_and_removes() {
 fn clock_trait_object_is_usable_by_the_file_store() {
     let c: Arc<dyn Clock> = Arc::new(ManualClock::new(5));
     assert_eq!(c.now_ms(), 5);
+}
+
+// ------------------------------------------------------------ orientation counters
+
+#[test]
+fn orientation_window_counts_every_kind_and_replays() {
+    let r = rig();
+    let a =
+        r.sx.mint_caused("desk-a", Door::Ssh, "stdio", None, Cause::Brief);
+    let g =
+        r.sx.mint_caused("desk-b", Door::Ssh, "stdio", None, Cause::Gate);
+    // a refusal's briefing is never a re-orient; the agent's own first brief
+    // is not either; its second is
+    assert!(r.sx.record_brief_caused(&g.id, 1, None, None, Cause::Gate));
+    assert!(r.sx.record_brief(&a.id, 1, None, None));
+    assert!(r.sx.record_brief(&a.id, 2, None, None));
+    r.sx.note_fail("desk-b", "plan", FailWhy::NoSession);
+    r.sx.note_fail("desk-b", "apply", FailWhy::NoSession);
+    r.sx.note_fail("desk-b", "apply", FailWhy::UnknownSession);
+    r.sx.note_fail("desk-b", "claim", FailWhy::ForeignSession);
+    r.sx.note_gate("desk-b", "plan", GateVerdict::Refused);
+    r.sx.note_gate("desk-b", "apply", GateVerdict::Warned);
+    r.sx.note_gate("desk-b", "apply", GateVerdict::Warned);
+    // two acknowledged retractions (4 and 10 minutes) and one informational
+    // one, which needs no acknowledgement and is not timed
+    for (item, class, wait) in [
+        (1, RClass::Safety, 4 * MIN),
+        (2, RClass::Behavioural, 10 * MIN),
+        (3, RClass::Informational, 2 * MIN),
+    ] {
+        let ret = retraction(&a.id, item, 100 + item, class);
+        assert!(r.sx.deliver_retraction(&ret));
+        r.clock.advance(wait);
+        assert_eq!(r.sx.ack_retraction(&a.id, &ret.id), AckResult::Acked);
+    }
+    // one still open, 7 minutes old
+    assert!(r.sx.deliver_retraction(&retraction(&a.id, 4, 104, RClass::Safety)));
+    r.clock.advance(7 * MIN);
+    let now = r.clock.now_ms();
+    assert_eq!(r.sx.unacked(now), (1, Some(7 * MIN)));
+
+    let w = r.sx.window(0);
+    assert_eq!(w.oriented_starts, 1);
+    assert_eq!(w.gate_mints, 1);
+    assert_eq!(w.unoriented_writes, 2);
+    assert_eq!(w.unknown_handle_writes, 1);
+    assert_eq!(w.foreign_handle_writes, 1);
+    assert_eq!((w.gate_refused, w.gate_warned), (1, 2));
+    assert_eq!(w.rebriefs, 1);
+    assert_eq!(w.ack_latencies_ms, vec![4 * MIN, 10 * MIN]);
+    assert_eq!(w.ack_median_ms(), Some(4 * MIN));
+    assert_eq!(w.ack_max_ms(), Some(10 * MIN));
+    let rate = w.orient_first_rate().unwrap();
+    assert!((rate - 1.0 / 3.0).abs() < 1e-9);
+
+    // a restart rebuilds the same counts from the day files
+    let again = open_over(&r.clock, &r.mem);
+    assert_eq!(again.window(0), w);
+    assert_eq!(again.unacked(now), (1, Some(7 * MIN)));
+}
+
+#[test]
+fn orientation_windows_cut_by_time_and_nothing_is_not_a_rate() {
+    let r = rig();
+    assert_eq!(r.sx.window(0).orient_first_rate(), None);
+    assert_eq!(r.sx.window(0).ack_median_ms(), None);
+    assert_eq!(r.sx.events_reach(), None);
+    r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let first = r.clock.now_ms();
+    r.clock.advance(2 * 24 * H);
+    r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let now = r.clock.now_ms();
+    assert_eq!(r.sx.window(0).oriented_starts, 2);
+    assert_eq!(r.sx.window(now - 24 * H).oriented_starts, 1);
+    assert_eq!(r.sx.window(now + 1).oriented_starts, 0);
+    assert_eq!(r.sx.window(now - 24 * H).orient_first_rate(), Some(1.0));
+    assert_eq!(r.sx.events_reach(), Some(first));
+}
+
+#[test]
+fn old_lines_without_a_cause_count_as_the_agents_own_brief() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let mem = MemOpStore::new(clock.clone());
+    let today = day_of(t0());
+    mem.push_raw(
+        today,
+        r#"{"k":"s","s":"s-1-abcd","a":"desk-a","d":"ssh","c":"stdio","t":5}"#,
+    );
+    mem.push_raw(today, r#"{"k":"b","s":"s-1-abcd","m":9,"t":6}"#);
+    mem.push_raw(
+        today,
+        r#"{"k":"g","a":"desk-a","o":"apply","y":"r","t":7,"z":1}"#,
+    );
+    mem.push_raw(
+        today,
+        r#"{"k":"g","a":"desk-a","o":"apply","y":"q","t":8,"z":1}"#,
+    );
+    let sx = open_over(&clock, &mem);
+    let w = sx.window(0);
+    assert_eq!((w.oriented_starts, w.gate_mints, w.rebriefs), (1, 0, 0));
+    // a bad verdict letter is skipped like any other unreadable line
+    assert_eq!((w.gate_refused, w.gate_warned), (1, 0));
+    assert_eq!(sx.replay_stats().skipped, 1);
 }
