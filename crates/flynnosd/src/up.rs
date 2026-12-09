@@ -7,8 +7,9 @@
 //! - a **transition** (Up to Down and so on) is a text reading `health` on the
 //!   target's asset, and a line in the service log. A probe that changes
 //!   nothing is not recorded.
-//! - **last seen** is the asset's `import.seen_at` (the asset is made, unconfirmed,
-//!   the first time a target answers), refreshed at most every 15 minutes.
+//! - **last seen** is on the board; the asset is made, unconfirmed, the first
+//!   time a target answers, and its `import.seen_at` is not rewritten after
+//!   that (it would show every agent a change on each restart).
 //! - an **important** target bad for too long raises one question in
 //!   "waiting on Flynn"; it is dropped when the target is Up again.
 //!
@@ -224,6 +225,13 @@ where
         if let Some(a) = &cfg.asset {
             // a pinned asset: a text reading, since an import would make another
             return self.reading(a, "last-seen", &format!("answered at {}", at_ms / 1000));
+        }
+        // The asset already exists: leave it alone. Its import stamp holds
+        // the first answer, and rewriting only `seen_at` on every restart
+        // would tell every agent session the asset changed (FT-377). Last
+        // seen lives on the Up board.
+        if self.asset_of(cfg).is_some() {
+            return Ok(());
         }
         self.run(json!([{
             "op": "import_asset",

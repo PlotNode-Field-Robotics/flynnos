@@ -766,6 +766,23 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
     }
 }
 
+/// What the credential check of a hub's socket says.
+#[derive(Debug, PartialEq, Eq)]
+enum PeerCheck {
+    Mine,
+    /// The lookup failed: the peer is already gone, not a foreign user.
+    Gone,
+    Stranger,
+}
+
+fn peer_check(uid: io::Result<u32>, me: u32) -> PeerCheck {
+    match uid {
+        Ok(u) if u == me => PeerCheck::Mine,
+        Ok(_) => PeerCheck::Stranger,
+        Err(_) => PeerCheck::Gone,
+    }
+}
+
 /// One attempt to reach a hub.
 enum Attempt {
     Ready(Connected),
@@ -810,9 +827,13 @@ async fn try_connect(sock: &Path, hello: &Hello) -> Result<Attempt, String> {
         }
         Err(e) => return Err(format!("cannot connect to {}: {e}", sock.display())),
     };
-    match stream.peer_cred() {
-        Ok(c) if c.uid() == euid() => {}
-        _ => {
+    match peer_check(stream.peer_cred().map(|c| c.uid()), euid()) {
+        PeerCheck::Mine => {}
+        // the peer went away between accept and the credential check (a hub
+        // killed as we connect): macOS then fails the lookup. A hub going
+        // away, not a stranger: try again.
+        PeerCheck::Gone => return Ok(Attempt::Lost),
+        PeerCheck::Stranger => {
             return Err(format!(
                 "{} is served by another user; refusing it",
                 sock.display()
@@ -1105,6 +1126,14 @@ mod tests {
                 .config(false)
                 .human
         );
+    }
+
+    #[test]
+    fn a_failed_credential_lookup_is_a_hub_going_away_not_a_stranger() {
+        assert_eq!(peer_check(Ok(7), 7), PeerCheck::Mine);
+        assert_eq!(peer_check(Ok(8), 7), PeerCheck::Stranger);
+        let gone = io::Error::from(io::ErrorKind::NotConnected);
+        assert_eq!(peer_check(Err(gone), 7), PeerCheck::Gone);
     }
 
     #[test]

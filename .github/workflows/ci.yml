@@ -82,7 +82,7 @@ jobs:
           tar -xzf "$d/pdfium.tgz" -C "$d"
           echo "FLYNNOS_PDFIUM_LIB=$d/lib/libpdfium.so" >> "$GITHUB_ENV"
           echo "FLYNNOS_REQUIRE_PDFIUM=1" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
 
       # GEM CHECK, pull requests only: the things this PR adds or changes need
       # a written GEM page with a current spec_hash (docs/gem/README.md). It
