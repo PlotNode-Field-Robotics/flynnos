@@ -172,11 +172,13 @@ pub fn parse_ssh(args: &[String]) -> SshLine {
             s.key = Some(k.to_string());
             s.keys.push(k.to_string());
         } else if a == "-l" {
-            s.login = s.login.take().or_else(|| it.next().cloned());
+            let v = it.next().cloned();
+            s.login = s.login.take().or(v);
         } else if let Some(u) = a.strip_prefix("-l").filter(|u| !u.is_empty()) {
             s.login = s.login.take().or_else(|| Some(u.to_string()));
         } else if a == "-p" {
-            s.port = s.port.take().or_else(|| it.next().cloned());
+            let v = it.next().cloned();
+            s.port = s.port.take().or(v);
         } else if let Some(n) = a.strip_prefix("-p").filter(|n| !n.is_empty()) {
             s.port = s.port.take().or_else(|| Some(n.to_string()));
         } else if a == "-o" {
@@ -202,7 +204,11 @@ pub fn parse_ssh(args: &[String]) -> SshLine {
         .filter(|(k, _)| k == "identityfile")
         .map(|(_, v)| v.clone())
         .collect();
-    s.keys.extend(extra);
+    for k in extra {
+        if !s.keys.contains(&k) {
+            s.keys.push(k);
+        }
+    }
     s
 }
 
@@ -429,7 +435,10 @@ pub fn check(entries: &[Entry], p: &dyn Probe) -> Vec<Finding> {
             let pubp = PathBuf::from(format!("{}.pub", kp.display()));
             match p.read(&pubp).as_deref().and_then(pub_fingerprint) {
                 Some(fp) => {
-                    if let Some((other, _)) = seen_keys.iter().find(|(_, k)| *k == fp) {
+                    if let Some((other, _)) = seen_keys
+                        .iter()
+                        .find(|(sf, k)| *k == fp && *sf != e.surface)
+                    {
                         add(
                             Level::Fail,
                             "one key each",
@@ -613,7 +622,7 @@ impl Probe for System {
     fn host_known(&self, name: &str, file: Option<&str>) -> bool {
         let mut c = Command::new("ssh-keygen");
         c.args(["-F", name]);
-        if let Some(f) = file.and_then(|f| f.split_whitespace().next()) {
+        if let Some(f) = file.and_then(|f| f.split_whitespace().find(|f| *f != "none")) {
             c.arg("-f").arg(expand(f, self.home().as_deref()));
         }
         c.stdout(Stdio::null())
@@ -959,6 +968,31 @@ mod tests {
             parse_ssh(&line(&["-p22", "h"]).args).known_hosts_name("h"),
             "h"
         );
+        // a repeated -l / -p keeps the first and never eats the target
+        let s = parse_ssh(&line(&["-l", "a", "-l", "b", "-p", "22", "-p", "2222", "a@h"]).args);
+        assert_eq!(s.target.as_deref(), Some("a@h"));
+        assert_eq!(
+            (s.login.as_deref(), s.port.as_deref()),
+            (Some("a"), Some("22"))
+        );
+        // one key named twice is one key, not a shared one
+        let f = check(
+            &[line(&[
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-i",
+                "/k2",
+                "-i",
+                "/k2",
+                "-o",
+                "IdentityFile=/k2",
+                "flynnos@arcade.example",
+            ])],
+            &p,
+        );
+        assert!(fails(&f).is_empty(), "{:?}", fails(&f));
     }
 
     #[test]
