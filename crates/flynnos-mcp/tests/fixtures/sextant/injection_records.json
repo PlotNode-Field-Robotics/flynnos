@@ -147,7 +147,7 @@
      "ptr": "/changes/recent",
      "has": {
       "agent": "bot-x",
-      "prov": "outside"
+      "prov": "agent"
      }
     }
    ],
