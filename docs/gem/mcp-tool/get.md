@@ -2,7 +2,7 @@
 id: get
 kind: mcp-tool
 summary: Get items by id (several at once)
-spec_hash: bf084e1249aaefa7
+spec_hash: f11041e471e776ab
 ---
 
 # get
