@@ -153,6 +153,13 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
     return null;
   };
 
+  // the change stream: an empty, valid stream while signed in (the stand-in
+  // server would answer 401 and the page would re-check the session)
+  await page.route('**/events', async (route) => {
+    if (!state.signedIn) return json(route, 401, { error: 'sign_in_required' });
+    return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': synthetic\n\n' });
+  });
+
   await page.route('**/api/v1/**', async (route) => {
     const req = route.request();
     const path = new URL(req.url()).pathname.replace('/api/v1', '');
