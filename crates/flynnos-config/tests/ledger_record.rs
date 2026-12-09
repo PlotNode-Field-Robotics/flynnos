@@ -402,7 +402,7 @@ fn migrate_round_trips_and_keeps_the_old_file() {
             .permissions()
             .mode()
             & 0o7777,
-        0o640
+        0o600
     );
     // the new file generates the same flynnosd.toml, and only that file
     let c = Config::parse(&text).unwrap();

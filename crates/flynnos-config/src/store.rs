@@ -195,7 +195,7 @@ pub fn mode_owner(path: &Path) -> Result<(u32, u32, u32), String> {
         .map_err(|e| io(&format!("cannot look at {}", path.display()), e))?;
     if !m.is_file() {
         return Err(format!(
-            "{} is a link or not a regular file: refusing to copy it",
+            "{} is a symlink or not a regular file: refusing to copy it",
             path.display()
         ));
     }
