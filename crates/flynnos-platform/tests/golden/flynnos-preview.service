@@ -9,6 +9,8 @@ ExecStart=/usr/local/bin/flynnos-previewd --worker /usr/local/bin/flynnos-previe
 Restart=on-failure
 RestartSec=2s
 UMask=0077
+# Logs in FlynnOS's own journal namespace, like flynnosd.
+LogNamespace=flynnos
 
 # Its own user, made up at start and gone at stop.
 DynamicUser=yes
