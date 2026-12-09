@@ -64,12 +64,16 @@ fn core(cfg: flynnos_mcp::brief::BriefCfg) -> Core<MemStore> {
 }
 
 fn brief(c: &Core<MemStore>, agent: &str) -> Value {
+    brief_at(c, agent, Door::Local)
+}
+
+fn brief_at(c: &Core<MemStore>, agent: &str, door: Door) -> Value {
     let who = Ident {
         actor: Some(Actor {
             agent: agent.into(),
             session: format!("{agent}-conn"),
         }),
-        door: Door::Local,
+        door,
         scopes: None,
     };
     let r = c.call("brief", json!({}).as_object().cloned(), &who);
@@ -184,4 +188,33 @@ fn a_bad_seed_is_unusable_and_the_problem_text_has_no_key() {
     assert_eq!(load_key(&store, "absent").err(), Some(KeyProblem::Missing));
     assert!(for_hub(&data).card_key.is_none());
     let _ = std::fs::remove_dir_all(&data);
+}
+
+/// R7 (FT-365): a remote grant's principal is known without being listed
+/// (the list refuses `remote-` names); a local agent that is not listed
+/// still is not.
+#[test]
+fn a_remote_grant_is_known_but_a_local_stranger_is_not() {
+    let c = core(build(&file(), None));
+    let sc = brief_at(&c, "remote-claude", Door::Remote);
+    assert_eq!(sc["actor"]["known"], true);
+    assert!(
+        !sc["health"]["why"]
+            .to_string()
+            .contains("unknown_principal"),
+        "{}",
+        sc["health"]
+    );
+    // the name alone is not enough on the local door
+    let sc = brief_at(&c, "remote-claude", Door::Local);
+    assert_eq!(sc["actor"]["known"], false);
+    // a remote door with a non-grant name is not known either
+    let sc = brief_at(&c, "stranger", Door::Remote);
+    assert_eq!(sc["actor"]["known"], false);
+    let sc = brief_at(&c, "stranger", Door::Local);
+    assert!(
+        sc["health"]["why"]
+            .to_string()
+            .contains("unknown_principal")
+    );
 }

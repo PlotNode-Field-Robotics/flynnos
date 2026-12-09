@@ -36,6 +36,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "print the config file and the data, config and log dirs",
     ),
     (
+        "check-config",
+        "check-config",
+        "check the config file run would use, without starting the service",
+    ),
+    (
         "grants set-pin",
         "grants set-pin",
         "set or change the owner PIN typed on the consent page",
