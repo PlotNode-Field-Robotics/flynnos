@@ -4,6 +4,8 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("cli", "flynnos-bridge", include_str!("../../../docs/gem/cli/flynnos-bridge.md")),
     ("cli", "flynnos-exam_run", include_str!("../../../docs/gem/cli/flynnos-exam_run.md")),
     ("cli", "flynnos-mcp_--agent", include_str!("../../../docs/gem/cli/flynnos-mcp_--agent.md")),
+    ("cli", "flynnos-mcp_--allow-ops", include_str!("../../../docs/gem/cli/flynnos-mcp_--allow-ops.md")),
+    ("cli", "flynnos-mcp_--allow-tools", include_str!("../../../docs/gem/cli/flynnos-mcp_--allow-tools.md")),
     ("cli", "flynnos-mcp_--allowed-host", include_str!("../../../docs/gem/cli/flynnos-mcp_--allowed-host.md")),
     ("cli", "flynnos-mcp_--allowed-origin", include_str!("../../../docs/gem/cli/flynnos-mcp_--allowed-origin.md")),
     ("cli", "flynnos-mcp_--blob-quota", include_str!("../../../docs/gem/cli/flynnos-mcp_--blob-quota.md")),

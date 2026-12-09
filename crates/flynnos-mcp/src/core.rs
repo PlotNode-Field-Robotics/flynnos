@@ -159,6 +159,9 @@ pub struct Core<S: disc::Store> {
     pub key: Option<(Option<String>, crate::keyid::KeyCheck)>,
     /// Owner configuration for `brief` (goal, budget, rules, card key).
     pub brief_cfg: crate::brief::BriefCfg,
+    /// A narrow door's allowlist (FT-452): when set, only these tools and
+    /// plan/apply ops pass dispatch on this connection.
+    pub door_allow: Option<Arc<crate::hub::allow::DoorAllow>>,
 }
 
 /// Counts one call in flight until dropped.
@@ -271,6 +274,7 @@ where
             door: Door::Local,
             key: None,
             brief_cfg: Default::default(),
+            door_allow: None,
         }
     }
 
@@ -298,7 +302,21 @@ where
             door: self.door,
             key: self.key.clone(),
             brief_cfg: self.brief_cfg.clone(),
+            // a client's own door narrows that client; a fresh client of a
+            // narrowed core stays as narrow (its own plan list)
+            door_allow: self
+                .door_allow
+                .as_ref()
+                .map(|a| Arc::new(crate::hub::allow::DoorAllow::new(a.spec().clone()))),
         }
+    }
+
+    /// Narrow this core to a door's allowlist (`None` leaves it as it is).
+    pub fn with_door_allow(mut self, spec: Option<crate::hub::allow::AllowSpec>) -> Self {
+        if let Some(s) = spec {
+            self.door_allow = Some(Arc::new(crate::hub::allow::DoorAllow::new(s)));
+        }
+        self
     }
 
     /// Read (and report refused calls to) a shared log bus.
@@ -417,6 +435,18 @@ where
                 &[],
             );
         };
+        // a narrow door (FT-452): refused here, before any handler or TRON;
+        // `dispatch` logs the refusal like any other
+        if let Some(a) = &self.door_allow
+            && let Err(m) = a.check(name, args.as_ref())
+        {
+            return error(
+                "not_permitted",
+                m,
+                json!({"door_allow": a.spec().to_json()}),
+                &[],
+            );
+        }
         if let Some(need) = who.missing_scope(def.write) {
             return error(
                 "not_permitted",
@@ -481,6 +511,9 @@ where
             "upload" => self.upload(&args, who),
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         };
+        if let Some(a) = &self.door_allow {
+            a.note(name, r.structured_content.as_ref());
+        }
         self.log_reads(name, &ctx, &r);
         r
     }

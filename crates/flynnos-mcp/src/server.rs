@@ -119,6 +119,13 @@ where
             .catalog
             .iter()
             .filter(|t| who.may_use(t))
+            // a narrow door lists only what it lets through
+            .filter(|t| {
+                self.core
+                    .door_allow
+                    .as_ref()
+                    .is_none_or(|a| a.lists(t.name))
+            })
             .map(|t| t.to_tool())
             .collect();
         std::future::ready(Ok(ListToolsResult {

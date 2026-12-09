@@ -78,4 +78,14 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
         "DIR",
         "a directory upload may read local files from (repeatable; stdio without --data only)",
     ),
+    (
+        "--allow-tools",
+        "LIST",
+        "a narrow door: only these tools (comma-separated) for this connection; others are refused not_permitted and logged",
+    ),
+    (
+        "--allow-ops",
+        "LIST",
+        "with plan or apply in --allow-tools: the only op kinds their ops may carry (comma-separated); apply takes only this connection's own plans",
+    ),
 ];
