@@ -584,8 +584,8 @@ Round 2 is held until the reviewers' replies on Skills over MCP are in.
    - undo by change set.
 3. **"Show me" follow mode: yes, ON by default.** Flynn: "a major feature and I want it." It is look-only and never used on approval pages. Later it extends to showing on TVs, tablets and laptops (ties to FT-36, cast to screens).
 4. **HA's Install button** may install the latest signed FlynnOS build on ARCADE, with rollback.
-5. Passkey library (webauthn-rs with OpenSSL vs our own small pure-Rust verifier): **open**. Flynn asked for the pros.
-6. A page-rule (CSP) violation is crash-class in the UI tour (keeps F-040): **leaning yes**. Flynn asked how it affects CI and deploy speed.
+5. **Our own small pure-Rust passkey verifier** (Flynn 21:15: "lets write our own!"), built on proven Rust crypto crates (ring / RustCrypto). Scope: Flynn's passkeys, one relying party, ES256 and EdDSA. It checks the signature, challenge, origin and counter. It needs real-device fixtures, fuzzing in CI and an independent review. First an agent checks whether a maintained pure-Rust library now exists; if one does, use it. No OpenSSL (consistent with F-051.4).
+6. **A page-rule (CSP) violation is crash-class in the CI UI tour** (keeps F-040). Flynn: "still yes, agreed", after hearing it adds seconds to CI and only blocks real violations.
 7. **FlynnOS ↔ HA (final shape of F-063.3):**
    - one "FlynnOS" summary device in HA (needs-you, due today, overdue, next due, backup age), plus a per-asset HA device for assets with a "show in HA" switch (vehicles, generators, solar gear, computers);
    - HA's device registry *suggests* asset links and Flynn confirms by swipe; a linked asset shows live HA status and opens its HA page;
