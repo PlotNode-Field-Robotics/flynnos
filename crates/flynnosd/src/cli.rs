@@ -47,6 +47,15 @@ commands:
                       the running service applies them as the owner on the CLI channel):
     add-category <code> <label>   add a top-level category, e.g. saw \"S.A.W.\"
     apply <file>                  plan and apply a JSON list of ops as the owner
+    show <id> [<path>]            print a procedure as it would be confirmed: every file,
+                                  digest, front-matter keys (allowed-tools flagged); with
+                                  a path, that one file in full
+    confirm <id> [<digest>]       confirm a proposed rule, instruction or procedure; a
+                                  procedure needs the digest, copied from `owner show`
+    portal-enrol-link [--recovery] [--keep-other-passkeys]
+                                  print a one-time Portal enrol link (15 minutes): the first
+                                  passkey; --recovery signs out every session and removes the
+                                  other passkeys (add --keep-other-passkeys to only add a device)
   version | help
 
 flags:
@@ -62,6 +71,7 @@ install flags:   --user <name> (Linux service account, default flynnos), --no-st
 import flags:    --sha256 <hex> (refuse unless the archive digest matches)
 secrets flags:   add: --kind <kind>; rotate: --generate
 sextant flags:   keygen: --rotate
+owner flags:     portal-enrol-link: --recovery, --keep-other-passkeys
 grants flags:    approve: --scopes \"flynnos:read flynnos:write\", --label <name>; revoke: --all
 
 Moving Mac to ARCADE: `flynnosd export f.flynnosx` on the Mac, copy f.flynnosx
@@ -125,8 +135,25 @@ pub enum Secrets {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OwnerCmd {
-    AddCategory { code: String, label: String },
-    Apply { file: PathBuf },
+    AddCategory {
+        code: String,
+        label: String,
+    },
+    PortalEnrolLink {
+        recovery: bool,
+        keep_other_passkeys: bool,
+    },
+    Apply {
+        file: PathBuf,
+    },
+    Confirm {
+        id: String,
+        digest: Option<String>,
+    },
+    Show {
+        id: String,
+        path: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -162,6 +189,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut kind = None;
     let mut generate = false;
     let mut rotate = false;
+    let mut recovery = false;
+    let mut keep_other_passkeys = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut it = args.iter();
@@ -185,6 +214,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--kind" => kind = Some(value("--kind")?),
             "--generate" => generate = true,
             "--rotate" => rotate = true,
+            "--recovery" => recovery = true,
+            "--keep-other-passkeys" => keep_other_passkeys = true,
             "-h" | "--help" => positional.push("help".into()),
             "-V" | "--version" => positional.push("version".into()),
             s if s.starts_with("--") => return Err(format!("unknown flag {s}")),
@@ -213,6 +244,8 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             ("--kind", kind.is_some()),
             ("--generate", generate),
             ("--rotate", rotate),
+            ("--recovery", recovery),
+            ("--keep-other-passkeys", keep_other_passkeys),
         ] {
             if set && !allowed.contains(&flag) {
                 return Err(format!("{flag} does not apply to `{name}`"));
@@ -397,12 +430,28 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
         }
         "owner" => {
-            let sub = rest
-                .first()
-                .ok_or("`owner` needs one of: add-category, apply")?;
+            let sub = rest.first().ok_or(
+                "`owner` needs one of: add-category, apply, show, confirm, portal-enrol-link",
+            )?;
             let args = &rest[1..];
-            flags_ok(&[])?;
+            if sub == "portal-enrol-link" {
+                flags_ok(&["--recovery", "--keep-other-passkeys"])?;
+            } else {
+                flags_ok(&[])?;
+            }
             match (sub.as_str(), args) {
+                ("portal-enrol-link", []) => {
+                    if keep_other_passkeys && !recovery {
+                        return Err("--keep-other-passkeys only applies with --recovery".into());
+                    }
+                    Command::Owner(OwnerCmd::PortalEnrolLink {
+                        recovery,
+                        keep_other_passkeys,
+                    })
+                }
+                ("portal-enrol-link", _) => {
+                    return Err("`owner portal-enrol-link` takes no arguments".into());
+                }
                 ("add-category", [code, label]) => Command::Owner(OwnerCmd::AddCategory {
                     code: code.clone(),
                     label: label.clone(),
@@ -415,6 +464,39 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 }),
                 ("apply", _) => {
                     return Err("`owner apply` takes one argument: the ops file".into());
+                }
+                ("confirm", [id]) if id.starts_with("PRC-") => {
+                    return Err(
+                        "`owner confirm PRC-n` needs the digest you read: run `owner show PRC-n` and copy it"
+                            .into(),
+                    );
+                }
+                ("confirm", [id]) => Command::Owner(OwnerCmd::Confirm {
+                    id: id.clone(),
+                    digest: None,
+                }),
+                ("confirm", [id, digest]) => Command::Owner(OwnerCmd::Confirm {
+                    id: id.clone(),
+                    digest: Some(digest.clone()),
+                }),
+                ("show", [id]) => Command::Owner(OwnerCmd::Show {
+                    id: id.clone(),
+                    path: None,
+                }),
+                ("show", [id, path]) => Command::Owner(OwnerCmd::Show {
+                    id: id.clone(),
+                    path: Some(path.clone()),
+                }),
+                ("show", _) => {
+                    return Err(
+                        "`owner show` takes an id, like PRC-3, and maybe one of its file paths"
+                            .into(),
+                    );
+                }
+                ("confirm", _) => {
+                    return Err(
+                        "`owner confirm` takes an id and, for a procedure, its digest".into(),
+                    );
                 }
                 (other, _) => return Err(format!("unknown `owner {other}` (try `flynnosd help`)")),
             }
@@ -542,8 +624,94 @@ mod tests {
             })
         );
         assert!(p(&["owner"]).is_err());
+        // the Portal enrol link: first by default, recovery by flag
+        assert_eq!(
+            p(&["owner", "portal-enrol-link"]).unwrap().command,
+            Command::Owner(OwnerCmd::PortalEnrolLink {
+                recovery: false,
+                keep_other_passkeys: false
+            })
+        );
+        assert_eq!(
+            p(&["owner", "portal-enrol-link", "--recovery"])
+                .unwrap()
+                .command,
+            Command::Owner(OwnerCmd::PortalEnrolLink {
+                recovery: true,
+                keep_other_passkeys: false
+            })
+        );
+        assert_eq!(
+            p(&[
+                "--keep-other-passkeys",
+                "owner",
+                "portal-enrol-link",
+                "--recovery"
+            ])
+            .unwrap()
+            .command,
+            Command::Owner(OwnerCmd::PortalEnrolLink {
+                recovery: true,
+                keep_other_passkeys: true
+            })
+        );
+        assert!(
+            p(&["owner", "portal-enrol-link", "--keep-other-passkeys"])
+                .unwrap_err()
+                .contains("--recovery")
+        );
+        assert!(p(&["owner", "portal-enrol-link", "extra"]).is_err());
+        // the flags belong to that command alone
+        assert!(
+            p(&["owner", "apply", "o.json", "--recovery"])
+                .unwrap_err()
+                .contains("does not apply")
+        );
+        assert!(p(&["status", "--keep-other-passkeys"]).is_err());
         assert!(p(&["owner", "add-category", "x"]).is_err());
         assert!(p(&["owner", "apply"]).is_err());
+        assert_eq!(
+            p(&["owner", "confirm", "RL-2"]).unwrap().command,
+            Command::Owner(OwnerCmd::Confirm {
+                id: "RL-2".into(),
+                digest: None
+            })
+        );
+        // a procedure is confirmed only with the digest read
+        assert!(
+            p(&["owner", "confirm", "PRC-2"])
+                .unwrap_err()
+                .contains("owner show")
+        );
+        assert_eq!(
+            p(&["owner", "show", "PRC-2"]).unwrap().command,
+            Command::Owner(OwnerCmd::Show {
+                id: "PRC-2".into(),
+                path: None
+            })
+        );
+        assert_eq!(
+            p(&["owner", "show", "PRC-2", "references/a.md"])
+                .unwrap()
+                .command,
+            Command::Owner(OwnerCmd::Show {
+                id: "PRC-2".into(),
+                path: Some("references/a.md".into())
+            })
+        );
+        assert!(p(&["owner", "show"]).is_err());
+        assert!(p(&["owner", "show", "a", "b", "c"]).is_err());
+        assert_eq!(
+            p(&["owner", "confirm", "PRC-2", "sha256:ab"])
+                .unwrap()
+                .command,
+            Command::Owner(OwnerCmd::Confirm {
+                id: "PRC-2".into(),
+                digest: Some("sha256:ab".into())
+            })
+        );
+        assert!(p(&["owner", "confirm"]).is_err());
+        assert!(p(&["owner", "confirm", "a", "b", "c"]).is_err());
         assert!(p(&["owner", "nope"]).unwrap_err().contains("unknown"));
     }
 

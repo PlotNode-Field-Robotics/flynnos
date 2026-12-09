@@ -11,6 +11,8 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     ("@health", 1),
     (crate::view::REGISTRY, 1),
     (crate::orientation::REGISTRY, 1),
+    // `@skill` and `@skill/<name>[@sha256:<hex>]`
+    (crate::skills::REGISTRY, 1),
     ("@gem", 1),
     // `@gem/<kind>/<slug>`
     ("@gem/page", 1),
@@ -77,5 +79,15 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
         "--upload-root",
         "DIR",
         "a directory upload may read local files from (repeatable; stdio without --data only)",
+    ),
+    (
+        "--allow-tools",
+        "LIST",
+        "a narrow door: only these tools (comma-separated) for this connection; others are refused not_permitted and logged",
+    ),
+    (
+        "--allow-ops",
+        "LIST",
+        "with plan or apply in --allow-tools: the only op kinds their ops may carry (comma-separated); apply takes only this connection's own plans",
     ),
 ];
