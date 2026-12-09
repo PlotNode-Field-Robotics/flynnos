@@ -1,5 +1,8 @@
 import { expect, test } from './fixtures';
 
+// this file is about the worker, so it is the one place it is allowed
+test.use({ serviceWorkers: 'allow' });
+
 test('the installed shell opens with no network', async ({ page, context }) => {
   await page.goto('/');
   // wait for the worker to be active and to have cached the shell

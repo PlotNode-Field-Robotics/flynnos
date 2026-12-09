@@ -19,7 +19,6 @@
   import { checkSession } from '../lib/status.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
   import type { SecurityPage } from '../lib/types';
-  import { passkeysSupported } from '../lib/webauthn';
 
   class NameMissing extends Error {}
 
@@ -36,7 +35,6 @@
   let problem = $state('');
   let pending = $state<Pending>(null);
   let newLabel = $state('This device');
-  const supported = passkeysSupported();
 
   const when = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   const at = (ms: number | null) => (ms ? when.format(new Date(ms)) : 'never');
@@ -146,7 +144,7 @@
         </label>
         <p class="hint">Face ID is asked twice: once to check it is you, once to make the new passkey.</p>
         <div class="toolbar">
-          <button class="btn btn-primary" type="button" disabled={busy || !supported} onclick={runPending}>
+          <button class="btn btn-primary" type="button" disabled={busy} onclick={runPending}>
             Add with Face ID
           </button>
           <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (pending = null)}>Cancel</button>
@@ -178,7 +176,7 @@
               <span class="hint">Added {at(p.created)} · last used {at(p.last_used)}{p.backup_eligible ? ' · synced' : ''}</span>
             </div>
             {#if is('passkey', p.id)}
-              <button class="btn btn-danger" type="button" disabled={busy || !supported} onclick={runPending}>
+              <button class="btn btn-danger" type="button" disabled={busy} onclick={runPending}>
                 Remove with Face ID
               </button>
               <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (pending = null)}>Cancel</button>
@@ -239,7 +237,7 @@
               </span>
             </div>
             {#if is('token', t.id)}
-              <button class="btn btn-danger" type="button" disabled={busy || !supported} onclick={runPending}>
+              <button class="btn btn-danger" type="button" disabled={busy} onclick={runPending}>
                 Revoke with Face ID
               </button>
               <button class="btn btn-quiet" type="button" disabled={busy} onclick={() => (pending = null)}>Cancel</button>

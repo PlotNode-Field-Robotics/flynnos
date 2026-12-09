@@ -38,7 +38,11 @@
   bind:this={dlg}
   data-palette
   aria-label="Commands"
-  onclose={() => (palette.open = false)}
+  onclose={() => {
+    palette.open = false;
+    // some browsers keep focus on the hidden field, which would swallow keys
+    input?.blur();
+  }}
   onclick={backdrop}
 >
   <div class="head">

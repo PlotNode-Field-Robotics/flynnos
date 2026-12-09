@@ -78,6 +78,9 @@ export function sayError(e: unknown): string {
     if (e.name === 'NotAllowedError' || e.name === 'AbortError') {
       return 'Cancelled, or the passkey check timed out. Nothing changed.';
     }
+    if (e.name === 'NotSupportedError') {
+      return 'This browser cannot use passkeys here. Open FlynnOS in Safari or Chrome at its own https address.';
+    }
     if (e.name === 'InvalidStateError') {
       return 'This device already has a passkey for FlynnOS. Nothing changed.';
     }

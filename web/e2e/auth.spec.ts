@@ -29,6 +29,7 @@ test('enrol with no link, or a cut-short one, says so and offers sign-in', async
   await mockApi(page);
   await page.goto('/enrol');
   await expect(page.getByRole('alert')).toContainText('needs a one-time link');
+  await page.goto('about:blank'); // a new load, as opening a link is (a # change alone is not)
   await page.goto('/enrol#abc');
   await expect(page.getByRole('alert')).toContainText('not shaped like an enrol link');
   await page.getByRole('button', { name: 'Back to sign in' }).click();

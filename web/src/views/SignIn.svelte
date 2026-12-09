@@ -41,7 +41,7 @@
     <span class="pulse" aria-hidden="true"></span>{line}
   </p>
   <div class="actions">
-    <button class="btn btn-primary" type="button" disabled={busy || !supported} onclick={go}>
+    <button class="btn btn-primary" type="button" disabled={busy} onclick={go}>
       {busy ? 'Waiting for Face ID' : 'Sign in with a passkey'}
     </button>
     {#if status.auth === 'unreachable'}

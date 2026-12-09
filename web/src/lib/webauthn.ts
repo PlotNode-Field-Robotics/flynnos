@@ -57,6 +57,7 @@ export interface AttestationOut {
  * credential: the phone offers the passkey it holds for this site.
  */
 export async function getAssertion(opts: RequestOptionsReply): Promise<AssertionOut> {
+  if (!passkeysSupported()) throw new DOMException('no passkeys here', 'NotSupportedError');
   const p = opts.publicKey;
   const allow = descriptors(p.allowCredentials);
   const cred = await navigator.credentials.get({
@@ -82,6 +83,7 @@ export async function getAssertion(opts: RequestOptionsReply): Promise<Assertion
 
 /** Make a new passkey (enrol, or add another). */
 export async function createAttestation(opts: CreationOptionsReply): Promise<AttestationOut> {
+  if (!passkeysSupported()) throw new DOMException('no passkeys here', 'NotSupportedError');
   const p = opts.publicKey;
   const exclude = descriptors(p.excludeCredentials);
   const cred = await navigator.credentials.create({

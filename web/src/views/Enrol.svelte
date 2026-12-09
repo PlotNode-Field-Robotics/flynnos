@@ -84,7 +84,7 @@
           required
         />
       </label>
-      <button class="btn btn-primary" type="submit" disabled={busy || !supported}>
+      <button class="btn btn-primary" type="submit" disabled={busy}>
         {busy ? 'Waiting for Face ID' : 'Make the passkey'}
       </button>
     </form>
