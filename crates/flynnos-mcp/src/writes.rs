@@ -1682,9 +1682,15 @@ mod compact_tests {
         let mut rows: Vec<Value> = (0..20)
             .map(|i| json!({"i": i, "op": "update", "at": format!("/ops/0/targets/FT-{i}"), "no_change": true}))
             .collect();
-        rows.push(json!({"i": 20, "op": "update", "at": "/ops/1", "changes": [{"field": "status"}]}));
-        rows.insert(0, json!({"op": "bulk", "at": "/ops/0", "count": 20, "targets": {"FT-1": "v:1"}}));
-        let warns = vec![json!({"path": "/ops/0/targets/FT-3/fields/x", "code": "w", "message": "m"})];
+        rows.push(
+            json!({"i": 20, "op": "update", "at": "/ops/1", "changes": [{"field": "status"}]}),
+        );
+        rows.insert(
+            0,
+            json!({"op": "bulk", "at": "/ops/0", "count": 20, "targets": {"FT-1": "v:1"}}),
+        );
+        let warns =
+            vec![json!({"path": "/ops/0/targets/FT-3/fields/x", "code": "w", "message": "m"})];
         let (kept, dropped) = slim_preview(rows.clone(), &warns);
         assert_eq!(dropped, 19);
         assert_eq!(kept.len(), 3, "{kept:?}");

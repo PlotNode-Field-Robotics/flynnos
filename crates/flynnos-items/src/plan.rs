@@ -66,6 +66,8 @@ pub enum Op {
         expected: Option<u32>,
         set: FieldMap,
         unset: Vec<String>,
+        /// Text added to the end of the current body after a newline (FT-335).
+        append_body: Option<String>,
     },
     Move {
         id: u64,
@@ -1341,7 +1343,18 @@ impl<'a> Parser<'a> {
                 }
             }
             "update" => {
-                self.only_keys(o, &["op", "id", "expected_version", "set", "unset"], path);
+                self.only_keys(
+                    o,
+                    &[
+                        "op",
+                        "id",
+                        "expected_version",
+                        "set",
+                        "unset",
+                        "append_body",
+                    ],
+                    path,
+                );
                 let new = self.new_target(o, path);
                 let (id, expected) = if new.is_some() {
                     (None, None)
@@ -1379,7 +1392,34 @@ impl<'a> Parser<'a> {
                         unset.push(k);
                     }
                 }
-                if set.is_empty() && unset.is_empty() && self.problems.len() == n0 {
+                let mut append_body = None;
+                match o.get("append_body") {
+                    None => {}
+                    Some(Value::String(t)) if !t.is_empty() => {
+                        if new.is_some() {
+                            self.bad(
+                                &format!("{path}/append_body"),
+                                "append_body is for items that already exist; set body in the create",
+                            );
+                        } else if set.contains_key("body") || unset.iter().any(|u| u == "body") {
+                            self.bad(
+                                &format!("{path}/append_body"),
+                                "append_body cannot be combined with set.body or unset body",
+                            );
+                        } else {
+                            append_body = Some(t.clone());
+                        }
+                    }
+                    Some(_) => self.bad(
+                        &format!("{path}/append_body"),
+                        "append_body must be a non-empty string",
+                    ),
+                }
+                if set.is_empty()
+                    && unset.is_empty()
+                    && append_body.is_none()
+                    && self.problems.len() == n0
+                {
                     self.problems.push(
                         Problem::new(path, "invalid_argument", "an update must set or unset at least one field")
                             .fix("{\"op\":\"update\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"set\":{\"status\":\"doing\"}}"),
@@ -1400,6 +1440,7 @@ impl<'a> Parser<'a> {
                             expected,
                             set,
                             unset,
+                            append_body,
                         },
                         _ => return None,
                     }
@@ -2147,7 +2188,13 @@ pub fn parse_ops_partial(
                 // once, however many values hit them; the op keeps its
                 // values/k source for plan-time rows
                 let n0 = p.problems.len();
-                let parsed = p.parse_op(&inst, &format!("{path}/template"));
+                let tp = format!("{path}/template");
+                let was_capture = p.captures.contains(&tp);
+                let parsed = p.parse_op(&inst, &tp);
+                if !was_capture && p.captures.remove(&tp) {
+                    // the capture marker follows the op's per-value source
+                    p.captures.insert(sp.clone());
+                }
                 let fresh: Vec<Problem> = p.problems.drain(n0..).collect();
                 for pr in fresh {
                     if !p
@@ -3025,7 +3072,8 @@ impl<'a> Sim<'a> {
                     expected,
                     set,
                     unset,
-                } => self.update(i, path, *id, *expected, set, unset),
+                    append_body,
+                } => self.update(i, path, *id, *expected, set, unset, append_body.as_deref()),
                 Op::Move {
                     id,
                     expected,
@@ -3743,6 +3791,7 @@ impl<'a> Sim<'a> {
         !self.schema.is_waiting_status(ks, to) && merged.remove("waiting_on").is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
         i: usize,
@@ -3751,6 +3800,7 @@ impl<'a> Sim<'a> {
         expected: Option<u32>,
         set_in: &FieldMap,
         unset: &[String],
+        append_body: Option<&str>,
     ) {
         self.add_count("update");
         let mut set = set_in.clone();
@@ -3760,6 +3810,9 @@ impl<'a> Sim<'a> {
             .chain(unset.iter())
             .map(|k| format!("/fields/{k}"))
             .collect();
+        if append_body.is_some() {
+            wanted.push("/fields/body".into());
+        }
         // a status change may clear waiting_on (FT-380): a concurrent change
         // to it must conflict, not be cleared unseen
         let can_wait = self
@@ -3785,6 +3838,15 @@ impl<'a> Sim<'a> {
         let Some(mut ks) = self.schema.kind(&it.kind).cloned() else {
             return;
         };
+        if let Some(t) = append_body {
+            let old = it.fields.get("body").and_then(Value::as_str).unwrap_or("");
+            let new = if old.is_empty() {
+                t.to_owned()
+            } else {
+                format!("{old}\n{t}")
+            };
+            set.insert("body".into(), Value::String(new));
+        }
         let old_ks = ks.clone();
         let mut base = it.fields.clone();
         let mut kc: Option<KindPlan> = None;
@@ -3906,6 +3968,25 @@ impl<'a> Sim<'a> {
                 json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "no_change": true}),
             );
             return;
+        }
+        if append_body.is_none()
+            && let (Some(Value::String(new)), Some(Value::String(old))) =
+                (set.get("body"), it.fields.get("body"))
+        {
+            let (n, o) = (new.chars().count(), old.chars().count());
+            if o > 0 && n * 2 < o {
+                self.warnings.push(Warning {
+                    path: format!("{path}/set/body"),
+                    code: "body_shrinks",
+                    message: format!(
+                        "set.body replaces the whole body of {}: {o} characters become {n}; to add text use append_body",
+                        self.id_s(id)
+                    ),
+                    score: None,
+                    rule: None,
+                    gem: None,
+                });
+            }
         }
         if let Some(t) = set.get("tags") {
             let had = tag_list(it.fields.get("tags"));
@@ -4197,7 +4278,13 @@ impl<'a> Sim<'a> {
         let op = if remove { "untag" } else { "tag" };
         self.add_count(op);
         let ok = match expected {
-            Some(e) => self.target(id, Some(e).filter(|e| *e != 0), path, vec!["/fields/tags".into()], true),
+            Some(e) => self.target(
+                id,
+                Some(e).filter(|e| *e != 0),
+                path,
+                vec!["/fields/tags".into()],
+                true,
+            ),
             None => self.target_free(id, path, true),
         };
         if !ok {
@@ -4446,7 +4533,13 @@ impl<'a> Sim<'a> {
         let f = match from {
             Ref::Id(id) => {
                 let ok = match expected {
-                    Some(e) => self.target(*id, Some(e).filter(|e| *e != 0), path, vec!["/links".into()], false),
+                    Some(e) => self.target(
+                        *id,
+                        Some(e).filter(|e| *e != 0),
+                        path,
+                        vec!["/links".into()],
+                        false,
+                    ),
                     None => self.target_free(*id, path, false),
                 };
                 if ok { Some(Tgt::Item(*id)) } else { None }
@@ -5459,7 +5552,15 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             expected,
             set,
             unset,
-        } => json!({"op":"update","id":id,"v":expected.unwrap_or(0),"set":set,"unset":unset}),
+            append_body,
+        } => {
+            let mut j =
+                json!({"op":"update","id":id,"v":expected.unwrap_or(0),"set":set,"unset":unset});
+            if let Some(t) = append_body {
+                j["append_body"] = json!(t);
+            }
+            j
+        }
         Op::Move {
             id,
             expected,
@@ -5495,7 +5596,8 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             resolution,
             status,
         } => {
-            let mut j = json!({"op":"close","id":id,"v":expected.unwrap_or(0),"resolution":resolution});
+            let mut j =
+                json!({"op":"close","id":id,"v":expected.unwrap_or(0),"resolution":resolution});
             if let Some(st) = status {
                 j["status"] = json!(st);
             }
@@ -5981,7 +6083,10 @@ mod tests {
             "{e:?}"
         );
         assert!(!e.is_empty());
-        let n = e.iter().filter(|p| p.path == e[0].path && p.message == e[0].message).count();
+        let n = e
+            .iter()
+            .filter(|p| p.path == e[0].path && p.message == e[0].message)
+            .count();
         assert_eq!(n, 1, "{e:?}");
     }
 
@@ -5998,8 +6103,50 @@ mod tests {
             ]),
         )
         .unwrap();
-        assert!(matches!(ops[0].op, Op::Update { expected: Some(3), .. }));
+        assert!(matches!(
+            ops[0].op,
+            Op::Update {
+                expected: Some(3),
+                ..
+            }
+        ));
         assert!(matches!(ops[1].op, Op::Update { expected: None, .. }));
+    }
+
+    /// A for_each of captures counts only against the op limit: past
+    /// MAX_CREATES values it is not refused as too many creates. The tags
+    /// make each op a capture shape that only a `capture` op (not a plain
+    /// create) may leave out of the create count.
+    #[test]
+    fn for_each_of_more_than_fifty_captures_is_not_too_many_creates() {
+        let s = TestSchema::default().with_capture();
+        let n = MAX_CREATES + 10;
+        let values: Vec<String> = (0..n).map(|i| format!("note {i}")).collect();
+        let (ops, problems) = parse_ops_partial(
+            &s,
+            None,
+            &json!([{"op":"for_each","values":values,
+                "template":{"op":"capture","title":"{value}","tags":["inbox"]}}]),
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(ops.len(), n);
+        assert!(
+            ops.iter()
+                .all(|o| !is_capture(&s, &o.op) && is_capture_shape(&s, &o.op))
+        );
+        // the same ops written as plain creates still count
+        let (_, problems) = parse_ops_partial(
+            &s,
+            None,
+            &json!([{"op":"for_each","values":values,
+                "template":{"op":"create","kind":"task","fields":{"title":"{value}","tags":["inbox"]}}}]),
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.message.contains("too many creates")),
+            "{problems:?}"
+        );
     }
 
     #[test]
