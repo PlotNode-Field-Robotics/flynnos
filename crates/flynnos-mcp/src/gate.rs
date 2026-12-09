@@ -104,8 +104,15 @@ where
     /// bound that cannot trip the limit), so the history scan runs only for
     /// a session that is far behind.
     fn events_by_others(&self, sid: &str, cursor: Option<u64>) -> u64 {
+        self.others_since(sid, cursor, self.brief_cfg.stale_after_events)
+    }
+
+    /// Events by others since `cursor`; exact above `limit`, else the cheap
+    /// upper bound `head - cursor` (which cannot exceed `limit`). The gate
+    /// uses `stale_after_events` as the limit, the footer `drift_quiet - 1`,
+    /// so both share one count and one basis.
+    fn others_since(&self, sid: &str, cursor: Option<u64>, limit: u64) -> u64 {
         let Some(c) = cursor else { return 0 };
-        let limit = self.brief_cfg.stale_after_events;
         self.store.read(|v, _| {
             let dist = v.last_seq.saturating_sub(c);
             if dist <= limit {
@@ -276,15 +283,55 @@ where
 
     // ---------------------------------------------------------------- footer
 
-    /// `health.safe` for a caller: `no` for an open safety retraction or a
-    /// degraded store, `partial` for an open behavioural one, an unsigned
-    /// card or an unknown principal, else `yes` (same rule as `brief`).
-    fn health_safe(&self, agent: Option<&str>, ack_open: &[Retraction]) -> Safe {
+    /// The one `health.safe` rule, used by the brief health block, the card
+    /// (in `brief`, in `get @card` and the resource) and the footer.
+    ///
+    /// Durable inputs, the same for every caller of the same state: the
+    /// session's open ack-required retractions, a degraded sextant store, an
+    /// unsigned card (no key) and an unknown principal. A remote grant's
+    /// agent (`remote-<client>`) is named by its grant, so the remote door
+    /// makes it known. `transient` is for causes that exist only inside one
+    /// `brief` call (`wake_outdated`, `session_replaced`); only `brief`
+    /// passes it. Returns the answer and the `why` codes for the durable
+    /// causes (closed list of spec section 3).
+    pub(crate) fn safe_state(
+        &self,
+        who: &Ident,
+        ack_open: &[Retraction],
+        transient: bool,
+    ) -> (Safe, std::collections::BTreeSet<&'static str>) {
         let cfg = &self.brief_cfg;
-        let degraded = self.sextant.as_ref().is_some_and(|s| s.degraded());
-        let known = cfg.principals.is_empty()
+        let agent = who.actor.as_ref().map(|a| a.agent.as_str());
+        let from_grant = who.door == flynnos_sextant::Door::Remote
+            && agent.is_some_and(|a| a.starts_with("remote-"));
+        let known = from_grant
+            || cfg.principals.is_empty()
             || agent.is_some_and(|a| cfg.principals.iter().any(|p| p == a));
-        safe_from(ack_open, degraded, cfg.card_key.is_none() || !known)
+        let degraded = self.sextant.as_ref().is_some_and(|s| s.degraded());
+        let mut why = std::collections::BTreeSet::new();
+        if !known {
+            why.insert("unknown_principal");
+        }
+        if degraded {
+            why.insert("store_degraded");
+        }
+        if ack_open
+            .iter()
+            .any(|r| r.class == flynnos_sextant::RClass::Safety)
+        {
+            why.insert("ack_safety");
+        }
+        if ack_open
+            .iter()
+            .any(|r| r.class == flynnos_sextant::RClass::Behavioural)
+        {
+            why.insert("ack_behavioural");
+        }
+        if cfg.card_key.is_none() {
+            why.insert("card_unsigned");
+        }
+        let other = transient || !known || cfg.card_key.is_none();
+        (safe_from(ack_open, degraded, other), why)
     }
 
     /// Append the drift footer as the last content block (spec section 9).
@@ -339,12 +386,36 @@ where
             .filter(|x| x.class.ack_required())
             .cloned()
             .collect();
+        // a brief call's footer repeats the answer the brief itself gave
+        // (it may include one-call causes); every other call uses the
+        // durable state, which is what `get @card` shows too
+        let footer_safe = (name == "brief")
+            .then(|| {
+                sc.and_then(|v| v.pointer("/health/safe"))
+                    .and_then(Value::as_str)
+            })
+            .flatten()
+            .and_then(|s| match s {
+                "yes" => Some(Safe::Yes),
+                "partial" => Some(Safe::Partial),
+                "no" => Some(Safe::No),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.safe_state(who, &ack_open, false).0);
+        let drift = session.as_ref().map_or(0, |s| {
+            self.others_since(
+                &s.id,
+                s.cursor,
+                self.brief_cfg.drift_quiet.saturating_sub(1),
+            )
+        });
         let text = footer(&FooterIn {
             head,
             has_session: session.is_some(),
             cursor: session.as_ref().and_then(|s| s.cursor),
             open: &open,
-            safe: self.health_safe(agent, &ack_open),
+            safe: footer_safe,
+            drift,
             drift_quiet: self.brief_cfg.drift_quiet,
             gate: note.gate.as_ref(),
         });
@@ -378,7 +449,7 @@ where
                 .collect(),
             _ => Vec::new(),
         };
-        let safe = match self.health_safe(agent, &ack_open) {
+        let safe = match self.safe_state(who, &ack_open, false).0 {
             Safe::Yes => CardSafe::Yes,
             Safe::Partial => CardSafe::Partial,
             Safe::No => CardSafe::No,
