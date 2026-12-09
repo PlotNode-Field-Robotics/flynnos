@@ -103,7 +103,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search (look up, locate), list and count items (tasks, epics, tickets) by kind, status, tag, text, blocked, closed or filter. Returns compact rows (v = expected_version) and cursor. Examples: {\"queries\":[{\"text\":\"login\"}]}; {\"queries\":[{\"filter\":{\"updated\":{\"gte\":\"2026-12-01\"}}}]} (updated: ms or home-zone date). Queries share max_bytes (see next_cursor, skipped_queries). view:logs = log feed.".into(),
+            description: "Search, list and count items (tasks, epics, tickets) by kind, status, tag, text, blocked, closed or filter. Returns rows (v = expected_version) and cursor. Examples: {\"queries\":[{\"text\":\"login\"}]}; {\"queries\":[{\"filter\":{\"updated\":{\"gte\":\"2026-12-01\"}}}]} (updated: ms or home-zone date). view:logs = log feed.".into(),
             schema: {
                 // Everything is a batch: one query is a one-item list. The
                 // Query schema is inline (it is used once; no $ref needed).
@@ -126,7 +126,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "get",
             title: "Get items by id (several at once)",
-            description: "Get (read, open, load) up to 50 items by id at once: details, current version. views: summary (default, small), work (what you need to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. Registry @system: this machine's CPU, memory, disk, power and links (view full adds sparklines). @logs: log counts. @devices: device list; @device/<id>: its ops. @view/sha256:<hex>: a stored file in the viewer (/page/N, /text). Also @kinds, @categories, @tags, @sessions. Read-only.".into(),
+            description: "Get (read, open, load) up to 50 items by id: details, current version. views: summary (default), work (to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. Registry @system: this machine's CPU, memory, disk, power and links (full adds sparklines). @logs: log counts. @devices: device list; @device/<id>: its ops. @view/sha256:<hex>: a stored file in the viewer (/page/N, /text). Also @kinds, @categories, @tags, @sessions. Read-only.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "view":{"type":"string","enum":["summary","work","full","history"]},

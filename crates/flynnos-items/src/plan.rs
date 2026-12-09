@@ -585,13 +585,24 @@ impl<'a> Parser<'a> {
                 None
             }
             None if required => {
+                // Name the op's own item, not a fixed example.
+                let fix = match o.get("id").and_then(Value::as_str) {
+                    Some(h) if h.starts_with('$') => format!(
+                        "{h} is created in this plan: a new item needs no expected_version (only an existing item does)"
+                    ),
+                    Some(id) if parse_id(self.schema, id).is_ok() => format!(
+                        "get {{\"ids\":[\"{id}\"]}} returns v; send it back as expected_version"
+                    ),
+                    _ => "get the item by id; it returns v; send it back as expected_version"
+                        .to_owned(),
+                };
                 self.problems.push(
                     Problem::new(
                         format!("{path}/expected_version"),
                         "version_required",
                         "expected_version is required: read the item and pass its v",
                     )
-                    .fix("get {\"ids\":[\"FT-1\"]} returns v; send it back as expected_version"),
+                    .fix(fix),
                 );
                 None
             }
@@ -1624,29 +1635,51 @@ fn parse_ops_scoped(
     scope: Option<(&View, i64)>,
     ops: &Value,
 ) -> Result<Vec<SrcOp>, Vec<Problem>> {
+    let (out, problems) = parse_ops_partial(schema, scope, ops);
+    if problems.is_empty() {
+        Ok(out)
+    } else {
+        Err(problems)
+    }
+}
+
+/// Parse as much as is shape-valid: the ops that parsed cleanly, and every
+/// shape problem of the rest. A problem at `/ops` itself (not a list, empty,
+/// too many ops) is a batch-level one: nothing else is worth checking.
+pub fn parse_ops_partial(
+    schema: &dyn Schema,
+    scope: Option<(&View, i64)>,
+    ops: &Value,
+) -> (Vec<SrcOp>, Vec<Problem>) {
     let mut p = Parser {
         schema,
         scope,
         problems: Vec::new(),
     };
     let Some(arr) = ops.as_array() else {
-        return Err(vec![Problem::new(
-            "/ops",
-            "invalid_argument",
-            "ops must be a list of operations",
-        )]);
-    };
-    if arr.is_empty() {
-        return Err(vec![
-            Problem::new(
+        return (
+            Vec::new(),
+            vec![Problem::new(
                 "/ops",
                 "invalid_argument",
-                "ops is empty; a plan needs at least one operation",
-            )
-            .fix(
-                "{\"ops\":[{\"op\":\"create\",\"kind\":\"task\",\"fields\":{\"title\":\"...\"}}]}",
-            ),
-        ]);
+                "ops must be a list of operations",
+            )],
+        );
+    };
+    if arr.is_empty() {
+        return (
+            Vec::new(),
+            vec![
+                Problem::new(
+                    "/ops",
+                    "invalid_argument",
+                    "ops is empty; a plan needs at least one operation",
+                )
+                .fix(
+                    "{\"ops\":[{\"op\":\"create\",\"kind\":\"task\",\"fields\":{\"title\":\"...\"}}]}",
+                ),
+            ],
+        );
     }
     let mut out: Vec<SrcOp> = Vec::new();
     for (i, e) in arr.iter().enumerate() {
@@ -1792,10 +1825,86 @@ fn parse_ops_scoped(
             format!("too many links: {links} (limit {MAX_LINKS}); split the batch"),
         );
     }
-    if p.problems.is_empty() {
-        Ok(out)
-    } else {
-        Err(p.problems)
+    (out, p.problems)
+}
+
+/// Plan what parsed, and fold the shape problems of the rest in, so one call
+/// reports shape and semantic problems together. Semantic checks need a
+/// shape-valid op, so they run on every op that parsed. A batch-level problem
+/// (path `/ops`) stops there: the ops list itself is unusable.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_partial(
+    schema: &dyn Schema,
+    view: &View,
+    now: i64,
+    actor: &Actor,
+    owner: bool,
+    presented: Option<&Presented>,
+    ops: &Value,
+    parsed: (Vec<SrcOp>, Vec<Problem>),
+) -> Result<Planned, Refused> {
+    let (good, shape) = parsed;
+    if shape.is_empty() {
+        return plan_parsed_as(schema, view, now, actor, owner, presented, good);
+    }
+    let mut problems = shape;
+    if good.is_empty() || problems.iter().any(|p| p.path == "/ops") {
+        return Err(Refused {
+            problems,
+            ..Default::default()
+        });
+    }
+    // A handle declared by an op that failed its shape check is unknown to
+    // the simulation; do not report its users as "not defined".
+    let mut declared = BTreeSet::new();
+    collect_handles(ops, &mut declared);
+    for so in &good {
+        if let Some(h) = op_handle(&so.op) {
+            declared.remove(h);
+        }
+    }
+    let (sem, conflicts) = match plan_parsed_as(schema, view, now, actor, owner, presented, good) {
+        Ok(_) => (Vec::new(), Vec::new()),
+        Err(r) => (r.problems, r.conflicts),
+    };
+    problems.extend(sem.into_iter().filter(|p| {
+        !declared
+            .iter()
+            .any(|h| p.message.starts_with(&format!("handle {h} is not defined")))
+    }));
+    // shape and semantic problems read best in op order (stable)
+    let idx = |p: &Problem| {
+        p.path
+            .strip_prefix("/ops/")
+            .and_then(|r| r.split('/').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(usize::MAX)
+    };
+    problems.sort_by_key(idx);
+    Err(Refused {
+        problems,
+        conflicts,
+        lead: None,
+    })
+}
+
+fn collect_handles(v: &Value, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Object(m) => {
+            if let Some(h) = m.get("as").and_then(Value::as_str) {
+                out.insert(h.to_owned());
+            }
+            m.values().for_each(|x| collect_handles(x, out));
+        }
+        Value::Array(a) => a.iter().for_each(|x| collect_handles(x, out)),
+        _ => {}
+    }
+}
+
+fn op_handle(op: &Op) -> Option<&str> {
+    match op {
+        Op::Create { handle, .. } | Op::Ask { handle, .. } => handle.as_deref(),
+        _ => None,
     }
 }
 
@@ -4580,11 +4689,8 @@ pub fn plan(
     presented: Option<&Presented>,
     ops: &Value,
 ) -> Result<Planned, Refused> {
-    let parsed = parse_ops(schema, ops).map_err(|problems| Refused {
-        problems,
-        ..Default::default()
-    })?;
-    plan_parsed(schema, view, now, actor, presented, parsed)
+    let parsed = parse_ops_partial(schema, None, ops);
+    plan_partial(schema, view, now, actor, false, presented, ops, parsed)
 }
 
 /// Plan already parsed (expanded) ops, as `apply` does with a stored plan.
@@ -4760,6 +4866,96 @@ mod tests {
         assert!(paths.contains(&"/ops/2/id"));
         assert!(paths.contains(&"/ops/3/op"));
         assert!(paths.contains(&"/ops/4/extra"));
+    }
+
+    #[test]
+    fn version_required_fix_names_the_ops_own_item() {
+        let s = TestSchema::default();
+        let fix = |op: Value| {
+            let e = parse_ops(&s, &json!([op])).unwrap_err();
+            e.iter()
+                .find(|p| p.code == "version_required")
+                .and_then(|p| p.fix.clone())
+                .expect("a version_required problem with a fix")
+        };
+        let f = fix(json!({"op":"update","id":"FT-4","set":{"status":"done"}}));
+        assert_eq!(
+            f,
+            "get {\"ids\":[\"FT-4\"]} returns v; send it back as expected_version"
+        );
+        let f = fix(json!({"op":"close","id":"FT-77","resolution":"done"}));
+        assert!(f.contains("FT-77") && !f.contains("FT-1\""), "{f}");
+        let f = fix(json!({"op":"update","id":"$e1","set":{"status":"done"}}));
+        assert!(
+            f.contains("$e1") && f.contains("needs no expected_version"),
+            "{f}"
+        );
+        assert!(!f.contains("get {"), "{f}");
+    }
+
+    #[test]
+    fn plan_reports_shape_and_semantic_problems_together() {
+        let s = TestSchema::default();
+        let v = ItemsProjection::empty();
+        let e = plan(
+            &s,
+            &v,
+            0,
+            &actor(),
+            None,
+            &json!([
+                {"op":"create","kind":"nope","fields":{}},
+                {"op":"create","kind":"task","fields":{"title":"ok","description":"d"}},
+                {"op":"update","id":"FT-9","expected_version":"v:1","set":{"status":"done"}},
+                {"op":"update","id":"FT-4","set":{"status":"done"}},
+                {"op":"create","kind":"task","fields":{"title":"bad","description":"d","status":"bogus"}},
+                {"op":"close","id":"FT-8","expected_version":"v:1","resolution":"done"},
+                {"op":"frob"}
+            ]),
+        )
+        .unwrap_err();
+        let paths: Vec<&str> = e.problems.iter().map(|p| p.path.as_str()).collect();
+        // shape problems (ops 0, 3, 6) ...
+        assert!(paths.contains(&"/ops/0/kind"), "{paths:?}");
+        assert!(paths.contains(&"/ops/3/expected_version"), "{paths:?}");
+        assert!(paths.contains(&"/ops/6/op"), "{paths:?}");
+        // ... and semantic ones (unknown ids, bad status) in the same call
+        assert!(paths.iter().any(|p| p.starts_with("/ops/2")), "{paths:?}");
+        assert!(paths.iter().any(|p| p.starts_with("/ops/4")), "{paths:?}");
+        assert!(paths.iter().any(|p| p.starts_with("/ops/5")), "{paths:?}");
+        // the good op (1) has no problem, and the list is in op order
+        assert!(!paths.iter().any(|p| p.starts_with("/ops/1/")), "{paths:?}");
+        let idx: Vec<usize> = paths
+            .iter()
+            .filter_map(|p| p.split('/').nth(2)?.parse().ok())
+            .collect();
+        assert!(idx.windows(2).all(|w| w[0] <= w[1]), "{paths:?}");
+    }
+
+    #[test]
+    fn handle_of_a_shape_bad_op_is_not_reported_as_undefined() {
+        let s = TestSchema::default();
+        let v = ItemsProjection::empty();
+        let e = plan(
+            &s,
+            &v,
+            0,
+            &actor(),
+            None,
+            &json!([
+                {"op":"create","kind":"nope","as":"$e","fields":{}},
+                {"op":"create","kind":"task","parent":"$e","fields":{"title":"x","description":"d"}}
+            ]),
+        )
+        .unwrap_err();
+        assert!(
+            e.problems
+                .iter()
+                .all(|p| !p.message.contains("is not defined")),
+            "{:?}",
+            e.problems
+        );
+        assert!(e.problems.iter().any(|p| p.path == "/ops/0/kind"));
     }
 
     #[test]

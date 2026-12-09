@@ -37,7 +37,10 @@ fn limits_are_enforced() {
     stale.hash = "0".repeat(64);
     assert!(budget::check(&catalog, &instr, &stale).errors[0].contains("stale"));
 
+    // Exact counts fail above 600; estimates fail above the 570 margin
+    // (the estimate under-counted find by about 7%, so 571 could be 600+).
     let mut fat = good.clone();
+    fat.estimated = false;
     fat.tools[0].1 = budget::TOOL_MAX + 1;
     assert!(
         budget::check(&catalog, &instr, &fat)
@@ -45,6 +48,18 @@ fn limits_are_enforced() {
             .iter()
             .any(|e| e.contains("max 600"))
     );
+    fat.tools[0].1 = budget::TOOL_MAX;
+    assert!(budget::check(&catalog, &instr, &fat).errors.is_empty());
+    let mut est = good.clone();
+    est.tools[0].1 = budget::TOOL_MAX_ESTIMATED + 1;
+    assert!(
+        budget::check(&catalog, &instr, &est)
+            .errors
+            .iter()
+            .any(|e| e.contains("max 570"))
+    );
+    est.tools[0].1 = budget::TOOL_MAX_ESTIMATED;
+    assert!(budget::check(&catalog, &instr, &est).errors.is_empty());
 
     let mut always = good.clone();
     always.instructions_tokens = budget::ALWAYS_FAIL + 1;

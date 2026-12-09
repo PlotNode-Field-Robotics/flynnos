@@ -791,30 +791,29 @@ where
         presented: Option<&Presented>,
         ops: &Value,
     ) -> Result<Planned, Refused> {
-        let refused = |problems| Refused {
-            problems,
-            ..Default::default()
-        };
         // Only a `where` needs the live state to parse; everything else is
-        // parsed and expanded before the lock is taken.
+        // parsed and expanded before the lock is taken. Shape problems do not
+        // stop the semantic checks on the ops that parsed: one call returns
+        // both (FT-350).
         let early = if plan::needs_view(ops) {
             None
         } else {
-            Some(plan::parse_ops(&*self.schema, ops).map_err(refused)?)
+            Some(plan::parse_ops_partial(&*self.schema, None, ops))
         };
         let g = self.lock();
+        let now = self.clock.now_ms();
         let parsed = match early {
             Some(p) => p,
-            None => plan::parse_ops_in(&*self.schema, &g.view, self.clock.now_ms(), ops)
-                .map_err(refused)?,
+            None => plan::parse_ops_partial(&*self.schema, Some((&g.view, now)), ops),
         };
-        plan::plan_parsed_as(
+        plan::plan_partial(
             &*self.schema,
             &g.view,
-            self.clock.now_ms(),
+            now,
             actor,
             owner,
             presented,
+            ops,
             parsed,
         )
     }

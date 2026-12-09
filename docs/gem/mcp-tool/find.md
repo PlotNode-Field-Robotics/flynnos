@@ -2,7 +2,7 @@
 id: find
 kind: mcp-tool
 summary: Find items: filters plus text, compact rows
-spec_hash: efd210a029baf131
+spec_hash: 1c66d5d02bf1d1a7
 ---
 
 # find
@@ -14,6 +14,8 @@ find {"queries": [{"text": "login"}]}
 ```
 
 Why: One call can ask up to ten questions and share one byte budget.
+
+The queries share `max_bytes`; a query the budget could not fit is named in `skipped_queries`, and `next_cursor` continues a cut list. `view: "logs"` reads the log feed.
 
 Filter by when an item last changed with `updated`: `find {"queries": [{"filter": {"updated": {"gte": "2026-12-01"}}}]}`. It takes `gt`, `gte`, `lt`, `lte`, `eq`, `ne` with either milliseconds since 1970 (UTC) or a date in the home zone (America/Phoenix by default), such as `2026-12-01` or `2026-12-01T09:30`. A bare date means the whole day: `gte` and `lt` use its first moment, `lte` and `gt` its last, so `{"lte": "2026-12-01"}` includes that day. Sort with `"order": "-updated"`.
 
