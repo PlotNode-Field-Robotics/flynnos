@@ -424,6 +424,12 @@ pub trait Schema: Send + Sync {
     fn capture_kind(&self) -> Option<&str> {
         None
     }
+    /// Every kind a `capture` op may name in its optional `kind` (the
+    /// [`Schema::capture_kind`] first, the default). Each has to be a kind
+    /// whose only required field is the one a capture sets.
+    fn capture_kinds(&self) -> Vec<&str> {
+        self.capture_kind().into_iter().collect()
+    }
     /// Extra sections for `brief`, computed over `view` at `now`, at most
     /// `limit` rows each. `since` is the brief's marker (a ledger seq), when
     /// the caller sent one: sections about what is new count from it.

@@ -374,12 +374,11 @@ pub fn orient_required(
     briefing: Value,
     briefing_text: &str,
 ) -> CallToolResult {
-    let mut message = format!(
-        "orient first ({}); the briefing is attached: retry with its session",
-        reasons.join(",")
-    );
+    // the reasons are in `error.reasons`; the message is the one line to act on
+    let mut message =
+        "Call brief first (session missing or stale); the briefing is embedded below.".to_owned();
     if !ack_needed.is_empty() {
-        message.push_str("; acknowledge the listed retractions with brief reconcile.ack first");
+        message.push_str(" Acknowledge the listed retractions with brief reconcile.ack first.");
     }
     let retry = match session {
         Some(s) => format!("retry the same call with \"session\":\"{s}\""),
@@ -394,7 +393,7 @@ pub fn orient_required(
         {"tool": "brief", "why": "acknowledge with reconcile.ack, then retry"},
     ]});
     let sc = json!({"mws": mws, "error": err, "briefing": briefing});
-    let text = format!("Not applied: {message}\n{briefing_text}");
+    let text = format!("{message}\n{briefing_text}");
     let mut r = CallToolResult::structured_error(sc);
     r.content = vec![ContentBlock::text(text)];
     r

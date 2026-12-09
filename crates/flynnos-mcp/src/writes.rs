@@ -909,7 +909,93 @@ where
         error(code, msg, extra, &[])
     }
 
+    /// The exact `plan` call for ops `apply` refused to take without a plan
+    /// (secrets masked as a re-plan masks them; none when a template would
+    /// leak one).
+    fn plan_instead(&self, ops: &Value) -> Option<Value> {
+        let mut ops = ops.clone();
+        let (needs_input, leaky) = self.mask_sensitive_sets(&mut ops);
+        if leaky {
+            return None;
+        }
+        let mut next = json!({
+            "tool": "plan",
+            "args": {"ops": ops},
+            "why": "these ops are not merge-safe for apply without a plan; plan them, then apply the plan_id"
+        });
+        if !needs_input.is_empty() {
+            next["needs_input"] = json!(needs_input);
+        }
+        Some(next)
+    }
+
+    /// `apply`, and with `release_after: true` the release of the `claim`
+    /// that guarded the plan, once the apply has gone through (FT-357): a
+    /// claimed edit is plan (with claim) plus this one call. The release is
+    /// its own ledger write under a key derived from the apply's, so a retry
+    /// of the apply with the same key finishes a release that did not land.
     pub(crate) fn apply(&self, args: &Value, who: &Ident) -> CallToolResult {
+        if args.get("release_after") != Some(&json!(true)) {
+            return self.apply_inner(args, who);
+        }
+        let Some(n) = args
+            .pointer("/claim/id")
+            .and_then(Value::as_str)
+            .and_then(|c| parse_prefixed(c, "cl-"))
+        else {
+            return arg_refused(
+                self.def("apply"),
+                &[crate::validate::ArgError {
+                    argument: "/claim".into(),
+                    code: "invalid_argument",
+                    message:
+                        "release_after needs claim {id, token} (the claim you hold, id like cl-3)"
+                            .into(),
+                }],
+            );
+        };
+        let token = args.pointer("/claim/token").and_then(Value::as_str);
+        let mut r = self.apply_inner(args, who);
+        if r.is_error == Some(true) {
+            return r;
+        }
+        let Some(actor) = who.actor.clone() else {
+            return r;
+        };
+        let key = Self::key_of(args);
+        let rel_key: String = format!("{}-rl", key.chars().take(124).collect::<String>());
+        let released = match self.tron.release(
+            &self.principal(&actor),
+            n,
+            token,
+            Some("released after apply"),
+            &rel_key,
+        ) {
+            Ok(Done::Applied(_) | Done::Replay { .. }) => json!({"claim": format!("cl-{n}")}),
+            Ok(Done::Reused { .. }) => {
+                json!({"failed": {"code": "idempotency_key_reused", "message": "the derived release key was used for another request"}})
+            }
+            Err(f) => json!({"failed": {"code": code_of(f.code), "message": f.message,
+                "next": {"tool": "release", "args": {"claim": format!("cl-{n}"), "token": "<your claim token>", "idempotency_key": "k-<8 to 128 characters, new for each call>"}}}}),
+        };
+        let Some(sc) = r.structured_content.clone() else {
+            return r;
+        };
+        let mut new = sc.clone();
+        new["data"]["released"] = released;
+        let (old_text, new_text) = (sc.to_string(), new.to_string());
+        for c in &mut r.content {
+            if let Some(t) = c.as_text()
+                && let Some(head) = t.text.strip_suffix(old_text.as_str())
+            {
+                *c = rmcp::model::ContentBlock::text(format!("{head}{new_text}"));
+            }
+        }
+        r.structured_content = Some(new);
+        r
+    }
+
+    pub(crate) fn apply_inner(&self, args: &Value, who: &Ident) -> CallToolResult {
         let op = "apply";
         let actor = match self.writer(op, who, true) {
             Ok(a) => a,
@@ -980,11 +1066,19 @@ where
                         .or_else(|| r.problems.first().map(|p| p.code))
                         .unwrap_or("invalid_argument"),
                 );
+                let mut extra = json!({"problems": problems});
+                // an inline batch that is not merge-safe goes to plan as it is
+                if let Some(ops) = inline
+                    && r.problems.iter().any(|p| p.code == "not_supported")
+                    && let Some(next) = self.plan_instead(ops)
+                {
+                    extra["legal_next"] = json!([next]);
+                }
                 return write_refused(
                     op,
                     code,
                     format!("{} problem(s); nothing was written", problems.len()),
-                    json!({"problems": problems}),
+                    extra,
                     json!({}),
                 );
             }

@@ -4,7 +4,9 @@
 //! checks a call's arguments against the subset of JSON Schema those schemas
 //! use (type, enum, minimum, maximum, minLength, maxLength, pattern-free,
 //! items, maxItems, minItems, required, additionalProperties:false). No
-//! coercion (a string is not an integer), unknown properties are refused and
+//! coercion except one: an integer argument sent as a string of plain decimal
+//! digits is read as that number ([`coerce_integers`]; clients that cache an
+//! older tool schema send new integer arguments as strings). Unknown properties are refused and
 //! named, and every error carries a JSON Pointer and a fix.
 
 use serde_json::Value;
@@ -33,6 +35,41 @@ fn type_ok(t: &str, v: &Value) -> bool {
         "object" => v.is_object(),
         "null" => v.is_null(),
         _ => true,
+    }
+}
+
+/// Turn a string of plain decimal digits into a number wherever the schema
+/// says the argument is an integer (and only an integer). Anything else is
+/// left for [`check`] to refuse: "1500" is read, "15x", "-3", " 7" and "1.5"
+/// are not.
+pub fn coerce_integers(schema: &Value, v: &mut Value) {
+    if schema.get("type").and_then(Value::as_str) == Some("integer")
+        && let Some(s) = v.as_str()
+        && !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = s.parse::<u64>()
+    {
+        *v = Value::from(n);
+        return;
+    }
+    match v {
+        Value::Array(a) => {
+            if let Some(items) = schema.get("items") {
+                for x in a {
+                    coerce_integers(items, x);
+                }
+            }
+        }
+        Value::Object(o) => {
+            let props = schema.get("properties").and_then(Value::as_object);
+            let rest = schema.get("additionalProperties").filter(|a| a.is_object());
+            for (k, x) in o.iter_mut() {
+                if let Some(s) = props.and_then(|p| p.get(k)).or(rest) {
+                    coerce_integers(s, x);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -142,7 +179,7 @@ pub fn check(schema: &Value, v: &Value, path: &str, out: &mut Vec<ArgError>) {
 fn describe_type(t: &Value) -> String {
     match t {
         Value::String(s) => match s.as_str() {
-            "integer" => "an integer (a JSON number, not a string)".into(),
+            "integer" => "a number (a whole number such as 1500)".into(),
             "string" => "a string".into(),
             "boolean" => "true or false".into(),
             "array" => "a list".into(),
@@ -182,5 +219,33 @@ mod tests {
         let mut out = vec![];
         check(&s, &json!({}), "", &mut out);
         assert_eq!(out[0].argument, "/a");
+    }
+
+    #[test]
+    fn digit_strings_read_as_integers_and_others_say_a_number() {
+        let s = json!({"type":"object","additionalProperties":false,
+            "properties":{"budget":{"type":"integer","minimum":1,"maximum":5000},"name":{"type":"string"},
+            "l":{"type":"array","items":{"type":"integer"}}}});
+        let mut v = json!({"budget":"1500","name":"12","l":["1","2"]});
+        coerce_integers(&s, &mut v);
+        assert_eq!(v, json!({"budget":1500,"name":"12","l":[1,2]}));
+        let mut out = vec![];
+        check(&s, &v, "", &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        for bad in ["15x", "-3", " 7", "1.5", ""] {
+            let mut v = json!({"budget": bad});
+            coerce_integers(&s, &mut v);
+            let mut out = vec![];
+            check(&s, &v, "", &mut out);
+            assert_eq!(out.len(), 1, "{bad:?}");
+            assert_eq!(out[0].argument, "/budget");
+            assert!(out[0].message.contains("a number"), "{}", out[0].message);
+        }
+        // coerced values still meet the bounds
+        let mut v = json!({"budget": "9999"});
+        coerce_integers(&s, &mut v);
+        let mut out = vec![];
+        check(&s, &v, "", &mut out);
+        assert!(out[0].message.contains("at most 5000"));
     }
 }

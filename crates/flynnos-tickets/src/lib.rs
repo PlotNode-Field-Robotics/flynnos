@@ -521,6 +521,9 @@ impl Schema for TicketSchema {
     fn capture_kind(&self) -> Option<&str> {
         Some(IDEA)
     }
+    fn capture_kinds(&self) -> Vec<&str> {
+        vec![IDEA, "bug", "task", "chore"]
+    }
     /// Questions (§8.2 `ask`/`answer`): the `question` kind, `asked` and
     /// `answered`. F-025 (the answer is the owner's) is enforced by the
     /// planner for this kind.

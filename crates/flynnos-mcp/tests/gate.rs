@@ -177,3 +177,18 @@ fn the_card_is_the_same_in_get() {
             .is_err()
     );
 }
+
+#[test]
+fn the_orient_refusal_starts_with_one_line_to_act_on() {
+    let t = t(GateMode::Enforce);
+    let r = t.raw(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"x"}}]}),
+        &who("desk-b"),
+    );
+    let sc = r.structured_content.clone().unwrap();
+    let want = "Call brief first (session missing or stale); the briefing is embedded below.";
+    assert_eq!(sc["error"]["message"], json!(want));
+    assert!(T::texts(&r)[0].starts_with(want), "{:?}", T::texts(&r)[0]);
+    assert!(sc["briefing"].is_object());
+}

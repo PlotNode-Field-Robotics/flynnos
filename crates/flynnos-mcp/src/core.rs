@@ -427,6 +427,7 @@ where
             .then(|| args.as_object_mut().and_then(|m| m.remove("limit")))
             .flatten();
         let mut errs = Vec::new();
+        validate::coerce_integers(&def.schema, &mut args);
         validate::check(&def.schema, &args, "", &mut errs);
         if !errs.is_empty() {
             return arg_refused(def, &errs);

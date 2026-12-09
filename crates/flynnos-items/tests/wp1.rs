@@ -1531,3 +1531,144 @@ fn problem_extras_cannot_overwrite_core_keys() {
     assert_eq!(j["fix"], json!("the fix"));
     assert_eq!(j["limit"], json!(1));
 }
+
+#[test]
+fn a_later_op_on_an_item_this_plan_already_wrote_may_omit_its_version() {
+    // FT-395: the first op's version guards the item
+    let s = mem();
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"x"}}]),
+    );
+    let a = actor("a");
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([
+                {"op":"update","id":"FT-1","expected_version":"v:1","set":{"status":"doing"}},
+                {"op":"close","id":"FT-1","resolution":"done"}
+            ]),
+        )
+        .unwrap_or_else(|e| panic!("plan refused: {:?}", e.problems));
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({})).unwrap();
+    assert!(version(&s, "FT-1") >= 3);
+
+    // the first op still needs its version
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"y"}}]),
+    );
+    let e = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"close","id":"FT-2","resolution":"done"}]),
+        )
+        .unwrap_err();
+    assert!(e.problems.iter().any(|p| p.code == "version_required"));
+
+    // a version given later must be the version after the earlier ops (or the
+    // one the item was read at, as before)
+    let bad = s
+        .plan(
+            &a,
+            None,
+            &json!([
+                {"op":"update","id":"FT-2","expected_version":"v:1","set":{"status":"doing"}},
+                {"op":"close","id":"FT-2","expected_version":"v:99","resolution":"done"}
+            ]),
+        )
+        .unwrap_err();
+    let p = bad
+        .problems
+        .iter()
+        .find(|p| p.path == "/ops/1/expected_version")
+        .expect("a problem at the second op");
+    assert!(p.message.contains("v:2"), "{}", p.message);
+    s.plan(
+        &a,
+        None,
+        &json!([
+            {"op":"update","id":"FT-2","expected_version":"v:1","set":{"status":"doing"}},
+            {"op":"close","id":"FT-2","expected_version":"v:2","resolution":"done"}
+        ]),
+    )
+    .unwrap_or_else(|e| panic!("plan refused: {:?}", e.problems));
+}
+
+#[test]
+fn an_op_that_inherits_a_stale_read_still_conflicts_on_fields_changed_since() {
+    // FT-395 guard: the first op on FT-1 is planned again from a stale read
+    // (another writer changed only `subject`); a later op that leaves out its
+    // version, or repeats the read one, must not overwrite that `subject`.
+    let s = mem();
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"x"}}]),
+    );
+    run(
+        &s,
+        "b",
+        json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"subject":"from b"}}]),
+    );
+    let a = actor("a");
+    for second in [
+        json!({"op":"update","id":"FT-1","set":{"subject":"from a"}}),
+        json!({"op":"update","id":"FT-1","expected_version":"v:1","set":{"subject":"from a"}}),
+    ] {
+        let e = s
+            .plan(
+                &a,
+                None,
+                &json!([
+                    {"op":"update","id":"FT-1","expected_version":"v:1","set":{"status":"doing"}},
+                    second
+                ]),
+            )
+            .unwrap_err();
+        assert!(
+            e.problems
+                .iter()
+                .any(|p| p.code == "conflict" && p.path == "/ops/1/expected_version"),
+            "{:?}",
+            e.problems
+        );
+    }
+    // a later op on fields nobody else touched still goes through
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([
+                {"op":"update","id":"FT-1","expected_version":"v:1","set":{"status":"doing"}},
+                {"op":"update","id":"FT-1","set":{"body":"more"}}
+            ]),
+        )
+        .unwrap_or_else(|e| panic!("plan refused: {:?}", e.problems));
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({})).unwrap();
+    assert_eq!(fields(&s, "FT-1")["subject"], json!("from b"));
+
+    // the same race at apply time: planned fresh, changed before the commit
+    let v = format!("v:{}", version(&s, "FT-1"));
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([
+                {"op":"update","id":"FT-1","expected_version":v,"set":{"status":"todo"}},
+                {"op":"update","id":"FT-1","set":{"subject":"from a"}}
+            ]),
+        )
+        .unwrap_or_else(|e| panic!("plan refused: {:?}", e.problems));
+    run(
+        &s,
+        "b",
+        json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"subject":"b again"}}]),
+    );
+    assert!(s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({})).is_err());
+    assert_eq!(fields(&s, "FT-1")["subject"], json!("b again"));
+}

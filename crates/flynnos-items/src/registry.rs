@@ -329,6 +329,12 @@ impl Schema for Registry {
     fn capture_kind(&self) -> Option<&str> {
         self.plugins.iter().find_map(|p| p.capture_kind())
     }
+    fn capture_kinds(&self) -> Vec<&str> {
+        self.plugins
+            .iter()
+            .flat_map(|p| p.capture_kinds())
+            .collect()
+    }
     fn brief(&self, view: &View, now: i64, limit: usize, since: Option<u64>) -> FieldMap {
         let mut out = FieldMap::new();
         for p in &self.plugins {

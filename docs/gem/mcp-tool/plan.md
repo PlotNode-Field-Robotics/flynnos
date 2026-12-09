@@ -26,7 +26,7 @@ Freshness gate: `plan` is gated once the planner has run, on the items the plan 
 
 Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; `structured_content` is unchanged.
 
-Detail kept off the tool description to fit the token budget: `where` selects items in place of `id` (for example `{"op":"close","where":{"filter":{...}}}`); `{"op":"create","kind":"task","fields":{...},"as":"$e1"}` names the new item `$e1` for later ops; the plan id is single use and expires; update, move, close and unlink need `expected_version` from a read, while tag, untag and link do not; a device op goes alone (see `@devices`).
+Detail kept off the tool description to fit the token budget: `where` selects items in place of `id` (for example `{"op":"close","where":{"filter":{...}}}`); `{"op":"create","kind":"task","fields":{...},"as":"$e1"}` names the new item `$e1` for later ops; the plan id is single use and expires; update, move, close and unlink need `expected_version` from a read (a later op on an item this plan already wrote may leave it out; the first op's version guards the item), while tag, untag and link do not; a device op goes alone (see `@devices`).
 
 Preview ids: each create row in `preview` has `would_assign` (for example `FT-41`) with `advisory: true`: the id it would get if applied now. Another writer may take it first; `apply` re-checks and, if any moved, lists them in `data.would_assign_moved` as `{was, now}`.
 
