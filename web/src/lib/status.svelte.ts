@@ -18,6 +18,8 @@ export const status = $state({
   /** A new service worker is installed and waiting. */
   workerWaiting: false,
   auth: 'checking' as Auth,
+  /** The path (and query, never a fragment) the person wanted before sign-in. */
+  returnTo: null as string | null,
   /** The newest ledger seq a notice carried (signed-in only). */
   lastSeq: null as number | null,
 });
@@ -36,10 +38,14 @@ export async function checkBuild() {
   }
 }
 
-/** Is anyone signed in? 401 is a normal answer; anything else is not. */
+/**
+ * Is anyone signed in? The security page's list is the cheapest route that
+ * needs a session: 200 signed in, 401 not. 401 is a normal answer; anything
+ * else is not.
+ */
 export async function checkSession() {
   try {
-    await getJson('/me');
+    await getJson('/auth/security');
     status.auth = 'signed_in';
     status.reach = 'up';
   } catch (e) {

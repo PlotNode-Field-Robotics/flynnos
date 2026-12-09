@@ -2,9 +2,9 @@
   // One list, two skins: the floating glass sidebar on a desktop and the
   // bottom bar on a phone. Which one shows is decided by CSS alone.
   import Icon from './Icon.svelte';
-  import { VIEWS, hrefFor, linkClick, route, type ViewId } from './router.svelte';
+  import { NAV_VIEWS, hrefFor, linkClick, route, type NavView } from './router.svelte';
 
-  const LABELS: Record<ViewId, string> = {
+  const LABELS: Record<NavView, string> = {
     home: 'Home',
     search: 'Search',
     capture: 'Capture',
@@ -13,6 +13,9 @@
   };
 
   let { variant }: { variant: 'sidebar' | 'bar' } = $props();
+
+  // the Security page lives under More, so More stays lit there
+  const current = $derived(route.view === 'security' ? 'more' : route.view);
 </script>
 
 <nav class={variant} aria-label={variant === 'sidebar' ? 'Main' : 'Main (bottom bar)'}>
@@ -20,12 +23,13 @@
     <div class="brand"><span class="dot" aria-hidden="true"></span>FlynnOS</div>
   {/if}
   <ul>
-    {#each VIEWS as v (v)}
+    {#each NAV_VIEWS as v (v)}
       <li>
         <a
           href={hrefFor(v)}
-          class:active={route.view === v}
-          aria-current={route.view === v ? 'page' : undefined}
+          data-action={`nav.${v}`}
+          class:active={current === v}
+          aria-current={current === v ? 'page' : undefined}
           onclick={(e) => linkClick(e, v)}
         >
           <Icon name={v} />

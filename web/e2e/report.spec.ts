@@ -12,6 +12,7 @@ const VIEWS = [
   ['capture', '/capture'],
   ['assets', '/assets'],
   ['more', '/more'],
+  ['security', '/security'],
 ] as const;
 
 /**
@@ -43,7 +44,6 @@ test('axe findings and screenshots of every view (report only)', async ({ page }
   await openShell(page);
   for (const [name, path] of VIEWS) {
     await page.goto(path);
-    await page.getByRole('button', { name: 'Open the empty shell' }).click();
     await page.getByRole('main').waitFor();
     await tool(page, () => page.screenshot({ path: `e2e-report/screens/${info.project.name}-${name}.png` }));
     const results = await tool(page, () => new AxeBuilder({ page }).analyze());

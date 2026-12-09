@@ -1,4 +1,4 @@
-import { expect, openShell, test } from './fixtures';
+import { expect, test } from './fixtures';
 
 test('the installed shell opens with no network', async ({ page, context }) => {
   await page.goto('/');
@@ -10,10 +10,10 @@ test('the installed shell opens with no network', async ({ page, context }) => {
   await page.reload(); // now controlled by the worker
   await context.setOffline(true);
   await page.reload();
-  await openShell(page);
-  await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
-  // and says so: the door is not reachable, nothing is made up
-  await expect(page.getByText('Not reachable')).toBeVisible();
+  // the shell opens and says so: the server is not reachable, nothing is
+  // made up and nothing personal is shown (it needs a session)
+  await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
+  await expect(page.getByRole('status')).toContainText('Cannot reach the server');
   await context.setOffline(false);
 });
 

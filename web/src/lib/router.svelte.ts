@@ -1,7 +1,16 @@
 // A small router: the view and the open sheet live in the URL (History API),
 // so back, reload and a shared link all work. Sheet = "detail" on a phone.
+// The URL fragment is never read here: the enrol page reads it once and
+// clears it (views/Enrol.svelte).
 
-export const VIEWS = ['home', 'search', 'capture', 'assets', 'more'] as const;
+/** The five places in the navigation. */
+export const NAV_VIEWS = ['home', 'search', 'capture', 'assets', 'more'] as const;
+export type NavView = (typeof NAV_VIEWS)[number];
+
+/** Screens reachable without a session: nothing else is. */
+export const OPEN_VIEWS = ['signin', 'enrol'] as const;
+
+export const VIEWS = [...NAV_VIEWS, ...OPEN_VIEWS, 'security'] as const;
 export type ViewId = (typeof VIEWS)[number];
 
 const PATHS: Record<ViewId, string> = {
@@ -10,7 +19,14 @@ const PATHS: Record<ViewId, string> = {
   capture: '/capture',
   assets: '/assets',
   more: '/more',
+  signin: '/signin',
+  enrol: '/enrol',
+  security: '/security',
 };
+
+export function isOpenView(v: ViewId | null): boolean {
+  return v === 'signin' || v === 'enrol';
+}
 
 function viewOf(pathname: string): ViewId | null {
   for (const v of VIEWS) if (PATHS[v] === pathname) return v;
@@ -37,6 +53,26 @@ export function hrefFor(view: ViewId, sheet: string | null = null): string {
 export function navigate(view: ViewId, sheet: string | null = null) {
   history.pushState(null, '', hrefFor(view, sheet));
   sync();
+}
+
+/** Go there without adding a history entry (a redirect, not a step). */
+export function redirect(view: ViewId) {
+  history.replaceState(null, '', hrefFor(view));
+  sync();
+}
+
+/** Where the person was heading when sign-in was asked for (never a fragment). */
+export function here(): string {
+  return location.pathname + location.search;
+}
+
+/** Go to a path from `here()` if it is one of ours, else Home. */
+export function goTo(path: string | null) {
+  const view = path ? viewOf(path.split('?')[0] ?? '') : null;
+  if (view && !isOpenView(view)) {
+    history.replaceState(null, '', path);
+    sync();
+  } else redirect('home');
 }
 
 /** Close the sheet: step back if we opened it, else just drop the query. */

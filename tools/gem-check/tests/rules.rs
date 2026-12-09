@@ -79,6 +79,7 @@ fn the_surface_covers_every_kind_with_unique_paths() {
         "ui-action",
         "ui-lens",
         "config-key",
+        "web-screen",
     ] {
         assert!(all.iter().any(|i| i.kind == kind), "no {kind} items");
     }

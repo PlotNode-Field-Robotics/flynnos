@@ -6,6 +6,12 @@
   <h1>More</h1>
   <ul class="list">
     <li>
+      <button type="button" onclick={() => navigate('security')}>
+        <span>Security</span>
+        <span class="hint">Passkeys, signed-in devices, agent tokens, sign out</span>
+      </button>
+    </li>
+    <li>
       <button type="button" onclick={() => navigate('more', 'build')}>
         <span>This build</span>
         <span class="hint">Version, server and update state</span>

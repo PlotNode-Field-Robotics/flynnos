@@ -1,9 +1,9 @@
 <script lang="ts">
   // The few icons the shell needs, as paths in this file: no icon font, no
   // icon package, nothing fetched.
-  import type { ViewId } from './router.svelte';
+  import type { NavView } from './router.svelte';
 
-  type Name = ViewId;
+  type Name = NavView;
   let { name }: { name: Name } = $props();
 
   const PATHS: Record<Name, string> = {
