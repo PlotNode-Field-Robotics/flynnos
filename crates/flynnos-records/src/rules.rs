@@ -43,12 +43,12 @@ use serde_json::Value;
 /// The agents (the door's `--agent`) that may bring in a newer import of a
 /// record. TODO(FT-164): read `[records] import_agents` from config when the
 /// `[records]` section lands; until then this is the default.
-pub const IMPORT_AGENTS: &[&str] = &["copy"];
+pub const IMPORT_AGENTS: &[&str] = &["copy", "importer"];
 
-/// Whether the batch's writer is an importer. The writer's agent is the one
-/// TRON stamped on the record the batch changed, never a request field.
-fn by_importer(it: &ItemState) -> bool {
-    IMPORT_AGENTS.contains(&it.updated.agent.as_str())
+/// Whether the batch's writer is an importer. The agent is the one TRON
+/// names for the door (`--agent`), never a request field.
+fn by_importer(l: &Look<'_>) -> bool {
+    IMPORT_AGENTS.contains(&l.agent())
 }
 
 /// The Class 2 kinds the confirm path protects.
@@ -399,7 +399,7 @@ fn import_marks_stay(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         return None;
     }
     let (b, a) = (l.before(id)?, l.item(id)?);
-    if !CLASS2.contains(&b.kind.as_str()) || state_of(b) == "proposed" || by_importer(a) {
+    if !CLASS2.contains(&b.kind.as_str()) || state_of(b) == "proposed" || by_importer(l) {
         return None;
     }
     ["import_key", "import_hash"]
@@ -553,7 +553,7 @@ fn never_changed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         && !a.voided
         && present(b, "import_key")
         && text(b, "import_hash") != text(a, "import_hash")
-        && by_importer(a);
+        && by_importer(l);
     (!reimport).then(|| Witness::at("md"))
 }
 

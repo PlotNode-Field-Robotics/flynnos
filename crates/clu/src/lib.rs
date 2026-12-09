@@ -634,12 +634,14 @@ impl RuleSet {
                 }
             }
             seeds.extend(hopped);
-            let before_look = Look::new(b.before, b.before, b.role, b.now);
+            let before_look =
+                Look::new(b.before, b.before, b.role, b.now).with_agent(&b.meta.agent);
             let after_look = Look {
                 cur: after,
                 prev: b.before,
                 role: b.role,
                 now: b.now,
+                agent: &b.meta.agent,
             };
             for ((ri, id), step) in seeds {
                 let rule = &self.rules[ri];
@@ -976,6 +978,7 @@ pub struct Look<'a> {
     prev: &'a View,
     role: Role,
     now: i64,
+    agent: &'a str,
 }
 
 /// Where an item stands in its life.
@@ -1046,7 +1049,21 @@ impl<'a> Look<'a> {
             prev,
             role,
             now,
+            agent: "",
         }
+    }
+
+    /// The same look with the writer's agent name set (empty by default).
+    pub fn with_agent(mut self, agent: &'a str) -> Self {
+        self.agent = agent;
+        self
+    }
+
+    /// The agent that writes the batch, as TRON names it (the door's
+    /// `--agent`, never a request field). Empty when the look was built
+    /// without one.
+    pub fn agent(&self) -> &'a str {
+        self.agent
     }
 
     /// A look at the state `delta` leaves over `prev`.
@@ -1056,6 +1073,7 @@ impl<'a> Look<'a> {
             prev,
             role,
             now,
+            agent: "",
         }
     }
 
