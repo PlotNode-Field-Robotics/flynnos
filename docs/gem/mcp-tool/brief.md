@@ -2,18 +2,23 @@
 id: brief
 kind: mcp-tool
 summary: Orient: what changed, who holds what, what is blocked
-spec_hash: 648f13cdc123d843
+spec_hash: f71fc9e64b825718
 ---
 
 # brief
 
-Orients you: what changed, who holds what, what is in progress and blocked, and what to do next.
+Orients you: what changed since your last brief, who holds what, what is in progress and blocked, which retractions need an answer, and what to do next. Every result starts with a fixed block (version, home zone, model, rules, goal) so the start of the text is the same from call to call; the marker, your session and the rest follow, and an anchor card ends it.
 
 ```
 brief {}
-brief {"since": "m:120", "limit": 5}
+brief {"session": "s-1-ab12", "focus": "flynnos", "budget": 4000}
+brief {"session": "s-1-ab12", "reconcile": {"ack": ["r:12:FT-3"], "check": ["FT-3@v:2"], "wake": "wake-1"}}
 ```
 
+Arguments (five): `since` (a marker; wins over everything), `session`, `focus` (an item id, or a project name matched without case), `budget` (approximate tokens, 500 to 50000; rows are trimmed from the bottom of lists and `cut` names them) and `reconcile` (`ack` retraction ids, `check` beliefs written `FT-3@v:2`, `wake` the bootstrap version you were given). `limit` (rows per section, default 10) is still accepted but not advertised.
+
 Why: Start here so you are not working from a stale picture of the ledger.
+
+The changes are counted from, in order: `since`, your session's last brief, the newest brief of any session of yours (a new chat after a crash picks up where the last one stopped; `drift.basis` says which), or the last 40 events. A caller that gets sessions (a writer that is not the owner as a person) is minted one on its first brief; the owner's own app and read-only connections get `session: null` and no side effects. A brief delivers: it moves your cursor, records what it showed, and marks the retractions it lists as delivered. `model` is sent on a call without `since`, on the first call of a session and when its `model_v` changes; a call with `since` on a session that already has this `model_v` leaves it out.
 
 `session` (optional, every tool): pass the session handle a `brief` gave you on every call. Write calls made with a good handle are stamped with it in the item history; a handle that is not yours, or unknown, is ignored. A caller that sends none is served exactly as before. `get {"ids":["@sessions"]}` lists the live sessions.

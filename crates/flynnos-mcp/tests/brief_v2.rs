@@ -1,0 +1,361 @@
+//! `brief` v2 (Stage 2 WP-F): result order, session minting, the delta basis,
+//! reconcile, retractions, the budget cutter and compatibility.
+
+use disc_store_file::MemStore;
+use flynnos_items::TestSchema;
+use flynnos_items::model::Actor;
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::{Config, Core, Ident};
+use flynnos_platform::HomeZone;
+use flynnos_sextant::{Door, MemOpStore, Sextant, SextantConfig};
+use flynnos_tron::{Plugins, Tron, TronConfig};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+struct T {
+    core: Core<MemStore>,
+}
+
+fn t(with_sextant: bool, human: bool) -> T {
+    let clock = Arc::new(ManualClock::new(10_000_000));
+    let tron = Tron::boot(
+        MemStore::new(),
+        Plugins::schema_only(Arc::new(TestSchema::default())),
+        TronConfig::default(),
+        clock.clone(),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let ops = MemOpStore::new(clock.clone());
+    let sx = Arc::new(
+        Sextant::open(
+            Box::new(ops),
+            clock,
+            Arc::new(CounterRng::default()),
+            SextantConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mut core = Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human,
+            default_actor: None,
+            time_zone: HomeZone::default(),
+        },
+    );
+    if with_sextant {
+        core = core.with_sextant(sx);
+    }
+    T { core }
+}
+
+fn who(n: &str) -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: n.into(),
+            session: format!("{n}-conn"),
+        }),
+        door: Door::Local,
+        scopes: None,
+    }
+}
+
+impl T {
+    fn raw(&self, name: &str, args: Value, w: &Ident) -> (Value, String, bool) {
+        let r = self.core.call(name, args.as_object().cloned(), w);
+        let text = serde_json::to_value(&r.content[0]).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (
+            r.structured_content.clone().unwrap_or(Value::Null),
+            text,
+            r.is_error.unwrap_or(false),
+        )
+    }
+    fn ok(&self, name: &str, args: Value, w: &Ident) -> Value {
+        let (sc, _, err) = self.raw(name, args, w);
+        assert!(!err, "{name} failed: {sc}");
+        sc
+    }
+    fn create(&self, title: &str, key: &str, w: &Ident) {
+        let plan = self.ok(
+            "plan",
+            json!({"ops":[{"op":"create","kind":"task","fields":{"title":title}}]}),
+            w,
+        );
+        self.ok(
+            "apply",
+            json!({"plan_id":plan["plan_id"],"idempotency_key":key}),
+            w,
+        );
+    }
+}
+
+#[test]
+fn the_text_has_the_stable_block_first_in_the_exact_order() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let (sc, text, err) = t.raw("brief", json!({}), &a);
+    assert!(!err);
+    assert!(
+        text.starts_with("{\"v\":\"brief/2\",\"home_zone\":"),
+        "{text}"
+    );
+    let order = [
+        "\"model_v\":",
+        "\"model\":",
+        "\"rules_v\":",
+        "\"rules\":",
+        "\"goal\":",
+        "\"marker\":",
+        "\"session\":",
+        "\"actor\":",
+        "\"now_local\":",
+        "\"today\":",
+        "\"health\":",
+        "\"retractions\":",
+        "\"retractions_total\":",
+        "\"you\":",
+        "\"others\":",
+        "\"projects\":",
+        "\"decisions_since\":",
+        "\"changes\":",
+        "\"next\":",
+        "\"counts\":",
+        "\"in_progress\":",
+        "\"blocked\":",
+        "\"dangling_total\":",
+        "\"card\":",
+        "\"cut\":",
+    ];
+    let mut at = 0;
+    for k in order {
+        let i = text[at..]
+            .find(k)
+            .unwrap_or_else(|| panic!("{k} missing or out of order"));
+        at += i + k.len();
+    }
+    assert!(sc["session"].as_str().unwrap().starts_with("s-1-"));
+    assert_eq!(sc["rules_v"], "r-4f53cda1");
+    assert_eq!(sc["rules"], json!([]));
+    assert_eq!(sc["health"]["card"], "unsigned");
+    assert_eq!(sc["card"]["sig"], Value::Null);
+    assert_eq!(sc["cut"], json!([]));
+    assert_eq!(sc["actor"]["agent"], "desk-a");
+}
+
+#[test]
+fn delta_basis_session_then_principal() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let b = who("desk-b");
+    t.create("one", "key-brief-0001", &b);
+    let first = t.ok("brief", json!({}), &a);
+    let s1 = first["session"].as_str().unwrap().to_owned();
+    t.create("two", "key-brief-0002", &b);
+    // same session: counted from its cursor
+    let second = t.ok("brief", json!({"session": s1}), &a);
+    assert_eq!(second["changes"]["since"], first["marker"]);
+    assert_eq!(second["session"], json!(s1));
+    // a cold brief from the same principal picks up from the newest brief
+    let cold = t.ok("brief", json!({}), &a);
+    assert_ne!(cold["session"], json!(s1));
+    assert_eq!(cold["changes"]["since"], second["marker"]);
+    let others = cold["others"].as_array().unwrap();
+    assert!(
+        others
+            .iter()
+            .any(|o| o["session"] == json!(s1) && o["mine"] == true)
+    );
+    // an explicit since wins
+    let ex = t.ok(
+        "brief",
+        json!({"since": "m:0", "session": cold["session"]}),
+        &a,
+    );
+    assert_eq!(ex["changes"]["since"], "m:0");
+}
+
+#[test]
+fn a_bad_handle_mints_a_new_session_and_says_so() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let r = t.ok("brief", json!({"session": "s-99-zzzz"}), &a);
+    assert!(r["session"].as_str().unwrap().starts_with("s-1-"));
+    assert!(
+        r["health"]["why"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("session_replaced"))
+    );
+    assert_eq!(r["health"]["safe"], "partial");
+}
+
+#[test]
+fn the_owner_and_a_server_without_sessions_get_no_session() {
+    let h = t(true, true);
+    let flynn = who("flynn");
+    let r = h.ok("brief", json!({}), &flynn);
+    assert_eq!(r["session"], Value::Null);
+    assert_eq!(r["actor"]["role"], "human");
+    let n = t(false, false);
+    let r = n.ok("brief", json!({}), &who("desk-a"));
+    assert_eq!(r["session"], Value::Null);
+    // legacy keys are all there
+    for k in [
+        "marker",
+        "home_zone",
+        "now_local",
+        "today",
+        "model",
+        "counts",
+        "in_progress",
+        "blocked",
+        "blocked_total",
+        "dangling",
+        "dangling_total",
+        "changes",
+        "next",
+    ] {
+        assert!(r.get(k).is_some(), "{k}");
+    }
+}
+
+#[test]
+fn model_is_sent_once_per_session_on_delta_calls() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let first = t.ok("brief", json!({}), &a);
+    assert!(first["model"].is_string());
+    let s = first["session"].clone();
+    let delta = t.ok("brief", json!({"session": s, "since": first["marker"]}), &a);
+    assert!(delta.get("model").is_none());
+    assert_eq!(delta["model_v"], first["model_v"]);
+    // without since it is sent again
+    let full = t.ok("brief", json!({"session": s}), &a);
+    assert!(full["model"].is_string());
+}
+
+#[test]
+fn a_change_by_someone_else_is_told_once_and_reconcile_works() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let b = who("desk-b");
+    t.create("one", "key-brief-0003", &b);
+    let first = t.ok("brief", json!({}), &a);
+    let s = first["session"].clone();
+    assert!(first["retractions"].as_array().unwrap().is_empty());
+    let v = t.ok("get", json!({"ids": ["FT-1"]}), &b)["items"][0]["v"].clone();
+    let plan = t.ok(
+        "plan",
+        json!({"ops":[{"op":"update","id":"FT-1","expected_version":v,"set":{"title":"changed"}}]}),
+        &b,
+    );
+    t.ok(
+        "apply",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"key-brief-0004"}),
+        &b,
+    );
+    let second = t.ok(
+        "brief",
+        json!({"session": s, "reconcile": {"ack": ["r:1:FT-9"], "check": ["FT-1@v:1", "FT-77@v:1"], "wake": "wake-0"}}),
+        &a,
+    );
+    let rows = second["retractions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{second}");
+    assert_eq!(rows[0]["item"], "FT-1");
+    assert_eq!(rows[0]["by"], "desk-b");
+    assert_eq!(second["retractions_total"], 1);
+    let rec = &second["reconcile"];
+    assert_eq!(rec["acked"], json!([]));
+    assert!(
+        rec["unknown"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("r:1:FT-9"))
+    );
+    assert!(
+        rec["unknown"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("FT-77@v:1"))
+    );
+    assert_eq!(rec["stale"].as_array().unwrap().len(), 1);
+    assert_eq!(rec["wake"], "outdated");
+    // informational: told once
+    let third = t.ok("brief", json!({"session": s}), &a);
+    assert!(third["retractions"].as_array().unwrap().is_empty());
+    assert!(third.get("reconcile").is_none());
+}
+
+#[test]
+fn the_budget_trims_lists_and_names_them() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let b = who("desk-b");
+    for i in 0..30 {
+        t.create(
+            &format!("item number {i}"),
+            &format!("key-budget-{i:04}"),
+            &b,
+        );
+    }
+    let big = t.ok("brief", json!({"limit": 50, "budget": 50000}), &a);
+    assert_eq!(big["cut"], json!([]));
+    let small = t.ok("brief", json!({"limit": 50, "budget": 500}), &a);
+    let cut = small["cut"].as_array().unwrap();
+    assert!(!cut.is_empty(), "{small}");
+    assert!(small["next"].as_array().unwrap().len() < big["next"].as_array().unwrap().len());
+    // totals and the never-cut block survive
+    assert_eq!(small["blocked_total"], big["blocked_total"]);
+    assert!(small["card"].is_object());
+    assert_eq!(small["rules_v"], big["rules_v"]);
+}
+
+#[test]
+fn limit_is_accepted_and_the_schema_does_not_advertise_it() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    t.create("one", "key-limit-0001", &a);
+    t.create("two", "key-limit-0002", &a);
+    let r = t.ok("brief", json!({"limit": 1}), &a);
+    assert!(r["next"].as_array().unwrap().len() <= 1);
+    let def = flynnos_mcp::tools::catalog()
+        .into_iter()
+        .find(|d| d.name == "brief")
+        .unwrap();
+    let mut props: Vec<&str> = def.schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    props.sort();
+    assert_eq!(props, ["budget", "focus", "reconcile", "session", "since"]);
+}
+
+#[test]
+fn focus_finds_an_id_and_reports_an_unknown_one() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    t.create("one", "key-focus-0001", &a);
+    let r = t.ok("brief", json!({"focus": "FT-1"}), &a);
+    assert_eq!(r["focus"]["id"], "FT-1");
+    assert!(r["focus_items"].is_array());
+    let r = t.ok("brief", json!({"focus": "no such thing"}), &a);
+    assert_eq!(r["focus"]["found"], false);
+}
+
+#[test]
+fn briefing_mints_and_delivers() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let (v, text) = t.core.briefing(&a, None, 3000);
+    assert!(text.starts_with("{\"v\":\"brief/2\""));
+    let s = v["session"].as_str().unwrap().to_owned();
+    let (v2, _) = t.core.briefing(&a, Some(&s), 3000);
+    assert_eq!(v2["session"], json!(s));
+}

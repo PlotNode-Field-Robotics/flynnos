@@ -1,0 +1,1042 @@
+//! `brief` v2: the orientation call.
+//!
+//! One brief builds an ordered result (stable block first, so the start of the
+//! text is the same from call to call and caches), delivers it to the caller's
+//! session (cursor, read log, retractions) and trims it to the caller's token
+//! budget. The legacy `brief` keys are all kept; the new sections are additive.
+//!
+//! Trust boundary: `rules`, `goal` and the card are built only from values the
+//! server computes, the owner's configuration ([`BriefCfg`]) and the
+//! [`RuleSource`]. No item title, body, comment or tag reaches them. Item text
+//! appears only in the rows of the other sections, as data.
+
+use crate::core::{Core, Ident, id_str, parse_marker, title_of, vtok};
+use crate::result::error;
+use crate::sessions::READ_LOG_CAP;
+use crate::validate::ArgError;
+use flynnos_items::canon::sha256_hex;
+use flynnos_items::model::{ItemState, View};
+use flynnos_items::plan::parse_id;
+use flynnos_sextant::card::{Card, CardInput, CardKey, CardSafe};
+use flynnos_sextant::footer::{Safe, safe_from};
+use flynnos_sextant::gate::GateMode;
+use flynnos_sextant::retract::{self, CheckState};
+use flynnos_sextant::rules::{NoRules, RuleRow, RuleSource, gather, rules_json, rules_v};
+use flynnos_sextant::{AckResult, Ordered, RClass, Resolved, Retraction};
+use rmcp::model::{CallToolResult, ContentBlock};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+
+/// The brief's result version, first key of every result.
+pub const BRIEF_V: &str = "brief/2";
+/// The bootstrap (wake) version this server expects in `reconcile.wake`.
+pub const WAKE_VERSION: &str = "wake-1";
+/// `budget` bounds, in approximate tokens.
+pub const BUDGET_MIN: usize = 500;
+pub const BUDGET_MAX: usize = 50_000;
+/// Retraction rows in one brief, and rows of any other new list.
+pub const RETRACTION_ROWS: usize = 20;
+pub const LIST_ROWS: usize = 20;
+/// The needs-Flynn list is never trimmed below this many rows.
+pub const NEEDS_FLOOR: usize = 5;
+/// Characters per token the budget estimator assumes (same as tool-tokens.json).
+const CHARS_PER_TOKEN: f64 = 2.19;
+/// At most this many `ack` / `check` references are read from one call.
+const RECONCILE_CAP: usize = 50;
+
+/// What the owner's configuration gives `brief` (the `[sextant]` section and
+/// the card key). The defaults make an absent section behave as specified.
+#[derive(Clone)]
+pub struct BriefCfg {
+    /// Owner text for the card and the `goal` key (cut to 200 characters).
+    pub goal: String,
+    /// Default `budget`, in tokens.
+    pub budget_default: usize,
+    /// Shown as `health.gate`; the gate itself is not decided here.
+    pub gate: GateMode,
+    /// Known surface names. Empty: every principal counts as known.
+    pub principals: Vec<String>,
+    /// Open events by others at which `drift` appears.
+    pub drift_quiet: u64,
+    pub rules: Arc<dyn RuleSource + Send + Sync>,
+    /// `None`: the card is served unsigned.
+    pub card_key: Option<Arc<CardKey>>,
+    /// Session handle to the model hash last sent to it (memory only: after a
+    /// restart the model is simply sent again).
+    model_sent: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl Default for BriefCfg {
+    fn default() -> Self {
+        BriefCfg {
+            goal: String::new(),
+            budget_default: 8000,
+            gate: GateMode::Warn,
+            principals: Vec::new(),
+            drift_quiet: flynnos_sextant::footer::DRIFT_QUIET,
+            rules: Arc::new(NoRules),
+            card_key: None,
+            model_sent: Arc::default(),
+        }
+    }
+}
+
+impl BriefCfg {
+    /// The goal text, cut to the 200 characters the card allows.
+    pub fn with_goal(mut self, goal: &str) -> Self {
+        self.goal = goal.chars().filter(|c| !c.is_control()).take(200).collect();
+        self
+    }
+}
+
+/// One parsed `brief` call.
+struct Req {
+    since: Option<u64>,
+    handle: Option<String>,
+    focus: Option<String>,
+    budget: Option<usize>,
+    reconcile: bool,
+    ack: Vec<String>,
+    check: Vec<String>,
+    wake: Option<String>,
+    limit: usize,
+}
+
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .take(RECONCILE_CAP)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tokens_of(text: &str) -> usize {
+    (text.len() as f64 / CHARS_PER_TOKEN).ceil() as usize
+}
+
+fn status_of(it: &ItemState) -> Value {
+    match it.fields.get("status") {
+        Some(s) => s.clone(),
+        None => json!(if it.closed.is_some() {
+            "closed"
+        } else {
+            "open"
+        }),
+    }
+}
+
+/// Every item id string found in `v` (depth first), at most the read-log cap.
+/// Rules, the model and the card are skipped.
+fn ids_in<S: disc::Store>(core: &Core<S>, v: &Value, out: &mut BTreeSet<u64>, depth_key: &str)
+where
+    S::Error: std::fmt::Debug,
+{
+    if out.len() >= READ_LOG_CAP || matches!(depth_key, "rules" | "card" | "model") {
+        return;
+    }
+    match v {
+        Value::Object(m) => {
+            if let Some(Value::String(s)) = m.get("id")
+                && !s.starts_with('@')
+                && let Ok(id) = parse_id(&**core.store.schema(), s)
+            {
+                out.insert(id);
+            }
+            for (k, x) in m {
+                ids_in(core, x, out, k);
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                ids_in(core, x, out, depth_key);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Everything the read model contributes, computed under one read.
+struct Gathered {
+    marker: u64,
+    now: i64,
+    now_local: String,
+    today: String,
+    rules: Vec<RuleRow>,
+    computed: retract::Computed,
+    you: Vec<Value>,
+    others: Vec<Value>,
+    needs: Vec<(String, Value)>,
+    projects: Vec<Value>,
+    focus: Option<(Value, Vec<Value>, Option<String>)>,
+    decisions: Vec<Value>,
+    changes: Value,
+    next: Vec<Value>,
+    counts: Value,
+    in_progress: Vec<Value>,
+    blocked: Vec<Value>,
+    blocked_total: usize,
+    dangling: Vec<Value>,
+    dangling_total: usize,
+    tail: Vec<(String, Value)>,
+    drift: Option<Value>,
+    model: String,
+    versions: BTreeMap<u64, u32>,
+}
+
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// Use this owner configuration for `brief` (goal, budget, rules, key).
+    pub fn with_brief_cfg(mut self, cfg: BriefCfg) -> Self {
+        self.brief_cfg = cfg;
+        self
+    }
+
+    /// The `brief` tool. `handle` is the `session` argument the dispatcher
+    /// took off the call.
+    pub(crate) fn brief(&self, args: &Value, who: &Ident, handle: Option<&str>) -> CallToolResult {
+        let since = match args.get("since").and_then(Value::as_str) {
+            None => None,
+            Some(s) => match parse_marker(s) {
+                Some(n) => Some(n),
+                None => {
+                    return error(
+                        "invalid_argument",
+                        format!("{s:?} is not a marker; markers look like \"m:120\""),
+                        json!({}),
+                        &[ArgError {
+                            argument: "/since".into(),
+                            code: "invalid_argument",
+                            message: "use a marker a brief returned".into(),
+                        }],
+                    );
+                }
+            },
+        };
+        let rec = args.get("reconcile");
+        let req = Req {
+            since,
+            handle: handle.map(str::to_owned),
+            focus: args
+                .get("focus")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            budget: args
+                .get("budget")
+                .and_then(Value::as_u64)
+                .map(|b| (b as usize).clamp(BUDGET_MIN, BUDGET_MAX)),
+            reconcile: rec.is_some(),
+            ack: strings(rec.and_then(|r| r.get("ack"))),
+            check: strings(rec.and_then(|r| r.get("check"))),
+            wake: rec
+                .and_then(|r| r.get("wake"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            // `limit` is accepted but not advertised (PORTAL sends it)
+            limit: args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(10, |l| (l as usize).clamp(1, 50)),
+        };
+        let (value, text) = self.build_brief(who, &req);
+        let mut r = CallToolResult::structured(value);
+        r.content = vec![ContentBlock::text(text)];
+        r
+    }
+
+    /// A brief for `who` without a tool call: the structured result and its
+    /// ordered text. `session` is the handle the caller holds (a missing or
+    /// bad one mints a new session for a principal that gets sessions);
+    /// `budget` is in approximate tokens. Delivery side effects apply, so the
+    /// refusal that embeds this counts as an orient.
+    pub fn briefing(&self, who: &Ident, session: Option<&str>, budget: usize) -> (Value, String) {
+        let req = Req {
+            since: None,
+            handle: session.map(str::to_owned),
+            focus: None,
+            budget: Some(budget.clamp(BUDGET_MIN, BUDGET_MAX)),
+            reconcile: false,
+            ack: Vec::new(),
+            check: Vec::new(),
+            wake: None,
+            limit: 10,
+        };
+        self.build_brief(who, &req)
+    }
+
+    fn build_brief(&self, who: &Ident, req: &Req) -> (Value, String) {
+        let cfg = &self.brief_cfg;
+        let agent: Option<String> = who.actor.as_ref().map(|a| a.agent.clone());
+        let principal = self.principal_of(who);
+        let human = principal.as_ref().is_some_and(|p| p.human);
+        let sx = self.sextant.as_ref();
+
+        // ---- session: resolve, or mint for a principal that gets sessions
+        let mut why: BTreeSet<&'static str> = BTreeSet::new();
+        let mut sid: Option<String> = None;
+        let mut prior_cursor: Option<u64> = None;
+        let mut prior_brief_ms: Option<i64> = None;
+        if let (Some(sx), Some(agent), Some(p)) = (sx, agent.as_deref(), principal.as_ref())
+            && p.mints_session()
+        {
+            match sx.resolve(agent, req.handle.as_deref()) {
+                Resolved::Ok(s) => {
+                    prior_cursor = s.cursor;
+                    prior_brief_ms = s.last_brief_ms;
+                    sid = Some(s.id);
+                }
+                other => {
+                    if !matches!(other, Resolved::Missing) {
+                        why.insert("session_replaced");
+                    }
+                    let conn = who.actor.as_ref().map_or("", |a| a.session.as_str());
+                    sid = Some(sx.mint(agent, who.door, conn).id);
+                }
+            }
+        }
+        let is_new = sid.is_some() && prior_cursor.is_none() && prior_brief_ms.is_none();
+
+        // ---- delta basis: explicit since, session cursor, principal, none
+        let mut basis_name = "none";
+        let mut basis: Option<u64> = None;
+        let mut basis_age_ms: Option<i64> = None;
+        if let Some(s) = req.since {
+            basis = Some(s);
+            basis_name = "since";
+        } else if let Some(c) = prior_cursor {
+            basis = Some(c);
+            basis_name = "session";
+        } else if let (Some(sx), Some(agent), Some(_)) = (sx, agent.as_deref(), sid.as_ref())
+            && let Some(c) = sx.latest_cursor(agent)
+        {
+            {
+                basis = Some(c);
+                basis_name = "principal";
+                basis_age_ms = sx
+                    .registry()
+                    .into_iter()
+                    .filter(|(s, _)| s.agent == agent && s.cursor == Some(c))
+                    .filter_map(|(s, _)| s.last_brief_ms)
+                    .max();
+            }
+        }
+
+        // ---- ack first, so an acknowledged retraction is not listed again
+        let mut acked: Vec<String> = Vec::new();
+        let mut ack_unknown: Vec<String> = Vec::new();
+        if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
+            for (id, r) in retract::ack(sx, sid, &req.ack) {
+                match r {
+                    AckResult::Acked | AckResult::Already => acked.push(id),
+                    AckResult::Unknown => ack_unknown.push(id),
+                }
+            }
+        } else {
+            ack_unknown = req.ack.clone();
+        }
+        let shown = match (sx, sid.as_deref()) {
+            (Some(sx), Some(sid)) => sx.shown(sid),
+            _ => BTreeMap::new(),
+        };
+        let live: Vec<flynnos_sextant::Session> = sx.map(|s| s.live_sessions()).unwrap_or_default();
+
+        // ---- everything the read model gives, under one read
+        let limit = req.limit;
+        let g = self.store.read(|v, now| {
+            self.gather(
+                v,
+                now,
+                req,
+                limit,
+                basis,
+                agent.as_deref(),
+                sid.as_deref(),
+                &live,
+                &shown,
+            )
+        });
+
+        // ---- deliver: retractions, then list what is open
+        let mut open: Vec<Retraction> = Vec::new();
+        if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
+            retract::deliver(sx, sid, &g.computed, g.marker);
+            open = sx.open_retractions(sid);
+        }
+        let ack_open: Vec<Retraction> = open
+            .iter()
+            .filter(|r| r.class.ack_required())
+            .cloned()
+            .collect();
+        let rows: Vec<Retraction> = open.iter().take(RETRACTION_ROWS).cloned().collect();
+        let item_names: Vec<String> = self
+            .store
+            .read(|v, _| rows.iter().map(|r| id_str(self, v, r.item)).collect());
+        let retraction_rows: Vec<Value> = rows
+            .iter()
+            .zip(&item_names)
+            .map(|(r, name)| {
+                json!({
+                    "id": r.id, "class": r.class.as_str(), "item": name,
+                    "seen_v": vtok(r.seen_v), "seen_at": format!("m:{}", r.seen_m),
+                    "now_v": vtok(r.now_v), "changed": r.changed,
+                    "was": r.was, "is": r.is, "by": r.by, "seq": r.seq,
+                    "ack": r.class.ack_required(), "state": r.state.as_str()
+                })
+            })
+            .collect();
+        // informational rows are told once, then closed
+        if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
+            for r in rows.iter().filter(|r| r.class == RClass::Informational) {
+                sx.ack_retraction(sid, &r.id);
+            }
+        }
+
+        // ---- wake and reconcile
+        let wake_state: Option<&str> = req
+            .wake
+            .as_deref()
+            .map(|w| if w == WAKE_VERSION { "ok" } else { "outdated" });
+        if wake_state == Some("outdated") {
+            why.insert("wake_outdated");
+        }
+        let reconcile = req.reconcile.then(|| {
+            let rows = self.store.read(|v, _| retract::check(v, &req.check));
+            let mut stale = Vec::new();
+            let mut current = Vec::new();
+            let mut unknown = ack_unknown.clone();
+            for r in rows {
+                match r.state {
+                    CheckState::Current => current.push(r.reference.clone()),
+                    CheckState::Stale { .. } => stale.push(format!(
+                        "{}{}",
+                        r.reference,
+                        r.newer_than().unwrap_or_default()
+                    )),
+                    CheckState::Unknown => unknown.push(r.reference.clone()),
+                }
+            }
+            json!({"acked": acked, "unknown": unknown, "stale": stale, "current": current,
+                   "wake": wake_state})
+        });
+
+        // ---- health
+        let known = cfg.principals.is_empty()
+            || agent
+                .as_deref()
+                .is_some_and(|a| cfg.principals.iter().any(|p| p == a));
+        if !known {
+            why.insert("unknown_principal");
+        }
+        let degraded = sx.is_some_and(|s| s.degraded());
+        if degraded {
+            why.insert("store_degraded");
+        }
+        if ack_open.iter().any(|r| r.class == RClass::Safety) {
+            why.insert("ack_safety");
+        }
+        if ack_open.iter().any(|r| r.class == RClass::Behavioural) {
+            why.insert("ack_behavioural");
+        }
+        let signed_possible = cfg.card_key.is_some();
+        if !signed_possible {
+            why.insert("card_unsigned");
+        }
+        let other_partial = why.iter().any(|w| {
+            matches!(
+                *w,
+                "card_unsigned" | "unknown_principal" | "wake_outdated" | "session_replaced"
+            )
+        });
+        let safe = safe_from(&ack_open, degraded, other_partial);
+        let order = [
+            "ack_safety",
+            "ack_behavioural",
+            "card_unsigned",
+            "unknown_principal",
+            "wake_outdated",
+            "store_degraded",
+            "session_replaced",
+        ];
+        let why_list: Vec<&str> = order.iter().copied().filter(|w| why.contains(w)).collect();
+
+        // ---- focus
+        let focus_id: Option<String> = g.focus.as_ref().and_then(|f| f.2.clone());
+
+        // ---- the card (signed when a key is loaded)
+        let card_safe = match safe {
+            Safe::Yes => CardSafe::Yes,
+            Safe::Partial => CardSafe::Partial,
+            Safe::No => CardSafe::No,
+        };
+        let marker_text = format!("m:{}", g.marker);
+        let input = CardInput {
+            t: g.now.max(0) as u64,
+            marker: &marker_text,
+            session: sid.as_deref(),
+            actor: agent.as_deref(),
+            goal: &cfg.goal,
+            focus: focus_id.as_deref(),
+            rules: &g.rules,
+            checkpoint: None,
+            safe: card_safe,
+        };
+        let card = match cfg.card_key.as_deref() {
+            Some(k) => Card::build_signed(&input, k),
+            None => Card::build_unsigned(&input),
+        }
+        .or_else(|_| Card::build_unsigned(&input));
+        let card_signed = card.as_ref().is_ok_and(Card::is_signed);
+        let card_value = card.map_or(Value::Null, |c| c.to_value());
+
+        // ---- the model text: only when the caller needs it (FT-348)
+        let model_v = format!("mv-{}", &sha256_hex(g.model.as_bytes())[..8]);
+        let send_model = match (&sid, req.since) {
+            (Some(sid), Some(_)) if !is_new => !cfg
+                .model_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(sid)
+                .is_some_and(|h| *h == model_v),
+            _ => true,
+        };
+        if let (Some(sid), true) = (&sid, send_model) {
+            cfg.model_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(sid.clone(), model_v.clone());
+        }
+
+        // ---- assemble in the exact top-level order
+        let mut o = Ordered::new();
+        o.push("v", json!(BRIEF_V));
+        o.push("home_zone", json!(self.cfg.time_zone.name()));
+        o.push("model_v", json!(model_v));
+        if send_model {
+            o.push("model", json!(g.model));
+        }
+        o.push("rules_v", json!(rules_v(&g.rules)));
+        o.push("rules", rules_json(&g.rules));
+        o.push("goal", json!(cfg.goal));
+        o.push("marker", json!(marker_text));
+        o.push("session", json!(sid));
+        o.push(
+            "actor",
+            json!({"agent": agent, "door": who.door.as_str(),
+                   "role": if human { "human" } else { "agent" }, "known": known}),
+        );
+        o.push("now_local", json!(g.now_local));
+        o.push("today", json!(g.today));
+        o.push(
+            "health",
+            json!({"safe": safe.as_str(), "why": why_list, "gate": cfg.gate.as_str(),
+                   "card": if card_signed { "signed" } else { "unsigned" },
+                   "verified_to": null}),
+        );
+        if let Some(mut d) = g.drift.clone() {
+            d["basis"] = json!(basis_name);
+            let age = prior_brief_ms
+                .or(basis_age_ms)
+                .map(|t| (g.now - t).max(0) / 1000);
+            d["age_s"] = json!(age);
+            o.push("drift", d);
+        }
+        o.push("retractions", json!(retraction_rows));
+        o.push("retractions_total", json!(open.len()));
+        if let Some(r) = reconcile {
+            o.push("reconcile", r);
+        }
+        o.push("you", json!(g.you));
+        o.push("others", json!(g.others));
+        for (k, x) in &g.needs {
+            o.push(k.clone(), x.clone());
+        }
+        o.push("projects", json!(g.projects));
+        if let Some((row, items, _)) = &g.focus {
+            o.push("focus", row.clone());
+            o.push("focus_items", json!(items));
+        }
+        o.push("decisions_since", json!(g.decisions));
+        o.push("changes", g.changes.clone());
+        o.push("next", json!(g.next));
+        o.push("counts", g.counts.clone());
+        o.push("in_progress", json!(g.in_progress));
+        o.push("blocked", json!(g.blocked));
+        o.push("blocked_total", json!(g.blocked_total));
+        o.push("dangling", json!(g.dangling));
+        o.push("dangling_total", json!(g.dangling_total));
+        let tail_keys: Vec<String> = g.tail.iter().map(|(k, _)| k.clone()).collect();
+        for (k, x) in &g.tail {
+            o.push(k.clone(), x.clone());
+        }
+        o.push("card", card_value);
+        o.push("cut", json!([]));
+
+        // ---- the budget cutter
+        let budget = req.budget.unwrap_or(cfg.budget_default.max(BUDGET_MIN));
+        let cut = cut_to_budget(&mut o, budget, &tail_keys);
+        o.push("cut", json!(cut));
+
+        // ---- delivery side effects
+        if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
+            let mut found = BTreeSet::new();
+            for k in o.keys().map(str::to_owned).collect::<Vec<_>>() {
+                if let Some(x) = o.get(&k) {
+                    ids_in(self, x, &mut found, &k);
+                }
+            }
+            let items: Vec<(u64, u32)> = found
+                .iter()
+                .filter_map(|i| g.versions.get(i).map(|v| (*i, *v)))
+                .collect();
+            sx.record_shown(sid, &items, g.marker);
+            let focus_rec = g
+                .focus
+                .as_ref()
+                .and_then(|f| f.2.clone())
+                .or_else(|| req.focus.clone());
+            sx.record_brief(sid, g.marker, focus_rec.as_deref(), req.wake.as_deref());
+        }
+
+        (Value::Object(o.to_map()), o.to_text())
+    }
+
+    /// The read-model part of a brief (one read, no side effects).
+    #[allow(clippy::too_many_arguments)]
+    fn gather(
+        &self,
+        v: &View,
+        now: i64,
+        req: &Req,
+        limit: usize,
+        basis: Option<u64>,
+        agent: Option<&str>,
+        sid: Option<&str>,
+        live: &[flynnos_sextant::Session],
+        shown: &BTreeMap<u64, flynnos_sextant::Shown>,
+    ) -> Gathered {
+        let schema = self.store.schema().clone();
+        let listed = |it: &ItemState| {
+            !it.voided && schema.listed(&it.kind) && schema.hidden_unless(it).is_none()
+        };
+        let open = |it: &&ItemState| it.closed.is_none() && listed(it);
+        let mut by_kind: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        for it in v.items.values().filter(|i| listed(i)) {
+            let e = by_kind.entry(it.kind.as_str()).or_default();
+            if it.closed.is_some() {
+                e.1 += 1
+            } else {
+                e.0 += 1
+            }
+        }
+        let counts: Map<String, Value> = by_kind
+            .into_iter()
+            .map(|(k, (o, c))| (k.to_owned(), json!({"open": o, "closed": c})))
+            .collect();
+
+        // claims: everyone's (in_progress), mine (you), others' holds
+        let claim_items = |c: &flynnos_items::model::ClaimRec| -> Vec<(u64, Value)> {
+            c.items
+                .keys()
+                .filter(|i| v.live_claim(**i, now).is_some_and(|x| x.no == c.no))
+                .filter_map(|i| v.items.get(i))
+                .map(|it| {
+                    (
+                        it.id,
+                        json!({"id": id_str(self, v, it.id), "title": title_of(it)}),
+                    )
+                })
+                .collect()
+        };
+        let mut in_progress = Vec::new();
+        let mut you = Vec::new();
+        for c in v.claims.values().filter(|c| c.live(now)) {
+            let items = claim_items(c);
+            if items.is_empty() {
+                continue;
+            }
+            in_progress.push(
+                json!({"claim": format!("cl-{}", c.no), "holder": c.holder.agent,
+                "session": c.holder.session, "expires_in_s": (c.expires_ms - now).max(0) / 1000,
+                "items": items.iter().map(|(_, j)| j.clone()).collect::<Vec<_>>()}),
+            );
+            if agent == Some(c.holder.agent.as_str()) {
+                you.push(json!({"type": "claim", "id": format!("cl-{}", c.no),
+                    "items": items.iter().map(|(i, _)| id_str(self, v, *i)).collect::<Vec<_>>(),
+                    "expires_in_s": (c.expires_ms - now).max(0) / 1000}));
+            }
+        }
+        let mut others: Vec<(u64, Value)> = Vec::new();
+        for s in live.iter().filter(|s| Some(s.id.as_str()) != sid) {
+            let holds: Vec<String> = v
+                .claims
+                .values()
+                .filter(|c| c.live(now) && c.holder.session == s.id)
+                .flat_map(|c| claim_items(c).into_iter().map(|(i, _)| id_str(self, v, i)))
+                .collect();
+            others.push((
+                flynnos_sextant::state::parse_handle(&s.id).unwrap_or(u64::MAX),
+                json!({"session": s.id, "agent": s.agent, "mine": Some(s.agent.as_str()) == agent,
+                    "door": s.door.as_str(), "idle_s": (now - s.last_call_ms).max(0) / 1000,
+                    "focus": s.focus, "holds": holds}),
+            ));
+        }
+        others.sort_by_key(|(n, _)| *n);
+        let others: Vec<Value> = others.into_iter().map(|(_, j)| j).take(LIST_ROWS).collect();
+
+        let blocked: Vec<Value> = v
+            .items
+            .values()
+            .filter(open)
+            .filter_map(|it| {
+                let b = v.open_blockers(it.id);
+                (!b.is_empty()).then(|| {
+                    json!({"id": id_str(self, v, it.id), "title": title_of(it),
+                        "blocked_by": b.iter().map(|x| id_str(self, v, *x)).collect::<Vec<_>>()})
+                })
+            })
+            .collect();
+        let dangling: Vec<Value> = v
+            .dangling()
+            .into_iter()
+            .map(|d| {
+                json!({"link": format!("LK-{}", d.no), "type": d.ty,
+                    "from": d.from.to_string(), "to": d.to.to_string(), "gone": d.end.to_string(),
+                    "fix": {"op": "unlink", "link": format!("LK-{}", d.no)}})
+            })
+            .collect();
+
+        // suggested next: open, unblocked, unclaimed, no open children
+        let by_urgency = schema.computed_fields().iter().any(|f| f == "urgency");
+        let mut cands: Vec<(f64, &ItemState)> = v
+            .items
+            .values()
+            .filter(open)
+            .filter(|it| v.open_blockers(it.id).is_empty() && v.live_claim(it.id, now).is_none())
+            .filter(|it| {
+                !v.children
+                    .get(&it.id)
+                    .is_some_and(|c| c.iter().any(|k| v.is_open(*k)))
+            })
+            .filter_map(|it| {
+                if !by_urgency {
+                    Some((0.0, it))
+                } else if schema.computes(&it.kind, "urgency") {
+                    schema
+                        .computed(v, it, now)
+                        .get("urgency")
+                        .and_then(Value::as_f64)
+                        .map(|u| (u, it))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if by_urgency {
+            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
+        }
+        let next: Vec<Value> = cands
+            .into_iter()
+            .take(limit)
+            .map(|(u, it)| {
+                let mut j = json!({"id": id_str(self, v, it.id), "v": vtok(it.version), "title": title_of(it)});
+                if by_urgency {
+                    j["urgency"] = json!(u);
+                }
+                j
+            })
+            .collect();
+
+        let marker = v.last_seq;
+        let sections = schema.brief(v, now, limit, basis);
+        // legacy: the last 40 events when there is no basis
+        let lo = basis.map_or_else(|| marker.saturating_sub(39), |s| s.saturating_add(1));
+        let floor = lo.saturating_sub(1);
+        let mine = |m: &flynnos_items::model::Meta| match sid {
+            Some(s) => m.session == s,
+            None => Some(m.agent.as_str()) == agent,
+        };
+        let mut ch: Vec<(u64, Value)> = Vec::new();
+        let mut by_others: BTreeSet<String> = BTreeSet::new();
+        let mut n_others = 0usize;
+        for it in v.items.values() {
+            for h in it.history.iter().filter(|h| h.seq >= lo) {
+                ch.push((h.seq, self.hist_json_pub(v, it.id, h)));
+                if !mine(&h.meta) {
+                    n_others += 1;
+                    by_others.insert(h.meta.agent.clone());
+                }
+            }
+        }
+        for list in v.comments.values() {
+            for c in list.iter().filter(|c| c.seq >= lo) {
+                ch.push((
+                    c.seq,
+                    json!({"seq": c.seq, "op": "comment", "agent": c.meta.agent, "t": c.meta.t,
+                    "t_local": self.local(c.meta.t), "id": id_str(self, v, c.item),
+                    "body": c.body.chars().take(120).collect::<String>()}),
+                ));
+                if !mine(&c.meta) {
+                    n_others += 1;
+                    by_others.insert(c.meta.agent.clone());
+                }
+            }
+        }
+        ch.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+        let total = ch.len();
+        let recent: Vec<Value> = ch.into_iter().take(limit).map(|(_, j)| j).collect();
+        let changes = json!({"since": basis.map(|s| format!("m:{s}")), "total": total,
+            "shown": recent.len(), "recent": recent,
+            "more": if total > limit {
+                if lo == 0 { json!({"tool": "history", "arguments": {"limit": 50}}) }
+                else { json!({"tool": "history", "arguments": {"since": format!("m:{floor}"), "limit": 50}}) }
+            } else { Value::Null }});
+        let drift = (basis.is_some() && n_others as u64 >= self.brief_cfg.drift_quiet).then(|| {
+            json!({"changes": n_others, "since": basis.map(|s| format!("m:{s}")),
+                "by": by_others.iter().take(5).collect::<Vec<_>>()})
+        });
+
+        // plugin sections: needs_flynn first (moved up), the rest in the tail
+        let mut needs = Vec::new();
+        let mut tail = Vec::new();
+        for (k, x) in sections {
+            if k == "needs_flynn_total" || k == "needs_flynn" {
+                needs.push((k, x));
+            } else {
+                tail.push((k, x));
+            }
+        }
+        needs.sort_by_key(|(k, _)| k != "needs_flynn_total");
+
+        // open projects
+        let mut projects = Vec::new();
+        for it in v
+            .items
+            .values()
+            .filter(open)
+            .filter(|i| i.kind == "project")
+        {
+            let progress = if schema.computes(&it.kind, "progress") {
+                schema.computed(v, it, now).get("progress").cloned()
+            } else {
+                None
+            };
+            projects.push(json!({"id": id_str(self, v, it.id), "name": title_of(it),
+                "status": status_of(it), "progress": progress.unwrap_or(Value::Null)}));
+            if projects.len() >= LIST_ROWS {
+                break;
+            }
+        }
+
+        // focus: an id, or a name matched case-insensitively
+        let focus = req.focus.as_deref().map(|asked| {
+            let hit = parse_id(&*schema, asked)
+                .ok()
+                .and_then(|id| v.items.get(&id))
+                .filter(|it| !it.voided)
+                .or_else(|| {
+                    let lower = asked.to_lowercase();
+                    let named = |it: &&ItemState| {
+                        title_of(it)
+                            .as_str()
+                            .is_some_and(|t| t.to_lowercase() == lower)
+                    };
+                    v.items
+                        .values()
+                        .filter(|i| !i.voided && listed(i))
+                        .filter(named)
+                        .min_by_key(|i| (i.kind != "project", i.id))
+                });
+            match hit {
+                None => (
+                    json!({"id": null, "asked": asked, "found": false}),
+                    Vec::new(),
+                    None,
+                ),
+                Some(it) => {
+                    let row = |it: &ItemState| {
+                        json!({"id": id_str(self, v, it.id), "kind": it.kind, "title": title_of(it),
+                            "status": status_of(it), "v": vtok(it.version)})
+                    };
+                    // open children, two levels (a project's stages and their steps)
+                    let mut kids = Vec::new();
+                    let mut level = vec![it.id];
+                    for _ in 0..2 {
+                        let mut nxt = Vec::new();
+                        for p in &level {
+                            for k in v.children.get(p).into_iter().flatten() {
+                                if let Some(c) =
+                                    v.items.get(k).filter(|c| !c.voided && v.is_open(c.id))
+                                {
+                                    let mut r = row(c);
+                                    r["parent"] = json!(id_str(self, v, *p));
+                                    kids.push(r);
+                                    nxt.push(c.id);
+                                }
+                            }
+                        }
+                        level = nxt;
+                    }
+                    kids.truncate(LIST_ROWS);
+                    (row(it), kids, Some(id_str(self, v, it.id)))
+                }
+            }
+        });
+
+        // decisions with a history entry after the basis
+        let mut decisions: Vec<(u64, Value)> = Vec::new();
+        for it in v
+            .items
+            .values()
+            .filter(|i| i.kind == "decision" && !i.voided)
+        {
+            if let Some(h) = it.history.iter().rev().find(|h| h.seq >= lo) {
+                decisions.push((
+                    h.seq,
+                    json!({"id": id_str(self, v, it.id), "title": title_of(it),
+                        "status": status_of(it), "seq": h.seq, "by": h.meta.agent}),
+                ));
+            }
+        }
+        decisions.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+        let decisions: Vec<Value> = decisions
+            .into_iter()
+            .take(LIST_ROWS)
+            .map(|(_, j)| j)
+            .collect();
+
+        let computed = match sid {
+            Some(s) => retract::compute(s, shown, v),
+            None => retract::Computed::default(),
+        };
+        let rules = gather(&*self.brief_cfg.rules, v);
+
+        let mut g = Gathered {
+            marker,
+            now,
+            now_local: self.local(now),
+            today: self.cfg.time_zone.date(now),
+            rules,
+            computed,
+            you,
+            others,
+            needs,
+            projects,
+            focus,
+            decisions,
+            changes,
+            next,
+            counts: Value::Object(counts),
+            in_progress,
+            blocked_total: blocked.len(),
+            blocked: blocked.into_iter().take(limit).collect(),
+            dangling_total: dangling.len(),
+            dangling: dangling.into_iter().take(limit).collect(),
+            tail,
+            drift,
+            model: schema.describe(),
+            versions: BTreeMap::new(),
+        };
+        // the version of every item a row names, for the read log
+        let mut found = BTreeSet::new();
+        for x in [
+            json!(g.you),
+            json!(g.others),
+            json!(g.projects),
+            json!(g.decisions),
+            g.changes.clone(),
+            json!(g.next),
+            json!(g.in_progress),
+            json!(g.blocked),
+            json!(g.tail.iter().map(|(_, x)| x.clone()).collect::<Vec<_>>()),
+            json!(g.needs.iter().map(|(_, x)| x.clone()).collect::<Vec<_>>()),
+            g.focus
+                .as_ref()
+                .map_or(Value::Null, |f| json!([f.0.clone(), f.1.clone()])),
+        ] {
+            ids_in(self, &x, &mut found, "");
+        }
+        g.versions = found
+            .into_iter()
+            .filter_map(|i| v.items.get(&i).map(|it| (i, it.version)))
+            .collect();
+        g
+    }
+}
+
+/// Trim rows from the bottom of lists until the text fits `budget` tokens,
+/// in the order the spec fixes. The first 14 keys and the card are never cut.
+/// Returns the names of the lists that lost rows.
+fn cut_to_budget(o: &mut Ordered, budget: usize, tail_keys: &[String]) -> Vec<String> {
+    let mut cut: Vec<String> = Vec::new();
+    let over = |o: &Ordered| tokens_of(&o.to_text()) > budget;
+    if !over(o) {
+        return cut;
+    }
+    // legacy tail lists first: blocked, dangling, then the plugin lists
+    let mut order: Vec<(&str, usize)> = vec![("blocked", 0), ("dangling", 0)];
+    for k in tail_keys {
+        if k != "needs_flynn" {
+            order.push((k.as_str(), 0));
+        }
+    }
+    order.extend([
+        ("next", 0),
+        ("changes.recent", 0),
+        ("decisions_since", 0),
+        ("focus_items", 0),
+        ("projects", 0),
+        ("others", 0),
+        ("needs_flynn", NEEDS_FLOOR),
+        ("you", 0),
+    ]);
+    for (name, floor) in order {
+        if !over(o) {
+            break;
+        }
+        let nested = name == "changes.recent";
+        let key = if nested { "changes" } else { name };
+        let Some(mut holder) = o.get(key).cloned() else {
+            continue;
+        };
+        let len = |h: &Value| -> Option<usize> {
+            if nested {
+                h.get("recent")?.as_array().map(Vec::len)
+            } else {
+                h.as_array().map(Vec::len)
+            }
+        };
+        let Some(before) = len(&holder) else {
+            continue;
+        };
+        let mut n = before;
+        while n > floor {
+            let list = if nested {
+                holder.get_mut("recent").and_then(Value::as_array_mut)
+            } else {
+                holder.as_array_mut()
+            };
+            if let Some(l) = list {
+                l.pop();
+            }
+            n -= 1;
+            if nested {
+                holder["shown"] = json!(n);
+            }
+            o.push(key, holder.clone());
+            if !over(o) {
+                break;
+            }
+        }
+        if n < before {
+            cut.push(name.to_owned());
+        }
+    }
+    cut
+}
