@@ -1,0 +1,24 @@
+[package]
+name = "flynnos-webauthn"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "A small WebAuthn relying-party verifier for FlynnOS Portal: one relying party, ES256 and EdDSA, none or self attestation, server-held single-use challenges. No HTTP, no storage."
+license.workspace = true
+
+[features]
+# `synth`: a software authenticator that makes valid and deliberately broken
+# registrations and assertions from known keys, for other crates' tests.
+test-util = []
+
+[dependencies]
+# ECDSA P-256 and Ed25519 signature checks, and SHA-256. `ring` has C and
+# assembly inside; it is the library rustls already uses in this workspace
+# (eero-reader, periscope), widely reviewed, and avoids OpenSSL (F-051.4).
+# It is only called through `UnparsedPublicKey::verify` and `digest`
+# (plus key generation and signing in the test-only software authenticator).
+ring = "0.17"
+# clientDataJSON and the replay fixtures. Same serde the core crates use.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

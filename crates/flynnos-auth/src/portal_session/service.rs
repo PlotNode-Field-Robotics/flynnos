@@ -1,0 +1,642 @@
+//! The Portal sign-in flows over a [`PortalState`] the caller loads and saves
+//! (under the store lock, read-modify-write: see [`super::PortalStore`]).
+//!
+//! Every `finish_*` may change the state even when it returns an error (a
+//! burned try on an enrol link); always save what the closure left.
+
+use super::model::{EnrolLink, LinkKind, Passkey, PortalState, Session};
+use super::principal::{PortalPrincipal, RequestCreds, RouteRefusal, portal_cookie};
+use super::{
+    DAY_MS, DEFAULT_IDLE_DAYS, ENROL_LINK, ENROL_LINK_TTL_MS, MAX_LINK_TRIES, MAX_LINKS,
+    MAX_PASSKEYS, MAX_SESSIONS, PORTAL_SESSION, REAUTH_FRESH_MS, TOUCH_EVERY_MS,
+};
+use crate::Rng;
+use crate::limit::Limiter;
+use crate::secret::{self, ct_eq};
+use flynnos_webauthn::{
+    AssertionInput, ChallengeBook, Issued, Purpose, RegistrationInput, RelyingParty,
+    StoredCredential, VerifiedAssertion, b64, verify_assertion, verify_registration,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortalError {
+    /// Too many sign-in attempts; try again in this many seconds.
+    RateLimited(u64),
+    /// The passkey check refused it (the code says why; log it, show a
+    /// plain "that did not work").
+    Webauthn(flynnos_webauthn::Error),
+    /// The enrol link is unknown, used up, expired or malformed.
+    BadLink,
+    /// A first-passkey link while a passkey already exists, or a mint of one.
+    AlreadyEnrolled,
+    TooManyPasskeys,
+    /// That credential is already enrolled.
+    DuplicateCredential,
+    /// The assertion names a credential we do not have.
+    UnknownCredential,
+    /// Adding a passkey needs a fresh check from an existing one.
+    NeedsExistingPasskey,
+    /// Refused: it would remove the only passkey.
+    LastPasskey,
+    NotFound,
+    BadLabel,
+}
+
+impl PortalError {
+    pub fn code(self) -> &'static str {
+        match self {
+            PortalError::RateLimited(_) => "rate_limited",
+            PortalError::Webauthn(e) => e.code(),
+            PortalError::BadLink => "bad_link",
+            PortalError::AlreadyEnrolled => "already_enrolled",
+            PortalError::TooManyPasskeys => "too_many_passkeys",
+            PortalError::DuplicateCredential => "duplicate_credential",
+            PortalError::UnknownCredential => "unknown_credential",
+            PortalError::NeedsExistingPasskey => "needs_existing_passkey",
+            PortalError::LastPasskey => "last_passkey",
+            PortalError::NotFound => "not_found",
+            PortalError::BadLabel => "bad_label",
+        }
+    }
+}
+
+impl std::fmt::Display for PortalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for PortalError {}
+
+impl From<flynnos_webauthn::Error> for PortalError {
+    fn from(e: flynnos_webauthn::Error) -> Self {
+        PortalError::Webauthn(e)
+    }
+}
+
+/// Marker: "this call is made by the owner path on ARCADE" (`sudo flynnosd
+/// owner ...`). Minting an enrol link needs one, so a reviewer can grep for
+/// every place that claims to be the owner path. No HTTP handler may make one.
+pub struct OwnerPath(());
+
+impl OwnerPath {
+    /// Call only from the local, root-run owner CLI.
+    pub fn from_local_owner_cli() -> OwnerPath {
+        OwnerPath(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PortalConfig {
+    pub rp: RelyingParty,
+    /// A session unused this long ends.
+    pub idle_ms: i64,
+    pub enrol_link_ttl_ms: i64,
+    pub per_addr_per_min: u32,
+    pub per_addr_burst: u32,
+    pub overall_per_min: u32,
+    pub overall_burst: u32,
+}
+
+impl PortalConfig {
+    pub fn new(rp: RelyingParty) -> PortalConfig {
+        PortalConfig {
+            rp,
+            idle_ms: i64::from(DEFAULT_IDLE_DAYS) * DAY_MS,
+            enrol_link_ttl_ms: ENROL_LINK_TTL_MS,
+            per_addr_per_min: 6,
+            per_addr_burst: 10,
+            overall_per_min: 30,
+            overall_burst: 60,
+        }
+    }
+}
+
+/// What the browser sends back for a registration.
+pub struct RegistrationAnswer<'a> {
+    pub challenge_id: &'a str,
+    pub client_data_json: &'a [u8],
+    pub attestation_object: &'a [u8],
+}
+
+/// What the browser sends back for an assertion.
+pub struct AssertionAnswer<'a> {
+    pub challenge_id: &'a str,
+    pub credential_id: &'a [u8],
+    pub authenticator_data: &'a [u8],
+    pub client_data_json: &'a [u8],
+    pub signature: &'a [u8],
+}
+
+/// A new session. Holds the secret cookie value: it goes to the browser once
+/// and nowhere else (Debug hides it).
+pub struct SignedIn {
+    pub session_id: String,
+    pub passkey_id: String,
+    pub(super) secret: String,
+    max_age_s: i64,
+}
+
+impl SignedIn {
+    /// The `Set-Cookie` header value.
+    pub fn set_cookie(&self) -> String {
+        super::set_cookie(&self.secret, self.max_age_s)
+    }
+}
+
+impl std::fmt::Debug for SignedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedIn")
+            .field("session_id", &self.session_id)
+            .field("passkey_id", &self.passkey_id)
+            .field("secret", &"<hidden>")
+            .finish()
+    }
+}
+
+/// A checked session on a Portal route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Authenticated {
+    pub principal: PortalPrincipal,
+    /// `last_seen` is old: call [`Portal::touch`] and re-send the cookie.
+    pub touch: bool,
+}
+
+fn clean_label(label: &str, n: usize) -> Result<String, PortalError> {
+    let t = label.trim();
+    if t.is_empty() {
+        return Ok(format!("passkey {n}"));
+    }
+    if t.chars().count() > 40 || t.chars().any(char::is_control) {
+        return Err(PortalError::BadLabel);
+    }
+    Ok(t.to_string())
+}
+
+fn random48(rng: &dyn Rng) -> [u8; 48] {
+    let mut r = [0u8; 48];
+    rng.fill(&mut r);
+    r
+}
+
+pub struct Portal {
+    cfg: PortalConfig,
+    book: ChallengeBook,
+    per_addr: Limiter,
+    overall: Limiter,
+}
+
+impl Portal {
+    pub fn new(cfg: PortalConfig) -> Portal {
+        let per_addr = Limiter::new(cfg.per_addr_per_min, cfg.per_addr_burst, 1024);
+        let overall = Limiter::new(cfg.overall_per_min, cfg.overall_burst, 1);
+        Portal {
+            cfg,
+            book: ChallengeBook::default(),
+            per_addr,
+            overall,
+        }
+    }
+
+    pub fn config(&self) -> &PortalConfig {
+        &self.cfg
+    }
+
+    /// One token from the address's bucket and one from the overall bucket.
+    /// Every begin and finish call spends them, so guessing is bounded.
+    fn rate(&mut self, addr: &str, now: i64) -> Result<(), PortalError> {
+        let t = u64::try_from(now).unwrap_or(0);
+        self.per_addr
+            .take(addr, t)
+            .map_err(PortalError::RateLimited)?;
+        self.overall.take("*", t).map_err(PortalError::RateLimited)
+    }
+
+    // ---------------------------------------------------------------- links
+
+    /// Mint a one-time enrol link secret (shown once, by the owner CLI).
+    pub fn mint_enrol_link(
+        &self,
+        _owner: &OwnerPath,
+        st: &mut PortalState,
+        rng: &dyn Rng,
+        kind: LinkKind,
+        now: i64,
+    ) -> Result<String, PortalError> {
+        if kind == LinkKind::First && !st.passkeys.is_empty() {
+            return Err(PortalError::AlreadyEnrolled);
+        }
+        st.enrol_links.retain(|l| l.expires >= now);
+        while st.enrol_links.len() >= MAX_LINKS {
+            st.enrol_links.remove(0);
+        }
+        let link = secret::new_secret(rng, ENROL_LINK);
+        st.enrol_links.push(EnrolLink {
+            hash: secret::hash(&link),
+            kind,
+            created: now,
+            expires: now.saturating_add(self.cfg.enrol_link_ttl_ms),
+            tries: 0,
+        });
+        Ok(link)
+    }
+
+    fn find_link(st: &PortalState, link: &str, now: i64) -> Result<usize, PortalError> {
+        if !secret::shaped(link, ENROL_LINK) {
+            return Err(PortalError::BadLink);
+        }
+        let h = secret::hash(link);
+        let i = st
+            .enrol_links
+            .iter()
+            .position(|l| ct_eq(l.hash.as_bytes(), h.as_bytes()))
+            .ok_or(PortalError::BadLink)?;
+        let l = &st.enrol_links[i];
+        if now > l.expires || l.tries >= MAX_LINK_TRIES {
+            return Err(PortalError::BadLink);
+        }
+        Ok(i)
+    }
+
+    fn link_usable(st: &PortalState, i: usize) -> Result<(), PortalError> {
+        if st.enrol_links[i].kind == LinkKind::First && !st.passkeys.is_empty() {
+            return Err(PortalError::AlreadyEnrolled);
+        }
+        Ok(())
+    }
+
+    // --------------------------------------------------------------- enrol
+
+    /// Start enrolling with a link: a registration challenge bound to it.
+    pub fn begin_enrol(
+        &mut self,
+        st: &PortalState,
+        link: &str,
+        rng: &dyn Rng,
+        now: i64,
+        addr: &str,
+    ) -> Result<Issued, PortalError> {
+        self.rate(addr, now)?;
+        let i = Self::find_link(st, link, now)?;
+        Self::link_usable(st, i)?;
+        Ok(self.book.issue(
+            &random48(rng),
+            Purpose::Register,
+            &st.enrol_links[i].hash,
+            now,
+        ))
+    }
+
+    /// Finish enrolling: verify the registration, store the passkey, use up
+    /// the link, start a session. A `Recovery` link signs every other
+    /// session out. A failed attempt burns a try on the link.
+    #[allow(clippy::too_many_arguments)] // one flat call per request field
+    pub fn finish_enrol(
+        &mut self,
+        st: &mut PortalState,
+        link: &str,
+        answer: &RegistrationAnswer<'_>,
+        label: &str,
+        rng: &dyn Rng,
+        now: i64,
+        addr: &str,
+    ) -> Result<SignedIn, PortalError> {
+        self.rate(addr, now)?;
+        let i = Self::find_link(st, link, now)?;
+        Self::link_usable(st, i)?;
+        let kind = st.enrol_links[i].kind;
+        let binding = st.enrol_links[i].hash.clone();
+        let result = self.register(st, answer, &binding, label, rng, now);
+        match result {
+            Ok(passkey_id) => {
+                st.enrol_links.remove(i);
+                // a first passkey exists now: no other first-passkey link may live
+                st.enrol_links.retain(|l| l.kind != LinkKind::First);
+                if kind == LinkKind::Recovery {
+                    st.sessions.clear();
+                }
+                Ok(self.new_session(st, &passkey_id, addr, rng, now))
+            }
+            Err(e) => {
+                st.enrol_links[i].tries += 1;
+                if st.enrol_links[i].tries >= MAX_LINK_TRIES {
+                    st.enrol_links.remove(i);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Verify a registration and add the passkey; returns its id.
+    fn register(
+        &mut self,
+        st: &mut PortalState,
+        answer: &RegistrationAnswer<'_>,
+        binding: &str,
+        label: &str,
+        rng: &dyn Rng,
+        now: i64,
+    ) -> Result<String, PortalError> {
+        let reg = verify_registration(
+            &self.cfg.rp,
+            &mut self.book,
+            now,
+            &RegistrationInput {
+                challenge_id: answer.challenge_id,
+                binding,
+                client_data_json: answer.client_data_json,
+                attestation_object: answer.attestation_object,
+            },
+        )?;
+        let cid = b64::encode(&reg.credential_id);
+        if st.passkeys.iter().any(|p| p.credential_id == cid) {
+            return Err(PortalError::DuplicateCredential);
+        }
+        if st.passkeys.len() >= MAX_PASSKEYS {
+            return Err(PortalError::TooManyPasskeys);
+        }
+        let label = clean_label(label, st.passkeys.len() + 1)?;
+        let id = secret::new_id(rng, 6);
+        st.passkeys.push(Passkey {
+            id: id.clone(),
+            credential_id: cid,
+            alg: reg.public_key.alg_name().to_string(),
+            key: b64::encode(reg.public_key.key_bytes()),
+            counter: reg.counter,
+            created: now,
+            last_used: None,
+            label,
+            backup_eligible: reg.backup_eligible,
+        });
+        Ok(id)
+    }
+
+    // ------------------------------------------------------------- sign in
+
+    pub fn begin_signin(
+        &mut self,
+        rng: &dyn Rng,
+        now: i64,
+        addr: &str,
+    ) -> Result<Issued, PortalError> {
+        self.rate(addr, now)?;
+        Ok(self.book.issue(&random48(rng), Purpose::SignIn, "", now))
+    }
+
+    /// The credential ids to offer the browser (`allowCredentials`).
+    pub fn credential_ids(st: &PortalState) -> Vec<String> {
+        st.passkeys
+            .iter()
+            .map(|p| p.credential_id.clone())
+            .collect()
+    }
+
+    /// Check an assertion against the stored passkey. On success the
+    /// counter and last use are saved in `st`. Unknown credentials still burn
+    /// the challenge.
+    fn assert_with(
+        &mut self,
+        st: &mut PortalState,
+        a: &AssertionAnswer<'_>,
+        purpose: Purpose,
+        binding: &str,
+        now: i64,
+    ) -> Result<(usize, VerifiedAssertion), PortalError> {
+        let cid = b64::encode(a.credential_id);
+        let Some(i) = st
+            .passkeys
+            .iter()
+            .position(|p| ct_eq(p.credential_id.as_bytes(), cid.as_bytes()))
+        else {
+            let _ = self.book.take(a.challenge_id, purpose, binding, now);
+            return Err(PortalError::UnknownCredential);
+        };
+        let p = &st.passkeys[i];
+        let key = b64::decode(&p.key)
+            .ok_or(flynnos_webauthn::Error::BadKey)
+            .and_then(|k| flynnos_webauthn::PublicKey::from_stored(&p.alg, &k))?;
+        let v = verify_assertion(
+            &self.cfg.rp,
+            &mut self.book,
+            now,
+            &AssertionInput {
+                challenge_id: a.challenge_id,
+                purpose,
+                binding,
+                credential_id: a.credential_id,
+                authenticator_data: a.authenticator_data,
+                client_data_json: a.client_data_json,
+                signature: a.signature,
+            },
+            &StoredCredential {
+                credential_id: a.credential_id,
+                public_key: &key,
+                counter: p.counter,
+            },
+        )?;
+        let p = &mut st.passkeys[i];
+        p.counter = v.new_counter;
+        p.last_used = Some(now);
+        Ok((i, v))
+    }
+
+    /// Verify a sign-in and start a new session. A fresh session secret is
+    /// made every time; if the browser still sent an old cookie, that
+    /// session is dropped (rotation).
+    #[allow(clippy::too_many_arguments)] // one flat call per request field
+    pub fn finish_signin(
+        &mut self,
+        st: &mut PortalState,
+        a: &AssertionAnswer<'_>,
+        old_cookie: Option<&str>,
+        rng: &dyn Rng,
+        now: i64,
+        addr: &str,
+    ) -> Result<SignedIn, PortalError> {
+        self.rate(addr, now)?;
+        let (i, _) = self.assert_with(st, a, Purpose::SignIn, "", now)?;
+        if let Some(old) = old_cookie {
+            let h = secret::hash(old);
+            st.sessions
+                .retain(|s| !ct_eq(s.hash.as_bytes(), h.as_bytes()));
+        }
+        let pid = st.passkeys[i].id.clone();
+        Ok(self.new_session(st, &pid, addr, rng, now))
+    }
+
+    fn new_session(
+        &self,
+        st: &mut PortalState,
+        passkey_id: &str,
+        addr: &str,
+        rng: &dyn Rng,
+        now: i64,
+    ) -> SignedIn {
+        let idle = self.cfg.idle_ms;
+        st.sessions.retain(|s| now - s.last_seen <= idle);
+        while st.sessions.len() >= MAX_SESSIONS {
+            if let Some(oldest) = st
+                .sessions
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_seen)
+                .map(|(i, _)| i)
+            {
+                st.sessions.remove(oldest);
+            }
+        }
+        let secret = secret::new_secret(rng, PORTAL_SESSION);
+        let id = secret::new_id(rng, 6);
+        st.sessions.push(Session {
+            id: id.clone(),
+            hash: secret::hash(&secret),
+            passkey_id: passkey_id.to_string(),
+            created: now,
+            last_seen: now,
+            source: addr.chars().take(64).collect(),
+        });
+        SignedIn {
+            session_id: id,
+            passkey_id: passkey_id.to_string(),
+            secret,
+            max_age_s: idle / 1000,
+        }
+    }
+
+    // ------------------------------------------------------------ sessions
+
+    /// Check the request's cookie on a Portal route.
+    pub fn authenticate(
+        &self,
+        st: &PortalState,
+        creds: &RequestCreds<'_>,
+        now: i64,
+    ) -> Result<Authenticated, RouteRefusal> {
+        let value = portal_cookie(creds)?;
+        let h = secret::hash(value);
+        let s = st
+            .sessions
+            .iter()
+            .find(|s| ct_eq(s.hash.as_bytes(), h.as_bytes()))
+            .ok_or(RouteRefusal::BadCredential)?;
+        if now - s.last_seen > self.cfg.idle_ms {
+            return Err(RouteRefusal::Expired);
+        }
+        if st.passkey(&s.passkey_id).is_none() {
+            return Err(RouteRefusal::BadCredential);
+        }
+        Ok(Authenticated {
+            principal: PortalPrincipal {
+                session_id: s.id.clone(),
+                passkey_id: s.passkey_id.clone(),
+            },
+            touch: now - s.last_seen >= TOUCH_EVERY_MS,
+        })
+    }
+
+    /// Record use (and let the caller re-send the cookie to slide its expiry).
+    pub fn touch(&self, st: &mut PortalState, session_id: &str, now: i64) -> bool {
+        match st.sessions.iter_mut().find(|s| s.id == session_id) {
+            Some(s) => {
+                s.last_seen = s.last_seen.max(now);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The `Set-Cookie` value that renews a session's cookie lifetime. The
+    /// caller has the secret from the request's cookie.
+    pub fn renew_cookie(&self, cookie_secret: &str) -> String {
+        super::set_cookie(cookie_secret, self.cfg.idle_ms / 1000)
+    }
+
+    // ---------------------------------------------------- add a passkey
+
+    /// A fresh check from an existing passkey, the proof a new passkey needs.
+    pub fn begin_reauth(
+        &mut self,
+        st: &PortalState,
+        who: &PortalPrincipal,
+        rng: &dyn Rng,
+        now: i64,
+        addr: &str,
+    ) -> Result<Issued, PortalError> {
+        self.rate(addr, now)?;
+        if !st.sessions.iter().any(|s| s.id == who.session_id) {
+            return Err(PortalError::NeedsExistingPasskey);
+        }
+        Ok(self
+            .book
+            .issue(&random48(rng), Purpose::Reauth, &who.session_id, now))
+    }
+
+    /// Verify the re-check. The result is the proof [`Portal::begin_add_passkey`]
+    /// and [`Portal::finish_add_passkey`] need; it is not `Clone`, expires in
+    /// [`REAUTH_FRESH_MS`], and `finish_add_passkey` consumes it.
+    pub fn finish_reauth(
+        &mut self,
+        st: &mut PortalState,
+        who: &PortalPrincipal,
+        a: &AssertionAnswer<'_>,
+        now: i64,
+        addr: &str,
+    ) -> Result<VerifiedAssertion, PortalError> {
+        self.rate(addr, now)?;
+        let (_, v) = self.assert_with(st, a, Purpose::Reauth, &who.session_id, now)?;
+        Ok(v)
+    }
+
+    fn check_proof(
+        st: &PortalState,
+        who: &PortalPrincipal,
+        proof: &VerifiedAssertion,
+        now: i64,
+    ) -> Result<(), PortalError> {
+        let cid = b64::encode(&proof.credential_id);
+        let fresh = (0..=REAUTH_FRESH_MS).contains(&(now - proof.at_ms));
+        if proof.purpose != Purpose::Reauth
+            || proof.binding != who.session_id
+            || !fresh
+            || !st.passkeys.iter().any(|p| p.credential_id == cid)
+            || !st.sessions.iter().any(|s| s.id == who.session_id)
+        {
+            return Err(PortalError::NeedsExistingPasskey);
+        }
+        Ok(())
+    }
+
+    pub fn begin_add_passkey(
+        &mut self,
+        st: &PortalState,
+        who: &PortalPrincipal,
+        proof: &VerifiedAssertion,
+        rng: &dyn Rng,
+        now: i64,
+        addr: &str,
+    ) -> Result<Issued, PortalError> {
+        self.rate(addr, now)?;
+        Self::check_proof(st, who, proof, now)?;
+        Ok(self
+            .book
+            .issue(&random48(rng), Purpose::Register, &who.session_id, now))
+    }
+
+    /// Verify the new passkey's registration and store it. Consumes `proof`.
+    #[allow(clippy::too_many_arguments)] // one flat call per request field
+    pub fn finish_add_passkey(
+        &mut self,
+        st: &mut PortalState,
+        who: &PortalPrincipal,
+        proof: VerifiedAssertion,
+        answer: &RegistrationAnswer<'_>,
+        label: &str,
+        rng: &dyn Rng,
+        now: i64,
+        addr: &str,
+    ) -> Result<String, PortalError> {
+        self.rate(addr, now)?;
+        Self::check_proof(st, who, &proof, now)?;
+        self.register(st, answer, &who.session_id, label, rng, now)
+    }
+}
