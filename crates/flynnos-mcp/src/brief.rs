@@ -53,8 +53,19 @@ pub struct BriefCfg {
     pub goal: String,
     /// Default `budget`, in tokens.
     pub budget_default: usize,
-    /// Shown as `health.gate`; the gate itself is not decided here.
+    /// Shown as `health.gate`, and the freshness gate's mode (`gate.rs`).
     pub gate: GateMode,
+    /// Gate: minutes since a session's last brief after which a write is
+    /// `stale_time` (`[sextant].stale_after_min`).
+    pub stale_after_min: u32,
+    /// Gate: events by others since a session's cursor after which a write
+    /// is `stale_drift` (`[sextant].stale_after_events`).
+    pub stale_after_events: u64,
+    /// Gate: agents that are never gated (`[sextant].exempt_agents`).
+    pub exempt_agents: Vec<String>,
+    /// Public halves of replaced card keys, oldest first, `(kid, base64)`,
+    /// served by `get @card`. The daemon fills it from its key files.
+    pub prev_keys: Vec<(String, String)>,
     /// Known surface names. Empty: every principal counts as known.
     pub principals: Vec<String>,
     /// Open events by others at which `drift` appears.
@@ -73,6 +84,10 @@ impl Default for BriefCfg {
             goal: String::new(),
             budget_default: 8000,
             gate: GateMode::Warn,
+            stale_after_min: 240,
+            stale_after_events: 200,
+            exempt_agents: Vec::new(),
+            prev_keys: Vec::new(),
             principals: Vec::new(),
             drift_quiet: flynnos_sextant::footer::DRIFT_QUIET,
             rules: Arc::new(NoRules),

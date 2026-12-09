@@ -233,7 +233,9 @@ fn a_gated_write_without_a_session_writes_an_f_line_and_a_tower_line() {
     let hits = tail
         .entries
         .iter()
-        .filter(|e| e.source.to_string() == "sextant")
+        .filter(|e| {
+            e.source.to_string() == "sextant" && e.message == "write without a usable session"
+        })
         .count();
     assert_eq!(hits, 1);
     // reads and seen markers are not gated

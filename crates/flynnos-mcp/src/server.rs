@@ -206,7 +206,10 @@ where
         async move {
             let uri = request.uri.clone();
             let r = tokio::task::spawn_blocking(move || {
-                if request.uri.starts_with("flynn://view/") {
+                if request.uri.starts_with(crate::gate::CARD_URI) {
+                    core.read_card(&request.uri, &who)
+                        .map(|t| ("application/json".to_owned(), t.into_bytes()))
+                } else if request.uri.starts_with("flynn://view/") {
                     core.read_view_page(&request.uri, &who)
                 } else {
                     core.read_blob(&request.uri, &who)
@@ -215,6 +218,13 @@ where
             .await
             .map_err(|_| ErrorData::internal_error("the read failed inside the server", None))?;
             match r {
+                Ok((mime, bytes)) if uri.starts_with(crate::gate::CARD_URI) => {
+                    let text = String::from_utf8(bytes).unwrap_or_default();
+                    Ok(ReadResourceResult::new(vec![
+                        ResourceContents::text(text, uri).with_mime_type(mime),
+                    ])
+                    .into())
+                }
                 Ok((mime, bytes)) => {
                     Ok(
                         ReadResourceResult::new(vec![ResourceContents::BlobResourceContents {
