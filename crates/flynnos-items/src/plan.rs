@@ -3499,7 +3499,16 @@ impl<'a> Sim<'a> {
             .collect();
         // a status change may clear waiting_on (FT-380): a concurrent change
         // to it must conflict, not be cleared unseen
-        if set.contains_key("status") && !wanted.iter().any(|w| w == "/fields/waiting_on") {
+        let can_wait = self
+            .view
+            .items
+            .get(&id)
+            .and_then(|it| self.schema.kind(&it.kind))
+            .is_some_and(|k| k.field("waiting_on").is_some());
+        if can_wait
+            && set.contains_key("status")
+            && !wanted.iter().any(|w| w == "/fields/waiting_on")
+        {
             wanted.push("/fields/waiting_on".into());
         }
         if kind_val.is_some() {
