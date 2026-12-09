@@ -184,13 +184,13 @@ where
         let mut refusal = None;
         match out.verdict {
             Verdict::Warn => {
-                sx.bump_gate_warned();
+                sx.note_gate(&p.agent, name, flynnos_sextant::GateVerdict::Warned);
                 if own_line {
                     self.gate_log("gate warned", &p.agent, name, &joined);
                 }
             }
             _ => {
-                sx.bump_gate_refused();
+                sx.note_gate(&p.agent, name, flynnos_sextant::GateVerdict::Refused);
                 self.gate_log("gate refused", &p.agent, name, &joined);
                 // the briefing mints or refreshes the session and counts as
                 // the orient, so one retry with its handle passes

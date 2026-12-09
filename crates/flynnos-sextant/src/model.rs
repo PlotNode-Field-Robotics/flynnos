@@ -211,6 +211,22 @@ pub struct Counters {
     pub acked: u64,
 }
 
+/// What caused a session to be minted or a brief to be delivered: the agent's
+/// own `brief` call, or the briefing inside a gate refusal (which counts as the
+/// orient so one retry passes, but is not the agent orienting first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    Brief,
+    Gate,
+}
+
+/// What the gate decided about one write (the `g` line `y` field).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateVerdict {
+    Refused,
+    Warned,
+}
+
 /// Why a gated write had no usable session (the `f` line `y` field).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailWhy {

@@ -9,7 +9,7 @@
 //!  "mcp_config": "/path/to/runner-mcp.json",
 //!  "wake": "/path/to/wake-1.md",
 //!  "model": "claude-sonnet-5-5",
-//!  "record": {"asset": "AS-1", "meter": "orient_exam"}}
+//!  "record": {"asset": "AS-1", "meter": "orient-exam"}}
 //! ```
 //!
 //! `examiner` is the door the questions are read through; `mcp_config` gives

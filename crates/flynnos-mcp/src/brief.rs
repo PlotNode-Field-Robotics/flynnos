@@ -246,6 +246,9 @@ struct Req {
     check: Vec<String>,
     wake: Option<String>,
     limit: usize,
+    /// Built inside a gate refusal: the session it mints and the brief it
+    /// records are not the agent orienting first (FT-193).
+    by_gate: bool,
 }
 
 fn strings(v: Option<&Value>) -> Vec<String> {
@@ -392,6 +395,7 @@ where
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map_or(10, |l| (l as usize).clamp(1, 50)),
+            by_gate: false,
         };
         let (value, text) = self.build_brief(who, &req);
         let mut r = CallToolResult::structured(value);
@@ -415,6 +419,7 @@ where
             check: Vec::new(),
             wake: None,
             limit: 10,
+            by_gate: true,
         };
         self.build_brief(who, &req)
     }
@@ -431,6 +436,11 @@ where
         let mut sid: Option<String> = None;
         let mut prior_cursor: Option<u64> = None;
         let mut prior_brief_ms: Option<i64> = None;
+        let cause = if req.by_gate {
+            flynnos_sextant::Cause::Gate
+        } else {
+            flynnos_sextant::Cause::Brief
+        };
         if let (Some(sx), Some(agent), Some(p)) = (sx, agent.as_deref(), principal.as_ref())
             && p.mints_session()
         {
@@ -446,8 +456,14 @@ where
                     }
                     let conn = who.actor.as_ref().map_or("", |a| a.session.as_str());
                     sid = Some(
-                        sx.mint_keyed(agent, who.door, conn, self.key_fp_for(who).as_deref())
-                            .id,
+                        sx.mint_caused(
+                            agent,
+                            who.door,
+                            conn,
+                            self.key_fp_for(who).as_deref(),
+                            cause,
+                        )
+                        .id,
                     );
                 }
             }
@@ -761,7 +777,13 @@ where
                 .as_ref()
                 .and_then(|f| f.2.clone())
                 .or_else(|| req.focus.clone());
-            sx.record_brief(sid, g.marker, focus_rec.as_deref(), req.wake.as_deref());
+            sx.record_brief_caused(
+                sid,
+                g.marker,
+                focus_rec.as_deref(),
+                req.wake.as_deref(),
+                cause,
+            );
         }
 
         (Value::Object(o.to_map()), o.to_text())

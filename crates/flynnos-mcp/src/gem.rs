@@ -10,6 +10,7 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     ("@device", 1),
     ("@health", 1),
     (crate::view::REGISTRY, 1),
+    (crate::orientation::REGISTRY, 1),
     ("@gem", 1),
     // `@gem/<kind>/<slug>`
     ("@gem/page", 1),

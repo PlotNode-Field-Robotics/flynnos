@@ -3,7 +3,7 @@
 
 use crate::model::*;
 use crate::ojson::Ordered;
-use crate::state::{AckResult, Sextant, SextantConfig, parse_handle};
+use crate::state::{AckResult, Sextant, SextantConfig, Unacked, parse_handle};
 use crate::store::*;
 use flynnos_items::store::{Clock, CounterRng, ManualClock};
 use serde_json::json;
@@ -110,6 +110,7 @@ fn sample_lines() -> Vec<Line> {
             c: "stdio".into(),
             t: 5,
             kf: Some("SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0".into()),
+            gate: false,
         },
         Line::Brief {
             s: "s-1-0123".into(),
@@ -117,6 +118,7 @@ fn sample_lines() -> Vec<Line> {
             t: 6,
             f: Some("PJ-2".into()),
             w: Some("wake-1".into()),
+            gate: false,
         },
         Line::Brief {
             s: "s-1-0123".into(),
@@ -124,6 +126,7 @@ fn sample_lines() -> Vec<Line> {
             t: 7,
             f: None,
             w: None,
+            gate: false,
         },
         Line::Shown {
             s: "s-1-0123".into(),
@@ -171,6 +174,35 @@ fn sample_lines() -> Vec<Line> {
             o: "apply".into(),
             y: "no_session".into(),
             t: 12,
+        },
+        Line::Mint {
+            s: "s-2-0456".into(),
+            a: "desk-b".into(),
+            d: Door::Ssh,
+            c: "stdio".into(),
+            t: 13,
+            kf: None,
+            gate: true,
+        },
+        Line::Brief {
+            s: "s-2-0456".into(),
+            m: 1256,
+            t: 14,
+            f: None,
+            w: None,
+            gate: true,
+        },
+        Line::Gate {
+            a: "desk-a".into(),
+            o: "apply".into(),
+            y: GateVerdict::Refused,
+            t: 15,
+        },
+        Line::Gate {
+            a: "desk-a".into(),
+            o: "claim".into(),
+            y: GateVerdict::Warned,
+            t: 16,
         },
         Line::Snap(Box::new(SnapRec {
             s: "s-1-0123".into(),
@@ -224,6 +256,7 @@ fn lines_are_flat_json_with_short_keys() {
         c: "stdio".into(),
         t: 5,
         kf: None,
+        gate: false,
     };
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&mint.encode()).unwrap(),
@@ -507,15 +540,18 @@ fn touch_counts_every_call_but_logs_once_a_minute() {
     for _ in 0..3 {
         assert!(r.sx.touch(&s.id, false));
     }
+    // a session's first write is always logged (FT-193), the rest wait
     assert!(r.sx.touch(&s.id, true));
-    assert_eq!(kinds(&r.mem, "c"), 1);
-    let x = r.sx.session(&s.id).unwrap();
-    assert_eq!((x.calls, x.writes), (4, 1));
-    r.clock.advance(MIN);
-    r.sx.touch(&s.id, true);
+    assert_eq!(kinds(&r.mem, "c"), 2);
+    assert!(r.sx.touch(&s.id, true));
     assert_eq!(kinds(&r.mem, "c"), 2);
     let x = r.sx.session(&s.id).unwrap();
     assert_eq!((x.calls, x.writes), (5, 2));
+    r.clock.advance(MIN);
+    r.sx.touch(&s.id, true);
+    assert_eq!(kinds(&r.mem, "c"), 3);
+    let x = r.sx.session(&s.id).unwrap();
+    assert_eq!((x.calls, x.writes), (6, 3));
     assert_eq!(x.last_call_ms, t0() + MIN);
     assert!(!r.sx.touch("s-9-zzzz", false));
 }
@@ -755,14 +791,17 @@ fn note_fail_logs_and_counts() {
 }
 
 #[test]
-fn gate_counters_are_in_memory_only() {
+fn gate_counters_are_persisted_and_replayed() {
     let r = rig();
-    r.sx.bump_gate_warned();
-    r.sx.bump_gate_warned();
-    r.sx.bump_gate_refused();
+    r.sx.note_gate("desk-a", "apply", GateVerdict::Warned);
+    r.sx.note_gate("desk-a", "apply", GateVerdict::Warned);
+    r.sx.note_gate("desk-a", "claim", GateVerdict::Refused);
     let c = r.sx.counters();
     assert_eq!((c.gate_warned, c.gate_refused), (2, 1));
-    assert!(r.mem.lines().is_empty());
+    assert_eq!(kinds(&r.mem, "g"), 3);
+    let again = open_over(&r.clock, &r.mem);
+    let c = again.counters();
+    assert_eq!((c.gate_warned, c.gate_refused), (2, 1));
 }
 
 #[test]
@@ -886,6 +925,7 @@ fn replay_skips_torn_unknown_and_orphan_lines() {
         c: "stdio".into(),
         t: t0(),
         kf: None,
+        gate: false,
     };
     mem.push_raw(today, "{\"k\":\"b\",\"s\":\"s-9-orph\"");
     mem.push_raw(today, &mint.encode());
@@ -898,6 +938,7 @@ fn replay_skips_torn_unknown_and_orphan_lines() {
             t: t0(),
             f: None,
             w: None,
+            gate: false,
         }
         .encode(),
     );
@@ -938,6 +979,7 @@ fn start_prunes_old_days_and_keeps_live_sessions_findable() {
             c: "stdio".into(),
             t: t0() - 91 * MS_PER_DAY,
             kf: None,
+            gate: false,
         }
         .encode(),
     );
@@ -1040,4 +1082,205 @@ fn ordered_writer_replaces_a_repeated_key_in_place_and_removes() {
 fn clock_trait_object_is_usable_by_the_file_store() {
     let c: Arc<dyn Clock> = Arc::new(ManualClock::new(5));
     assert_eq!(c.now_ms(), 5);
+}
+
+// ------------------------------------------------------------ orientation counters
+
+#[test]
+fn orientation_window_counts_every_kind_and_replays() {
+    let r = rig();
+    let a =
+        r.sx.mint_caused("desk-a", Door::Ssh, "stdio", None, Cause::Brief);
+    let ro =
+        r.sx.mint_caused("desk-d", Door::Ssh, "stdio", None, Cause::Brief);
+    let g =
+        r.sx.mint_caused("desk-b", Door::Ssh, "stdio", None, Cause::Gate);
+    // a refusal's briefing is never a re-orient; the agent's own first brief
+    // is not either; its second is
+    assert!(r.sx.record_brief_caused(&g.id, 1, None, None, Cause::Gate));
+    assert!(r.sx.record_brief(&a.id, 1, None, None));
+    assert!(r.sx.record_brief(&a.id, 2, None, None));
+    // the brief-started session writes (twice: one oriented writer); the
+    // refusal-started session writes (not an oriented write); the third
+    // session only reads
+    assert!(r.sx.touch(&a.id, true));
+    assert!(r.sx.touch(&a.id, true));
+    assert!(r.sx.touch(&g.id, true));
+    assert!(r.sx.touch(&ro.id, false));
+    // warn mode: desk-b writes cold three times, desk-c once: two cold agents
+    for _ in 0..3 {
+        r.sx.note_fail("desk-b", "apply", FailWhy::NoSession);
+    }
+    r.sx.note_fail("desk-c", "plan", FailWhy::NoSession);
+    r.sx.note_fail("desk-b", "apply", FailWhy::UnknownSession);
+    r.sx.note_fail("desk-b", "claim", FailWhy::ForeignSession);
+    r.sx.note_gate("desk-b", "plan", GateVerdict::Refused);
+    r.sx.note_gate("desk-b", "apply", GateVerdict::Warned);
+    r.sx.note_gate("desk-b", "apply", GateVerdict::Warned);
+    // two acknowledged retractions (4 and 10 minutes) and one informational
+    // one, which needs no acknowledgement and is not timed
+    for (item, class, wait) in [
+        (1, RClass::Safety, 4 * MIN),
+        (2, RClass::Behavioural, 10 * MIN),
+        (3, RClass::Informational, 2 * MIN),
+    ] {
+        let ret = retraction(&a.id, item, 100 + item, class);
+        assert!(r.sx.deliver_retraction(&ret));
+        r.clock.advance(wait);
+        assert_eq!(r.sx.ack_retraction(&a.id, &ret.id), AckResult::Acked);
+    }
+    // one still open, 7 minutes old
+    assert!(r.sx.deliver_retraction(&retraction(&a.id, 4, 104, RClass::Safety)));
+    r.clock.advance(7 * MIN);
+    let now = r.clock.now_ms();
+    assert_eq!(
+        r.sx.unacked(now),
+        Unacked {
+            live: 1,
+            live_oldest_ms: Some(7 * MIN),
+            ended: 0
+        }
+    );
+
+    let w = r.sx.window(0);
+    assert_eq!(w.oriented_starts, 2);
+    assert_eq!(w.oriented_writers, 1);
+    assert_eq!(w.read_only_starts, 1);
+    assert_eq!(w.cold_agents, 2);
+    assert_eq!(w.cold_writes, 4);
+    assert_eq!(w.gate_mints, 1);
+    assert_eq!(w.unknown_handle_writes, 1);
+    assert_eq!(w.foreign_handle_writes, 1);
+    assert_eq!((w.gate_refused, w.gate_warned), (1, 2));
+    assert_eq!(w.rebriefs, 1);
+    assert_eq!(w.ack_latencies_ms, vec![4 * MIN, 10 * MIN]);
+    assert_eq!(w.ack_median_ms(), Some(4 * MIN));
+    assert_eq!(w.ack_max_ms(), Some(10 * MIN));
+    // 1 oriented writer against 2 cold agents, the 4 cold writes counted once
+    // per agent
+    let rate = w.orient_first_rate().unwrap();
+    assert!((rate - 1.0 / 3.0).abs() < 1e-9);
+
+    // a restart rebuilds the same counts from the day files
+    let again = open_over(&r.clock, &r.mem);
+    assert_eq!(again.window(0), w);
+    assert_eq!(again.unacked(now), r.sx.unacked(now));
+}
+
+#[test]
+fn orientation_windows_cut_by_time_and_nothing_is_not_a_rate() {
+    let r = rig();
+    let w0 = r.sx.window(0);
+    assert_eq!(w0.orient_first_rate(), None);
+    assert_eq!(w0.ack_median_ms(), None);
+    let s1 = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.touch(&s1.id, true);
+    r.clock.advance(2 * 24 * H);
+    let s2 = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.record_brief(&s2.id, 1, None, None);
+    r.sx.touch(&s2.id, true);
+    let now = r.clock.now_ms();
+    assert_eq!(r.sx.window(0).oriented_writers, 2);
+    assert_eq!(r.sx.window(now - 24 * H).oriented_writers, 1);
+    assert_eq!(r.sx.window(now + 1).oriented_writers, 0);
+    assert_eq!(r.sx.window(now - 24 * H).orient_first_rate(), Some(1.0));
+}
+
+#[test]
+fn unacked_counts_live_sessions_and_reports_ended_ones_apart() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.record_brief(&s.id, 1, None, None);
+    r.sx.record_brief(&s.id, 2, None, None); // kept past the day roll
+    assert!(r.sx.deliver_retraction(&retraction(&s.id, 1, 101, RClass::Safety)));
+    let live = r.sx.unacked(r.clock.now_ms());
+    assert_eq!((live.live, live.ended), (1, 0));
+    r.clock.advance(25 * H);
+    let u = r.sx.unacked(r.clock.now_ms());
+    assert_eq!(
+        u,
+        Unacked {
+            live: 0,
+            live_oldest_ms: None,
+            ended: 1
+        }
+    );
+}
+
+#[test]
+fn coverage_says_where_windows_and_gate_numbers_start() {
+    let r = rig();
+    // opening a fresh store writes the one gate-recording marker
+    assert_eq!(kinds(&r.mem, "h"), 1);
+    let c = r.sx.coverage();
+    assert_eq!(c.gate_since_ms, Some(t0()));
+    assert_eq!(c.reach_ms, Some(t0()));
+    assert!(!c.capped);
+    // a restart keeps it and writes no second one
+    let again = open_over(&r.clock, &r.mem);
+    assert_eq!(kinds(&r.mem, "h"), 1);
+    assert_eq!(again.coverage().gate_since_ms, Some(t0()));
+}
+
+#[test]
+fn the_gate_marker_outlives_the_prune() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let mem = MemOpStore::new(clock.clone());
+    let today = day_of(t0());
+    let old = t0() - 95 * MS_PER_DAY;
+    mem.push_raw(today - 95, &Line::GateOn { t: old }.encode());
+    let sx = open_over(&clock, &mem);
+    assert!(!mem.days().contains(&(today - 95)));
+    assert_eq!(sx.coverage().gate_since_ms, Some(old));
+    let again = open_over(&clock, &mem);
+    assert_eq!(again.coverage().gate_since_ms, Some(old));
+    // each open re-states the old marker once, in today's file
+    assert_eq!(kinds(&mem, "h"), 2);
+}
+
+#[test]
+fn the_event_cap_marks_the_log_capped() {
+    use crate::orient::{EVENT_CAP, EvKind, EventLog};
+    let mut log = EventLog::default();
+    for i in 0..EVENT_CAP as i64 {
+        log.push(i, EvKind::GateWarned);
+    }
+    assert!(!log.capped());
+    assert_eq!(log.window(0).gate_warned, EVENT_CAP as u64);
+    log.push(EVENT_CAP as i64, EvKind::GateWarned);
+    assert!(log.capped());
+    assert_eq!(log.oldest(), Some(1));
+    assert_eq!(log.window(0).gate_warned, EVENT_CAP as u64);
+}
+
+#[test]
+fn old_lines_without_a_cause_count_as_the_agents_own_brief() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let mem = MemOpStore::new(clock.clone());
+    let today = day_of(t0());
+    mem.push_raw(
+        today,
+        r#"{"k":"s","s":"s-1-abcd","a":"desk-a","d":"ssh","c":"stdio","t":5}"#,
+    );
+    mem.push_raw(today, r#"{"k":"b","s":"s-1-abcd","m":9,"t":6}"#);
+    mem.push_raw(
+        today,
+        r#"{"k":"g","a":"desk-a","o":"apply","y":"r","t":7,"z":1}"#,
+    );
+    // a bad verdict letter, and lines of a format this reader does not know,
+    // are skipped like any other unreadable line
+    mem.push_raw(
+        today,
+        r#"{"k":"g","a":"desk-a","o":"apply","y":"q","t":8,"z":1}"#,
+    );
+    mem.push_raw(
+        today,
+        r#"{"k":"g","a":"desk-a","o":"apply","y":"r","t":9,"z":2}"#,
+    );
+    mem.push_raw(today, r#"{"k":"h","t":10,"z":2}"#);
+    let sx = open_over(&clock, &mem);
+    let w = sx.window(0);
+    assert_eq!((w.oriented_starts, w.gate_mints, w.rebriefs), (1, 0, 0));
+    assert_eq!((w.gate_refused, w.gate_warned), (1, 0));
+    assert_eq!(sx.replay_stats().skipped, 3);
 }
