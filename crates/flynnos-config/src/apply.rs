@@ -16,9 +16,11 @@
 
 use crate::model::{COMPONENTS, Component, Config, Problem, Table};
 use crate::plan::{self, Plan};
+use crate::record::{Change, FileChange, Recorder};
 use crate::store::{self, Generation, Lock, LockError, Pending, Store};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Where each generated file goes on this machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +109,9 @@ pub struct Opts {
     pub try_secs: Option<u32>,
     /// Unix seconds now (injected so tests need no sleep).
     pub now: i64,
+    /// Where the change is recorded before anything is written. With one,
+    /// `why` is required and a failed record means nothing is written.
+    pub recorder: Option<Arc<dyn Recorder>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -296,8 +301,45 @@ fn commit_locked(
         ));
     }
 
-    // The deadman first: if we die half way, a revert is already owed.
     let number = store.next_number();
+    // RL-47: the ledger record comes first; no record, no write.
+    let change = |failed: Option<String>| Change {
+        kind: (if is_revert { "revert" } else { d.kind }).to_string(),
+        machine: env.machine.clone(),
+        author: env.author.clone(),
+        why: o.why.clone(),
+        generation: Some(number),
+        plan_hash: plan.hash.clone(),
+        files: plan
+            .files
+            .iter()
+            .map(|f| FileChange {
+                component: f.component.to_string(),
+                path: f.path.display().to_string(),
+                changed: f.changed,
+            })
+            .collect(),
+        settings: plan
+            .lines
+            .iter()
+            .map(|l| format!("{}.{} ({})", l.component, l.key, l.impact.label()))
+            .collect(),
+        failed,
+    };
+    if let Some(r) = &o.recorder {
+        if o.why.trim().is_empty() {
+            return Err(Error::Other(
+                "a recorded change needs a reason: add --why \"...\"; nothing was written".into(),
+            ));
+        }
+        r.record(&change(None)).map_err(|e| {
+            Error::Other(format!(
+                "the ledger record failed: {e}; nothing was written"
+            ))
+        })?;
+    }
+
+    // The deadman first: if we die half way, a revert is already owed.
     let mut try_deadline = None;
     if let (Some(secs), Some(back)) = (o.try_secs, cur) {
         let deadline = o.now + i64::from(secs);
@@ -333,6 +375,9 @@ fn commit_locked(
                     saved.push(store.save_copy(&format!("{}.toml", f.component), b)?);
                 }
             }
+            if let Some(b) = &before {
+                saved.push(store::keep_prev(&f.path, b)?);
+            }
             store::write_atomic(&f.path, f.text.as_bytes(), f.new_mode)?;
             done.push((f.path.clone(), before));
             written.push(f.path.clone());
@@ -362,6 +407,10 @@ fn commit_locked(
         }
         if try_deadline.is_some() {
             store.clear_pending();
+        }
+        if let Some(r) = &o.recorder {
+            // best effort: the first record said "applying"; say it did not finish
+            let _ = r.record(&change(Some(e.to_string())));
         }
         return Err(Error::Other(format!(
             "{e}; the earlier files were put back"
@@ -490,4 +539,16 @@ pub fn keep(env: &Env, now: i64) -> Result<u32, Error> {
 pub fn try_left(env: &Env, now: i64) -> Option<(u32, i64)> {
     let p = Store::new(&env.state_dir).pending()?;
     Some((p.generation, p.deadline - now))
+}
+
+/// The systemd units to restart after a change, when the caller asked for a
+/// restart: flynnosd if its file was written. (Reload needs nothing here:
+/// flynnosd notices `[remote.client]` edits by itself; the plan says which
+/// lines need a restart.)
+pub fn units_to_restart(written: &[PathBuf], targets: &Targets) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if written.contains(&targets.flynnosd) {
+        v.push("flynnosd.service");
+    }
+    v
 }

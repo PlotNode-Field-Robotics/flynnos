@@ -170,6 +170,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8], new_mode: u32) -> Result<(), Stri
     res.map_err(|e| io(&format!("cannot write {}", path.display()), e))
 }
 
+/// Keep what `path` held as `<path>.prev`, with the same mode and owner,
+/// before it is replaced (one step back, beside the file, where an operator
+/// looks first). Returns where the copy is.
+pub fn keep_prev(path: &Path, before: &[u8]) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut name = path
+        .file_name()
+        .map_or_else(|| "file".into(), |n| n.to_os_string());
+    name.push(".prev");
+    let prev = path.with_file_name(name);
+    let m = fs::metadata(path).map_err(|e| io(&format!("cannot look at {}", path.display()), e))?;
+    let mode = m.permissions().mode() & 0o7777;
+    write_atomic(&prev, before, mode)?;
+    // an older .prev keeps its own mode and owner through write_atomic
+    let _ = std::os::unix::fs::chown(&prev, Some(m.uid()), Some(m.gid()));
+    let _ = fs::set_permissions(&prev, fs::Permissions::from_mode(mode));
+    Ok(prev)
+}
+
 /// Why the lock was not taken.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LockError {

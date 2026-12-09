@@ -15,12 +15,12 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "apply",
-        "apply [--dry-run] [--yes] [--try SECS] [--expect HASH] [--why TEXT]",
-        "preview the change, then write the generated files and record a generation",
+        "apply [--dry-run] [--yes] [--try SECS] [--expect HASH] [--why TEXT] [--restart] [--unrecorded] [--ledger-data DIR]",
+        "preview the change, record it in the ledger, then write the generated files atomically (keeping a .prev) and record a generation",
     ),
     (
         "rollback",
-        "rollback [N] [--yes] [--try SECS] [--why TEXT]",
+        "rollback [N] [--yes] [--try SECS] [--why TEXT] [--restart] [--unrecorded] [--ledger-data DIR]",
         "put generation N (default: the one before) back as a new generation",
     ),
     (
@@ -58,6 +58,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "migrate",
         "migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]",
         "read today's flynnosd.toml and PORTAL flynnos.toml into a starting flynnos.toml",
+    ),
+    (
+        "config migrate",
+        "config migrate [--flynnosd FILE] [--out FILE] [--why TEXT] [--undo] [--dry-run] [--unrecorded] [--ledger-data DIR]",
+        "ARCADE: write flynnos.toml from the live flynnosd.toml, keep the old file, check the round trip; --undo puts it all back",
     ),
     ("version", "version", "print the version"),
     ("help", "help", "print the usage"),
@@ -101,12 +106,31 @@ pub const FLAGS: &[(&str, &str)] = &[
         "--expect",
         "HASH: apply only if the plan hash is exactly this (the one a preview printed)",
     ),
-    ("--why", "TEXT: the reason, recorded with the generation"),
+    (
+        "--why",
+        "TEXT: the reason, recorded with the generation and in the ledger (required when the change is recorded)",
+    ),
+    (
+        "--restart",
+        ": apply or rollback, restart flynnosd.service afterwards if its file was written (not with --try)",
+    ),
+    (
+        "--unrecorded",
+        ": apply, rollback or config migrate without the ledger record; bootstrap only, for when flynnosd is not running yet (the reason is marked UNRECORDED)",
+    ),
+    (
+        "--ledger-data",
+        "DIR: the ledger's data dir for the record (default: data_dir in the live flynnosd.toml, else the platform default)",
+    ),
+    (
+        "--undo",
+        ": config migrate, put flynnosd.toml back as it was and set flynnos.toml aside",
+    ),
     ("--flynnosd", "FILE: migrate, the flynnosd.toml to read"),
     ("--portal", "FILE: migrate, the PORTAL flynnos.toml to read"),
     (
         "--out",
-        "FILE: migrate, where to write the new flynnos.toml (default: print it)",
+        "FILE: migrate, where to write the new flynnos.toml (default: print it); config migrate: default is --config",
     ),
     ("--force", ": migrate, overwrite an existing --out file"),
     (

@@ -1,24 +1,29 @@
 //! The `flynnos` command line.
 
 use crate::apply::{self, Env, Opts, Targets};
-use crate::migrate::{self, Sources};
+use crate::migrate::{self, MigrateJob, Sources};
 use crate::model::Config;
+use crate::record::{OwnerSocket, Recorder};
 use crate::store::{self, Store};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 pub const USAGE: &str = "\
 flynnos: the one environment file (flynnos.toml)
 
   flynnos check
   flynnos show [--machine NAME]
-  flynnos apply [--dry-run] [--yes] [--try SECS] [--expect HASH] [--why TEXT]
-  flynnos rollback [N] [--yes] [--try SECS] [--why TEXT]
+  flynnos apply [--dry-run] [--yes] [--try SECS] [--expect HASH] [--why TEXT] [--restart]
+                [--unrecorded] [--ledger-data DIR]
+  flynnos rollback [N] [--yes] [--try SECS] [--why TEXT] [--restart] [--unrecorded] [--ledger-data DIR]
   flynnos gen list | gen show N
   flynnos keep | revert-due | revert-now
   flynnos bridge doctor [--live]
   flynnos migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]
+  flynnos config migrate [--flynnosd FILE] [--out FILE] [--why TEXT] [--undo] [--dry-run]
+                         [--unrecorded] [--ledger-data DIR]
   flynnos version | help
 
   --config FILE  --machine NAME  --state-dir DIR
@@ -37,8 +42,17 @@ const VALUE_FLAGS: &[&str] = &[
     "--flynnosd",
     "--portal",
     "--out",
+    "--ledger-data",
 ];
-const BOOL_FLAGS: &[&str] = &["--dry-run", "--yes", "--force", "--live"];
+const BOOL_FLAGS: &[&str] = &[
+    "--dry-run",
+    "--yes",
+    "--force",
+    "--live",
+    "--restart",
+    "--unrecorded",
+    "--undo",
+];
 
 #[derive(Debug, Default)]
 struct Args {
@@ -107,10 +121,68 @@ fn default_state_dir() -> Option<PathBuf> {
     env_var("HOME").map(|h| PathBuf::from(h).join(".local/state/flynnos/config"))
 }
 
+/// As root on Linux (ARCADE) the master lives beside flynnosd.toml, in the
+/// config dir (/etc/flynnos); anyone else keeps the per-user default.
+fn root_master() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") || !flynnos_platform::paths::running_as_root() {
+        return None;
+    }
+    flynnos_platform::paths::current(&flynnos_platform::paths::Overrides::default())
+        .ok()
+        .map(|d| d.config.join("flynnos.toml"))
+}
+
+/// Who is changing things: `FLYNNOS_AUTHOR`, else the user `sudo` came from,
+/// else the user.
+fn author() -> String {
+    env_var("FLYNNOS_AUTHOR")
+        .or_else(|| env_var("SUDO_USER"))
+        .or_else(|| env_var("USER"))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// The ledger's data dir for recording: `--ledger-data`, else the running
+/// service's own setting (read from the file it runs on now), else the default.
+fn ledger_data(a: &Args, flynnosd_file: &std::path::Path) -> Option<PathBuf> {
+    if let Some(d) = a.val("--ledger-data") {
+        return Some(PathBuf::from(d));
+    }
+    let from_file = std::fs::read_to_string(flynnosd_file)
+        .ok()
+        .and_then(|t| t.parse::<crate::model::Table>().ok())
+        .and_then(|t| t.get("data_dir")?.as_str().map(PathBuf::from));
+    from_file.or_else(|| {
+        flynnos_platform::paths::current(&flynnos_platform::paths::Overrides::default())
+            .ok()
+            .map(|d| d.data)
+    })
+}
+
+/// The recorder for a change to flynnosd's setup, or none with `--unrecorded`
+/// (bootstrap only: the service is not up yet). The generation's reason then
+/// says so.
+fn recorder(
+    a: &Args,
+    flynnosd_file: &std::path::Path,
+    why: &mut String,
+) -> Result<Option<Arc<dyn Recorder>>, (u8, String)> {
+    if a.flag("--unrecorded") {
+        *why = format!("UNRECORDED: {why}");
+        return Ok(None);
+    }
+    let data = ledger_data(a, flynnosd_file).ok_or((
+        2,
+        "cannot find the ledger's data dir: give --ledger-data DIR".to_string(),
+    ))?;
+    Ok(Some(Arc::new(OwnerSocket { data })))
+}
+
 fn build_env(a: &Args) -> Result<Env, String> {
     let master = a
         .val("--config")
         .map(PathBuf::from)
+        .or_else(|| env_var("FLYNNOS_CONFIG").map(PathBuf::from))
+        .or_else(root_master)
         .or_else(portal_live::config::default_path)
         .ok_or("cannot find flynnos.toml: give --config FILE")?;
     let state_dir = a
@@ -142,9 +214,7 @@ fn build_env(a: &Args) -> Result<Env, String> {
         machine: a
             .val("--machine")
             .map_or_else(default_machine, String::from),
-        author: env_var("FLYNNOS_AUTHOR")
-            .or_else(|| env_var("USER"))
-            .unwrap_or_else(|| "unknown".into()),
+        author: author(),
     })
 }
 
@@ -291,6 +361,7 @@ fn run(args: &[String]) -> Res {
             Ok(0)
         }
         ["migrate"] => migrate_cmd(&a),
+        ["config", "migrate"] => config_migrate_cmd(&a),
         other => Err((
             2,
             format!("unknown command `{}` (try `flynnos help`)", other.join(" ")),
@@ -379,12 +450,26 @@ fn change(a: &Args, target: Option<Option<u32>>) -> Res {
             return Ok(1);
         }
     }
+    if a.flag("--restart") && try_secs.is_some() {
+        return Err((
+            2,
+            "--restart cannot be combined with --try: a --try that reverts would leave the service on the wrong setup".into(),
+        ));
+    }
+    let mut why = a.val("--why").unwrap_or_default().to_string();
+    // a machine that runs flynnosd has a ledger to record in (RL-47)
+    let recorder = if plan.files.iter().any(|f| f.component == "flynnosd") {
+        recorder(a, &env.targets.flynnosd, &mut why)?
+    } else {
+        None
+    };
     let opts = Opts {
-        why: a.val("--why").unwrap_or_default().to_string(),
+        why,
         approved,
         expect: Some(a.val("--expect").map_or(plan.hash.clone(), String::from)),
         try_secs,
         now: store::now(),
+        recorder,
     };
     let out = match target {
         None => apply::apply(&env, &opts),
@@ -403,11 +488,90 @@ fn change(a: &Args, target: Option<Option<u32>>) -> Res {
             println!("recorded generation {n}");
         }
     }
+    if a.flag("--restart") {
+        for unit in apply::units_to_restart(&out.written, &env.targets) {
+            match std::process::Command::new("systemctl")
+                .args(["try-restart", unit])
+                .status()
+            {
+                Ok(s) if s.success() => println!("restarted {unit}"),
+                other => {
+                    return Err((
+                        1,
+                        format!(
+                            "the change is applied but {unit} did not restart ({other:?}); check: journalctl -u {unit}"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
     if let Some(d) = out.try_deadline {
         spawn_watcher(&env);
         println!(
             "--try: this goes back by itself at {} unless you run `flynnos keep`",
             store::iso(d)
+        );
+    }
+    Ok(0)
+}
+
+/// `flynnos config migrate`: flynnos.toml from the live flynnosd.toml, the
+/// old file kept; `--undo` puts it all back.
+fn config_migrate_cmd(a: &Args) -> Res {
+    let env = build_env(a).map_err(|e| (2, e))?;
+    let flynnosd = a
+        .val("--flynnosd")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env.targets.flynnosd.clone());
+    let master = a
+        .val("--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env.master.clone());
+    let mut why = a.val("--why").unwrap_or_default().to_string();
+    let undo = a.flag("--undo");
+    if a.flag("--dry-run") && !undo {
+        let old = std::fs::read_to_string(&flynnosd)
+            .map_err(|e| (1, format!("cannot read {}: {e}", flynnosd.display())))?;
+        let text = migrate::migrate_for(
+            &Sources {
+                flynnosd: Some(old.clone()),
+                portal: None,
+            },
+            Some(&env.machine),
+        )
+        .map_err(|e| (1, e.to_string()))?;
+        migrate::verify_round_trip(&old, &text, &env.machine).map_err(|e| (1, e.to_string()))?;
+        print!("{text}");
+        println!(
+            "# round trip checked: this generates the same flynnosd.toml; nothing was written"
+        );
+        return Ok(0);
+    }
+    let rec = recorder(a, &flynnosd, &mut why)?;
+    let job = MigrateJob {
+        flynnosd: &flynnosd,
+        master: &master,
+        machine: &env.machine,
+        author: &env.author,
+        why: &why,
+        recorder: rec.as_deref(),
+    };
+    if undo {
+        migrate::undo(&job).map_err(|e| (1, e))?;
+        println!(
+            "undone: {} is back as it was before the migration; {} is set aside as {}",
+            flynnosd.display(),
+            master.display(),
+            migrate::undone_path(&master).display()
+        );
+    } else {
+        migrate::install(&job).map_err(|e| (1, e))?;
+        println!(
+            "wrote {}; {} is untouched (a copy is kept as {}). Next: `flynnos apply --dry-run` should show no changes",
+            master.display(),
+            flynnosd.display(),
+            migrate::pre_migrate_path(&flynnosd).display()
         );
     }
     Ok(0)
@@ -475,7 +639,7 @@ mod tests {
         assert!(USAGE.contains("gen list | gen show N"));
         // every command in the list is accepted by the dispatcher (not "unknown")
         for (name, _, _) in COMMANDS {
-            if *name == "migrate" {
+            if matches!(*name, "migrate" | "config migrate") {
                 continue;
             }
             let mut args: Vec<String> = name.split(' ').map(String::from).collect();
