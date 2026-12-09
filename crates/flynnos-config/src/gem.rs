@@ -50,6 +50,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "wait for a --try's deadline and revert it (started by --try itself)",
     ),
     (
+        "bridge doctor",
+        "bridge doctor [--live]",
+        "check each Claude app's FlynnOS door on this Mac (key, options, user, host key, one key each); --live also connects and does the MCP handshake",
+    ),
+    (
         "migrate",
         "migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]",
         "read today's flynnosd.toml and PORTAL flynnos.toml into a starting flynnos.toml",
@@ -104,6 +109,10 @@ pub const FLAGS: &[(&str, &str)] = &[
         "FILE: migrate, where to write the new flynnos.toml (default: print it)",
     ),
     ("--force", ": migrate, overwrite an existing --out file"),
+    (
+        "--live",
+        ": bridge doctor, also start each app's line once and wait for its first reply",
+    ),
 ];
 
 /// Every key `flynnos.toml` adds or documents as a section (`machine.NAME`

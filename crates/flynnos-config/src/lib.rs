@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 
 pub mod apply;
+pub mod bridge;
 pub mod cli;
 pub mod gem;
 pub mod migrate;
