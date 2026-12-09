@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Update flynnosd, flynnos-mcp, the nightly copy (flynnos-copy), the preview worker
+# Update flynnosd, flynnos-mcp, the config CLI (flynnos), the nightly copy (flynnos-copy), the preview worker
 # and service (flynnos-preview, flynnos-previewd) and the pinned libpdfium on ARCADE from the rolling
 # `arcade-latest` release.
 #
@@ -63,7 +63,7 @@ STATUS_TRIES=${STATUS_TRIES:-10}
 WEB=${WEB:-1}
 WEB_ROOT=${WEB_ROOT:-/srv/flynnos-portal}
 WEB_KEEP=${WEB_KEEP:-4}
-BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope"
+BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope flynnos"
 # The one libpdfium build ARCADE runs: bblanchon/pdfium-binaries chromium/8193
 # (linux-arm64) lib/libpdfium.so. Same pin as arcade-build.yml and
 # flynnos-platform (PDFIUM_SHA256, which `flynnosd install` checks).
@@ -174,6 +174,8 @@ fi
 printf '[copy]\nmode = "verify"\n' > "$work/copy-check.toml"
 "$src/flynnos-copy" check-config --parse-only --config "$work/copy-check.toml" > /dev/null \
   || die "the new flynnos-copy does not run on this machine"
+# the config CLI (flynnos apply) must run here too
+"$src/flynnos" version > /dev/null || die "the new flynnos does not run on this machine"
 new_out=$("$src/flynnosd" version) || die "the new flynnosd does not run on this machine"
 new_ver=${new_out#flynnosd }
 [ -n "$new_ver" ] && [ "$new_ver" != "$new_out" ] || die "unexpected output from the new flynnosd: $new_out"
