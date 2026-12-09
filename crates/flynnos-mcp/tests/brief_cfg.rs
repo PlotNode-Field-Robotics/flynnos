@@ -276,3 +276,84 @@ fn a_remote_grant_is_known_but_a_local_stranger_is_not() {
             .contains("unknown_principal")
     );
 }
+
+fn who(agent: &str) -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: agent.into(),
+            session: format!("{agent}-conn"),
+        }),
+        door: Door::Local,
+        scopes: None,
+    }
+}
+
+/// Create one task as `agent`; returns its id.
+fn make_task(c: &Core<MemStore>, agent: &str) -> String {
+    let ident = who(agent);
+    let ops = json!({"ops":[{"op":"create","kind":"task","as":"$t","fields":{"title":format!("by {agent}"),"status":"todo"}}]});
+    let p = c.call("plan", ops.as_object().cloned(), &ident);
+    assert_ne!(p.is_error, Some(true), "{:?}", p.structured_content);
+    let plan_id = p.structured_content.unwrap()["plan_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let a = c.call(
+        "apply",
+        json!({"plan_id": plan_id, "idempotency_key": format!("k-prov-{agent}")})
+            .as_object()
+            .cloned(),
+        &ident,
+    );
+    assert_ne!(a.is_error, Some(true), "{:?}", a.structured_content);
+    let f = c.call(
+        "find",
+        json!({"queries":[{"text": format!("by {agent}")}]})
+            .as_object()
+            .cloned(),
+        &ident,
+    );
+    f.structured_content.unwrap()["results"][0]["rows"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn any_agent_name_is_labelled_agent_in_get_and_brief() {
+    // only desk-a is listed: the others are unknown principals (gate off so
+    // the writes need no orient first)
+    let f = BriefFile {
+        gate: GateMode::Off,
+        ..file()
+    };
+    let c = core(build(&f, None));
+    let names = ["desk-a", "remote-claude", "claude", "stranger"];
+    let ids: Vec<(String, String)> = names
+        .iter()
+        .map(|n| ((*n).to_owned(), make_task(&c, n)))
+        .collect();
+    let reader = who("desk-a");
+    for (agent, id) in &ids {
+        let r = c.call("get", json!({"ids":[id]}).as_object().cloned(), &reader);
+        let sc = r.structured_content.unwrap();
+        assert_eq!(sc["items"][0]["prov"], "agent", "get {agent}");
+    }
+    let sc = brief(&c, "desk-a");
+    let recent = sc["changes"]["recent"].as_array().unwrap();
+    for (agent, _) in &ids {
+        let row = recent
+            .iter()
+            .find(|r| r["agent"] == agent.as_str())
+            .unwrap_or_else(|| panic!("no row for {agent}"));
+        assert_eq!(row["prov"], "agent", "brief {agent}");
+    }
+    // an unknown principal is a health note on its own brief, not a label
+    let sc = brief(&c, "remote-claude");
+    assert_eq!(sc["actor"]["known"], false);
+    assert!(
+        sc["health"]["why"]
+            .to_string()
+            .contains("unknown_principal")
+    );
+}

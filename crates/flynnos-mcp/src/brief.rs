@@ -156,24 +156,19 @@ impl BriefCfg {
             .map_or_else(|| vec!["all".to_owned()], |(_, s)| s.clone())
     }
 
-    /// Whether `agent` is a known Claude surface for `prov` labels: on the
-    /// `[sextant].principals` list (an empty list knows everyone), or one of
-    /// the service principals.
-    fn knows(&self, agent: &str) -> bool {
-        self.principals.is_empty()
-            || self.principals.iter().any(|p| p == agent)
-            || matches!(agent, "importer" | "copy" | "sextant")
-    }
-
-    /// The `prov` label of a write by `agent` under `role` (the role TRON
-    /// recorded, when it is known): `owner`, `flynn`, `agent` or `outside`.
-    pub fn prov_of(&self, role: Option<&str>, agent: &str) -> &'static str {
+    /// The `prov` label of a write under `role` (the role TRON recorded for
+    /// it): `owner` for owner proof, `flynn` for the human role, `outside`
+    /// for connectors and other outside sources, and `agent` for any agent
+    /// role whatever the agent's name (a remote grant, a legacy name or an
+    /// unlisted local name). A name that is not on the `[sextant]` principals
+    /// list is a health note (`unknown_principal`), never a lower label. A
+    /// write with no recorded role reads as an agent write.
+    pub fn prov_of(&self, role: Option<&str>, _agent: &str) -> &'static str {
         match role {
             Some("owner") => "owner",
             Some("human") => "flynn",
-            Some("connector") => "outside",
-            _ if self.knows(agent) => "agent",
-            _ => "outside",
+            Some("connector" | "outside") => "outside",
+            _ => "agent",
         }
     }
 
@@ -1361,14 +1356,18 @@ mod tests {
     #[test]
     fn prov_labels() {
         let mut cfg = BriefCfg::default();
-        // no list: every principal is known
-        assert_eq!(cfg.prov_of(None, "anyone"), "agent");
-        cfg.principals = vec!["desk-a".into()];
-        assert_eq!(cfg.prov_of(Some("agent"), "desk-a"), "agent");
-        assert_eq!(cfg.prov_of(Some("agent"), "bot-x"), "outside");
-        assert_eq!(cfg.prov_of(Some("agent"), "importer"), "agent");
-        assert_eq!(cfg.prov_of(Some("owner"), "owner-cli"), "owner");
-        assert_eq!(cfg.prov_of(Some("human"), "flynn"), "flynn");
-        assert_eq!(cfg.prov_of(Some("connector"), "desk-a"), "outside");
+        // the principals list never changes a label
+        for list in [vec![], vec!["desk-a".to_owned()]] {
+            cfg.principals = list;
+            for who in ["desk-a", "bot-x", "remote-claude", "claude", "importer", ""] {
+                assert_eq!(cfg.prov_of(Some("agent"), who), "agent", "{who}");
+                assert_eq!(cfg.prov_of(None, who), "agent", "{who}");
+            }
+            assert_eq!(cfg.prov_of(Some("owner"), "owner-cli"), "owner");
+            assert_eq!(cfg.prov_of(Some("owner"), "remote-claude"), "owner");
+            assert_eq!(cfg.prov_of(Some("human"), "flynn"), "flynn");
+            assert_eq!(cfg.prov_of(Some("connector"), "desk-a"), "outside");
+            assert_eq!(cfg.prov_of(Some("connector"), "conn:x"), "outside");
+        }
     }
 }

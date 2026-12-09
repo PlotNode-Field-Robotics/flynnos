@@ -139,10 +139,12 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// The `[sextant]` keys that `brief` and the gate use, plus the replaced
-/// keys' public halves (from [`prev_keys`]).
+/// The `[sextant]` keys that `brief` and the gate use, the `[records]` keys
+/// that shape rules and handoffs in `brief`, plus the replaced keys' public
+/// halves (from [`prev_keys`]).
 pub fn brief_file(
     c: &crate::config::Sextant,
+    records: &crate::config::Records,
     prev_keys: Vec<(String, String)>,
 ) -> flynnos_mcp::brief_cfg::BriefFile {
     flynnos_mcp::brief_cfg::BriefFile {
@@ -156,7 +158,8 @@ pub fn brief_file(
         stale_after_events: u64::from(c.stale_after_events),
         exempt_agents: c.exempt_agents.clone(),
         prev_keys,
-        ..Default::default()
+        rule_scopes: records.rule_scopes.clone(),
+        handoff_expire_h: u64::from(records.handoff_expire_h),
     }
 }
 
@@ -250,7 +253,7 @@ impl Service {
             ],
         );
         let key = key.map(Arc::new);
-        let file = brief_file(&config.sextant, prev_keys(&d));
+        let file = brief_file(&config.sextant, &config.records, prev_keys(&d));
         let brief = flynnos_mcp::brief_cfg::build(&file, key.clone());
         // The forked hub reads the same settings from this file (no key in it).
         if let Err(e) = write_atomic(
@@ -688,6 +691,8 @@ mod tests {
         c.config.sextant.stale_after_min = 33;
         c.config.sextant.stale_after_events = 44;
         c.config.sextant.exempt_agents = vec!["runner".into()];
+        c.config.records.handoff_expire_h = 12;
+        c.config.records.rule_scopes = vec![("desk-a".into(), vec!["all".into(), "PJ-2".into()])];
         let svc = service(&c, None);
         let b = svc.brief_cfg();
         assert_eq!(b.goal, "keep the lights on");
@@ -699,16 +704,26 @@ mod tests {
         assert_eq!(b.stale_after_min, 33);
         assert_eq!(b.stale_after_events, 44);
         assert_eq!(b.exempt_agents, vec!["runner".to_string()]);
+        // the [records] values reach the scopes and the handoff expiry
+        assert_eq!(b.handoff_expire_h, 12);
+        assert_eq!(b.scopes_for(Some("desk-a")), ["all", "PJ-2"]);
+        assert_eq!(b.scopes_for(Some("runner")), ["all"]);
         // the hub's settings file carries the same values and no key
         let text = fs::read_to_string(dir(&c.dirs.data).join("brief.json")).unwrap();
         let f = flynnos_mcp::brief_cfg::BriefFile::from_json(&text);
         assert_eq!(
             f,
-            brief_file(&c.config.sextant, prev_keys(&dir(&c.dirs.data)))
+            brief_file(
+                &c.config.sextant,
+                &c.config.records,
+                prev_keys(&dir(&c.dirs.data))
+            )
         );
         assert_eq!(f.budget_default, 4321);
         assert_eq!(f.stale_after_events, 44);
         assert_eq!(f.exempt_agents, vec!["runner".to_string()]);
+        assert_eq!(f.handoff_expire_h, 12);
+        assert_eq!(f.rule_scopes, c.config.records.rule_scopes);
     }
 
     #[test]
