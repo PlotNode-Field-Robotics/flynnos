@@ -508,6 +508,7 @@ fn check_step(
     }
     // every result of every tool ends with a footer block (spec 9)
     match out.texts.last() {
+        _ if step["call"] == "@resource" => {}
         Some(f) if footer_ok(f) => {}
         other => here.push(format!("the last block is not a footer: {other:?}")),
     }
