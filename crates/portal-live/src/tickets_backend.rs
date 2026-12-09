@@ -1035,6 +1035,15 @@ const MAX_PICTURE_PX: u64 = 2048 * 4096;
 
 /// A PNG from GRID as RGB, under size caps.
 fn decode_png(png: &[u8]) -> Result<Picture, String> {
+    // the size from the header first: nothing is allocated for a picture
+    // over the caps (a decompression bomb)
+    let (w, h) =
+        image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png)
+            .into_dimensions()
+            .map_err(|e| format!("the page picture has no readable size: {e}"))?;
+    if w > 2048 || h > 4096 || u64::from(w) * u64::from(h) > MAX_PICTURE_PX {
+        return Err(format!("the page picture is {w}x{h}, over the cap"));
+    }
     let mut r = image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
     let mut lim = image::Limits::default();
     lim.max_image_width = Some(2048);
@@ -1044,11 +1053,11 @@ fn decode_png(png: &[u8]) -> Result<Picture, String> {
     let img = r
         .decode()
         .map_err(|e| format!("the page picture does not decode: {e}"))?
-        .to_rgb8();
+        .to_rgba8();
     Ok(Picture {
         width: img.width(),
         height: img.height(),
-        rgb: img.into_raw(),
+        rgba: std::sync::Arc::new(img.into_raw()),
     })
 }
 
@@ -1355,19 +1364,50 @@ impl TicketsBackend for McpTickets {
         if let Some(c) = &query.cursor {
             q["cursor"] = json!(c);
         }
-        let r = self.find_one(q)?;
-        let rows: Vec<Row> = r["rows"]
-            .as_array()
-            .map(|a| a.iter().map(row_of).collect())
-            .unwrap_or_default();
-        Ok(Page {
-            count: r["counts"]["total"]
-                .as_u64()
-                .map_or(rows.len(), |n| n as usize),
-            next_cursor: if windowed { None } else { s(&r["next_cursor"]) },
-            truncated: r["truncated"].as_bool().unwrap_or(false),
-            rows,
-        })
+        // only tickets: the ledger also holds Codex articles, projects and
+        // steps (their own views; no lanes, no ticket links). `find` takes
+        // at most 10 kinds, fewer than the tickets plugin has, so the rest
+        // are dropped here. A page left empty by that, with more to come,
+        // reads the next one (a few at most).
+        let mut dropped_any = false;
+        let mut pages_read = 0;
+        loop {
+            let r = self.find_one(q.clone())?;
+            pages_read += 1;
+            let all = r["rows"].as_array().map_or(0, Vec::len);
+            let rows: Vec<Row> = r["rows"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(row_of)
+                        .filter(|row| data::kind_info(&row.kind).is_some())
+                        .collect()
+                })
+                .unwrap_or_default();
+            dropped_any |= rows.len() < all;
+            let next = if windowed { None } else { s(&r["next_cursor"]) };
+            if rows.is_empty()
+                && pages_read < 5
+                && let Some(c) = &next
+            {
+                q["cursor"] = json!(c);
+                continue;
+            }
+            return Ok(Page {
+                // the server's total counts other kinds too: when some were
+                // dropped, claim only what is listed (more come by cursor)
+                count: if dropped_any {
+                    rows.len()
+                } else {
+                    r["counts"]["total"]
+                        .as_u64()
+                        .map_or(rows.len(), |n| n as usize)
+                },
+                next_cursor: next,
+                truncated: r["truncated"].as_bool().unwrap_or(false),
+                rows,
+            });
+        }
     }
 
     fn get(&mut self, id: &str) -> Res<Ticket> {
@@ -1630,6 +1670,9 @@ impl flynnos_ui_core::Lens for LiveTicketsLens {
     }
     fn tick(&mut self, ms: u64) {
         self.inner.tick(ms);
+    }
+    fn cell_px(&mut self, w: u16, h: u16) {
+        self.inner.cell_px(w, h);
     }
     fn screen_size(&mut self, cols: u16, rows: u16) {
         self.inner.screen_size(cols, rows);

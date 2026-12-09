@@ -176,7 +176,7 @@ Approved in F-018; Flynn's words in everything-app `docs/source/2026-12-05-ui-2.
 
 Still open: the index lens and the landing view (held, §8). One config file, `flynnos.toml`: `docs/design/config.md` (F-017, F-036).
 
-**As built:** the Logs panel follows the newest line at the bottom (#200); the panels run on live ARCADE data (`docs/portal-live.md`); the System panel still shows "not collected yet" for processes, updates, backup, devices and knowledge until #212 (pending) fills it with real data.
+**As built:** the Logs panel follows the newest line at the bottom (#200); the panels run on live ARCADE data (`docs/portal-live.md`); the System panel shows the Up list (one line per checked target, worst first; a capital letter opens its details; F-046, docs/design/plugins.md).
 
 ## 7. Build order (UI)
 

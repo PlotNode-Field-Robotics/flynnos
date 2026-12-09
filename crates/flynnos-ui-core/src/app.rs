@@ -113,6 +113,8 @@ impl Screen {
 
 /// The UI state.
 pub struct Model {
+    /// The shell's cell size in device pixels when it draws images.
+    cell_px: (u16, u16),
     registry: Registry,
     lenses: Vec<Box<dyn Lens>>,
     screens: Vec<ScreenSpec>,
@@ -222,6 +224,7 @@ impl Model {
             }
         }
         Model {
+            cell_px: (0, 0),
             registry,
             lenses: Vec::new(),
             screens: Vec::new(),
@@ -356,6 +359,13 @@ impl Model {
     }
 
     /// The text size for the current screen, in points.
+    /// The shell draws images, with cells of `w` x `h` device pixels
+    /// (Retina included). Lenses that show pictures ask for them at that
+    /// density. (0, 0): it draws cells only.
+    pub fn set_cell_px(&mut self, w: u16, h: u16) {
+        self.cell_px = (w, h);
+    }
+
     pub fn text_size_pt(&self) -> u16 {
         self.text_size.points(self.screen.id())
     }
@@ -373,7 +383,9 @@ impl Model {
         // dead lens overlay is left on the stack.
         self.prune_dead_overlays();
         let (c, r) = (self.cols, self.rows);
+        let (pw, ph) = self.cell_px;
         for l in &mut self.lenses {
+            l.cell_px(pw, ph);
             l.screen_size(c, r);
         }
         self.sync_viewports();

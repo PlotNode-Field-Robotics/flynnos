@@ -1,0 +1,34 @@
+name: EG4 Reader
+version: "0.1.2"
+slug: eg4_reader
+description: Reads EG4 3000EHV-48 inverters over RS-232 (Modbus RTU) and publishes them to Home Assistant through MQTT.
+url: https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/addons/eg4-reader
+image: ghcr.io/plotnode-field-robotics/{arch}-addon-eg4-reader
+arch:
+  - aarch64
+  - amd64
+startup: services
+boot: auto
+init: false
+# Maps the serial devices (including /dev/serial/by-id/...) into the add-on.
+uart: true
+# The add-on gets the broker's host and login from the Supervisor.
+services:
+  - mqtt:need
+options:
+  devices: []
+  poll_interval_s: 5
+  slow_interval_s: 600
+  allow_writes: false
+  allow_power_control: false
+  log_level: info
+schema:
+  devices:
+    - name: str
+      port: str
+      slave: "int(1,247)?"
+  poll_interval_s: int(1,3600)
+  slow_interval_s: int(5,86400)
+  allow_writes: bool
+  allow_power_control: bool
+  log_level: list(debug|info|warning|error)

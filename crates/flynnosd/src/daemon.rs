@@ -31,6 +31,8 @@ pub struct Runtime {
     pub config_file: PathBuf,
     /// The device hub, if any `[[device]]` is configured.
     pub devices: Option<Arc<flynnos_devices::Hub>>,
+    /// The latest "Up" results (`get @health`, PORTAL's System panel).
+    pub up: flynnos_devices::health::Board,
     /// The interim owner proof: local root on the owner socket.
     pub local_root: Arc<crate::owner::LocalRoot>,
 }
@@ -71,6 +73,28 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
             // the rest of the service runs on; the reason is in the log
             Err(e) => logging::error("remote MCP off", &[("error", &e)]),
         }
+    }
+    // "Up": the health of every enabled [[target]] (docs/design/plugins.md)
+    {
+        let monitor = flynnos_devices::health::Monitor::new(
+            rt.config.up.clone(),
+            rt.config.targets.clone(),
+            crate::up::now_ms(),
+        );
+        let sink = crate::up::LedgerSink::new(
+            Arc::clone(&rt.tron),
+            &format!("up-{}", crate::up::now_ms()),
+        );
+        let enabled = rt.config.targets.iter().filter(|t| t.enabled).count();
+        handles.extend(crate::up::spawn(
+            monitor,
+            rt.devices.clone(),
+            Arc::new(flynnos_devices::health::TcpReach),
+            Box::new(sink),
+            rt.up.clone(),
+            rt.shutdown.clone(),
+        ));
+        logging::info("up checker", &[("enabled_targets", &enabled.to_string())]);
     }
     if rt.config.health_enabled {
         let addr = rt.config.health_listen;
@@ -165,8 +189,8 @@ fn serve_mcp_socket(
         _ => core,
     };
     let core = Arc::new(match &rt.devices {
-        Some(h) => core.with_devices(Arc::clone(h)),
-        None => core,
+        Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
+        None => core.with_up(rt.up.clone()),
     });
 
     logging::info(
@@ -248,8 +272,8 @@ fn serve_remote(
     .with_logs(Arc::clone(&rt.logs))
     .with_system(system, true);
     let core = Arc::new(match &rt.devices {
-        Some(h) => core.with_devices(Arc::clone(h)),
-        None => core,
+        Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
+        None => core.with_up(rt.up.clone()),
     });
 
     let state = Arc::new(remote::Remote::new(
@@ -523,6 +547,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         logs,
         config_file: ctx.config_file.clone(),
         devices,
+        up: flynnos_devices::health::Board::new(),
         local_root,
     };
     let handles = start_components(&rt)?;

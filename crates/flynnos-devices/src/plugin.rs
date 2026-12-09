@@ -308,6 +308,16 @@ pub struct Ctx<'a> {
     pub now_ms: i64,
 }
 
+/// What one health check of a plugin found (docs/design/plugins.md).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The plugin has no such check (a plain device): the level is skipped.
+    Skip,
+    Ok,
+    /// Failed, with a short reason that is safe to show (no secrets).
+    Failed(String),
+}
+
 /// A device plugin (devices.md §4.1). Ops are typed; the hub checks the
 /// scope, the arguments and the rate limit before any method here runs.
 pub trait DevicePlugin: Send + Sync {
@@ -349,5 +359,31 @@ pub trait DevicePlugin: Send + Sync {
             "not_supported",
             format!("{} cannot be undone", op.name),
         ))
+    }
+
+    // ---- health (docs/design/plugins.md): every method has a plain default,
+    // so a plugin that adds nothing still gets the reachability check.
+
+    /// Is the key still accepted? One cheap authenticated call.
+    fn check_auth(&self, _cx: &Ctx<'_>) -> Step {
+        Step::Skip
+    }
+    /// Can it do its job? One small real read.
+    fn check_read(&self, _cx: &Ctx<'_>) -> Step {
+        Step::Skip
+    }
+    /// How old is the last good reading, in ms? `None`: the plugin has no
+    /// readings, so freshness is not judged.
+    fn last_good_age_ms(&self, _cx: &Ctx<'_>) -> Option<u64> {
+        None
+    }
+    /// `Some(what)` while the device is being updated or restarted on
+    /// purpose: it shows "Updating", not broken.
+    fn updating(&self, _cx: &Ctx<'_>) -> Option<String> {
+        None
+    }
+    /// The device's software version, for the details view.
+    fn health_version(&self, _cx: &Ctx<'_>) -> Option<String> {
+        None
     }
 }

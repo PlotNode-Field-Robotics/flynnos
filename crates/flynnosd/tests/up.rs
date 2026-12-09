@@ -1,0 +1,254 @@
+//! "Up" end to end below the socket: the runner's step over a real kernel
+//! (tickets and assets plugins, in-memory ledger), a scripted reachability
+//! and a scripted plugin. Synthetic data only.
+
+use disc_store_file::MemStore;
+use flynnos_devices::fake::{FakeDevice, FakeHealth};
+use flynnos_devices::health::{Board, Monitor, Reach, State, UpConfig, parse_targets, resolve};
+use flynnos_devices::{Hub, NoCredentials, parse_devices};
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_platform::HomeZone;
+use flynnos_tron::{Tron, TronConfig};
+use flynnosd::up::{LedgerSink, step};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+struct Scripted(Mutex<Result<u64, String>>);
+impl Reach for Scripted {
+    fn reach(&self, _: &str, _: u16, _: Duration) -> Result<u64, String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+const CFG: &str = r#"
+[up]
+down_alert_s = 60
+[[device]]
+id = "ha"
+plugin = "fake"
+[device.native]
+[[target]]
+id = "ha-yellow"
+device = "ha"
+host = "ha.example"
+port = 8123
+important = true
+stale_after_s = 600
+"#;
+
+struct Rig {
+    tron: Arc<Tron<MemStore>>,
+    monitor: Monitor,
+    sink: LedgerSink<MemStore>,
+    reach: Scripted,
+    fake: Arc<FakeDevice>,
+    hub: Hub,
+    board: Board,
+}
+
+fn rig() -> Rig {
+    let plugins = flynnos_mcp::default_plugins(&HomeZone::default()).unwrap();
+    let tron = Arc::new(
+        Tron::boot(
+            MemStore::new(),
+            plugins,
+            TronConfig::default(),
+            Arc::new(ManualClock::new(1_796_472_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap(),
+    );
+    let fake = Arc::new(FakeDevice::new());
+    let devices = parse_devices(CFG).unwrap();
+    let hub = Hub::new(vec![fake.clone()], devices.clone(), Arc::new(NoCredentials)).unwrap();
+    let (up, raw) = parse_targets(CFG).unwrap();
+    let targets = resolve(&raw, &devices).unwrap();
+    Rig {
+        sink: LedgerSink::new(Arc::clone(&tron), "t1"),
+        monitor: Monitor::new(up, targets, 0),
+        tron,
+        reach: Scripted(Mutex::new(Ok(12))),
+        fake,
+        hub,
+        board: Board::new(),
+    }
+}
+
+impl Rig {
+    fn step(&mut self, now: i64) {
+        step(
+            &mut self.monitor,
+            Some(&self.hub),
+            &self.reach,
+            &mut self.sink,
+            &self.board,
+            now,
+        );
+    }
+    fn state(&self) -> State {
+        self.board
+            .snapshot()
+            .into_iter()
+            .find(|s| s.id == "ha-yellow")
+            .unwrap()
+            .state
+    }
+    /// (kind, fields) of every live item of a kind
+    fn items(&self, kind: &str) -> Vec<(u64, serde_json::Value, bool)> {
+        self.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .filter(|i| i.kind == kind && !i.voided)
+                .map(|i| {
+                    (
+                        i.id,
+                        serde_json::Value::Object(i.fields.clone()),
+                        i.closed.is_some(),
+                    )
+                })
+                .collect()
+        })
+    }
+}
+
+#[test]
+fn up_down_and_back_is_recorded_on_the_asset_and_asked_once() {
+    let mut r = rig();
+    let t = |s: i64| 1_000_000 + s * 1000;
+
+    // first answer: Up, and the asset exists with its last seen
+    r.step(t(0));
+    assert_eq!(r.state(), State::Up);
+    let assets = r.items("asset");
+    assert_eq!(assets.len(), 1, "{assets:?}");
+    assert_eq!(assets[0].1["import"]["external_id"], "ha-yellow");
+    assert_eq!(assets[0].1["confirm"], "unconfirmed");
+
+    // the device stops answering: one lost probe is looked at again
+    *r.reach.0.lock().unwrap() = Err("timed out".into());
+    r.step(t(30));
+    assert_eq!(r.state(), State::Up);
+    r.step(t(35));
+    assert_eq!(r.state(), State::Down);
+    let readings = r.items("reading");
+    assert_eq!(readings.len(), 2, "unknown->up and up->down: {readings:?}");
+    let texts: Vec<_> = readings
+        .iter()
+        .map(|x| x.1["value"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(texts.contains(&"unknown -> up".to_string()), "{texts:?}");
+    assert!(
+        texts.contains(&"up -> down: timed out".to_string()),
+        "{texts:?}"
+    );
+    // nothing asked yet
+    assert!(r.items("question").is_empty());
+
+    // more failed probes change nothing in the ledger
+    r.step(t(65));
+    assert_eq!(r.items("reading").len(), 2);
+
+    // down for the alert time (60 s): one question in waiting on Flynn
+    r.step(t(125));
+    let q = r.items("question");
+    assert_eq!(q.len(), 1, "{q:?}");
+    let subject = q[0].1["subject"].as_str().unwrap();
+    assert!(
+        subject.starts_with("HA Yellow is Down: timed out"),
+        "{subject}"
+    );
+    assert!(subject.ends_with("(up:ha-yellow)"));
+    assert!(!q[0].2, "still open");
+    r.step(t(35 + 400));
+    assert_eq!(r.items("question").len(), 1, "asked once");
+
+    // it comes back: the question is dropped, the change recorded
+    *r.reach.0.lock().unwrap() = Ok(9);
+    r.step(t(35 + 800));
+    assert_eq!(r.state(), State::Up);
+    let q = r.items("question");
+    assert_eq!(q.len(), 1);
+    assert!(q[0].2, "closed again: {q:?}");
+    assert_eq!(r.items("reading").len(), 3);
+    assert_eq!(r.items("asset").len(), 1);
+}
+
+#[test]
+fn a_restart_does_not_ask_twice_and_a_plugin_key_failure_shows() {
+    let mut r = rig();
+    r.fake.set_health(
+        "ha",
+        FakeHealth {
+            auth: Some("token refused".into()),
+            ..FakeHealth::default()
+        },
+    );
+    r.step(1_000_000);
+    assert_eq!(r.state(), State::KeyFailed);
+    r.step(1_000_000 + 61_000);
+    assert_eq!(r.items("question").len(), 1);
+
+    // a new runner over the same ledger (the service restarted) while it is
+    // still bad: it finds the open question and does not raise another
+    let (up, raw) = parse_targets(CFG).unwrap();
+    let targets = resolve(&raw, &parse_devices(CFG).unwrap()).unwrap();
+    r.monitor = Monitor::new(UpConfig { ..up }, targets, 5_000_000);
+    r.sink = LedgerSink::new(Arc::clone(&r.tron), "t2");
+    r.step(5_000_000);
+    r.step(5_000_000 + 70_000);
+    assert_eq!(r.items("question").len(), 1);
+
+    // fixing the key and a stale reading are both seen by the board
+    r.fake.set_health(
+        "ha",
+        FakeHealth {
+            age_ms: Some(700_000),
+            updating: None,
+            ..FakeHealth::default()
+        },
+    );
+    r.step(5_000_000 + 200_000);
+    assert_eq!(r.state(), State::Stale);
+    let why = r.board.read("@health/ha-yellow", 0).unwrap();
+    assert_eq!(why["why"], "last good reading 12m ago");
+}
+
+#[test]
+fn an_updating_device_is_not_asked_about() {
+    let mut r = rig();
+    r.step(1_000_000);
+    r.fake.set_health(
+        "ha",
+        FakeHealth {
+            updating: Some("installing an update".into()),
+            ..FakeHealth::default()
+        },
+    );
+    *r.reach.0.lock().unwrap() = Err("timed out".into());
+    r.step(1_030_000);
+    r.step(1_030_000 + 600_000);
+    assert_eq!(r.state(), State::Updating);
+    assert!(r.items("question").is_empty());
+}
+
+#[test]
+fn a_question_asked_before_a_restart_closes_when_it_is_up_after() {
+    let mut r = rig();
+    *r.reach.0.lock().unwrap() = Err("timed out".into());
+    r.step(1_000_000);
+    r.step(1_000_000 + 61_000);
+    assert_eq!(r.items("question").len(), 1);
+
+    // the service restarts and the target answers at once: the new monitor
+    // never raised, so only the Up transition can close the old question
+    let (up, raw) = parse_targets(CFG).unwrap();
+    let targets = resolve(&raw, &parse_devices(CFG).unwrap()).unwrap();
+    r.monitor = Monitor::new(up, targets, 5_000_000);
+    r.sink = LedgerSink::new(Arc::clone(&r.tron), "t2");
+    *r.reach.0.lock().unwrap() = Ok(7);
+    r.step(5_000_000);
+    assert_eq!(r.state(), State::Up);
+    let q = r.items("question");
+    assert_eq!(q.len(), 1);
+    assert!(q[0].2, "closed after the restart: {q:?}");
+}

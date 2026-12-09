@@ -1,0 +1,12 @@
+# The viewer's real images (FT-79), on Linux where the jailed preview worker
+# renders pages (see the `viewer-sharp` job in portal-ui-tour.yml). FT-1 has
+# a one-page manual (9-point text): it opens as text, `t` shows the page as a
+# GPU image at the window's pixel width, `+` zooms (sharp again), `l` pans.
+01-main: wait=800
+02-viewer-text: t # "1" enter o wait=1500
+03-viewer-page: t wait=2500
+04-viewer-page-down: ctrl-d wait=300
+05-viewer-zoom: g g + wait=2500
+06-viewer-pan: l l l wait=300
+07-viewer-picture-file: 0 L L wait=2000
+08-viewer-closed: esc

@@ -213,6 +213,26 @@ impl Hub {
         self.devices.is_empty()
     }
 
+    /// The plugin's health checks for one device (docs/design/plugins.md),
+    /// or `None` for an id that is no device. Each call asks the plugin; a
+    /// slow plugin makes it slow, so call it off the request path.
+    pub fn checks(&self, id: &str, now_ms: i64) -> Option<crate::health::HubChecks<'_>> {
+        let d = self.devices.get(id)?;
+        Some(crate::health::HubChecks::new(
+            &*d.plugin,
+            Ctx {
+                device: &d.cfg,
+                creds: &*self.creds,
+                now_ms,
+            },
+        ))
+    }
+
+    /// The config of one device.
+    pub fn device_config(&self, id: &str) -> Option<&DeviceConfig> {
+        self.devices.get(id).map(|d| &d.cfg)
+    }
+
     fn door_configured(d: &Device, door: Door) -> bool {
         match door {
             Door::Native => d.cfg.native.is_some(),

@@ -1,0 +1,9 @@
+eg4-reader
+
+The register map used by src/decode.rs and src/registers.rs (register numbers,
+names, scales, enumerations and the fault and warning bit tables for the EG4
+3000EHV-48) is taken from the HotNoob PythonProtocolGateway project,
+protocols/eg4/eg4_3000ehv_v1.holding_registry_map.csv, Apache-2.0.
+https://github.com/HotNoob/PythonProtocolGateway
+The license text is in LICENSE-HotNoob-Apache-2.0. The names and labels were
+shortened or reworded in places; the facts are the map's.
