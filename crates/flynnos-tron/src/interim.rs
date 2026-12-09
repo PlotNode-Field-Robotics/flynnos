@@ -1013,7 +1013,9 @@ where
 
     /// Is `ops` one `update` of one item that apply may plan and commit in
     /// one call (FT-343): `id`, `expected_version` and `set`, and at most a
-    /// `reason`. No `unset`, `where`, `targets` or template.
+    /// `reason`. No `unset`, `where`, `targets` or template, and no `kind` in
+    /// `set`: a kind change moves fields and cannot be undone, so it keeps
+    /// its preview (plan, then apply).
     pub fn is_inline_update(ops: &Value) -> bool {
         let Some([o]) = ops.as_array().map(Vec::as_slice) else {
             return false;
@@ -1021,7 +1023,9 @@ where
         o.get("op").and_then(Value::as_str) == Some("update")
             && o.get("id").is_some_and(Value::is_string)
             && o.get("expected_version").is_some()
-            && o.get("set").is_some_and(Value::is_object)
+            && o.get("set")
+                .and_then(Value::as_object)
+                .is_some_and(|s| !s.contains_key("kind"))
             && o.as_object().is_some_and(|m| {
                 m.keys().all(|k| {
                     matches!(

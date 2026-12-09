@@ -1088,19 +1088,24 @@ where
         if inline.is_none() && self.tron.is_device_plan(n) {
             return self.apply_device_ops(Ok(n), &key, who, &self.principal(&actor));
         }
+        // one guarded update may carry the claim the caller holds (the same
+        // claim argument a plan takes); a stale one's re-plan keeps it
+        let inline_claim = inline
+            .filter(|ops| flynnos_tron::Tron::<S>::is_inline_update(ops))
+            .and_then(|_| args.get("claim"))
+            .and_then(|c| {
+                parse_prefixed(c["id"].as_str().unwrap_or(""), "cl-").map(|n| Presented {
+                    claim: n,
+                    token: c["token"].as_str().unwrap_or("").to_owned(),
+                })
+            });
         let result = match inline {
-            // one guarded update may carry the claim the caller holds (the
-            // same claim argument a plan takes)
-            Some(ops) => {
-                let presented = args.get("claim").and_then(|c| {
-                    parse_prefixed(c["id"].as_str().unwrap_or(""), "cl-").map(|n| Presented {
-                        claim: n,
-                        token: c["token"].as_str().unwrap_or("").to_owned(),
-                    })
-                });
-                self.tron
-                    .apply_inline_claimed(&self.principal(&actor), ops, &key, presented)
-            }
+            Some(ops) => self.tron.apply_inline_claimed(
+                &self.principal(&actor),
+                ops,
+                &key,
+                inline_claim.clone(),
+            ),
             None => self.tron.apply(&self.principal(&actor), n, &key),
         };
         let done = match result {
@@ -1110,7 +1115,14 @@ where
                 // conflict answer as a stale plan
                 if !r.conflicts.is_empty() {
                     let msg = format!("{} problem(s); nothing was written", problems.len());
-                    return self.conflict_result(op, &msg, &r.conflicts, &problems, inline, None);
+                    return self.conflict_result(
+                        op,
+                        &msg,
+                        &r.conflicts,
+                        &problems,
+                        inline,
+                        inline_claim.as_ref(),
+                    );
                 }
                 let code = code_of(
                     r.lead

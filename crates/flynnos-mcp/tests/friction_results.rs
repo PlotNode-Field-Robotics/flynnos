@@ -247,6 +247,8 @@ fn an_update_that_does_not_qualify_goes_to_plan() {
         json!([{"op":"update","targets":{(id.clone()):v},"set":{"priority":1}}]),
         json!([{"op":"update","where":{"filter":{"status":"todo"}},"set":{"priority":1}}]),
         json!([{"op":"close","id":id,"expected_version":v}]),
+        // a kind change keeps its preview
+        json!([{"op":"update","id":id,"expected_version":v,"set":{"kind":"idea"}}]),
     ];
     for (n, ops) in cases.into_iter().enumerate() {
         let (sc, err) = a.call(
