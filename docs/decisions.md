@@ -530,3 +530,13 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md`, 17:46 entry. 
    - checkpoint lines in the public repo.
 
 Round 2 is held until the reviewers' replies on Skills over MCP are in.
+
+## F-061 (2026-12-08 18:58): Orientation round 2
+1. **ARCADE is the single home of every procedure:** orient, decision rounds, capture, checkpoint, work-ticket, review, power-change, runbooks.
+   - Each is a chain record that goes live only when Flynn confirms it.
+   - Delivery: native skills where the client supports them (Claude Code with the server added directly), a plugin for chat, a "read procedure" tool fallback everywhere, and a pinned copy for workers.
+   - Runbooks (R9) use the same format.
+2. **Two doors.** The SSH link stays the main door on the Mac. The remote connector (mcp.plotnode.io through Cloudflare) is a smaller, scoped second door and the only door for the web and the iPhone. Big changes through it start restricted.
+3. **Closed list of record types:** Fable's thirteen (ticket, project, article, decision, rule, asset, place, person, service, device, checkpoint, open_loop, reading). A new type needs a decision record. Flynn: the flat, standard JSON structure "will help a lot".
+4. **No lead-lease build.** Flynn already runs teams on separate work, and claims fence tickets. Keep only the "other live sessions and what they hold" line in `brief` (part of F-060.2).
+5. Design repo as a nightly mirror written from FlynnOS: **pending**. Flynn asked for an ELI5 first.
