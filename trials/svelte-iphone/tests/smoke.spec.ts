@@ -6,6 +6,7 @@ import { clean, watch } from "./helpers";
 
 test("smoke tour under the strict CSP", async ({ page }) => {
   const w = await watch(page);
+  const nav = page.getByRole("navigation", { name: "Views" }); // the bottom bar, not the Home cards
 
   // Home, and the meta tag is in the built page.
   await page.goto("./");
@@ -15,7 +16,7 @@ test("smoke tour under the strict CSP", async ({ page }) => {
   await clean(w, "home");
 
   // Bottom sheet: open, URL state, touch target, drag the handle down to dismiss, Back does not reopen.
-  await page.getByRole("link", { name: "Sheet" }).click();
+  await nav.getByRole("link", { name: "Sheet", exact: true }).click();
   await page.getByRole("button", { name: "Open sheet" }).click();
   const sheet = page.getByTestId("sheet");
   await expect(sheet).toBeVisible();
@@ -41,7 +42,7 @@ test("smoke tour under the strict CSP", async ({ page }) => {
   await clean(w, "sheet history");
 
   // Board: keyboard move across columns, the live region says so, blur drops, grips are touch-sized.
-  await page.getByRole("link", { name: "Board" }).click();
+  await nav.getByRole("link", { name: "Board", exact: true }).click();
   await page.locator("#card-c1").focus();
   await page.keyboard.press("Space");
   await page.keyboard.press("ArrowRight");
@@ -66,7 +67,7 @@ test("smoke tour under the strict CSP", async ({ page }) => {
   await clean(w, "board");
 
   // Tickets: virtualised, real row/cell structure, scroll, keyboard rows, palette jump, Back.
-  await page.getByRole("link", { name: "Tickets" }).click();
+  await nav.getByRole("link", { name: "Tickets", exact: true }).click();
   await expect(page.getByTestId("ticket-count")).toContainText("5,000");
   expect(await page.locator('[role="row"]').count()).toBeLessThan(120);
   expect(await page.locator('[role="row"][data-index="0"] [role="cell"]').count()).toBe(3);
@@ -107,7 +108,7 @@ test("smoke tour under the strict CSP", async ({ page }) => {
   await clean(w, "palette");
 
   // Parts: dialog, menu, tabs, combobox, focus.
-  await page.getByRole("link", { name: "Parts" }).click();
+  await nav.getByRole("link", { name: "Parts", exact: true }).click();
   const opener = page.getByRole("button", { name: "Open dialog" });
   await opener.click();
   await expect(page.getByTestId("dialog")).toBeVisible();
@@ -136,7 +137,7 @@ test("smoke tour under the strict CSP", async ({ page }) => {
   await clean(w, "parts");
 
   // Docs: PDF.js page and CodeMirror note, lazy-loaded; flip pages quickly (render race).
-  await page.getByRole("link", { name: "Docs" }).click();
+  await nav.getByRole("link", { name: "Docs", exact: true }).click();
   await page.getByRole("button", { name: "Load PDF viewer" }).click();
   await expect(page.getByTestId("pdf-canvas")).toHaveAttribute("data-status", "ready", { timeout: 30_000 });
   const next = page.getByRole("button", { name: "Next" });

@@ -23,7 +23,7 @@ test("@perf 4x CPU throttle timings", async ({ page, browserName }) => {
   const firstScreen = await page.getByTestId("first-screen").innerText();
 
   await time("open tickets view", async () => {
-    await page.getByRole("link", { name: "Tickets" }).click();
+    await page.getByRole("navigation", { name: "Views" }).getByRole("link", { name: "Tickets", exact: true }).click();
     await page.getByTestId("ticket-count").waitFor();
   });
   await time("scroll 5,000 rows (50 jumps)", async () => {
