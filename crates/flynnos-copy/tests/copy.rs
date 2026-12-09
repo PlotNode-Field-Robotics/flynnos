@@ -522,9 +522,19 @@ fn a_file_name_that_looks_like_an_option_is_only_a_name() {
         bare_show(&bare, "docs/source/-rf.md"),
         "# Dash name (synthetic)\n\nWords.\n"
     );
-    let add = g.log.iter().find(|a| a[0] == "add").unwrap();
-    assert_eq!(add[1], "--");
-    assert!(add[2..].iter().all(|p| p.starts_with("docs/")));
+    // staged by index entry: the path rides inside the --cacheinfo value
+    let ui: Vec<_> = g.log.iter().filter(|a| a[0] == "update-index").collect();
+    assert!(!ui.is_empty());
+    for a in ui {
+        assert_eq!(a[1], "--add");
+        assert_eq!(a[2], "--cacheinfo");
+        assert!(a[3].starts_with("100644,"), "{}", a[3]);
+    }
+    assert!(
+        g.log
+            .iter()
+            .any(|a| a.get(3).is_some_and(|x| x.ends_with(",docs/source/-rf.md")))
+    );
 }
 
 #[test]
