@@ -21,7 +21,6 @@
  ┃  ✦ FT-109  Idea: rain gauge on the┃   build                                                                  ┃                                   ┃
  ┃  ■ FT-77   LoRa antenna (ordered) ┃   bug                                                                    ┃                                   ┃
  ┃  ■ FT-90   Battery bank capacity t┃   question                                                               ┃                                   ┃
- ┃                                   ┃   decision                                                               ┃                                   ┃
  ┃                                   ┃   epic                                                                   ┃                                   ┃
  ┃                                   ┃ j/k move · enter choose · esc cancel                                     ┃                                   ┃
  ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
