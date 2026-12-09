@@ -45,3 +45,41 @@ pub fn load(design: &Path, public: Option<&Path>) -> io::Result<Source> {
         },
     })
 }
+
+/// Keep only one owned path (`import --path`): the way to bring a hand edit
+/// of that file into FlynnOS. The private F copy is read as the F source.
+/// Nothing else is converted.
+pub fn only_path(mut src: Source, path: &str) -> Source {
+    let text = src.tree.remove(path);
+    src.tree.clear();
+    src.rules_draft = None;
+    src.public_f = None;
+    if let Some(t) = text {
+        if path == "docs/decisions-flynnos.md" {
+            src.public_f = Some(t.clone());
+        }
+        src.tree.insert(path.to_string(), t);
+    }
+    src
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_path_keeps_one_file() {
+        let mut s = Source::default();
+        s.tree.insert("RULES.md".into(), "# r\n".into());
+        s.tree
+            .insert("docs/decisions-flynnos.md".into(), "# f\n".into());
+        s.rules_draft = Some("x".into());
+        s.public_f = Some("y".into());
+        let one = only_path(s.clone(), "RULES.md");
+        assert_eq!(one.tree.keys().collect::<Vec<_>>(), vec!["RULES.md"]);
+        assert!(one.rules_draft.is_none() && one.public_f.is_none());
+        let f = only_path(s, "docs/decisions-flynnos.md");
+        assert_eq!(f.public_f.as_deref(), Some("# f\n"));
+        assert_eq!(f.tree.len(), 1);
+    }
+}

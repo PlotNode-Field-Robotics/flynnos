@@ -49,7 +49,9 @@ pub struct CopyConfig {
     pub mode: Mode,
     /// The copy's own working clone.
     pub repo_dir: PathBuf,
-    /// Where it pushes (a host alias, a URL or a local path).
+    /// Where it pushes. Write mode accepts only
+    /// `git@github.com:<owner>/everything-app.git` (the ssh command ignores
+    /// any ssh config, so an alias would not resolve).
     pub remote: String,
     pub branch: String,
     /// The public repo (F source), read-only, used by the importer.
@@ -67,8 +69,6 @@ pub struct CopyConfig {
     pub deploy_key_path: Option<PathBuf>,
     /// The pinned known_hosts file (GitHub's host key only).
     pub known_hosts_path: Option<PathBuf>,
-    /// The git program (default `git`).
-    pub git_program: String,
     /// The standing Sea ticket that gets a comment when a run fails (`FT-n`).
     pub sea_ticket: String,
 }
@@ -78,7 +78,7 @@ impl Default for CopyConfig {
         CopyConfig {
             mode: Mode::Verify,
             repo_dir: PathBuf::from("/var/lib/flynnos-copy/everything-app"),
-            remote: "github-everything-app:PlotNode-Field-Robotics/everything-app.git".into(),
+            remote: "git@github.com:PlotNode-Field-Robotics/everything-app.git".into(),
             branch: "main".into(),
             public_repo: "https://github.com/PlotNode-Field-Robotics/flynnos.git".into(),
             door_read: "flynnos-copy-ro".into(),
@@ -89,7 +89,6 @@ impl Default for CopyConfig {
             state_dir: PathBuf::from("/var/lib/flynnos-copy"),
             deploy_key_path: None,
             known_hosts_path: None,
-            git_program: "git".into(),
             sea_ticket: String::new(),
         }
     }
@@ -104,7 +103,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "remote",
-        "where the copy pushes: a host alias with the repo, a URL or a path",
+        "where the copy pushes, default git@github.com:PlotNode-Field-Robotics/everything-app.git; write mode accepts only git@github.com:<owner>/everything-app.git",
     ),
     ("branch", "branch name, default main"),
     (
@@ -140,7 +139,6 @@ pub const KEYS: &[(&str, &str)] = &[
         "known_hosts_path",
         "absolute path of the pinned known_hosts file",
     ),
-    ("git_program", "name or path of git, default git"),
     (
         "sea_ticket",
         "FT-<number> of the standing ticket that gets a comment when a run fails",
@@ -311,13 +309,6 @@ pub fn parse(t: &Table) -> Result<CopyConfig, ConfigError> {
                     return Err(bad(k, "empty or m:<number>"));
                 }
                 c.switch_marker = m.into();
-            }
-            "git_program" => {
-                let g = s()?;
-                if !valid_remote(g) || g.contains(':') {
-                    return Err(bad(k, "the name or path of git"));
-                }
-                c.git_program = g.into();
             }
             "sea_ticket" => {
                 let tk = s()?;

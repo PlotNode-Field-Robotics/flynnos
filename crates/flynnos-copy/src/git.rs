@@ -73,6 +73,32 @@ impl Out {
     }
 }
 
+/// The `-c` options of every git command: no hooks, no attribute file, no
+/// signing, no filters that rewrite bytes, objects checked on fetch, and no
+/// ext or file transport (the file transport only for tests).
+pub fn config_args(allow_file: bool) -> Vec<&'static str> {
+    let mut v = vec![
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.attributesFile=/dev/null",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "transfer.fsckObjects=true",
+        "-c",
+        "protocol.ext.allow=never",
+    ];
+    if !allow_file {
+        v.extend(["-c", "protocol.file.allow=never"]);
+    }
+    v
+}
+
 /// A force, delete, mirror, prune or `+refspec` argument, as a reason.
 pub fn refused_arg(arg: &str) -> Option<&'static str> {
     if arg == "-f" || arg.starts_with("--force") {
@@ -126,6 +152,8 @@ pub struct Git {
     /// Every argv run so far (for tests; no output, no environment).
     pub log: Vec<Vec<String>>,
     pub before: Option<Before>,
+    /// Tests only: let git use the file transport (a local remote).
+    pub allow_file: bool,
 }
 
 fn safe_name(s: &str) -> bool {
@@ -151,6 +179,7 @@ impl Git {
             now,
             log: Vec::new(),
             before: None,
+            allow_file: false,
         }
     }
 
@@ -167,49 +196,38 @@ impl Git {
         }
         self.log.push(argv);
         let mut c = Command::new(&self.program);
-        c.args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "protocol.ext.allow=never",
-        ])
-        .args(args)
-        .current_dir(&self.dir)
-        .env_clear()
-        .env(
-            "PATH",
-            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
-        )
-        .env(
-            "HOME",
-            std::env::var_os("HOME").unwrap_or_else(|| "/".into()),
-        )
-        .env("TZ", "UTC")
-        .env("LC_ALL", "C")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        .env("GIT_PAGER", "cat")
-        .env("GIT_AUTHOR_NAME", AUTHOR_NAME)
-        .env("GIT_AUTHOR_EMAIL", AUTHOR_EMAIL)
-        .env("GIT_COMMITTER_NAME", AUTHOR_NAME)
-        .env("GIT_COMMITTER_EMAIL", AUTHOR_EMAIL)
-        .env("GIT_AUTHOR_DATE", format!("@{} +0000", self.now))
-        .env("GIT_COMMITTER_DATE", format!("@{} +0000", self.now))
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        c.args(config_args(self.allow_file))
+            .args(args)
+            .current_dir(&self.dir)
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
+            .env(
+                "HOME",
+                std::env::var_os("HOME").unwrap_or_else(|| "/".into()),
+            )
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_PAGER", "cat")
+            .env("GIT_AUTHOR_NAME", AUTHOR_NAME)
+            .env("GIT_AUTHOR_EMAIL", AUTHOR_EMAIL)
+            .env("GIT_COMMITTER_NAME", AUTHOR_NAME)
+            .env("GIT_COMMITTER_EMAIL", AUTHOR_EMAIL)
+            .env("GIT_AUTHOR_DATE", format!("@{} +0000", self.now))
+            .env("GIT_COMMITTER_DATE", format!("@{} +0000", self.now))
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         if let Some(s) = &self.ssh {
             c.env("GIT_SSH_COMMAND", s);
         }
@@ -249,6 +267,7 @@ impl Git {
         // the clone target does not exist yet: run from its parent
         let mut at_parent = Git::new(&self.program, parent, self.ssh.clone(), self.now);
         at_parent.before = self.before.take();
+        at_parent.allow_file = self.allow_file;
         let r = at_parent.must("clone", &["clone", "--no-tags", "--", remote, &target]);
         self.log.append(&mut at_parent.log);
         self.before = at_parent.before.take();
@@ -326,6 +345,43 @@ impl Git {
             return Err(GitError::Refused("blob id"));
         }
         Ok(self.must("cat-file", &["cat-file", "blob", sha])?.stdout)
+    }
+
+    /// Store `bytes` as a blob exactly as given (no filters) and return its
+    /// id.
+    pub fn hash_object(&mut self, bytes: &[u8]) -> Result<String, GitError> {
+        let o = self.run(
+            &["hash-object", "-w", "--no-filters", "--stdin"],
+            Some(bytes),
+        )?;
+        if !o.ok() {
+            return Err(GitError::Failed {
+                step: "hash-object",
+                code: o.code,
+            });
+        }
+        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(s)
+        } else {
+            Err(GitError::Shape("blob id"))
+        }
+    }
+
+    /// Put blob `sha` at `path` in the index, no working-tree file involved.
+    pub fn update_index(&mut self, mode: &str, sha: &str, path: &str) -> Result<(), GitError> {
+        if !(matches!(mode, "100644" | "100755")
+            && sha.len() >= 40
+            && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(GitError::Refused("index entry"));
+        }
+        let entry = format!("{mode},{sha},{path}");
+        self.must(
+            "update-index",
+            &["update-index", "--add", "--cacheinfo", &entry],
+        )
+        .map(|_| ())
     }
 
     /// Stage exactly these repo-relative paths.
@@ -451,6 +507,21 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn production_git_has_the_hardening_options() {
+        let prod = config_args(false).join(" ");
+        for part in [
+            "core.attributesFile=/dev/null",
+            "transfer.fsckObjects=true",
+            "protocol.file.allow=never",
+            "core.hooksPath=/dev/null",
+            "protocol.ext.allow=never",
+        ] {
+            assert!(prod.contains(part), "{part}");
+        }
+        assert!(!config_args(true).join(" ").contains("protocol.file.allow"));
     }
 
     #[test]

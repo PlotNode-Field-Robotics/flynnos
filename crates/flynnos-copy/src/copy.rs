@@ -22,7 +22,7 @@ use crate::state::{CopyState, LastRun};
 use crate::util::{date_of_days, sha_hex};
 use flynnos_mirror::check::{c1_chain_fidelity, c2_parser_fidelity};
 use flynnos_mirror::manifest::OWNED_DIRS;
-use flynnos_mirror::parse::parse_f_file;
+use flynnos_mirror::parse::{parse_d_file, parse_f_file, parse_instructions};
 use flynnos_mirror::render::{
     LogSection, QuestionRecord, render_d_file, render_f_file, render_instructions, render_log_day,
     render_questions,
@@ -59,6 +59,10 @@ pub mod exit {
     pub const HAND_EDIT: u8 = 4;
     /// The push was refused after every retry.
     pub const PUSH_FAILED: u8 = 5;
+    /// An owned file was left out because a record behind it is not live.
+    pub const NOT_LIVE: u8 = 6;
+    /// A record read came back short, masked, refused or out of step.
+    pub const READ_FAILED: u8 = 7;
     /// Another copy holds the lock (EX_TEMPFAIL).
     pub const BUSY: u8 = 75;
 }
@@ -77,8 +81,16 @@ pub enum CopyError {
     Git(GitError),
     /// A symlink, a path outside the owned set, or the like.
     Unsafe(&'static str),
-    /// Stored words whose bytes do not match their own hash.
-    Integrity,
+    /// A read of one record class failed or came back short (the class and
+    /// a fixed reason word, never text).
+    Read {
+        kind: &'static str,
+        why: &'static str,
+    },
+    /// The chain moved while it was being read.
+    Snapshot,
+    /// A write would drop a decision or an instruction section the repo has.
+    Shrink,
     /// The push was refused after every retry.
     PushFailed,
 }
@@ -94,7 +106,9 @@ impl CopyError {
             CopyError::Shape(_) => "shape",
             CopyError::Git(_) => "git",
             CopyError::Unsafe(_) => "unsafe",
-            CopyError::Integrity => "integrity",
+            CopyError::Read { .. } => "read",
+            CopyError::Snapshot => "snapshot",
+            CopyError::Shrink => "shrink",
             CopyError::PushFailed => "push_failed",
         }
     }
@@ -103,7 +117,17 @@ impl CopyError {
         match self {
             CopyError::Busy => exit::BUSY,
             CopyError::PushFailed => exit::PUSH_FAILED,
+            CopyError::Read { .. } | CopyError::Snapshot => exit::READ_FAILED,
             _ => exit::FAILED,
+        }
+    }
+
+    /// The class, with the record class and reason for a failed read:
+    /// `read:decision:short`. For `last.json` and the failure comment.
+    pub fn label(&self) -> String {
+        match self {
+            CopyError::Read { kind, why } => format!("read:{kind}:{why}"),
+            e => e.class().to_string(),
         }
     }
 }
@@ -118,7 +142,9 @@ impl std::fmt::Display for CopyError {
             CopyError::Shape(w) => write!(f, "unexpected reply: {w}"),
             CopyError::Git(e) => write!(f, "{e}"),
             CopyError::Unsafe(w) => write!(f, "refused: {w}"),
-            CopyError::Integrity => write!(f, "stored words do not match their hash"),
+            CopyError::Read { kind, why } => write!(f, "reading {kind} records failed: {why}"),
+            CopyError::Snapshot => write!(f, "the chain moved while it was being read"),
+            CopyError::Shrink => write!(f, "a write would remove a decision or a section"),
             CopyError::PushFailed => write!(f, "the push was refused after every retry"),
         }
     }
@@ -251,12 +277,14 @@ impl Client<'_> {
 
     fn rows(
         &mut self,
-        kind: &str,
+        kind: &'static str,
         fields: &[&str],
         filter: Option<Value>,
     ) -> Result<Vec<Map<String, Value>>, CopyError> {
+        let rd = |why| CopyError::Read { kind, why };
         let mut rows = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut total: Option<u64> = None;
         loop {
             let mut q = json!({"kinds": [kind], "state": "any", "fields": fields, "limit": 200});
             if let Some(f) = &filter {
@@ -265,21 +293,68 @@ impl Client<'_> {
             if let Some(c) = &cursor {
                 q["cursor"] = json!(c);
             }
-            let r = self.call("find", json!({"queries": [q], "max_bytes": 200_000}))?;
+            let r = self
+                .call("find", json!({"queries": [q], "max_bytes": 200_000}))
+                .map_err(|e| match e {
+                    CopyError::Tool { .. } => rd("refused"),
+                    e => e,
+                })?;
+            if r["results"].as_array().map(Vec::len) != Some(1) {
+                return Err(rd("results"));
+            }
+            if r["skipped_queries"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+            {
+                return Err(rd("skipped"));
+            }
+            if r.get("failed").is_some_and(|f| !f.is_null()) {
+                return Err(rd("failed"));
+            }
             let one = &r["results"][0];
             if one.get("error").is_some() {
-                return Err(CopyError::Shape("find query refused"));
+                return Err(rd("refused"));
+            }
+            let t = one["counts"]["total"].as_u64().ok_or_else(|| rd("count"))?;
+            if *total.get_or_insert(t) != t {
+                return Err(rd("moved"));
             }
             for row in one["rows"].as_array().cloned().unwrap_or_default() {
+                if has_mask(&row) {
+                    return Err(rd("masked"));
+                }
                 if let Value::Object(m) = row {
                     rows.push(m);
                 }
             }
             match one["next_cursor"].as_str() {
                 Some(n) => cursor = Some(n.to_string()),
-                None => return Ok(rows),
+                None => {
+                    if one["truncated"] == json!(true) {
+                        return Err(rd("truncated"));
+                    }
+                    break;
+                }
             }
         }
+        if Some(rows.len() as u64) != total {
+            return Err(rd("short"));
+        }
+        Ok(rows)
+    }
+}
+
+/// The text a masked (sensitive) field shows. A row holding it was not read
+/// in full, so the run fails rather than render it.
+const MASK: &str = "\u{2022}\u{2022}\u{2022}";
+
+/// Does any string in `v` equal the mask?
+pub fn has_mask(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s == MASK,
+        Value::Array(a) => a.iter().any(has_mask),
+        Value::Object(m) => m.values().any(has_mask),
+        _ => false,
     }
 }
 
@@ -308,6 +383,11 @@ pub struct Chain {
     pub log_sections: BTreeMap<String, Vec<LogSection>>,
     /// Articles with an import key this copy cannot place.
     pub unmapped: u64,
+    /// Words articles the importer did not make (left out, counted).
+    pub words_skipped: u64,
+    /// Owned paths left out of this run because a record behind them is
+    /// not live; the repo's own text of them is not compared or touched.
+    pub skipped: BTreeSet<String>,
 }
 
 fn offset_minutes(z: &Zone) -> i64 {
@@ -334,6 +414,16 @@ fn agent_word(s: &str) -> String {
         .take(48)
         .collect();
     if w.is_empty() { "agent".into() } else { w }
+}
+
+/// Is an instruction record's text the owner's, in force? `live`, or
+/// `confirmed` for a section that goes live on confirm (the default).
+pub fn is_live(state: Option<&str>, goes_live: Option<&str>) -> bool {
+    match state {
+        Some("live") => true,
+        Some("confirmed") => goes_live.is_none_or(|g| g == "on_confirm"),
+        _ => false,
+    }
 }
 
 /// Read every record the copy renders, at the marker `brief` gives.
@@ -366,7 +456,10 @@ pub fn read_chain(door: &mut dyn Door, cfg: &CopyConfig, zone: &Zone) -> Result<
     )? {
         let n = s_of(&r, "id")
             .and_then(|i| id_num(&i))
-            .ok_or(CopyError::Shape("decision id"))?;
+            .ok_or(CopyError::Read {
+                kind: "legacy_decision",
+                why: "id",
+            })?;
         ch.d.push(d_from_fields(n, &r));
     }
     for r in c.rows(
@@ -383,24 +476,44 @@ pub fn read_chain(door: &mut dyn Door, cfg: &CopyConfig, zone: &Zone) -> Result<
     )? {
         let n = s_of(&r, "id")
             .and_then(|i| id_num(&i))
-            .ok_or(CopyError::Shape("decision id"))?;
+            .ok_or(CopyError::Read {
+                kind: "decision",
+                why: "id",
+            })?;
         ch.f.push(f_from_fields(n, &r));
     }
+    let write_mode = cfg.mode == Mode::Write;
+    let mut not_live: BTreeSet<InstrFile> = BTreeSet::new();
     for r in c.rows(
         "instruction",
-        &["file", "code", "md", "file_pos", "state"],
+        &["file", "code", "md", "file_pos", "state", "goes_live"],
         None,
     )? {
-        if s_of(&r, "state").as_deref() == Some("retired") {
+        let state = s_of(&r, "state");
+        let Some(file) = s_of(&r, "file").and_then(|f| InstrFile::from_name(&f)) else {
+            return Err(CopyError::Read {
+                kind: "instruction",
+                why: "file",
+            });
+        };
+        if write_mode {
+            // only text the owner has made live may reach a rules file
+            if !is_live(state.as_deref(), s_of(&r, "goes_live").as_deref()) {
+                not_live.insert(file);
+                continue;
+            }
+        } else if state.as_deref() == Some("retired") {
             continue;
         }
-        let Some(file) = s_of(&r, "file").and_then(|f| InstrFile::from_name(&f)) else {
-            return Err(CopyError::Shape("instruction file"));
-        };
         ch.instr
             .entry(file)
             .or_default()
             .push(instr_from_fields(file, &r));
+    }
+    for f in not_live {
+        // the whole file stays as it is in the repo
+        ch.instr.remove(&f);
+        ch.skipped.insert(f.name().to_string());
     }
 
     // articles that came from a file: archives, components, logs, the D header
@@ -415,7 +528,12 @@ pub fn read_chain(door: &mut dyn Door, cfg: &CopyConfig, zone: &Zone) -> Result<
             continue;
         };
         if path == "docs/decisions.md#preamble" {
-            ch.d_preamble = Some(body);
+            if ch.d_preamble.replace(body).is_some() {
+                return Err(CopyError::Read {
+                    kind: "article",
+                    why: "duplicate import key",
+                });
+            }
         } else if matches!(
             classify(path),
             Some(
@@ -426,26 +544,49 @@ pub fn read_chain(door: &mut dyn Door, cfg: &CopyConfig, zone: &Zone) -> Result<
             )
         ) && safe_owned(path)
         {
-            ch.texts.insert(path.to_string(), body);
+            if ch.texts.insert(path.to_string(), body).is_some() {
+                return Err(CopyError::Read {
+                    kind: "article",
+                    why: "duplicate import key",
+                });
+            }
         } else {
             ch.unmapped += 1;
         }
     }
 
-    // owner words: the parts of each file, joined
+    // owner words: the parts of each file, joined. Only articles the
+    // importer made (an import key naming the file, a hash and a length)
+    // count as his words; any other words article is skipped and counted.
+    let words_err = |why| CopyError::Read { kind: "words", why };
     for r in c.rows(
         "article",
-        &["file", "import_hash", "import_len"],
+        &["file", "import_key", "import_hash", "import_len", "label"],
         Some(json!({"type": "words"})),
     )? {
         let (Some(id), Some(file)) = (s_of(&r, "id"), s_of(&r, "file")) else {
-            return Err(CopyError::Shape("words article"));
+            return Err(words_err("id"));
         };
         let path = format!("docs/source/{file}");
         if !safe_owned(&path) || classify(&path) != Some(OwnedKind::Words) {
             return Err(CopyError::Unsafe(
                 "a words file name that is not a plain name",
             ));
+        }
+        let label_ok = matches!(
+            s_of(&r, "label").as_deref(),
+            None | Some("relayed" | "owner" | "owner_confirmed")
+        );
+        let (Some(len), Some(hash)) = (
+            r.get("import_len").and_then(Value::as_u64),
+            s_of(&r, "import_hash"),
+        ) else {
+            ch.words_skipped += 1;
+            continue;
+        };
+        if s_of(&r, "import_key") != Some(format!("ea:{path}")) || !label_ok {
+            ch.words_skipped += 1;
+            continue;
         }
         let g = c.call(
             "get",
@@ -470,22 +611,25 @@ pub fn read_chain(door: &mut dyn Door, cfg: &CopyConfig, zone: &Zone) -> Result<
             }
         }
         parts.sort();
-        parts.dedup_by_key(|p| p.0);
+        // parts 1..=n, each once: a gap or a repeat is not his file
+        if parts
+            .iter()
+            .enumerate()
+            .any(|(i, (n, _))| *n as usize != i + 1)
+        {
+            return Err(words_err("parts"));
+        }
         let mut bytes = Vec::new();
         for (_, hex) in &parts {
             bytes.extend(c.door.read_blob(hex)?);
         }
-        if let (Some(len), Some(hash)) = (
-            r.get("import_len").and_then(Value::as_u64),
-            r.get("import_hash").and_then(Value::as_str),
-        ) {
-            let len = len as usize;
-            if bytes.len() < len || sha_hex(&bytes[..len]) != hash {
-                return Err(CopyError::Integrity);
-            }
+        if bytes.len() as u64 != len || sha_hex(&bytes) != hash {
+            return Err(words_err("integrity"));
         }
-        let text = String::from_utf8(bytes).map_err(|_| CopyError::Integrity)?;
-        ch.texts.insert(path, text);
+        let text = String::from_utf8(bytes).map_err(|_| words_err("integrity"))?;
+        if ch.texts.insert(path, text).is_some() {
+            return Err(words_err("duplicate"));
+        }
     }
 
     // after the switch: new questions and the log sections
@@ -501,7 +645,10 @@ pub fn read_chain(door: &mut dyn Door, cfg: &CopyConfig, zone: &Zone) -> Result<
                 continue;
             }
             ch.questions.push(QuestionRecord {
-                id: s_of(&r, "id").ok_or(CopyError::Shape("question id"))?,
+                id: s_of(&r, "id").ok_or(CopyError::Read {
+                    kind: "question",
+                    why: "id",
+                })?,
                 title: one_line(&s_of(&r, "subject").unwrap_or_default(), 200),
                 answered: status == "answered",
                 body: s_of(&r, "body").unwrap_or_default(),
@@ -538,6 +685,11 @@ pub fn read_chain(door: &mut dyn Door, cfg: &CopyConfig, zone: &Zone) -> Result<
         for v in ch.log_sections.values_mut() {
             v.sort_by(|a, b| (&a.hhmm, &a.summary).cmp(&(&b.hhmm, &b.summary)));
         }
+    }
+    // one snapshot (spec 9.6): the chain must not have moved while we read
+    let again = c.call("brief", json!({}))?;
+    if again["marker"].as_str().unwrap_or(NO_MARKER) != ch.marker {
+        return Err(CopyError::Snapshot);
     }
     Ok(ch)
 }
@@ -666,7 +818,7 @@ pub fn decide(
                 let unedited = tree
                     .get(p)
                     .is_some_and(|e| state.blobs.get(p) == Some(&e.sha));
-                if unedited || judged.c1_ok {
+                if unedited || (judged.ok && judged.c1_ok) {
                     plan.writes.push((p.clone(), r.clone()));
                 } else {
                     plan.hand_edits.push(p.clone());
@@ -687,6 +839,8 @@ pub enum Status {
     Ok,
     ContentDiff,
     HandEdit,
+    /// A file was left out because a record behind it is not live.
+    NotLive,
 }
 
 impl Status {
@@ -695,6 +849,7 @@ impl Status {
             Status::Ok => exit::OK,
             Status::ContentDiff => exit::CONTENT_DIFF,
             Status::HandEdit => exit::HAND_EDIT,
+            Status::NotLive => exit::NOT_LIVE,
         }
     }
 
@@ -703,6 +858,7 @@ impl Status {
             Status::Ok => "ok",
             Status::ContentDiff => "content_diff",
             Status::HandEdit => "hand_edit",
+            Status::NotLive => "not_live",
         }
     }
 }
@@ -717,6 +873,11 @@ pub struct Opts {
     pub report_dir: Option<PathBuf>,
     /// Verify against this revision of the clone instead of the remote head.
     pub against: Option<String>,
+    /// Tests only: allow a remote that is not the GitHub repo (and the file
+    /// transport for it). Write mode otherwise refuses any other remote.
+    pub allow_local_remote: bool,
+    /// Tests only: allow a case-insensitive filesystem.
+    pub allow_case_insensitive: bool,
 }
 
 /// What a run produced. Counts and class words only, plus the private
@@ -815,6 +976,8 @@ fn chain_counts(ch: &Chain, repo: &BTreeMap<String, String>, counts: &mut BTreeM
     counts.insert("questions".into(), n(ch.questions.len()));
     counts.insert("log_days".into(), n(ch.log_sections.len()));
     counts.insert("unmapped_articles".into(), ch.unmapped);
+    counts.insert("words_skipped".into(), ch.words_skipped);
+    counts.insert("not_live_files".into(), ch.skipped.len() as u64);
     if let Some(Ok(f)) = repo
         .get("docs/decisions-flynnos.md")
         .map(|t| parse_f_file(t))
@@ -842,12 +1005,99 @@ pub fn run(
     git: &mut Git,
     _lock: &RunLock,
 ) -> Result<Outcome, CopyError> {
+    if !o.allow_case_insensitive {
+        let parent = cfg.repo_dir.parent().ok_or(CopyError::Io("repo dir"))?;
+        std::fs::create_dir_all(parent).map_err(|_| CopyError::Io("repo dir"))?;
+        if case_insensitive(parent)? {
+            return Err(CopyError::Unsafe("a case-insensitive filesystem"));
+        }
+    }
+    if cfg.mode == Mode::Write && !o.allow_local_remote && !remote_ok(&cfg.remote) {
+        return Err(CopyError::Unsafe(
+            "write mode pushes only to the everything-app repo on GitHub",
+        ));
+    }
     let state_path = cfg.state_dir.join("copy-state.json");
     let mut state = CopyState::load(&state_path).map_err(|_| CopyError::Io("state file"))?;
     let chain = read_chain(door, cfg, &o.zone)?;
     match cfg.mode {
         Mode::Verify => verify(cfg, o, git, &chain, &mut state, &state_path),
         Mode::Write => write(cfg, o, git, &chain, &mut state, &state_path),
+    }
+}
+
+/// The only remote write mode pushes to: the private repo over ssh.
+pub fn remote_ok(r: &str) -> bool {
+    r.strip_prefix("git@github.com:")
+        .and_then(|x| x.strip_suffix("/everything-app.git"))
+        .is_some_and(|owner| {
+            (1..=39).contains(&owner.len())
+                && !owner.starts_with('-')
+                && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// Does the filesystem under `dir` treat `A` and `a` as one name? Two
+/// names that differ only in case would then be one file, which a path
+/// check on the chain's names cannot see.
+pub fn case_insensitive(dir: &Path) -> Result<bool, CopyError> {
+    let probe = dir.join(format!(".CaseProbe-{}", std::process::id()));
+    let lower = dir.join(format!(".caseprobe-{}", std::process::id()));
+    std::fs::write(&probe, b"").map_err(|_| CopyError::Io("case probe"))?;
+    let same = lower.exists();
+    let _ = std::fs::remove_file(&probe);
+    Ok(same)
+}
+
+/// Write a file only its owner can read (the report holds repo text).
+pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(text.as_bytes())
+}
+
+/// No decision id and no instruction section the repo file has may be gone
+/// from what is about to replace it.
+pub fn check_no_shrink(path: &str, rendered: &str, repo: &str) -> Result<(), CopyError> {
+    let ids = |text: &str| -> Option<BTreeSet<String>> {
+        match classify(path)? {
+            OwnedKind::LegacyDecisions => Some(
+                parse_d_file(text)
+                    .ok()?
+                    .decisions
+                    .iter()
+                    .map(|d| format!("D-{}", d.n))
+                    .collect(),
+            ),
+            OwnedKind::FlynnDecisions => Some(
+                parse_f_file(text)
+                    .ok()?
+                    .decisions
+                    .iter()
+                    .map(|d| format!("F-{}", d.n))
+                    .collect(),
+            ),
+            OwnedKind::Instruction(f) => Some(
+                parse_instructions(f, text)
+                    .iter()
+                    .map(|i| i.code.clone())
+                    .collect(),
+            ),
+            _ => None,
+        }
+    };
+    let Some(had) = ids(repo) else {
+        return Ok(()); // not a kind of file with ids, or the repo copy does not parse
+    };
+    match ids(rendered) {
+        Some(now) if had.is_subset(&now) => Ok(()),
+        _ => Err(CopyError::Shrink),
     }
 }
 
@@ -940,7 +1190,9 @@ fn write(
     }
     let mut prev_head: Option<String> = None;
     for _attempt in 0..cfg.push_retries {
-        let (head, tree, repo) = load_repo(cfg, o, git)?;
+        let (head, tree, mut repo) = load_repo(cfg, o, git)?;
+        // files left out because a record behind them is not live
+        repo.retain(|p, _| !chain.skipped.contains(p));
         if prev_head.as_deref() == Some(head.as_str()) {
             // the remote did not move, so the push was refused for another reason
             return Err(CopyError::PushFailed);
@@ -955,10 +1207,12 @@ fn write(
         let writes: &[(String, String)] = if stop { &[] } else { &plan.writes };
         counts.insert("written".into(), writes.len() as u64);
         counts.insert("created".into(), if stop { 0 } else { plan.created });
-        let status = if plan.hand_edits.is_empty() {
-            Status::Ok
-        } else {
+        let status = if !plan.hand_edits.is_empty() {
             Status::HandEdit
+        } else if !chain.skipped.is_empty() {
+            Status::NotLive
+        } else {
+            Status::Ok
         };
         let mut outcome = Outcome {
             status,
@@ -969,19 +1223,46 @@ fn write(
             report: report_text(o, Mode::Write, &chain.marker, &plan),
         };
         for (p, t) in writes {
-            write_owned(&cfg.repo_dir, p, t)?;
+            if let Some(old) = repo.get(p) {
+                check_no_shrink(p, t, old)?;
+            }
         }
         let mut pushed_head = head.clone();
         if !writes.is_empty() {
-            let paths: Vec<String> = writes.iter().map(|(p, _)| p.clone()).collect();
-            git.add(&paths)?;
+            // Stage the exact bytes straight into the object store and the
+            // index: no working-tree file, so no attribute filter (eol,
+            // encoding) and no symlink can change them.
+            let mut want: Vec<(String, String, String)> = Vec::new();
+            for (p, t) in writes {
+                let local = crate::util::git_blob_id(t.as_bytes());
+                let sha = git.hash_object(t.as_bytes())?;
+                if sha != local {
+                    return Err(CopyError::Git(GitError::Shape("blob id differs")));
+                }
+                let mode = match tree.get(p) {
+                    Some(e) if e.mode == "100755" => "100755",
+                    _ => "100644",
+                };
+                git.update_index(mode, &sha, p)?;
+                want.push((p.clone(), sha, mode.to_string()));
+            }
             if git.staged()? > 0 {
                 let body = vec![
                     format!("written {}, created {}", writes.len(), plan.created),
                     format!("hand edits left alone {}", plan.hand_edits.len()),
                     format!("decisions {}", chain.f.len()),
                 ];
-                git.commit(&commit_message(&chain.marker, writes.len(), &body))?;
+                let new_head = git.commit(&commit_message(&chain.marker, writes.len(), &body))?;
+                // what was committed is what we computed, before it leaves
+                let committed = git.tree(&new_head)?;
+                for (p, sha, mode) in &want {
+                    let ok = committed
+                        .get(p)
+                        .is_some_and(|e| &e.sha == sha && &e.mode == mode);
+                    if !ok {
+                        return Err(CopyError::Git(GitError::Shape("committed blob differs")));
+                    }
+                }
                 if !git.push(&cfg.branch)? {
                     prev_head = Some(head);
                     continue;
@@ -994,7 +1275,7 @@ fn write(
         let before = std::mem::take(&mut state.blobs);
         state.blobs = owned_blobs(&after);
         // a path left alone keeps its old baseline, so it stays "edited"
-        for p in &plan.hand_edits {
+        for p in plan.hand_edits.iter().chain(chain.skipped.iter()) {
             match before.get(p) {
                 Some(b) => state.blobs.insert(p.clone(), b.clone()),
                 None => state.blobs.remove(p),
@@ -1009,19 +1290,25 @@ fn write(
     Err(CopyError::PushFailed)
 }
 
+/// The idempotency key of a failure comment: it carries the time, so the
+/// same failure on two nights posts twice.
+pub fn notify_key(ticket: &str, text: &str, now: u64) -> String {
+    format!(
+        "nc-{}",
+        &sha_hex(format!("{ticket}|{text}|{now}").as_bytes())[..16]
+    )
+}
+
 /// Post a counts-only comment on the standing Sea ticket through the second
 /// door. Best effort: the caller ignores a failure.
-pub fn notify(door: &mut dyn Door, ticket: &str, text: &str) -> Result<(), CopyError> {
+pub fn notify(door: &mut dyn Door, ticket: &str, text: &str, now: u64) -> Result<(), CopyError> {
     let mut c = Client {
         door,
         session: None,
     };
     let b = c.call("brief", json!({}))?;
     c.session = b["session"].as_str().map(str::to_string);
-    let key = format!(
-        "nc-{}",
-        &sha_hex(format!("{ticket}{text}").as_bytes())[..16]
-    );
+    let key = notify_key(ticket, text, now);
     c.call(
         "comment",
         json!({"id": ticket, "body": text, "idempotency_key": key}),
@@ -1173,6 +1460,96 @@ mod tests {
             vec![log.to_string(), "docs/source/orphan.md".to_string()]
         );
         assert_eq!(p.created, 1);
+    }
+
+    #[test]
+    fn only_live_text_is_the_owners() {
+        assert!(is_live(Some("live"), None));
+        assert!(is_live(Some("confirmed"), None));
+        assert!(is_live(Some("confirmed"), Some("on_confirm")));
+        assert!(!is_live(Some("confirmed"), Some("on_switch")));
+        assert!(!is_live(Some("proposed"), None));
+        assert!(!is_live(None, None));
+        assert!(!is_live(Some("retired"), None));
+    }
+
+    #[test]
+    fn the_mask_is_found_anywhere_in_a_row() {
+        let m = "\u{2022}\u{2022}\u{2022}";
+        assert!(has_mask(&json!({"a": [1, {"b": m}]})));
+        assert!(!has_mask(&json!({"a": "x", "b": [m.to_string() + "x"]})));
+    }
+
+    #[test]
+    fn the_only_remote_write_mode_pushes_to() {
+        assert!(remote_ok(
+            "git@github.com:PlotNode-Field-Robotics/everything-app.git"
+        ));
+        for bad in [
+            "github-everything-app:PlotNode-Field-Robotics/everything-app.git",
+            "git@github.com:o/other.git",
+            "git@evil.example:o/everything-app.git",
+            "git@github.com:-o/everything-app.git",
+            "git@github.com:a/b/everything-app.git",
+            "/tmp/x/everything-app.git",
+            "ext::sh/everything-app.git",
+        ] {
+            assert!(!remote_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_write_may_not_drop_a_decision_the_repo_has() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../flynnos-mirror/tests/fixtures/repo/docs/decisions.md");
+        let full = std::fs::read_to_string(p).unwrap();
+        assert!(check_no_shrink("docs/decisions.md", &full, &full).is_ok());
+        let cut = full.rfind("\n## D-").unwrap() + 1;
+        let short = &full[..cut];
+        assert!(matches!(
+            check_no_shrink("docs/decisions.md", short, &full),
+            Err(CopyError::Shrink)
+        ));
+        // adding is fine; a file with no ids is not checked
+        assert!(check_no_shrink("docs/decisions.md", &full, short).is_ok());
+        assert!(check_no_shrink("docs/log/2026-01-01.md", "", "x").is_ok());
+        // an instruction section may not go either
+        let rules = "# Rules\n\n## R1. a\n\nx\n\n## R2. b\n\ny\n";
+        assert!(check_no_shrink("RULES.md", "# Rules\n\n## R1. a\n\nx\n", rules).is_err());
+        assert!(check_no_shrink("RULES.md", rules, rules).is_ok());
+    }
+
+    #[test]
+    fn failure_comments_repeat_on_a_new_night() {
+        let a = notify_key("FT-9", "nightly copy: failed", 1000);
+        assert_eq!(a, notify_key("FT-9", "nightly copy: failed", 1000));
+        assert_ne!(a, notify_key("FT-9", "nightly copy: failed", 1000 + 86_400));
+    }
+
+    #[test]
+    fn the_report_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fcopy-priv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("r.md");
+        write_private(&f, "x").unwrap();
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // the filesystem probe runs
+        assert!(case_insensitive(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_failures_name_the_record_class_not_its_text() {
+        let e = CopyError::Read {
+            kind: "decision",
+            why: "short",
+        };
+        assert_eq!(e.label(), "read:decision:short");
+        assert_eq!(e.exit_code(), exit::READ_FAILED);
+        assert_eq!(CopyError::Snapshot.exit_code(), exit::READ_FAILED);
+        assert_eq!(Status::NotLive.exit_code(), exit::NOT_LIVE);
     }
 
     #[test]
