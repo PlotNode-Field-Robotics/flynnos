@@ -8,9 +8,13 @@
 //! text: the dry-run report goes to a file in the private clone.
 #![forbid(unsafe_code)]
 
+pub mod config;
 pub mod convert;
+pub mod copy;
 pub mod door;
+pub mod git;
 pub mod import;
+pub mod lock;
 pub mod report;
 pub mod source;
 pub mod state;

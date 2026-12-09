@@ -21,6 +21,9 @@
 //! [portal.terminal]
 //! host = "arcade"
 //!
+//! [copy]                    # read by flynnos-copy, not generated into a file
+//! mode = "verify"
+//!
 //! [machine.arcade]          # overrides for one machine
 //! runs = ["flynnosd"]
 //! [machine.arcade.service.log]
@@ -50,9 +53,18 @@ const TOP_KEYS: &[&str] = &[
     "device",
     "connectors",
     "portal",
+    "copy",
     "machine",
 ];
-const OVERLAY_KEYS: &[&str] = &["runs", "home", "service", "device", "connectors", "portal"];
+const OVERLAY_KEYS: &[&str] = &[
+    "runs",
+    "home",
+    "service",
+    "device",
+    "connectors",
+    "portal",
+    "copy",
+];
 const SERVICE_KEYS: &[&str] = &[
     "data_dir",
     "log",
@@ -308,6 +320,11 @@ fn check_section_shapes(t: &Table, at: &str) -> Result<(), Problem> {
         if let Some(v) = t.get(k) {
             table_of(v, &p(k))?;
         }
+    }
+    // [copy] is read by flynnos-copy, which has the last word on its keys
+    if let Some(c) = t.get("copy") {
+        flynnos_copy::config::parse(table_of(c, &p("copy"))?)
+            .map_err(|e| problem(p(&format!("copy.{}", e.key())), e.to_string()))?;
     }
     Ok(())
 }

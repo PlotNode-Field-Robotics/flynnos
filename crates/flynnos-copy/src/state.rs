@@ -69,3 +69,91 @@ impl State {
         std::fs::rename(&tmp, path)
     }
 }
+
+// ------------------------------------------------------------ the copy
+
+/// Format of the copy's state file.
+pub const COPY_FORMAT: &str = "copy-state/1";
+/// Format of `last.json`.
+pub const LAST_FORMAT: &str = "copy-last/1";
+
+/// What the nightly copy last pushed: the git blob id of every owned path
+/// as it stood in the commit the copy last saw on the remote. A different
+/// blob on the remote later means someone edited that path by hand.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopyState {
+    pub blobs: BTreeMap<String, String>,
+    /// The marker of the last run that finished.
+    pub marker: String,
+}
+
+fn is_hex_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl CopyState {
+    pub fn load(path: &Path) -> io::Result<CopyState> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(CopyState::default()),
+            Err(e) => return Err(e),
+        };
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "state file is not valid");
+        let v: Value = serde_json::from_str(&text).map_err(|_| bad())?;
+        if v["format"] != COPY_FORMAT {
+            return Err(bad());
+        }
+        let mut s = CopyState {
+            marker: v["marker"].as_str().unwrap_or("").to_string(),
+            ..CopyState::default()
+        };
+        for (k, b) in v["blobs"].as_object().ok_or_else(bad)? {
+            let b = b.as_str().filter(|b| is_hex_id(b)).ok_or_else(bad)?;
+            s.blobs.insert(k.clone(), b.to_string());
+        }
+        Ok(s)
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({"format": COPY_FORMAT, "marker": self.marker, "blobs": self.blobs})
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_atomic(path, &serde_json::to_string_pretty(&self.to_json())?)
+    }
+}
+
+/// Write `text` to `path` through a temp file in the same directory.
+pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// `last.json`: how the last run went. Counts and a class, never contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastRun {
+    /// `ok`, `busy`, `hand_edit`, `content_diff`, `failed`.
+    pub status: String,
+    pub mode: String,
+    pub marker: String,
+    /// Counts by name.
+    pub counts: BTreeMap<String, u64>,
+    /// The error class (a short fixed word), when there was one.
+    pub error: Option<String>,
+    /// Seconds since the epoch.
+    pub at: u64,
+}
+
+impl LastRun {
+    pub fn to_json(&self) -> Value {
+        json!({"format": LAST_FORMAT, "status": self.status, "mode": self.mode,
+               "marker": self.marker, "counts": self.counts, "error": self.error, "at": self.at})
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_atomic(path, &serde_json::to_string_pretty(&self.to_json())?)
+    }
+}
