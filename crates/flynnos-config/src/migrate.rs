@@ -28,6 +28,7 @@ const MOVED: &[&str] = &[
     "remote",
     "ssh",
     "sextant",
+    "records",
     "ha_export",
 ];
 

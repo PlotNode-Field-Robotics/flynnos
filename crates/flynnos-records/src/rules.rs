@@ -41,14 +41,29 @@ use flynnos_tron::clu::{
 use serde_json::Value;
 
 /// The agents (the door's `--agent`) that may bring in a newer import of a
-/// record. TODO(FT-164): read `[records] import_agents` from config when the
-/// `[records]` section lands; until then this is the default.
+/// record. This is the default; the service replaces it with
+/// `[records] import_agents` at start ([`set_import_agents`], FT-164).
 pub const IMPORT_AGENTS: &[&str] = &["copy", "importer"];
+
+static CONFIGURED_IMPORT_AGENTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Set the import agents from config. Once per process (the first call wins);
+/// a process that never calls it uses [`IMPORT_AGENTS`].
+pub fn set_import_agents(agents: Vec<String>) {
+    let _ = CONFIGURED_IMPORT_AGENTS.set(agents);
+}
+
+fn is_import_agent(agent: &str) -> bool {
+    match CONFIGURED_IMPORT_AGENTS.get() {
+        Some(list) => list.iter().any(|a| a == agent),
+        None => IMPORT_AGENTS.contains(&agent),
+    }
+}
 
 /// Whether the batch's writer is an importer. The agent is the one TRON
 /// names for the door (`--agent`), never a request field.
 fn by_importer(l: &Look<'_>) -> bool {
-    IMPORT_AGENTS.contains(&l.agent())
+    is_import_agent(l.agent())
 }
 
 /// The Class 2 kinds the confirm path protects.

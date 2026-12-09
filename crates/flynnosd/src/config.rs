@@ -44,6 +44,14 @@
 //! principals = ["desk-a", "desk-b", "code", "hook", "phone", "runner"]
 //! exempt_agents = []
 //! card_key = "sextant-card-key"     # the secret's NAME; the value is never in this file
+//!
+//! [records]                         # the record types (checkpoints, rules, imports)
+//! quiet_min = 30                    # a session that wrote and went quiet this long gets a checkpoint
+//! handoff_expire_h = 72             # an open handoff older than this shows as expired
+//! import_agents = ["copy", "importer"]  # agents that may update imported legacy decisions
+//! [records.rule_scopes]             # principal -> rule scopes (others get ["all"])
+//! desk-a = ["all", "pm"]
+//! code = ["all", "code"]
 //! ```
 
 use crate::logging::{Format, Level};
@@ -116,6 +124,50 @@ impl Sextant {
         flynnos_sextant::SextantConfig {
             retention_days: self.retention_days,
         }
+    }
+}
+
+/// The most scopes one principal may list in `[records.rule_scopes]`.
+pub const MAX_SCOPES: usize = 8;
+
+/// `[records]`: the record types of Stage 3. Every field has a default, so an
+/// absent section behaves exactly like the defaults.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Records {
+    /// A session that wrote and has made no call for this long (minutes) gets
+    /// one mechanical checkpoint.
+    pub quiet_min: u32,
+    /// An open handoff older than this (hours) is shown as expired.
+    pub handoff_expire_h: u32,
+    /// Principal -> the rule scopes it is served, in file order of the names.
+    pub rule_scopes: Vec<(String, Vec<String>)>,
+    /// Agents that may update imported legacy decisions (the importer's name).
+    pub import_agents: Vec<String>,
+}
+
+impl Default for Records {
+    fn default() -> Records {
+        let scopes = |l: &[&str]| l.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        Records {
+            quiet_min: 30,
+            handoff_expire_h: 72,
+            rule_scopes: vec![
+                ("desk-a".into(), scopes(&["all", "pm"])),
+                ("desk-b".into(), scopes(&["all", "pm"])),
+                ("phone".into(), scopes(&["all", "pm"])),
+                ("code".into(), scopes(&["all", "code"])),
+                ("hook".into(), scopes(&["all", "code"])),
+                ("runner".into(), scopes(&["all", "code"])),
+            ],
+            import_agents: vec!["copy".into(), "importer".into()],
+        }
+    }
+}
+
+impl Records {
+    /// The quiet time as milliseconds.
+    pub fn quiet_ms(&self) -> i64 {
+        i64::from(self.quiet_min) * 60_000
     }
 }
 
@@ -195,6 +247,15 @@ verify_on_start = true     # replay the whole hash chain at start
 # exempt_agents = []
 # card_key = \"sextant-card-key\"     # the secret's NAME, never the key
 #
+# Records: the mechanical checkpoint and who may update imported decisions
+# (defaults shown). A session that wrote and was quiet this long gets one.
+# [records]
+# quiet_min = 30
+# handoff_expire_h = 72
+# import_agents = [\"copy\", \"importer\"]
+# [records.rule_scopes]               # principal -> scopes; others get [\"all\"]
+# desk-a = [\"all\", \"pm\"]
+#
 # [[remote.client]]
 # client_id = \"https://...\"          # the app's exact client id URL
 # name = \"Claude\"
@@ -241,6 +302,8 @@ pub struct Config {
     pub ha_export: flynnos_ha_export::HaExport,
     /// `[sextant]`: orientation (docs/design: sessions, gate, signed card).
     pub sextant: Sextant,
+    /// `[records]`: checkpoints, rule scopes, who may update imports.
+    pub records: Records,
 }
 
 /// `[ssh]`. Paths default under `<data dir>/secrets/`.
@@ -280,6 +343,7 @@ impl Default for Config {
             ssh: SshSettings::default(),
             ha_export: flynnos_ha_export::HaExport::default(),
             sextant: Sextant::default(),
+            records: Records::default(),
         }
     }
 }
@@ -548,6 +612,69 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
     Ok(c)
 }
 
+/// A rule scope: `all`, `code`, `pm`, or a project id (`PJ-12`).
+fn ok_scope(s: &str) -> bool {
+    matches!(s, "all" | "code" | "pm")
+        || s.strip_prefix("PJ-")
+            .is_some_and(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn records(mut t: toml::Table) -> Result<Records, ConfigError> {
+    let mut c = Records::default();
+    c.quiet_min = ranged(
+        &mut t,
+        "quiet_min",
+        "records.quiet_min",
+        1,
+        10_080,
+        c.quiet_min,
+    )?;
+    c.handoff_expire_h = ranged(
+        &mut t,
+        "handoff_expire_h",
+        "records.handoff_expire_h",
+        1,
+        8760,
+        c.handoff_expire_h,
+    )?;
+    if let Some(a) = name_list(&mut t, "import_agents", "records.import_agents")? {
+        c.import_agents = a;
+    }
+    if t.contains_key("rule_scopes") {
+        let rs = section(&mut t, "rule_scopes")?;
+        if rs.len() > MAX_PRINCIPALS {
+            return Err(invalid("records.rule_scopes", "a table of few principals"));
+        }
+        let mut out = Vec::new();
+        for (who, v) in rs {
+            let full = format!("records.rule_scopes.{who}");
+            if !flynnos_mcp::cli::ok_local_agent(&who) {
+                return Err(invalid(
+                    "records.rule_scopes",
+                    "a table keyed by local agent names",
+                ));
+            }
+            let mut one = toml::Table::new();
+            one.insert("v".into(), v);
+            let list = strings(&mut one, "v", &full)?.unwrap_or_default();
+            if list.is_empty()
+                || list.len() > MAX_SCOPES
+                || !list.iter().all(|s| ok_scope(s))
+                || list.iter().enumerate().any(|(i, n)| list[..i].contains(n))
+            {
+                return Err(invalid(
+                    &full,
+                    "a list of scopes (all, code, pm or a project id like PJ-12; no repeats)",
+                ));
+            }
+            out.push((who, list));
+        }
+        c.rule_scopes = out;
+    }
+    no_leftovers(&t, "records.")?;
+    Ok(c)
+}
+
 fn boolean(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<bool>, ConfigError> {
     match t.remove(key) {
         None => Ok(None),
@@ -669,6 +796,7 @@ impl Config {
                 })?;
         }
         c.sextant = sextant(section(&mut root, "sextant")?)?;
+        c.records = records(section(&mut root, "records")?)?;
 
         // [[device]] is the device hub's own section; it checks its own keys
         if root.remove("device").is_some() {

@@ -186,6 +186,18 @@ fn ha_export_lives_under_service_and_names_its_password_file() {
 }
 
 #[test]
+fn the_records_section_is_checked_by_the_real_type() {
+    let ok = "schema = 1\n[service.records]\nquiet_min = 45\nhandoff_expire_h = 48\nimport_agents = [\"copy\"]\n[service.records.rule_scopes]\ndesk-a = [\"all\", \"pm\", \"PJ-3\"]";
+    Config::parse(ok).unwrap().check().unwrap();
+    let e = err("schema = 1\n[service.records]\nquiet_min = 0");
+    assert!(e.contains("records.quiet_min"), "{e}");
+    let e = err("schema = 1\n[service.records]\nwat = 1");
+    assert!(e.contains("records.wat"), "{e}");
+    let e = err("schema = 1\n[service.records.rule_scopes]\ndesk-a = [\"everyone\"]");
+    assert!(e.contains("records.rule_scopes.desk-a"), "{e}");
+}
+
+#[test]
 fn the_sextant_section_is_checked_by_the_real_type() {
     let ok = "schema = 1\n[service.sextant]\ngate = \"warn\"\nstale_after_min = 120\ncard_key = \"sextant-card-key\"";
     Config::parse(ok).unwrap().check().unwrap();

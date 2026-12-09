@@ -73,6 +73,7 @@ const SERVICE_KEYS: &[&str] = &[
     "remote",
     "ssh",
     "sextant",
+    "records",
     "ha_export",
 ];
 
