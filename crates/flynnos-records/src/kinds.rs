@@ -129,6 +129,8 @@ fn addenda() -> FieldSpec {
                     f("at", FieldType::When, false, "when it was added"),
                     f("title", text(200), true, "what it is"),
                     f("body", md(16 * 1024), true, "the note"),
+                    f("pos", int(0, 100_000), false, "position in the source file"),
+                    f("heading", text(300), false, "the heading line, verbatim"),
                 ],
             }),
             max_items: 10,
