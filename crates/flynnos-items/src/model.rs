@@ -526,6 +526,9 @@ pub struct View {
     pub next_comment: u64,
     pub next_jn: u64,
     pub last_seq: u64,
+    /// True once any ledger entry has been applied. `last_seq` is 0 both for
+    /// an empty ledger and for one holding only seq 0.
+    pub any_entry: bool,
     /// ledger seqs whose payload could not be read
     pub bad: Vec<u64>,
 }
@@ -766,6 +769,7 @@ impl Projection for ItemsProjection {
     }
     fn apply(v: &mut View, e: &Entry) {
         v.last_seq = e.seq;
+        v.any_entry = true;
         let Ok(p) = serde_json::from_slice::<Payload>(&e.payload) else {
             v.bad.push(e.seq);
             return;

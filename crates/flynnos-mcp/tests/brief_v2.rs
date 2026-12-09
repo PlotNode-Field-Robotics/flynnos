@@ -359,3 +359,37 @@ fn briefing_mints_and_delivers() {
     let (v2, _) = t.core.briefing(&a, Some(&s), 3000);
     assert_eq!(v2["session"], json!(s));
 }
+
+// FT-387: an empty ledger has its own marker, so the first record (seq 0) is
+// still in the delta that starts from that marker.
+#[test]
+fn empty_ledger_marker_is_none_and_since_it_includes_seq_zero() {
+    let t = t(true, false);
+    let a = who("desk-a");
+    let b = who("desk-b");
+    let empty = t.ok("brief", json!({}), &a);
+    assert_eq!(empty["marker"], "m:none");
+    assert_eq!(empty["card"]["marker"], "m:none");
+    let h = t.ok("history", json!({}), &a);
+    assert_eq!(h["marker"], "m:none");
+
+    t.create("first ever", "key-ft387-0001", &b);
+
+    let delta = t.ok("brief", json!({"since": empty["marker"]}), &a);
+    assert_eq!(delta["marker"], "m:0");
+    assert_eq!(delta["changes"]["since"], "m:none");
+    assert_eq!(delta["changes"]["total"], 1);
+    assert_eq!(delta["changes"]["recent"][0]["seq"], 0);
+
+    // a marker that has seen seq 0 does not return it again
+    let after = t.ok("brief", json!({"since": delta["marker"]}), &a);
+    assert_eq!(after["changes"]["total"], 0);
+
+    // history takes the same marker
+    let feed = t.ok("history", json!({"since": "m:none"}), &a);
+    assert_eq!(feed["total"], 1);
+    assert_eq!(feed["entries"][0]["seq"], 0);
+    assert_eq!(feed["marker"], "m:0");
+    let none_left = t.ok("history", json!({"since": feed["marker"]}), &a);
+    assert_eq!(none_left["total"], 0);
+}

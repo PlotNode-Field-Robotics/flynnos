@@ -42,6 +42,19 @@
 //! On a mismatch the test prints the full actual file and a line diff to the
 //! log (copy it from `gh run view --log-failed`). `SEXTANT_GOLDEN_BLESS=1`
 //! writes the actual files instead (for the author, never needed in CI).
+//! With `GOLDEN_ACTUAL_DIR` set, every mismatching actual is also written to
+//! `$GOLDEN_ACTUAL_DIR/<name>.expected.txt` (CI sets it to
+//! `$RUNNER_TEMP/golden-actual` and uploads it as the artifact
+//! `golden-actual-<os>` when the test job fails). To re-bless from CI without
+//! stripping log timestamps:
+//!
+//! ```text
+//! gh api repos/OWNER/REPO/actions/runs/RUN_ID/artifacts \
+//!   --jq '.artifacts[] | select(.name|startswith("golden-actual")) | "\(.id) \(.name)"'
+//! gh api repos/OWNER/REPO/actions/artifacts/ARTIFACT_ID/zip > golden.zip
+//! unzip golden.zip -d tests/fixtures/sextant   # in a fresh dir first, then diff
+//! ```
+//!
 //! Synthetic data only; the card key is the fixed test seed of 32 bytes of
 //! `0x07`, which signs nothing real.
 
@@ -847,6 +860,15 @@ fn golden(name: &str) {
             let want = std::fs::read_to_string(&expected_path).unwrap_or_default();
             let want = want.strip_suffix('\n').unwrap_or(&want);
             if want != actual {
+                if let Some(d) = std::env::var_os("GOLDEN_ACTUAL_DIR") {
+                    let d = std::path::PathBuf::from(d);
+                    std::fs::create_dir_all(&d).unwrap();
+                    std::fs::write(
+                        d.join(format!("{name}.expected.txt")),
+                        format!("{actual}\n"),
+                    )
+                    .unwrap();
+                }
                 eprintln!(
                     "=== ACTUAL {name}.expected.txt (copy everything between the markers) ===\n{actual}\n=== END {name}.expected.txt ==="
                 );

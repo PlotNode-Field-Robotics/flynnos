@@ -195,7 +195,38 @@ pub(crate) fn title_of(it: &ItemState) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The marker of a ledger that holds nothing yet: text `m:none`. Seq 0 is a
+/// real record, so `m:0` cannot also mean "empty" (FT-387). As a number it is
+/// "before seq 0": `first_unseen(BEFORE_FIRST)` is 0.
+pub(crate) const BEFORE_FIRST: u64 = u64::MAX;
+
+/// A marker's text, `m:<seq>` or `m:none`.
+pub(crate) fn marker_text(m: u64) -> String {
+    if m == BEFORE_FIRST {
+        "m:none".to_owned()
+    } else {
+        format!("m:{m}")
+    }
+}
+
+/// The marker a read at the current head returns.
+pub(crate) fn head_marker(v: &flynnos_items::model::View) -> u64 {
+    if v.any_entry {
+        v.last_seq
+    } else {
+        BEFORE_FIRST
+    }
+}
+
+/// The first seq a reader holding marker `m` has not seen.
+pub(crate) fn first_unseen(m: u64) -> u64 {
+    m.wrapping_add(1)
+}
+
 pub(crate) fn parse_marker(s: &str) -> Option<u64> {
+    if s == "m:none" {
+        return Some(BEFORE_FIRST);
+    }
     s.strip_prefix("m:")?.parse().ok()
 }
 

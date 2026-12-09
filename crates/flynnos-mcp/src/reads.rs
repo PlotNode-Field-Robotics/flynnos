@@ -1,6 +1,9 @@
 //! find, get, history.
 
-use crate::core::{Core, DEFAULT_MAX_BYTES, Ident, id_str, parse_marker, qhash, size_of, vtok};
+use crate::core::{
+    Core, DEFAULT_MAX_BYTES, Ident, first_unseen, head_marker, id_str, marker_text, parse_marker,
+    qhash, size_of, vtok,
+};
 use crate::result::{error, read_ok};
 use crate::validate::ArgError;
 use flynnos_items::model::{ItemState, View};
@@ -854,7 +857,7 @@ where
             let labels: Vec<String> = known.iter().map(|i| id_str(self, v, *i)).collect();
             // everything the wrapper can hold, at its largest: what is left is
             // the budget for the items themselves
-            let skeleton = size_of(&json!({"items": [], "marker": format!("m:{}", v.last_seq),
+            let skeleton = size_of(&json!({"items": [], "marker": marker_text(head_marker(v)),
                 "not_found": missing, "omitted_ids": labels, "truncated": true,
                 "narrow": {"argument": "ids", "hint": HISTORY_HINT}}));
             if skeleton > max_bytes {
@@ -903,7 +906,7 @@ where
                 remaining = remaining.saturating_sub(size_of(&o) + 1);
                 items.push(o);
             }
-            let mut o = json!({"items": items, "marker": format!("m:{}", v.last_seq)});
+            let mut o = json!({"items": items, "marker": marker_text(head_marker(v))});
             if !missing.is_empty() {
                 o["not_found"] = json!(missing);
             }
@@ -979,7 +982,7 @@ where
             let mut all: Vec<(u64, Value)> = Vec::new();
             let mut consider = |it: &ItemState| {
                 for h in &it.history {
-                    if since.is_none_or(|s| h.seq > s) {
+                    if since.is_none_or(|s| h.seq >= first_unseen(s)) {
                         all.push((h.seq, self.hist_json_pub(v, it.id, h)));
                     }
                 }
@@ -1012,7 +1015,7 @@ where
             }
             cut |= used > max_bytes;
             let last = rows.iter().filter_map(|r| r["seq"].as_u64()).max();
-            let mut o = json!({"total": total, "shown": rows.len(), "entries": rows, "marker": format!("m:{}", v.last_seq)});
+            let mut o = json!({"total": total, "shown": rows.len(), "entries": rows, "marker": marker_text(head_marker(v))});
             if id.is_none()
                 && let Some(l) = last {
                     o["next_since"] = json!(format!("m:{l}"));
