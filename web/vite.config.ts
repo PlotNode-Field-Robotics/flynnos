@@ -61,12 +61,13 @@ function shell(): Plugin {
         JSON.stringify({ build_id: buildId, files }, null, 1) + '\n',
       );
       const template = readFileSync(join(config.root, 'sw/sw.template.js'), 'utf8');
-      writeFileSync(
-        join(dist, 'sw.js'),
-        template
-          .replace('__BUILD_ID__', buildId)
-          .replace('__PRECACHE__', JSON.stringify(files.map((f) => f.url))),
-      );
+      // fill the two constants by their whole line (the file also names
+      // __PRECACHE__ in a comment, which a plain replace would hit first)
+      const sw = template
+        .replace("const BUILD = '__BUILD_ID__';", () => `const BUILD = ${JSON.stringify(buildId)};`)
+        .replace('const FILES = __PRECACHE__;', () => `const FILES = ${JSON.stringify(files.map((f) => f.url))};`);
+      if (/__BUILD_ID__';|= __PRECACHE__/.test(sw)) throw new Error('sw.js placeholders not filled');
+      writeFileSync(join(dist, 'sw.js'), sw);
     },
   };
 }

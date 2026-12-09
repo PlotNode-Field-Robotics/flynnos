@@ -7,16 +7,30 @@ export const test = base.extend<{ csp: string[] }>({
   csp: [
     async ({ page }, use) => {
       const seen: string[] = [];
+      let axeRunning = false;
+      await page.exposeFunction('__setAxe', (on: boolean) => (axeRunning = on));
       await page.exposeFunction('__reportCsp', (what: string) => seen.push(what));
       await page.addInitScript(() => {
         document.addEventListener('securitypolicyviolation', (e) => {
-          const w = window as unknown as { __reportCsp: (s: string) => void };
+          const w = window as unknown as {
+            __reportCsp: (s: string) => void;
+            __axeRunning?: boolean;
+          };
+          // The one exception: axe-core adds an inline <style> element while
+          // it runs (WebKit refuses it). report.spec.ts sets __axeRunning
+          // around analyze() only; a blocked inline style at any other time,
+          // or any other kind of violation, still counts.
+          const inline = !e.blockedURI || e.blockedURI === 'inline';
+          if (w.__axeRunning && e.violatedDirective === 'style-src-elem' && inline) return;
           w.__reportCsp(`${e.violatedDirective} blocked ${e.blockedURI || 'inline'}`);
         });
       });
       // the browser also logs a refusal to the console
       page.on('console', (m) => {
-        if (/Content Security Policy|Refused to/i.test(m.text())) seen.push(`console: ${m.text()}`);
+        if (!/Content Security Policy|Refused to/i.test(m.text())) return;
+        // the console twin of the axe exception above (same moment, same kind)
+        if (axeRunning && /apply a stylesheet/.test(m.text())) return;
+        seen.push(`console: ${m.text()}`);
       });
       await use(seen);
       expect(seen, 'securitypolicyviolation events').toEqual([]);
