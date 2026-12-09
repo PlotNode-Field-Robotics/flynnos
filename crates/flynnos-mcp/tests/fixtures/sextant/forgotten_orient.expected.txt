@@ -3,6 +3,5 @@ Call brief first (session missing or stale); the briefing is embedded below.
 DISC:0 · session:0 · retractions:0 · safe:yes · gate:refused(no_session) · call brief
 ---
 Applied: 1 operation(s), 1 item(s) written, created FT-1.
-Send the call again only with the same idempotency_key "k-gold-001".
-{"data":{"created":{},"created_ids":["FT-1"],"ledger":{"first_seq":0,"head":"ea91d4167ef1b07fb89dcff3007023ba03f5c03b5dd0130a2d79cf41bfc8d605","receipt":"rc-1","records":3},"replanned":[],"touched":[{"id":"FT-1","outcome":"applied","version":"v:1"}],"warnings":[]},"mws":{"applied_count":1,"changed":["/fields/category","/fields/status","/fields/subject"],"items":[{"id":"FT-1","outcome":"applied","version":"v:1"}],"object":{"id":"FT-1","type":"item","version":"v:1"},"operation":"apply","outcome":"applied","read_with":{"arguments":{"ids":["FT-1"],"view":"work"},"tool":"get"},"repeat":"same_key","shape":"write-result/0.1","version_argument":"expected_version"}}
+{"data":{"created":{},"created_ids":["FT-1"],"ledger":{"first_seq":0,"head":"ea91d4167ef1","receipt":"rc-1","records":3}},"mws":{"applied_count":1,"changed":["/fields/category","/fields/status","/fields/subject"],"items":[{"id":"FT-1","outcome":"applied","version":"v:1"}],"object":{"id":"FT-1","type":"item","version":"v:1"},"operation":"apply","outcome":"applied","read_with":{"arguments":{"ids":["FT-1"],"view":"work"},"tool":"get"},"repeat":"same_key","shape":"write-result/0.2","version_argument":"expected_version"}}
 DISC:1 · session:0 · retractions:0 · safe:yes

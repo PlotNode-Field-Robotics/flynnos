@@ -121,7 +121,7 @@ fn main() {
                 }
                 if unknown && is_write {
                     let body = json!({"error": {"code": "unavailable", "message": "the store did not answer"},
-                        "mws": {"shape": "write-result/0.1", "outcome": "unknown", "repeat": "same_key", "message": "the store did not answer"}});
+                        "mws": {"shape": "write-result/0.2", "outcome": "unknown", "repeat": "same_key", "message": "the store did not answer"}});
                     let r = wrap((true, body));
                     let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": r}));
                     let _ = out.flush();

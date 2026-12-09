@@ -1008,6 +1008,43 @@ where
         ops: &Value,
         key: &str,
     ) -> Result<Done<ApplyOk>, ApplyErr> {
+        self.apply_inline_claimed(who, ops, key, None)
+    }
+
+    /// Is `ops` one `update` of one item that apply may plan and commit in
+    /// one call (FT-343): `id`, `expected_version` and `set`, and at most a
+    /// `reason`. No `unset`, `where`, `targets` or template.
+    pub fn is_inline_update(ops: &Value) -> bool {
+        let Some([o]) = ops.as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        o.get("op").and_then(Value::as_str) == Some("update")
+            && o.get("id").is_some_and(Value::is_string)
+            && o.get("expected_version").is_some()
+            && o.get("set").is_some_and(Value::is_object)
+            && o.as_object().is_some_and(|m| {
+                m.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "op" | "id" | "expected_version" | "set" | "reason"
+                    )
+                })
+            })
+    }
+
+    /// [`Tron::apply_inline`], with the claim the caller holds on the item
+    /// when the batch is one inline update of a claimed item. Every guard of
+    /// plan then apply still runs: the version and per-field conflict check,
+    /// the claim gate, the rules and the sensitive-field checks, once at
+    /// planning and again under the writer lock.
+    pub fn apply_inline_claimed(
+        &self,
+        who: &Principal,
+        ops: &Value,
+        key: &str,
+        presented: Option<Presented>,
+    ) -> Result<Done<ApplyOk>, ApplyErr> {
+        let presented = presented.filter(|_| Self::is_inline_update(ops));
         let refuse = |path: String, code: &'static str, msg: String, fix: &str| {
             ApplyErr::Refused(Refused::one(Problem::new(path, code, msg).fix(fix)))
         };
@@ -1057,6 +1094,8 @@ where
             let ok = match name {
                 "capture" | "create" => true,
                 "tag" | "untag" => !has("expected_version") && !has("targets") && !has("where"),
+                // one guarded field update (FT-343)
+                "update" => Self::is_inline_update(ops),
                 // a plugin op on append-only kinds only (record_meter):
                 // what it stands for is checked again once parsed below
                 n => self.append_only_op(n),
@@ -1080,7 +1119,7 @@ where
                         format!("/ops/{i}/op"),
                         "not_supported",
                         format!(
-                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, tag and untag by id with no version, comment); {name:?} needs plan, then apply"
+                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, tag and untag by id with no version, comment) or one update of one item (id, expected_version, set, optional reason); {name:?} needs plan, then apply"
                         ),
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
@@ -1126,6 +1165,10 @@ where
                         || (is_capture_op && flynnos_items::plan::is_capture_shape(schema, &so.op))
                 }
                 flynnos_items::plan::Op::Tag { expected, .. } => expected.is_none(),
+                // the one guarded update the request check let through: the
+                // planner below still refuses a stale version, a held item,
+                // a rule break or a sensitive field exactly as plan does
+                flynnos_items::plan::Op::Update { expected, .. } => *expected != 0,
                 _ => false,
             };
             if !safe {
@@ -1152,7 +1195,12 @@ where
         // never the owner, so for them this is the agent path.
         let mut planned = self
             .reader
-            .plan_as(&actor, who.role() == Role::Owner, None, &expanded)
+            .plan_as(
+                &actor,
+                who.role() == Role::Owner,
+                presented.as_ref(),
+                &expanded,
+            )
             .map_err(ApplyErr::Refused)?;
         self.judge_plan(who, &mut planned, &reasons)
             .map_err(ApplyErr::Refused)?;
@@ -1178,7 +1226,7 @@ where
         match self.writer.commit_with(
             &actor,
             &self.stamp(who),
-            None,
+            presented.as_ref(),
             &planned,
             blob,
             |view, live, recs| {
@@ -1188,7 +1236,7 @@ where
             Err(failure) => Err(ApplyErr::Failed {
                 failure,
                 ops: ops.clone(),
-                presented: None,
+                presented,
             }),
             Ok(c) => {
                 im.bind(&actor.agent, key, &hash, c.no);

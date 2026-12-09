@@ -611,6 +611,8 @@ struct Parser<'a> {
     /// existing items an earlier op of this plan already wrote: a later op
     /// on one may omit `expected_version` (the first op's version guards it)
     touched: BTreeSet<u64>,
+    /// source paths of the ops sent as `capture` (not a plain `create`)
+    captures: BTreeSet<String>,
 }
 
 pub use crate::gem::OPS;
@@ -1114,6 +1116,7 @@ impl<'a> Parser<'a> {
         let n0 = self.problems.len();
         let op = match name {
             "capture" => {
+                self.captures.insert(path.to_owned());
                 // `{"op":"capture","subject":"..."}`: a create of the schema's
                 // capture kind with only its required text field set.
                 let Some(default_kind) = self.schema.capture_kind().map(str::to_owned) else {
@@ -2036,6 +2039,7 @@ pub fn parse_ops_partial(
         scope,
         problems: Vec::new(),
         touched: BTreeSet::new(),
+        captures: BTreeSet::new(),
     };
     let Some(arr) = ops.as_array() else {
         return (
@@ -2176,14 +2180,15 @@ pub fn parse_ops_partial(
             break;
         }
     }
-    // quick captures and readings (merge-safe creates: no parent, no links)
-    // are cheap and cannot conflict: they count only against the op limit
+    // `capture` ops and readings (merge-safe creates) are cheap and cannot
+    // conflict: they count only against the op limit. A plain `create` always
+    // counts (FT-404), even one shaped like a capture.
     let creates = out
         .iter()
         .filter(|o| {
             matches!(o.op, Op::Create { .. } | Op::Ask { .. })
                 && !is_merge_safe_create(schema, &o.op)
-                && !is_capture_shape(schema, &o.op)
+                && !(p.captures.contains(&o.src) && is_capture_shape(schema, &o.op))
         })
         .count();
     let links: usize = out
@@ -2708,12 +2713,64 @@ impl<'a> Sim<'a> {
             );
             return false;
         }
+        // an earlier op of this plan writes the item: one that guarded it
+        // (its version is known) or one that took no version, like a tag
+        // (read before the entry below makes this op the first guarded one)
+        let earlier = self.inplan.get(&id).copied();
+        let earlier_write = earlier.is_some()
+            || self.effects.iter().any(|e| match e {
+                Effect::Patch { id: x, .. }
+                | Effect::Move { id: x, .. }
+                | Effect::Close { id: x, .. }
+                | Effect::Reopen { id: x }
+                | Effect::KindChange { id: x, .. }
+                | Effect::Tag { id: x, .. }
+                | Effect::Void { id: x } => *x == id,
+                _ => false,
+            });
         if let std::collections::btree_map::Entry::Vacant(e) = self.inplan.entry(id) {
             e.insert(it.version);
             self.inplan_read.insert(id, expected);
         }
         if it.version == expected {
             return true;
+        }
+        // A version the item has not reached, sent after an earlier op of
+        // this same plan wrote it: nobody else wrote it, so the message must
+        // not blame another writer, and there is no range of changes since
+        // (FT-405).
+        if earlier_write && expected > it.version {
+            let (what, fix) = match earlier {
+                Some(pv) => (
+                    format!("omit expected_version (or send v:{pv})"),
+                    format!(
+                        "omit expected_version on this op or send v:{pv} (the version after the earlier ops)"
+                    ),
+                ),
+                None => (
+                    format!(
+                        "send the version you read, v:{} (not the version after it)",
+                        it.version
+                    ),
+                    format!(
+                        "send expected_version v:{} on the first op that needs a version",
+                        it.version
+                    ),
+                ),
+            };
+            self.r.problems.push(
+                Problem::new(
+                    format!("{path}/expected_version"),
+                    "conflict",
+                    format!(
+                        "an earlier op in this plan writes {}; {what}",
+                        self.id_s(id)
+                    ),
+                )
+                .fix(fix),
+            );
+            self.r.lead = Some("conflict");
+            return false;
         }
         let newer: Vec<_> = it
             .history
@@ -2746,16 +2803,26 @@ impl<'a> Sim<'a> {
             return true;
         }
         let last = newer.last().map(|h| &h.meta).unwrap_or(&it.updated);
-        let changed_by = json!({
-            "agent": last.agent, "session": last.session, "t": last.t, "receipt": format!("rc-{}", last.rc),
-            "versions": format!("v:{}..v:{}", expected + 1, it.version)
+        let mut changed_by = json!({
+            "agent": last.agent, "session": last.session, "t": last.t, "receipt": format!("rc-{}", last.rc)
         });
+        // a range only when the item is ahead of the version sent; a version
+        // from the future has no changes since (never a backwards range)
+        if expected < it.version {
+            changed_by["versions"] = json!(format!("v:{}..v:{}", expected + 1, it.version));
+        }
         let overlap = self.overlap_of(it, &newer, &changed, &wanted);
         let both: Vec<String> = overlap
             .iter()
             .filter_map(|o| o["field"].as_str().map(str::to_owned))
             .collect();
-        let msg = if both.is_empty() || self.strict {
+        let msg = if expected > it.version {
+            format!(
+                "{} is at v:{} but you sent v:{expected}, a version it has not reached; nothing was written",
+                self.id_s(id),
+                it.version
+            )
+        } else if both.is_empty() || self.strict {
             format!(
                 "{} is at v:{} but you sent v:{expected}; it changed since you read it (by {}); nothing was written",
                 self.id_s(id),

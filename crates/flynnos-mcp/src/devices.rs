@@ -99,7 +99,7 @@ fn device_done(op: &str, key: &str, a: &DeviceApplyOk) -> rmcp::model::CallToolR
     } else {
         "not_applied"
     };
-    let mws = json!({"shape": "write-result/0.1", "outcome": outcome, "repeat": if ok { "same_key" } else { "read_first" },
+    let mws = json!({"shape": "write-result/0.2", "outcome": outcome, "repeat": if ok { "same_key" } else { "read_first" },
         "operation": op, "applied_count": a.results.iter().filter(|r| r.ok).count(), "total": a.total, "steps": steps});
     let sentence = if ok {
         format!(
@@ -118,7 +118,7 @@ fn device_done(op: &str, key: &str, a: &DeviceApplyOk) -> rmcp::model::CallToolR
     };
     write_done(
         mws,
-        json!({"steps": steps, "last_receipt": a.last_receipt.map(|r| format!("rc-{r}"))}),
+        json!({"last_receipt": a.last_receipt.map(|r| format!("rc-{r}"))}),
         &sentence,
         !ok,
     )

@@ -335,7 +335,11 @@ fn refusal(body: &Value) -> BackendError {
                 .flat_map(|c| {
                     let by = display_agent(c["changed_by"]["agent"].as_str().unwrap_or(""));
                     let at = hhmm(c["changed_by"]["t_local"].as_str());
+                    // the current value is in the one current_state, trimmed to
+                    // the fields the write wanted; an overlap row carries it for
+                    // a field that is not a stored field
                     let cur = c["current_state"]["fields"].clone();
+                    let ov = c["overlap"].clone();
                     c["changed"]
                         .as_array()
                         .cloned()
@@ -346,7 +350,17 @@ fn refusal(body: &Value) -> BackendError {
                             let field = p.rsplit('/').next().unwrap_or(&p).to_string();
                             Overlap {
                                 original: String::new(),
-                                current: cur[&field].as_str().unwrap_or("").to_string(),
+                                current: cur[&field]
+                                    .as_str()
+                                    .or_else(|| {
+                                        ov.as_array()?
+                                            .iter()
+                                            .find(|o| o["field"].as_str() == Some(field.as_str()))?
+                                            ["value"]
+                                            .as_str()
+                                    })
+                                    .unwrap_or("")
+                                    .to_string(),
                                 by: by.clone(),
                                 at: at.clone(),
                                 reason: None,

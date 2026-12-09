@@ -1,5 +1,5 @@
 //! Results: structuredContent plus a full text mirror, a closed error-code
-//! set with `legal_next` hints, and MWS write-result/0.1 for writes.
+//! set with `legal_next` hints, and MWS write-result/0.2 for writes.
 
 use crate::validate::ArgError;
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -289,6 +289,12 @@ fn mirror(sc: &Value) -> String {
     sc.to_string()
 }
 
+/// A ledger chain hash as a result shows it: its first 12 hex characters.
+/// The full head is in `get @system` (`ledger.head`) (FT-349).
+pub fn short_head(head: &str) -> String {
+    head.chars().take(12).collect()
+}
+
 /// A successful read.
 pub fn read_ok(data: Value) -> CallToolResult {
     let text = mirror(&data);
@@ -331,7 +337,9 @@ pub fn error(
     r
 }
 
-/// Input of a write tool refused: write-result/0.1 with `not_applied`.
+/// Input of a write tool refused: write-result/0.2 with `not_applied`. The
+/// refusal's words are in `error.message` once (the `mws` block carries the
+/// code and the outcome, not the sentence again).
 pub fn write_refused(
     operation: &str,
     code: &'static str,
@@ -339,7 +347,7 @@ pub fn write_refused(
     extra: Value,
     mws_extra: Value,
 ) -> CallToolResult {
-    let mut mws = json!({"shape": "write-result/0.1", "outcome": "not_applied", "repeat": "read_first", "operation": operation, "code": code, "message": message});
+    let mut mws = json!({"shape": "write-result/0.2", "outcome": "not_applied", "repeat": "read_first", "operation": operation, "code": code});
     if let Some(o) = mws_extra.as_object() {
         for (k, v) in o {
             mws[k] = v.clone();
@@ -353,7 +361,7 @@ pub fn write_refused(
     }
     let sc = json!({"mws": mws, "error": err});
     let text = format!(
-        "Not applied: {message}\nNothing was written.\n{}",
+        "Not applied ({code}); nothing was written.\n{}",
         mirror(&sc)
     );
     let mut r = CallToolResult::structured_error(sc);
@@ -362,7 +370,7 @@ pub fn write_refused(
 }
 
 /// A gated write refused by the freshness gate (`enforce`): the same
-/// write-result/0.1 shape as [`write_refused`], with the briefing attached.
+/// write-result/0.2 shape as [`write_refused`], with the briefing attached.
 /// The briefing already counted as the caller's orient, so a retry with
 /// `session` goes through, unless `ack_needed` lists safety retractions:
 /// those need `brief {"reconcile":{"ack":[...]}}` first.
@@ -384,8 +392,8 @@ pub fn orient_required(
         Some(s) => format!("retry the same call with \"session\":\"{s}\""),
         None => "retry the same call".to_owned(),
     };
-    let mws = json!({"shape": "write-result/0.1", "outcome": "not_applied", "repeat": "read_first",
-        "operation": operation, "code": "orient_required", "message": message});
+    let mws = json!({"shape": "write-result/0.2", "outcome": "not_applied", "repeat": "read_first",
+        "operation": operation, "code": "orient_required"});
     let err = json!({"code": "orient_required", "message": message, "reasons": reasons,
     "session": session, "ack_needed": ack_needed,
     "legal_next": [
@@ -402,6 +410,13 @@ pub fn orient_required(
 /// A write that happened (or an honest unknown).
 pub fn write_done(mws: Value, data: Value, sentence: &str, is_error: bool) -> CallToolResult {
     let sc = json!({"mws": mws, "data": data});
+    // `mws.repeat` already says to retry only under the same key: the
+    // sentence does not say it again (FT-349)
+    let sentence = sentence
+        .lines()
+        .filter(|l| !l.starts_with("Send the call again only with the same idempotency_key"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let text = format!("{sentence}\n{}", mirror(&sc));
     let mut r = if is_error {
         CallToolResult::structured_error(sc)
