@@ -18,12 +18,14 @@ pub fn list(view: &View, it: &ItemState) -> Value {
         };
         let mut j = json!({"v": h.version, "at": h.meta.t, "by": h.meta.agent,
             "what": h.ev.name(), "fields": fields});
-        if let Some(r) = view.journal.get(&h.meta.rc).and_then(|j| {
-            flynnos_items::store::reasons_of(&j.blob, it.id)
-                .into_iter()
-                .next()
-        }) {
-            j["reason"] = json!(r);
+        // one shape everywhere: `reasons`, a list, left out when empty
+        let reasons = view
+            .journal
+            .get(&h.meta.rc)
+            .map(|j| flynnos_items::store::reasons_of(&j.blob, it.id))
+            .unwrap_or_default();
+        if !reasons.is_empty() {
+            j["reasons"] = json!(reasons);
         }
         rows.push(j);
     }

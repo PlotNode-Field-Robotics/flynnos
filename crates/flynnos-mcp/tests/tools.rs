@@ -1615,7 +1615,7 @@ fn seen_markers_through_get_find_and_mark_seen() {
     let c = &it["changed_since_seen"];
     assert_eq!(c["fields"], json!(["/fields/status"]));
     assert_eq!(c["by"], json!(["claude"]));
-    assert_eq!(c["changes"][0]["reason"], json!("picked it up"));
+    assert_eq!(c["changes"][0]["reasons"], json!(["picked it up"]));
     let rows = t.ok("find", json!({"seen": true}), &f);
     assert_eq!(rows["rows"][0]["unseen"], json!(true));
     assert_eq!(

@@ -201,6 +201,17 @@ pub struct Warning {
 }
 
 impl Warning {
+    /// A warning with no rule, gem page or score.
+    pub fn new(path: impl Into<String>, code: &'static str, message: impl Into<String>) -> Self {
+        Warning {
+            path: path.into(),
+            code,
+            message: message.into(),
+            score: None,
+            rule: None,
+            gem: None,
+        }
+    }
     pub fn to_json(&self) -> Value {
         let mut v = json!({"path": self.path, "code": self.code, "message": self.message});
         if let Some(r) = &self.rule {

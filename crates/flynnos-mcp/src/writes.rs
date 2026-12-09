@@ -125,6 +125,10 @@ where
         }
         let mut extra = json!({"problems": problems});
         if !f.details.is_null() {
+            // a rule refusal lists its rule ids under `rules`, not `held_by`
+            if let Some(r) = f.details.get("rules") {
+                extra["rules"] = r.clone();
+            }
             let mut held = f.details.clone();
             // a lock says when it ends in the home zone and in seconds, not
             // in epoch milliseconds alone
@@ -134,7 +138,9 @@ where
                 o.insert("t_local".into(), json!(self.local(ms)));
                 o.insert("seconds_left".into(), json!(((ms - now) / 1000).max(0)));
             }
-            extra["held_by"] = held;
+            if f.code == "locked" {
+                extra["held_by"] = held;
+            }
         }
         // the problems are in `error.problems` once; `mws` repeats only the
         // argument errors its shape names
@@ -1254,6 +1260,11 @@ where
     /// milliseconds.
     fn humanize_lock_times(&self, problems: &mut [Value], now: i64) {
         for p in problems {
+            // a locked problem carries its holder and expiry as fields
+            if let Some(ms) = p.get("expires_ms").and_then(Value::as_i64) {
+                p["t_local"] = json!(self.local(ms));
+                p["seconds_left"] = json!(((ms - now) / 1000).max(0));
+            }
             if let Some(m) = p["message"].as_str()
                 && let Some(n) = humanize_until(m, now, |ms| self.local(ms))
             {
