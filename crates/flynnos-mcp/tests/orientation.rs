@@ -239,6 +239,20 @@ fn every_counter_from_synthetic_sessions_and_records() {
     assert_eq!(o["exam"]["score"], json!(4.0));
     assert_eq!(o["exam"]["out_of"], json!(5));
 
+    // the one-line score: the exam (dated) and the 7d orient-first rate
+    let sc = &o["score"];
+    assert_eq!(sc["orient_first"]["window"], json!("7d"));
+    assert_eq!(sc["orient_first"]["partial"], json!(false));
+    assert_eq!(sc["exam"]["score"], json!(4.0));
+    let date = sc["exam"]["date"].as_str().unwrap();
+    assert_eq!(date.len(), 10, "{date}");
+    assert_eq!(
+        sc["line"],
+        json!(format!(
+            "orient exam 4/5 ({date}) | orient-first 7d 50% (1 of 2)"
+        ))
+    );
+
     // the compact line
     let line = o["line"].as_str().unwrap();
     assert!(line.starts_with("orientation 7d: "), "{line}");
@@ -286,6 +300,11 @@ fn with_nothing_recorded_every_rate_is_null() {
     assert_eq!(o["recording_since_ms"], json!(T));
     assert_eq!(w["partial"], json!(true));
     assert_eq!(w["gate"], json!({"refused": null, "warned": null}));
+    assert_eq!(
+        o["score"]["line"],
+        json!("orient exam n/a (never run) | orient-first 7d n/a")
+    );
+    assert_eq!(o["score"]["orient_first"]["partial"], json!(true));
     let line = o["line"].as_str().unwrap();
     assert!(line.contains("(partial)"), "{line}");
     assert!(line.contains("gate refused n/a"), "{line}");

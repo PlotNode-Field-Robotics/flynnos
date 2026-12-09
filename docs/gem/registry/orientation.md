@@ -9,6 +9,8 @@ spec_hash: d013f0dae052319d
 
 `get {"ids":["@orientation"]}` shows how well orientation is working, as cheap numbers the server already has. It is read-only, and every number says which window it covers. A number with nothing behind it is `null`, never 0% or 100%.
 
+`score.line` is the one line for a screen (the Portal): the newest exam reading with its date and the 7-day orient-first rate, for example `orient exam 4/5 (2026-12-09) | orient-first 7d 86% (6 of 7)`. It says `n/a` where there is nothing to show (`orient exam n/a (never run)`, `orient-first 7d n/a`) and adds `partial` when the 7-day window is not whole; it never shows a number that is not there. `score.exam` and `score.orient_first` carry the same values as fields. It is a field of this registry only; `brief` does not carry it, so agent briefs cost no more.
+
 `line` is one compact sentence for a screen or a brief, for example `orientation 7d: orient-first 86% (6 of 7) | gate refused 2 | ack 4m (n=5) | open loops 3 open, oldest 12d | mechanical checkpoints 40% (2 of 5) | exam 4/5`. `windows` holds the same counters for `24h`, `7d` and `30d`; `how` spells out each definition in the answer itself.
 
 The counters:

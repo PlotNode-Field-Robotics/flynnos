@@ -26,6 +26,8 @@ pub const FORMAT: u32 = 1;
 /// second.
 const WINDOWS: [(&str, i64); 3] = [("24h", DAY_MS), ("7d", 7 * DAY_MS), ("30d", 30 * DAY_MS)];
 const LINE_WINDOW: usize = 1;
+/// The window the one-line score reads (7d).
+const SCORE_WINDOW: usize = 1;
 
 /// The meter the cold-start exam records its score on (`flynnos-exam`).
 pub const EXAM_METER: &str = "orient-exam";
@@ -55,6 +57,31 @@ fn pct_text(n: u64, d: u64) -> String {
         Some(r) => format!("{:.0}% ({n} of {d})", r * 100.0),
         None => "n/a".to_owned(),
     }
+}
+
+/// The one-line score for a screen (FT-195): the newest exam reading with its
+/// date and the 7d orient-first rate, each `n/a` when there is nothing real
+/// to show and `partial` when the window is not whole. Nothing is invented.
+pub(crate) fn score_line(
+    exam: Option<(f64, &str)>,
+    oriented: u64,
+    cold: u64,
+    partial: bool,
+) -> String {
+    let exam = match exam {
+        Some((n, date)) => format!("{n}/{EXAM_OUT_OF} ({date})"),
+        None => "n/a (never run)".to_owned(),
+    };
+    let rate = match (pct(oriented, oriented + cold), partial) {
+        (None, _) => "n/a".to_owned(),
+        (Some(_), false) => pct_text(oriented, oriented + cold),
+        (Some(r), true) => format!(
+            "{:.0}% ({oriented} of {}, partial)",
+            r * 100.0,
+            oriented + cold
+        ),
+    };
+    format!("orient exam {exam} | orient-first 7d {rate}")
 }
 
 /// The record counters of one window.
@@ -205,7 +232,29 @@ where
         });
         let exam = facts.exam.map(|(n, t)| {
             json!({"score": n, "out_of": EXAM_OUT_OF, "meter": EXAM_METER, "at_ms": t,
+                   "date": self.cfg.time_zone.date(t),
                    "age_s": (now - t).max(0) / 1000})
+        });
+        // the one-line score (FT-195): the 7d window, as reported above
+        let (score_name, score_len) = WINDOWS[SCORE_WINDOW];
+        let sw = &wins[SCORE_WINDOW];
+        let score_partial = partial(now - score_len);
+        let exam_date = facts.exam.map(|(_, t)| self.cfg.time_zone.date(t));
+        let score = json!({
+            "line": score_line(
+                facts.exam.zip(exam_date.as_deref()).map(|((n, _), d)| (n, d)),
+                sw.oriented_writers,
+                sw.cold_agents,
+                score_partial,
+            ),
+            "exam": exam,
+            "orient_first": {
+                "window": score_name,
+                "rate": sw.orient_first_rate(),
+                "oriented": sw.oriented_writers,
+                "cold": sw.cold_agents,
+                "partial": score_partial,
+            },
         });
 
         // the compact line (Portal, brief health)
@@ -242,6 +291,7 @@ where
             "now_ms": now,
             "line": line,
             "line_window": name,
+            "score": score,
             "windows": windows,
             "open_loops": open_loops,
             "retractions_unacked": {
@@ -274,6 +324,7 @@ fn how() -> Value {
         "retraction_ack": "n, median and max seconds from a safety or behavioural retraction being delivered to its acknowledgement, for those acknowledged in the window (lower median). retractions_unacked counts the open ones on sessions still in use (last call under 24 h) and the age of the oldest; ended_sessions_n counts open ones on ended sessions, which nobody can acknowledge any more.",
         "checkpoints": "checkpoint records created in the window: mechanical (by_kind mechanical, written by the quiet-session sweep) and written (any other). mechanical_share = mechanical / (mechanical + written); null when none. Handoffs are not checkpoints here.",
         "open_loops": "open loop records (state open, not closed or voided) now: count, and oldest and median age in days (from when each was created).",
+        "score": "score.line is one line for a screen: the newest exam reading with its home-zone date, and the 7d orient-first rate, exactly as reported in this registry: n/a with nothing to count, (partial) when the 7d window is not whole, never a number that is not there. score.exam and score.orient_first carry the same values as fields.",
         "exam": "the newest uncorrected reading of the orient-exam meter (flynnos-exam), a score out of 5; null when the exam never recorded one.",
         "windows": "24h, 7d and 30d back from now; the sextant keeps its day files for retention_days (default 90)."
     })
@@ -290,6 +341,22 @@ mod tests {
         assert_eq!(short(3 * HOUR_MS), "3h");
         assert_eq!(short(12 * DAY_MS + 1), "12d");
         assert_eq!(short(-5), "0s");
+    }
+
+    #[test]
+    fn score_line_never_invents_a_number() {
+        assert_eq!(
+            score_line(Some((4.0, "2026-12-09")), 6, 1, false),
+            "orient exam 4/5 (2026-12-09) | orient-first 7d 86% (6 of 7)"
+        );
+        assert_eq!(
+            score_line(Some((3.0, "2026-12-01")), 1, 1, true),
+            "orient exam 3/5 (2026-12-01) | orient-first 7d 50% (1 of 2, partial)"
+        );
+        assert_eq!(
+            score_line(None, 0, 0, true),
+            "orient exam n/a (never run) | orient-first 7d n/a"
+        );
     }
 
     #[test]
