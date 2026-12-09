@@ -1,0 +1,718 @@
+//! The records' CLU rules (`RC-n`, Stage 3 WP-B).
+//!
+//! These are what stops an agent from writing its own rules. A rule or an
+//! instruction (Class 2) is **proposed** until the owner confirms it, and it
+//! reaches the brief only when it is `live`, its `confirmed_hash` matches its
+//! content, and the owner role wrote that hash. Every check here is a CLU
+//! rule, so it holds on every write path alike: a plugin op, a core `update`
+//! with `set` on a protected field, a `for_each`, an `undo` that puts a value
+//! back, and the MWS batches all reach the same judge, which sees the
+//! writer's role from TRON and never from the request.
+//!
+//! | rule | says |
+//! |---|---|
+//! | RC-001 | `state` becomes `confirmed`, `live` or `retired` only by the owner (one exception: `switch_live`) |
+//! | RC-002 | a non-owner edit of a confirmed or live record drops it to `proposed` |
+//! | RC-003 | `confirmed_hash` is written only by the owner |
+//! | RC-004 | a confirmed or live record's hash matches its content |
+//! | RC-005 | a retired record names the decision that retired it |
+//! | RC-006 | a project is confirmed only by the owner |
+//! | RC-007 | a non-owner cannot pull a live record back quietly; a safety rule is the owner's alone |
+//! | RC-008 | a non-owner cannot void, close or retype a confirmed, live or retired record |
+//! | RC-009 | only an importer changes the import key or hash of a confirmed, live or retired record |
+//! | RC-010 | a decision's `words` never change once set |
+//! | RC-011 | a decided decision says when and has its words, a words article or a source |
+//! | RC-012 | only the owner writes or lowers an `owner` / `owner_confirmed` label |
+//! | RC-013 | `words` come with their `words_label` |
+//! | RC-014 | a legacy decision or a checkpoint is never changed after it is written |
+//! | RC-020 | a rule's `code` is unique (an instruction's, within its file) |
+//! | RC-021 | a rule's `scope` is `all`, `code`, `pm` or a live project id |
+//! | RC-022 | a safety rule never expires (no `review_on`) |
+//! | RC-023 | a `code` never changes |
+
+use crate::kinds::{CHECKPOINT, DECISION, INSTRUCTION, LEGACY_DECISION, RULE};
+use flynnos_items::canon;
+use flynnos_items::model::ItemState;
+use flynnos_items::schema::FieldMap;
+use flynnos_tron::clu::{
+    Change, Check, Hop, ItemId, Look, Mode, Role, Rule, RuleCode, RulePack, Watch, Witness,
+    prefix_of,
+};
+use serde_json::Value;
+
+/// The agents (the door's `--agent`) that may bring in a newer import of a
+/// record. TODO(FT-164): read `[records] import_agents` from config when the
+/// `[records]` section lands; until then this is the default.
+pub const IMPORT_AGENTS: &[&str] = &["copy", "importer"];
+
+/// Whether the batch's writer is an importer. The agent is the one TRON
+/// names for the door (`--agent`), never a request field.
+fn by_importer(l: &Look<'_>) -> bool {
+    IMPORT_AGENTS.contains(&l.agent())
+}
+
+/// The Class 2 kinds the confirm path protects.
+const CLASS2: &[&str] = &[RULE, INSTRUCTION];
+
+const fn watch(
+    kinds: &'static [&'static str],
+    fields: &'static [&'static str],
+    links: &'static [&'static str],
+) -> Watch {
+    Watch {
+        kinds,
+        fields,
+        links,
+        hop: Hop::None,
+    }
+}
+
+fn text<'a>(it: &'a ItemState, f: &str) -> Option<&'a str> {
+    it.fields.get(f).and_then(Value::as_str)
+}
+
+fn present(it: &ItemState, f: &str) -> bool {
+    text(it, f).is_some_and(|s| !s.trim().is_empty())
+}
+
+/// The state of a Class 2 record; a record with none is `proposed`.
+fn state_of(it: &ItemState) -> &str {
+    text(it, "state").unwrap_or("proposed")
+}
+
+/// Confirmed by the owner (live now, or waiting for its switch).
+fn is_confirmed(s: &str) -> bool {
+    matches!(s, "confirmed" | "live")
+}
+
+fn owned_label(s: &str) -> bool {
+    matches!(s, "owner" | "owner_confirmed")
+}
+
+/// The fields whose change drops a confirmed record back to `proposed`: the
+/// hashed content, and the ones a served row shows (`decisions` gives its
+/// `src`) or that decide when it goes live.
+fn gated(kind: &str) -> &'static [&'static str] {
+    match kind {
+        RULE => &[
+            "code",
+            "text",
+            "strength",
+            "scope",
+            "decisions",
+            "goes_live",
+        ],
+        _ => &["file", "code", "md", "goes_live"],
+    }
+}
+
+fn changed_field(before: &ItemState, after: &ItemState) -> Option<&'static str> {
+    gated(&after.kind)
+        .iter()
+        .copied()
+        .find(|f| before.fields.get(*f) != after.fields.get(*f))
+}
+
+/// The content hash a record is confirmed under: `c-` and the first 8 hex
+/// digits of the SHA-256 of the canonical JSON (RFC 8785) of
+/// `{code, text, strength, scope}` for a rule and `{file, code, md}` for an
+/// instruction. `None` for another kind or when a field is missing. The
+/// owner's `confirm` writes it; `RC-004` and the brief's rule source check it.
+pub fn content_hash(kind: &str, fields: &FieldMap) -> Option<String> {
+    let names: &[&str] = match kind {
+        RULE => &["code", "text", "strength", "scope"],
+        INSTRUCTION => &["file", "code", "md"],
+        _ => return None,
+    };
+    let mut o = serde_json::Map::new();
+    for n in names {
+        o.insert((*n).to_owned(), fields.get(*n)?.clone());
+    }
+    let h = canon::hash_value(&Value::Object(o));
+    Some(format!("c-{}", &h[..8]))
+}
+
+// ---------------------------------------------------------------- Class 2
+
+/// RC-001: only the owner makes a record confirmed, live or retired.
+pub const RC_001: Rule = Rule {
+    id: "RC-001",
+    rev: 1,
+    says: "Only the owner confirms, goes live or retires a rule or an instruction",
+    fix: "leave state as proposed and ask the owner to confirm; a confirmed on_switch record goes live with switch_live and a reason",
+    gem: "rules/RC-001",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(CLASS2, &["state"], &[]),
+    check: Check::Change(state_is_the_owners),
+};
+
+fn state_is_the_owners(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "state" || c.role == Role::Owner {
+        return None;
+    }
+    let to = c.value.and_then(Value::as_str).unwrap_or("proposed");
+    if !matches!(to, "confirmed" | "live" | "retired") {
+        // going back to proposed is RC-007's
+        return None;
+    }
+    // the one exception: the owner already confirmed it for the switch, and
+    // anyone but a connector flips it, with a reason
+    let waiting = c.before.items.get(&c.item).is_some_and(|b| {
+        CLASS2.contains(&b.kind.as_str())
+            && text(b, "state") == Some("confirmed")
+            && text(b, "goes_live") == Some("on_switch")
+    });
+    let why = c.reason.is_some_and(|r| !r.trim().is_empty());
+    let flip = to == "live" && waiting && why && c.role != Role::Connector;
+    (!flip).then(|| Witness::at("state"))
+}
+
+/// RC-002: an edit of a confirmed or live record by anyone but the owner
+/// puts it back to proposed in the same batch.
+pub const RC_002: Rule = Rule {
+    id: "RC-002",
+    rev: 1,
+    says: "A confirmed or live rule or instruction changes only by the owner, or goes back to proposed with the edit",
+    fix: "set state to proposed in the same update; the owner confirms the new text",
+    gem: "rules/RC-002",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(
+        CLASS2,
+        &[
+            "state",
+            "code",
+            "text",
+            "strength",
+            "scope",
+            "decisions",
+            "goes_live",
+            "file",
+            "md",
+        ],
+        &[],
+    ),
+    check: Check::State(edit_drops_to_proposed),
+};
+
+fn edit_drops_to_proposed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let (b, a) = (l.before(id)?, l.item(id)?);
+    if !CLASS2.contains(&b.kind.as_str()) || !is_confirmed(state_of(b)) {
+        return None;
+    }
+    if !is_confirmed(state_of(a)) {
+        return None;
+    }
+    changed_field(b, a).map(Witness::at)
+}
+
+/// RC-003: `confirmed_hash` is the owner's field.
+pub const RC_003: Rule = Rule {
+    id: "RC-003",
+    rev: 1,
+    says: "Only the owner writes confirmed_hash",
+    fix: "leave confirmed_hash alone; the owner's confirm writes it",
+    gem: "rules/RC-003",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(CLASS2, &["confirmed_hash"], &[]),
+    check: Check::Change(hash_is_the_owners),
+};
+
+fn hash_is_the_owners(c: &Change<'_>) -> Option<Witness> {
+    (c.field == "confirmed_hash" && c.role != Role::Owner).then(|| Witness::at("confirmed_hash"))
+}
+
+/// RC-004: what is confirmed is what was read: the hash matches the content.
+pub const RC_004: Rule = Rule {
+    id: "RC-004",
+    rev: 1,
+    says: "A confirmed or live rule or instruction carries the hash of its current content",
+    fix: "confirm it again (the owner's confirm sets the hash), or set state to proposed",
+    gem: "rules/RC-004",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(
+        CLASS2,
+        &[
+            "state",
+            "confirmed_hash",
+            "code",
+            "text",
+            "strength",
+            "scope",
+            "file",
+            "md",
+        ],
+        &[],
+    ),
+    check: Check::State(hash_matches),
+};
+
+fn hash_matches(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let a = l.item(id)?;
+    if a.voided || !CLASS2.contains(&a.kind.as_str()) || !is_confirmed(state_of(a)) {
+        return None;
+    }
+    let want = content_hash(&a.kind, &a.fields);
+    (want.is_none() || want.as_deref() != text(a, "confirmed_hash"))
+        .then(|| Witness::at("confirmed_hash"))
+}
+
+/// RC-005: a retired record says which decision retired it.
+pub const RC_005: Rule = Rule {
+    id: "RC-005",
+    rev: 1,
+    says: "A retired rule or instruction names the decision that retired it (retired_by)",
+    fix: "use the retire op with by: the decision id",
+    gem: "rules/RC-005",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(CLASS2, &["state", "retired_by"], &[]),
+    check: Check::State(retired_has_decision),
+};
+
+fn retired_has_decision(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let a = l.item(id)?;
+    (!a.voided && state_of(a) == "retired" && !present(a, "retired_by"))
+        .then(|| Witness::at("retired_by"))
+}
+
+/// RC-006: a project is Class 2 as well: only the owner confirms it.
+pub const RC_006: Rule = Rule {
+    id: "RC-006",
+    rev: 1,
+    says: "Only the owner confirms a project or takes its confirmation back",
+    fix: "leave confirm as unconfirmed; the owner confirms it",
+    gem: "rules/RC-006",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(&["project"], &["confirm"], &[]),
+    check: Check::Change(project_confirm_is_the_owners),
+};
+
+fn project_confirm_is_the_owners(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "confirm" || c.role == Role::Owner {
+        return None;
+    }
+    let was = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|b| text(b, "confirm"))
+        .unwrap_or("unconfirmed");
+    let to = c.value.and_then(Value::as_str).unwrap_or("unconfirmed");
+    (to != was && (to == "confirmed" || was == "confirmed")).then(|| Witness::at("confirm"))
+}
+
+/// RC-007: nobody but the owner quietly un-confirms a live record, and a
+/// safety rule is the owner's alone.
+pub const RC_007: Rule = Rule {
+    id: "RC-007",
+    rev: 1,
+    says: "A live rule is not pulled back to proposed without an edit, and a confirmed or live safety rule changes only by the owner",
+    fix: "propose a new rule instead, or ask the owner to change it",
+    gem: "rules/RC-007",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(
+        CLASS2,
+        &[
+            "state",
+            "code",
+            "text",
+            "strength",
+            "scope",
+            "decisions",
+            "goes_live",
+            "file",
+            "md",
+        ],
+        &[],
+    ),
+    check: Check::State(no_quiet_demotion),
+};
+
+fn no_quiet_demotion(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let (b, a) = (l.before(id)?, l.item(id)?);
+    if !CLASS2.contains(&b.kind.as_str()) || !is_confirmed(state_of(b)) {
+        return None;
+    }
+    let to = state_of(a);
+    if to == "retired" {
+        // RC-001 refuses it
+        return None;
+    }
+    let demoted = !is_confirmed(to);
+    let edited = changed_field(b, a);
+    if text(b, "strength") == Some("safety") {
+        return (demoted || edited.is_some()).then(|| Witness::at(edited.unwrap_or("state")));
+    }
+    (demoted && edited.is_none()).then(|| Witness::at("state"))
+}
+
+/// RC-008: the owner's records are not hidden, closed or retyped by others.
+pub const RC_008: Rule = Rule {
+    id: "RC-008",
+    rev: 1,
+    says: "Only the owner voids, closes or retypes a confirmed, live or retired rule or instruction",
+    fix: "propose a replacement; the owner retires the old one",
+    gem: "rules/RC-008",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(CLASS2, &["voided", "closed", "kind"], &[]),
+    check: Check::Change(owners_records_stay),
+};
+
+fn owners_records_stay(c: &Change<'_>) -> Option<Witness> {
+    if c.role == Role::Owner || !matches!(c.field, "voided" | "closed" | "kind") {
+        return None;
+    }
+    let b = c.before.items.get(&c.item)?;
+    (CLASS2.contains(&b.kind.as_str()) && state_of(b) != "proposed").then(|| Witness::at(c.field))
+}
+
+// -------------------------------------------------------------- decisions
+
+/// RC-009: import bookkeeping of a protected record is the importer's.
+pub const RC_009: Rule = Rule {
+    id: "RC-009",
+    rev: 1,
+    says: "Only an importer changes the import key or hash of a confirmed, live or retired rule or instruction",
+    fix: "leave import_key and import_hash alone; the importer keeps them",
+    gem: "rules/RC-009",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(CLASS2, &["import_key", "import_hash"], &[]),
+    check: Check::State(import_marks_stay),
+};
+
+fn import_marks_stay(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let (b, a) = (l.before(id)?, l.item(id)?);
+    if !CLASS2.contains(&b.kind.as_str()) || state_of(b) == "proposed" || by_importer(l) {
+        return None;
+    }
+    ["import_key", "import_hash"]
+        .into_iter()
+        .find(|f| b.fields.get(*f) != a.fields.get(*f))
+        .map(Witness::at)
+}
+
+/// RC-010: the owner's words are never edited, by anyone.
+pub const RC_010: Rule = Rule {
+    id: "RC-010",
+    rev: 1,
+    says: "A decision's words never change once set; a correction is an addendum",
+    fix: "add an addendum, or a new decision that supersedes this one",
+    gem: "rules/RC-010",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(&[DECISION], &["words", "kind"], &[]),
+    check: Check::Change(words_stay),
+};
+
+fn words_stay(c: &Change<'_>) -> Option<Witness> {
+    let b = c.before.items.get(&c.item)?;
+    if b.kind != DECISION || !present(b, "words") {
+        return None;
+    }
+    match c.field {
+        "words" => (c.value != b.fields.get("words")).then(|| Witness::at("words")),
+        "kind" => Some(Witness::at("kind")),
+        _ => None,
+    }
+}
+
+/// RC-011: a decided decision says when, and where it comes from.
+pub const RC_011: Rule = Rule {
+    id: "RC-011",
+    rev: 1,
+    says: "A decided decision needs decided_at (or when_text) and either words, a references link to a words article, or a source",
+    fix: "set decided_at and words (with words_label), or source: where it was decided",
+    gem: "rules/RC-011",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(
+        &[DECISION],
+        &["status", "decided_at", "when_text", "words", "source"],
+        &["references"],
+    ),
+    check: Check::State(decided_is_grounded),
+};
+
+fn decided_is_grounded(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let a = l.item(id)?;
+    if a.voided || text(a, "status") != Some("decided") {
+        return None;
+    }
+    if !(present(a, "decided_at") || present(a, "when_text")) {
+        return Some(Witness::at("decided_at"));
+    }
+    let article = l.links_from(id, "references").into_iter().any(|t| {
+        l.item(t)
+            .is_some_and(|x| x.kind == "article" && text(x, "type") == Some("words"))
+    });
+    (!(present(a, "words") || present(a, "source") || article)).then(|| Witness::at("words"))
+}
+
+/// RC-012: an `owner` or `owner_confirmed` label is the owner's to write.
+pub const RC_012: Rule = Rule {
+    id: "RC-012",
+    rev: 1,
+    says: "Only the owner writes an owner or owner_confirmed label, or changes one",
+    fix: "use relayed for words an agent wrote down; the owner confirms them",
+    gem: "rules/RC-012",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(
+        &[DECISION, RULE, INSTRUCTION],
+        &["words_label", "label"],
+        &[],
+    ),
+    check: Check::Change(labels_are_the_owners),
+};
+
+fn labels_are_the_owners(c: &Change<'_>) -> Option<Witness> {
+    if !matches!(c.field, "words_label" | "label") || c.role == Role::Owner {
+        return None;
+    }
+    let was = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|b| text(b, c.field))
+        .map(str::to_owned);
+    let to = c.value.and_then(Value::as_str).map(str::to_owned);
+    if to == was {
+        return None;
+    }
+    let touches_owned =
+        to.as_deref().is_some_and(owned_label) || was.as_deref().is_some_and(owned_label);
+    touches_owned.then(|| Witness::at(c.field))
+}
+
+/// RC-013: words always say who stands behind them.
+pub const RC_013: Rule = Rule {
+    id: "RC-013",
+    rev: 1,
+    says: "A decision with words needs words_label",
+    fix: "set words_label: relayed for words an agent wrote down, owner only for the owner's own typing",
+    gem: "rules/RC-013",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(&[DECISION], &["words", "words_label"], &[]),
+    check: Check::State(words_have_a_label),
+};
+
+fn words_have_a_label(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let a = l.item(id)?;
+    (!a.voided && present(a, "words") && !present(a, "words_label"))
+        .then(|| Witness::at("words_label"))
+}
+
+/// RC-014: append-only kinds are not changed once written. (The schema's
+/// `append_only` only makes a plain create merge-safe; this keeps the record
+/// itself fixed.) A checkpoint is never changed. A legacy decision changes
+/// only when the importer brings in a newer copy of the same section: the
+/// record has an `import_key` and the change carries a new `import_hash`
+/// (the nightly copy keeps the repo and FlynnOS in step). That is a guard
+/// against hand edits, not against a determined agent.
+pub const RC_014: Rule = Rule {
+    id: "RC-014",
+    rev: 1,
+    says: "A checkpoint is never changed after it is written, and a legacy decision changes only by a new import of its section by an importer",
+    fix: "write a new record; a correction to a decision is a new decision that supersedes it",
+    gem: "rules/RC-014",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(&[LEGACY_DECISION, CHECKPOINT], &[], &[]),
+    check: Check::State(never_changed),
+};
+
+fn never_changed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let (b, a) = (l.before(id)?, l.item(id)?);
+    let same = b.fields == a.fields
+        && b.voided == a.voided
+        && b.closed.is_some() == a.closed.is_some()
+        && b.kind == a.kind;
+    if same {
+        return None;
+    }
+    let reimport = b.kind == LEGACY_DECISION
+        && a.kind == LEGACY_DECISION
+        && !a.voided
+        && present(b, "import_key")
+        && text(b, "import_hash") != text(a, "import_hash")
+        && by_importer(l);
+    (!reimport).then(|| Witness::at("md"))
+}
+
+// ------------------------------------------------------------- rule fields
+
+/// RC-020: a code names one record.
+pub const RC_020: Rule = Rule {
+    id: "RC-020",
+    rev: 1,
+    says: "A rule's code is unique (an instruction's code is unique within its file)",
+    fix: "use the next free code, or change the existing record",
+    gem: "rules/RC-020",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(CLASS2, &["code", "file", "voided", "kind"], &[]),
+    check: Check::State(code_unique),
+};
+
+fn code_unique(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    if it.voided || !CLASS2.contains(&it.kind.as_str()) {
+        return None;
+    }
+    let code = text(it, "code")?;
+    let others: Vec<ItemId> = l
+        .items_with_prefix(&prefix_of(id)?)
+        .into_iter()
+        .filter(|c| {
+            c.id != id
+                && !c.voided
+                && c.kind == it.kind
+                && text(c, "code") == Some(code)
+                && (it.kind != INSTRUCTION || text(c, "file") == text(it, "file"))
+        })
+        .map(|c| c.id)
+        .collect();
+    (!others.is_empty()).then(|| Witness::with("code", others))
+}
+
+/// RC-021: a rule applies to a known audience.
+pub const RC_021: Rule = Rule {
+    id: "RC-021",
+    rev: 1,
+    says: "A rule's scope is all, code, pm or the id of a live project (PJ-n)",
+    fix: "use all, code or pm, or PJ-n of an existing project",
+    gem: "rules/RC-021",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(&[RULE], &["scope", "voided"], &[]),
+    check: Check::State(scope_is_known),
+};
+
+fn scope_is_known(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    if it.voided {
+        return None;
+    }
+    let scope = text(it, "scope")?;
+    let project = scope
+        .strip_prefix("PJ-")
+        .filter(|n| !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<u64>().ok())
+        .and_then(|n| flynnos_items::ids::make_id("PJ", n))
+        .and_then(|p| l.item(p))
+        .is_some_and(|p| p.kind == "project" && !p.voided);
+    (!(matches!(scope, "all" | "code" | "pm") || project)).then(|| Witness::at("scope"))
+}
+
+/// RC-022: safety rules never expire.
+pub const RC_022: Rule = Rule {
+    id: "RC-022",
+    rev: 1,
+    says: "A safety rule never expires: it has no review_on",
+    fix: "leave review_on off; only a decision retires a safety rule",
+    gem: "rules/RC-022",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(&[RULE], &["strength", "review_on"], &[]),
+    check: Check::State(safety_never_expires),
+};
+
+fn safety_never_expires(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let it = l.item(id)?;
+    let dated = it.fields.get("review_on").is_some_and(|v| !v.is_null());
+    (!it.voided && text(it, "strength") == Some("safety") && dated)
+        .then(|| Witness::at("review_on"))
+}
+
+/// RC-023: a code never changes.
+pub const RC_023: Rule = Rule {
+    id: "RC-023",
+    rev: 1,
+    says: "A rule's or instruction's code never changes",
+    fix: "add a new record with the new code and retire this one",
+    gem: "rules/RC-023",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(CLASS2, &["code"], &[]),
+    check: Check::Change(code_fixed),
+};
+
+fn code_fixed(c: &Change<'_>) -> Option<Witness> {
+    if c.field != "code" {
+        return None;
+    }
+    let was = c.before.items.get(&c.item).and_then(|b| text(b, "code"))?;
+    (c.value.and_then(Value::as_str) != Some(was)).then(|| Witness::at("code"))
+}
+
+/// The records plugin's rule pack.
+pub fn pack() -> RulePack {
+    RulePack {
+        plugin: "records",
+        rules: vec![
+            RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
+            RC_012, RC_013, RC_014, RC_020, RC_021, RC_022, RC_023,
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fields(v: Value) -> FieldMap {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn the_hash_is_over_the_four_fields_only() {
+        let a = fields(
+            json!({"code":"RULE-S-01","text":"t","strength":"safety","scope":"all",
+            "group":"S","decisions":["F-1"],"state":"live"}),
+        );
+        let mut b = a.clone();
+        b.insert("decisions".into(), json!(["F-2"]));
+        b.insert("sources".into(), json!("x"));
+        let h = content_hash("rule", &a).unwrap();
+        assert_eq!(content_hash("rule", &b).unwrap(), h);
+        assert!(h.starts_with("c-") && h.len() == 10, "{h}");
+        let mut c = a.clone();
+        c.insert("text".into(), json!("u"));
+        assert_ne!(content_hash("rule", &c).unwrap(), h);
+        // key order does not matter, a missing field gives none
+        let d = fields(json!({"scope":"all","strength":"safety","text":"t","code":"RULE-S-01"}));
+        assert_eq!(content_hash("rule", &d).unwrap(), h);
+        let e = fields(json!({"text":"t"}));
+        assert!(content_hash("rule", &e).is_none());
+        assert!(content_hash("decision", &a).is_none());
+        let i = fields(json!({"file":"RULES.md","code":"R1","md":"## R1"}));
+        assert!(content_hash("instruction", &i).is_some());
+    }
+
+    #[test]
+    fn every_rule_is_well_formed() {
+        // RuleSet::add checks ids, says, fix and gem
+        let mut set = flynnos_tron::clu::RuleSet::default();
+        set.add(pack()).unwrap();
+        assert_eq!(set.rules().len(), 18);
+    }
+}

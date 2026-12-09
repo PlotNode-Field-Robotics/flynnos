@@ -29,7 +29,7 @@ use crate::model::{
 use crate::plan::{self, Conflict, Planned, Presented, Refused, Replanned};
 use crate::rec::{WriteRec, events_for};
 use crate::schema::{Problem, Schema};
-use disc::{Ctx, Draft, LABEL_AI_GUESS, State, Store};
+use disc::{Ctx, Draft, LABEL_AI_GUESS, LABEL_DOCUMENT, SEAL_KIND, State, Store};
 use disc_sha256::Sha256Digest;
 use serde_json::{Value, json};
 use std::any::TypeId;
@@ -444,6 +444,26 @@ impl<S: Store> std::ops::Deref for ItemWriter<S> {
     type Target = ItemReader<S>;
     fn deref(&self) -> &ItemReader<S> {
         &self.reader
+    }
+}
+
+/// The label a batch is written with and its basis. DISC wants a basis for a
+/// label of `document` or above (and for `owner`, one in an earlier sealed
+/// batch): the payload hash of the newest record already in the ledger. A
+/// ledger with no record yet has none, so the first write cannot carry such
+/// a label and is written `ai_guess` instead.
+fn label_and_basis(state: &State, stamp: &Stamp) -> (u8, Option<[u8; 32]>) {
+    if stamp.label.min(stamp.ceiling) < LABEL_DOCUMENT {
+        return (stamp.label, None);
+    }
+    match state
+        .records()
+        .iter()
+        .rev()
+        .find(|r| r.header.kind != SEAL_KIND)
+    {
+        Some(r) => (stamp.label, Some(r.header.phash)),
+        None => (LABEL_AI_GUESS, None),
     }
 }
 
@@ -1729,6 +1749,7 @@ where
         let mut ver = g.stream_ver.clone();
         let mut touched = BTreeMap::new();
         let mut drafts = Vec::new();
+        let (label, basis) = label_and_basis(&g.state, stamp);
         let push =
             |stream: u64, ev: Event, ver: &mut BTreeMap<u64, u32>, drafts: &mut Vec<Draft>| {
                 let v = ver.entry(stream).or_insert(0);
@@ -1744,9 +1765,9 @@ where
                     sv: kinds::current_sv(kind),
                     stream,
                     sver: *v,
-                    label: stamp.label,
+                    label,
                     credential: false,
-                    basis: None,
+                    basis,
                     payload,
                 });
             };

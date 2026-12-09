@@ -226,7 +226,7 @@ fn decisions_keep_their_numbers_through_the_kernel() {
     let c = run(
         json!([
             {"op":"create","kind":"decision","fields":{"title":"first"}},
-            {"op":"create","kind":"decision","fields":{"title":"second","status":"decided",
+            {"op":"create","kind":"decision","fields":{"title":"second","status":"decided","decided_at":"2026-12-08",
                 "words":"verbatim","words_label":"relayed"}},
             {"op":"create","kind":"legacy_decision","fields":{"title":"old one","heading":"D-001: old one"}},
             {"op":"create","kind":"rule","fields":{"code":"RULE-X-01","group":"S","text":"t",

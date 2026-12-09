@@ -8,6 +8,8 @@
 //! - **versions** ([`versions`]): every text version, diff, rollback;
 //! - **search** ([`search`]): token index, BM25-style ranking, filters, and
 //!   "possibly related";
+//! - **words articles** ([`rules`], Stage 3): CDX-010..013 keep the stored parts,
+//!   body, file name and label of an owner-words article from agents;
 //! - **tags** ([`tags`], [`rules`]): a starter list as data, a new tag needs a
 //!   reason (CDX-001), only Flynn pins or unpins (CDX-002), `similar_tag` warnings;
 //! - **ops** ([`ops`]): `rollback_article`, `prune_files`;

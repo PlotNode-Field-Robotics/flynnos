@@ -336,12 +336,20 @@ where
 }
 
 /// The stamp of a batch written by `who` under the rule set with fingerprint
-/// `rules`. K-1: every principal is stamped `ai_guess` as before; ceilings
-/// per principal arrive with K-3. The seal carries the fingerprint.
+/// `rules` (K-3 slice, Stage 3 C-19). The role TRON gave the writer sets the
+/// ledger label: an owner write (proven by the owner key) is `owner`, a
+/// connector's is `outside`, everyone else's is `ai_guess`. The label is also
+/// the ceiling, so a writer never stamps above its role. The seal carries the
+/// fingerprint.
 pub(crate) fn stamp_for(who: &Principal, rules: [u8; 32]) -> Stamp {
-    let _ = who.role();
+    let label = match who.role() {
+        Role::Owner => disc::LABEL_OWNER,
+        Role::Connector => disc::LABEL_OUTSIDE,
+        Role::Agent | Role::Human => disc::LABEL_AI_GUESS,
+    };
     Stamp {
+        label,
+        ceiling: label,
         rules,
-        ..Stamp::AI_GUESS
     }
 }
