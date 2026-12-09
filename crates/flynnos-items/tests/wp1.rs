@@ -1461,7 +1461,7 @@ fn a_later_op_on_an_item_this_plan_already_wrote_may_omit_its_version() {
             None,
             &json!([
                 {"op":"update","id":"FT-2","expected_version":"v:1","set":{"status":"doing"}},
-                {"op":"close","id":"FT-2","expected_version":"v:1","resolution":"done"}
+                {"op":"close","id":"FT-2","expected_version":"v:99","resolution":"done"}
             ]),
         )
         .unwrap_err();

@@ -189,7 +189,7 @@ fn catalog_is_strict_honest_and_deterministic() {
 #[test]
 fn strict_input_names_the_argument() {
     let t = t();
-    let (sc, err, _) = t.call("find", json!({"limit": "5", "bogus": 1}), &who("a"));
+    let (sc, err, _) = t.call("find", json!({"limit": "five", "bogus": 1}), &who("a"));
     assert!(err);
     assert_eq!(sc["error"]["code"], "invalid_argument");
     let args: Vec<&str> = sc["error"]["argument_errors"]
