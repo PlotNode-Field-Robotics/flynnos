@@ -1,0 +1,33 @@
+[package]
+name = "flynnos-copy"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS copy (Stage 3 WP-E): the one-time, idempotent importer of the design repo into FlynnOS records (`flynnos-copy import`, with a dry-run report). Talks to FlynnOS only through the normal MCP door (brief, find, plan, apply, upload); never writes the store itself."
+license.workspace = true
+
+[lib]
+name = "flynnos_copy"
+
+[[bin]]
+name = "flynnos-copy"
+path = "src/main.rs"
+
+[dependencies]
+# The parsers, renderers and exit checks (pure; the only file reads are read_tree).
+flynnos-mirror = { path = "../flynnos-mirror" }
+# The record kinds and their closed lists: the importer writes exactly these.
+flynnos-records = { path = "../flynnos-records" }
+# sha256 for import_hash and the batch idempotency keys (std only).
+disc-sha256 = { path = "../disc-sha256" }
+serde_json = "1"
+
+[dev-dependencies]
+# The in-process server for the idempotency tests: Core over a MemStore.
+flynnos-mcp = { path = "../flynnos-mcp" }
+flynnos-items = { path = "../flynnos-items" }
+flynnos-tron = { path = "../flynnos-tron" }
+flynnos-platform = { path = "../flynnos-platform" }
+flynnos-sextant = { path = "../flynnos-sextant" }
+disc-store-file = { path = "../disc-store-file" }
