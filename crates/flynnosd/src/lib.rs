@@ -24,6 +24,7 @@ pub mod ha_export;
 pub mod health;
 pub mod logging;
 pub mod owner;
+pub mod portal;
 pub mod previews;
 pub mod secrets;
 pub mod sextant;

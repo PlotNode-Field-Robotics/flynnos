@@ -206,6 +206,18 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("remote.client[].enabled", "bool, default true"),
     (
+        "portal.listen",
+        "address, required in [portal]; loopback only (127.0.0.1:PORT); [portal] absent = no Portal listener",
+    ),
+    (
+        "portal.web_dir",
+        "absolute path, default none: the web build in use; its build.json names the build id /api/v1/build reports",
+    ),
+    (
+        "portal.hosts",
+        "list of up to 8 host names, default none (loopback names only); any other Host header is refused with 421",
+    ),
+    (
         "ssh.source_address",
         "address(es) of this box as devices see it, comma separated; goes into every cert",
     ),
