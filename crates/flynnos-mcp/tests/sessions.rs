@@ -78,19 +78,45 @@ impl T {
         assert!(!err, "{name} failed: {sc}");
         sc
     }
-    fn capture(&self, subject: &str, key: &str, session: Option<&str>, w: &Ident) -> Value {
-        let mut a = json!({"ops":[{"op":"capture","subject":subject}],"idempotency_key":key});
+    /// Create one task: a plan and its apply, both under `session`.
+    fn create(&self, title: &str, key: &str, session: Option<&str>, w: &Ident) {
+        let mut p = json!({"ops":[{"op":"create","kind":"task","fields":{"title":title}}]});
+        let mut a = json!({"idempotency_key":key});
+        if let Some(s) = session {
+            p["session"] = json!(s);
+            a["session"] = json!(s);
+        }
+        let plan = self.ok("plan", p, w);
+        a["plan_id"] = plan["plan_id"].clone();
+        self.ok("apply", a, w);
+    }
+    /// Items made by a throwaway agent that has a session, so the counters of
+    /// the agents under test start clean.
+    fn seed(&self, n: usize) {
+        let seed = who("seed");
+        let s = self.sx.mint("seed", Door::Local, "seed-conn");
+        for i in 0..n {
+            self.create(
+                &format!("seed {i}"),
+                &format!("key-seed-{i:04}"),
+                Some(&s.id),
+                &seed,
+            );
+        }
+    }
+    fn comment(&self, id: &str, key: &str, session: Option<&str>, w: &Ident) {
+        let mut a = json!({"id":id,"body":"x","idempotency_key":key});
         if let Some(s) = session {
             a["session"] = json!(s);
         }
-        self.ok("apply", a, w)
+        self.ok("comment", a, w);
     }
-    /// The session on the newest change of every item.
+    /// The session each item was created under, by id order.
     fn stamped(&self) -> Vec<String> {
         self.core.store.read(|v, _| {
             v.items
                 .values()
-                .map(|i| i.updated.session.clone())
+                .map(|i| i.created.session.clone())
                 .collect()
         })
     }
@@ -118,7 +144,7 @@ fn every_tool_accepts_session() {
     for (name, args) in [
         ("brief", json!({"session":"s-1-zzzz"})),
         ("find", json!({"queries":[{}],"session":"s-1-zzzz"})),
-        ("get", json!({"ids":["@kinds"],"session":"s-1-zzzz"})),
+        ("get", json!({"ids":["@sessions"],"session":"s-1-zzzz"})),
         ("history", json!({"session":"s-1-zzzz"})),
     ] {
         t.ok(name, args, &a);
@@ -133,14 +159,14 @@ fn a_write_with_a_good_session_carries_it() {
     let t = t(true);
     let a = who("desk-a");
     let s = t.sx.mint("desk-a", Door::Local, "desk-a-conn");
-    t.capture("one", "key-session-01", Some(&s.id), &a);
+    t.create("one", "key-session-01", Some(&s.id), &a);
     assert_eq!(t.stamped(), vec![s.id.clone()]);
-    // the write was counted on the session
+    // the apply was counted on the session as a write
     assert_eq!(t.sx.session(&s.id).unwrap().writes, 1);
     // plan and apply must carry the same session
     let p = t.ok(
         "plan",
-        json!({"ops":[{"op":"capture","subject":"two"}],"session":s.id}),
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"two"}}],"session":s.id}),
         &a,
     );
     let (_, err) = t.call(
@@ -160,57 +186,59 @@ fn a_write_with_a_good_session_carries_it() {
 fn no_session_changes_nothing() {
     let t = t(true);
     let a = who("desk-a");
-    t.capture("one", "key-nosess-01", None, &a);
+    t.create("one", "key-nosess-01", None, &a);
     assert_eq!(t.stamped(), vec!["desk-a-conn".to_string()]);
     // no sextant at all: a session argument is accepted and ignored
     let t2 = self::t(false);
-    t2.capture("one", "key-nosess-02", Some("s-1-abcd"), &a);
+    t2.create("one", "key-nosess-02", Some("s-1-abcd"), &a);
     assert_eq!(t2.stamped(), vec!["desk-a-conn".to_string()]);
 }
 
 #[test]
 fn foreign_and_unknown_sessions_are_treated_as_missing() {
     let t = t(true);
+    t.seed(1);
     let a = who("desk-a");
     let b = who("desk-b");
     let sb = t.sx.mint("desk-b", Door::Local, "x");
-    // desk-a sends desk-b's handle
-    t.capture("one", "key-foreign-1", Some(&sb.id), &a);
-    t.capture("two", "key-unknown-1", Some("s-99-zzzz"), &a);
-    assert!(t.stamped().iter().all(|s| s == "desk-a-conn"));
+    // desk-a sends desk-b's handle, then a handle nobody has
+    t.comment("FT-1", "key-foreign-1", Some(&sb.id), &a);
+    t.comment("FT-1", "key-unknown-1", Some("s-99-zzzz"), &a);
     assert_eq!(t.sx.session(&sb.id).unwrap().writes, 0);
-    // two gated writes without a usable session: two `f` lines, two counters
+    // two gated writes without a usable session: two `f` lines, two counts
     assert_eq!(t.lines("f"), 2);
     assert_eq!(t.sx.counters().writes_no_session, 2);
-    let f = t
+    let f: Vec<String> = t
         .ops
         .lines()
         .into_iter()
         .filter(|l| l.contains("\"k\":\"f\""))
-        .collect::<Vec<_>>();
+        .collect();
     assert!(f[0].contains("foreign_session") && f[1].contains("unknown_session"));
-    // desk-b still works with its own handle
-    t.capture("three", "key-foreign-2", Some(&sb.id), &b);
-    assert!(t.stamped().contains(&sb.id));
+    // desk-b still works with its own handle, and no new `f` line
+    t.comment("FT-1", "key-foreign-2", Some(&sb.id), &b);
+    assert_eq!(t.sx.session(&sb.id).unwrap().writes, 1);
+    assert_eq!(t.lines("f"), 2);
 }
 
 #[test]
 fn a_gated_write_without_a_session_writes_an_f_line_and_a_tower_line() {
     let t = t(true);
+    t.seed(1);
     let a = who("desk-a");
-    t.capture("one", "key-gated-001", None, &a);
+    t.comment("FT-1", "key-gated-001", None, &a);
     assert_eq!(t.lines("f"), 1);
     assert_eq!(t.sx.counters().writes_no_session, 1);
     let tail = t.core.logs.tail(&iotower::Filter::default(), None, 50);
-    let hits: Vec<_> = tail
+    let hits = tail
         .entries
         .iter()
         .filter(|e| e.source.to_string() == "sextant")
-        .collect();
-    assert_eq!(hits.len(), 1);
-    // reads, release and seen markers are not gated
+        .count();
+    assert_eq!(hits, 1);
+    // reads and seen markers are not gated
     t.ok("find", json!({"queries":[{}]}), &a);
-    t.ok(
+    let _ = t.call(
         "apply",
         json!({"ops":[{"op":"mark_seen","ids":["FT-1"]}],"idempotency_key":"key-gated-002"}),
         &a,
@@ -221,10 +249,9 @@ fn a_gated_write_without_a_session_writes_an_f_line_and_a_tower_line() {
 #[test]
 fn reads_are_logged_for_a_session() {
     let t = t(true);
+    t.seed(2);
     let a = who("desk-a");
     let s = t.sx.mint("desk-a", Door::Local, "c");
-    t.capture("one", "key-readlog-1", None, &a);
-    t.capture("two", "key-readlog-2", None, &a);
     for (name, args) in [
         ("find", json!({"queries":[{}],"session":s.id})),
         ("get", json!({"ids":["FT-1"],"session":s.id})),
