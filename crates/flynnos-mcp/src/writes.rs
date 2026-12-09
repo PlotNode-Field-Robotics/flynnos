@@ -777,7 +777,18 @@ where
 
     // ------------------------------------------------------- INTERIM plan/apply
 
+    #[cfg(test)]
     pub(crate) fn plan(&self, args: &Value, who: &Ident) -> CallToolResult {
+        self.plan_with(args, who, &mut crate::gate::CallNote::default())
+    }
+
+    /// `plan`, then the freshness gate on what the plan reads and writes.
+    pub(crate) fn plan_with(
+        &self,
+        args: &Value,
+        who: &Ident,
+        note: &mut crate::gate::CallNote,
+    ) -> CallToolResult {
         let op = "plan";
         let actor = match self.writer(op, who, false) {
             Ok(a) => a,
@@ -818,7 +829,8 @@ where
             return arg_refused(self.def(op), &errs);
         }
         if flynnos_tron::Tron::<S>::is_device_batch(&args["ops"]) {
-            return self.plan_device_ops(&args["ops"], who, &self.principal(&actor));
+            let r = self.plan_device_ops(&args["ops"], who, &self.principal(&actor));
+            return self.gate_after_plan(who, note, r, Vec::new());
         }
         match self
             .tron
@@ -827,6 +839,7 @@ where
             Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref()),
             Ok(out) => {
                 let (n, p) = (out.n, out.planned);
+                let targets = plan_targets(&p);
                 let reads: Vec<Value> = self.store.read(|v, _| {
                     p.reads
                         .iter()
@@ -841,7 +854,7 @@ where
                     "replanned": p.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
                     "next_call": {"tool": "apply", "arguments": {"plan_id": format!("pl-{n}"), "idempotency_key": format!("k-pl{n}-{}", &p.digest[..8])}}
                 });
-                crate::result::read_ok(out)
+                self.gate_after_plan(who, note, crate::result::read_ok(out), targets)
             }
         }
     }
@@ -1042,6 +1055,45 @@ const SENSITIVE_PLACEHOLDER: &str = "<sensitive>";
 
 /// Strings that stand for a hidden value and must never be written to a
 /// Sensitive field (the read mask is a legal value elsewhere).
+/// The existing items a plan reads or writes (the gate's targets).
+fn plan_targets(p: &flynnos_items::plan::Planned) -> Vec<u64> {
+    use flynnos_items::plan::{Effect, Tgt};
+    let mut ids: Vec<u64> = p.reads.keys().copied().collect();
+    let mut tgt = |t: &Tgt| {
+        if let Tgt::Item(i) = t {
+            ids.push(*i);
+        }
+    };
+    let mut direct = Vec::new();
+    for e in &p.effects {
+        match e {
+            Effect::Create { parent, links, .. } => {
+                parent.iter().for_each(&mut tgt);
+                links.iter().for_each(|(_, t)| tgt(t));
+            }
+            Effect::Link { from, to, .. } => {
+                tgt(from);
+                tgt(to);
+            }
+            Effect::Move { id, to } => {
+                direct.push(*id);
+                to.iter().for_each(&mut tgt);
+            }
+            Effect::Unlink { id, to, .. } => direct.extend([*id, *to]),
+            Effect::Patch { id, .. }
+            | Effect::Close { id, .. }
+            | Effect::Reopen { id }
+            | Effect::KindChange { id, .. }
+            | Effect::Tag { id, .. }
+            | Effect::Void { id } => direct.push(*id),
+        }
+    }
+    ids.extend(direct);
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 fn is_placeholder(v: &Value) -> bool {
     matches!(v.as_str(), Some(x) if x == SENSITIVE_PLACEHOLDER || x == flynnos_items::schema::MASK)
 }

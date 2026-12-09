@@ -49,7 +49,7 @@ pub(crate) fn take_handle(args: &mut Value) -> Option<String> {
 /// Is a call to this tool a write the gate will cover (`plan`, `apply`,
 /// `comment`, `claim`)? `apply` with only seen markers or read-only device
 /// ops is not.
-fn gated<S: disc::Store>(name: &str, args: &Value) -> bool
+pub(crate) fn gated<S: disc::Store>(name: &str, args: &Value) -> bool
 where
     S::Error: std::fmt::Debug,
 {
