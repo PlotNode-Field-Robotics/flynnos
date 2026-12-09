@@ -83,6 +83,26 @@ impl Rig {
         })
     }
 
+    fn dump(&self) -> String {
+        self.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .map(|i| {
+                    format!(
+                        "{} {:?} {:?}",
+                        flynnos_items::ids::display(i.id),
+                        i.fields,
+                        i.history
+                            .iter()
+                            .map(|h| (h.seq, h.meta.session.clone()))
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
     fn checkpoints(&self) -> Vec<Value> {
         self.tron.reader().read(|v, _| {
             v.items
@@ -144,7 +164,12 @@ fn a_quiet_writer_gets_exactly_one_checkpoint_from_its_own_writes() {
     assert_eq!(mine["by_kind"], "mechanical");
     assert_eq!(mine["done"], json!(["FT-2 alpha chore"]));
     assert_eq!(mine["decided"], json!(["F-001"]));
-    assert_eq!(mine["next"], json!(["FT-1 alpha work"]));
+    assert_eq!(
+        mine["next"],
+        json!(["FT-1 alpha work"]),
+        "{mine} {}",
+        r.dump()
+    );
     assert!(
         mine["summary"]
             .as_str()
