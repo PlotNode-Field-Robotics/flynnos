@@ -609,3 +609,9 @@ Round 2 is held until the reviewers' replies on Skills over MCP are in.
 4. **Portal look tweaks** (colours, spacing, fonts, styling only) are done by Claude directly with no separate reviewer, like the HA dashboards (F-054). Behaviour changes keep P4's independent review.
 5. **Chromebook Slate browser: Chrome** (Fedora side too). CI tests Chromium/Chrome plus iPhone Safari; no Firefox run for now.
 6. **Inside the thirteen record types,** new ticket kinds, fields, views and looks are data edits. Only a brand-new top-level record type needs a decision record (squares F-056.5 with F-061.3).
+
+## F-068 (2026-12-08 22:18): The wake rollout waits for Stage 3
+Flynn: "Let's just do this in phase 3 when its ready, this is putting the cart before the horse man."
+1. Pasting the wake-1 starter text (FT-141), the new Project instructions (FT-142), the CLAUDE.md wake block (FT-143), the memory pointer line (FT-144), "always allow" for brief (FT-146) and installing the orient plugin (FT-147, already built and pushed) all move to orientation **Stage 3**. They roll out once `brief` v2 (Stage 2) and the record types and import (Stage 3) exist.
+2. Stage 1 keeps only prep: the rules draft (FT-148, done), the plugin repo and skill (built), and adding the FlynnOS door to Claude Code (FT-145).
+3. The other walkthrough items wait for their own stages: FT-167 SO-1 wording (Stage 3), FT-180 read-only GitHub token (Stage 5), FT-205 keep-forever (Stage 9), FT-214 UI rig (Stage 11), FT-215 write token (Stage 12).
