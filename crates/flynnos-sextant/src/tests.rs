@@ -182,7 +182,7 @@ fn sample_lines() -> Vec<Line> {
             last_brief: Some(18),
             cursor: Some(1300),
             focus: Some("PJ-2".into()),
-            focus_ms: None,
+            focus_ms: Some(18),
             wake: None,
             key_fp: Some("SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0".into()),
             briefs: 4,
