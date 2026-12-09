@@ -959,10 +959,13 @@ version = "0.1.0"
 dependencies = [
  "disc-sha256",
  "flynnos-copy",
+ "flynnos-mcp",
  "flynnos-platform",
+ "flynnos-sextant",
  "flynnosd",
  "libc",
  "portal-live",
+ "serde_json",
  "toml",
 ]
 

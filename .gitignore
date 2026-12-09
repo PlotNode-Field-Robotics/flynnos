@@ -1,3 +1,6 @@
 /target
 /ci/mcp-conformance/node_modules
 /ci/mcp-conformance/results
+
+# Written by the local Claude hooks (Sextant anchor); never committed
+.sextant/

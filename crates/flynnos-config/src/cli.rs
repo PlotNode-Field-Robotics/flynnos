@@ -17,6 +17,7 @@ flynnos: the one environment file (flynnos.toml)
   flynnos rollback [N] [--yes] [--try SECS] [--why TEXT]
   flynnos gen list | gen show N
   flynnos keep | revert-due | revert-now
+  flynnos bridge doctor [--live]
   flynnos migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]
   flynnos version | help
 
@@ -37,7 +38,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--portal",
     "--out",
 ];
-const BOOL_FLAGS: &[&str] = &["--dry-run", "--yes", "--force"];
+const BOOL_FLAGS: &[&str] = &["--dry-run", "--yes", "--force", "--live"];
 
 #[derive(Debug, Default)]
 struct Args {
@@ -194,6 +195,12 @@ fn run(args: &[String]) -> Res {
                 println!("# --- {}.toml ---\n{}", c.name, c.text);
             }
             Ok(0)
+        }
+        ["bridge", "doctor"] => {
+            let home = env_var("HOME").ok_or((2, "HOME is not set".to_string()))?;
+            let (text, code) = crate::bridge::doctor(std::path::Path::new(&home), a.flag("--live"));
+            print!("{text}");
+            Ok(code)
         }
         ["apply"] => change(&a, None),
         ["rollback"] => change(&a, Some(None)),

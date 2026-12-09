@@ -24,6 +24,17 @@ libc = "0.2"
 # generated files.
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde", "display"] }
 
+# `bridge doctor` reads the Claude apps' JSON config files (already in the
+# tree through flynnosd).
+serde_json = "1"
+# `bridge doctor` prints key fingerprints the way the service matches them
+# (flynnos_mcp::keyid; in the tree through flynnosd).
+flynnos-mcp = { path = "../flynnos-mcp" }
+
+[dev-dependencies]
+# Synthetic key blobs in the doctor's tests.
+flynnos-sextant = { path = "../flynnos-sextant" }
+
 [[bin]]
 name = "flynnos"
 path = "src/main.rs"
