@@ -16,6 +16,17 @@ const SCAN_LIMIT: u64 = 256 * 1024;
 /// Find EXIF GPS in a JPEG stream, if any. Never fails: damaged or absent
 /// EXIF is `None`.
 pub fn gps_from_jpeg(src: impl Read) -> Option<Gps> {
+    gps_from_tiff(&exif_tiff(src)?)
+}
+
+/// The EXIF orientation of a JPEG, 1 to 8 (the TIFF tag 0x0112 values), if
+/// it has one. Never fails: damaged or absent EXIF is `None`.
+pub fn orientation_from_jpeg(src: impl Read) -> Option<u8> {
+    orientation_from_tiff(&exif_tiff(src)?)
+}
+
+/// The TIFF block of the first EXIF segment of a JPEG (bounded scan).
+fn exif_tiff(src: impl Read) -> Option<Vec<u8>> {
     let mut r = src.take(SCAN_LIMIT);
     let mut two = [0u8; 2];
     r.read_exact(&mut two).ok()?;
@@ -50,7 +61,7 @@ pub fn gps_from_jpeg(src: impl Read) -> Option<Gps> {
         let mut seg = vec![0u8; len - 2];
         r.read_exact(&mut seg).ok()?;
         if m == 0xe1 && seg.starts_with(b"Exif\0\0") {
-            return gps_from_tiff(&seg[6..]);
+            return Some(seg[6..].to_vec());
         }
     }
 }
@@ -106,6 +117,25 @@ impl Tiff<'_> {
         }
         Some(parts[0] + parts[1] / 60.0 + parts[2] / 3600.0)
     }
+}
+
+fn orientation_from_tiff(d: &[u8]) -> Option<u8> {
+    let le = match d.get(0..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let t = Tiff { d, le };
+    if t.u16(2)? != 42 {
+        return None;
+    }
+    let ifd0 = t.u32(4)? as usize;
+    let (_, ty, count, vf) = t.entries(ifd0)?.into_iter().find(|e| e.0 == 0x0112)?;
+    if ty != 3 || count != 1 {
+        return None;
+    }
+    let v = t.u16(vf)?;
+    (1..=8).contains(&v).then_some(v as u8)
 }
 
 fn gps_from_tiff(d: &[u8]) -> Option<Gps> {

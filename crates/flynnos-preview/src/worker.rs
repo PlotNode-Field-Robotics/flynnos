@@ -114,24 +114,29 @@ pub fn run_job(blob: File, media: &str, job: &Job, pdf: Option<&crate::pdf::Boun
             if std::io::Seek::rewind(&mut blob).is_err() {
                 return json!({"kind": "error", "reason": "cannot read the image twice"});
             }
+            // a photo marked "turn 90 degrees" is shown with its sides swapped
+            let turned = media == "image/jpeg"
+                && flynnos_blobs::orientation_from_jpeg(&blob).is_some_and(|o| o >= 5);
+            if std::io::Seek::rewind(&mut blob).is_err() {
+                return json!({"kind": "error", "reason": "cannot read the image twice"});
+            }
+            let dims = dims.map(|(w, h)| if turned { (h, w) } else { (w, h) });
             let longest = match dims {
                 Some((w, h)) if h > w && w > 0 => (u64::from(width) * u64::from(h) / u64::from(w))
                     .min(u64::from(MAX_HEIGHT))
                     as u32,
                 _ => width,
             };
-            let cfg = StoreConfig {
-                thumb_max_dim: longest.max(1),
-                ..StoreConfig::default()
-            };
-            match make_preview(blob, media, &cfg) {
-                Ok(Preview::Image { thumbnail: t, .. }) => json!({
-                    "kind": "page", "page": 1, "pages": 1, "width": t.width, "height": t.height,
-                    "orig_width": t.orig_width, "orig_height": t.orig_height,
-                    "png": b64::encode(&t.png),
+            let cfg = StoreConfig::default();
+            match flynnos_blobs::display_png(blob, media, longest.max(1), &cfg) {
+                Ok(d) => json!({
+                    "kind": "page", "page": 1, "pages": 1, "width": d.width, "height": d.height,
+                    "orig_width": d.orig_width, "orig_height": d.orig_height,
+                    "png": b64::encode(&d.bytes),
                 }),
-                Ok(Preview::ImageRefused(m)) => json!({"kind": "image_refused", "reason": m}),
-                Ok(_) => json!({"kind": "error", "reason": "not an image"}),
+                Err(flynnos_blobs::Error::Image(m)) => {
+                    json!({"kind": "image_refused", "reason": m})
+                }
                 Err(e) => json!({"kind": "error", "reason": e.to_string()}),
             }
         }

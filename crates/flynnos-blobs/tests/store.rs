@@ -2,7 +2,7 @@ mod common;
 use common::*;
 use flynnos_blobs::{
     AttachOptions, Attachment, AttachmentId, AttachmentStore, BlobId, BlobStore, Error,
-    ManualClock, Preview, StoreConfig, gps_from_jpeg, sniff_media_type,
+    ManualClock, Origin, Preview, StoreConfig, gps_from_jpeg, sniff_media_type,
 };
 use std::io::Read;
 use std::sync::Arc;
@@ -255,6 +255,7 @@ fn sample() -> Attachment {
         gps_microdeg: Some((-12_500_000, 45_250_000)),
         forgotten: false,
         added_at_untrusted: true,
+        origin: Origin::WebClip,
     }
 }
 
@@ -267,6 +268,58 @@ fn record_roundtrip() {
     b.forgotten = true;
     b.caption.clear();
     assert_eq!(Attachment::decode(&b.encode()).unwrap(), b);
+}
+
+#[test]
+fn version_1_records_still_decode_as_outside() {
+    // A real version 1 record, written by an independent script and checked
+    // in as fixed bytes (RL-80).
+    let v1 = include_bytes!("data/attachment-v1.rec");
+    let want = Attachment {
+        id: AttachmentId(7),
+        blob: BlobId::of(b"fixture-v1"),
+        filename: "manual.pdf".into(),
+        media_type: "application/pdf".into(),
+        size: 1234,
+        caption: "old record".into(),
+        added_by: "claude".into(),
+        added_at: 1_700_000_000,
+        gps_microdeg: None,
+        forgotten: false,
+        added_at_untrusted: true,
+        origin: Origin::Outside,
+    };
+    assert_eq!(Attachment::decode(v1).unwrap(), want);
+    // and a store opened over a directory holding it loads it, unquarantined
+    let d = TempDir::new();
+    std::fs::create_dir_all(d.path().join("records")).unwrap();
+    std::fs::write(d.path().join("records").join(format!("{:016x}.rec", 7)), v1).unwrap();
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
+    assert!(s.quarantined().is_empty());
+    assert_eq!(s.get(AttachmentId(7)).unwrap(), want);
+    // re-encoded it is version 2 and keeps the label
+    assert_eq!(Attachment::decode(&want.encode()).unwrap(), want);
+    // and a new record keeps its origin
+    assert_eq!(
+        Attachment::decode(&sample().encode()).unwrap().origin,
+        Origin::WebClip
+    );
+}
+
+#[test]
+fn attach_keeps_the_origin_label() {
+    let d = TempDir::new();
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
+    let opts = AttachOptions {
+        origin: Origin::PdfText,
+        ..AttachOptions::default()
+    };
+    let a = s
+        .attach(&b"clip text"[..], "c.txt", "", "t", &opts)
+        .unwrap();
+    assert_eq!(a.origin, Origin::PdfText);
+    assert_eq!(s.get(a.id).unwrap().origin, Origin::PdfText);
+    assert_eq!(attach(&s, b"mine", "m.txt").origin, Origin::Own);
 }
 
 #[test]
@@ -566,7 +619,10 @@ fn jpeg_gps_is_reported_but_not_stored_by_default() {
         p => panic!("{p:?}"),
     }
     // Opt in, for a place-tied ticket.
-    let on = AttachOptions { keep_gps: true };
+    let on = AttachOptions {
+        keep_gps: true,
+        ..AttachOptions::default()
+    };
     let b = s.attach(&bytes[..], "photo.jpg", "", "me", &on).unwrap();
     assert_eq!(b.gps_microdeg, Some((12_500_000, -45_250_000)));
 }
