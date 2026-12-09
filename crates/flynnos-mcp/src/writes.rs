@@ -847,10 +847,14 @@ where
                         .collect()
                 });
                 let counts = json!(p.counts);
+                let mut pv = p.preview;
+                if args["preview"].as_str() != Some("full") {
+                    compact_preview(&mut pv);
+                }
                 let out = json!({
                     "plan_id": format!("pl-{n}"), "expires_in_s": out.ttl_ms / 1000, "digest": p.digest, "guarantee": "all_or_nothing",
                     "interim": "plan ids are held in memory and void at restart; replaced when the shared write engine lands",
-                    "counts": counts, "preview": p.preview, "warnings": p.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(), "reads": reads,
+                    "counts": counts, "preview": pv, "warnings": p.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(), "reads": reads,
                     "replanned": p.replanned.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
                     "next_call": {"tool": "apply", "arguments": {"plan_id": format!("pl-{n}"), "idempotency_key": format!("k-pl{n}-{}", &p.digest[..8])}}
                 });
@@ -1056,6 +1060,66 @@ const SENSITIVE_PLACEHOLDER: &str = "<sensitive>";
 /// Strings that stand for a hidden value and must never be written to a
 /// Sensitive field (the read mask is a legal value elsewhere).
 /// The existing items a plan reads or writes (the gate's targets).
+/// Long text in a plan preview row's `changes` shows as a compact diff
+/// (FT-342). Display only: the digest and the effects are made before this.
+const LONG_TEXT: usize = 120;
+const CONTEXT: usize = 40;
+
+fn compact_preview(rows: &mut [Value]) {
+    for row in rows {
+        if let Some(Value::Array(ch)) = row.get_mut("changes") {
+            for c in ch {
+                if let Some(n) = compact_change(c) {
+                    *c = n;
+                }
+            }
+        }
+    }
+}
+
+/// One `{field, from, to}` change as `{field, from_len, to_len, ...}` when
+/// either side is a string over `LONG_TEXT` chars and the other a string or
+/// null; `None` leaves the change as it is. Positions count chars.
+fn compact_change(c: &Value) -> Option<Value> {
+    let side = |k: &str| match c.get(k) {
+        Some(Value::String(s)) => Some(s.chars().collect::<Vec<char>>()),
+        Some(Value::Null) | None => Some(Vec::new()),
+        _ => None,
+    };
+    let (from, to) = (side("from")?, side("to")?);
+    if from.len() <= LONG_TEXT && to.len() <= LONG_TEXT {
+        return None;
+    }
+    let txt = |v: &[char]| v.iter().collect::<String>();
+    let pre = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let max_suf = from.len().min(to.len()) - pre;
+    let suf = from
+        .iter()
+        .rev()
+        .zip(to.iter().rev())
+        .take(max_suf)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (fe, te) = (from.len() - suf, to.len() - suf);
+    let mut o = json!({"field": c["field"], "from_len": from.len(), "to_len": to.len()});
+    if pre == fe && pre == from.len() {
+        o["appended"] = json!(txt(&to[pre..te]));
+    } else if pre == fe {
+        o["at"] = json!(pre);
+        o["insert"] = json!(txt(&to[pre..te]));
+    } else {
+        let (a, bf, bt) = (
+            pre.saturating_sub(CONTEXT),
+            (fe + CONTEXT).min(from.len()),
+            (te + CONTEXT).min(to.len()),
+        );
+        o["at"] = json!(pre);
+        o["before"] = json!(txt(&from[a..bf]));
+        o["after"] = json!(txt(&to[a..bt]));
+    }
+    Some(o)
+}
+
 fn plan_targets(p: &flynnos_items::plan::Planned) -> Vec<u64> {
     use flynnos_items::plan::{Effect, Tgt};
     let mut ids: Vec<u64> = p.reads.keys().copied().collect();
@@ -1262,5 +1326,72 @@ mod scope_gate {
             assert_eq!(code(r), "read_only", "{name}");
         }
         assert_eq!(code(core.plan(&json!({"ops": []}), &none)), "not_permitted");
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+
+    fn ch(from: Value, to: Value) -> Value {
+        json!({"field": "body", "from": from, "to": to})
+    }
+
+    #[test]
+    fn pure_append_gives_tail_and_lengths() {
+        let old = "a".repeat(900);
+        let new = format!("{old}\nnote one\nnote two");
+        let o = compact_change(&ch(json!(old), json!(new))).unwrap();
+        assert_eq!(o["from_len"], 900);
+        assert_eq!(o["to_len"], 900 + 18);
+        assert_eq!(o["appended"], "\nnote one\nnote two");
+        assert!(o.get("from").is_none() && o.get("to").is_none());
+    }
+
+    #[test]
+    fn middle_edit_gives_span_with_context() {
+        let old = format!("{}X{}", "a".repeat(300), "b".repeat(300));
+        let new = format!("{}YYY{}", "a".repeat(300), "b".repeat(300));
+        let o = compact_change(&ch(json!(old), json!(new))).unwrap();
+        assert_eq!(
+            (o["from_len"].as_u64(), o["to_len"].as_u64()),
+            (Some(601), Some(603))
+        );
+        assert_eq!(o["at"], 300);
+        assert_eq!(
+            o["before"],
+            format!("{}X{}", "a".repeat(40), "b".repeat(40))
+        );
+        assert_eq!(
+            o["after"],
+            format!("{}YYY{}", "a".repeat(40), "b".repeat(40))
+        );
+    }
+
+    #[test]
+    fn pure_insert_in_the_middle() {
+        let old = format!("{}{}", "a".repeat(200), "b".repeat(200));
+        let new = format!("{}NEW{}", "a".repeat(200), "b".repeat(200));
+        let o = compact_change(&ch(json!(old), json!(new))).unwrap();
+        assert_eq!(
+            (o["at"].as_u64(), o["insert"].as_str()),
+            (Some(200), Some("NEW"))
+        );
+    }
+
+    #[test]
+    fn short_fields_and_non_text_are_unchanged() {
+        assert!(compact_change(&ch(json!("old"), json!("new"))).is_none());
+        assert!(compact_change(&ch(json!(["a"]), json!(["a", "b"]))).is_none());
+        assert!(compact_change(&ch(json!(5), json!(6))).is_none());
+    }
+
+    #[test]
+    fn rows_compact_in_place() {
+        let old = "z".repeat(500);
+        let mut rows =
+            vec![json!({"op": "update", "changes": [ch(json!(old), json!(format!("{old}!")))]})];
+        compact_preview(&mut rows);
+        assert_eq!(rows[0]["changes"][0]["appended"], "!");
     }
 }
