@@ -21,7 +21,14 @@ pub struct Sources {
 }
 
 const MOVED: &[&str] = &[
-    "data_dir", "log", "health", "store", "remote", "ssh", "sextant",
+    "data_dir",
+    "log",
+    "health",
+    "store",
+    "remote",
+    "ssh",
+    "sextant",
+    "ha_export",
 ];
 
 pub fn migrate(src: &Sources) -> Result<String, Problem> {

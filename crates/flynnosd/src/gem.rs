@@ -343,4 +343,32 @@ pub const KEYS: &[(&str, &str)] = &[
         "target[].asset",
         "asset id like AS-12 that gets last seen and the change record",
     ),
+    (
+        "ha_export.enabled",
+        "true or false, default false; publish FlynnOS status to Home Assistant over MQTT",
+    ),
+    (
+        "ha_export.host",
+        "string, required when enabled; the MQTT broker's host name or address (plain MQTT, no TLS)",
+    ),
+    (
+        "ha_export.port",
+        "integer 1 to 65535, default 1883; the broker's port",
+    ),
+    (
+        "ha_export.username",
+        "string, default none; the broker login (the password comes from password_file)",
+    ),
+    (
+        "ha_export.password_file",
+        "absolute path, default none; a file holding only the broker password, not readable by group or others (needs username)",
+    ),
+    (
+        "ha_export.topic_prefix",
+        "string, default flynnos/arcade; the state and availability topics sit under it (no wildcards, no leading or trailing /)",
+    ),
+    (
+        "ha_export.discovery_prefix",
+        "string, default homeassistant; Home Assistant's MQTT discovery prefix",
+    ),
 ];
