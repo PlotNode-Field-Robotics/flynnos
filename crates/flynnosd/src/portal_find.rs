@@ -342,7 +342,7 @@ mod tests {
 
     fn capture(t: &Tron<MemStore>, subject: &str, key: &str) {
         let me = Principal::human("flynn", "portal:test");
-        t.apply_inline(&me, &json!([{"op": "capture", "subject": subject}]), key)
+        t.apply_inline(&me, &json!([{"op": "capture", "title": subject}]), key)
             .unwrap();
     }
 
