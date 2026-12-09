@@ -1,7 +1,7 @@
 //! The drift footer (spec section 9): one short line appended to every tool
 //! result. Pure string building.
 
-use crate::gate::{GateOutcome, Verdict, drift};
+use crate::gate::{GateOutcome, Verdict};
 use crate::model::{RClass, Retraction, Seq};
 
 /// Longest footer, in characters.
@@ -50,6 +50,10 @@ pub struct FooterIn<'a> {
     /// The session's open retractions, in display order.
     pub open: &'a [Retraction],
     pub safe: Safe,
+    /// Events by others since the cursor: the same basis as the brief's
+    /// `drift.changes` and the gate's stale-drift count. The caller computes
+    /// it; own writes are not counted.
+    pub drift: u64,
     /// `[sextant].drift_quiet`.
     pub drift_quiet: u64,
     /// The gate outcome of this call, if it was a gated write.
@@ -95,7 +99,7 @@ pub fn footer(f: &FooterIn<'_>) -> String {
         f.open.len(),
         f.safe.as_str()
     );
-    let d = drift(f.head, f.cursor);
+    let d = f.drift;
     let drift_part = (f.cursor.is_some() && d >= f.drift_quiet).then(|| format!(" · drift:{d}"));
     let mut acks: Vec<&str> = f
         .open
@@ -177,6 +181,7 @@ mod tests {
             cursor: Some(1250),
             open,
             safe: Safe::Yes,
+            drift: 4,
             drift_quiet: DRIFT_QUIET,
             gate: None,
         }
@@ -206,12 +211,14 @@ mod tests {
     #[test]
     fn quiet_below_drift_threshold_and_expanded_at_it() {
         let mut f = base(&[]);
-        f.head = 1269; // 19 behind
+        f.head = 1269;
+        f.drift = 19;
         assert_eq!(
             footer(&f),
             "DISC:1269 · session:1250 · retractions:0 · safe:yes"
         );
-        f.head = 1270; // 20 behind
+        f.head = 1270;
+        f.drift = 20;
         assert_eq!(
             footer(&f),
             "DISC:1270 · session:1250 · retractions:0 · safe:yes · drift:20 · call brief"
@@ -223,6 +230,7 @@ mod tests {
         let mut f = base(&[]);
         f.cursor = None;
         f.head = 5000;
+        f.drift = 3750;
         assert_eq!(
             footer(&f),
             "DISC:5000 · session:none · retractions:0 · safe:yes"
@@ -313,6 +321,7 @@ mod tests {
         let warn = outcome(GateMode::Warn, &Resolved::Missing);
         let mut f = base(&open);
         f.head = 1300;
+        f.drift = 50;
         f.gate = Some(&warn);
         let s = footer(&f);
         let at = |p: &str| s.find(p).unwrap_or_else(|| panic!("{p} in {s}"));
@@ -334,6 +343,7 @@ mod tests {
         }
         let mut f = base(&open);
         f.head = 99_999_999;
+        f.drift = 99_998_749;
         let s = footer(&f);
         assert!(
             s.chars().count() <= MAX_CHARS,

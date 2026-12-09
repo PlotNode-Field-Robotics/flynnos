@@ -104,8 +104,15 @@ where
     /// bound that cannot trip the limit), so the history scan runs only for
     /// a session that is far behind.
     fn events_by_others(&self, sid: &str, cursor: Option<u64>) -> u64 {
+        self.others_since(sid, cursor, self.brief_cfg.stale_after_events)
+    }
+
+    /// Events by others since `cursor`; exact above `limit`, else the cheap
+    /// upper bound `head - cursor` (which cannot exceed `limit`). The gate
+    /// uses `stale_after_events` as the limit, the footer `drift_quiet - 1`,
+    /// so both share one count and one basis.
+    fn others_since(&self, sid: &str, cursor: Option<u64>, limit: u64) -> u64 {
         let Some(c) = cursor else { return 0 };
-        let limit = self.brief_cfg.stale_after_events;
         self.store.read(|v, _| {
             let dist = v.last_seq.saturating_sub(c);
             if dist <= limit {
@@ -395,12 +402,20 @@ where
                 _ => None,
             })
             .unwrap_or_else(|| self.safe_state(who, &ack_open, false).0);
+        let drift = session.as_ref().map_or(0, |s| {
+            self.others_since(
+                &s.id,
+                s.cursor,
+                self.brief_cfg.drift_quiet.saturating_sub(1),
+            )
+        });
         let text = footer(&FooterIn {
             head,
             has_session: session.is_some(),
             cursor: session.as_ref().and_then(|s| s.cursor),
             open: &open,
             safe: footer_safe,
+            drift,
             drift_quiet: self.brief_cfg.drift_quiet,
             gate: note.gate.as_ref(),
         });
