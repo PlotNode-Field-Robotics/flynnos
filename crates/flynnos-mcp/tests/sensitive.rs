@@ -74,6 +74,7 @@ fn call(c: &Core<MemStore>, name: &str, args: Value) -> (Value, bool, String) {
             agent: "a".into(),
             session: "s".into(),
         }),
+        door: flynnos_sextant::Door::Local,
         scopes: None,
     };
     // find takes only queries: one question is a one-item list, and that

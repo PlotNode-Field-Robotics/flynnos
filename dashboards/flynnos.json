@@ -1,0 +1,737 @@
+{
+ "title": "FlynnOS",
+ "views": [
+  {
+   "title": "Overview",
+   "path": "overview",
+   "type": "sections",
+   "max_columns": 4,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-header",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-buildings",
+       "from_areas": true,
+       "buildings": [
+        {
+         "name": "Caravan",
+         "icon": "caravan",
+         "power_sum": [
+          "sensor.eg4_1_output_power",
+          "sensor.eg4_2_output_power"
+         ],
+         "note": "EG4 output feeds this today (configurable)"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:flynnos-energy",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 1,
+     "cards": [
+      {
+       "type": "custom:flynnos-notices",
+       "limit": 6,
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 1,
+     "cards": [
+      {
+       "type": "custom:flynnos-weather",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:flynnos-cameras",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 2,
+     "cards": [
+      {
+       "type": "custom:flynnos-favorites",
+       "entities": [
+        {
+         "entity": "light.first_light",
+         "icon": "bulb"
+        },
+        {
+         "entity": "light.second_light",
+         "icon": "bulb"
+        },
+        {
+         "entity": "sensor.arcade_cpu_usage",
+         "name": "ARCADE",
+         "icon": "server",
+         "label": "CPU"
+        }
+       ],
+       "placeholders": [
+        {
+         "name": "Gate",
+         "icon": "gate"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Power",
+   "path": "power",
+   "type": "sections",
+   "max_columns": 4,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 3,
+     "cards": [
+      {
+       "type": "custom:flynnos-power-flow",
+       "others": [
+        {
+         "title": "EcoFlow",
+         "sub": "Delta Pro + extra",
+         "icon": "eco",
+         "soc": "sensor.ecoflow_delta_pro_battery_level",
+         "rows": [
+          {
+           "label": "Solar in",
+           "entity": "sensor.ecoflow_delta_pro_dc_input_power_solar_or_car"
+          },
+          {
+           "label": "AC in",
+           "entity": "sensor.ecoflow_delta_pro_ac_input_power"
+          },
+          {
+           "label": "Power out",
+           "entity": "sensor.ecoflow_delta_pro_total_output_power"
+          },
+          {
+           "label": "Battery",
+           "entity": "sensor.ecoflow_delta_pro_battery_power"
+          }
+         ]
+        },
+        {
+         "title": "Pump house",
+         "sub": "Victron · BLE",
+         "icon": "pump"
+        },
+        {
+         "title": "Gate",
+         "sub": "100 W system",
+         "icon": "gate"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "custom:flynnos-history",
+       "mode": "battery",
+       "hours": 24,
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 1,
+     "cards": [
+      {
+       "type": "custom:flynnos-bank",
+       "variant": "compact",
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "custom:flynnos-solar-today",
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "custom:flynnos-inverter",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Batteries",
+   "path": "batteries",
+   "type": "sections",
+   "max_columns": 4,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-bank",
+       "variant": "full",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-pack-grid",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 3,
+     "cards": [
+      {
+       "type": "custom:flynnos-cell-map",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 1,
+     "cards": [
+      {
+       "type": "custom:flynnos-notices",
+       "title": "Watch list",
+       "code": "BAT·09",
+       "categories": [
+        "battery"
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Network",
+   "path": "network",
+   "type": "sections",
+   "max_columns": 4,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-stat",
+       "stats": [
+        {
+         "label": "Devices online",
+         "source": "clients"
+        },
+        {
+         "label": "WAN",
+         "source": "wan"
+        },
+        {
+         "label": "Busiest now",
+         "source": "busiest"
+        },
+        {
+         "label": "Weak signal",
+         "source": "weak",
+         "accent": "amber"
+        },
+        {
+         "label": "eero mesh",
+         "source": "nodes"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-network-map",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-device-table",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Systems",
+   "path": "systems",
+   "type": "sections",
+   "max_columns": 4,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-vitals",
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "custom:flynnos-status-tile",
+       "code": "SYS·02",
+       "title": "Up status",
+       "tiles": [
+        {
+         "name": "ARCADE",
+         "sub": "FlynnOS hub",
+         "icon": "server",
+         "entity": "sensor.arcade_cpu_usage",
+         "metric": {
+          "entity": "sensor.arcade_cpu_usage",
+          "label": "CPU",
+          "unit": "%"
+         },
+         "detail": "Reported by Glances"
+        },
+        {
+         "name": "Home Assistant",
+         "sub": "Yellow",
+         "icon": "ha",
+         "entity": "sensor.sun_next_dawn",
+         "updating_entity": "update.home_assistant_core_update",
+         "detail": "Core update available shows as Info"
+        },
+        {
+         "name": "EG4 · 1",
+         "sub": "Inverter · Modbus RTU",
+         "icon": "inverter",
+         "entity": "binary_sensor.eg4_1_up",
+         "metric": {
+          "entity": "sensor.eg4_1_output_power",
+          "label": "AC out",
+          "format": "power"
+         }
+        },
+        {
+         "name": "EG4 · 2",
+         "sub": "Inverter · Modbus RTU",
+         "icon": "inverter",
+         "entity": "binary_sensor.eg4_2_up",
+         "metric": {
+          "entity": "sensor.eg4_2_output_power",
+          "label": "AC out",
+          "format": "power"
+         }
+        },
+        {
+         "name": "Bank reader",
+         "sub": "JBD BMS · BLE (batmon)",
+         "icon": "battery",
+         "autodiscover": "packs",
+         "detail": "Degraded when a pack stops reporting"
+        },
+        {
+         "name": "eero",
+         "sub": "Gateway WAN",
+         "icon": "eero",
+         "mesh": "eero",
+         "entity": "binary_sensor.eero_wan_status"
+        },
+        {
+         "name": "Other systems",
+         "sub": "NUC, Solar Pi, laptops, PiKVM",
+         "icon": "laptop",
+         "placeholder": true,
+         "note": "not linked yet (needs ping or FlynnOS export)"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 3,
+     "cards": [
+      {
+       "type": "custom:flynnos-history",
+       "mode": "lines",
+       "hours": 6,
+       "code": "SYS·03",
+       "title": "ARCADE · CPU & temp · last 6 h",
+       "series": [
+        {
+         "entity": "sensor.arcade_cpu_usage",
+         "label": "CPU %",
+         "color": "cyan"
+        },
+        {
+         "entity": "sensor.arcade_cpu_thermal_0_temperature",
+         "label": "Temp",
+         "color": "amber",
+         "kind": "temp"
+        }
+       ],
+       "height": 200,
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 1,
+     "cards": [
+      {
+       "type": "custom:flynnos-notices",
+       "title": "System notices",
+       "code": "SYS·04",
+       "categories": [
+        "system",
+        "network",
+        "power"
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "History",
+   "path": "history",
+   "icon": "mdi:chart-timeline-variant",
+   "type": "sections",
+   "max_columns": 4,
+   "sections": [
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "heading",
+       "heading": "Solar Assistant history · Mar 2025 – 7 Dec 2026"
+      },
+      {
+       "type": "statistic",
+       "name": "Solar · EG4 1 (main array)",
+       "entity": "sa:eg4_1_pv_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2025-03-01T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "statistic",
+       "name": "Solar · EG4 2 (panels)",
+       "entity": "sa:eg4_2_pv_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2025-03-01T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "statistic",
+       "name": "Load · EG4 1",
+       "entity": "sa:eg4_1_load_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2025-03-01T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "statistic",
+       "name": "Load · EG4 2",
+       "entity": "sa:eg4_2_load_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2025-03-01T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "heading",
+       "heading": "Since 7 Dec 2026 (HA live counters)",
+       "heading_style": "subtitle"
+      },
+      {
+       "type": "statistic",
+       "name": "Solar · EG4 1",
+       "entity": "sensor.eg4_1_pv_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2026-12-07T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "statistic",
+       "name": "Solar · EG4 2",
+       "entity": "sensor.eg4_2_pv_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2026-12-07T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "statistic",
+       "name": "Output · EG4 1",
+       "entity": "sensor.eg4_1_output_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2026-12-07T00:00:00"
+        }
+       }
+      },
+      {
+       "type": "statistic",
+       "name": "Output · EG4 2",
+       "entity": "sensor.eg4_2_output_energy",
+       "stat_type": "change",
+       "period": {
+        "fixed_period": {
+         "start": "2026-12-07T00:00:00"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "type": "grid",
+     "column_span": 4,
+     "cards": [
+      {
+       "type": "statistics-graph",
+       "title": "Solar per month (kWh)",
+       "chart_type": "bar",
+       "period": "month",
+       "stat_types": [
+        "change"
+       ],
+       "days_to_show": 700,
+       "entities": [
+        {
+         "entity": "sa:eg4_1_pv_energy",
+         "name": "EG4 1"
+        },
+        {
+         "entity": "sa:eg4_2_pv_energy",
+         "name": "EG4 2"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "statistics-graph",
+       "title": "Solar per day, last 120 days (kWh)",
+       "chart_type": "bar",
+       "period": "day",
+       "stat_types": [
+        "change"
+       ],
+       "days_to_show": 120,
+       "entities": [
+        {
+         "entity": "sa:eg4_1_pv_energy",
+         "name": "EG4 1"
+        },
+        {
+         "entity": "sa:eg4_2_pv_energy",
+         "name": "EG4 2"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "statistics-graph",
+       "title": "Load per month (kWh)",
+       "chart_type": "bar",
+       "period": "month",
+       "stat_types": [
+        "change"
+       ],
+       "days_to_show": 700,
+       "entities": [
+        {
+         "entity": "sa:eg4_1_load_energy",
+         "name": "EG4 1"
+        },
+        {
+         "entity": "sa:eg4_2_load_energy",
+         "name": "EG4 2"
+        }
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "statistics-graph",
+       "title": "Battery voltage, daily min / mean / max",
+       "chart_type": "line",
+       "period": "day",
+       "stat_types": [
+        "min",
+        "mean",
+        "max"
+       ],
+       "days_to_show": 700,
+       "entities": [
+        "sensor.eg4_1_battery_voltage"
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "statistics-graph",
+       "title": "Inverter temperature, daily max",
+       "chart_type": "line",
+       "period": "day",
+       "stat_types": [
+        "max"
+       ],
+       "days_to_show": 700,
+       "entities": [
+        "sensor.eg4_1_inverter_temperature",
+        "sensor.eg4_2_inverter_temperature"
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      },
+      {
+       "type": "statistics-graph",
+       "title": "Peak solar power per day (W)",
+       "chart_type": "line",
+       "period": "day",
+       "stat_types": [
+        "max"
+       ],
+       "days_to_show": 700,
+       "entities": [
+        "sensor.eg4_1_pv_power",
+        "sensor.eg4_2_pv_power"
+       ],
+       "grid_options": {
+        "columns": "full"
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

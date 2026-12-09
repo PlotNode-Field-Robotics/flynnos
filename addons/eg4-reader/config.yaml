@@ -1,8 +1,9 @@
 name: EG4 Reader
-version: "0.1.0"
+version: "0.1.2"
 slug: eg4_reader
 description: Reads EG4 3000EHV-48 inverters over RS-232 (Modbus RTU) and publishes them to Home Assistant through MQTT.
 url: https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/addons/eg4-reader
+image: ghcr.io/plotnode-field-robotics/{arch}-addon-eg4-reader
 arch:
   - aarch64
   - amd64

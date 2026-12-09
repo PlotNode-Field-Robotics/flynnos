@@ -71,15 +71,32 @@ fn find_query_props() -> Value {
 }
 
 pub fn catalog() -> Vec<ToolDef> {
-    let obj = |props: Value, required: Vec<&str>| json!({"type":"object","additionalProperties":false,"properties":props,"required":required});
+    // every tool takes the session its caller got from brief (no description:
+    // the per-tool token cap is tight; brief and the server instructions say it)
+    let with_session = |mut schema: Value| {
+        if let Some(p) = schema["properties"].as_object_mut() {
+            p.insert("session".into(), json!({"type":"string"}));
+        }
+        schema
+    };
+    let obj = |props: Value, required: Vec<&str>| {
+        with_session(
+            json!({"type":"object","additionalProperties":false,"properties":props,"required":required}),
+        )
+    };
     vec![
         ToolDef {
             name: "brief",
             title: "Orient: what changed, who holds what, what is blocked",
-            description: "Start here: orient with a summary of state, what changed, who holds what, what is in progress and blocked, and suggested next work. Returns what changed since your marker, what is in progress and who holds it, what is blocked, and suggested next work, as ids and short rows (no bodies). Example: {} for the first look; then {\"since\":\"m:120\"} with the marker the last brief returned. Read-only.".into(),
+            description: "Start here: orient with state, changes since your last brief, who holds what, blocked work, open retractions (ack them) and suggested next work, as ids and short rows. First call mints your session: pass it on every call. Example: {} first; then {\"session\":\"s-1-ab12\",\"reconcile\":{\"ack\":[\"r:12:FT-3\"]}}. focus names a project or item id; budget caps tokens. Read-only.".into(),
             schema: obj(json!({
-                "since":{"type":"string","description":"A marker from an earlier brief, like \"m:120\". Omit for the latest changes."},
-                "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Rows per section (default 10)."}
+                "since":{"type":"string","description":"A marker from an earlier brief, like \"m:120\". Omit for what changed since your last brief."},
+                "focus":{"type":"string"},
+                "budget":{"type":"integer","minimum":500,"maximum":50000},
+                "reconcile":{"type":"object","additionalProperties":false,"properties":{
+                    "ack":{"type":"array","items":{"type":"string"}},
+                    "check":{"type":"array","items":{"type":"string"}},
+                    "wake":{"type":"string"}}}
             }), vec![]),
             read_only: true, destructive: false, idempotent: true, write: false, always_load: true,
         },
@@ -94,7 +111,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 if let Some(m) = q.as_object_mut() {
                     m.insert("label".into(), json!({"type":"string","maxLength":80}));
                 }
-                json!({
+                with_session(json!({
                     "type":"object","additionalProperties":false,
                     "properties":{
                         "queries":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","additionalProperties":false,"properties":q}},
@@ -102,14 +119,14 @@ pub fn catalog() -> Vec<ToolDef> {
                         "cost_hint":{"type":"boolean"}
                     },
                     "required":["queries"]
-                })
+                }))
             },
             read_only: true, destructive: false, idempotent: true, write: false, always_load: true,
         },
         ToolDef {
             name: "get",
             title: "Get items by id (several at once)",
-            description: "Get (read, open, load) up to 50 items by id at once: details, current version. views: summary (default, small), work (what you need to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. Registry @system: this machine's CPU, memory, disk, temperature, power and links ({\"ids\":[\"@system\"]}; view full adds sparklines). @logs: log counts. @devices: device list; @device/<id>: its ops. @view/sha256:<hex>: a stored file in the viewer (text, pages; /page/N, /text). Also @kinds, @categories, @tags. Read-only.".into(),
+            description: "Get (read, open, load) up to 50 items by id at once: details, current version. views: summary (default, small), work (what you need to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. Registry @system: this machine's CPU, memory, disk, power and links (view full adds sparklines). @logs: log counts. @devices: device list; @device/<id>: its ops. @view/sha256:<hex>: a stored file in the viewer (/page/N, /text). Also @kinds, @categories, @tags, @sessions. Read-only.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "view":{"type":"string","enum":["summary","work","full","history"]},
@@ -136,7 +153,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "plan",
             title: "Plan a batch of changes (preview, nothing is written)",
-            description: "Preview (dry run: what happens if I do this) a batch of up to 200 ops to review before committing; nothing is written. All or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo. Device ops ({\"op\":\"device\",\"device\",\"action\",\"args\",\"why\"}; see @devices) go alone, in order. An op takes id, or targets {\"FT-12\":\"v:3\"}, or where {...}. \"as\":\"$e1\" names a new item for later ops. All problems return at once. A good plan returns plan_id (single use, yours, expires) and the exact apply call. Example: {\"ops\":[{\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{\"status\":\"doing\"}},{\"op\":\"close\",\"id\":\"FT-7\",\"expected_version\":\"v:3\",\"resolution\":\"done\"}]}. Updates, moves, closes, unlinks need expected_version from a read; tag, untag, link do not.".into(),
+            description: "Preview (dry run: what happens if I do this) a batch of up to 200 ops to review before committing; nothing is written. All or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo. Device ops ({\"op\":\"device\",\"device\",\"action\",\"args\",\"why\"}; see @devices) go alone, in order. An op takes id, or targets {\"FT-12\":\"v:3\"}, or where {...}. \"as\":\"$e1\" names a new item for later ops. A good plan returns plan_id (single use, yours, expires) and the exact apply call. Example: {\"ops\":[{\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{\"status\":\"doing\"}},{\"op\":\"close\",\"id\":\"FT-7\",\"expected_version\":\"v:3\",\"resolution\":\"done\"}]}. Updates, moves, closes, unlinks need expected_version from a read; tag, untag, link do not.".into(),
             schema: obj(json!({
                 "ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},
                 "claim":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}},"description":"Claim you hold, if the items are claimed."}

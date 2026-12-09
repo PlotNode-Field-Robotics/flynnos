@@ -1,0 +1,1011 @@
+//! Unit tests for every rule in spec sections 1, 1.1, 5 and 6 (R7).
+//! Synthetic data only.
+
+use crate::model::*;
+use crate::ojson::Ordered;
+use crate::state::{AckResult, Sextant, SextantConfig, parse_handle};
+use crate::store::*;
+use flynnos_items::store::{Clock, CounterRng, ManualClock};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const H: i64 = 3_600_000;
+const MIN: i64 = 60_000;
+
+fn t0() -> i64 {
+    days_from_civil(2026, 12, 8) * MS_PER_DAY + 12 * H
+}
+
+struct Rig {
+    clock: Arc<ManualClock>,
+    mem: MemOpStore,
+    sx: Sextant,
+}
+
+fn open_over(clock: &Arc<ManualClock>, mem: &MemOpStore) -> Sextant {
+    Sextant::open(
+        Box::new(mem.clone()),
+        clock.clone(),
+        Arc::new(CounterRng::default()),
+        SextantConfig::default(),
+    )
+    .expect("open")
+}
+
+fn rig() -> Rig {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let mem = MemOpStore::new(clock.clone());
+    let sx = open_over(&clock, &mem);
+    Rig { clock, mem, sx }
+}
+
+fn kinds(mem: &MemOpStore, k: &str) -> usize {
+    mem.lines()
+        .iter()
+        .filter(|l| l.contains(&format!("\"k\":\"{k}\"")))
+        .count()
+}
+
+fn retraction(session: &str, item: u64, seq: u64, class: RClass) -> Retraction {
+    Retraction {
+        id: format!("r:{seq}:FT-{item}"),
+        session: session.to_string(),
+        item,
+        class,
+        seen_v: 3,
+        seen_m: 1100,
+        now_v: 5,
+        seq,
+        changed: vec!["status".into()],
+        was: "status=discussing".into(),
+        is: "status=decided".into(),
+        by: "desk-b".into(),
+        state: RState::Undelivered,
+        delivered_ms: None,
+        acked_ms: None,
+    }
+}
+
+// ------------------------------------------------------------ days
+
+#[test]
+fn civil_day_round_trip() {
+    assert_eq!(days_from_civil(1970, 1, 1), 0);
+    assert_eq!(civil_from_days(0), (1970, 1, 1));
+    for d in [-1, 1, 59, 60, 365, 11_000, 20_000, 20_800, 40_000] {
+        let (y, m, dd) = civil_from_days(d);
+        assert_eq!(days_from_civil(y, m, dd), d);
+    }
+    assert_eq!(file_name(days_from_civil(2026, 12, 8)), "2026-12-08.jsonl");
+    assert_eq!(day_of(-1), -1);
+    assert_eq!(day_of(MS_PER_DAY), 1);
+}
+
+#[test]
+fn file_names_parse_strictly() {
+    let d = days_from_civil(2026, 2, 28);
+    assert_eq!(parse_file_name(&file_name(d)), Some(d));
+    for bad in [
+        "card.json",
+        "2026-12-08.json",
+        "2026-13-01.jsonl",
+        "2026-02-30.jsonl",
+        "26-12-08.jsonl",
+        "2026-12-08.jsonl.tmp",
+        "x026-12-08.jsonl",
+    ] {
+        assert_eq!(parse_file_name(bad), None, "{bad}");
+    }
+}
+
+// ------------------------------------------------------------ lines
+
+fn sample_lines() -> Vec<Line> {
+    vec![
+        Line::Mint {
+            s: "s-1-0123".into(),
+            a: "desk-a".into(),
+            d: Door::Ssh,
+            c: "stdio".into(),
+            t: 5,
+        },
+        Line::Brief {
+            s: "s-1-0123".into(),
+            m: 1254,
+            t: 6,
+            f: Some("PJ-2".into()),
+            w: Some("wake-1".into()),
+        },
+        Line::Brief {
+            s: "s-1-0123".into(),
+            m: 1255,
+            t: 7,
+            f: None,
+            w: None,
+        },
+        Line::Shown {
+            s: "s-1-0123".into(),
+            i: 12,
+            v: 3,
+            m: 1100,
+        },
+        Line::Retract {
+            s: "s-1-0123".into(),
+            r: "r:1250:FT-12".into(),
+            st: RStep::Delivered,
+            t: 8,
+            detail: Some(Box::new(RDetail {
+                class: RClass::Behavioural,
+                item: 12,
+                seen_v: 3,
+                now_v: 5,
+                seq: 1250,
+                seen_m: 1100,
+                changed: vec!["status".into(), "due".into()],
+                was: "status=discussing".into(),
+                is: "status=decided".into(),
+                by: "desk-b".into(),
+            })),
+        },
+        Line::Retract {
+            s: "s-1-0123".into(),
+            r: "r:1250:FT-12".into(),
+            st: RStep::Acked,
+            t: 9,
+            detail: None,
+        },
+        Line::Touch {
+            s: "s-1-0123".into(),
+            t: 10,
+            w: true,
+        },
+        Line::Touch {
+            s: "s-1-0123".into(),
+            t: 11,
+            w: false,
+        },
+        Line::Fail {
+            a: "desk-a".into(),
+            o: "apply".into(),
+            y: "no_session".into(),
+            t: 12,
+        },
+        Line::Snap(Box::new(SnapRec {
+            s: "s-1-0123".into(),
+            a: "desk-a".into(),
+            d: Door::Remote,
+            c: "grant-7".into(),
+            created: 5,
+            last_call: 20,
+            last_brief: Some(18),
+            cursor: Some(1300),
+            focus: Some("PJ-2".into()),
+            wake: None,
+            briefs: 4,
+            calls: 9,
+            writes: 2,
+        })),
+    ]
+}
+
+#[test]
+fn line_round_trip() {
+    for l in sample_lines() {
+        let text = l.encode();
+        assert!(!text.contains('\n'));
+        assert_eq!(Line::decode(&text), Some(l), "{text}");
+    }
+}
+
+#[test]
+fn lines_are_flat_json_with_short_keys() {
+    for l in sample_lines() {
+        let v: serde_json::Value = serde_json::from_str(&l.encode()).unwrap();
+        for (k, val) in v.as_object().unwrap() {
+            assert!(k.len() <= 2, "key {k}");
+            // flat: scalars, or arrays of scalars
+            match val {
+                serde_json::Value::Object(_) => panic!("nested object at {k}"),
+                serde_json::Value::Array(a) => {
+                    assert!(a.iter().all(|x| !x.is_array() && !x.is_object()))
+                }
+                _ => {}
+            }
+        }
+    }
+    let mint = Line::Mint {
+        s: "s-1-0123".into(),
+        a: "desk-a".into(),
+        d: Door::Local,
+        c: "stdio".into(),
+        t: 5,
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&mint.encode()).unwrap(),
+        json!({"k":"s","s":"s-1-0123","a":"desk-a","d":"local","c":"stdio","t":5})
+    );
+}
+
+#[test]
+fn decode_rejects_junk_unknown_and_incomplete() {
+    for bad in [
+        "",
+        "not json",
+        "[1,2]",
+        "{\"k\":\"s\",\"s\":\"s-1-0123\"",
+        r#"{"k":"zz","s":"x","t":1}"#,
+        r#"{"s":"x","t":1}"#,
+        r#"{"k":"b","s":"x","t":1}"#,
+        r#"{"k":"r","s":"x","i":1,"v":99999999999,"m":1}"#,
+    ] {
+        assert_eq!(Line::decode(bad), None, "{bad}");
+    }
+    // a missing door means local
+    let l = Line::decode(r#"{"k":"s","s":"s-1-0123","a":"a","d":"zzz","c":"c","t":1}"#);
+    assert!(matches!(l, Some(Line::Mint { d: Door::Local, .. })));
+}
+
+// ------------------------------------------------------------ stores
+
+fn tmpdir(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("sextant-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    p
+}
+
+fn replay_all(s: &dyn OpStore) -> Vec<String> {
+    let mut v = Vec::new();
+    s.replay(&mut |l| v.push(l.to_string())).unwrap();
+    v
+}
+
+#[test]
+fn file_store_appends_to_utc_day_files_and_replays_in_order() {
+    let dir = tmpdir("days");
+    let clock = Arc::new(ManualClock::new(t0()));
+    let mut fs = FileStore::open(&dir, clock.clone()).unwrap();
+    fs.append("{\"k\":\"f\",\"n\":1}").unwrap();
+    fs.append("{\"k\":\"f\",\"n\":2}").unwrap();
+    clock.advance(MS_PER_DAY); // day roll
+    fs.append("{\"k\":\"f\",\"n\":3}").unwrap();
+    fs.sync().unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["2026-12-08.jsonl", "2026-12-09.jsonl"]);
+    assert_eq!(
+        replay_all(&fs),
+        [
+            "{\"k\":\"f\",\"n\":1}",
+            "{\"k\":\"f\",\"n\":2}",
+            "{\"k\":\"f\",\"n\":3}"
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_store_torn_tail_does_not_glue_onto_next_line() {
+    let dir = tmpdir("torn");
+    std::fs::create_dir_all(&dir).unwrap();
+    let day = day_of(t0());
+    std::fs::write(
+        dir.join(file_name(day)),
+        b"{\"k\":\"f\",\"a\":\"x\",\"o\":\"p\",\"y\":\"no_session\",\"t\":1}\n{\"k\":\"f\",\"a\":\"x",
+    )
+    .unwrap();
+    // junk bytes and a stray non-day file are ignored
+    std::fs::write(dir.join("card.json"), b"{}").unwrap();
+    let clock = Arc::new(ManualClock::new(t0()));
+    let mut fs = FileStore::open(&dir, clock).unwrap();
+    fs.append(
+        &Line::Fail {
+            a: "y".into(),
+            o: "apply".into(),
+            y: "no_session".into(),
+            t: 2,
+        }
+        .encode(),
+    )
+    .unwrap();
+    let lines = replay_all(&fs);
+    assert_eq!(lines.len(), 3);
+    assert!(Line::decode(&lines[0]).is_some());
+    assert!(Line::decode(&lines[1]).is_none()); // torn
+    assert!(Line::decode(&lines[2]).is_some()); // not glued
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_store_prune_keeps_ninety_days_and_foreign_files() {
+    let dir = tmpdir("prune");
+    let now = t0();
+    let today = day_of(now);
+    std::fs::create_dir_all(&dir).unwrap();
+    for d in [today - 91, today - 90, today - 1, today] {
+        std::fs::write(dir.join(file_name(d)), b"{\"k\":\"q\"}\n").unwrap();
+    }
+    std::fs::write(dir.join("card.json"), b"{}").unwrap();
+    let mut fs = FileStore::open(&dir, Arc::new(ManualClock::new(now))).unwrap();
+    assert_eq!(fs.prune(now, 90).unwrap(), 1);
+    assert!(!dir.join(file_name(today - 91)).exists());
+    assert!(dir.join(file_name(today - 90)).exists());
+    assert!(dir.join("card.json").exists());
+    assert_eq!(fs.prune(now, 90).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mem_store_prune_matches_file_store() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let mut mem = MemOpStore::new(clock.clone());
+    let today = day_of(t0());
+    for d in [today - 100, today - 91, today - 90, today] {
+        mem.push_raw(d, "{\"k\":\"q\"}");
+    }
+    assert_eq!(mem.prune(t0(), 90).unwrap(), 2);
+    assert_eq!(mem.days(), [today - 90, today]);
+}
+
+// ------------------------------------------------------------ handles, mint, resolve
+
+#[test]
+fn mint_handle_format_is_exact_with_counter_rng() {
+    let r = rig();
+    let a = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let b = r.sx.mint("desk-b", Door::Local, "mac-app");
+    assert_eq!(a.id, "s-1-0123");
+    assert_eq!(b.id, "s-2-z012");
+    assert_eq!(a.agent, "desk-a");
+    assert_eq!(a.door, Door::Ssh);
+    assert_eq!(a.conn, "stdio");
+    assert_eq!(a.created_ms, t0());
+    assert_eq!(a.cursor, None);
+    assert_eq!((a.briefs, a.calls, a.writes), (0, 0, 0));
+    assert!(a.id.len() <= 48);
+    assert_eq!(r.sx.counters().minted, 2);
+    assert_eq!(kinds(&r.mem, "s"), 2);
+}
+
+#[test]
+fn handle_parser() {
+    assert_eq!(parse_handle("s-17-k3p9"), Some(17));
+    for bad in [
+        "",
+        "s-",
+        "s--k3p9",
+        "s-17",
+        "s-17-k3p",
+        "s-17-k3p99",
+        "s-17-k3pu",
+        "s-1x-k3p9",
+        "x-17-k3p9",
+        "S-17-k3p9",
+    ] {
+        assert_eq!(parse_handle(bad), None, "{bad}");
+    }
+    assert_eq!(parse_handle(&format!("s-{}-k3p9", "9".repeat(60))), None);
+}
+
+#[test]
+fn session_numbers_continue_after_replay() {
+    let r = rig();
+    r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let again = open_over(&r.clock, &r.mem);
+    let s = again.mint("desk-a", Door::Ssh, "stdio");
+    assert!(s.id.starts_with("s-3-"), "{}", s.id);
+}
+
+#[test]
+fn resolve_ok_missing_unknown_foreign() {
+    let r = rig();
+    let a = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    assert!(matches!(r.sx.resolve("desk-a", Some(&a.id)), Resolved::Ok(s) if s.id == a.id));
+    assert_eq!(r.sx.resolve("desk-a", None), Resolved::Missing);
+    assert_eq!(
+        r.sx.resolve("desk-a", Some("s-9-zzzz")),
+        Resolved::Unknown("s-9-zzzz".into())
+    );
+    assert_eq!(
+        r.sx.resolve("desk-b", Some(&a.id)),
+        Resolved::Foreign(a.id.clone())
+    );
+}
+
+#[test]
+fn principal_mints_only_for_write_capable_non_humans() {
+    let p = |human, can_write| Principal {
+        agent: "x".into(),
+        door: Door::Local,
+        human,
+        can_write,
+        key_fp: None,
+    };
+    assert!(p(false, true).mints_session());
+    assert!(!p(true, true).mints_session());
+    assert!(!p(false, false).mints_session());
+}
+
+#[test]
+fn door_codes_round_trip() {
+    for d in [Door::Ssh, Door::Local, Door::Remote, Door::Http] {
+        assert_eq!(Door::parse(d.as_str()), Some(d));
+    }
+    assert_eq!(Door::parse("telnet"), None);
+}
+
+// ------------------------------------------------------------ cursor per session
+
+#[test]
+fn cursor_is_per_session_and_a_brief_never_moves_another() {
+    let r = rig();
+    let s1 = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let s2 = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    assert!(r.sx.record_brief(&s1.id, 100, None, None));
+    assert_eq!(r.sx.session(&s1.id).unwrap().cursor, Some(100));
+    assert_eq!(r.sx.session(&s2.id).unwrap().cursor, None);
+    r.clock.advance(MIN);
+    assert!(r.sx.record_brief(&s2.id, 140, None, None));
+    r.clock.advance(MIN);
+    assert!(r.sx.record_brief(&s1.id, 150, None, None));
+    assert_eq!(r.sx.session(&s1.id).unwrap().cursor, Some(150));
+    assert_eq!(r.sx.session(&s2.id).unwrap().cursor, Some(140));
+    assert_eq!(r.sx.session(&s1.id).unwrap().briefs, 2);
+    assert_eq!(r.sx.session(&s2.id).unwrap().briefs, 1);
+    assert!(!r.sx.record_brief("s-9-zzzz", 1, None, None));
+}
+
+#[test]
+fn latest_cursor_is_the_newest_among_the_principals_sessions() {
+    let r = rig();
+    let a1 = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let a2 = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let b1 = r.sx.mint("desk-b", Door::Ssh, "stdio");
+    let a3 = r.sx.mint("desk-a", Door::Ssh, "stdio"); // never briefed
+    r.sx.record_brief(&a1.id, 1114, None, None);
+    r.sx.record_brief(&a2.id, 1200, None, None);
+    r.sx.record_brief(&b1.id, 9999, None, None);
+    assert_eq!(r.sx.latest_cursor("desk-a"), Some(1200));
+    assert_eq!(r.sx.latest_cursor("desk-b"), Some(9999));
+    assert_eq!(r.sx.latest_cursor("code"), None);
+    let _ = a3;
+}
+
+#[test]
+fn record_brief_sets_times_focus_and_wake_sticky() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.clock.advance(5 * MIN);
+    r.sx.record_brief(&s.id, 10, Some("PJ-2"), Some("wake-1"));
+    let x = r.sx.session(&s.id).unwrap();
+    assert_eq!(x.last_brief_ms, Some(t0() + 5 * MIN));
+    assert_eq!(x.last_call_ms, t0() + 5 * MIN);
+    assert_eq!(x.focus.as_deref(), Some("PJ-2"));
+    assert_eq!(x.wake.as_deref(), Some("wake-1"));
+    r.sx.record_brief(&s.id, 11, None, None);
+    let x = r.sx.session(&s.id).unwrap();
+    assert_eq!(x.focus.as_deref(), Some("PJ-2"));
+    assert_eq!(x.wake.as_deref(), Some("wake-1"));
+    r.sx.record_brief(&s.id, 12, Some("FT-12"), None);
+    assert_eq!(r.sx.session(&s.id).unwrap().focus.as_deref(), Some("FT-12"));
+}
+
+// ------------------------------------------------------------ touch, status
+
+#[test]
+fn touch_counts_every_call_but_logs_once_a_minute() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    for _ in 0..3 {
+        assert!(r.sx.touch(&s.id, false));
+    }
+    assert!(r.sx.touch(&s.id, true));
+    assert_eq!(kinds(&r.mem, "c"), 1);
+    let x = r.sx.session(&s.id).unwrap();
+    assert_eq!((x.calls, x.writes), (4, 1));
+    r.clock.advance(MIN);
+    r.sx.touch(&s.id, true);
+    assert_eq!(kinds(&r.mem, "c"), 2);
+    let x = r.sx.session(&s.id).unwrap();
+    assert_eq!((x.calls, x.writes), (5, 2));
+    assert_eq!(x.last_call_ms, t0() + MIN);
+    assert!(!r.sx.touch("s-9-zzzz", false));
+}
+
+#[test]
+fn status_thresholds_live_idle_ended() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let st = |r: &Rig| r.sx.status_of(&r.sx.session(&s.id).unwrap());
+    assert_eq!(st(&r), SessionStatus::Live);
+    r.clock.advance(30 * MIN - 1);
+    assert_eq!(st(&r), SessionStatus::Live);
+    r.clock.advance(1);
+    assert_eq!(st(&r), SessionStatus::Idle);
+    assert!(r.sx.live_sessions().is_empty());
+    assert_eq!(r.sx.registry().len(), 1);
+    r.clock.advance(24 * H - 30 * MIN - 1);
+    assert_eq!(st(&r), SessionStatus::Idle);
+    r.clock.advance(1);
+    assert_eq!(st(&r), SessionStatus::Ended);
+    // an ended handle is still accepted while it exists, and becomes live
+    assert!(matches!(
+        r.sx.resolve("desk-a", Some(&s.id)),
+        Resolved::Ok(_)
+    ));
+}
+
+#[test]
+fn resumed_ended_session_becomes_live_again() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.record_brief(&s.id, 1, None, None);
+    r.sx.record_brief(&s.id, 2, None, None); // two briefs: kept past a day roll
+    r.clock.advance(2 * MS_PER_DAY);
+    assert!(r.sx.touch(&s.id, false));
+    assert_eq!(
+        r.sx.status_of(&r.sx.session(&s.id).unwrap()),
+        SessionStatus::Live
+    );
+    assert_eq!(r.sx.live_sessions().len(), 1);
+}
+
+#[test]
+fn day_roll_drops_a_session_with_one_brief_and_no_later_call() {
+    let r = rig();
+    let once = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let twice = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.record_brief(&once.id, 5, None, None);
+    r.sx.record_brief(&twice.id, 5, None, None);
+    r.sx.record_brief(&twice.id, 6, None, None);
+    r.sx.record_shown(&once.id, &[(1, 1)], 5);
+    r.clock.advance(MS_PER_DAY + 2 * H); // next UTC day, > 24 h idle
+    r.sx.touch(&twice.id, false); // triggers the roll
+    assert_eq!(r.sx.session(&once.id), None);
+    assert!(r.sx.shown(&once.id).is_empty());
+    assert!(r.sx.session(&twice.id).is_some());
+    assert_eq!(
+        r.sx.resolve("desk-a", Some(&once.id)),
+        Resolved::Unknown(once.id.clone())
+    );
+}
+
+// ------------------------------------------------------------ read log
+
+#[test]
+fn read_log_keeps_latest_per_item_and_logs_only_changes() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    assert_eq!(r.sx.record_shown(&s.id, &[(12, 3), (13, 1)], 1100), 2);
+    assert_eq!(kinds(&r.mem, "r"), 2);
+    // same (item, v) again: nothing on disk, shown.m unchanged
+    assert_eq!(r.sx.record_shown(&s.id, &[(12, 3)], 1200), 0);
+    assert_eq!(kinds(&r.mem, "r"), 2);
+    assert_eq!(r.sx.shown_item(&s.id, 12), Some(Shown { v: 3, m: 1100 }));
+    // a new version is logged and replaces
+    assert_eq!(r.sx.record_shown(&s.id, &[(12, 5)], 1300), 1);
+    assert_eq!(r.sx.shown_item(&s.id, 12), Some(Shown { v: 5, m: 1300 }));
+    assert_eq!(r.sx.shown(&s.id).len(), 2);
+    assert_eq!(r.sx.shown_item(&s.id, 99), None);
+}
+
+#[test]
+fn read_log_is_per_session_and_ignores_unknown_sessions() {
+    let r = rig();
+    let a = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let b = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.record_shown(&a.id, &[(1, 1)], 10);
+    assert_eq!(r.sx.shown(&b.id).len(), 0);
+    assert_eq!(r.sx.record_shown("s-9-zzzz", &[(1, 1)], 10), 0);
+    assert_eq!(kinds(&r.mem, "r"), 1);
+}
+
+// ------------------------------------------------------------ retractions
+
+#[test]
+fn retraction_deliver_ack_and_counters() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let ret = retraction(&s.id, 12, 1250, RClass::Behavioural);
+    assert!(r.sx.deliver_retraction(&ret));
+    let got = r.sx.retraction(&s.id, &ret.id).unwrap();
+    assert_eq!(got.state, RState::Delivered);
+    assert_eq!(got.delivered_ms, Some(t0()));
+    assert_eq!(got.changed, ["status"]);
+    assert_eq!(r.sx.open_retractions(&s.id).len(), 1);
+    // re-delivering the same id is a no-op
+    assert!(r.sx.deliver_retraction(&ret));
+    assert_eq!(kinds(&r.mem, "x"), 1);
+    r.clock.advance(MIN);
+    assert_eq!(r.sx.ack_retraction(&s.id, &ret.id), AckResult::Acked);
+    let got = r.sx.retraction(&s.id, &ret.id).unwrap();
+    assert_eq!(got.state, RState::Acknowledged);
+    assert_eq!(got.acked_ms, Some(t0() + MIN));
+    assert!(r.sx.open_retractions(&s.id).is_empty());
+    assert_eq!(r.sx.counters().acked, 1);
+    assert_eq!(r.sx.ack_retraction(&s.id, &ret.id), AckResult::Already);
+    assert_eq!(r.sx.ack_retraction(&s.id, "r:1:FT-1"), AckResult::Unknown);
+    assert_eq!(r.sx.counters().acked, 1);
+}
+
+#[test]
+fn informational_ack_does_not_count_as_an_ack_of_a_required_class() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let ret = retraction(&s.id, 7, 1260, RClass::Informational);
+    r.sx.deliver_retraction(&ret);
+    assert_eq!(r.sx.ack_retraction(&s.id, &ret.id), AckResult::Acked);
+    assert_eq!(r.sx.counters().acked, 0);
+    assert!(!RClass::Informational.ack_required());
+    assert!(RClass::Safety.ack_required() && RClass::Behavioural.ack_required());
+}
+
+#[test]
+fn newer_retraction_supersedes_the_open_one() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let old = retraction(&s.id, 12, 1250, RClass::Behavioural);
+    let new = retraction(&s.id, 12, 1300, RClass::Behavioural);
+    r.sx.deliver_retraction(&old);
+    r.sx.deliver_retraction(&new);
+    assert_eq!(r.sx.ack_retraction(&s.id, &old.id), AckResult::Unknown);
+    let open = r.sx.open_retractions(&s.id);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, new.id);
+    // the superseded state was logged
+    assert!(r.mem.lines().iter().any(|l| l.contains("\"st\":\"s\"")));
+}
+
+#[test]
+fn open_retractions_sort_by_class_then_seq() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    for (item, seq, class) in [
+        (1, 1500, RClass::Informational),
+        (2, 1400, RClass::Behavioural),
+        (3, 1450, RClass::Safety),
+        (4, 1350, RClass::Behavioural),
+    ] {
+        r.sx.deliver_retraction(&retraction(&s.id, item, seq, class));
+    }
+    let order: Vec<u64> =
+        r.sx.open_retractions(&s.id)
+            .iter()
+            .map(|x| x.item)
+            .collect();
+    assert_eq!(order, [3, 4, 2, 1]);
+}
+
+#[test]
+fn retractions_for_unknown_sessions_are_refused() {
+    let r = rig();
+    assert!(
+        !r.sx
+            .deliver_retraction(&retraction("s-9-zzzz", 1, 1, RClass::Safety))
+    );
+    assert_eq!(
+        r.sx.ack_retraction("s-9-zzzz", "r:1:FT-1"),
+        AckResult::Unknown
+    );
+}
+
+#[test]
+fn class_and_state_codes() {
+    assert!(RClass::Safety < RClass::Behavioural && RClass::Behavioural < RClass::Informational);
+    for c in [RClass::Safety, RClass::Behavioural, RClass::Informational] {
+        assert_eq!(RClass::parse(c.as_str()), Some(c));
+    }
+    assert!(RState::Undelivered.is_open() && RState::Delivered.is_open());
+    for s in [RState::Acknowledged, RState::Verified, RState::Superseded] {
+        assert!(!s.is_open());
+    }
+}
+
+// ------------------------------------------------------------ failures, plans, degraded
+
+#[test]
+fn note_fail_logs_and_counts() {
+    let r = rig();
+    r.sx.note_fail("desk-a", "apply", FailWhy::NoSession);
+    r.sx.note_fail("desk-a", "plan", FailWhy::UnknownSession);
+    r.sx.note_fail("desk-a", "claim", FailWhy::ForeignSession);
+    assert_eq!(r.sx.counters().writes_no_session, 3);
+    assert_eq!(kinds(&r.mem, "f"), 3);
+    for w in [
+        FailWhy::NoSession,
+        FailWhy::UnknownSession,
+        FailWhy::ForeignSession,
+    ] {
+        assert_eq!(FailWhy::parse(w.as_str()), Some(w));
+    }
+}
+
+#[test]
+fn gate_counters_are_in_memory_only() {
+    let r = rig();
+    r.sx.bump_gate_warned();
+    r.sx.bump_gate_warned();
+    r.sx.bump_gate_refused();
+    let c = r.sx.counters();
+    assert_eq!((c.gate_warned, c.gate_refused), (2, 1));
+    assert!(r.mem.lines().is_empty());
+}
+
+#[test]
+fn plan_targets_are_remembered_until_they_expire() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.remember_plan("pl-1", &s.id, vec![12, 13], t0() + 10 * MIN);
+    assert_eq!(
+        r.sx.plan_targets("pl-1"),
+        Some((s.id.clone(), vec![12, 13]))
+    );
+    assert_eq!(r.sx.plan_targets("pl-2"), None);
+    r.clock.advance(10 * MIN);
+    assert_eq!(r.sx.plan_targets("pl-1"), None);
+    r.sx.remember_plan("pl-3", &s.id, vec![1], t0() + 60 * MIN);
+    r.sx.forget_plan("pl-3");
+    assert_eq!(r.sx.plan_targets("pl-3"), None);
+    // memory only: nothing on disk, nothing after a restart
+    r.sx.remember_plan("pl-4", &s.id, vec![1], t0() + 60 * MIN);
+    assert_eq!(kinds(&r.mem, "p"), 0);
+    let again = open_over(&r.clock, &r.mem);
+    assert_eq!(again.plan_targets("pl-4"), None);
+}
+
+#[test]
+fn append_failure_sets_degraded_but_state_keeps_working() {
+    let r = rig();
+    assert!(!r.sx.degraded());
+    r.mem.set_failing(true);
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    assert!(r.sx.degraded());
+    assert!(matches!(
+        r.sx.resolve("desk-a", Some(&s.id)),
+        Resolved::Ok(_)
+    ));
+    r.mem.set_failing(false);
+    r.sx.record_brief(&s.id, 3, None, None);
+    assert!(!r.sx.degraded());
+}
+
+// ------------------------------------------------------------ replay
+
+fn scenario(r: &Rig) -> (Session, Session) {
+    let s1 = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let s2 = r.sx.mint("desk-b", Door::Remote, "grant-7");
+    r.clock.advance(2 * MIN);
+    r.sx.touch(&s1.id, false);
+    r.sx.record_brief(&s1.id, 1114, Some("PJ-2"), Some("wake-1"));
+    r.sx.record_shown(&s1.id, &[(12, 3), (13, 1), (14, 2)], 1114);
+    r.clock.advance(2 * MIN);
+    r.sx.touch(&s1.id, true);
+    r.sx.record_shown(&s1.id, &[(12, 5)], 1200);
+    r.clock.advance(2 * MIN);
+    r.sx.touch(&s2.id, false);
+    r.sx.record_brief(&s2.id, 1210, None, None);
+    r.sx.record_brief(&s2.id, 1220, None, None);
+    let a = retraction(&s1.id, 12, 1250, RClass::Safety);
+    let b = retraction(&s1.id, 13, 1251, RClass::Informational);
+    let c = retraction(&s1.id, 12, 1300, RClass::Safety);
+    r.sx.deliver_retraction(&a);
+    r.sx.deliver_retraction(&b);
+    r.sx.deliver_retraction(&c); // supersedes a
+    r.sx.ack_retraction(&s1.id, &b.id);
+    r.sx.note_fail("desk-a", "apply", FailWhy::NoSession);
+    (s1, s2)
+}
+
+#[test]
+fn replay_rebuilds_a_state_equal_to_the_live_state() {
+    let r = rig();
+    scenario(&r);
+    let live = r.sx.snapshot();
+    let stats_lines = r.mem.lines().len() as u64;
+    let again = open_over(&r.clock, &r.mem);
+    assert_eq!(again.snapshot(), live);
+    let st = again.replay_stats();
+    assert_eq!(st.lines, stats_lines);
+    assert_eq!(st.skipped, 0);
+    assert_eq!(st.pruned_files, 0);
+    assert_eq!(again.latest_cursor("desk-a"), Some(1114));
+    assert_eq!(
+        again
+            .open_retractions(&live.sessions.keys().next().unwrap().clone())
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn replay_then_continue_matches_never_restarting() {
+    let a = rig();
+    let b = rig();
+    let (s1, _) = scenario(&a);
+    scenario(&b);
+    let b2 = open_over(&b.clock, &b.mem); // restart b mid-way
+    for (clock, sx) in [(&a.clock, &a.sx), (&b.clock, &b2)] {
+        clock.advance(5 * MIN);
+        sx.touch(&s1.id, true);
+        sx.record_brief(&s1.id, 1300, None, None);
+        let s3 = sx.mint("desk-a", Door::Ssh, "stdio");
+        assert!(s3.id.starts_with("s-3-"));
+    }
+    assert_eq!(a.sx.snapshot().sessions[&s1.id].briefs, 2);
+    assert_eq!(
+        a.sx.snapshot().sessions[&s1.id].cursor,
+        b2.snapshot().sessions[&s1.id].cursor
+    );
+    assert_eq!(a.sx.snapshot().shown, b2.snapshot().shown);
+    assert_eq!(a.sx.snapshot().retractions, b2.snapshot().retractions);
+}
+
+#[test]
+fn replay_skips_torn_unknown_and_orphan_lines() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let mem = MemOpStore::new(clock.clone());
+    let today = day_of(t0());
+    let mint = Line::Mint {
+        s: "s-4-abcd".into(),
+        a: "desk-a".into(),
+        d: Door::Ssh,
+        c: "stdio".into(),
+        t: t0(),
+    };
+    mem.push_raw(today, "{\"k\":\"b\",\"s\":\"s-9-orph\"");
+    mem.push_raw(today, &mint.encode());
+    mem.push_raw(today, r#"{"k":"z","future":1}"#);
+    mem.push_raw(
+        today,
+        &Line::Brief {
+            s: "s-77-orph".into(),
+            m: 5,
+            t: t0(),
+            f: None,
+            w: None,
+        }
+        .encode(),
+    );
+    mem.push_raw(today, "{\"k\":\"c\",\"s\":\"s-4-abcd\",\"t\":");
+    let sx = open_over(&clock, &mem);
+    let st = sx.replay_stats();
+    assert_eq!(st.lines, 2); // the mint and the orphan brief parsed
+    assert_eq!(st.skipped, 3);
+    let snap = sx.snapshot();
+    assert_eq!(snap.sessions.len(), 1);
+    assert_eq!(snap.next_n, 5);
+    assert_eq!(snap.sessions["s-4-abcd"].cursor, None);
+}
+
+#[test]
+fn start_prunes_old_days_and_keeps_live_sessions_findable() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let mem = MemOpStore::new(clock.clone());
+    let today = day_of(t0());
+    // an old unrelated line, and a session still in use whose mint line sits
+    // in the day file that falls out of retention
+    mem.push_raw(
+        today - 100,
+        &Line::Fail {
+            a: "x".into(),
+            o: "apply".into(),
+            y: "no_session".into(),
+            t: 1,
+        }
+        .encode(),
+    );
+    mem.push_raw(
+        today - 91,
+        &Line::Mint {
+            s: "s-1-abcd".into(),
+            a: "desk-a".into(),
+            d: Door::Ssh,
+            c: "stdio".into(),
+            t: t0() - 91 * MS_PER_DAY,
+        }
+        .encode(),
+    );
+    mem.push_raw(
+        today - 91,
+        &Line::Shown {
+            s: "s-1-abcd".into(),
+            i: 7,
+            v: 2,
+            m: 9,
+        }
+        .encode(),
+    );
+    mem.push_raw(
+        today,
+        &Line::Touch {
+            s: "s-1-abcd".into(),
+            t: t0() - H,
+            w: false,
+        }
+        .encode(),
+    );
+    mem.push_raw(
+        today - 90,
+        &Line::Fail {
+            a: "x".into(),
+            o: "plan".into(),
+            y: "no_session".into(),
+            t: 2,
+        }
+        .encode(),
+    );
+    let sx = open_over(&clock, &mem);
+    assert_eq!(sx.replay_stats().pruned_files, 2);
+    assert_eq!(mem.days(), [today - 90, today]);
+    assert!(sx.session("s-1-abcd").is_some());
+    // after a restart the carried-forward line still finds it
+    let again = open_over(&clock, &mem);
+    assert!(again.session("s-1-abcd").is_some());
+    assert_eq!(
+        again.session("s-1-abcd").unwrap().created_ms,
+        t0() - 91 * MS_PER_DAY
+    );
+}
+
+#[test]
+fn day_roll_prunes_during_a_long_run() {
+    let r = rig();
+    r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let today = day_of(t0());
+    r.mem.push_raw(today - 89, "{\"k\":\"q\"}");
+    // 2 days later the day-89 file is 91 days old
+    r.clock.advance(2 * MS_PER_DAY);
+    r.sx.touch("s-1-0123", false);
+    assert!(!r.mem.days().contains(&(today - 89)));
+    // a mint more than 24 h ago with no brief was dropped by the same roll
+    assert!(r.sx.session("s-1-0123").is_none());
+}
+
+// ------------------------------------------------------------ ordered writer
+
+#[test]
+fn ordered_writer_keeps_insertion_order_and_escapes() {
+    let mut o = Ordered::new();
+    o.push("v", json!("brief/2"))
+        .push("model", json!("a \"b\"\n"))
+        .push("marker", json!("m:1254"))
+        .push("a", json!({"b": [1, 2]}))
+        .push("home_zone", json!(null));
+    assert_eq!(
+        o.to_text(),
+        r#"{"v":"brief/2","model":"a \"b\"\n","marker":"m:1254","a":{"b":[1,2]},"home_zone":null}"#
+    );
+    let back: serde_json::Value = serde_json::from_str(&o.to_text()).unwrap();
+    assert_eq!(back, o.clone().into_value());
+    assert_eq!(
+        o.keys().collect::<Vec<_>>(),
+        ["v", "model", "marker", "a", "home_zone"]
+    );
+    assert_eq!(o.to_map().len(), 5);
+    assert_eq!(o.len(), 5);
+}
+
+#[test]
+fn ordered_writer_replaces_a_repeated_key_in_place_and_removes() {
+    let mut o = Ordered::new();
+    assert!(o.is_empty());
+    o.push("a", json!(1))
+        .push("b", json!(2))
+        .push("a", json!(3));
+    assert_eq!(o.to_text(), r#"{"a":3,"b":2}"#);
+    assert_eq!(o.get("b"), Some(&json!(2)));
+    assert_eq!(o.remove("a"), Some(json!(3)));
+    assert_eq!(o.remove("a"), None);
+    assert_eq!(o.to_text(), r#"{"b":2}"#);
+    assert_eq!(Ordered::new().to_text(), "{}");
+}
+
+#[test]
+fn clock_trait_object_is_usable_by_the_file_store() {
+    let c: Arc<dyn Clock> = Arc::new(ManualClock::new(5));
+    assert_eq!(c.now_ms(), 5);
+}

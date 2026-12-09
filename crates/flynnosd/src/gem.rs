@@ -120,6 +120,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "owner apply FILE",
         "plan and apply a JSON list of ops as the owner (local root only)",
     ),
+    (
+        "sextant keygen",
+        "sextant keygen [--rotate]",
+        "make the card signing key in the secrets store; prints only the key id and the public key",
+    ),
     ("version", "version", "print the version"),
     ("help", "help", "print the usage"),
 ];
@@ -149,6 +154,10 @@ pub const FLAGS: &[(&str, &str)] = &[
     (
         "--generate",
         ": secrets rotate, make a random value and print it once",
+    ),
+    (
+        "--rotate",
+        ": sextant keygen, replace the card key and keep the old public key listed",
     ),
 ];
 
@@ -214,6 +223,46 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "ssh.allow_addresses",
         "list of IPs or CIDRs the service unit may reach besides the devices' own",
+    ),
+    (
+        "sextant.gate",
+        "off|warn|enforce, default warn; restart to change",
+    ),
+    (
+        "sextant.stale_after_min",
+        "1..10080 minutes, default 240: a session whose last brief is older is stale",
+    ),
+    (
+        "sextant.stale_after_events",
+        "1..1000000, default 200: events by others since a session's cursor that make it stale",
+    ),
+    (
+        "sextant.drift_quiet",
+        "1..1000000, default 20: the drift count the footer stays quiet below",
+    ),
+    (
+        "sextant.retention_days",
+        "1..3650, default 90: day files of the operational store older than this are pruned",
+    ),
+    (
+        "sextant.budget_default",
+        "400..100000 tokens, default 8000: the brief budget when none is given",
+    ),
+    (
+        "sextant.goal",
+        "one line of text up to 200 characters, default empty: owner text on the card",
+    ),
+    (
+        "sextant.principals",
+        "list of agent names, default desk-a desk-b code hook phone runner: the known surfaces",
+    ),
+    (
+        "sextant.exempt_agents",
+        "list of agent names, default none: agents the gate never refuses",
+    ),
+    (
+        "sextant.card_key",
+        "secret name, default sextant-card-key: the card signing key in the secrets store (never the key)",
     ),
     (
         "device[].id",

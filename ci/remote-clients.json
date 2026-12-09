@@ -1,5 +1,5 @@
 {
-  "about": "Pinned public OAuth clients for remote MCP (docs/design/remote-mcp.md section 4). The server never fetches these; the client-metadata workflow compares each pin with the published document and opens an issue on a difference. Add the hosted Claude client here once its client_id URL is confirmed.",
+  "about": "Pinned public OAuth clients for remote MCP (docs/design/remote-mcp.md section 4). The server never fetches these; the client-metadata workflow compares each pin with the published document and opens an issue on a difference. The hosted Claude client is pinned from its published CIMD document (fetched 2026-12-08).",
   "clients": [
     {
       "name": "Claude Code",
@@ -7,6 +7,13 @@
       "redirect_uris": ["http://localhost/callback", "http://127.0.0.1/callback"],
       "token_endpoint_auth_method": "none",
       "grant_types": ["authorization_code", "refresh_token"]
+    },
+    {
+      "name": "Claude",
+      "client_id": "https://claude.ai/oauth/mcp-oauth-client-metadata",
+      "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+      "token_endpoint_auth_method": "none",
+      "grant_types": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"]
     }
   ]
 }

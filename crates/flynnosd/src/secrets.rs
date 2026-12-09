@@ -25,8 +25,9 @@ fn data_dir(ctx: &Ctx) -> Result<&std::path::Path, String> {
         Ok(&ctx.dirs.data)
     } else {
         Err(format!(
-            "no data dir at {} (is this the service's user and config?)",
-            ctx.dirs.data.display()
+            "no data dir at {} (config used: {}; is this the service's user and config?)",
+            ctx.dirs.data.display(),
+            ctx.config_file.display()
         ))
     }
 }

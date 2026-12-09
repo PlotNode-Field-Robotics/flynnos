@@ -1,0 +1,815 @@
+//! The in-memory sextant state (spec sections 1, 5, 6): sessions, the read
+//! log, retraction states and remembered plan targets, rebuilt at start by
+//! replaying the [`OpStore`].
+//!
+//! Every persisted change goes through one path ([`Inner::commit`]): build a
+//! [`Line`], append it, apply it to the state. Replay applies the same lines
+//! through the same function, so a replayed state equals the live one (apart
+//! from call counts between logged touches, and the two gate counters, which
+//! are not persisted).
+
+use crate::model::{
+    Counters, Door, FailWhy, RState, Resolved, Retraction, Seq, Session, SessionStatus, Shown,
+};
+use crate::store::{Line, MS_PER_DAY, OpStore, RDetail, RStep, SnapRec, day_of};
+use flynnos_items::store::{Clock, Rng};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+const LIVE_MS: i64 = 30 * 60_000;
+const ENDED_MS: i64 = MS_PER_DAY;
+const TOUCH_LOG_MS: i64 = 60_000;
+const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+
+#[derive(Clone, Debug)]
+pub struct SextantConfig {
+    /// `[sextant].retention_days`, default 90.
+    pub retention_days: u32,
+}
+
+impl Default for SextantConfig {
+    fn default() -> Self {
+        SextantConfig { retention_days: 90 }
+    }
+}
+
+/// What the start-up replay did (logged by the daemon as
+/// `sextant replay N lines in X ms`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayStats {
+    pub lines: u64,
+    pub skipped: u64,
+    pub ms: u64,
+    pub pruned_files: usize,
+}
+
+/// A copy of the persisted state, for tests and the `@sessions` registry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    pub sessions: BTreeMap<String, Session>,
+    pub shown: BTreeMap<String, BTreeMap<u64, Shown>>,
+    pub retractions: BTreeMap<String, BTreeMap<u64, Retraction>>,
+    pub next_n: u64,
+    pub counters: Counters,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AckResult {
+    Acked,
+    /// Delivered earlier and already acknowledged.
+    Already,
+    /// No such open retraction for this session.
+    Unknown,
+}
+
+#[derive(Default)]
+struct State {
+    sessions: BTreeMap<String, Session>,
+    shown: BTreeMap<String, BTreeMap<u64, Shown>>,
+    retractions: BTreeMap<String, BTreeMap<u64, Retraction>>,
+    /// plan id -> (session, targets, expires_ms); memory only.
+    plans: HashMap<String, (String, Vec<u64>, i64)>,
+    next_n: u64,
+    counters: Counters,
+    degraded: bool,
+}
+
+struct Inner {
+    st: State,
+    store: Box<dyn OpStore>,
+    last_touch_logged: BTreeMap<String, i64>,
+    last_day: i64,
+    retention_days: u32,
+}
+
+/// One per TRON holder; share it through an `Arc`.
+pub struct Sextant {
+    inner: Mutex<Inner>,
+    clock: Arc<dyn Clock>,
+    rng: Arc<dyn Rng>,
+    stats: ReplayStats,
+}
+
+/// `s-<n>-<r4>` -> n. `None` if the text is not a handle.
+pub fn parse_handle(h: &str) -> Option<u64> {
+    if h.len() > 48 {
+        return None;
+    }
+    let rest = h.strip_prefix("s-")?;
+    let (n, r4) = rest.split_once('-')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if r4.len() != 4 || !r4.bytes().all(|b| CROCKFORD.contains(&b)) {
+        return None;
+    }
+    n.parse().ok()
+}
+
+fn apply_line(st: &mut State, line: Line) {
+    match line {
+        Line::Mint { s, a, d, c, t } => {
+            if st.sessions.contains_key(&s) {
+                return; // carried-forward duplicate
+            }
+            if let Some(n) = parse_handle(&s) {
+                st.next_n = st.next_n.max(n + 1);
+            }
+            st.counters.minted += 1;
+            st.sessions.insert(
+                s.clone(),
+                Session {
+                    id: s,
+                    agent: a,
+                    door: d,
+                    conn: c,
+                    created_ms: t,
+                    last_call_ms: t,
+                    last_brief_ms: None,
+                    cursor: None,
+                    focus: None,
+                    wake: None,
+                    briefs: 0,
+                    calls: 0,
+                    writes: 0,
+                },
+            );
+        }
+        Line::Brief { s, m, t, f, w } => {
+            if let Some(x) = st.sessions.get_mut(&s) {
+                x.cursor = Some(m);
+                x.last_brief_ms = Some(t);
+                x.last_call_ms = x.last_call_ms.max(t);
+                x.briefs += 1;
+                if f.is_some() {
+                    x.focus = f;
+                }
+                if w.is_some() {
+                    x.wake = w;
+                }
+            }
+        }
+        Line::Shown { s, i, v, m } => {
+            if st.sessions.contains_key(&s) {
+                st.shown.entry(s).or_default().insert(i, Shown { v, m });
+            }
+        }
+        Line::Retract {
+            s,
+            r,
+            st: step,
+            t,
+            detail,
+        } => {
+            if !st.sessions.contains_key(&s) {
+                return;
+            }
+            match step {
+                RStep::Delivered => {
+                    if let Some(d) = detail {
+                        st.retractions.entry(s.clone()).or_default().insert(
+                            d.item,
+                            Retraction {
+                                id: r,
+                                session: s,
+                                item: d.item,
+                                class: d.class,
+                                seen_v: d.seen_v,
+                                seen_m: d.seen_m,
+                                now_v: d.now_v,
+                                seq: d.seq,
+                                changed: d.changed,
+                                was: d.was,
+                                is: d.is,
+                                by: d.by,
+                                state: RState::Delivered,
+                                delivered_ms: Some(t),
+                                acked_ms: None,
+                            },
+                        );
+                    }
+                }
+                RStep::Acked => {
+                    if let Some(x) = find_retraction(st, &s, &r)
+                        && x.state == RState::Delivered
+                    {
+                        x.state = RState::Acknowledged;
+                        x.acked_ms = Some(t);
+                        if x.class.ack_required() {
+                            st.counters.acked += 1;
+                        }
+                    }
+                }
+                RStep::Superseded => {
+                    if let Some(x) = find_retraction(st, &s, &r) {
+                        x.state = RState::Superseded;
+                    }
+                }
+            }
+        }
+        Line::Touch { s, t, w } => {
+            if let Some(x) = st.sessions.get_mut(&s) {
+                x.last_call_ms = x.last_call_ms.max(t);
+                x.calls += 1;
+                if w {
+                    x.writes += 1;
+                }
+            }
+        }
+        Line::Snap(x) => {
+            let x = *x;
+            if let Some(n) = parse_handle(&x.s) {
+                st.next_n = st.next_n.max(n + 1);
+            }
+            if !st.sessions.contains_key(&x.s) {
+                st.counters.minted += 1;
+            }
+            st.sessions.insert(
+                x.s.clone(),
+                Session {
+                    id: x.s,
+                    agent: x.a,
+                    door: x.d,
+                    conn: x.c,
+                    created_ms: x.created,
+                    last_call_ms: x.last_call,
+                    last_brief_ms: x.last_brief,
+                    cursor: x.cursor,
+                    focus: x.focus,
+                    wake: x.wake,
+                    briefs: x.briefs,
+                    calls: x.calls,
+                    writes: x.writes,
+                },
+            );
+        }
+        Line::Fail { y, .. } => {
+            if FailWhy::parse(&y).is_some() {
+                st.counters.writes_no_session += 1;
+            }
+        }
+    }
+}
+
+fn find_retraction<'a>(st: &'a mut State, session: &str, id: &str) -> Option<&'a mut Retraction> {
+    st.retractions
+        .get_mut(session)?
+        .values_mut()
+        .find(|r| r.id == id)
+}
+
+impl Inner {
+    /// Append the line (a failure only sets `degraded`) and apply it.
+    fn commit(&mut self, line: Line) {
+        match self.store.append(&line.encode()) {
+            Ok(()) => self.st.degraded = false,
+            Err(_) => self.st.degraded = true,
+        }
+        apply_line(&mut self.st, line);
+    }
+
+    /// Day roll and start-up housekeeping: fsync, prune, carry live
+    /// sessions forward, drop sessions that were never used again.
+    fn maintain(&mut self, now: i64, force: bool) -> usize {
+        let day = day_of(now);
+        if !force && day <= self.last_day {
+            return 0;
+        }
+        self.last_day = day;
+        if self.store.sync().is_err() {
+            self.st.degraded = true;
+        }
+        let pruned = match self.store.prune(now, self.retention_days) {
+            Ok(n) => n,
+            Err(_) => {
+                self.st.degraded = true;
+                0
+            }
+        };
+        self.drop_stale(now);
+        self.carry_forward(now);
+        pruned
+    }
+
+    /// A session minted before the retention cutoff has lost its mint line
+    /// to the prune. While it is still in use, re-state it (whole-session
+    /// `n` line, its read log and open retractions) in today's file. All of
+    /// these lines are idempotent on replay.
+    fn carry_forward(&mut self, now: i64) {
+        let cutoff = day_of(now) - i64::from(self.retention_days);
+        let ids: Vec<String> = self
+            .st
+            .sessions
+            .values()
+            .filter(|x| day_of(x.created_ms) < cutoff && now - x.last_call_ms < ENDED_MS)
+            .map(|x| x.id.clone())
+            .collect();
+        let mut lines = Vec::new();
+        for id in ids {
+            let x = &self.st.sessions[&id];
+            lines.push(Line::Snap(Box::new(SnapRec {
+                s: x.id.clone(),
+                a: x.agent.clone(),
+                d: x.door,
+                c: x.conn.clone(),
+                created: x.created_ms,
+                last_call: x.last_call_ms,
+                last_brief: x.last_brief_ms,
+                cursor: x.cursor,
+                focus: x.focus.clone(),
+                wake: x.wake.clone(),
+                briefs: x.briefs,
+                calls: x.calls,
+                writes: x.writes,
+            })));
+            for (i, sh) in self.st.shown.get(&id).into_iter().flatten() {
+                lines.push(Line::Shown {
+                    s: id.clone(),
+                    i: *i,
+                    v: sh.v,
+                    m: sh.m,
+                });
+            }
+            for r in self
+                .st
+                .retractions
+                .get(&id)
+                .into_iter()
+                .flat_map(|m| m.values())
+            {
+                if r.state.is_open() {
+                    lines.push(Line::Retract {
+                        s: id.clone(),
+                        r: r.id.clone(),
+                        st: RStep::Delivered,
+                        t: r.delivered_ms.unwrap_or(now),
+                        detail: Some(Box::new(RDetail {
+                            class: r.class,
+                            item: r.item,
+                            seen_v: r.seen_v,
+                            now_v: r.now_v,
+                            seq: r.seq,
+                            seen_m: r.seen_m,
+                            changed: r.changed.clone(),
+                            was: r.was.clone(),
+                            is: r.is.clone(),
+                            by: r.by.clone(),
+                        })),
+                    });
+                }
+            }
+        }
+        for l in lines {
+            if self.store.append(&l.encode()).is_err() {
+                self.st.degraded = true;
+            }
+        }
+    }
+
+    /// One brief and no further call for 24 h: dropped from memory.
+    fn drop_stale(&mut self, now: i64) {
+        let gone: Vec<String> = self
+            .st
+            .sessions
+            .values()
+            .filter(|x| x.briefs <= 1 && now - x.last_call_ms >= ENDED_MS)
+            .map(|x| x.id.clone())
+            .collect();
+        for id in &gone {
+            self.st.sessions.remove(id);
+            self.st.shown.remove(id);
+            self.st.retractions.remove(id);
+            self.last_touch_logged.remove(id);
+        }
+        // Closed-out retractions are history, not state.
+        for m in self.st.retractions.values_mut() {
+            m.retain(|_, r| {
+                r.state.is_open()
+                    || r.acked_ms.is_none_or(|a| now - a < ENDED_MS)
+                        && r.state != RState::Superseded
+            });
+        }
+        self.st.plans.retain(|_, (_, _, exp)| *exp > now);
+    }
+}
+
+impl Sextant {
+    /// Opens over `store`: replays every line, then prunes and tidies.
+    pub fn open(
+        store: Box<dyn OpStore>,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn Rng>,
+        cfg: SextantConfig,
+    ) -> std::io::Result<Sextant> {
+        let started = Instant::now();
+        let mut st = State {
+            next_n: 1,
+            ..State::default()
+        };
+        let mut stats = ReplayStats::default();
+        store.replay(&mut |l| match Line::decode(l) {
+            Some(line) => {
+                stats.lines += 1;
+                apply_line(&mut st, line);
+            }
+            None => stats.skipped += 1,
+        })?;
+        let now = clock.now_ms();
+        let mut inner = Inner {
+            st,
+            store,
+            last_touch_logged: BTreeMap::new(),
+            last_day: day_of(now),
+            retention_days: cfg.retention_days,
+        };
+        stats.pruned_files = inner.maintain(now, true);
+        stats.ms = started.elapsed().as_millis() as u64;
+        Ok(Sextant {
+            inner: Mutex::new(inner),
+            clock,
+            rng,
+            stats,
+        })
+    }
+
+    pub fn replay_stats(&self) -> ReplayStats {
+        self.stats
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Locks and runs the day-roll check against the injected clock.
+    fn enter(&self) -> (MutexGuard<'_, Inner>, i64) {
+        let now = self.clock.now_ms();
+        let mut g = self.lock();
+        g.maintain(now, false);
+        (g, now)
+    }
+
+    // ------------------------------------------------------- sessions
+
+    /// Mints `s-<n>-<r4>`: `n` from the replayed counter, `r4` Crockford
+    /// base32 from the injected rng.
+    pub fn mint(&self, agent: &str, door: Door, conn: &str) -> Session {
+        let (mut g, now) = self.enter();
+        let n = g.st.next_n.max(1);
+        let mut raw = [0u8; 4];
+        self.rng.fill(&mut raw);
+        let r4: String = raw
+            .iter()
+            .map(|b| CROCKFORD[(b & 31) as usize] as char)
+            .collect();
+        let id = format!("s-{n}-{r4}");
+        g.commit(Line::Mint {
+            s: id.clone(),
+            a: agent.to_string(),
+            d: door,
+            c: conn.to_string(),
+            t: now,
+        });
+        g.st.sessions[&id].clone()
+    }
+
+    /// Looks a handle up for `agent`. A handle only works for the agent it
+    /// was minted for.
+    pub fn resolve(&self, agent: &str, handle: Option<&str>) -> Resolved {
+        let g = self.lock();
+        let Some(h) = handle else {
+            return Resolved::Missing;
+        };
+        match g.st.sessions.get(h) {
+            None => Resolved::Unknown(h.to_string()),
+            Some(s) if s.agent != agent => Resolved::Foreign(h.to_string()),
+            Some(s) => Resolved::Ok(s.clone()),
+        }
+    }
+
+    pub fn session(&self, handle: &str) -> Option<Session> {
+        self.lock().st.sessions.get(handle).cloned()
+    }
+
+    /// A call arrived on this session. Counts it and logs a `c` line at most
+    /// once a minute per session. Returns false for an unknown handle.
+    pub fn touch(&self, handle: &str, is_write: bool) -> bool {
+        let (mut g, now) = self.enter();
+        let Some(s) = g.st.sessions.get_mut(handle) else {
+            return false;
+        };
+        s.last_call_ms = s.last_call_ms.max(now);
+        let due = g
+            .last_touch_logged
+            .get(handle)
+            .is_none_or(|t| now - *t >= TOUCH_LOG_MS);
+        if due {
+            g.last_touch_logged.insert(handle.to_string(), now);
+            // `commit` applies the line, which counts this call.
+            g.commit(Line::Touch {
+                s: handle.to_string(),
+                t: now,
+                w: is_write,
+            });
+        } else if let Some(s) = g.st.sessions.get_mut(handle) {
+            s.calls += 1;
+            if is_write {
+                s.writes += 1;
+            }
+        }
+        true
+    }
+
+    /// A brief was DELIVERED to this session: cursor, `last_brief_ms`,
+    /// `briefs`. `focus` and `wake` only replace the stored value when given.
+    pub fn record_brief(
+        &self,
+        handle: &str,
+        marker: Seq,
+        focus: Option<&str>,
+        wake: Option<&str>,
+    ) -> bool {
+        let (mut g, now) = self.enter();
+        if !g.st.sessions.contains_key(handle) {
+            return false;
+        }
+        g.commit(Line::Brief {
+            s: handle.to_string(),
+            m: marker,
+            t: now,
+            f: focus.map(str::to_string),
+            w: wake.map(str::to_string),
+        });
+        true
+    }
+
+    /// Newest brief cursor among this agent's sessions (recovery by
+    /// principal, FT-151).
+    pub fn latest_cursor(&self, agent: &str) -> Option<Seq> {
+        self.lock()
+            .st
+            .sessions
+            .values()
+            .filter(|s| s.agent == agent)
+            .filter_map(|s| s.cursor)
+            .max()
+    }
+
+    pub fn status_of(&self, s: &Session) -> SessionStatus {
+        status(s, self.clock.now_ms())
+    }
+
+    /// Sessions whose last call is under 30 minutes ago.
+    pub fn live_sessions(&self) -> Vec<Session> {
+        let now = self.clock.now_ms();
+        self.lock()
+            .st
+            .sessions
+            .values()
+            .filter(|s| status(s, now) == SessionStatus::Live)
+            .cloned()
+            .collect()
+    }
+
+    /// Live and idle sessions with their status (the `@sessions` registry).
+    pub fn registry(&self) -> Vec<(Session, SessionStatus)> {
+        let now = self.clock.now_ms();
+        self.lock()
+            .st
+            .sessions
+            .values()
+            .map(|s| (s.clone(), status(s, now)))
+            .filter(|(_, st)| *st != SessionStatus::Ended)
+            .collect()
+    }
+
+    // ------------------------------------------------------- read log
+
+    /// Logs items shown at `(version)` at `marker`. Only a changed
+    /// `(item, v)` is written to disk (R8). Returns how many were logged.
+    pub fn record_shown(&self, handle: &str, items: &[(u64, u32)], marker: Seq) -> usize {
+        let (mut g, _) = self.enter();
+        if !g.st.sessions.contains_key(handle) {
+            return 0;
+        }
+        let mut n = 0;
+        for &(i, v) in items {
+            let same =
+                g.st.shown
+                    .get(handle)
+                    .and_then(|m| m.get(&i))
+                    .is_some_and(|x| x.v == v);
+            if same {
+                continue;
+            }
+            g.commit(Line::Shown {
+                s: handle.to_string(),
+                i,
+                v,
+                m: marker,
+            });
+            n += 1;
+        }
+        n
+    }
+
+    pub fn shown(&self, handle: &str) -> BTreeMap<u64, Shown> {
+        self.lock()
+            .st
+            .shown
+            .get(handle)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn shown_item(&self, handle: &str, item: u64) -> Option<Shown> {
+        self.lock().st.shown.get(handle)?.get(&item).copied()
+    }
+
+    // ------------------------------------------------------- retractions
+
+    /// First delivery of a retraction (state becomes `Delivered`). If a
+    /// different open retraction exists for the same item it is marked
+    /// `Superseded` first. Re-delivering the same id is a no-op. Returns
+    /// false for an unknown session.
+    pub fn deliver_retraction(&self, r: &Retraction) -> bool {
+        let (mut g, now) = self.enter();
+        if !g.st.sessions.contains_key(&r.session) {
+            return false;
+        }
+        let existing =
+            g.st.retractions
+                .get(&r.session)
+                .and_then(|m| m.get(&r.item))
+                .cloned();
+        if let Some(old) = existing {
+            if old.id == r.id {
+                return true;
+            }
+            if old.state.is_open() {
+                g.commit(Line::Retract {
+                    s: r.session.clone(),
+                    r: old.id,
+                    st: RStep::Superseded,
+                    t: now,
+                    detail: None,
+                });
+            }
+        }
+        g.commit(Line::Retract {
+            s: r.session.clone(),
+            r: r.id.clone(),
+            st: RStep::Delivered,
+            t: now,
+            detail: Some(Box::new(RDetail {
+                class: r.class,
+                item: r.item,
+                seen_v: r.seen_v,
+                now_v: r.now_v,
+                seq: r.seq,
+                seen_m: r.seen_m,
+                changed: r.changed.clone(),
+                was: r.was.clone(),
+                is: r.is.clone(),
+                by: r.by.clone(),
+            })),
+        });
+        true
+    }
+
+    /// `reconcile.ack`. Only counts (`Counters::acked`) ack-required classes.
+    pub fn ack_retraction(&self, handle: &str, id: &str) -> AckResult {
+        let (mut g, now) = self.enter();
+        let found =
+            g.st.retractions
+                .get(handle)
+                .and_then(|m| m.values().find(|r| r.id == id))
+                .map(|r| r.state);
+        match found {
+            Some(RState::Delivered) => {
+                g.commit(Line::Retract {
+                    s: handle.to_string(),
+                    r: id.to_string(),
+                    st: RStep::Acked,
+                    t: now,
+                    detail: None,
+                });
+                AckResult::Acked
+            }
+            Some(RState::Acknowledged | RState::Verified) => AckResult::Already,
+            _ => AckResult::Unknown,
+        }
+    }
+
+    pub fn retraction(&self, handle: &str, id: &str) -> Option<Retraction> {
+        self.lock()
+            .st
+            .retractions
+            .get(handle)?
+            .values()
+            .find(|r| r.id == id)
+            .cloned()
+    }
+
+    /// Delivered and not yet acknowledged, in display order (class, seq, id).
+    pub fn open_retractions(&self, handle: &str) -> Vec<Retraction> {
+        let mut v: Vec<Retraction> = self
+            .lock()
+            .st
+            .retractions
+            .get(handle)
+            .map(|m| m.values().filter(|r| r.state.is_open()).cloned().collect())
+            .unwrap_or_default();
+        v.sort_by(|a, b| (a.class, a.seq, &a.id).cmp(&(b.class, b.seq, &b.id)));
+        v
+    }
+
+    // ------------------------------------------------------- failures, counters
+
+    /// A gated write had no usable session: `f` line and counter.
+    pub fn note_fail(&self, agent: &str, tool: &str, why: FailWhy) {
+        let (mut g, now) = self.enter();
+        g.commit(Line::Fail {
+            a: agent.to_string(),
+            o: tool.to_string(),
+            y: why.as_str().to_string(),
+            t: now,
+        });
+    }
+
+    pub fn counters(&self) -> Counters {
+        self.lock().st.counters
+    }
+
+    pub fn bump_gate_warned(&self) {
+        self.lock().st.counters.gate_warned += 1;
+    }
+
+    pub fn bump_gate_refused(&self) {
+        self.lock().st.counters.gate_refused += 1;
+    }
+
+    /// True while the last append failed (`health.why` store_degraded).
+    pub fn degraded(&self) -> bool {
+        self.lock().st.degraded
+    }
+
+    // ------------------------------------------------------- plans (memory only)
+
+    pub fn remember_plan(&self, plan_id: &str, handle: &str, targets: Vec<u64>, expires_ms: i64) {
+        let now = self.clock.now_ms();
+        let mut g = self.lock();
+        g.st.plans.retain(|_, (_, _, exp)| *exp > now);
+        g.st.plans.insert(
+            plan_id.to_string(),
+            (handle.to_string(), targets, expires_ms),
+        );
+    }
+
+    /// `(session, targets)` of a remembered, unexpired plan.
+    pub fn plan_targets(&self, plan_id: &str) -> Option<(String, Vec<u64>)> {
+        let now = self.clock.now_ms();
+        let g = self.lock();
+        let (s, t, exp) = g.st.plans.get(plan_id)?;
+        (*exp > now).then(|| (s.clone(), t.clone()))
+    }
+
+    pub fn forget_plan(&self, plan_id: &str) {
+        self.lock().st.plans.remove(plan_id);
+    }
+
+    // ------------------------------------------------------- misc
+
+    pub fn snapshot(&self) -> Snapshot {
+        let g = self.lock();
+        Snapshot {
+            sessions: g.st.sessions.clone(),
+            shown: g.st.shown.clone(),
+            retractions: g.st.retractions.clone(),
+            next_n: g.st.next_n,
+            counters: g.st.counters,
+        }
+    }
+
+    /// fsync (shutdown).
+    pub fn sync(&self) -> std::io::Result<()> {
+        self.lock().store.sync()
+    }
+
+    /// Explicit housekeeping (the daemon's daily tick). Returns files pruned.
+    pub fn maintain(&self) -> usize {
+        let now = self.clock.now_ms();
+        self.lock().maintain(now, true)
+    }
+}
+
+fn status(s: &Session, now: i64) -> SessionStatus {
+    let idle = now - s.last_call_ms;
+    if idle < LIVE_MS {
+        SessionStatus::Live
+    } else if idle < ENDED_MS {
+        SessionStatus::Idle
+    } else {
+        SessionStatus::Ended
+    }
+}

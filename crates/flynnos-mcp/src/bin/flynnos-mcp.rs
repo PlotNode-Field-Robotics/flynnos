@@ -120,7 +120,11 @@ fn http_token(o: &Opts) -> Option<String> {
 }
 
 /// Boot the kernel over `store` and build the tool core for `o`.
-fn build_core<S>(store: S, o: &Opts) -> Result<Arc<Core<S>>, Box<dyn std::error::Error>>
+fn build_core<S>(
+    store: S,
+    o: &Opts,
+    sextant: Option<Arc<flynnos_sextant::Sextant>>,
+) -> Result<Arc<Core<S>>, Box<dyn std::error::Error>>
 where
     S: Store + Send + 'static,
     S::Error: std::fmt::Debug,
@@ -149,7 +153,8 @@ where
             default_actor,
             time_zone: o.time_zone.clone(),
         },
-    );
+    )
+    .with_door(flynnos_mcp::hub::door_from_env());
     // the blob store: --blobs, else `blobs` beside the ledger; none for an
     // in-memory ledger without --blobs
     let dir = o.blobs.as_ref().map(std::path::PathBuf::from).or_else(|| {
@@ -177,6 +182,10 @@ where
         )?),
         None => core,
     };
+    let core = match sextant {
+        Some(x) => core.with_sextant(x),
+        None => core,
+    };
     Ok(Arc::new(core))
 }
 
@@ -185,7 +194,7 @@ where
     S: Store + Send + 'static,
     S::Error: std::fmt::Debug,
 {
-    let core = build_core(store, o)?;
+    let core = build_core(store, o, None)?;
     let server = FlynnServer { core };
     match o.http {
         None => {
@@ -344,10 +353,14 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
             session,
             read_only: o.read_only,
             time_zone: o.time_zone.clone(),
+            door: flynnos_mcp::hub::door_from_env(),
         },
         start: Some((exe, args)),
         patience: std::time::Duration::from_secs(30),
     };
+    if let Err(e) = hub::preflight(&opts.ledger) {
+        die(&e);
+    }
     eprintln!(
         "flynnos-mcp: stdio, read_only={}, via the shared ledger service",
         o.read_only
@@ -355,6 +368,37 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
     match hub::proxy(opts).await {
         Ok(()) => std::process::exit(0),
         Err(e) => die(&e),
+    }
+}
+
+/// Open the sextant store beside the ledger (`<data dir>/sextant`) with the
+/// default config. A store that cannot open is reported and the hub runs on
+/// without orientation.
+fn open_sextant(ledger: &std::path::Path) -> Option<Arc<flynnos_sextant::Sextant>> {
+    use flynnos_items::store::{Clock, OsRng, SystemClock};
+    let dir = match ledger.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    }
+    .join("sextant");
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let opened = flynnos_sextant::FileStore::open(&dir, Arc::clone(&clock)).and_then(|s| {
+        flynnos_sextant::Sextant::open(
+            Box::new(s),
+            clock,
+            Arc::new(OsRng),
+            flynnos_sextant::SextantConfig::default(),
+        )
+    });
+    match opened {
+        Ok(s) => Some(Arc::new(s)),
+        Err(e) => {
+            eprintln!(
+                "flynnos-mcp: hub: sextant store {} not opened: {e}",
+                dir.display()
+            );
+            None
+        }
     }
 }
 
@@ -454,10 +498,13 @@ async fn run_hub(o: &Opts) -> ! {
     let mut ho = o.clone();
     ho.agent = None;
     ho.human = false;
+    // Orientation: the forked hub (no flynnosd) uses the default sextant
+    // config and the same day-file store under its data dir.
+    let sextant = open_sextant(&path);
     let booted = tokio::task::spawn_blocking(move || {
         let fs = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse)
             .map_err(|e| format!("ledger does not open: {e}"))?;
-        build_core(fs, &ho).map_err(|e| e.to_string())
+        build_core(fs, &ho, sextant).map_err(|e| e.to_string())
     })
     .await;
     let path = std::path::absolute(p).unwrap_or_default();
@@ -482,6 +529,11 @@ async fn run_hub(o: &Opts) -> ! {
     hub::unbind(&path);
     if let Err(e) = core.tron.sync() {
         eprintln!("flynnos-mcp: hub: final sync failed: {e}");
+    }
+    if let Some(s) = &core.sextant
+        && let Err(e) = s.sync()
+    {
+        eprintln!("flynnos-mcp: hub: sextant sync failed: {e}");
     }
     eprintln!("flynnos-mcp: hub: {why}, exiting");
     std::process::exit(0)

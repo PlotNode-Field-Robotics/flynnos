@@ -1,25 +1,29 @@
-# Two stages. The first builds the static (musl) binary from source in the
-# Rust Alpine image; the second is the Home Assistant base image, which has
-# bashio for the run script. The Supervisor builds this on the device (there is
-# no prebuilt image), so the first build takes a few minutes.
+# Build context: the REPOSITORY ROOT, not this folder. The workflow
+# .github/workflows/addon-images.yml builds it with
+#   docker build -f addons/eg4-reader/Dockerfile .
+# so the binary is compiled from the checkout of the same commit (nothing is
+# fetched at build time) and pushed to ghcr.io/plotnode-field-robotics/<arch>-addon-eg4-reader.
+# Home Assistant pulls that image (config.yaml sets `image:`); the Supervisor
+# does not build this file on the device any more.
 #
-# The Supervisor's build context is only this folder, so the source is fetched
-# from GitHub at EG4_REPO / EG4_REF. Pin EG4_REF to a tag or a commit when you
-# release (see README, "Releasing").
-# Supervisor 2026.04+ no longer passes BUILD_FROM: this default is what is used.
-ARG BUILD_FROM=ghcr.io/home-assistant/base:3.24
-
-FROM docker.io/library/rust:1.97-alpine AS build
-ARG EG4_REPO=https://github.com/PlotNode-Field-Robotics/flynnos.git
-ARG EG4_REF=main
-RUN apk add --no-cache git musl-dev
+# Two stages: a Rust Alpine builder makes the static (musl) binary, then the
+# Home Assistant base image (has bashio for run.sh) gets the binary and run.sh.
+# Both images are pinned by digest (multi-arch indexes: amd64 and arm64).
+# No BUILD_FROM argument: the image is built here, not by the Supervisor, and a
+# plain FROM line is what Dependabot (docker, /addons/eg4-reader) can update.
+FROM docker.io/library/rust:1.100-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
+# build-base: rustls' `ring` provider compiles a little C and assembly.
+RUN apk add --no-cache musl-dev build-base
 WORKDIR /src
-RUN git clone --depth 1 --branch "${EG4_REF}" "${EG4_REPO}" . \
- && cargo build --release --locked -p eg4-reader \
+COPY . .
+RUN cargo build --release --locked -p eg4-reader \
  && strip target/release/eg4-reader
 
-FROM ${BUILD_FROM}
+FROM ghcr.io/home-assistant/base:3.24-2026.11.1@sha256:5021aac8a4b7f2a1397e23a9749dfe9f736463ffa471df6b200216c68d530fe6
+LABEL org.opencontainers.image.source="https://github.com/PlotNode-Field-Robotics/flynnos" \
+      org.opencontainers.image.description="FlynnOS Home Assistant app: eg4-reader" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
 COPY --from=build /src/target/release/eg4-reader /usr/local/bin/eg4-reader
-COPY run.sh /run.sh
+COPY addons/eg4-reader/run.sh /run.sh
 RUN chmod a+x /run.sh
 CMD [ "/run.sh" ]
