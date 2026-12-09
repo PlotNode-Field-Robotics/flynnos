@@ -1,0 +1,642 @@
+//! Synthetic repositories only (`example/app`, `example/lab`).
+
+use super::*;
+use std::hash::{Hash, Hasher};
+
+const T0: &str = "2026-01-10T12:00:00Z";
+
+fn ms(s: &str) -> i64 {
+    parse_time(s).unwrap()
+}
+
+/// A fake GitHub. `set` takes every PR and every run of a repository and
+/// serves them the way the five lists ask: open PRs, closed PRs, main's runs
+/// (filtered by branch only, so the crate's own guards are what keep pull
+/// request and fork runs out), all runs, releases. Counts calls and 304s.
+#[derive(Default)]
+struct Fake {
+    pages: HashMap<String, (String, String)>,
+    fail: Option<String>,
+    calls: usize,
+    not_modified: usize,
+}
+
+fn etag_of(body: &str) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut h);
+    format!("\"{:x}\"", h.finish())
+}
+
+impl Fake {
+    fn put(&mut self, path: String, body: String) {
+        let e = etag_of(&body);
+        self.pages.insert(path, (e, body));
+    }
+
+    fn set(&mut self, repo: &str, prs: Value, runs: Value, rels: Value) {
+        let cfg = RepoCfg::new(repo, "t");
+        let [open, closed, main, all, rel] = cfg.paths();
+        let prs = prs.as_array().cloned().unwrap_or_default();
+        let runs = runs.as_array().cloned().unwrap_or_default();
+        let (o, c): (Vec<Value>, Vec<Value>) = prs.into_iter().partition(|p| p["state"] == "open");
+        let m: Vec<Value> = runs
+            .iter()
+            .filter(|r| r["head_branch"] == "main")
+            .cloned()
+            .collect();
+        self.put(open, Value::Array(o).to_string());
+        self.put(closed, Value::Array(c).to_string());
+        self.put(main, json!({ "workflow_runs": m }).to_string());
+        self.put(all, json!({ "workflow_runs": runs }).to_string());
+        self.put(rel, rels.to_string());
+    }
+}
+
+impl Http for Fake {
+    fn get(&mut self, path: &str, etag: Option<&str>) -> Result<Resp, String> {
+        self.calls += 1;
+        if let Some(f) = &self.fail
+            && path.contains(f.as_str())
+        {
+            return Ok(Resp {
+                status: 502,
+                etag: None,
+                body: String::new(),
+            });
+        }
+        let Some((e, b)) = self.pages.get(path) else {
+            return Ok(Resp {
+                status: 404,
+                etag: None,
+                body: String::new(),
+            });
+        };
+        if etag == Some(e.as_str()) {
+            self.not_modified += 1;
+            return Ok(Resp {
+                status: 304,
+                etag: Some(e.clone()),
+                body: String::new(),
+            });
+        }
+        Ok(Resp {
+            status: 200,
+            etag: Some(e.clone()),
+            body: b.clone(),
+        })
+    }
+}
+
+fn pr(n: u64, title: &str, state: &str, merged: Option<&str>) -> Value {
+    json!({"number": n, "title": title, "state": state, "draft": false,
+           "merged_at": merged, "user": {"login": "bot"}, "head": {"ref": format!("b-{n}")},
+           "updated_at": merged.unwrap_or(T0), "body": "Sea: FT-7"})
+}
+
+/// A run on `branch`; `event` push from the repo itself unless said.
+fn run(id: u64, branch: &str, status: &str, concl: Option<&str>, at: &str) -> Value {
+    json!({"id": id, "name": "ci", "head_branch": branch, "event": "push",
+           "head_repository": {"full_name": "example/app"},
+           "status": status, "conclusion": concl, "created_at": at, "updated_at": at,
+           "html_url": format!("https://example.invalid/run/{id}")})
+}
+
+fn two() -> Vec<RepoCfg> {
+    vec![
+        RepoCfg::new("example/app", "core"),
+        RepoCfg::new("example/lab", "lab"),
+    ]
+}
+
+fn lines(b: &Value) -> Vec<String> {
+    b["since"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["line"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn times_parse_like_github_writes_them() {
+    assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(parse_time("1970-01-02T00:00:01Z"), Some(86_401_000));
+    assert_eq!(parse_time("2000-03-01T00:00:00Z"), Some(951_868_800_000));
+    assert_eq!(
+        parse_time("2026-12-09T17:42:09.123Z"),
+        parse_time("2026-12-09T17:42:09+00:00")
+    );
+    assert!(parse_time("2024-02-29T00:00:00Z").is_some());
+    assert_eq!(parse_time("2026-02-29T00:00:00Z"), None);
+    assert_eq!(parse_time("2026-04-31T00:00:00Z"), None);
+    assert_eq!(parse_time("2026-12-09 17:42:09Z"), None);
+    assert_eq!(parse_time("2026-13-09T17:42:09Z"), None);
+    assert_eq!(parse_time("2026-12-09T17:42:09-07:00"), None);
+    assert_eq!(parse_time(""), None);
+}
+
+#[test]
+fn ticket_references_are_whole_ids_only() {
+    assert_eq!(
+        ft_refs("Fix (FT-12, FT-3) and FT-12 again; see ft-4"),
+        vec!["FT-12", "FT-3"]
+    );
+    assert!(ft_refs("XFT-1 FT- FT-2a FT_3 aFT-5").is_empty());
+    assert_eq!(ft_refs("branch ft/FT-07-x"), vec!["FT-7"]);
+    assert_eq!(ft_refs("FT-9"), vec!["FT-9"]);
+    assert!(ft_refs("FT-0000").is_empty());
+}
+
+#[test]
+fn outside_titles_are_one_short_line() {
+    assert_eq!(clean("  a\nb\tc\u{7}  "), "a b c");
+    assert_eq!(clean("x\u{202e}y\u{200b}z"), "x y z");
+    let long = "x".repeat(500);
+    let c = clean(&long);
+    assert_eq!(c.chars().count(), TITLE_CHARS);
+    assert!(c.ends_with('…'));
+}
+
+#[test]
+fn a_merge_is_reported_once_and_etags_save_the_rate_limit() {
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([
+            pr(1, "add x (FT-5)", "closed", Some("2026-01-10T11:00:00Z")),
+            pr(2, "open one", "open", None)
+        ]),
+        json!([]),
+        json!([]),
+    );
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    let now = ms(T0);
+    let ev = p.poll(&mut gh, now);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].line(), "PR #1 merged in app (core): add x (FT-5)");
+    match &ev[0].kind {
+        EventKind::Merged { refs, .. } => assert_eq!(refs, &vec!["FT-5", "FT-7"]),
+        k => panic!("{k:?}"),
+    }
+    // nothing changed: five 304s, no new events
+    assert!(p.poll(&mut gh, now + 60_000).is_empty());
+    assert_eq!(gh.not_modified, 5);
+    assert_eq!(gh.calls, 10);
+    // a new merge appears
+    gh.set(
+        "example/app",
+        json!([
+            pr(2, "open one", "closed", Some("2026-01-10T12:01:30Z")),
+            pr(1, "add x (FT-5)", "closed", Some("2026-01-10T11:00:00Z"))
+        ]),
+        json!([]),
+        json!([]),
+    );
+    let ev = p.poll(&mut gh, now + 120_000);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].key(), "example/app#2:merged");
+    assert_eq!(p.brief_section(0, now, None)["open_prs_total"], 0);
+}
+
+#[test]
+fn a_first_look_reaches_back_one_day_only() {
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([
+            pr(1, "old", "closed", Some("2026-01-08T12:00:00Z")),
+            pr(2, "closed unmerged", "closed", None)
+        ]),
+        json!([]),
+        json!([{"tag_name": "v1", "published_at": "2026-01-10T10:00:00Z", "draft": false},
+               {"tag_name": "v2-draft", "published_at": "2026-01-10T10:30:00Z", "draft": true}]),
+    );
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    let ev = p.poll(&mut gh, ms(T0));
+    let l: Vec<String> = ev.iter().map(Event::line).collect();
+    assert_eq!(l, vec!["app released v1"]);
+}
+
+#[test]
+fn a_late_event_within_the_slack_is_still_reported_once() {
+    let mut gh = Fake::default();
+    gh.set("example/app", json!([]), json!([]), json!([]));
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    p.poll(&mut gh, ms(T0));
+    // a merge stamped 30 min before the last poll shows up only now
+    gh.set(
+        "example/app",
+        json!([
+            pr(4, "late", "closed", Some("2026-01-10T11:30:00Z")),
+            pr(3, "too old", "closed", Some("2026-01-10T10:30:00Z"))
+        ]),
+        json!([]),
+        json!([]),
+    );
+    let ev = p.poll(&mut gh, ms(T0) + 60_000);
+    assert_eq!(
+        ev.iter().map(Event::key).collect::<Vec<_>>(),
+        vec!["example/app#4:merged"]
+    );
+    assert!(p.poll(&mut gh, ms(T0) + 120_000).is_empty());
+}
+
+#[test]
+fn main_red_then_green_and_only_mains_own_pushes_count() {
+    let mut gh = Fake::default();
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    let mut fork = run(
+        9,
+        "main",
+        "completed",
+        Some("failure"),
+        "2026-01-10T11:40:00Z",
+    );
+    fork["event"] = json!("pull_request");
+    fork["head_repository"]["full_name"] = json!("stranger/app");
+    let mut pr_run = run(
+        10,
+        "main",
+        "completed",
+        Some("failure"),
+        "2026-01-10T11:45:00Z",
+    );
+    pr_run["event"] = json!("pull_request");
+    gh.set(
+        "example/app",
+        json!([]),
+        json!([
+            run(
+                3,
+                "main",
+                "completed",
+                Some("success"),
+                "2026-01-10T11:00:00Z"
+            ),
+            run(
+                4,
+                "feature",
+                "completed",
+                Some("failure"),
+                "2026-01-10T11:30:00Z"
+            ),
+            fork,
+            pr_run
+        ]),
+        json!([]),
+    );
+    assert!(
+        p.poll(&mut gh, ms(T0)).is_empty(),
+        "green at first look is quiet"
+    );
+    assert_eq!(p.brief_section(0, ms(T0), None)["main_red"], json!([]));
+    gh.set(
+        "example/app",
+        json!([]),
+        json!([
+            run(
+                5,
+                "main",
+                "completed",
+                Some("failure"),
+                "2026-01-10T12:02:00Z"
+            ),
+            run(6, "main", "in_progress", None, "2026-01-10T12:03:00Z"),
+            run(
+                3,
+                "main",
+                "completed",
+                Some("success"),
+                "2026-01-10T11:00:00Z"
+            )
+        ]),
+        json!([]),
+    );
+    let ev = p.poll(&mut gh, ms(T0) + 240_000);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].line(), "CI red on app's main (ci)");
+    let b = p.brief_section(0, ms(T0) + 240_000, None);
+    assert_eq!(b["main_red"], json!([{"repo": "app", "workflow": "ci"}]));
+    assert_eq!(b["runs"]["running"], 1);
+    assert!(
+        p.poll(&mut gh, ms(T0) + 300_000).is_empty(),
+        "still red: nothing new"
+    );
+    // a re-run of an older run finishing late, and a cancelled run, decide
+    // nothing; a newer success turns it green
+    let mut rerun = run(
+        3,
+        "main",
+        "completed",
+        Some("success"),
+        "2026-01-10T11:00:00Z",
+    );
+    rerun["updated_at"] = json!("2026-01-10T12:30:00Z");
+    gh.set(
+        "example/app",
+        json!([]),
+        json!([
+            run(
+                8,
+                "main",
+                "completed",
+                Some("cancelled"),
+                "2026-01-10T12:20:00Z"
+            ),
+            run(
+                5,
+                "main",
+                "completed",
+                Some("failure"),
+                "2026-01-10T12:02:00Z"
+            ),
+            rerun
+        ]),
+        json!([]),
+    );
+    assert!(p.poll(&mut gh, ms(T0) + 1_900_000).is_empty());
+    gh.set(
+        "example/app",
+        json!([]),
+        json!([
+            run(
+                11,
+                "main",
+                "completed",
+                Some("success"),
+                "2026-01-10T12:40:00Z"
+            ),
+            run(
+                5,
+                "main",
+                "completed",
+                Some("failure"),
+                "2026-01-10T12:02:00Z"
+            )
+        ]),
+        json!([]),
+    );
+    let ev = p.poll(&mut gh, ms(T0) + 2_500_000);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].line(), "CI green again on app's main (ci)");
+    assert_eq!(p.brief_section(0, 0, None)["main_red"], json!([]));
+}
+
+#[test]
+fn a_workflow_gone_while_red_drops_out_after_two_weeks() {
+    let mut gh = Fake::default();
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    gh.set(
+        "example/app",
+        json!([]),
+        json!([run(
+            5,
+            "main",
+            "completed",
+            Some("failure"),
+            "2026-01-10T11:00:00Z"
+        )]),
+        json!([]),
+    );
+    p.poll(&mut gh, ms(T0));
+    assert_eq!(
+        p.brief_section(0, 0, None)["main_red"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    gh.set("example/app", json!([]), json!([]), json!([]));
+    p.poll(&mut gh, ms(T0) + WORKFLOW_GONE_MS - 3_600_001);
+    assert_eq!(
+        p.brief_section(0, 0, None)["main_red"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    p.poll(&mut gh, ms(T0) + WORKFLOW_GONE_MS);
+    assert_eq!(p.brief_section(0, 0, None)["main_red"], json!([]));
+}
+
+#[test]
+fn a_quiet_main_that_is_still_red_stays_red_and_case_does_not_matter() {
+    let mut gh = Fake::default();
+    // configured in another case than GitHub reports it
+    let mut p = Periscope::new(vec![RepoCfg::new("Example/App", "core")]);
+    let mut r = run(
+        5,
+        "main",
+        "completed",
+        Some("failure"),
+        "2026-01-10T11:00:00Z",
+    );
+    r["head_repository"]["full_name"] = json!("example/app");
+    gh.set("Example/App", json!([]), json!([r]), json!([]));
+    assert_eq!(p.poll(&mut gh, ms(T0)).len(), 1);
+    // a month later, nothing pushed since: main is still red
+    p.poll(&mut gh, ms(T0) + 2 * WORKFLOW_GONE_MS);
+    assert_eq!(
+        p.brief_section(0, 0, None)["main_red"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_failing_repo_keeps_its_projection_and_says_why() {
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([pr(2, "open one", "open", None)]),
+        json!([]),
+        json!([]),
+    );
+    gh.set(
+        "example/lab",
+        json!([pr(9, "lab work", "open", None)]),
+        json!([]),
+        json!([]),
+    );
+    let mut p = Periscope::new(two());
+    p.poll(&mut gh, ms(T0));
+    gh.fail = Some("example/lab/actions".into());
+    p.poll(&mut gh, ms(T0) + 60_000);
+    let b = p.brief_section(0, ms(T0) + 90_000, None);
+    assert_eq!(b["errors"][0]["repo"], "lab");
+    assert!(
+        b["errors"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 502")
+    );
+    assert_eq!(b["open_prs_total"], 2, "the old projection stays");
+    assert_eq!(b["age_s"], 90, "the oldest good poll counts");
+}
+
+#[test]
+fn a_bad_reply_is_never_served_again_from_a_304() {
+    let mut gh = Fake::default();
+    gh.set("example/app", json!([]), json!([]), json!([]));
+    let cfg = RepoCfg::new("example/app", "core");
+    gh.put(cfg.paths()[0].clone(), "not json".into());
+    let mut p = Periscope::new(vec![cfg.clone()]);
+    p.poll(&mut gh, ms(T0));
+    assert!(
+        p.state["example/app"]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("pulls")
+    );
+    assert!(
+        p.cache.is_empty(),
+        "nothing cached from a poll that did not parse"
+    );
+    gh.put(
+        cfg.paths()[0].clone(),
+        json!([pr(2, "o", "open", None)]).to_string(),
+    );
+    p.poll(&mut gh, ms(T0) + 60_000);
+    assert_eq!(p.state["example/app"].error, None);
+    assert_eq!(p.brief_section(0, 0, None)["open_prs_total"], 1);
+}
+
+#[test]
+fn since_counts_from_when_it_was_noticed() {
+    // an agent briefed at T; a merge at T-30 s is polled at T+30 s: its
+    // next brief (since T) must still show it
+    let mut gh = Fake::default();
+    gh.set("example/app", json!([]), json!([]), json!([]));
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    p.poll(&mut gh, ms(T0) - 60_000);
+    gh.set(
+        "example/app",
+        json!([pr(1, "m", "closed", Some("2026-01-10T11:59:30Z"))]),
+        json!([]),
+        json!([]),
+    );
+    p.poll(&mut gh, ms(T0) + 30_000);
+    assert_eq!(
+        lines(&p.brief_section(ms(T0), ms(T0) + 40_000, None)),
+        vec!["PR #1 merged in app (core): m"]
+    );
+    assert!(lines(&p.brief_section(ms(T0) + 30_000, ms(T0) + 40_000, None)).is_empty());
+}
+
+#[test]
+fn brief_shows_the_newest_first_and_the_other_teams_prs() {
+    let mut gh = Fake::default();
+    // the first repository's merge is the newer one: order must still be by time
+    gh.set(
+        "example/app",
+        json!([
+            pr(1, "core merge", "closed", Some("2026-01-10T11:40:00Z")),
+            pr(2, "core open", "open", None)
+        ]),
+        json!([]),
+        json!([]),
+    );
+    gh.set(
+        "example/lab",
+        json!([
+            pr(5, "lab merge", "closed", Some("2026-01-10T11:30:00Z")),
+            pr(6, "lab\nopen", "open", None)
+        ]),
+        json!([]),
+        json!([]),
+    );
+    let mut p = Periscope::new(two());
+    p.poll(&mut gh, ms(T0));
+    let all = p.brief_section(0, ms(T0), None);
+    assert_eq!(
+        lines(&all),
+        vec![
+            "PR #1 merged in app (core): core merge",
+            "PR #5 merged in lab (lab): lab merge"
+        ]
+    );
+    assert_eq!(all["open_prs_total"], 2);
+    assert!(all["source"].as_str().unwrap().contains("outside text"));
+    let mine = p.brief_section(0, ms(T0), Some("core"));
+    assert_eq!(
+        mine["open_prs"],
+        json!([{"repo": "lab", "team": "lab", "pr": 6,
+                                         "title": "lab open", "draft": false}])
+    );
+    let evs: Vec<i64> = p.events().map(|e| e.at_ms).collect();
+    assert!(
+        evs.windows(2).all(|w| w[0] <= w[1]),
+        "kept oldest first: {evs:?}"
+    );
+}
+
+#[test]
+fn a_restart_reports_nothing_twice_and_drops_removed_repos() {
+    let mut gh = Fake::default();
+    gh.set(
+        "example/app",
+        json!([
+            pr(1, "m", "closed", Some("2026-01-10T11:00:00Z")),
+            pr(2, "o", "open", None)
+        ]),
+        json!([run(
+            5,
+            "main",
+            "completed",
+            Some("failure"),
+            "2026-01-10T11:50:00Z"
+        )]),
+        json!([]),
+    );
+    gh.set(
+        "example/lab",
+        json!([pr(5, "l", "closed", Some("2026-01-10T11:30:00Z"))]),
+        json!([]),
+        json!([]),
+    );
+    let mut p = Periscope::new(two());
+    assert_eq!(p.poll(&mut gh, ms(T0)).len(), 3);
+    let text = p.to_json().to_string();
+    let saved: Value = serde_json::from_str(&text).unwrap();
+    let mut q = Periscope::from_json(vec![RepoCfg::new("example/app", "core")], &saved);
+    assert_eq!(q.events().count(), 2, "lab's event dropped with its repo");
+    assert_eq!(q.brief_section(0, ms(T0), None)["open_prs_total"], 1);
+    assert_eq!(
+        q.brief_section(0, ms(T0), None)["main_red"],
+        json!([{"repo": "app", "workflow": "ci"}])
+    );
+    // ETags are not saved: everything is read again, nothing reported again
+    let before = gh.calls;
+    assert!(q.poll(&mut gh, ms(T0) + 60_000).is_empty());
+    assert_eq!(gh.calls - before, 5);
+    // an old or broken file starts fresh rather than failing
+    assert_eq!(
+        Periscope::from_json(two(), &json!({"periscope": 1}))
+            .events()
+            .count(),
+        0
+    );
+    assert_eq!(
+        Periscope::from_json(two(), &json!(null)).events().count(),
+        0
+    );
+}
+
+#[test]
+fn events_round_trip_through_json() {
+    let e = Event {
+        repo: "example/app".into(),
+        team: "core".into(),
+        at_ms: 5,
+        seen_ms: 9,
+        kind: EventKind::MainRed {
+            workflow: "ci".into(),
+            url: "u".into(),
+        },
+    };
+    assert_eq!(Event::from_json(&e.to_json()), Some(e));
+    assert_eq!(Event::from_json(&json!({"kind": "other"})), None);
+}

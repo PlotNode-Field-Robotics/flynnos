@@ -1,0 +1,909 @@
+//! PERISCOPE core (orientation Stage 5): GitHub as observed facts.
+//!
+//! Agents should never need to check GitHub themselves. A small task on
+//! ARCADE calls [`Periscope::poll`] about once a minute with a read-only
+//! token behind an [`Http`] transport. Per repository it reads five REST
+//! lists: open pull requests, recently updated pull requests (for merges),
+//! main's own push runs (for main's colour), all recent runs (for the
+//! queue) and releases. Each carries its ETag, so an unchanged list costs a
+//! `304` and no rate limit.
+//!
+//! What comes back is kept two ways:
+//!
+//! - **the projection** ([`RepoState`]): live state, replaced every poll,
+//!   never authority and never chained;
+//! - **events** ([`Event`]): the few meaningful changes worth a line in
+//!   `brief` and a ledger record: a merge, main going red or green again, a
+//!   release. Each event is emitted once ([`Periscope`] remembers what it has
+//!   seen, and never reaches further back than its last good poll).
+//!
+//! [`ft_refs`] finds the `FT-n` tickets a pull request names (auto-link), and
+//! [`Periscope::brief_section`] is the `github` block of `brief`. Titles are
+//! outside text (RL-52): [`clean`] strips control characters and caps them,
+//! and the block says where its text comes from.
+//!
+//! The crate does no I/O: the transport, the clock and the file the state is
+//! saved to belong to the caller. Tests use synthetic repositories only.
+
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+/// How far back a repository's first poll may report events from.
+pub const FIRST_LOOK_MS: i64 = 24 * 3600 * 1000;
+/// Slack before the last good poll: events stamped up to this much earlier
+/// (GitHub's clocks, slow merges) are still reported if not seen.
+pub const SLACK_MS: i64 = 3600 * 1000;
+/// Events kept for `brief` (oldest dropped first).
+pub const KEEP_EVENTS: usize = 200;
+/// Seen keys remembered (all kinds together), oldest dropped first.
+pub const KEEP_SEEN: usize = 500;
+/// The most lines one `brief` section lists.
+pub const BRIEF_LINES: usize = 10;
+/// A workflow with no run on main for this long drops out of main's colour.
+pub const WORKFLOW_GONE_MS: i64 = 14 * 24 * 3600 * 1000;
+/// Titles are outside text: at most this many characters reach `brief`.
+pub const TITLE_CHARS: usize = 120;
+
+/// Bidi overrides and zero-width characters (Unicode format characters
+/// that can disguise text).
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{00ad}')
+}
+
+/// Outside text made safe to show on one line: control characters become
+/// spaces, and it is cut to [`TITLE_CHARS`].
+pub fn clean(text: &str) -> String {
+    let t: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() || invisible(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let t = t.trim();
+    if t.chars().count() <= TITLE_CHARS {
+        return t.to_string();
+    }
+    let mut cut: String = t.chars().take(TITLE_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// One repository to watch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepoCfg {
+    /// `owner/name`.
+    pub repo: String,
+    /// Which team works there (for "the other team's open PRs").
+    pub team: String,
+    /// The default branch, whose CI colour counts.
+    pub main: String,
+}
+
+impl RepoCfg {
+    pub fn new(repo: &str, team: &str) -> RepoCfg {
+        RepoCfg {
+            repo: repo.to_string(),
+            team: team.to_string(),
+            main: "main".to_string(),
+        }
+    }
+
+    /// The short name (`flynnos` for `org/flynnos`).
+    pub fn name(&self) -> &str {
+        self.repo.rsplit('/').next().unwrap_or(&self.repo)
+    }
+
+    /// The five lists one poll reads, in order.
+    pub fn paths(&self) -> [String; 5] {
+        let r = &self.repo;
+        [
+            format!("/repos/{r}/pulls?state=open&per_page=100"),
+            format!("/repos/{r}/pulls?state=closed&sort=updated&direction=desc&per_page=30"),
+            format!(
+                "/repos/{r}/actions/runs?branch={}&event=push&per_page=30",
+                self.main
+            ),
+            format!("/repos/{r}/actions/runs?per_page=30"),
+            format!("/repos/{r}/releases?per_page=5"),
+        ]
+    }
+}
+
+/// A transport reply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resp {
+    pub status: u16,
+    pub etag: Option<String>,
+    pub body: String,
+}
+
+/// The caller's HTTP: GET `path` (from `/repos/…`) on the GitHub API with
+/// `If-None-Match: etag` when given.
+pub trait Http {
+    fn get(&mut self, path: &str, etag: Option<&str>) -> Result<Resp, String>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pr {
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub branch: String,
+    pub draft: bool,
+    /// `open`, `merged` or `closed`.
+    pub state: &'static str,
+    pub updated_ms: i64,
+    pub merged_ms: Option<i64>,
+    /// The `FT-n` tickets named in the title, branch or body.
+    pub refs: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub id: u64,
+    pub workflow: String,
+    pub branch: String,
+    /// `push`, `pull_request`, `schedule`, …
+    pub event: String,
+    /// The repository the run's code came from (`owner/name`).
+    pub head_repo: String,
+    /// `queued`, `in_progress`, `completed`, …
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    pub tag: String,
+    pub published_ms: i64,
+}
+
+/// The live projection of one repository.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RepoState {
+    /// Open pull requests (all of them, up to 100).
+    pub open: Vec<Pr>,
+    /// Recently updated closed pull requests (merged or not).
+    pub closed: Vec<Pr>,
+    /// Main's own push runs, newest first.
+    pub main_runs: Vec<Run>,
+    /// All recent runs, for the queue.
+    pub runs: Vec<Run>,
+    pub releases: Vec<Release>,
+    /// When the last poll that read everything finished.
+    pub polled_ms: Option<i64>,
+    /// The last poll's problem, if it had one.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventKind {
+    Merged {
+        pr: u64,
+        title: String,
+        refs: Vec<String>,
+    },
+    MainRed {
+        workflow: String,
+        url: String,
+    },
+    MainGreen {
+        workflow: String,
+    },
+    Release {
+        tag: String,
+    },
+}
+
+/// One meaningful change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    pub repo: String,
+    pub team: String,
+    /// When it happened on GitHub (ms).
+    pub at_ms: i64,
+    /// When PERISCOPE noticed it (ms): what "since you looked" compares, so
+    /// poll lag never hides an event.
+    pub seen_ms: i64,
+    pub kind: EventKind,
+}
+
+impl Event {
+    /// The plain line `brief` shows (titles cleaned).
+    pub fn line(&self) -> String {
+        let name = self.repo.rsplit('/').next().unwrap_or(&self.repo);
+        match &self.kind {
+            EventKind::Merged { pr, title, .. } => {
+                format!(
+                    "PR #{pr} merged in {name} ({}): {}",
+                    self.team,
+                    clean(title)
+                )
+            }
+            EventKind::MainRed { workflow, .. } => {
+                format!("CI red on {name}'s main ({})", clean(workflow))
+            }
+            EventKind::MainGreen { workflow } => {
+                format!("CI green again on {name}'s main ({})", clean(workflow))
+            }
+            EventKind::Release { tag } => format!("{name} released {}", clean(tag)),
+        }
+    }
+
+    /// A stable key: the same change always has the same key.
+    pub fn key(&self) -> String {
+        match &self.kind {
+            EventKind::Merged { pr, .. } => format!("{}#{pr}:merged", self.repo),
+            EventKind::MainRed { workflow, .. } => {
+                format!("{}:{workflow}:red@{}", self.repo, self.at_ms)
+            }
+            EventKind::MainGreen { workflow } => {
+                format!("{}:{workflow}:green@{}", self.repo, self.at_ms)
+            }
+            EventKind::Release { tag } => format!("{}@{tag}", self.repo),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({"repo": self.repo, "team": self.team, "at": self.at_ms,
+                           "seen": self.seen_ms, "line": self.line()});
+        match &self.kind {
+            EventKind::Merged { pr, title, refs } => {
+                v["kind"] = json!("merged");
+                v["pr"] = json!(pr);
+                v["title"] = json!(title);
+                v["refs"] = json!(refs);
+            }
+            EventKind::MainRed { workflow, url } => {
+                v["kind"] = json!("main_red");
+                v["workflow"] = json!(workflow);
+                v["url"] = json!(url);
+            }
+            EventKind::MainGreen { workflow } => {
+                v["kind"] = json!("main_green");
+                v["workflow"] = json!(workflow);
+            }
+            EventKind::Release { tag } => {
+                v["kind"] = json!("release");
+                v["tag"] = json!(tag);
+            }
+        }
+        v
+    }
+
+    pub fn from_json(v: &Value) -> Option<Event> {
+        let s = |k: &str| v[k].as_str().map(str::to_string);
+        let kind = match v["kind"].as_str()? {
+            "merged" => EventKind::Merged {
+                pr: v["pr"].as_u64()?,
+                title: s("title")?,
+                refs: strings(&v["refs"]),
+            },
+            "main_red" => EventKind::MainRed {
+                workflow: s("workflow")?,
+                url: s("url").unwrap_or_default(),
+            },
+            "main_green" => EventKind::MainGreen {
+                workflow: s("workflow")?,
+            },
+            "release" => EventKind::Release { tag: s("tag")? },
+            _ => return None,
+        };
+        let at_ms = v["at"].as_i64()?;
+        Some(Event {
+            repo: s("repo")?,
+            team: s("team")?,
+            at_ms,
+            seen_ms: v["seen"].as_i64().unwrap_or(at_ms),
+            kind,
+        })
+    }
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.as_str().map(str::to_string))
+        .collect()
+}
+
+/// `2026-12-09T17:42:09Z` (or with `.sss`, or `+00:00`) as ms since the epoch.
+pub fn parse_time(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| -> Option<i64> { s.get(r)?.parse().ok() };
+    let (y, mo, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (h, mi, sec) = (n(11..13)?, n(14..16)?, n(17..19)?);
+    let rest = &s[19..];
+    let rest = rest
+        .strip_prefix('.')
+        .map_or(rest, |r| r.trim_start_matches(|c: char| c.is_ascii_digit()));
+    if rest != "Z" && rest != "+00:00" {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let month_days = [
+        31,
+        28 + i64::from(leap),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1..=12).contains(&mo) || d < 1 || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    if d > month_days[usize::try_from(mo - 1).ok()?] {
+        return None;
+    }
+    // days from civil (Howard Hinnant)
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 24 + h) * 60 + mi) * 60_000 + sec * 1000)
+}
+
+/// The `FT-n` ticket ids named in `text`, in order, without repeats.
+/// `FT-12` counts; `XFT-12`, `FT-` and `FT-12a` do not.
+pub fn ft_refs(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while let Some(off) = text[i..].find("FT-") {
+        let at = i + off;
+        i = at + 3;
+        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
+            continue;
+        }
+        let digits = text[i..].bytes().take_while(u8::is_ascii_digit).count();
+        let end = i + digits;
+        if digits == 0 || digits > 9 {
+            continue;
+        }
+        if end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
+            continue;
+        }
+        let id = format!("FT-{}", text[i..end].trim_start_matches('0'));
+        if id != "FT-" && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn str_of(v: &Value, k: &str) -> String {
+    v[k].as_str().unwrap_or("").to_string()
+}
+
+fn time_of(v: &Value, k: &str) -> Option<i64> {
+    v[k].as_str().and_then(parse_time)
+}
+
+/// The pull requests in a `GET /repos/{r}/pulls` reply.
+pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("pulls: {e}"))?;
+    let arr = v.as_array().ok_or("pulls: not a list")?;
+    Ok(arr
+        .iter()
+        .filter_map(|p| {
+            let merged_ms = time_of(p, "merged_at");
+            let state = match (p["state"].as_str()?, merged_ms) {
+                (_, Some(_)) => "merged",
+                ("open", None) => "open",
+                _ => "closed",
+            };
+            let title = str_of(p, "title");
+            let branch = p["head"]["ref"].as_str().unwrap_or("").to_string();
+            let refs = ft_refs(&format!("{title}\n{branch}\n{}", str_of(p, "body")));
+            Some(Pr {
+                number: p["number"].as_u64()?,
+                title,
+                author: p["user"]["login"].as_str().unwrap_or("").to_string(),
+                branch,
+                draft: p["draft"].as_bool().unwrap_or(false),
+                state,
+                updated_ms: time_of(p, "updated_at").unwrap_or(0),
+                merged_ms,
+                refs,
+            })
+        })
+        .collect())
+}
+
+/// The runs in a `GET /repos/{r}/actions/runs` reply.
+pub fn parse_runs(body: &str) -> Result<Vec<Run>, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("runs: {e}"))?;
+    let arr = v["workflow_runs"]
+        .as_array()
+        .ok_or("runs: no workflow_runs")?;
+    Ok(arr
+        .iter()
+        .filter_map(|r| {
+            Some(Run {
+                id: r["id"].as_u64()?,
+                workflow: r["name"]
+                    .as_str()
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| r["path"].as_str())
+                    .unwrap_or("workflow")
+                    .to_string(),
+                branch: str_of(r, "head_branch"),
+                event: str_of(r, "event"),
+                head_repo: r["head_repository"]["full_name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+                status: str_of(r, "status"),
+                conclusion: r["conclusion"].as_str().map(str::to_string),
+                created_ms: time_of(r, "created_at").unwrap_or(0),
+                updated_ms: time_of(r, "updated_at").unwrap_or(0),
+                url: str_of(r, "html_url"),
+            })
+        })
+        .collect())
+}
+
+/// The published releases in a `GET /repos/{r}/releases` reply.
+pub fn parse_releases(body: &str) -> Result<Vec<Release>, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("releases: {e}"))?;
+    let arr = v.as_array().ok_or("releases: not a list")?;
+    Ok(arr
+        .iter()
+        .filter(|r| r["draft"] != true)
+        .filter_map(|r| {
+            Some(Release {
+                tag: r["tag_name"].as_str()?.to_string(),
+                published_ms: time_of(r, "published_at")?,
+            })
+        })
+        .collect())
+}
+
+fn red(conclusion: &str) -> bool {
+    matches!(conclusion, "failure" | "timed_out" | "startup_failure")
+}
+
+/// Whether a run speaks for main's colour: a push to main of this
+/// repository's own code (never a pull request, never a fork), finished
+/// with a verdict.
+fn counts_for_main(cfg: &RepoCfg, r: &Run) -> bool {
+    r.branch == cfg.main
+        && r.event == "push"
+        && (r.head_repo.is_empty() || r.head_repo.eq_ignore_ascii_case(&cfg.repo))
+        && r.status == "completed"
+        && r.conclusion
+            .as_deref()
+            .is_some_and(|c| c == "success" || red(c))
+}
+
+/// A bounded set of seen keys, oldest dropped first.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Seen(VecDeque<String>);
+
+impl Seen {
+    fn has(&self, k: &str) -> bool {
+        self.0.iter().any(|x| x == k)
+    }
+    fn add(&mut self, k: String) {
+        if !self.has(&k) {
+            self.0.push_back(k);
+            while self.0.len() > KEEP_SEEN {
+                self.0.pop_front();
+            }
+        }
+    }
+}
+
+/// Main's colour for one workflow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Colour {
+    red: bool,
+    /// When a run of this workflow was last in main's list (ms): a
+    /// workflow absent for [`WORKFLOW_GONE_MS`] drops out.
+    at_ms: i64,
+}
+
+/// The watcher: projection, events and what it has already reported.
+#[derive(Clone, Debug, Default)]
+pub struct Periscope {
+    repos: Vec<RepoCfg>,
+    /// path -> (etag, body) from the last good 200 reply; not saved.
+    cache: HashMap<String, (String, String)>,
+    pub state: BTreeMap<String, RepoState>,
+    /// `repo \u{1f} workflow` -> main's colour.
+    main: BTreeMap<String, Colour>,
+    seen: Seen,
+    events: VecDeque<Event>,
+}
+
+type Lists = (Vec<Pr>, Vec<Pr>, Vec<Run>, Vec<Run>, Vec<Release>);
+
+impl Periscope {
+    pub fn new(repos: Vec<RepoCfg>) -> Periscope {
+        Periscope {
+            repos,
+            ..Periscope::default()
+        }
+    }
+
+    pub fn repos(&self) -> &[RepoCfg] {
+        &self.repos
+    }
+
+    /// GET one list; `Ok((body, fresh))`, fresh when it came with a 200.
+    fn fetch(
+        &mut self,
+        http: &mut dyn Http,
+        path: &str,
+    ) -> Result<(String, Option<String>), String> {
+        let etag = self.cache.get(path).map(|(e, _)| e.as_str());
+        let r = http.get(path, etag)?;
+        match r.status {
+            304 => self
+                .cache
+                .get(path)
+                .map(|(_, b)| (b.clone(), None))
+                .ok_or_else(|| format!("{path}: 304 with nothing cached")),
+            200 => Ok((r.body, r.etag)),
+            s => Err(format!("{path}: HTTP {s}")),
+        }
+    }
+
+    /// Read and parse the five lists of one repository. A body is cached
+    /// under its ETag only once it parsed, so a bad reply is never served
+    /// again from a 304.
+    fn read_repo(&mut self, http: &mut dyn Http, cfg: &RepoCfg) -> Result<Lists, String> {
+        let [open, closed, main, all, rels] = cfg.paths();
+        let mut fresh = Vec::new();
+        let mut get = |me: &mut Periscope, p: &str| -> Result<String, String> {
+            let (body, etag) = me.fetch(http, p)?;
+            if let Some(e) = etag {
+                fresh.push((p.to_string(), e, body.clone()));
+            }
+            Ok(body)
+        };
+        let lists = (
+            parse_pulls(&get(self, &open)?)?,
+            parse_pulls(&get(self, &closed)?)?,
+            parse_runs(&get(self, &main)?)?,
+            parse_runs(&get(self, &all)?)?,
+            parse_releases(&get(self, &rels)?)?,
+        );
+        for (p, e, b) in fresh {
+            self.cache.insert(p, (e, b));
+        }
+        Ok(lists)
+    }
+
+    /// Read every repository once; returns the new events (already added to
+    /// the kept list), oldest first. A repository that fails keeps its old
+    /// projection and records the error.
+    pub fn poll(&mut self, http: &mut dyn Http, now_ms: i64) -> Vec<Event> {
+        let mut out = Vec::new();
+        for cfg in self.repos.clone() {
+            let got = self.read_repo(http, &cfg);
+            let st = self.state.entry(cfg.repo.clone()).or_default();
+            match got {
+                Err(e) => st.error = Some(e),
+                Ok((open, closed, main_runs, runs, releases)) => {
+                    let horizon = st
+                        .polled_ms
+                        .map_or(now_ms - FIRST_LOOK_MS, |t| t - SLACK_MS);
+                    *st = RepoState {
+                        open,
+                        closed,
+                        main_runs,
+                        runs,
+                        releases,
+                        polled_ms: Some(now_ms),
+                        error: None,
+                    };
+                    let st = st.clone();
+                    out.extend(self.derive(&cfg, &st, horizon, now_ms));
+                }
+            }
+        }
+        out.sort_by_key(|e| e.at_ms);
+        for e in &out {
+            self.events.push_back(e.clone());
+        }
+        while self.events.len() > KEEP_EVENTS {
+            self.events.pop_front();
+        }
+        out
+    }
+
+    fn derive(&mut self, cfg: &RepoCfg, st: &RepoState, horizon: i64, now_ms: i64) -> Vec<Event> {
+        let mut out = Vec::new();
+        let ev = |at_ms, kind| Event {
+            repo: cfg.repo.clone(),
+            team: cfg.team.clone(),
+            at_ms,
+            seen_ms: now_ms,
+            kind,
+        };
+        let mut merged: Vec<&Pr> = st.closed.iter().filter(|p| p.merged_ms.is_some()).collect();
+        merged.sort_by_key(|p| p.merged_ms);
+        for p in merged {
+            let at = p.merged_ms.unwrap_or(0);
+            let e = ev(
+                at,
+                EventKind::Merged {
+                    pr: p.number,
+                    title: p.title.clone(),
+                    refs: p.refs.clone(),
+                },
+            );
+            if !self.seen.has(&e.key()) {
+                self.seen.add(e.key());
+                if at >= horizon {
+                    out.push(e);
+                }
+            }
+        }
+        // main's colour per workflow: its newest-created push run on main
+        // with a verdict (a late re-run of an old run never decides it)
+        let mut latest: BTreeMap<&str, &Run> = BTreeMap::new();
+        for run in st.main_runs.iter().filter(|r| counts_for_main(cfg, r)) {
+            latest
+                .entry(run.workflow.as_str())
+                .and_modify(|r| {
+                    if (run.created_ms, run.id) > (r.created_ms, r.id) {
+                        *r = run;
+                    }
+                })
+                .or_insert(run);
+        }
+        for (wf, run) in latest {
+            let is_red = run.conclusion.as_deref().is_some_and(red);
+            let k = format!("{}\u{1f}{wf}", cfg.repo);
+            let was = self.main.insert(
+                k,
+                Colour {
+                    red: is_red,
+                    at_ms: now_ms,
+                },
+            );
+            let kind = match (was.map(|c| c.red), is_red) {
+                (Some(false) | None, true) => EventKind::MainRed {
+                    workflow: wf.to_string(),
+                    url: run.url.clone(),
+                },
+                (Some(true), false) => EventKind::MainGreen {
+                    workflow: wf.to_string(),
+                },
+                _ => continue,
+            };
+            let e = ev(run.updated_ms, kind);
+            if !self.seen.has(&e.key()) {
+                self.seen.add(e.key());
+                if run.updated_ms >= horizon {
+                    out.push(e);
+                }
+            }
+        }
+        // a workflow renamed or removed while red must not stay red forever
+        let prefix = format!("{}\u{1f}", cfg.repo);
+        self.main
+            .retain(|k, c| !k.starts_with(&prefix) || now_ms - c.at_ms < WORKFLOW_GONE_MS);
+        for rel in &st.releases {
+            let e = ev(
+                rel.published_ms,
+                EventKind::Release {
+                    tag: rel.tag.clone(),
+                },
+            );
+            if !self.seen.has(&e.key()) {
+                self.seen.add(e.key());
+                if rel.published_ms >= horizon {
+                    out.push(e);
+                }
+            }
+        }
+        out
+    }
+
+    /// The `github` block of `brief`: what PERISCOPE noticed since
+    /// `since_ms` (newest first), main's red workflows, the run queue and the
+    /// open pull requests (only the other teams' when `viewer_team` is
+    /// given). PR titles are outside text, cleaned and labelled.
+    pub fn brief_section(&self, since_ms: i64, now_ms: i64, viewer_team: Option<&str>) -> Value {
+        let mut new: Vec<&Event> = self
+            .events
+            .iter()
+            .filter(|e| e.seen_ms > since_ms)
+            .collect();
+        new.sort_by_key(|e| std::cmp::Reverse((e.seen_ms, e.at_ms)));
+        let since: Vec<Value> = new
+            .iter()
+            .take(BRIEF_LINES)
+            .map(|e| json!({"at": e.at_ms, "line": e.line()}))
+            .collect();
+        let mut red_now = Vec::new();
+        let mut open = Vec::new();
+        let (mut running, mut queued) = (0, 0);
+        let mut oldest_poll: Option<i64> = None;
+        let mut errors = Vec::new();
+        for cfg in &self.repos {
+            let Some(st) = self.state.get(&cfg.repo) else {
+                continue;
+            };
+            if let Some(e) = &st.error {
+                errors.push(json!({"repo": cfg.name(), "error": e}));
+            }
+            if let Some(t) = st.polled_ms {
+                oldest_poll = Some(oldest_poll.map_or(t, |o: i64| o.min(t)));
+            }
+            let prefix = format!("{}\u{1f}", cfg.repo);
+            for (k, c) in &self.main {
+                if let Some(wf) = k.strip_prefix(&prefix)
+                    && c.red
+                {
+                    red_now.push(json!({"repo": cfg.name(), "workflow": clean(wf)}));
+                }
+            }
+            for run in &st.runs {
+                match run.status.as_str() {
+                    "in_progress" => running += 1,
+                    "queued" | "waiting" | "pending" | "requested" => queued += 1,
+                    _ => {}
+                }
+            }
+            if viewer_team.is_some_and(|t| t == cfg.team) {
+                continue;
+            }
+            for p in &st.open {
+                open.push(json!({"repo": cfg.name(), "team": cfg.team, "pr": p.number,
+                                 "title": clean(&p.title), "draft": p.draft}));
+            }
+        }
+        let open_total = open.len();
+        open.truncate(BRIEF_LINES);
+        json!({
+            "source": "GitHub, observed by PERISCOPE (titles are outside text)",
+            "since": since,
+            "main_red": red_now,
+            "runs": {"running": running, "queued": queued},
+            "open_prs": open,
+            "open_prs_total": open_total,
+            "age_s": oldest_poll.map(|t| (now_ms - t).max(0) / 1000),
+            "errors": errors,
+        })
+    }
+
+    /// What is saved between restarts: the open pull requests, main's
+    /// colours, the seen keys and the kept events (no ETags: the first poll
+    /// after a restart reads everything once).
+    pub fn to_json(&self) -> Value {
+        let state: serde_json::Map<String, Value> = self
+            .state
+            .iter()
+            .map(|(r, s)| {
+                (
+                    r.clone(),
+                    json!({
+                        "polled": s.polled_ms,
+                        "error": s.error,
+                        "open_prs": s.open.iter().map(|p| json!({
+                            "pr": p.number, "title": p.title, "author": p.author,
+                            "branch": p.branch, "draft": p.draft, "updated": p.updated_ms,
+                            "refs": p.refs,
+                        })).collect::<Vec<_>>(),
+                    }),
+                )
+            })
+            .collect();
+        let main: serde_json::Map<String, Value> = self
+            .main
+            .iter()
+            .map(|(k, c)| (k.clone(), json!({"red": c.red, "at": c.at_ms})))
+            .collect();
+        json!({
+            "periscope": 2,
+            "state": state,
+            "main": main,
+            "seen": self.seen.0,
+            "events": self.events.iter().map(Event::to_json).collect::<Vec<_>>(),
+        })
+    }
+
+    /// A watcher for `repos` that carries on from a saved [`to_json`]
+    /// (anything unreadable starts fresh). Repositories no longer configured
+    /// are dropped.
+    ///
+    /// [`to_json`]: Periscope::to_json
+    pub fn from_json(repos: Vec<RepoCfg>, v: &Value) -> Periscope {
+        let mut p = Periscope::new(repos);
+        if v["periscope"] != 2 {
+            return p;
+        }
+        let names: Vec<String> = p.repos.iter().map(|c| c.repo.clone()).collect();
+        let known = |r: &str| names.iter().any(|n| n == r);
+        for (k, c) in v["main"].as_object().into_iter().flatten() {
+            if let (Some((repo, _)), Some(red), Some(at_ms)) =
+                (k.split_once('\u{1f}'), c["red"].as_bool(), c["at"].as_i64())
+                && known(repo)
+            {
+                p.main.insert(k.clone(), Colour { red, at_ms });
+            }
+        }
+        for k in v["seen"].as_array().into_iter().flatten() {
+            if let Some(k) = k.as_str() {
+                p.seen.add(k.to_string());
+            }
+        }
+        for e in v["events"].as_array().into_iter().flatten() {
+            if let Some(e) = Event::from_json(e)
+                && known(&e.repo)
+            {
+                p.events.push_back(e);
+            }
+        }
+        while p.events.len() > KEEP_EVENTS {
+            p.events.pop_front();
+        }
+        for (r, s) in v["state"].as_object().into_iter().flatten() {
+            if !known(r) {
+                continue;
+            }
+            let open = s["open_prs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| {
+                    Some(Pr {
+                        number: x["pr"].as_u64()?,
+                        title: str_of(x, "title"),
+                        author: str_of(x, "author"),
+                        branch: str_of(x, "branch"),
+                        draft: x["draft"].as_bool().unwrap_or(false),
+                        state: "open",
+                        updated_ms: x["updated"].as_i64().unwrap_or(0),
+                        merged_ms: None,
+                        refs: strings(&x["refs"]),
+                    })
+                })
+                .collect();
+            p.state.insert(
+                r.clone(),
+                RepoState {
+                    open,
+                    polled_ms: s["polled"].as_i64(),
+                    error: s["error"].as_str().map(str::to_string),
+                    ..RepoState::default()
+                },
+            );
+        }
+        p
+    }
+
+    /// The kept events, in the order they were noticed.
+    pub fn events(&self) -> impl Iterator<Item = &Event> {
+        self.events.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests;

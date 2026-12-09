@@ -1086,6 +1086,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-periscope"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-platform"
 version = "0.1.0"
 dependencies = [
