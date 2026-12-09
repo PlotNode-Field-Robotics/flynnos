@@ -407,3 +407,133 @@ fn line_rpc_speaks_to_a_server_over_pipes() {
     assert!(!r.is_error, "{:?}", r.body);
     assert_eq!(r.body["results"][0]["counts"]["total"], 0);
 }
+
+/// The synthetic repo scaled up to the size of a real design repo: about 180
+/// more legacy decisions and 70 more F decisions, each a few hundred bytes,
+/// many naming an earlier one (so there are well over 100 links).
+fn scale_up(design: &Path, public: &Path) {
+    use std::fmt::Write as _;
+    let mut d = String::new();
+    for n in 13..193 {
+        let _ = write!(
+            d,
+            "\n## D-{n:03}: Invented step {n} (2026-02-{:02} 09:00, Mara)\n",
+            1 + n % 27
+        );
+        for k in 0..6 {
+            let _ = writeln!(
+                d,
+                "- Line {k} of step {n}: the invented bench holds {} pots in row {k}.",
+                n * 3 + k
+            );
+        }
+        let _ = writeln!(d, "- This replaces D-{:03}.", n - 5);
+    }
+    let mut f = String::new();
+    for n in 7..77 {
+        let _ = write!(
+            f,
+            "\n## F-{n:03} (2026-02-{:02} 10:00): invented choice {n}\n",
+            1 + n % 27
+        );
+        for k in 0..5 {
+            let _ = writeln!(
+                f,
+                "- Point {k} of choice {n}: invented fan setting {}.",
+                n + k
+            );
+        }
+        let _ = writeln!(f, "- This supersedes F-{:03} in part.", n - 4);
+    }
+    for (path, text) in [
+        (design.join("docs/decisions.md"), d),
+        (design.join("docs/decisions-flynnos.md"), f.clone()),
+        (public.join("docs/decisions.md"), f),
+    ] {
+        let mut old = std::fs::read_to_string(&path).unwrap();
+        old.push_str(&text);
+        std::fs::write(path, old).unwrap();
+    }
+}
+
+/// R7 (FT-165): the first real dry run failed every batch with
+/// `invalid_argument at /ops` because the importer sent more creates in one
+/// plan than the planner takes (50). The scaled repo must plan clean.
+#[test]
+fn a_repo_of_real_size_passes_the_server_check_with_no_problems() {
+    let s = server("scale-dry");
+    let (design, public) = checkouts("scale-dry-src");
+    scale_up(&design, &public);
+    let o = run(
+        &mut CoreDoor(&s.core),
+        &src(&design, &public),
+        &opts(&design, true),
+    )
+    .unwrap();
+    assert!(o.report.blockers.is_empty(), "{:?}", o.report.blockers);
+    assert!(
+        o.report.plan_problems.is_empty(),
+        "{:?}",
+        o.report.plan_problems
+    );
+    assert_eq!(o.report.totals[&Group::LegacyDecisions].new, 12 + 180);
+    assert_eq!(o.report.totals[&Group::Decisions].new, 6 + 70);
+}
+
+/// The same repo applies: batches stay under the create and link limits, and a
+/// second run sends nothing.
+#[test]
+fn a_repo_of_real_size_applies_and_a_second_run_sends_nothing() {
+    let s = server("scale-apply");
+    let (design, public) = checkouts("scale-apply-src");
+    scale_up(&design, &public);
+    let o = run(
+        &mut CoreDoor(&s.core),
+        &src(&design, &public),
+        &opts(&design, false),
+    )
+    .unwrap();
+    assert!(o.ops_sent > 0);
+    assert_eq!(count(&s, "legacy_decision"), 192);
+    assert_eq!(count(&s, "decision"), 76);
+    let again = run(
+        &mut CoreDoor(&s.core),
+        &src(&design, &public),
+        &opts(&design, false),
+    )
+    .unwrap();
+    assert_eq!(again.ops_sent, 0, "{:?}", again.report.summary_json());
+}
+
+/// A refusal keeps the server's message and fix in the check line, cut short.
+#[test]
+fn a_server_check_failure_keeps_the_server_text() {
+    struct Refuse<'a>(CoreDoor<'a>);
+    impl Door for Refuse<'_> {
+        fn call(&mut self, tool: &str, args: Value) -> Result<Reply, DoorError> {
+            if tool != "plan" {
+                return self.0.call(tool, args);
+            }
+            Ok(Reply {
+                body: json!({"error": {"code": "invalid_argument", "problems": [
+                    {"path": "/ops", "code": "invalid_argument",
+                     "message": "too many creates: 51 (limit 50); split the batch",
+                     "fix": "x".repeat(500)}]}}),
+                is_error: true,
+            })
+        }
+    }
+    let s = server("detail");
+    let (design, public) = checkouts("detail-src");
+    let o = run(
+        &mut Refuse(CoreDoor(&s.core)),
+        &src(&design, &public),
+        &opts(&design, true),
+    )
+    .unwrap();
+    let line = &o.report.plan_problems[0];
+    assert!(line.contains("invalid_argument at /ops"), "{line}");
+    assert!(line.contains("too many creates: 51 (limit 50)"), "{line}");
+    assert!(line.len() < 700, "{}", line.len());
+    assert!(!o.report.summary_json().to_string().contains("too many"));
+}
