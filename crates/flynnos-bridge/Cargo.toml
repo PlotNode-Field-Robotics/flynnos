@@ -1,0 +1,16 @@
+[package]
+name = "flynnos-bridge"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "flynnos-bridge: the reconnecting wrapper between a Claude app and its SSH door to FlynnOS (orientation Stage 6, FT-188). Restarts ssh after sleep or a network change, replays the MCP handshake, answers in-flight calls with a clear retry error, and serves the last signed card as a marked snapshot while ARCADE is unreachable."
+license.workspace = true
+
+[[bin]]
+name = "flynnos-bridge"
+path = "src/main.rs"
+
+[dependencies]
+# MCP stdio is newline-delimited JSON-RPC (already in the tree).
+serde_json = "1"

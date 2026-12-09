@@ -19,6 +19,7 @@ flynnosd = { path = "../../crates/flynnosd" }
 flynnos-ui-core = { path = "../../crates/flynnos-ui-core" }
 flynnos-config = { path = "../../crates/flynnos-config" }
 portal-live = { path = "../../crates/portal-live" }
+flynnos-bridge = { path = "../../crates/flynnos-bridge" }
 disc-sha256 = { path = "../../crates/disc-sha256" }
 
 [[bin]]
