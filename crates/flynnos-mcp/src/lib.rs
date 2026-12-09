@@ -13,6 +13,8 @@
 
 pub mod activity;
 pub mod blobs;
+pub mod brief;
+pub mod brief_cfg;
 pub mod budget;
 pub mod cli;
 pub mod core;

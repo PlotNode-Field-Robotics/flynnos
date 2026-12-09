@@ -9,7 +9,7 @@ use flynnos_devices::{Hub, NoCredentials, parse_devices};
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_platform::HomeZone;
 use flynnos_tron::{Tron, TronConfig};
-use flynnosd::up::{LedgerSink, step};
+use flynnosd::up::{LedgerSink, close_reason, step};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -251,4 +251,32 @@ fn a_question_asked_before_a_restart_closes_when_it_is_up_after() {
     let q = r.items("question");
     assert_eq!(q.len(), 1);
     assert!(q[0].2, "closed after the restart: {q:?}");
+}
+
+#[test]
+fn a_question_closed_by_an_update_says_updating_not_up_again() {
+    let mut r = rig();
+    r.step(1_000_000);
+    *r.reach.0.lock().unwrap() = Err("timed out".into());
+    r.step(1_030_000);
+    r.step(1_035_000);
+    r.step(1_035_000 + 61_000);
+    assert_eq!(r.items("question").len(), 1);
+
+    // an update starts: it is not Up, and it is not a problem either
+    r.fake.set_health(
+        "ha",
+        FakeHealth {
+            updating: Some("installing an update".into()),
+            ..FakeHealth::default()
+        },
+    );
+    *r.reach.0.lock().unwrap() = Ok(9);
+    r.step(1_035_000 + 130_000);
+    assert_eq!(r.state(), State::Updating);
+    let q = r.items("question");
+    assert!(q[0].2, "closed: {q:?}");
+    // and the reason it is dropped for is not "Up again"
+    assert_eq!(close_reason(State::Updating), "it is updating");
+    assert_eq!(close_reason(State::Up), "it is Up again");
 }

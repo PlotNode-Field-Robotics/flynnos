@@ -77,6 +77,7 @@ const PSEUDO: &[&str] = &[
     "claimed",
     "blocked",
     "has_children",
+    "updated",
 ];
 
 impl<S: disc::Store> Core<S>
@@ -95,6 +96,7 @@ where
             "claimed" => json!(v.live_claim(it.id, now).is_some()),
             "blocked" => json!(!v.open_blockers(it.id).is_empty()),
             "has_children" => json!(v.children.get(&it.id).is_some_and(|c| !c.is_empty())),
+            "updated" => json!(it.updated.t),
             _ => Value::Null,
         }
     }
@@ -348,6 +350,15 @@ where
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        let mut filter = filter;
+        if let Some(u) = filter.get("updated").cloned() {
+            match norm_updated(&u, &self.cfg.time_zone) {
+                Ok(n) => {
+                    filter.insert("updated".into(), n);
+                }
+                Err(m) => errs.push(aerr("/filter/updated", m)),
+            }
+        }
         let known = self.known_filter_keys();
         for k in filter.keys() {
             if self.is_sensitive_name(k) {
@@ -652,6 +663,29 @@ where
                 Target::Item(_) => None,
             })
             .collect();
+        let mut warnings: Vec<String> = Vec::new();
+        if let Some(l) = &sel
+            && targets.iter().any(|t| matches!(t, Target::Item(_)))
+        {
+            let schema = self.store.schema();
+            let mut known: Vec<String> = schema.computed_fields();
+            for k in schema.kinds() {
+                known.extend(k.fields.iter().map(|f| f.name.clone()));
+            }
+            known.extend([
+                "state".to_owned(),
+                "parent".to_owned(),
+                "held_by".to_owned(),
+            ]);
+            known.sort();
+            known.dedup();
+            for f in l.iter().filter(|f| !known.contains(f)) {
+                warnings.push(match near_field(f, &known) {
+                    Some(n) => format!("unknown field {f}: ignored; did you mean {n}?"),
+                    None => format!("unknown field {f}: ignored; fields: {}", known.join(", ")),
+                });
+            }
+        }
         let out = self.store.read(|v, now| {
             let mut items = Vec::new();
             let mut missing = Vec::new();
@@ -705,6 +739,9 @@ where
             }
             cut |= used > max_bytes;
             let mut o = json!({"view": view, "items": items});
+            if !warnings.is_empty() {
+                o["warnings"] = json!(warnings);
+            }
             if !missing.is_empty() {
                 o["not_found"] = json!(missing);
             }
@@ -966,4 +1003,151 @@ where
     } else {
         format!("{id} (no such item)")
     }
+}
+
+/// Days since 1970-01-01 for a civil date (proleptic Gregorian).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Home-zone wall-clock `y-m-d h:mi:s` as ms since 1970 UTC.
+fn zoned_ms(
+    zone: &flynnos_platform::HomeZone,
+    civil: (i64, i64, i64),
+    hms: (i64, i64, i64),
+) -> i64 {
+    let wall =
+        (days_from_civil(civil.0, civil.1, civil.2) * 86_400 + hms.0 * 3600 + hms.1 * 60 + hms.2)
+            * 1000;
+    // the offset at the wall time read as UTC, then once more at the result
+    let first = wall - i64::from(zone.offset_seconds(wall)) * 1000;
+    wall - i64::from(zone.offset_seconds(first)) * 1000
+}
+
+/// One `updated` bound as ms: a number (ms since 1970 UTC), a home-zone date
+/// (`2026-12-01`, the whole day) or a home-zone `2026-12-01T09:30[:00]`.
+/// `end` makes a bare date mean the last ms of that day (for lte and gt).
+fn updated_ms(w: &Value, zone: &flynnos_platform::HomeZone, end: bool) -> Result<Value, String> {
+    let bad = || {
+        format!(
+            "updated takes ms since 1970 or a date like 2026-12-01 (home zone {}), got {w}",
+            zone.name()
+        )
+    };
+    let Some(s) = w.as_str() else {
+        return if w.is_number() {
+            Ok(w.clone())
+        } else {
+            Err(bad())
+        };
+    };
+    let num = |t: &str| t.parse::<i64>().ok();
+    let (date, time) = match s.split_once(['T', ' ']) {
+        Some((d, t)) => (d, Some(t)),
+        None => (s, None),
+    };
+    let mut dp = date.split('-');
+    let (Some(y), Some(m), Some(d), None) = (
+        dp.next().and_then(num),
+        dp.next().and_then(num),
+        dp.next().and_then(num),
+        dp.next(),
+    ) else {
+        return Err(bad());
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1970..=9999).contains(&y) {
+        return Err(bad());
+    }
+    let ms = match time {
+        None => {
+            let day = zoned_ms(zone, (y, m, d), (0, 0, 0));
+            if end {
+                zoned_ms(zone, (y, m, d + 1), (0, 0, 0)) - 1
+            } else {
+                day
+            }
+        }
+        Some(t) => {
+            let mut tp = t.split(':');
+            let (Some(h), Some(mi)) = (tp.next().and_then(num), tp.next().and_then(num)) else {
+                return Err(bad());
+            };
+            let sec = tp.next().map_or(Some(0), num).ok_or_else(bad)?;
+            if h > 23 || mi > 59 || sec > 59 {
+                return Err(bad());
+            }
+            zoned_ms(zone, (y, m, d), (h, mi, sec))
+        }
+    };
+    Ok(json!(ms))
+}
+
+/// Rewrite an `updated` filter so every bound is ms.
+fn norm_updated(f: &Value, zone: &flynnos_platform::HomeZone) -> Result<Value, String> {
+    let Some(ops) = f.as_object() else {
+        return updated_ms(f, zone, false);
+    };
+    let mut o = Map::new();
+    for (op, w) in ops {
+        let v = match op.as_str() {
+            "gt" | "lte" => updated_ms(w, zone, true)?,
+            "gte" | "lt" | "eq" | "ne" => updated_ms(w, zone, false)?,
+            "exists" => w.clone(),
+            other => {
+                return Err(format!(
+                    "updated takes gt, gte, lt, lte, eq, ne or exists, not {other}"
+                ));
+            }
+        };
+        o.insert(op.clone(), v);
+    }
+    Ok(Value::Object(o))
+}
+
+/// Edit distance, capped use only for short field names.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// The field name closest to an unknown one: a common alias first, then a
+/// name within two edits.
+fn near_field(bad: &str, known: &[String]) -> Option<String> {
+    const ALIASES: &[(&str, &[&str])] = &[
+        ("title", &["subject", "name"]),
+        ("name", &["subject", "title"]),
+        ("summary", &["subject", "title"]),
+        ("desc", &["description"]),
+        ("body", &["description"]),
+        ("text", &["description"]),
+    ];
+    let low = bad.to_lowercase();
+    for (a, to) in ALIASES {
+        if *a == low
+            && let Some(t) = to.iter().find(|t| known.iter().any(|k| k == *t))
+        {
+            return Some((*t).to_owned());
+        }
+    }
+    known
+        .iter()
+        .map(|k| (edit_distance(&low, &k.to_lowercase()), k))
+        .filter(|(d, _)| *d <= 2 && *d < low.chars().count().max(3))
+        .min_by_key(|(d, k)| (*d, (*k).clone()))
+        .map(|(_, k)| k.clone())
 }

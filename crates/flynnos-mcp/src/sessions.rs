@@ -23,8 +23,9 @@ pub const REGISTRY: &str = "@sessions";
 /// The most item ids one read result adds to the read log.
 pub const READ_LOG_CAP: usize = 500;
 
-/// The tools whose successful results are written to the read log.
-const READ_TOOLS: [&str; 4] = ["brief", "find", "get", "history"];
+/// The tools whose successful results are written to the read log (`brief`
+/// records its own rows, at the versions it read).
+const READ_TOOLS: [&str; 3] = ["find", "get", "history"];
 
 /// What a call is, once its `session` argument is resolved.
 pub(crate) struct CallCtx {
@@ -83,7 +84,7 @@ where
     }
 
     /// The caller as the sextant sees it.
-    fn principal_of(&self, who: &Ident) -> Option<Principal> {
+    pub(crate) fn principal_of(&self, who: &Ident) -> Option<Principal> {
         let agent = who.actor.as_ref()?.agent.clone();
         Some(Principal {
             human: self.cfg.human && flynnos_auth::client::is_human_name(&agent),

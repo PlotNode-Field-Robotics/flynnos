@@ -272,7 +272,12 @@ where
                 None => Ok(()),
             },
             Effect::Transition {
-                id, from, to, why, ..
+                id,
+                from,
+                to,
+                why,
+                record,
+                ..
             } => {
                 let Some(cfg) = targets.get(id) else {
                     return Ok(());
@@ -281,7 +286,11 @@ where
                 // a restart (the new monitor never raised it, so it sends no
                 // Clear for it)
                 if *to == State::Up {
-                    self.close_question(id)?;
+                    self.close_question(id, State::Up)?;
+                }
+                // a flapping target gets one reading per window
+                if !*record {
+                    return Ok(());
                 }
                 // the asset exists once the target has answered; a target that
                 // was never seen has no asset to record on (the log has it)
@@ -321,21 +330,32 @@ where
                 }}]))
                 .map(|_| ())
             }
-            Effect::Clear { id, .. } => self.close_question(id),
+            Effect::Clear { id, to, .. } => self.close_question(id, *to),
         }
     }
 
-    /// Drop the open question raised for a target, if there is one.
-    fn close_question(&self, id: &str) -> Result<(), Fail> {
+    /// Drop the open question raised for a target, if there is one. The reason
+    /// says what it is now: "Up again" only when it is Up.
+    fn close_question(&self, id: &str, now: State) -> Result<(), Fail> {
+        let reason = close_reason(now);
         match self.open_question(id) {
             Some((q, v)) => self
                 .run(
                     json!([{"op": "close", "id": q, "expected_version": format!("v:{v}"),
-                    "status": "dropped", "reason": "it is Up again"}]),
+                    "status": "dropped", "reason": reason}]),
                 )
                 .map(|_| ()),
             None => Ok(()),
         }
+    }
+}
+
+/// Why a question about a target is dropped, by what the target is now.
+pub fn close_reason(now: State) -> &'static str {
+    match now {
+        State::Up => "it is Up again",
+        State::Updating => "it is updating",
+        _ => "it is no longer a problem",
     }
 }
 

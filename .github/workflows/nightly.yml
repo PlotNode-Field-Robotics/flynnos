@@ -69,6 +69,12 @@ jobs:
           SHARD: ${{ matrix.k }}
         run: |
           set +e
+          # portal-live's gem_real test spawns the real flynnos-mcp binary, but
+          # cargo-mutants tests each scratch tree for the mutated packages only, so
+          # a shard that does not mutate flynnos-mcp has none (baseline exit 4).
+          # Build it once here and hand its path to the tests.
+          cargo build --locked -p flynnos-mcp
+          export FLYNNOS_MCP_BIN="$PWD/target/debug/flynnos-mcp"
           timeout 6000 cargo mutants --workspace --shard "$SHARD/4" --jobs 2 \
             --minimum-test-timeout 30 --exclude '**/examples/**' --exclude 'crates/flynnos-junk/**' \
             --cargo-arg=--locked --colors never --no-shuffle

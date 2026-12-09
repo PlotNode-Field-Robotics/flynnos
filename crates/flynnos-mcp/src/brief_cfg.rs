@@ -1,0 +1,185 @@
+//! Filling [`BriefCfg`] from the owner's `[sextant]` settings and the card key.
+//!
+//! The service parses its config file and holds the secrets store, so it
+//! builds the [`BriefCfg`] itself ([`build`]). A hub forked per SSH client
+//! has neither the parser nor a handle on the service, so the service leaves
+//! the plain settings in `<data>/sextant/brief.json` ([`BriefFile`], no key
+//! material, mode 0644) and the hub reads that file ([`for_hub`]) and loads
+//! the key from the same secrets directory the service uses. A missing file
+//! or key falls back to the defaults and an unsigned card, never an error.
+
+use crate::brief::BriefCfg;
+use flynnos_devices::plugin::Credentials;
+use flynnos_devices::secrets::SecretStore;
+use flynnos_sextant::card::{CardKey, Seed};
+use flynnos_sextant::gate::GateMode;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Arc;
+
+/// The settings file the service writes beside the day files.
+pub const BRIEF_FILE: &str = "brief.json";
+/// The sextant store directory under the data dir.
+pub const SEXTANT_DIR: &str = "sextant";
+/// The secret values directory under the data dir (the service's layout).
+pub const SECRET_VALUES: [&str; 2] = ["secrets", "values"];
+/// The default NAME of the card key secret.
+pub const DEFAULT_CARD_KEY: &str = "sextant-card-key";
+/// The file is a few hundred bytes; anything larger is not ours.
+const MAX_FILE_BYTES: u64 = 16 * 1024;
+/// The most principal names read from the file.
+const MAX_PRINCIPALS: usize = 32;
+
+/// The `[sextant]` keys that `brief` uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BriefFile {
+    pub goal: String,
+    pub budget_default: usize,
+    pub gate: GateMode,
+    pub principals: Vec<String>,
+    pub drift_quiet: u64,
+    /// The NAME of the card key secret (never the key).
+    pub card_key: String,
+}
+
+impl Default for BriefFile {
+    fn default() -> Self {
+        let d = BriefCfg::default();
+        BriefFile {
+            goal: String::new(),
+            budget_default: d.budget_default,
+            gate: d.gate,
+            principals: Vec::new(),
+            drift_quiet: d.drift_quiet,
+            card_key: DEFAULT_CARD_KEY.to_string(),
+        }
+    }
+}
+
+impl BriefFile {
+    pub fn to_json(&self) -> String {
+        json!({
+            "v": 1,
+            "goal": self.goal,
+            "budget_default": self.budget_default,
+            "gate": self.gate.as_str(),
+            "principals": self.principals,
+            "drift_quiet": self.drift_quiet,
+            "card_key": self.card_key,
+        })
+        .to_string()
+            + "\n"
+    }
+
+    /// Parse leniently: a wrong or missing key takes its default.
+    pub fn from_json(text: &str) -> BriefFile {
+        let mut f = BriefFile::default();
+        let Ok(v) = serde_json::from_str::<Value>(text) else {
+            return f;
+        };
+        if let Some(g) = v["goal"].as_str() {
+            f.goal = g.to_string();
+        }
+        if let Some(b) = v["budget_default"].as_u64() {
+            f.budget_default = usize::try_from(b).unwrap_or(f.budget_default);
+        }
+        if let Some(g) = v["gate"].as_str().and_then(GateMode::parse) {
+            f.gate = g;
+        }
+        if let Some(p) = v["principals"].as_array() {
+            f.principals = p
+                .iter()
+                .filter_map(Value::as_str)
+                .take(MAX_PRINCIPALS)
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(d) = v["drift_quiet"].as_u64() {
+            f.drift_quiet = d;
+        }
+        if let Some(k) = v["card_key"].as_str().filter(|k| !k.is_empty()) {
+            f.card_key = k.to_string();
+        }
+        f
+    }
+
+    /// Read `<sextant dir>/brief.json`; `None` when absent, unreadable or
+    /// oversize.
+    pub fn read(sextant_dir: &Path) -> Option<BriefFile> {
+        let p = sextant_dir.join(BRIEF_FILE);
+        if std::fs::metadata(&p).ok()?.len() > MAX_FILE_BYTES {
+            return None;
+        }
+        Some(BriefFile::from_json(&std::fs::read_to_string(p).ok()?))
+    }
+}
+
+/// The `brief` configuration for these settings and this key (`None`: the
+/// card is served unsigned). Rules stay [`NoRules`](flynnos_sextant::rules::NoRules).
+pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
+    let mut c = BriefCfg::default().with_goal(&f.goal);
+    c.budget_default = f.budget_default;
+    c.gate = f.gate;
+    c.principals = f.principals.clone();
+    c.drift_quiet = f.drift_quiet;
+    c.card_key = key;
+    c
+}
+
+/// Why the key could not be used. Never carries key material.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyProblem {
+    Missing,
+    Unusable(&'static str),
+}
+
+/// Load the card key `name` from `creds`.
+pub fn load_key(creds: &dyn Credentials, name: &str) -> Result<CardKey, KeyProblem> {
+    if !creds.has(name) {
+        return Err(KeyProblem::Missing);
+    }
+    let secret = creds
+        .get(name)
+        .ok_or(KeyProblem::Unusable("the secret cannot be read"))?;
+    Seed::from_b64(secret.expose())
+        .and_then(|s| CardKey::from_seed(&s))
+        .map_err(|_| KeyProblem::Unusable("the secret is not a 32-byte seed"))
+}
+
+/// The configuration for a forked hub whose ledger lives in `data_dir`: the
+/// service's `brief.json` and the key from the service's secrets directory.
+/// Anything missing gives the defaults and an unsigned card; the one-line
+/// notes go to stderr and never hold key material.
+pub fn for_hub(data_dir: &Path) -> BriefCfg {
+    let file = BriefFile::read(&data_dir.join(SEXTANT_DIR));
+    if file.is_none() {
+        eprintln!("flynnos-mcp: hub: no sextant settings file: brief uses its defaults");
+    }
+    let file = file.unwrap_or_default();
+    let values = SECRET_VALUES
+        .iter()
+        .fold(data_dir.to_path_buf(), |p, s| p.join(s));
+    // Only open a store that exists: opening would create the directory.
+    let key = if values.is_dir() {
+        match SecretStore::open(&values) {
+            Ok(s) => match load_key(&s, &file.card_key) {
+                Ok(k) => Some(k),
+                Err(KeyProblem::Missing) => {
+                    eprintln!("flynnos-mcp: hub: no card key: the card is unsigned");
+                    None
+                }
+                Err(KeyProblem::Unusable(why)) => {
+                    eprintln!("flynnos-mcp: hub: card key unusable ({why}): the card is unsigned");
+                    None
+                }
+            },
+            Err(_) => {
+                eprintln!("flynnos-mcp: hub: secrets store not opened: the card is unsigned");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    build(&file, key.map(Arc::new))
+}

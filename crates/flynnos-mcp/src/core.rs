@@ -2,7 +2,7 @@
 //! transport so it can be tested without a client. Reads go through an
 //! `ItemReader`; every write is a call to `Tron` (the only writer).
 
-use crate::result::{self, error, read_ok};
+use crate::result::{self, error};
 use crate::tools::{self, ToolDef};
 use crate::validate::{self, ArgError};
 use flynnos_items::canon::hash_value;
@@ -14,7 +14,6 @@ pub use flynnos_sextant::Door;
 use flynnos_sextant::Sextant;
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub const DEFAULT_MAX_BYTES: usize = 24_000;
@@ -155,6 +154,8 @@ pub struct Core<S: disc::Store> {
     /// How this core's stdio-style clients reached it (a hub client's hello,
     /// else the process environment). HTTP and remote callers carry their own.
     pub door: Door,
+    /// Owner configuration for `brief` (goal, budget, rules, card key).
+    pub brief_cfg: crate::brief::BriefCfg,
 }
 
 /// Counts one call in flight until dropped.
@@ -234,6 +235,7 @@ where
             previews: None,
             sextant: None,
             door: Door::Local,
+            brief_cfg: Default::default(),
         }
     }
 
@@ -259,6 +261,7 @@ where
             previews: self.previews.clone(),
             sextant: self.sextant.clone(),
             door: self.door,
+            brief_cfg: self.brief_cfg.clone(),
         }
     }
 
@@ -372,10 +375,18 @@ where
             );
         }
         let mut args = Value::Object(args.unwrap_or_default());
+        // `limit` is accepted by brief but not advertised: set it aside so the
+        // strict schema does not refuse it, and put it back for the handler
+        let limit_shim = (name == "brief")
+            .then(|| args.as_object_mut().and_then(|m| m.remove("limit")))
+            .flatten();
         let mut errs = Vec::new();
         validate::check(&def.schema, &args, "", &mut errs);
         if !errs.is_empty() {
             return arg_refused(def, &errs);
+        }
+        if let (Some(l), Some(m)) = (limit_shim, args.as_object_mut()) {
+            m.insert("limit".into(), l);
         }
         // the device registries need devices:read on top of flynnos:read
         if name == "get"
@@ -398,10 +409,10 @@ where
         }
         // the session argument is the sextant's: handlers never see it
         let handle = crate::sessions::take_handle(&mut args);
-        let ctx = self.open_call(def, &args, who, handle);
+        let ctx = self.open_call(def, &args, who, handle.clone());
         let who = &ctx.who;
         let r = match name {
-            "brief" => self.brief(&args),
+            "brief" => self.brief(&args, who, handle.as_deref()),
             "find" => self.with_seen(self.find(&args), &args, who, false),
             "get" => self.with_seen(self.get(&args, who), &args, who, true),
             "history" => self.history(&args),
@@ -907,134 +918,6 @@ where
         }
         o
     }
-
-    // ---------------------------------------------------------------- brief
-
-    fn brief(&self, args: &Value) -> CallToolResult {
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
-        let since = match args.get("since").and_then(Value::as_str) {
-            None => None,
-            Some(s) => match parse_marker(s) {
-                Some(n) => Some(n),
-                None => {
-                    return error(
-                        "invalid_argument",
-                        format!("{s:?} is not a marker; markers look like \"m:120\""),
-                        json!({}),
-                        &[ArgError {
-                            argument: "/since".into(),
-                            code: "invalid_argument",
-                            message: "use a marker a brief returned".into(),
-                        }],
-                    );
-                }
-            },
-        };
-        let schema = self.store.schema().clone();
-        let out = self.store.read(|v, now| {
-            // registry kinds (categories) are read through their registry
-            // what a plain read shows: listed kinds, nothing hidden (an
-            // unconfirmed import)
-            let shown = |it: &ItemState| !it.voided && schema.listed(&it.kind) && schema.hidden_unless(it).is_none();
-            let open = |it: &&ItemState| it.closed.is_none() && shown(it);
-            let mut by_kind: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-            for it in v.items.values().filter(|i| shown(i)) {
-                let e = by_kind.entry(it.kind.as_str()).or_default();
-                if it.closed.is_some() { e.1 += 1 } else { e.0 += 1 }
-            }
-            let counts: Map<String, Value> = by_kind.into_iter().map(|(k, (o, c))| (k.to_owned(), json!({"open": o, "closed": c}))).collect();
-            // in progress: live claims
-            let mut claims: Vec<Value> = Vec::new();
-            for c in v.claims.values().filter(|c| c.live(now)) {
-                let items: Vec<Value> = c.items.keys().filter(|i| v.live_claim(**i, now).is_some_and(|x| x.no == c.no)).filter_map(|i| v.items.get(i)).map(|it| json!({"id": id_str(self, v, it.id), "title": title_of(it)})).collect();
-                if !items.is_empty() {
-                    claims.push(json!({"claim": format!("cl-{}", c.no), "holder": c.holder.agent, "session": c.holder.session, "expires_in_s": (c.expires_ms - now).max(0) / 1000, "items": items}));
-                }
-            }
-            // blocked
-            let blocked: Vec<Value> = v.items.values().filter(open).filter_map(|it| {
-                let b = v.open_blockers(it.id);
-                (!b.is_empty()).then(|| json!({"id": id_str(self, v, it.id), "title": title_of(it), "blocked_by": b.iter().map(|x| id_str(self, v, *x)).collect::<Vec<_>>()}))
-            }).collect();
-            // links with an end that was voided: stored, hidden, listed here
-            // until someone unlinks them or reopens the item
-            let dangling: Vec<Value> = v.dangling().into_iter().map(|d| json!({
-                "link": format!("LK-{}", d.no), "type": d.ty,
-                "from": d.from.to_string(), "to": d.to.to_string(),
-                "gone": d.end.to_string(),
-                "fix": {"op": "unlink", "link": format!("LK-{}", d.no)}
-            })).collect();
-            // suggested next: open, unblocked, unclaimed, no open children
-            // most urgent first when the model computes urgency, else by id
-            let by_urgency = schema.computed_fields().iter().any(|f| f == "urgency");
-            let mut cands: Vec<(f64, &ItemState)> = v.items.values().filter(open)
-                .filter(|it| v.open_blockers(it.id).is_empty() && v.live_claim(it.id, now).is_none())
-                .filter(|it| !v.children.get(&it.id).is_some_and(|c| c.iter().any(|k| v.is_open(*k))))
-                // with urgency, only kinds that compute one (tickets): no
-                // other kind's computed fields are worked out here
-                .filter_map(|it| if !by_urgency { Some((0.0, it)) } else if schema.computes(&it.kind, "urgency") { schema.computed(v, it, now).get("urgency").and_then(Value::as_f64).map(|u| (u, it)) } else { None })
-                .collect();
-            if by_urgency {
-                cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
-            }
-            let next: Vec<Value> = cands.into_iter().take(limit).map(|(u, it)| {
-                let mut j = json!({"id": id_str(self, v, it.id), "v": vtok(it.version), "title": title_of(it)});
-                if by_urgency {
-                    j["urgency"] = json!(u);
-                }
-                j
-            }).collect();
-            let sections = schema.brief(v, now, limit, since);
-            // changes since the marker
-            let marker = v.last_seq;
-            // inclusive lower bound: seq 0 is a real event, so a young ledger shows it
-            let lo = since.map_or_else(|| marker.saturating_sub(39), |s| s.saturating_add(1));
-            let floor = lo.saturating_sub(1);
-            let mut ch: Vec<(u64, Value)> = Vec::new();
-            for it in v.items.values() {
-                for h in it.history.iter().filter(|h| h.seq >= lo) {
-                    ch.push((h.seq, self.hist_json_pub(v, it.id, h)));
-                }
-            }
-            for list in v.comments.values() {
-                for c in list.iter().filter(|c| c.seq >= lo) {
-                    ch.push((c.seq, json!({"seq": c.seq, "op": "comment", "agent": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "id": id_str(self, v, c.item), "body": c.body.chars().take(120).collect::<String>()})));
-                }
-            }
-            ch.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
-            let total = ch.len();
-            let recent: Vec<Value> = ch.into_iter().take(limit).map(|(_, j)| j).collect();
-            // the model adds its own sections (tickets: needs Flynn, overdue, ...)
-            let out = json!({
-                "marker": format!("m:{marker}"),
-                "home_zone": self.cfg.time_zone.name(),
-                "now_local": self.local(now),
-                "today": self.cfg.time_zone.date(now),
-                "model": self.store.schema().describe(),
-                "counts": counts,
-                "in_progress": claims,
-                "blocked": blocked.iter().take(limit).collect::<Vec<_>>(),
-                "blocked_total": blocked.len(),
-                "dangling": dangling.iter().take(limit).collect::<Vec<_>>(),
-                "dangling_total": dangling.len(),
-                "changes": {"since": since.map(|s| format!("m:{s}")), "total": total, "shown": recent.len(), "recent": recent,
-                    "more": if total > limit {
-                        // history's since is exclusive: before seq 0 there is no marker, so omit it
-                        if lo == 0 { json!({"tool": "history", "arguments": {"limit": 50}}) }
-                        else { json!({"tool": "history", "arguments": {"since": format!("m:{floor}"), "limit": 50}}) }
-                    } else { Value::Null }},
-                "next": next
-            });
-            let mut out = out;
-            if let Some(o) = out.as_object_mut() {
-                for (k, x) in sections {
-                    o.entry(k).or_insert(x);
-                }
-            }
-            out
-        });
-        read_ok(out)
-    }
 }
 
 pub(crate) fn arg_refused(def: &ToolDef, errs: &[ArgError]) -> CallToolResult {
@@ -1078,7 +961,7 @@ pub(crate) fn size_of(v: &Value) -> usize {
 
 /// The server instructions (sent at initialize; counted in the token budget).
 pub fn server_instructions() -> String {
-    "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. plan and apply are INTERIM until the shared write engine lands. find: queries is a list of 1-10 (one is fine); text needs all words; count_only returns counts. filters: {field: value} or {field: {op: value}}; fields are item fields plus lane, ready, urgency, kind, parent, closed, claimed, blocked, has_children; ops eq ne in lt lte gt gte exists contains. plan: where {...} selects items (\"all\":true selects all; over 200 is too_many); for_each {values, template} repeats a template per value ({i}, {value}, {prev}); undo takes a receipt (\"rc-12\", within 15 min); max_bytes (default 24000) caps a read response. Errors carry legal_next. Call brief first; pass its session on every call.".into()
+    "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. plan and apply are INTERIM until the shared write engine lands. find: queries is a list of 1-10 (one is fine); text needs all words; count_only returns counts. filters: {field: value} or {field: {op: value}}; fields are item fields plus lane, ready, urgency, kind, parent, closed, claimed, blocked, has_children; ops eq ne in lt lte gt gte exists contains; updated takes ms or a home-zone date. plan: where {...} selects items (\"all\":true selects all; over 200 is too_many); for_each {values, template} repeats a template per value ({i}, {value}, {prev}); undo takes a receipt (\"rc-12\", within 15 min); max_bytes (default 24000) caps a read response. Errors carry legal_next. Call brief first; pass its session on every call. get warns on unknown fields.".into()
 }
 
 fn now_ms() -> i64 {
