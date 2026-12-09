@@ -201,6 +201,27 @@ pub fn draft(view: &View, sid: &str) -> Option<Draft> {
                 rc: Some(h.meta.rc),
             });
             touched.insert(it.id);
+            // a status given at create counts like one set later
+            let status = match &h.ev {
+                Event::Created { fields, .. } => fields.get("status"),
+                Event::Patched { set, .. } => set.get("status"),
+                _ => None,
+            }
+            .and_then(Value::as_str);
+            if let Some(st) = status {
+                if it.kind == DECISION && st == "decided" {
+                    decided.insert(it.id);
+                }
+                match status_group(&it.kind, st) {
+                    Some(Group::Active) => {
+                        active.insert(it.id);
+                    }
+                    Some(Group::Waiting) => {
+                        waiting.insert(it.id);
+                    }
+                    _ => {}
+                }
+            }
             match &h.ev {
                 Event::Created { kind, .. } => {
                     if kind == DECISION {
@@ -208,22 +229,6 @@ pub fn draft(view: &View, sid: &str) -> Option<Draft> {
                     }
                     if kind == OPEN_LOOP {
                         loops.insert(it.id);
-                    }
-                }
-                Event::Patched { set, .. } => {
-                    if let Some(st) = set.get("status").and_then(Value::as_str) {
-                        if it.kind == DECISION && st == "decided" {
-                            decided.insert(it.id);
-                        }
-                        match status_group(&it.kind, st) {
-                            Some(Group::Active) => {
-                                active.insert(it.id);
-                            }
-                            Some(Group::Waiting) => {
-                                waiting.insert(it.id);
-                            }
-                            _ => {}
-                        }
                     }
                 }
                 Event::Closed { .. } => {
