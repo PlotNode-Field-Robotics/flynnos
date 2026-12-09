@@ -7,7 +7,7 @@
 //! - **a link** `FT-n references gh:owner/repo#N` when a pull request names
 //!   `FT-n` (auto-link; checked first, so it is never linked twice). An open
 //!   pull request links only when its branch is in the repository itself or
-//!   its author is an owner, member or collaborator; a fork PR from anyone
+//!   its author is the owner or a collaborator; a fork PR from anyone
 //!   links nothing until it is merged;
 //! - **a comment**: on each ticket a merged pull request names ("PR
 //!   owner/repo#N merged"), and, when the config names an events ticket, one
@@ -218,10 +218,16 @@ pub struct Pending {
     /// When it was queued (ms): a write that keeps waiting on a claimed
     /// ticket is dropped after [`MAX_WAIT_MS`].
     pub since_ms: i64,
+    /// Not sent again before this (ms): set when it waits on a claimed
+    /// ticket, so it never holds up the writes behind it. Not saved.
+    pub next_ms: i64,
 }
 
 /// How long a write may wait on a claimed ticket.
 pub const MAX_WAIT_MS: i64 = 7 * 24 * 3600 * 1000;
+/// How long a write that waits on a claimed ticket sits out before it is
+/// tried again.
+pub const WAIT_RETRY_MS: i64 = 10 * 60 * 1000;
 
 /// How one send went.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,6 +309,7 @@ impl Outbox {
                 write,
                 tries: 0,
                 since_ms: now_ms,
+                next_ms: 0,
             });
             return Offered {
                 queued: true,
@@ -314,6 +321,7 @@ impl Outbox {
             write,
             tries: 0,
             since_ms: now_ms,
+            next_ms: 0,
         });
         Offered {
             queued: true,
@@ -325,9 +333,16 @@ impl Outbox {
         self.pending.iter()
     }
 
-    /// The next writes to send, oldest first, at most [`PER_TURN`].
-    pub fn batch(&self) -> Vec<Pending> {
-        self.pending.iter().take(PER_TURN).cloned().collect()
+    /// The next writes to send at `now_ms`, oldest first, at most
+    /// [`PER_TURN`]; a write sitting out after a claimed ticket is skipped,
+    /// so the writes behind it still go.
+    pub fn batch(&self, now_ms: i64) -> Vec<Pending> {
+        self.pending
+            .iter()
+            .filter(|p| p.next_ms <= now_ms)
+            .take(PER_TURN)
+            .cloned()
+            .collect()
     }
 
     /// Record how sending `key` went. Returns true when the write was
@@ -355,11 +370,16 @@ impl Outbox {
                 }
             }
             Outcome::Wait => {
-                if now_ms - self.pending[i].since_ms > MAX_WAIT_MS {
-                    self.pending.remove(i);
+                let Some(mut p) = self.pending.remove(i) else {
+                    return false;
+                };
+                if now_ms - p.since_ms > MAX_WAIT_MS {
                     self.mark_done(key.to_string());
                     true
                 } else {
+                    // to the back, and sit out a while: never a head-of-line block
+                    p.next_ms = now_ms + WAIT_RETRY_MS;
+                    self.pending.push_back(p);
                     false
                 }
             }
@@ -381,9 +401,10 @@ impl Outbox {
         })
     }
 
-    /// Carry on from a saved [`Outbox::to_json`]; anything unreadable
+    /// Carry on from a saved [`Outbox::to_json`] at `now_ms` (a write saved
+    /// without its queue time counts as queued now); anything unreadable
     /// starts empty.
-    pub fn from_json(v: &Value) -> Outbox {
+    pub fn from_json(v: &Value, now_ms: i64) -> Outbox {
         let mut o = Outbox::default();
         if v["outbox"] != 1 {
             return o;
@@ -395,7 +416,7 @@ impl Outbox {
         }
         for p in v["pending"].as_array().into_iter().flatten() {
             if let (Some(key), Some(write)) = (p["key"].as_str(), Write::from_json(p)) {
-                let since = p["since"].as_i64().unwrap_or(0);
+                let since = p["since"].as_i64().unwrap_or(now_ms);
                 // only the write just queued takes the saved tries
                 if o.offer(key.chars().take(400).collect(), write, since)
                     .queued

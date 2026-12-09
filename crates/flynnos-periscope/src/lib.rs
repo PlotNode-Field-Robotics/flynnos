@@ -207,14 +207,15 @@ pub struct Pr {
     /// The `FT-n` tickets named in the title, branch or body.
     pub refs: Vec<String>,
     /// Whether its branch lives in the repository itself, or its author is
-    /// the owner, a member or a collaborator: only then may an open pull
+    /// the owner or a collaborator: only then may an open pull
     /// request link tickets (anyone can open a fork PR naming FT-n).
     pub trusted: bool,
 }
 
-/// GitHub's `author_association` values that may write to the repository.
+/// GitHub's `author_association` values that can write to the repository.
 fn trusted_author(assoc: &str) -> bool {
-    matches!(assoc, "OWNER" | "MEMBER" | "COLLABORATOR")
+    // not MEMBER: an organisation member need not have write access here
+    matches!(assoc, "OWNER" | "COLLABORATOR")
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -1100,6 +1100,36 @@ mod ledger_writes {
     }
 
     #[test]
+    fn writes_waiting_on_claims_never_block_the_ones_behind() {
+        let mut o = Outbox::default();
+        for i in 0..(PER_TURN + 5) {
+            o.offer(format!("l{i}"), link("FT-1", i as u64 + 1), 0);
+        }
+        o.offer("c".into(), comment("FT-2"), 0);
+        // the first turn: every claimed link waits and goes to the back
+        for p in o.batch(1_000) {
+            assert!(!o.settle(&p.key, &Outcome::Wait, 1_000));
+        }
+        // the next turn, a minute later: the rest, the comment among them
+        let next: Vec<String> = o.batch(61_000).into_iter().map(|p| p.key).collect();
+        assert_eq!(next.len(), 6, "{next:?}");
+        assert!(next.contains(&"c".to_string()));
+        // the sat-out links come back once their wait is over
+        assert_eq!(o.batch(1_000 + WAIT_RETRY_MS).len(), PER_TURN);
+        // a saved write without its queue time counts as queued at load
+        let saved = json!({"outbox": 1, "done": [], "pending": [
+            {"w": "comment", "key": "k", "ticket": "FT-4", "body": "b"}]});
+        assert_eq!(
+            Outbox::from_json(&saved, 77)
+                .pending()
+                .next()
+                .unwrap()
+                .since_ms,
+            77
+        );
+    }
+
+    #[test]
     fn a_full_queue_never_evicts_a_comment_for_a_link() {
         let mut o = Outbox::default();
         o.offer("c0".into(), comment("FT-1"), 0);
@@ -1123,7 +1153,7 @@ mod ledger_writes {
         assert!(o.pending().any(|p| p.key == "c0"));
         assert!(o.pending().any(|p| p.key == "c1"));
         assert_eq!(o.pending().count(), KEEP_PENDING);
-        assert_eq!(o.batch().len(), PER_TURN);
+        assert_eq!(o.batch(0).len(), PER_TURN);
         // only comments left: the oldest comment goes
         let mut o = Outbox::default();
         for i in 0..KEEP_PENDING {
@@ -1172,7 +1202,7 @@ mod ledger_writes {
         o.offer("c".into(), link("FT-3", 3), 8);
         o.settle("c", &Outcome::Done, 9);
         let text = o.to_json().to_string();
-        let back = Outbox::from_json(&serde_json::from_str(&text).unwrap());
+        let back = Outbox::from_json(&serde_json::from_str(&text).unwrap(), 0);
         assert_eq!(back, o);
         // a tampered file: bad tickets, bad repos and bad kinds are dropped,
         // and a repeated key does not hand its tries to another write
@@ -1184,11 +1214,14 @@ mod ledger_writes {
             {"w": "comment", "key": "two", "ticket": "FT-4", "body": "b", "tries": 1},
             {"w": "comment", "key": "ok", "ticket": "FT-4", "body": "b", "tries": 0},
         ]});
-        let o = Outbox::from_json(&bad);
+        let o = Outbox::from_json(&bad, 0);
         let keys: Vec<&str> = o.pending().map(|p| p.key.as_str()).collect();
         assert_eq!(keys, ["ok", "two"]);
         let tries: Vec<u32> = o.pending().map(|p| p.tries).collect();
         assert_eq!(tries, [MAX_TRIES, 1]);
-        assert_eq!(Outbox::from_json(&json!({"outbox": 2})), Outbox::default());
+        assert_eq!(
+            Outbox::from_json(&json!({"outbox": 2}), 0),
+            Outbox::default()
+        );
     }
 }

@@ -26,10 +26,10 @@ use std::time::Duration;
 pub const DOOR_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The saved outbox, or an empty one.
-pub fn load_outbox(cfg: &Config) -> Outbox {
+pub fn load_outbox(cfg: &Config, now_ms: i64) -> Outbox {
     read_state_text(&cfg.outbox_file())
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .map(|v| Outbox::from_json(&v))
+        .map(|v| Outbox::from_json(&v, now_ms))
         .unwrap_or_default()
 }
 
@@ -46,7 +46,7 @@ pub fn queue(cfg: &Config, p: &Periscope, new: &[Event], now_ms: i64) -> usize {
     let Some(l) = &cfg.ledger else {
         return 0;
     };
-    let mut o = load_outbox(cfg);
+    let mut o = load_outbox(cfg, now_ms);
     let mut queued = 0;
     let mut changed = false;
     for (key, w) in writes_for(p, new, l.events_ticket.as_deref()) {
@@ -153,7 +153,7 @@ pub fn deliver(
             }
         }
     }
-    for p in o.batch() {
+    for p in o.batch(now_ms) {
         let outcome = send_one(door, session, &p);
         if o.settle(&p.key, &outcome, now_ms) {
             sent.dropped += 1;
@@ -179,7 +179,7 @@ pub fn turn(cfg: &Config, session: &mut Option<String>, now_ms: i64) {
     let Some(l) = &cfg.ledger else {
         return;
     };
-    let mut o = load_outbox(cfg);
+    let mut o = load_outbox(cfg, now_ms);
     if o.pending().next().is_none() {
         return;
     }
@@ -367,6 +367,30 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_behind_many_claimed_links_still_goes_out() {
+        let mut o = Outbox::default();
+        for i in 0..(crate::ledger::PER_TURN + 5) {
+            o.offer(format!("l{i}"), link("FT-3", i as u64 + 1), 0);
+        }
+        o.offer(
+            "c2".into(),
+            Write::Comment {
+                ticket: "FT-2".into(),
+                body: "PR example/app#9 merged".into(),
+            },
+            0,
+        );
+        let mut d = Fake::default();
+        let mut session = None;
+        let first = deliver(&mut d, &mut o, &mut session, 1_000);
+        assert_eq!(first.waiting, crate::ledger::PER_TURN);
+        let second = deliver(&mut d, &mut o, &mut session, 61_000);
+        assert_eq!(second.done, 1, "{second:?}");
+        assert!(o.is_done("c2"));
+        assert_eq!(o.pending().count(), crate::ledger::PER_TURN + 5);
+    }
+
+    #[test]
     fn a_door_that_is_down_keeps_everything_queued() {
         let mut o = Outbox::default();
         o.offer("l2".into(), link("FT-2", 1), 0);
@@ -460,7 +484,7 @@ mod tests {
         });
         assert_eq!(queue(&cfg, &p, &[], 0), 1);
         assert_eq!(queue(&cfg, &p, &[], 0), 0, "already waiting");
-        let o = load_outbox(&cfg);
+        let o = load_outbox(&cfg, 0);
         assert_eq!(o.pending().next().unwrap().key, "link:FT-3:example/app#4");
         let _ = std::fs::remove_dir_all(&dir);
     }
