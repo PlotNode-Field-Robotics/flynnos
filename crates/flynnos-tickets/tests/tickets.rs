@@ -884,6 +884,17 @@ fn ft346_create_closed_and_edit_what_the_plan_created() {
         ]),
     );
     assert_eq!(codes(&r), ["invalid_argument"]);
+    // a closed new item still takes tags, like any closed item
+    let c = t.run(
+        &a,
+        json!([
+            {"op":"create","kind":"task","as":"$c","fields":{"subject":"fixed already","status":"done"}},
+            {"op":"tag","id":"$c","tags":["late"]}
+        ]),
+    );
+    let late = flynnos_items::ids::display(c.created[0].0);
+    assert_eq!(t.item(&late).fields["tags"], json!(["late"]));
+    assert_eq!(t.status(&late), "done");
     // an undefined handle, and a change after the close, are refused
     let r = t.refused(&a, json!([{"op":"close","id":"$nope"}]));
     assert!(

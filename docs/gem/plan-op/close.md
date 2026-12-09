@@ -13,7 +13,7 @@ Examples:
 
 - `{"op":"close","id":"FT-5","expected_version":"v:4"}`
 - `{"op":"close","id":"FT-5","expected_version":"v:4","resolution":"wont_do"}`
-- An item made earlier in the same plan: `{"op":"close","id":"$t","resolution":"done"}` with no version. Later ops in the plan may not change it.
+- An item made earlier in the same plan: `{"op":"close","id":"$t","resolution":"done"}` with no version. Later ops in the plan may not update or close it again (a tag is fine).
 
 A ticket that was waiting also loses its `waiting_on`, since a closed ticket waits on nothing.
 

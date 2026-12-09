@@ -3285,7 +3285,8 @@ impl<'a> Sim<'a> {
             "untag" => "untag",
             _ => "tag",
         });
-        if self.new_closed.contains(&idx) {
+        // like an existing closed item, a closed new one still takes tags
+        if self.new_closed.contains(&idx) && !matches!(act, NewAct::Tag { .. }) {
             self.errp(
                 Problem::new(
                     format!("{path}/id"),
