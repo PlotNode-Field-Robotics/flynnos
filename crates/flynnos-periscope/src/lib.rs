@@ -44,12 +44,26 @@ pub const WORKFLOW_GONE_MS: i64 = 14 * 24 * 3600 * 1000;
 /// Titles are outside text: at most this many characters reach `brief`.
 pub const TITLE_CHARS: usize = 120;
 
+/// Bidi overrides and zero-width characters (Unicode format characters
+/// that can disguise text).
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{00ad}')
+}
+
 /// Outside text made safe to show on one line: control characters become
 /// spaces, and it is cut to [`TITLE_CHARS`].
 pub fn clean(text: &str) -> String {
     let t: String = text
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || invisible(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let t = t.trim();
     if t.chars().count() <= TITLE_CHARS {
@@ -477,7 +491,7 @@ fn red(conclusion: &str) -> bool {
 fn counts_for_main(cfg: &RepoCfg, r: &Run) -> bool {
     r.branch == cfg.main
         && r.event == "push"
-        && (r.head_repo.is_empty() || r.head_repo == cfg.repo)
+        && (r.head_repo.is_empty() || r.head_repo.eq_ignore_ascii_case(&cfg.repo))
         && r.status == "completed"
         && r.conclusion
             .as_deref()
@@ -506,7 +520,8 @@ impl Seen {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Colour {
     red: bool,
-    /// The deciding run's update time (ms).
+    /// When a run of this workflow was last in main's list (ms): a
+    /// workflow absent for [`WORKFLOW_GONE_MS`] drops out.
     at_ms: i64,
 }
 
@@ -668,7 +683,7 @@ impl Periscope {
                 k,
                 Colour {
                     red: is_red,
-                    at_ms: run.updated_ms,
+                    at_ms: now_ms,
                 },
             );
             let kind = match (was.map(|c| c.red), is_red) {

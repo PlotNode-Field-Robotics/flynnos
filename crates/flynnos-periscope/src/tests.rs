@@ -150,6 +150,7 @@ fn ticket_references_are_whole_ids_only() {
 #[test]
 fn outside_titles_are_one_short_line() {
     assert_eq!(clean("  a\nb\tc\u{7}  "), "a b c");
+    assert_eq!(clean("x\u{202e}y\u{200b}z"), "x y z");
     let long = "x".repeat(500);
     let c = clean(&long);
     assert_eq!(c.chars().count(), TITLE_CHARS);
@@ -416,6 +417,32 @@ fn a_workflow_gone_while_red_drops_out_after_two_weeks() {
     );
     p.poll(&mut gh, ms(T0) + WORKFLOW_GONE_MS);
     assert_eq!(p.brief_section(0, 0, None)["main_red"], json!([]));
+}
+
+#[test]
+fn a_quiet_main_that_is_still_red_stays_red_and_case_does_not_matter() {
+    let mut gh = Fake::default();
+    // configured in another case than GitHub reports it
+    let mut p = Periscope::new(vec![RepoCfg::new("Example/App", "core")]);
+    let mut r = run(
+        5,
+        "main",
+        "completed",
+        Some("failure"),
+        "2026-01-10T11:00:00Z",
+    );
+    r["head_repository"]["full_name"] = json!("example/app");
+    gh.set("Example/App", json!([]), json!([r]), json!([]));
+    assert_eq!(p.poll(&mut gh, ms(T0)).len(), 1);
+    // a month later, nothing pushed since: main is still red
+    p.poll(&mut gh, ms(T0) + 2 * WORKFLOW_GONE_MS);
+    assert_eq!(
+        p.brief_section(0, 0, None)["main_red"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
