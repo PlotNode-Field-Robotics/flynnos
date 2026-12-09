@@ -106,8 +106,11 @@ pub fn context_with_home(cli: &Cli, home: Option<PathBuf>) -> Result<Ctx, String
     let env_config_dir = std::env::var_os("FLYNNOS_CONFIG_DIR").is_some_and(|v| !v.is_empty());
     let explicit_config = cli.config.clone().or(env_config_file);
     let user_file = paths::config_file(&dirs.config);
-    let config_explicit =
-        explicit_config.is_some() || cli.overrides.config.is_some() || env_config_dir;
+    let config_explicit = config_given(
+        explicit_config.is_some(),
+        cli.overrides.config.is_some(),
+        env_config_dir,
+    );
     let (config_file, from_system) = match explicit_config {
         Some(f) => (f, false),
         None if config_explicit || !cfg!(target_os = "linux") => (user_file, false),
