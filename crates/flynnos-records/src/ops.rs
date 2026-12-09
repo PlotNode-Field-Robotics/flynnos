@@ -4,17 +4,25 @@
 //! rules in [`crate::rules`] hold even when an op is skipped and the same
 //! fields are set by a plain `update`.
 //!
+//! - `propose {name, files, focus_on?, tags?}`: an agent proposes a
+//!   procedure version; the op looks up each file's size in the recorded
+//!   blobs, works out the digest and the next version, and stands for one
+//!   `create` of a `procedure` (state `proposed`);
 //! - `confirm {id, note?}` (owner only): a proposed rule or instruction
 //!   becomes `live` (or `confirmed` when it goes live at the switch) and gets
-//!   the hash of its content;
-//! - `retire {id, by}` (owner only): `retired`, naming the decision;
+//!   the hash of its content; a proposed procedure becomes `live` with
+//!   `confirmed_hash` = its digest (`digest` in the op, when given, must be
+//!   that digest: the owner confirms what he read);
+//! - `retire {id, by}` (owner only): `retired`, naming the decision (or, for
+//!   a procedure, the newer version);
 //! - `switch_live {id}` with a `reason`: a confirmed `on_switch` record goes
 //!   live; the owner already said yes, so no owner is needed;
 //! - `count_prevented {id}`: a rule stopped a mistake; bumps `prevented`;
 //! - `accept_handoff {id}`: the session taking a handoff;
 //! - `close_loop {id, note?}`: an open loop is done.
 
-use crate::kinds::{HANDOFF, INSTRUCTION, OPEN_LOOP, RULE};
+use crate::kinds::{HANDOFF, INSTRUCTION, OPEN_LOOP, PROCEDURE, RULE};
+use crate::procedure::{self, ManifestFile};
 use crate::rules::content_hash;
 use flynnos_items::ids::display;
 use flynnos_items::model::ItemState;
@@ -127,7 +135,11 @@ fn confirm(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     owner_only(ctx, "confirm")?;
     let path = ctx.path;
     let o = op.as_object().cloned().unwrap_or_default();
-    let mut errs = only_keys(&o, &["op", "id", "expected_version", "note"], path);
+    let mut errs = only_keys(
+        &o,
+        &["op", "id", "expected_version", "note", "digest"],
+        path,
+    );
     let note = match note_arg(&o, "note", 500, path) {
         Ok(n) => n,
         Err(e) => {
@@ -138,7 +150,16 @@ fn confirm(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     if !errs.is_empty() {
         return Err(errs);
     }
-    let it = target(ctx, &o, &[RULE, INSTRUCTION])?;
+    let it = target(ctx, &o, &[RULE, INSTRUCTION, PROCEDURE])?;
+    if it.kind == PROCEDURE {
+        return confirm_procedure(ctx, &o, it, note);
+    }
+    if o.contains_key("digest") {
+        return Err(vec![bad(
+            format!("{path}/digest"),
+            "digest goes with a procedure; a rule or instruction is confirmed by its content hash",
+        )]);
+    }
     let state = text(it, "state").unwrap_or("proposed");
     if state != "proposed" {
         return Err(vec![
@@ -177,6 +198,182 @@ fn confirm(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     Ok(update(&o, it, set))
 }
 
+/// The owner's confirm of a procedure version: it is proposed, its digest is
+/// the digest of its files (and the one the owner names, when he names one),
+/// and it goes live with that digest as `confirmed_hash`.
+fn confirm_procedure(
+    ctx: &OpCtx<'_>,
+    o: &Map<String, Value>,
+    it: &ItemState,
+    note: Option<String>,
+) -> Result<Value, Vec<Problem>> {
+    let path = ctx.path;
+    let state = text(it, "state").unwrap_or("proposed");
+    if state != "proposed" {
+        return Err(vec![
+            Problem::new(
+                format!("{path}/id"),
+                "illegal_state",
+                format!(
+                    "{} is {state}; only a proposed procedure is confirmed",
+                    display(it.id)
+                ),
+            )
+            .fix("a change is a new version: propose it, then confirm that one"),
+        ]);
+    }
+    let Some(digest) = procedure::digest_of(&it.fields) else {
+        return Err(vec![Problem::new(
+            format!("{path}/id"),
+            "illegal_state",
+            "the procedure has no well-formed manifest to confirm",
+        )]);
+    };
+    if text(it, "digest") != Some(digest.as_str()) {
+        return Err(vec![Problem::new(
+            format!("{path}/id"),
+            "illegal_state",
+            format!(
+                "digest mismatch: the record says {:?}, its files give {digest}",
+                text(it, "digest").unwrap_or("")
+            ),
+        )]);
+    }
+    if let Some(asked) = o.get("digest")
+        && asked.as_str() != Some(digest.as_str())
+    {
+        return Err(vec![
+            Problem::new(
+                format!("{path}/digest"),
+                "conflict",
+                format!(
+                    "digest mismatch: {} is {digest}, not the digest named",
+                    display(it.id)
+                ),
+            )
+            .fix("read the record again (get its id) and confirm the digest you read"),
+        ]);
+    }
+    let who = format!("{}:{}", ctx.who.agent(), ctx.who.session());
+    let who: String = who.chars().take(80).collect();
+    let mut set = json!({"state": "live", "confirmed_hash": digest, "confirmed_by": who});
+    if let Some(n) = note {
+        set["confirm_note"] = json!(n);
+    }
+    Ok(update(o, it, set))
+}
+
+/// The fields an agent sends to `propose`.
+const PROPOSE_KEYS: &[&str] = &["op", "kind", "name", "files", "focus_on", "tags"];
+
+/// `propose {name, files:[{path, sha256}], focus_on?, tags?}`: one `create`
+/// of a proposed procedure version, the sizes from the recorded blobs, the
+/// digest and the next version worked out here.
+fn propose(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
+    let path = ctx.path;
+    let o = op.as_object().cloned().unwrap_or_default();
+    let mut errs = only_keys(&o, PROPOSE_KEYS, path);
+    if o.get("kind").is_some_and(|k| k.as_str() != Some(PROCEDURE)) {
+        errs.push(bad(format!("{path}/kind"), "propose makes a procedure"));
+    }
+    let name = o.get("name").and_then(Value::as_str).unwrap_or("");
+    if let Err(m) = procedure::name_ok(name) {
+        errs.push(
+            bad(format!("{path}/name"), m)
+                .fix("lowercase letters, digits and hyphens: work-ticket"),
+        );
+    }
+    let mut files: Vec<Value> = Vec::new();
+    match o.get("files").and_then(Value::as_array) {
+        None => errs.push(
+            bad(format!("{path}/files"), "files is a list of {path, sha256}")
+                .fix("upload each file, then [{\"path\":\"SKILL.md\",\"sha256\":\"<hex>\"}]"),
+        ),
+        Some(a) => {
+            for (i, f) in a.iter().enumerate() {
+                let at = format!("{path}/files/{i}");
+                let fo = f.as_object().cloned().unwrap_or_default();
+                errs.extend(only_keys(&fo, &["path", "sha256"], &at));
+                let p = fo.get("path").and_then(Value::as_str).unwrap_or("");
+                let sha = fo.get("sha256").and_then(Value::as_str).unwrap_or("");
+                let sha = sha.strip_prefix("blob:").unwrap_or(sha);
+                let sha = sha.strip_prefix("sha256:").unwrap_or(sha);
+                if !procedure::hex64_ok(sha) {
+                    errs.push(bad(
+                        format!("{at}/sha256"),
+                        "sha256 is the 64 hex digits upload returned",
+                    ));
+                    continue;
+                }
+                match ctx.view.blobs.get(sha) {
+                    Some(b) => files.push(json!({"path": p, "sha256": sha, "size": b.size})),
+                    None => errs.push(
+                        Problem::new(
+                            format!("{at}/sha256"),
+                            "not_found",
+                            "no blob with this sha256 was uploaded",
+                        )
+                        .fix("upload the file first"),
+                    ),
+                }
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    let manifest: Vec<ManifestFile> = match procedure::files_of(&json!(files)) {
+        Ok(m) => m,
+        Err(m) => return Err(vec![bad(format!("{path}/files"), m)]),
+    };
+    let digest = procedure::manifest_digest(name, &manifest);
+    let mut version = 0i64;
+    for it in ctx
+        .view
+        .items
+        .values()
+        .filter(|i| i.kind == PROCEDURE && !i.voided && text(i, "name") == Some(name))
+    {
+        if text(it, "digest") == Some(digest.as_str()) {
+            return Err(vec![
+                Problem::new(
+                    format!("{path}/files"),
+                    "conflict",
+                    format!("{} already holds these files ({digest})", display(it.id)),
+                )
+                .fix("nothing to propose: ask the owner to confirm that one"),
+            ]);
+        }
+        version = version.max(
+            it.fields
+                .get("version")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+        );
+    }
+    let who: String = ctx.who.agent().chars().take(80).collect();
+    let mut fields = json!({
+        "name": name,
+        "version": version + 1,
+        "files": manifest.iter().map(ManifestFile::to_json).collect::<Vec<_>>(),
+        "digest": digest,
+        "proposed_by": who,
+    });
+    for k in ["focus_on", "tags"] {
+        if let Some(v) = o.get(k) {
+            fields[k] = v.clone();
+        }
+    }
+    Ok(json!({"op": "create", "kind": PROCEDURE, "fields": fields}))
+}
+
+/// A procedure id as a `retired_by` names it: `PRC-12`.
+fn is_procedure_ref(s: &str) -> bool {
+    s.strip_prefix("PRC-").is_some_and(|n| {
+        !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 /// A decision id as a record names it: `F-069`, `D-174`, `F-069.3`.
 fn is_decision_ref(s: &str) -> bool {
     let Some((p, rest)) = s.split_once('-') else {
@@ -198,11 +395,12 @@ fn retire(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let o = op.as_object().cloned().unwrap_or_default();
     let mut errs = only_keys(&o, &["op", "id", "expected_version", "by"], path);
     let by = o.get("by").and_then(Value::as_str).unwrap_or("");
-    if !is_decision_ref(by) || by.chars().count() > 40 {
+    let by_version = ctx.kind == PROCEDURE && is_procedure_ref(by);
+    if !(is_decision_ref(by) || by_version) || by.chars().count() > 40 {
         errs.push(
             bad(
                 format!("{path}/by"),
-                "by is the decision that retires it, like F-069 or F-069.3",
+                "by is the decision that retires it, like F-069 or F-069.3 (or, for a procedure, the newer version PRC-n)",
             )
             .fix("{\"op\":\"retire\",\"id\":\"RL-4\",\"by\":\"F-069.3\"}"),
         );
@@ -210,7 +408,7 @@ fn retire(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     if !errs.is_empty() {
         return Err(errs);
     }
-    let it = target(ctx, &o, &[RULE, INSTRUCTION])?;
+    let it = target(ctx, &o, &[RULE, INSTRUCTION, PROCEDURE])?;
     if text(it, "state") == Some("retired") {
         return Err(vec![Problem::new(
             format!("{path}/id"),
@@ -345,15 +543,21 @@ pub fn specs() -> Vec<OpSpec> {
     vec![
         OpSpec {
             op: "confirm",
-            kinds: &[RULE, INSTRUCTION],
+            kinds: &[RULE, INSTRUCTION, PROCEDURE],
             roles: &[Role::Owner],
             handler: confirm,
         },
         OpSpec {
             op: "retire",
-            kinds: &[RULE, INSTRUCTION],
+            kinds: &[RULE, INSTRUCTION, PROCEDURE],
             roles: &[Role::Owner],
             handler: retire,
+        },
+        OpSpec {
+            op: "propose",
+            kinds: &[PROCEDURE],
+            roles: &[Role::Owner, Role::Agent],
+            handler: propose,
         },
         OpSpec {
             op: "switch_live",
@@ -384,7 +588,17 @@ pub fn specs() -> Vec<OpSpec> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_decision_ref;
+    use super::{is_decision_ref, is_procedure_ref};
+
+    #[test]
+    fn procedure_refs() {
+        for ok in ["PRC-1", "PRC-120"] {
+            assert!(is_procedure_ref(ok), "{ok}");
+        }
+        for no in ["PRC-", "PRC-01", "PR-1", "F-1", "PRC-1a"] {
+            assert!(!is_procedure_ref(no), "{no}");
+        }
+    }
 
     #[test]
     fn decision_refs() {

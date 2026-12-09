@@ -11,6 +11,8 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     ("@health", 1),
     (crate::view::REGISTRY, 1),
     (crate::orientation::REGISTRY, 1),
+    // `@skill` and `@skill/<name>[@sha256:<hex>]`
+    (crate::skills::REGISTRY, 1),
     ("@gem", 1),
     // `@gem/<kind>/<slug>`
     ("@gem/page", 1),

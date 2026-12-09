@@ -271,6 +271,13 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
         OwnerCmd::AddCategory { code, label } => {
             json!([{"op": "add_category", "code": code, "label": label}])
         }
+        OwnerCmd::Confirm { id, digest } => {
+            let mut op = json!({"op": "confirm", "id": id});
+            if let Some(d) = digest {
+                op["digest"] = json!(d);
+            }
+            json!([op])
+        }
         OwnerCmd::Apply { file } => {
             let text =
                 std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;

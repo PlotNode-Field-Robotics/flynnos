@@ -8,6 +8,9 @@
 //!   both keep their old numbers and display padded (`F-058`);
 //! - `rule` (`RL-n`) and `instruction` (`IN-n`): Class 2, proposed until the
 //!   owner confirms;
+//! - `procedure` (`PRC-n`), an instruction-record subtype: a skill's files as
+//!   blobs, the manifest digest as its content hash, live only on the
+//!   owner's confirm ([`procedure`]);
 //! - `checkpoint` and `handoff` (`CP-n`, one counter) and `open_loop`
 //!   (`OL-n`);
 //! - the minimal `person` (`PE-n`), `service` (`SV-n`) and `device` (`DV-n`).
@@ -21,6 +24,7 @@
 
 pub mod kinds;
 pub mod ops;
+pub mod procedure;
 pub mod rules;
 pub mod source;
 pub mod types;
@@ -29,7 +33,8 @@ use flynnos_items::model::View;
 use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema};
 use kinds::{
     CHECKPOINT, DECISION, DECISION_STATUSES, DEVICE, GOES_LIVE, HANDOFF, HANDOFF_STATES,
-    INSTRUCTION, LEGACY_DECISION, LOOP_STATES, OPEN_LOOP, PERSON, RULE, RULE_STATES, SERVICE,
+    INSTRUCTION, LEGACY_DECISION, LOOP_STATES, OPEN_LOOP, PERSON, PROCEDURE, PROCEDURE_STATES,
+    RULE, RULE_STATES, SERVICE,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -87,6 +92,65 @@ fn bad(path: String, msg: impl Into<String>) -> Problem {
     Problem::new(path, "invalid_argument", msg)
 }
 
+/// A procedure's own checks, on whatever of its fields the map holds (a
+/// create, or an update's merged fields): the name, the manifest, the
+/// selectors, and that `digest` is the digest of `name` and `files`.
+fn validate_procedure(fields: &FieldMap, path: &str) -> Vec<Problem> {
+    let mut out = Vec::new();
+    let name = fields.get("name").and_then(Value::as_str);
+    if let Some(n) = name
+        && let Err(m) = procedure::name_ok(n)
+    {
+        out.push(bad(format!("{path}/name"), m));
+    }
+    let files = fields.get("files").map(procedure::files_of);
+    if let Some(Err(m)) = &files {
+        out.push(bad(format!("{path}/files"), m.clone()));
+    }
+    for (i, s) in fields
+        .get("focus_on")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if !s.as_str().is_some_and(procedure::selector_ok) {
+            out.push(
+                bad(
+                    format!("{path}/focus_on/{i}"),
+                    "a focus is an item kind or tag:<tag>",
+                )
+                .fix("build, project, tag:power"),
+            );
+        }
+    }
+    let digest = fields.get("digest").and_then(Value::as_str);
+    if let Some(d) = digest
+        && !procedure::digest_ok(d)
+    {
+        out.push(bad(
+            format!("{path}/digest"),
+            "digest is sha256: and 64 hex",
+        ));
+    }
+    if let (Some(n), Some(Ok(files)), Some(d)) = (name, &files, digest)
+        && out.is_empty()
+    {
+        let want = procedure::manifest_digest(n, files);
+        if d != want {
+            out.push(
+                Problem::new(
+                    format!("{path}/digest"),
+                    "illegal_state",
+                    format!("digest mismatch: the name and files give {want}"),
+                )
+                .fix("send the digest of the manifest, or use the propose op, which works it out"),
+            );
+        }
+    }
+    out
+}
+
 /// The one field that names an item of each kind in a compact row.
 fn title_field(kind: &str) -> &'static str {
     match kind {
@@ -95,7 +159,7 @@ fn title_field(kind: &str) -> &'static str {
         HANDOFF => "objective",
         INSTRUCTION => "code",
         PERSON => "full_name",
-        SERVICE | DEVICE => "name",
+        SERVICE | DEVICE | PROCEDURE => "name",
         _ => "title",
     }
 }
@@ -121,6 +185,7 @@ impl Schema for RecordSchema {
             LEGACY_DECISION => &["title", "decided_at"],
             RULE => &["code", "strength", "scope", "state", "text"],
             INSTRUCTION => &["file", "code", "state"],
+            PROCEDURE => &["name", "version", "state", "digest"],
             CHECKPOINT => &["summary", "project", "by_kind"],
             HANDOFF => &["objective", "receiver", "state"],
             OPEN_LOOP => &["text", "owes", "state"],
@@ -131,6 +196,9 @@ impl Schema for RecordSchema {
         f.iter().map(|s| (*s).to_owned()).collect()
     }
     fn validate(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
+        if kind.name == PROCEDURE {
+            return validate_procedure(fields, path);
+        }
         let key = title_field(&kind.name);
         let blank = fields
             .get(key)
@@ -166,6 +234,9 @@ impl Schema for RecordSchema {
             RULE | INSTRUCTION => {
                 m.insert("state".into(), json!(RULE_STATES[0]));
                 m.insert("goes_live".into(), json!(GOES_LIVE[0]));
+            }
+            PROCEDURE => {
+                m.insert("state".into(), json!(PROCEDURE_STATES[0]));
             }
             HANDOFF => {
                 m.insert("state".into(), json!(HANDOFF_STATES[0]));
@@ -211,7 +282,7 @@ impl Schema for RecordSchema {
     }
     fn describe(&self) -> String {
         format!(
-            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), checkpoint and handoff CP-N, open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
+            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N and instruction IN-N (proposed until the owner confirms), procedure PRC-N (a skill: name, version, files as blobs, digest; op propose, live on the owner's confirm; read get @skill/<name>), checkpoint and handoff CP-N, open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields, closed lists; get @kinds shows each kind's type and fields.",
             self.name()
         )
     }
