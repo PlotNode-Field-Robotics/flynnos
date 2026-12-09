@@ -10,6 +10,9 @@ pub enum Door {
     Native,
     /// ssh with a short-lived certificate: repairs, updates, logs.
     Ssh,
+    /// This box itself (the `arcade` plugin): fixed programs run by the
+    /// service, no network. Always configured.
+    Local,
 }
 
 impl Door {
@@ -17,6 +20,7 @@ impl Door {
         match self {
             Door::Native => "native",
             Door::Ssh => "ssh",
+            Door::Local => "local",
         }
     }
 }
@@ -25,7 +29,7 @@ impl Door {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DoorSpec {
     pub door: Door,
-    /// `http`, `ws`, `mcp`, `mqtt` or `ssh`.
+    /// `http`, `ws`, `mcp`, `mqtt`, `ssh` or `local`.
     pub via: &'static str,
 }
 
@@ -99,6 +103,10 @@ pub struct Grant {
     pub read: bool,
     pub write: bool,
     pub shell: bool,
+    /// The caller came through the remote connector (OAuth), not a local
+    /// door (the SSH bridge, PORTAL, ARCADE itself). Ops marked
+    /// [`OpSpec::local_only`] refuse it whatever its scopes.
+    pub remote: bool,
 }
 
 impl Grant {
@@ -107,6 +115,7 @@ impl Grant {
             read: true,
             write: true,
             shell: true,
+            remote: false,
         }
     }
 
@@ -114,8 +123,12 @@ impl Grant {
         Grant::default()
     }
 
+    /// A remote caller's grant, from its scopes (so `remote` is set).
     pub fn from_scopes<'a>(scopes: impl IntoIterator<Item = &'a str>) -> Grant {
-        let mut g = Grant::none();
+        let mut g = Grant {
+            remote: true,
+            ..Grant::none()
+        };
         for s in scopes {
             match s {
                 "devices:read" => g.read = true,
@@ -184,6 +197,11 @@ pub struct OpSpec {
     /// The longest the op can take, in ms: the hold on the device lives this
     /// long plus a margin, so it cannot lapse under a running op.
     pub timeout_ms: u64,
+    /// A read that still leaves one ledger record (who, the arguments, the
+    /// summary; never the data), like a log read.
+    pub audited: bool,
+    /// Only local callers may run it (not the remote connector).
+    pub local_only: bool,
 }
 
 impl OpSpec {
@@ -199,7 +217,19 @@ impl OpSpec {
             undoable: false,
             min_interval_ms: 0,
             timeout_ms: 30_000,
+            audited: false,
+            local_only: false,
         }
+    }
+
+    pub fn audited(mut self) -> OpSpec {
+        self.audited = true;
+        self
+    }
+
+    pub fn local_only(mut self) -> OpSpec {
+        self.local_only = true;
+        self
     }
 
     pub fn args(mut self, schema: Value) -> OpSpec {
@@ -381,6 +411,10 @@ pub trait DevicePlugin: Send + Sync {
     /// purpose: it shows "Updating", not broken.
     fn updating(&self, _cx: &Ctx<'_>) -> Option<String> {
         None
+    }
+    /// At most one device of this plugin per box (the box itself).
+    fn one_per_box(&self) -> bool {
+        false
     }
     /// The device's software version, for the details view.
     fn health_version(&self, _cx: &Ctx<'_>) -> Option<String> {

@@ -22,6 +22,9 @@ UMask=0077
 # A private /run/flynnos for ssh connection sockets (devices.md: device access).
 RuntimeDirectory=flynnos
 RuntimeDirectoryMode=0700
+# Logs go to FlynnOS's own journal namespace (journalctl --namespace=flynnos);
+# the narrow log tool reads that namespace only, never the system journal.
+LogNamespace=flynnos
 
 # Hardening: the service can write its data dir and nothing else.
 NoNewPrivileges=yes

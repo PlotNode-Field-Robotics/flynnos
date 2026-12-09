@@ -223,9 +223,9 @@ else
       sudo systemctl try-restart flynnos-preview.service || err "note: flynnos-preview.service did not restart"
     fi
     if [ "$rollback_ok" = 1 ]; then err "Rolled back; the previous version is running"
-    else err "Rollback also failed; check: sudo journalctl -u $SERVICE"; fi
+    else err "Rollback also failed; check: sudo journalctl --namespace=flynnos -u $SERVICE"; fi
   else
-    err "No previous binaries to roll back to; check: sudo journalctl -u $SERVICE"
+    err "No previous binaries to roll back to; check: sudo journalctl --namespace=flynnos -u $SERVICE"
   fi
   exit 1
 fi

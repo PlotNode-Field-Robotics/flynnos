@@ -17,7 +17,10 @@
 //! device), writes a `DeviceAction` *intent* record to DISC, runs the op,
 //! writes the *outcome* record (with the snapshot the write saved), and
 //! releases the hold. If the intent can't be written, the op does not run:
-//! no log, no door. Plans live in memory like item plans, single use, bound
+//! no log, no door. A read leaves no record, except an op marked `audited`
+//! (a log read): it leaves one `read` record with the arguments and the
+//! summary, never the data, and returns nothing if that record can't be
+//! written. Plans live in memory like item plans, single use, bound
 //! to the caller, and void at restart.
 
 use super::{Done, Interim, PLAN_TTL_MS, gate};
@@ -49,6 +52,8 @@ pub(crate) struct Step {
     risk: Risk,
     version: u32,
     timeout_ms: u64,
+    /// A read that leaves one `read` record (who, args, summary; never data).
+    audited: bool,
 }
 
 /// A device plan, in memory.
@@ -339,6 +344,7 @@ where
                         risk: c.op.risk,
                         version: c.op.version,
                         timeout_ms: c.op.timeout_ms,
+                        audited: c.op.audited,
                     });
                 }
             }
@@ -489,7 +495,9 @@ where
                     None
                 },
             );
-            if let Some(rc) = r.receipt {
+            // an audited read's record is not what a key replays: a retry
+            // of a read reads again
+            if let Some(rc) = r.receipt.filter(|_| st.risk != Risk::R0Read) {
                 last_receipt = Some(rc);
             }
             let failed = !r.ok;
@@ -545,7 +553,21 @@ where
                 action: &st.action,
                 args: &st.args,
             };
-            match hub.run(grant, &call, now) {
+            let run = hub.run(grant, &call, now);
+            if st.audited {
+                // recorded before anything is returned: no record, no data
+                match self.record_read(hub, who, plan, digest, st, &run) {
+                    Ok(rc) => res.receipt = Some(rc),
+                    Err(m) => {
+                        res.code = Some("unavailable");
+                        res.message = Some(format!(
+                            "the read could not be recorded ({m}); nothing is returned"
+                        ));
+                        return res;
+                    }
+                }
+            }
+            match run {
                 Ok(o) => {
                     res.ok = true;
                     res.summary = Some(cut(&o.summary));
@@ -683,6 +705,58 @@ where
             drop(held);
         }
         res
+    }
+}
+
+impl<S: disc::Store> Tron<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// One `read` record for an audited read: who (the record's actor), when,
+    /// why, the arguments and the summary or failure code. The data (log
+    /// text) is never written down. No hold and no fence: a read changes
+    /// nothing.
+    fn record_read(
+        &self,
+        hub: &flynnos_devices::Hub,
+        who: &Principal,
+        plan: u64,
+        digest: &str,
+        st: &Step,
+        run: &Result<flynnos_devices::Outcome, flynnos_devices::Problem>,
+    ) -> Result<u64, String> {
+        let masker = hub.masker();
+        let (ok, code, summary) = match run {
+            Ok(o) => (true, None, cut(&o.summary)),
+            Err(p) => (false, Some(p.code.to_owned()), cut(&p.message)),
+        };
+        let rec = DeviceActionRec {
+            phase: "read".into(),
+            device: st.device.clone(),
+            action: st.action.clone(),
+            version: st.version,
+            risk: st.risk.as_str().into(),
+            plan: format!("pl-{plan}"),
+            args: Some(masker.json(&st.args)),
+            args_hash: hash_value(&st.args),
+            why: masker.text(&st.why),
+            hold: String::new(),
+            fence: 0,
+            intent: None,
+            ok: Some(ok),
+            code,
+            summary: Some(masker.text(&summary)),
+            snapshot: None,
+            snapshot_hash: None,
+        };
+        let role = who.role().as_str();
+        let digest = digest.to_owned();
+        self.writer
+            .device_action(&who.actor(), &self.stamp(who), rec, |no| {
+                json!({"interim": 1, "op": "device", "phase": "read", "da": no, "plan": format!("pl-{plan}"), "digest": digest, "role": role})
+            })
+            .map(|(_, c)| c.no)
+            .map_err(|f| cut(&f.message))
     }
 }
 

@@ -103,15 +103,18 @@ impl Masker {
     }
 }
 
-/// Private-key blocks: from `-----BEGIN ... PRIVATE KEY-----` to the matching
-/// END line, or to the end of the text if it is cut short.
+/// Private-key blocks: from `-----BEGIN ... PRIVATE KEY-----` (or PGP's
+/// `-----BEGIN PGP PRIVATE KEY BLOCK-----`) to the matching END line, or to
+/// the end of the text if it is cut short.
 fn pem(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find("-----BEGIN ") {
         let after = &rest[i + 11..];
         let Some(j) = after.find("-----") else { break };
-        if !after[..j].ends_with("PRIVATE KEY") {
+        // `... PRIVATE KEY` (PEM, OpenSSH) and `PGP PRIVATE KEY BLOCK` (PGP armor)
+        let label = &after[..j];
+        if !(label.ends_with("PRIVATE KEY") || label.ends_with("PRIVATE KEY BLOCK")) {
             out.push_str(&rest[..i + 11]);
             rest = after;
             continue;
@@ -292,6 +295,13 @@ mod tests {
         assert_eq!(m.text(k), "before\n[masked]\nafter");
         let cut = "x -----BEGIN RSA PRIVATE KEY-----\nMIIEow";
         assert_eq!(m.text(cut), "x [masked]");
+        let pgp = "a\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBGXabc\n=AbCd\n-----END PGP PRIVATE KEY BLOCK-----\nb";
+        assert_eq!(m.text(pgp), "a\n[masked]\nb");
+        let pgp_cut = "x -----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGX";
+        assert_eq!(m.text(pgp_cut), "x [masked]");
+        let pgp_pub =
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmQ\n-----END PGP PUBLIC KEY BLOCK-----";
+        assert_eq!(m.text(pgp_pub), pgp_pub);
         // a public key or certificate is not a secret
         let p = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
         assert_eq!(m.text(p), p);
