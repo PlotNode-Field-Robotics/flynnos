@@ -137,10 +137,8 @@ pub struct RuleRow {
 }
 
 fn clean(s: &str, max_chars: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(max_chars)
-        .collect()
+    let t: String = s.chars().filter(|c| !c.is_control()).collect();
+    t.trim().chars().take(max_chars).collect()
 }
 
 impl RuleRow {
