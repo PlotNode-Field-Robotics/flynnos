@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Update flynnosd, flynnos-mcp, the preview worker and service (flynnos-preview,
-# flynnos-previewd) and the pinned libpdfium on ARCADE from the rolling
+# Update flynnosd, flynnos-mcp, the nightly copy (flynnos-copy), the preview worker
+# and service (flynnos-preview, flynnos-previewd) and the pinned libpdfium on ARCADE from the rolling
 # `arcade-latest` release.
 #
 # Run as the normal user (flynn); it uses sudo only to install and restart.
@@ -48,7 +48,7 @@ STATE_DIR=${STATE_DIR:-/usr/local/share/flynnos}
 REQUIRE_ATTESTATION=${REQUIRE_ATTESTATION:-1}
 FORCE=${FORCE:-0}
 STATUS_TRIES=${STATUS_TRIES:-10}
-BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd"
+BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy"
 # The one libpdfium build ARCADE runs: bblanchon/pdfium-binaries chromium/8193
 # (linux-arm64) lib/libpdfium.so. Same pin as arcade-build.yml and
 # flynnos-platform (PDFIUM_SHA256, which `flynnosd install` checks).

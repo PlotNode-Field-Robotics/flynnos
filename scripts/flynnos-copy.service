@@ -1,0 +1,91 @@
+# The nightly copy of FlynnOS's records into the private design repo
+# (Stage 3, WP-G). One run: read the chain through the read door, render the
+# owned files, check them, commit what changed and push (never with force).
+#
+# Runbook: docs/runbooks/nightly-copy.md. The timer (flynnos-copy.timer) ships
+# DISABLED; this unit has no [Install] section on purpose.
+#
+# Sandbox (spec 9.5): its own user, a read-only system, writes only to its state
+# dir and its clone dir, no capabilities, no new privileges, a private /tmp, UMask
+# 0077, only the system calls a normal service needs, and a network that reaches
+# nothing but localhost (the two doors) until an ops drop-in adds GitHub.
+#
+# GitHub egress is NOT in this file. systemd can allow addresses but not ports,
+# and GitHub's ranges change, so a baked-in list would go stale and break the
+# push at 03:xx with no warning. Instead scripts/flynnos-copy-egress.sh writes
+# /etc/systemd/system/flynnos-copy.service.d/github-egress.conf from GitHub's
+# own meta API (the `git` ranges) plus the machine's DNS servers. Run it at install
+# and then weekly (a root timer or cron). The unit is deny-by-default, so a
+# missing or stale drop-in fails closed: the run fails with a network error, the
+# failure comment says so, and nothing is pushed.
+#
+# The deploy key is read straight from the keys dir, mounted read-only inside
+# the sandbox (ReadOnlyPaths below), so the copy can read it but never change
+# or leave a copy of it. (LoadCredential= would also work; the path form keeps
+# `flynnos-copy check-config` and the config's deploy_key_path the same on and
+# off the unit.)
+[Unit]
+Description=FlynnOS: nightly copy of the records to the private design repo
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos
+After=network-online.target flynnosd.service ssh.service
+Wants=network-online.target
+# do not even start without the settings, the key and the pinned host key
+ConditionPathExists=/etc/flynnos/flynnos.toml
+ConditionPathExists=/var/lib/flynnos-copy/keys/everything-app
+ConditionPathExists=/var/lib/flynnos-copy/keys/known_hosts
+
+[Service]
+Type=oneshot
+User=flynnos-copy
+Group=flynnos-copy
+# HOME is the state dir: the two door aliases live in its .ssh/config
+WorkingDirectory=/var/lib/flynnos-copy
+Environment=TZ=UTC
+TimeoutStartSec=20min
+# any non-zero exit (content diff 3, hand edit 4, push refused 5, busy 75 ...)
+# leaves the unit failed, so `systemctl --failed` and the journal show it
+
+# The two doors are `ssh` to localhost: the read door (forced command
+# `flynnos-mcp --agent copy --read-only true`) after `--`, and the write door
+# (agent `importer`), used only to comment on the Sea ticket when a run fails.
+ExecStart=/usr/local/bin/flynnos-copy copy --mode write \
+  --config /etc/flynnos/flynnos.toml --machine arcade \
+  --report-dir /var/lib/flynnos-copy/reports \
+  --notify-door-json '["/usr/bin/ssh","flynnos-copy-rw"]' \
+  -- /usr/bin/ssh flynnos-copy-ro
+
+# --- sandbox -----------------------------------------------------------
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+# the state dir (lock, state, last.json, reports, keys) and the clone dir
+ReadWritePaths=/var/lib/flynnos-copy
+ReadWritePaths=/var/lib/flynnos-copy/everything-app
+# inside the writable state dir, the key and the ssh config are read only
+ReadOnlyPaths=/var/lib/flynnos-copy/keys
+ReadOnlyPaths=/var/lib/flynnos-copy/.ssh
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# the network: localhost only; GitHub is added by the ops drop-in
+IPAddressDeny=any
+IPAddressAllow=localhost

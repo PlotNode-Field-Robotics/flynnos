@@ -1,0 +1,20 @@
+# Runs flynnos-copy.service once a night (local time of the machine).
+#
+# SHIPS DISABLED: installing this file does not start it. Enable it only after
+# the first manual verify run is clean (docs/runbooks/nightly-copy.md):
+#   sudo systemctl enable --now flynnos-copy.timer
+# Stop it: sudo systemctl disable --now flynnos-copy.timer
+[Unit]
+Description=FlynnOS: nightly copy of the records to the private design repo
+
+[Timer]
+OnCalendar=*-*-* 03:17:00
+# a random start inside the next 20 minutes, so the push does not land on the
+# minute with every other cron on the network
+RandomizedDelaySec=20min
+# a night the box was off runs once at the next boot
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

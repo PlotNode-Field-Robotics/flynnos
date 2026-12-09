@@ -10,19 +10,26 @@
 //!
 //! Prints a counts-only JSON summary. Exit codes: 0 done, 2 usage, 3 blockers
 //! (nothing applied), 1 any other failure.
+//!
+//! `flynnos-copy check-config [--config FILE] [--machine NAME] [--parse-only]`:
+//! checks the `[copy]` settings and (unless `--parse-only`) the key, the pinned
+//! known_hosts, the state dir and git they point to. Reads no key bytes, opens
+//! no door, makes no network call. Prints `copy-config/1` (problem codes only).
+//! Exit codes: 0 ready, 1 a problem was found, 2 the config does not parse.
 
 use flynnos_copy::convert::Zone;
 use flynnos_copy::door::LineRpc;
 use flynnos_copy::import::{ImportError, Opts, run};
 use flynnos_copy::source::load;
-use flynnos_copy::{config, copy, git};
+use flynnos_copy::{check, config, copy, git};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: flynnos-copy import --design DIR [--path OWNED_PATH] [--config FILE] [--machine NAME] [--public DIR] [--dry-run] [--state FILE] \
+        "usage: flynnos-copy check-config|copy|verify|import ...\n\
+         usage: flynnos-copy import --design DIR [--path OWNED_PATH] [--config FILE] [--machine NAME] [--public DIR] [--dry-run] [--state FILE] \
          [--report-dir DIR] [--date YYYY-MM-DD] [--zone-offset -07:00] [--zone-name NAME] \
          [--timeout-s N] -- <door command...>"
     );
@@ -35,6 +42,7 @@ fn main() -> ExitCode {
         Some("import") => import_main(&args),
         Some("copy") => copy_main(&args, false),
         Some("verify") => copy_main(&args, true),
+        Some("check-config") => check_main(&args),
         _ => usage(),
     }
 }
@@ -42,6 +50,64 @@ fn main() -> ExitCode {
 /// The git the copy runs. Not from the shared config: a setting in
 /// `flynnos.toml` must not choose which program runs with the deploy key.
 const GIT_PROGRAM: &str = "/usr/bin/git";
+
+fn check_main(args: &[String]) -> ExitCode {
+    let (mut config, mut machine, mut parse_only) = (None, None, false);
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--parse-only" => {
+                parse_only = true;
+                i += 1;
+                continue;
+            }
+            "--config" | "--machine" => {
+                let Some(v) = args.get(i + 1).cloned() else {
+                    return check_usage();
+                };
+                if args[i] == "--config" {
+                    config = Some(PathBuf::from(v));
+                } else {
+                    machine = Some(v);
+                }
+            }
+            _ => return check_usage(),
+        }
+        i += 2;
+    }
+    let cfg = match &config {
+        Some(p) => match std::fs::read_to_string(p)
+            .map_err(|_| "cannot read the config file".to_string())
+            .and_then(|t| copy::config_from_text(&t, machine.as_deref()))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("flynnos-copy: {e}");
+                return ExitCode::from(copy::exit::USAGE);
+            }
+        },
+        None => config::CopyConfig::default(),
+    };
+    if parse_only {
+        println!(
+            "{}",
+            serde_json::json!({"schema": check::SCHEMA, "ok": true, "mode": cfg.mode.as_str(), "problems": []})
+        );
+        return ExitCode::SUCCESS;
+    }
+    let r = check::check(&cfg, GIT_PROGRAM);
+    println!("{}", r.summary_json());
+    if r.ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(copy::exit::FAILED)
+    }
+}
+
+fn check_usage() -> ExitCode {
+    eprintln!("usage: flynnos-copy check-config [--config FILE] [--machine NAME] [--parse-only]");
+    ExitCode::from(copy::exit::USAGE)
+}
 
 fn copy_usage() -> ExitCode {
     eprintln!(
