@@ -1396,7 +1396,10 @@ mod tests {
         let task = vals(&["backlog", "todo", "doing", "waiting", "done"]);
         let f = enum_fix("status", "blocked", &task);
         assert!(f.contains("\"waiting\"") && f.contains("waiting_on"), "{f}");
-        assert!(f.contains("blocked_by") && f.contains("backlog, todo"), "{f}");
+        assert!(
+            f.contains("blocked_by") && f.contains("backlog, todo"),
+            "{f}"
+        );
         assert!(!f.contains("use \"backlog\""));
         let nowait = vals(&["backlog", "todo", "done"]);
         let f = enum_fix("status", "Blocked", &nowait);
