@@ -11,6 +11,8 @@ A procedure (`PRC-n`) is one version of a skill every Claude follows: a `SKILL.m
 
 Fields: `name`* (the skill name: lowercase letters, digits, hyphens, at most 64), `version`* (1, 2, ...: one record per version), `files`* (the manifest: each `{path, sha256, size}`, one `SKILL.md` at the top and nowhere else, at most 256 KiB, at most 50 files; paths are compared without case and a file is never also a folder), `digest`* (`sha256:` and the manifest's digest, the content hash), `focus_on` (item kinds or `tag:<tag>` a brief focus names it for), `state` (proposed, live, retired), `confirmed_hash` (the digest the owner confirmed), `confirm_note`, `confirmed_by`, `proposed_by`, `retired_by`, `tags`.
 
+Every text file (by extension: `.md`, `.txt`, scripts, config; at most 1 MiB) is UTF-8 with no hidden characters: zero-width, bidi, tag, private-use, other format (Cf) and control characters except tab and newline are refused, at `plan` and again on every serve. Front-matter keys are plain lowercase letters, digits and `-`.
+
 The digest is the SHA-256 of the canonical JSON of `{format: "procedure-manifest/2", name, version, focus_on, files}` (selectors sorted, files sorted by path): everything that freezes at confirm. Any changed byte, version or focus gives a new digest.
 
 Examples:

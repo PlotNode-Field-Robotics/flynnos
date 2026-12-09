@@ -772,6 +772,16 @@ fn live_and_retired_procedures_are_the_owners() {
             refused(run(&t, &who, json!([upd(&t, &v1, set)])), &[]);
         }
     }
+    // an agent's write to a field the owner never set is refused by RC-036
+    // itself (other rules may be listed beside it)
+    for who in [agent(), human()] {
+        for set in [
+            json!({"confirm_note":"the owner said so"}),
+            json!({"tags":["x"]}),
+        ] {
+            refused(run(&t, &who, json!([upd(&t, &v1, set)])), &["RC-036"]);
+        }
+    }
     // the owner does not bring a retired one back either: a new version is
     refused(
         run(

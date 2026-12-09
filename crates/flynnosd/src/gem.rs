@@ -132,8 +132,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "owner show",
-        "owner show ID",
-        "print a procedure as the owner would confirm it: SKILL.md, files, digest, front-matter keys (local root only)",
+        "owner show ID [PATH]",
+        "print a procedure as the owner would confirm it: every file, digest, front-matter keys, hidden characters made visible (local root only)",
     ),
     (
         "sextant keygen",

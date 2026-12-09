@@ -23,7 +23,7 @@ The assessment must have been written by the owner, an agent or a person; a conn
 
 An agent gets `not_permitted`, and so does a plain `update` that sets `state` or `confirmed_hash` (CLU `RC-001`, `RC-003`). Editing a confirmed record puts it back to proposed (`RC-002`); a safety rule changes only by the owner (`RC-007`).
 
-**Records (procedures).** Only the owner confirms a proposed procedure version. It becomes `live`, `confirmed_hash` gets its full manifest digest and `confirmed_by` the owner's proof session. `digest` is required, copied from `sudo flynnosd owner show PRC-3`, so you confirm exactly what you read: without it the confirm is refused, and a different one is refused as a digest mismatch (`conflict`). The digest covers the name, version, focus and files. A live version never changes (`RC-032`); a change is a new version.
+**Records (procedures).** Only the owner confirms a proposed procedure version. It becomes `live`, `confirmed_hash` gets its full manifest digest and `confirmed_by` the owner's proof session. `digest` is required, copied from `sudo flynnosd owner show PRC-3`, so you confirm exactly what you read: without it the confirm is refused, and a different one is refused as a digest mismatch (`conflict`). The digest covers the name, version, focus and files. To undo a confirm, retire the version (`retire`); it is never made live again. A live version never changes (`RC-032`); a change is a new version.
 
 `{"op":"confirm","id":"PRC-3","digest":"sha256:<hex>"}`, or `sudo flynnosd owner confirm PRC-3 sha256:<hex>`.
 

@@ -43,18 +43,37 @@ where
 {
     /// The text of one blob, checked against its hash and read as UTF-8.
     fn blob_text(&self, hex: &str, who: &Ident) -> Result<String, String> {
-        // the size the ledger recorded, before any byte is read
+        let bytes = self.blob_bytes(hex, who, procedure::MAX_SKILL_MD)?;
+        String::from_utf8(bytes).map_err(|_| format!("{SKILL_FILE} is not UTF-8 text"))
+    }
+
+    /// A blob's bytes, refused before any byte is read when the size the
+    /// ledger recorded is over `cap`.
+    fn blob_bytes(&self, hex: &str, who: &Ident, cap: u64) -> Result<Vec<u8>, String> {
         let size = self.store.read(|v, _| v.blobs.get(hex).map(|b| b.size));
         if let Some(n) = size
-            && n > procedure::MAX_SKILL_MD
+            && n > cap
         {
-            return Err(format!(
-                "it is {n} bytes; a {SKILL_FILE} is at most {}",
-                procedure::MAX_SKILL_MD
-            ));
+            return Err(format!("it is {n} bytes; at most {cap} is read"));
         }
         let (_, bytes) = self.read_blob(&blob_uri(hex), who).map_err(|e| why(&e))?;
-        String::from_utf8(bytes).map_err(|_| format!("{SKILL_FILE} is not UTF-8 text"))
+        Ok(bytes)
+    }
+
+    /// Every text file of a version other than `SKILL.md` has no hidden
+    /// characters (checked again on every serve: the plan check is not the
+    /// only door a record comes through).
+    fn other_files_ok(&self, files: &[procedure::ManifestFile], who: &Ident) -> Result<(), String> {
+        for f in files.iter().filter(|f| f.path != SKILL_FILE) {
+            if f.size > procedure::MAX_TEXT_FILE {
+                continue; // not text by its extension (files_of refuses that)
+            }
+            let bytes = self
+                .blob_bytes(&f.sha256, who, procedure::MAX_TEXT_FILE)
+                .map_err(|m| format!("{}: {m}", f.path))?;
+            procedure::check_file(&f.path, &bytes)?;
+        }
+        Ok(())
     }
 
     /// `get @skill`, `@skill/<name>` and `@skill/<name>@sha256:<hex>`, or
@@ -110,6 +129,9 @@ where
             Ok(f) => f,
             Err(m) => return Some(refuse(format!("{SKILL_FILE}: {m}"))),
         };
+        if let Err(m) = self.other_files_ok(&s.files, who) {
+            return Some(refuse(m));
+        }
         let files: Vec<Value> = s
             .files
             .iter()
@@ -170,37 +192,64 @@ where
         );
     }
 
-    /// The `SKILL.md` of every procedure a plan proposes or writes, read
-    /// from the blob store and checked: the Agent Skills front matter, and
-    /// its name is the procedure's. It looks at `propose`, a `create` of a
-    /// `procedure`, an `update` whose `set` has `files` or `name` (merged
-    /// with the record it names), and the template of a `for_each`. A blob
-    /// that is not recorded is left to the op itself, which says so; a value
-    /// a template fills in later is checked when the procedure is served.
+    /// Every file of every procedure a plan proposes or writes, read from
+    /// the blob store and checked: the `SKILL.md` front matter (its name is
+    /// the procedure's), and no hidden characters in any text file. It looks
+    /// at `propose`, a `create` of a `procedure`, an `update` whose `set` has
+    /// `files` or `name` (merged with the record it names), and the template
+    /// of a `for_each`. A blob that is not recorded is left to the op itself,
+    /// which says so; a value a template fills in later is checked when the
+    /// procedure is served.
     pub(crate) fn check_proposals(&self, ops: &Value, who: &Ident) -> Vec<ArgError> {
-        let mut found: Vec<(String, Option<String>, String)> = Vec::new();
+        let mut found: Vec<Found> = Vec::new();
         for (i, op) in ops.as_array().into_iter().flatten().enumerate() {
             self.skill_mds(op, &format!("/ops/{i}"), &mut found);
         }
         let mut errs = Vec::new();
-        for (at, name, hex) in found.into_iter().take(procedure::MAX_FILES) {
-            let res = self.blob_text(&hex, who);
-            let msg = match res {
+        if found.len() > MAX_CHECKED {
+            errs.push(ArgError {
+                argument: "/ops".into(),
+                code: "invalid_argument",
+                message: format!(
+                    "a plan writes at most {MAX_CHECKED} procedure files (each is read and checked); split it"
+                ),
+            });
+            return errs;
+        }
+        for f in found {
+            let skill = f.path == SKILL_FILE;
+            let cap = if skill {
+                procedure::MAX_SKILL_MD
+            } else {
+                procedure::MAX_TEXT_FILE
+            };
+            let size = self.store.read(|v, _| v.blobs.get(&f.hex).map(|b| b.size));
+            if !skill && size.is_some_and(|n| n > cap) {
+                continue; // not a text file; files_of refuses a big text one
+            }
+            let msg = match self.blob_bytes(&f.hex, who, cap) {
                 Err(m) if m == why(&ReadErr::NotFound) => continue,
-                Err(m) => format!("{SKILL_FILE} cannot be read: {m}"),
-                Ok(text) => {
-                    let checked = match &name {
-                        Some(n) => procedure::check_skill_md(&text, n).map(|_| ()),
-                        None => procedure::parse_skill_md(&text).map(|_| ()),
+                Err(m) => format!("{} cannot be read: {m}", f.path),
+                Ok(bytes) if skill => {
+                    let checked = match std::str::from_utf8(&bytes) {
+                        Err(_) => Err(format!("{SKILL_FILE} is not UTF-8 text")),
+                        Ok(text) => match &f.name {
+                            Some(n) => procedure::check_skill_md(text, n).map(|_| ()),
+                            None => procedure::parse_skill_md(text).map(|_| ()),
+                        },
                     };
                     match checked {
                         Ok(()) => continue,
                         Err(m) => format!("{SKILL_FILE}: {m}"),
                     }
                 }
+                Ok(bytes) => match procedure::check_file(&f.path, &bytes) {
+                    Ok(_) => continue,
+                    Err(m) => m,
+                },
             };
             errs.push(ArgError {
-                argument: at,
+                argument: f.at,
                 code: "invalid_argument",
                 message: msg,
             });
@@ -208,9 +257,8 @@ where
         errs
     }
 
-    /// Every `SKILL.md` one op writes: (pointer, the procedure's name when
-    /// known, the blob's hex).
-    fn skill_mds(&self, op: &Value, at: &str, out: &mut Vec<(String, Option<String>, String)>) {
+    /// Every file one op writes into a procedure.
+    fn skill_mds(&self, op: &Value, at: &str, out: &mut Vec<Found>) {
         let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
         let (name, files, files_at) = match op.get("op").and_then(Value::as_str) {
             Some("propose") => (
@@ -265,35 +313,57 @@ where
         };
         let Some(files) = files else { return };
         for (j, f) in files.as_array().into_iter().flatten().enumerate() {
-            if f.get("path").and_then(Value::as_str) != Some(SKILL_FILE) {
+            let Some(path) = f.get("path").and_then(Value::as_str) else {
                 continue;
-            }
+            };
             let Some(sha) = f.get("sha256").and_then(Value::as_str) else {
                 continue;
             };
             let hex = sha.strip_prefix("blob:").unwrap_or(sha);
             let hex = hex.strip_prefix("sha256:").unwrap_or(hex);
             if procedure::hex64_ok(hex) {
-                out.push((
-                    format!("{files_at}/{j}/sha256"),
-                    name.clone(),
-                    hex.to_owned(),
-                ));
+                out.push(Found {
+                    at: format!("{files_at}/{j}/sha256"),
+                    name: name.clone(),
+                    path: path.to_owned(),
+                    hex: hex.to_owned(),
+                });
             }
         }
     }
 }
 
+/// The most procedure files one plan may write (each is read and checked).
+const MAX_CHECKED: usize = 2 * procedure::MAX_FILES;
+
+/// One file a plan writes into a procedure.
+struct Found {
+    /// The JSON pointer of its `sha256`.
+    at: String,
+    /// The procedure's name, when known.
+    name: Option<String>,
+    path: String,
+    hex: String,
+}
+
+/// How much file text one `owner show` carries; past it a file is listed
+/// as not shown, to be read on its own with `owner show PRC-n <path>`.
+pub const SHOW_BUDGET: usize = 1024 * 1024;
+
 /// What the owner reads before he confirms (`sudo flynnosd owner show
-/// PRC-n`): every field that the digest covers, the digest worked out again
-/// from them, the `SKILL.md` text read from the store at `blob_dir` and
-/// checked against its hash, and every front-matter key, `allowed-tools`
-/// flagged. Shown whatever the state, so a proposal can be read.
+/// PRC-n [path]`): every field that the digest covers, the digest worked out
+/// again from them, every file read from the store at `blob_dir` and checked
+/// against its hash (text in full while the budget lasts, binary flagged),
+/// the front matter checked against the procedure's name, and every
+/// front-matter key, `allowed-tools` flagged. With `path`, that one file's
+/// text in full and the others listed. Shown whatever the state, so a
+/// proposal can be read.
 pub fn show_procedure(
     view: &flynnos_items::model::View,
     schema: &dyn flynnos_items::Schema,
     blob_dir: &std::path::Path,
     id: &str,
+    path: Option<&str>,
 ) -> Result<Value, String> {
     let n = flynnos_items::plan::parse_id(schema, id)?;
     let it = view
@@ -303,28 +373,67 @@ pub fn show_procedure(
         .ok_or_else(|| format!("{id} is not a procedure"))?;
     let f = &it.fields;
     let m = procedure::manifest_of(f).ok_or("the record's manifest is not well formed")?;
+    if let Some(p) = path
+        && !m.files.iter().any(|x| x.path == p)
+    {
+        return Err(format!("{id} has no file {p}"));
+    }
     let digest = m.digest();
     let stored = f.get("digest").and_then(Value::as_str).unwrap_or("");
-    let skill = m
-        .files
-        .iter()
-        .find(|x| x.path == SKILL_FILE)
-        .ok_or("no SKILL.md")?;
-    let (text, front) =
-        match crate::blobs::read_stored(blob_dir, &skill.sha256, procedure::MAX_SKILL_MD)
-            .and_then(|b| String::from_utf8(b).map_err(|_| "SKILL.md is not UTF-8 text".to_owned()))
-        {
-            Ok(t) => {
-                let front = match procedure::parse_skill_md(&t) {
-                    Ok(fm) => json!({"ok": true, "name": fm.name, "description": fm.description,
-                        "other_keys": fm.other_keys,
-                        "allowed_tools": fm.other_keys.iter().any(|k| k == "allowed-tools")}),
-                    Err(e) => json!({"ok": false, "error": e}),
-                };
-                (Value::String(t), front)
-            }
-            Err(e) => (Value::Null, json!({"ok": false, "error": e})),
+    // SKILL.md first, then the rest in path order
+    let mut order: Vec<&procedure::ManifestFile> = m.files.iter().collect();
+    order.sort_by_key(|x| (x.path != SKILL_FILE, x.path.clone()));
+    let mut left = SHOW_BUDGET;
+    let mut front = json!({"ok": false, "error": "SKILL.md was not read"});
+    let mut files = Vec::new();
+    for x in order {
+        let mut row = x.to_json();
+        let skill = x.path == SKILL_FILE;
+        let wanted = path.is_none_or(|p| p == x.path);
+        let cap = if skill {
+            procedure::MAX_SKILL_MD
+        } else {
+            procedure::MAX_TEXT_FILE
         };
+        if x.size > cap {
+            row["kind"] = json!("binary");
+        } else if !wanted && !skill {
+            row["kind"] = json!("listed");
+        } else {
+            match crate::blobs::read_stored(blob_dir, &x.sha256, cap) {
+                Err(e) => {
+                    row["kind"] = json!("unreadable");
+                    row["problem"] = json!(e);
+                }
+                Ok(bytes) => {
+                    let checked = procedure::check_file(&x.path, &bytes);
+                    match std::str::from_utf8(&bytes) {
+                        Err(_) if checked.is_ok() => row["kind"] = json!("binary"),
+                        Err(_) => {
+                            row["kind"] = json!("unreadable");
+                            row["problem"] = json!("a text file that is not UTF-8");
+                        }
+                        Ok(t) => {
+                            if skill {
+                                front = front_matter(t, &m.name);
+                            }
+                            row["kind"] = json!("text");
+                            if let Err(e) = checked {
+                                row["problem"] = json!(e);
+                            }
+                            if wanted && t.len() <= left {
+                                left -= t.len();
+                                row["text"] = json!(t);
+                            } else if wanted {
+                                row["kind"] = json!("not_shown");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        files.push(row);
+    }
     Ok(json!({
         "id": flynnos_items::ids::display(it.id),
         "v": crate::core::vtok(it.version),
@@ -332,11 +441,29 @@ pub fn show_procedure(
         "name": m.name,
         "version": m.version,
         "focus_on": m.focus_on,
-        "files": m.files.iter().map(procedure::ManifestFile::to_json).collect::<Vec<_>>(),
         "digest": digest,
         "digest_matches_record": stored == digest,
         "proposed_by": f.get("proposed_by").cloned().unwrap_or(Value::Null),
         "front_matter": front,
-        "skill_md": text,
+        "only": path,
+        "files": files,
     }))
+}
+
+/// The front matter as `show` reports it: checked against the procedure's
+/// name, with its keys when it parses at all.
+fn front_matter(text: &str, name: &str) -> Value {
+    match procedure::parse_skill_md(text) {
+        Err(e) => json!({"ok": false, "error": e}),
+        Ok(fm) => {
+            let mut v = json!({"ok": true, "name": fm.name, "description": fm.description,
+                "other_keys": fm.other_keys,
+                "allowed_tools": fm.other_keys.iter().any(|k| k == "allowed-tools")});
+            if let Err(e) = procedure::check_skill_md(text, name) {
+                v["ok"] = json!(false);
+                v["error"] = json!(e);
+            }
+            v
+        }
+    }
 }

@@ -126,7 +126,42 @@ impl T {
     fn show(&self, id: &str) -> Result<Value, String> {
         let r = self.core.tron.reader();
         let schema = r.schema().clone();
-        r.read(|v, _| flynnos_mcp::skills::show_procedure(v, &*schema, &self.dir.join("blobs"), id))
+        r.read(|v, _| {
+            flynnos_mcp::skills::show_procedure(v, &*schema, &self.dir.join("blobs"), id, None)
+        })
+    }
+    /// `owner show PRC-n <path>`.
+    fn show_one(&self, id: &str, path: &str) -> Result<Value, String> {
+        let r = self.core.tron.reader();
+        let schema = r.schema().clone();
+        r.read(|v, _| {
+            flynnos_mcp::skills::show_procedure(
+                v,
+                &*schema,
+                &self.dir.join("blobs"),
+                id,
+                Some(path),
+            )
+        })
+    }
+    /// A proposal written through the kernel, not the MCP `plan` tool, so
+    /// the plan-time file check does not run (what the read side and `show`
+    /// must still catch).
+    fn propose_direct(&self, skill: &str, reference: &str, n: u32) -> String {
+        let s = self.upload(skill, "SKILL.md", &format!("key-ds-{n:05}"));
+        let r = self.upload(reference, "notes.md", &format!("key-dr-{n:05}"));
+        let a = Principal::mcp("desk-a", "desk-a-direct");
+        let ops = json!([{"op":"propose","name":"work-ticket","files":[
+            {"path":"SKILL.md","sha256":s},{"path":"references/notes.md","sha256":r}]}]);
+        let p = self
+            .core
+            .tron
+            .plan(&a, &ops, None)
+            .unwrap_or_else(|r| panic!("{:?}", r.problems));
+        match self.core.tron.apply(&a, p.n, &format!("key-direct-{n:05}")) {
+            Ok(Done::Applied(x)) => flynnos_items::ids::display(x.committed.created[0].0),
+            other => panic!("{other:?}"),
+        }
     }
     fn owner(&self) -> Principal {
         let cli = Principal::cli("owner", "cli:local-root:01");
@@ -317,7 +352,12 @@ fn owner_show_prints_what_the_owner_confirms() {
     assert_eq!(s["name"], "work-ticket");
     assert_eq!(s["version"], 1);
     assert_eq!(s["focus_on"], json!(["task"]));
-    assert_eq!(s["skill_md"], tools);
+    // every file, SKILL.md first, text in full
+    assert_eq!(s["files"][0]["path"], "SKILL.md");
+    assert_eq!(s["files"][0]["text"], tools);
+    assert_eq!(s["files"][1]["path"], "references/notes.md");
+    assert_eq!(s["files"][1]["text"], "reference 1");
+    assert_eq!(s["files"][1]["kind"], "text");
     assert_eq!(s["front_matter"]["allowed_tools"], true, "{s}");
     assert_eq!(
         s["front_matter"]["other_keys"],
@@ -331,9 +371,79 @@ fn owner_show_prints_what_the_owner_confirms() {
     assert_eq!(t.show(&p).unwrap()["state"], "live");
     let f = t.skill("@skill/work-ticket");
     assert_eq!(f["digest"], s["digest"]);
+    // one file by its path; the others are listed
+    let one = t.show_one(&p, "references/notes.md").unwrap();
+    assert_eq!(one["files"][1]["text"], "reference 1");
+    assert_eq!(one["files"][0]["text"], tools);
+    assert!(t.show_one(&p, "nope.md").is_err());
     // not a procedure
     assert!(t.show("FT-1").is_err());
     assert!(t.show("PRC-99").is_err());
+}
+
+#[test]
+fn hidden_characters_and_quoted_keys_are_refused_at_plan() {
+    let t = t("hidden");
+    for (i, (skill, reference, want)) in [
+        (SKILL.to_owned(), "step \u{200B}two".to_owned(), "<U+200B>"),
+        (
+            SKILL.to_owned(),
+            "tag \u{E0041}\u{E0042}".to_owned(),
+            "<U+E0041>",
+        ),
+        (
+            format!("{SKILL}\u{202E}gnp.exe\n"),
+            "plain".to_owned(),
+            "<U+202E>",
+        ),
+        (
+            "---\nname: work-ticket\ndescription: d\n\"allowed-tools\": Bash\n---\n".to_owned(),
+            "plain".to_owned(),
+            "plain lowercase",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sk = t.upload(&skill, "SKILL.md", &format!("key-hk-{i:05}"));
+        let r = t.upload(&reference, "notes.md", &format!("key-hr-{i:05}"));
+        let (sc, err) = t.call(
+            "plan",
+            json!({"ops": [{"op":"propose","name":"work-ticket","files":[
+                {"path":"SKILL.md","sha256":sk},{"path":"references/notes.md","sha256":r}]}]}),
+        );
+        assert!(err, "{sc}");
+        assert!(sc.to_string().contains(want), "{want}: {sc}");
+    }
+}
+
+#[test]
+fn what_slips_past_plan_is_shown_loudly_and_never_served() {
+    let t = t("direct");
+    // a reference file with a hidden character, written past the MCP check
+    let p = t.propose_direct(SKILL, "do \u{2066}this\u{2069}", 1);
+    let s = t.show(&p).unwrap();
+    let notes = &s["files"][1];
+    assert!(
+        notes["problem"].as_str().unwrap().contains("<U+2066>"),
+        "{s}"
+    );
+    t.confirm(&p);
+    let f = t.skill("@skill/work-ticket");
+    assert_eq!(f["served"], false, "{f}");
+    assert!(f["reason"].as_str().unwrap().contains("<U+2066>"), "{f}");
+    // a SKILL.md naming another procedure: show says so
+    let other = "---\nname: other-name\ndescription: d\n---\n";
+    let q = t.propose_direct(other, "plain", 2);
+    let s = t.show(&q).unwrap();
+    assert_eq!(s["front_matter"]["ok"], false, "{s}");
+    assert!(
+        s["front_matter"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("other-name"),
+        "{s}"
+    );
 }
 
 #[test]

@@ -2,19 +2,28 @@
 id: flynnosd owner show
 kind: cli
 summary: flynnosd owner show ID
-spec_hash: c4a33aae6ede4bb8
+spec_hash: fab151450ae416a9
 ---
 
 # flynnosd owner show
 
-Prints one procedure as you would confirm it, read straight from the service on this box: its state, name, version, who proposed it, what work the brief names it for, every file with its size and hash, the front-matter keys of its `SKILL.md`, the whole `SKILL.md` text, and its digest.
+Prints one procedure as you would confirm it, read straight from the service on this box: its state, name, version, who proposed it, what work the brief names it for, every file with its size and hash, the front-matter keys of its `SKILL.md`, the text of every file, and its digest.
 
 ```
 sudo flynnosd owner show PRC-3
+sudo flynnosd owner show PRC-3 references/steps.md
 sudo flynnosd owner confirm PRC-3 sha256:<the digest it printed>
 ```
 
-If the `SKILL.md` sets `allowed-tools` (asks to run tools without asking), a `!!!` line says so above the text: read that part before you confirm. A `!!!` line also shows when the file fails the check or the record's digest is not its own. Control characters in the text are shown as `?`.
+Lines starting `!!!` need your eye before you confirm:
+
+- `allowed-tools` is set (the skill asks to run tools without asking);
+- hidden characters (zero-width, bidi, tag, private-use or control) are in the text: each is printed as `<U+XXXX>`. Do not confirm such a procedure;
+- a file is binary and not shown, with its size and hash;
+- the `SKILL.md` fails the check, or names another procedure;
+- the record's digest is not its own.
+
+All the text is shown up to 1 MiB. A file past that says `NOT SHOWN` with the command that prints it alone; read it before you confirm.
 
 The proof is the same as `owner confirm`: being root on this box, until FLYNN KEY (Touch ID) exists. It only reads. Never reachable over MCP or HTTP.
 

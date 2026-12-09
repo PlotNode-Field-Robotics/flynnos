@@ -55,6 +55,94 @@ pub const MAX_FRONT_BYTES: usize = 64 * 1024;
 pub const MAX_FRONT_LINES: usize = 200;
 /// The highest version number.
 pub const MAX_VERSION: i64 = 1_000_000;
+/// The largest text file (by its extension) a procedure carries; every text
+/// file is read and checked for hidden characters before it is proposed.
+pub const MAX_TEXT_FILE: u64 = 1024 * 1024;
+/// Extensions whose files are text: they must be UTF-8 with no hidden
+/// characters. A file with another extension is checked the same way when it
+/// is UTF-8, and shown to the owner as binary when it is not.
+pub const TEXT_EXTENSIONS: &[&str] = &[
+    "md", "txt", "sh", "bash", "py", "js", "ts", "json", "yaml", "yml", "toml", "rs", "csv",
+    "html", "css", "xml", "ini", "cfg", "conf",
+];
+
+/// Whether `path` names a text file by its extension (no extension is text).
+pub fn is_text_path(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    match base.rsplit_once('.') {
+        None => true,
+        Some((_, ext)) => TEXT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()),
+    }
+}
+
+/// A character a reader cannot see that changes what a model reads: format
+/// characters (Unicode category Cf: zero-width, bidi controls, tag
+/// characters, the byte-order mark), variation selectors, private-use
+/// characters, and controls other than tab, newline and carriage return.
+pub fn hidden_char(c: char) -> bool {
+    let u = c as u32;
+    if c.is_control() {
+        return !matches!(c, '\t' | '\n' | '\r');
+    }
+    matches!(u,
+        // Cf, the format characters (Unicode 16)
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2
+        | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
+        | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F
+        // the rest of the tag block, variation selectors
+        | 0xE0000..=0xE007F | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF
+        // private use
+        | 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+        // noncharacters
+        | 0xFDD0..=0xFDEF)
+        || (u & 0xFFFE) == 0xFFFE
+}
+
+/// `text` has no hidden characters ([`hidden_char`]); the error names the
+/// first one as `<U+XXXX>` with its line.
+pub fn text_ok(text: &str) -> Result<(), String> {
+    for (n, line) in text.split('\n').enumerate() {
+        if let Some(c) = line.chars().find(|c| hidden_char(*c)) {
+            return Err(format!(
+                "line {} has a hidden character <U+{:04X}> (zero-width, bidi, tag, private-use or control characters are refused)",
+                n + 1,
+                c as u32
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check one procedure file's bytes: a text file must be UTF-8 with no
+/// hidden characters; a file that is not text by its extension passes when
+/// it is not UTF-8 (it is binary). `Ok(Some(text))` for text.
+pub fn check_file(path: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+    match std::str::from_utf8(bytes) {
+        Ok(t) => {
+            text_ok(t).map_err(|e| format!("{path}: {e}"))?;
+            Ok(Some(t.to_owned()))
+        }
+        Err(_) if is_text_path(path) => Err(format!("{path}: a text file is UTF-8")),
+        Err(_) => Ok(None),
+    }
+}
+
+/// `text` with every hidden character written as `<U+XXXX>`, and whether
+/// there was one (for the owner's `show`).
+pub fn visible(text: &str) -> (String, bool) {
+    let mut out = String::with_capacity(text.len());
+    let mut any = false;
+    for c in text.chars() {
+        if hidden_char(c) && c != '\r' {
+            any = true;
+            out.push_str(&format!("<U+{:04X}>", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    (out, any)
+}
 
 /// One file of a procedure.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,6 +243,11 @@ pub fn files_of(v: &Value) -> Result<Vec<ManifestFile>, String> {
             .and_then(Value::as_i64)
             .filter(|n| (0..=MAX_FILE_SIZE).contains(n))
             .ok_or_else(|| format!("{path}: size is a byte count"))?;
+        if is_text_path(path) && size as u64 > MAX_TEXT_FILE {
+            return Err(format!(
+                "{path}: a text file is at most {MAX_TEXT_FILE} bytes"
+            ));
+        }
         out.push(ManifestFile {
             path: path.to_owned(),
             sha256: sha.to_owned(),
@@ -417,6 +510,7 @@ pub fn parse_skill_md(text: &str) -> Result<Frontmatter, String> {
     if text.len() as u64 > MAX_SKILL_MD {
         return Err(format!("{SKILL_FILE} is over {MAX_SKILL_MD} bytes"));
     }
+    text_ok(text).map_err(|e| format!("{SKILL_FILE}: {e}"))?;
     let (head, _body) = split(text)?;
     let mut keys: Vec<(String, String)> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -437,6 +531,16 @@ pub fn parse_skill_md(text: &str) -> Result<Frontmatter, String> {
         let k = k.trim();
         if k.is_empty() || k.contains(' ') {
             return Err(format!("{t:?} is not a key: value line"));
+        }
+        // plain keys only: a quoted `"allowed-tools"` is the same key to a
+        // YAML reader and must not hide from the owner's flag
+        if !k
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(format!(
+                "front-matter key {k:?}: keys are plain lowercase letters, digits and -"
+            ));
         }
         if !seen.insert(k.to_owned()) {
             return Err(format!("{k} is given twice"));
@@ -813,6 +917,67 @@ mod tests {
         }
         let edge = json!([{"path":"SKILL.md","sha256":h(1),"size":MAX_SKILL_MD}]);
         assert!(files_of(&edge).is_ok());
+    }
+
+    #[test]
+    fn hidden_characters_are_refused_and_shown() {
+        for c in [
+            '\u{200B}',
+            '\u{200F}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{FEFF}',
+            '\u{FE0F}',
+            '\u{E0041}',
+            '\u{E007F}',
+            '\u{E0100}',
+            '\u{E000}',
+            '\u{F0000}',
+            '\u{00AD}',
+            '\u{0007}',
+            '\u{009B}',
+            '\u{1D173}',
+        ] {
+            let t = format!("---\nname: orient\ndescription: d\n---\nrun {c}this\n");
+            let e = parse_skill_md(&t).unwrap_err();
+            assert!(e.contains(&format!("<U+{:04X}>", c as u32)), "{e}");
+            assert!(e.contains("line 5"), "{e}");
+            let (v, any) = visible(&t);
+            assert!(any && v.contains(&format!("<U+{:04X}>", c as u32)), "{v}");
+            assert!(check_file("references/a.md", t.as_bytes()).is_err());
+            assert!(check_file("img.png", t.as_bytes()).is_err());
+        }
+        // plain text, tabs, CRLF and other scripts pass
+        let fine = "---\r\nname: orient\r\ndescription: d \u{00E9}\u{4E2D}\t\r\n---\r\nok\n";
+        assert!(parse_skill_md(fine).is_ok());
+        assert_eq!(visible(fine), (fine.to_owned(), false));
+        // binary only where the extension is not text
+        assert_eq!(check_file("img.png", &[0xff, 0xfe, 0x00]), Ok(None));
+        assert!(check_file("notes.md", &[0xff, 0xfe, 0x00]).is_err());
+        assert!(check_file("Makefile", &[0xff]).is_err());
+        let big = json!([{"path":"SKILL.md","sha256":format!("{:064x}", 1),"size":3},
+            {"path":"ref/a.txt","sha256":format!("{:064x}", 2),"size":MAX_TEXT_FILE + 1}]);
+        assert!(files_of(&big).unwrap_err().contains("text file"));
+    }
+
+    #[test]
+    fn front_matter_keys_are_plain() {
+        for k in [
+            "\"allowed-tools\"",
+            "'allowed-tools'",
+            "Allowed-Tools",
+            "allowed_tools",
+            "a.b",
+        ] {
+            let t = format!("---\nname: orient\ndescription: d\n{k}: Bash\n---\n");
+            let e = parse_skill_md(&t).unwrap_err();
+            assert!(e.contains("plain"), "{k}: {e}");
+        }
+        let t = "---\nname: orient\ndescription: d\nallowed-tools: Bash\n---\n";
+        assert_eq!(parse_skill_md(t).unwrap().other_keys, vec!["allowed-tools"]);
     }
 
     #[test]

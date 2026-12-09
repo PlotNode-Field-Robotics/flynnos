@@ -29,7 +29,7 @@
 //! | RC-021 | a rule's `scope` is `all`, `code`, `pm` or a live project id |
 //! | RC-022 | a safety rule never expires (no `review_on`) |
 //! | RC-023 | a `code` never changes |
-//! | RC-030 | a procedure's digest is the digest of its name and files |
+//! | RC-030 | a procedure's digest is the digest of its name, version, focus_on and files |
 //! | RC-031 | every file of a procedure is a blob this ledger recorded, at its size |
 //! | RC-032 | a live or retired procedure's content never changes, by anyone |
 //! | RC-033 | a procedure's name and version name one record |
@@ -719,13 +719,17 @@ fn files_of_item(it: &ItemState) -> Option<Vec<crate::procedure::ManifestFile>> 
 /// RC-030: the digest is what the files say, on every write path.
 pub const RC_030: Rule = Rule {
     id: "RC-030",
-    rev: 1,
-    says: "A procedure's digest is the digest of its name and files (digest mismatch is refused)",
+    rev: 2,
+    says: "A procedure's digest is the digest of its name, version, focus_on and files (digest mismatch is refused)",
     fix: "use the propose op, which works the digest out, or send the manifest's digest",
     gem: "rules/RC-030",
     code: RuleCode::IllegalState,
     mode: Mode::Enforce,
-    watch: watch(PROC, &["name", "files", "digest"], &[]),
+    watch: watch(
+        PROC,
+        &["name", "version", "focus_on", "files", "digest"],
+        &[],
+    ),
     check: Check::State(digest_is_the_manifests),
 };
 
