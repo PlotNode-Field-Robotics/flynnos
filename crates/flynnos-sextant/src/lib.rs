@@ -13,8 +13,11 @@
 //! - [`ojson`]: the ordered JSON writer for the brief text mirror (section 3.2).
 #![forbid(unsafe_code)]
 
+pub mod b64;
+pub mod card;
 pub mod model;
 pub mod ojson;
+pub mod rules;
 pub mod state;
 pub mod store;
 

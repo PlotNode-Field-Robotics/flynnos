@@ -11,3 +11,14 @@ license.workspace = true
 # Clock and Rng traits (and View/ItemState for the later work packages).
 flynnos-items = { path = "../flynnos-items" }
 serde_json = "1"
+# Ed25519 for the signed card. Same ring 0.17.x already in Cargo.lock (rustls);
+# C/asm allowed with a written reason (F-051.4). Only `alloc` is needed.
+ring = { version = "0.17", default-features = false, features = ["alloc"], optional = true }
+
+[features]
+# `sign` is on by default so CI's plain `cargo test --workspace` runs the
+# signing tests; a consumer that only builds unsigned cards can turn it off.
+default = ["sign"]
+sign = ["dep:ring"]
+# Only the later rule plugin enables this, to mint owner provenance for rules.
+owner-mint = []

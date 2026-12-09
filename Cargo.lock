@@ -1090,6 +1090,7 @@ name = "flynnos-sextant"
 version = "0.1.0"
 dependencies = [
  "flynnos-items",
+ "ring",
  "serde_json",
 ]
 
