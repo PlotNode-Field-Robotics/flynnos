@@ -40,7 +40,8 @@ test('a link the server refuses is said in plain words and goes only in the requ
   const state = await mockApi(page);
   await page.goto(`/enrol#${WRONG}`);
   await page.getByRole('button', { name: 'Make the passkey' }).click();
-  await expect(page.getByRole('alert')).toContainText('does not work');
+  // (a browser with no passkeys, like this WebKit, also shows its own notice)
+  await expect(page.getByRole('alert').filter({ hasText: 'does not work' })).toBeVisible();
   expect(state.calls.filter((c) => c.startsWith('POST'))).toEqual(['POST /auth/enrol/begin']);
   for (const u of state.urls) expect(u).not.toContain(WRONG);
   expect(state.bodies.join('\n')).toContain(WRONG);
@@ -115,6 +116,6 @@ test('a device name of only spaces is refused before anything is sent', async ({
   await page.goto(`/enrol#${LINK}`);
   await page.getByLabel('Name this device').fill('   ');
   await page.getByRole('button', { name: 'Make the passkey' }).click();
-  await expect(page.getByRole('alert')).toContainText('name');
+  await expect(page.getByRole('alert').filter({ hasText: 'a name first' })).toBeVisible();
   expect(state.calls.filter((c) => c.startsWith('POST'))).toEqual([]);
 });
