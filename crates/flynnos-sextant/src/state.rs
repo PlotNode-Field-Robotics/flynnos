@@ -109,7 +109,7 @@ pub fn parse_handle(h: &str) -> Option<u64> {
 
 fn apply_line(st: &mut State, line: Line) {
     match line {
-        Line::Mint { s, a, d, c, t } => {
+        Line::Mint { s, a, d, c, t, kf } => {
             if st.sessions.contains_key(&s) {
                 return; // carried-forward duplicate
             }
@@ -130,6 +130,7 @@ fn apply_line(st: &mut State, line: Line) {
                     cursor: None,
                     focus: None,
                     wake: None,
+                    key_fp: kf,
                     briefs: 0,
                     calls: 0,
                     writes: 0,
@@ -238,6 +239,7 @@ fn apply_line(st: &mut State, line: Line) {
                     cursor: x.cursor,
                     focus: x.focus,
                     wake: x.wake,
+                    key_fp: x.key_fp,
                     briefs: x.briefs,
                     calls: x.calls,
                     writes: x.writes,
@@ -319,6 +321,7 @@ impl Inner {
                 cursor: x.cursor,
                 focus: x.focus.clone(),
                 wake: x.wake.clone(),
+                key_fp: x.key_fp.clone(),
                 briefs: x.briefs,
                 calls: x.calls,
                 writes: x.writes,
@@ -454,6 +457,11 @@ impl Sextant {
     /// Mints `s-<n>-<r4>`: `n` from the replayed counter, `r4` Crockford
     /// base32 from the injected rng.
     pub fn mint(&self, agent: &str, door: Door, conn: &str) -> Session {
+        self.mint_keyed(agent, door, conn, None)
+    }
+
+    /// [`Sextant::mint`], recording the SSH key the session signed in with.
+    pub fn mint_keyed(&self, agent: &str, door: Door, conn: &str, key_fp: Option<&str>) -> Session {
         let (mut g, now) = self.enter();
         let n = g.st.next_n.max(1);
         let mut raw = [0u8; 4];
@@ -469,6 +477,7 @@ impl Sextant {
             d: door,
             c: conn.to_string(),
             t: now,
+            kf: key_fp.map(str::to_string),
         });
         g.st.sessions[&id].clone()
     }

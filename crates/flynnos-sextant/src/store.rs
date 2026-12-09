@@ -344,6 +344,7 @@ pub struct SnapRec {
     pub cursor: Option<Seq>,
     pub focus: Option<String>,
     pub wake: Option<String>,
+    pub key_fp: Option<String>,
     pub briefs: u32,
     pub calls: u32,
     pub writes: u32,
@@ -359,6 +360,9 @@ pub enum Line {
         d: Door,
         c: String,
         t: i64,
+        /// The SSH key fingerprint the session signed in with (Stage 6);
+        /// absent in older lines.
+        kf: Option<String>,
     },
     /// `b`: brief delivered.
     Brief {
@@ -402,13 +406,16 @@ impl Line {
     pub fn encode(&self) -> String {
         let mut m = Map::new();
         match self {
-            Line::Mint { s, a, d, c, t } => {
+            Line::Mint { s, a, d, c, t, kf } => {
                 put(&mut m, "k", "s");
                 put(&mut m, "s", s.as_str());
                 put(&mut m, "a", a.as_str());
                 put(&mut m, "d", d.as_str());
                 put(&mut m, "c", c.as_str());
                 put(&mut m, "t", *t);
+                if let Some(v) = kf {
+                    put(&mut m, "kf", v.as_str());
+                }
             }
             Line::Brief { s, m: mk, t, f, w } => {
                 put(&mut m, "k", "b");
@@ -486,6 +493,9 @@ impl Line {
                 if let Some(v) = &x.wake {
                     put(&mut m, "w", v.as_str());
                 }
+                if let Some(v) = &x.key_fp {
+                    put(&mut m, "kf", v.as_str());
+                }
                 put(&mut m, "nb", x.briefs);
                 put(&mut m, "nc", x.calls);
                 put(&mut m, "nw", x.writes);
@@ -517,6 +527,7 @@ impl Line {
                 d: Door::parse(m.get("d")?.as_str()?).unwrap_or(Door::Local),
                 c: st("c").unwrap_or_default(),
                 t: t?,
+                kf: st("kf"),
             }),
             "b" => Some(Line::Brief {
                 s: st("s")?,
@@ -579,6 +590,7 @@ impl Line {
                 cursor: u("m"),
                 focus: st("f"),
                 wake: st("w"),
+                key_fp: st("kf"),
                 briefs: u32::try_from(u("nb")?).ok()?,
                 calls: u32::try_from(u("nc")?).ok()?,
                 writes: u32::try_from(u("nw")?).ok()?,

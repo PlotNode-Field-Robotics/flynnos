@@ -301,6 +301,7 @@ mod tests {
                 cursor: Some(1),
                 focus: None,
                 wake: None,
+                key_fp: None,
                 briefs: 1,
                 calls: 1,
                 writes: 0,

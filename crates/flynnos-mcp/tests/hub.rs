@@ -586,3 +586,125 @@ fn flynnosd_takes_its_data_dir_over_from_a_hub_and_sessions_survive() {
     a.close();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A synthetic SSH key line's base64 blob (ed25519 shape, fixed bytes).
+fn ssh_blob(n: u8) -> String {
+    let mut b = Vec::new();
+    b.extend_from_slice(&11u32.to_be_bytes());
+    b.extend_from_slice(b"ssh-ed25519");
+    b.extend_from_slice(&32u32.to_be_bytes());
+    b.extend_from_slice(&[n; 32]);
+    flynnos_sextant::b64::encode(&b)
+}
+
+/// The service's `brief.json` beside the ledger, with these key settings, and
+/// an sshd auth-info file for key `n`. Returns the auth file's path.
+fn key_setup(d: &Path, mode: &str, listed: &[(&str, u8)], n: u8) -> PathBuf {
+    let keys: serde_json::Map<String, Value> = listed
+        .iter()
+        .map(|(a, k)| {
+            let fp = flynnos_mcp::keyid::fingerprint_of_blob(&ssh_blob(*k)).unwrap();
+            ((*a).to_string(), json!(fp))
+        })
+        .collect();
+    std::fs::create_dir_all(d.join("sextant")).unwrap();
+    std::fs::write(
+        d.join("sextant/brief.json"),
+        json!({"v": 1, "ssh_identity": mode, "ssh_keys": keys}).to_string(),
+    )
+    .unwrap();
+    let auth = d.join("auth");
+    std::fs::write(&auth, format!("publickey ssh-ed25519 {}\n", ssh_blob(n))).unwrap();
+    auth
+}
+
+/// Stage 6 (FT-187): on the SSH door the key decides who the client is. In
+/// warn mode a key listed for desk-a in a client that says `--agent code` is
+/// served as desk-a and flagged in `brief`.
+#[test]
+fn warn_mode_serves_the_listed_keys_agent_and_flags_the_mismatch() {
+    let d = dir("keyw");
+    let ledger = d.join("l.seg");
+    let _hubs = Hubs(ledger.clone());
+    let auth = key_setup(&d, "warn", &[("desk-a", 1), ("code", 2)], 1);
+    let ssh = [
+        ("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22"),
+        ("SSH_USER_AUTH", auth.to_str().unwrap()),
+    ];
+    let mut c = Client::spawn(&ledger, &["--agent", "code"], 30, &ssh);
+    let b = c.tool("brief", json!({}));
+    assert_eq!(b["actor"]["agent"], "desk-a", "{}", b["actor"]);
+    assert_eq!(b["actor"]["door"], "ssh");
+    assert_eq!(b["actor"]["key"]["check"], "mismatch", "{}", b["actor"]);
+    assert_eq!(b["actor"]["key"]["mode"], "warn");
+    c.close();
+    // the matching surface is a clean match (the running hub read
+    // brief.json at its start; the table is the same, only the key differs)
+    let auth = key_setup(&d, "warn", &[("desk-a", 1), ("code", 2)], 2);
+    let ssh = [
+        ("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22"),
+        ("SSH_USER_AUTH", auth.to_str().unwrap()),
+    ];
+    let mut c = Client::spawn(&ledger, &["--agent", "code"], 30, &ssh);
+    let b = c.tool("brief", json!({}));
+    assert_eq!(b["actor"]["agent"], "code");
+    assert_eq!(b["actor"]["key"]["check"], "match", "{}", b["actor"]);
+    // a local client (no SSH) carries no key block
+    let mut l = Client::spawn(&ledger, &["--agent", "code"], 30, &[]);
+    let b = l.tool("brief", json!({}));
+    assert!(b["actor"].get("key").is_none(), "{}", b["actor"]);
+    c.close();
+    l.close();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Enforce mode refuses an unlisted key at the hello, and the client says why.
+#[test]
+fn enforce_mode_refuses_an_unlisted_key_with_a_clear_message() {
+    let d = dir("keye");
+    let ledger = d.join("l.seg");
+    let _hubs = Hubs(ledger.clone());
+    let auth = key_setup(&d, "enforce", &[("code", 2)], 9);
+    let out = Command::new(BIN)
+        .args(["--data", ledger.to_str().unwrap(), "--hub-idle", "5"])
+        .args(["--agent", "code"])
+        .env_remove("FLYNNOS_AGENT")
+        .env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22")
+        .env("SSH_USER_AUTH", &auth)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("refused this client") && err.contains("not listed"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Enforce refuses an SSH client that brings no key (no ExposeAuthInfo).
+#[test]
+fn enforce_mode_refuses_an_ssh_client_without_a_key() {
+    let d = dir("keym");
+    let ledger = d.join("l.seg");
+    let _hubs = Hubs(ledger.clone());
+    let _ = key_setup(&d, "enforce", &[("code", 2)], 2);
+    let out = Command::new(BIN)
+        .args(["--data", ledger.to_str().unwrap(), "--hub-idle", "5"])
+        .args(["--agent", "code"])
+        .env_remove("FLYNNOS_AGENT")
+        .env_remove("SSH_USER_AUTH")
+        .env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("ExposeAuthInfo"), "{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}

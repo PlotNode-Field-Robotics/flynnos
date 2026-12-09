@@ -304,6 +304,14 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos flag {f} {what}"),
         ));
     }
+    for (name, synopsis, help) in flynnos_bridge::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            (*name).to_string(),
+            (*synopsis).to_string(),
+            format!("flynnos-bridge command: {synopsis} | {help}"),
+        ));
+    }
     for (name, synopsis, help) in flynnos_exam::COMMANDS {
         v.push(Item::new(
             "cli",

@@ -160,6 +160,8 @@ pub fn brief_file(
         prev_keys,
         rule_scopes: records.rule_scopes.clone(),
         handoff_expire_h: u64::from(records.handoff_expire_h),
+        key_identity: c.key_identity,
+        keys: c.keys.clone(),
     }
 }
 
@@ -263,6 +265,24 @@ impl Service {
         ) {
             logging::warn(
                 "sextant brief settings not written",
+                &[("error", &e.to_string())],
+            );
+        }
+        // The enforce marker: written after the settings, removed when not
+        // enforcing, so a hub never drops below enforce by losing the file.
+        let marker = d.join(flynnos_mcp::brief_cfg::SSH_ENFORCE_FILE);
+        if config.sextant.key_identity == flynnos_mcp::keyid::KeyMode::Enforce {
+            if let Err(e) = write_atomic(&marker, b"enforce\n", 0o644) {
+                logging::warn(
+                    "ssh_identity enforce marker not written",
+                    &[("error", &e.to_string())],
+                );
+            }
+        } else if let Err(e) = std::fs::remove_file(&marker)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            logging::warn(
+                "ssh_identity enforce marker not removed",
                 &[("error", &e.to_string())],
             );
         }
