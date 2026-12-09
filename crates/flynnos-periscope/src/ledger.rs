@@ -219,7 +219,8 @@ pub struct Pending {
     /// ticket is dropped after [`MAX_WAIT_MS`].
     pub since_ms: i64,
     /// Not sent again before this (ms): set when it waits on a claimed
-    /// ticket, so it never holds up the writes behind it. Not saved.
+    /// ticket, so it never holds up the writes behind it. Saved as
+    /// `next`, so the sit-out holds across turns.
     pub next_ms: i64,
 }
 
@@ -396,6 +397,9 @@ impl Outbox {
                 v["key"] = json!(p.key);
                 v["tries"] = json!(p.tries);
                 v["since"] = json!(p.since_ms);
+                if p.next_ms > 0 {
+                    v["next"] = json!(p.next_ms);
+                }
                 v
             }).collect::<Vec<_>>(),
         })
@@ -427,6 +431,12 @@ impl Outbox {
                         .and_then(|t| u32::try_from(t).ok())
                         .unwrap_or(0)
                         .min(MAX_TRIES);
+                    // a sit-out never reaches past one wait from now (a
+                    // clock that jumped back cannot park a write for long)
+                    last.next_ms = p["next"]
+                        .as_i64()
+                        .unwrap_or(0)
+                        .clamp(0, now_ms.saturating_add(WAIT_RETRY_MS));
                 }
             }
         }
