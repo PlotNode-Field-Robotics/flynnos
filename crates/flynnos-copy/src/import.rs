@@ -22,8 +22,17 @@ use std::path::PathBuf;
 
 /// Most ops in one batch (the server's limit).
 pub const MAX_OPS: usize = 200;
+/// Most creates in one batch (the planner's `MAX_CREATES`, 50).
+pub const MAX_CREATES: usize = 50;
+/// Most links in one batch (the planner's `MAX_LINKS`, 100; a create's own links
+/// count too).
+pub const MAX_LINKS: usize = 100;
 /// Most bytes of ops JSON in one batch.
 pub const MAX_BATCH_BYTES: usize = 512 * 1024;
+/// Server problems kept in a dry-run check failure.
+const MAX_DETAIL_PROBLEMS: usize = 3;
+/// Characters kept of one server message or fix.
+const MAX_DETAIL_CHARS: usize = 200;
 /// Most files in one `upload` call.
 pub const MAX_UPLOAD_FILES: usize = 20;
 
@@ -47,6 +56,9 @@ pub enum ImportError {
         tool: String,
         code: String,
         paths: Vec<String>,
+        /// The server's own problem text (first few, cut short), for the
+        /// report file only; never printed to stdout.
+        detail: String,
     },
     /// The reply did not have the expected shape.
     Shape(&'static str),
@@ -63,7 +75,9 @@ impl std::fmt::Display for ImportError {
         match self {
             ImportError::Io(w) => write!(f, "i/o error: {w}"),
             ImportError::Door(e) => write!(f, "{e}"),
-            ImportError::Tool { tool, code, paths } => {
+            ImportError::Tool {
+                tool, code, paths, ..
+            } => {
                 write!(f, "{tool} refused: {code} at {}", paths.join(", "))
             }
             ImportError::Shape(w) => write!(f, "unexpected reply: {w}"),
@@ -102,23 +116,46 @@ impl Client<'_> {
         if r.is_error {
             let e = &r.body["error"];
             let mut paths = Vec::new();
+            let mut detail = String::new();
             for k in ["problems", "argument_errors"] {
-                if let Some(a) = e[k].as_array() {
-                    paths.extend(
-                        a.iter()
-                            .filter_map(|p| p["path"].as_str().map(str::to_string)),
-                    );
+                for p in e[k].as_array().into_iter().flatten() {
+                    let path = p["path"].as_str().or_else(|| p["argument"].as_str());
+                    if let Some(path) = path {
+                        paths.push(path.to_string());
+                    }
+                    if paths.len() <= MAX_DETAIL_PROBLEMS {
+                        let text = |k: &str| p[k].as_str().unwrap_or("");
+                        let mut d = format!(
+                            "{}: {}",
+                            path.unwrap_or("?"),
+                            cut(text("message"), MAX_DETAIL_CHARS)
+                        );
+                        if !text("fix").is_empty() {
+                            d.push_str(&format!(" (fix: {})", cut(text("fix"), MAX_DETAIL_CHARS)));
+                        }
+                        detail.push_str(&format!(" | {d}"));
+                    }
                 }
+            }
+            if detail.is_empty()
+                && let Some(m) = e["message"].as_str()
+            {
+                detail = format!(" | {}", cut(m, MAX_DETAIL_CHARS));
             }
             paths.truncate(5);
             return Err(ImportError::Tool {
                 tool: tool.to_string(),
                 code: e["code"].as_str().unwrap_or("error").to_string(),
                 paths,
+                detail,
             });
         }
         Ok(r.body)
     }
+}
+
+fn cut(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
 }
 
 // ----------------------------------------------------------- existing
@@ -358,20 +395,44 @@ fn update_op(rec: &Rec, id: &str, v: &str) -> Value {
     o
 }
 
-/// Split ops into batches of at most [`MAX_OPS`] ops and [`MAX_BATCH_BYTES`].
-/// A group of ops that must stay together is one entry of `groups`.
+/// What one op counts against the planner's per-batch limits:
+/// (creates, links). Every create counts, even a merge-safe one: the importer
+/// stays under the limits without asking the schema.
+fn weight(o: &Value) -> (usize, usize) {
+    match o["op"].as_str() {
+        Some("create") => (1, o["links"].as_array().map_or(0, Vec::len)),
+        Some("ask") => (1, o["on"].as_array().map_or(0, Vec::len)),
+        Some("link") => (0, 1),
+        _ => (0, 0),
+    }
+}
+
+/// Split ops into batches that stay within the server's per-batch limits:
+/// [`MAX_OPS`] ops, [`MAX_CREATES`] creates, [`MAX_LINKS`] links and
+/// [`MAX_BATCH_BYTES`]. A group is never split.
 fn chunk(groups: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
     let mut out: Vec<Vec<Value>> = Vec::new();
     let mut cur: Vec<Value> = Vec::new();
-    let mut bytes = 0;
+    let (mut bytes, mut creates, mut links) = (0, 0, 0);
     for g in groups {
         let gb: usize = g.iter().map(|o| o.to_string().len()).sum();
-        if !cur.is_empty() && (cur.len() + g.len() > MAX_OPS || bytes + gb > MAX_BATCH_BYTES) {
+        let (gc, gl) = g
+            .iter()
+            .map(weight)
+            .fold((0, 0), |a, w| (a.0 + w.0, a.1 + w.1));
+        if !cur.is_empty()
+            && (cur.len() + g.len() > MAX_OPS
+                || bytes + gb > MAX_BATCH_BYTES
+                || creates + gc > MAX_CREATES
+                || links + gl > MAX_LINKS)
+        {
             out.push(std::mem::take(&mut cur));
-            bytes = 0;
+            (bytes, creates, links) = (0, 0, 0);
         }
         cur.extend(g);
         bytes += gb;
+        creates += gc;
+        links += gl;
     }
     if !cur.is_empty() {
         out.push(cur);
@@ -1029,8 +1090,13 @@ fn server_check(c: &mut Client<'_>, plan: &Plan<'_>) -> Vec<String> {
     for (i, b) in all.iter().enumerate() {
         if let Err(e) = c.call("plan", json!({"ops": b.ops})) {
             match e {
-                ImportError::Tool { code, paths, .. } => {
-                    out.push(format!("batch {i}: {code} at {}", paths.join(", ")));
+                ImportError::Tool {
+                    code,
+                    paths,
+                    detail,
+                    ..
+                } => {
+                    out.push(format!("batch {i}: {code} at {}{detail}", paths.join(", ")));
                 }
                 other => out.push(format!("batch {i}: {other}")),
             }
@@ -1134,4 +1200,27 @@ pub fn run(door: &mut dyn Door, src: &Source, opts: &Opts) -> Result<Outcome, Im
         ops_sent: n_ops,
         batches: n_batches,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_stay_under_the_create_and_link_limits() {
+        let creates: Vec<Vec<Value>> = (0..180)
+            .map(|i| {
+                vec![json!({"op": "create", "kind": "legacy_decision", "as": format!("$c{i}")})]
+            })
+            .collect();
+        let links: Vec<Vec<Value>> = (0..110)
+            .map(|_| vec![json!({"op": "link", "from": "D-1", "type": "references", "to": "D-2"})])
+            .collect();
+        let bs = chunk(creates);
+        assert_eq!(bs.len(), 4);
+        assert!(bs.iter().all(|b| b.len() <= MAX_CREATES));
+        let bs = chunk(links);
+        assert_eq!(bs.len(), 2);
+        assert!(bs.iter().all(|b| b.len() <= MAX_LINKS));
+    }
 }
