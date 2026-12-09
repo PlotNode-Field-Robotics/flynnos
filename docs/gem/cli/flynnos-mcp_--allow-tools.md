@@ -17,7 +17,7 @@ restrict,from="127.0.0.1",command="/usr/local/bin/flynnos-mcp --data /var/lib/fl
 restrict,from="127.0.0.1",command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent copy-notify --read-only false --allow-tools brief,comment"
 ```
 
-**Always start the line with `restrict`.** The list rides on the forced command, so it holds only while the key cannot reach the ledger service some other way. Without `restrict` a stolen key could forward a connection to the service's socket and leave the list out. `restrict` turns off port and socket forwarding, the shell and the rest, and `from="127.0.0.1"` keeps the key to this machine. As a second guard, the ledger service reads its own user's `authorized_keys`: a hello that names a narrow key's agent, or signs in with a narrow key, must carry that key's list exactly, or it is refused and logged.
+**Always start the line with `restrict`.** The list rides on the forced command, so it holds only while the key cannot reach the ledger service some other way. Without `restrict` a stolen key could forward a connection to the service's socket and leave the list out. `restrict` turns off port and socket forwarding, the shell and the rest, and `from="127.0.0.1"` keeps the key to this machine. `flynnos bridge doctor` warns about a narrow key's line that lacks `restrict`.
 
 - Any other tool is refused with `not_permitted` and a message saying what the door allows. The refusal happens in the ledger service before any handler runs, so nothing reaches TRON. It is logged like every refused call: one `mcp` line on the log feed with the tool, the agent and the code, never the arguments (`find {"queries":[{"view":"logs","filter":{"source":"mcp"}}]}`).
 - `tools/list` shows only the allowed tools.

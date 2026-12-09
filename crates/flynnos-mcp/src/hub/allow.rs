@@ -26,11 +26,7 @@
 //!
 //! The list rides on the forced command, so it holds only while the key
 //! cannot reach the hub some other way: every narrow key's line must start
-//! with `restrict` (no port or socket forwarding, no shell). As a second
-//! guard the hub reads its own user's `authorized_keys`: an agent named in a
-//! forced command that carries `--allow-tools` is a narrow agent, and a
-//! hello for it must carry that same list ([`narrow_agents`],
-//! [`check_hello`]).
+//! with `restrict` (no port or socket forwarding, no shell).
 
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, VecDeque};
@@ -38,8 +34,6 @@ use std::sync::Mutex;
 
 /// Plan ids one connection remembers (oldest dropped first).
 pub const KEEP_PLANS: usize = 64;
-/// The largest `authorized_keys` the hub reads.
-const MAX_AUTHORIZED_KEYS: u64 = 1024 * 1024;
 
 /// What a narrow door allows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,118 +296,6 @@ impl DoorAllow {
     }
 }
 
-/// One narrow key from `authorized_keys`: the agent its forced command
-/// names, the key's fingerprint, and the list the command carries.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Narrow {
-    pub agent: String,
-    pub fp: Option<String>,
-    pub spec: AllowSpec,
-}
-
-/// The narrow keys in an `authorized_keys` text: every line whose forced
-/// command runs `flynnos-mcp` with `--agent NAME` and `--allow-tools`. A
-/// line that does not parse is skipped (it is sshd's file, not ours to
-/// judge).
-pub fn narrow_agents(authorized_keys: &str) -> Vec<Narrow> {
-    let mut out = Vec::new();
-    for line in authorized_keys.lines() {
-        let Some(start) = line.find("command=\"") else {
-            continue;
-        };
-        let rest = &line[start + "command=\"".len()..];
-        // the command ends at the first quote not escaped with a backslash
-        let mut cmd = String::new();
-        let mut esc = false;
-        let mut end = rest.len();
-        for (i, c) in rest.char_indices() {
-            match (esc, c) {
-                (false, '\\') => esc = true,
-                (false, '"') => {
-                    end = i + 1;
-                    break;
-                }
-                (_, c) => {
-                    cmd.push(c);
-                    esc = false;
-                }
-            }
-        }
-        let words: Vec<&str> = cmd.split_whitespace().collect();
-        if !words.first().is_some_and(|w| w.ends_with("flynnos-mcp")) {
-            continue;
-        }
-        let val = |flag: &str| {
-            words
-                .iter()
-                .position(|w| *w == flag)
-                .and_then(|i| words.get(i + 1))
-                .copied()
-        };
-        // after the options: the key type, then its base64 blob
-        let after: Vec<&str> = rest[end..].split_whitespace().collect();
-        let fp = after
-            .iter()
-            .position(|w| w.starts_with("ssh-") || w.starts_with("ecdsa-") || w.starts_with("sk-"))
-            .and_then(|i| after.get(i + 1))
-            .and_then(|b| crate::keyid::fingerprint_of_blob(b));
-        if let (Some(agent), Some(tools)) = (val("--agent"), val("--allow-tools"))
-            && let Ok(spec) = AllowSpec::parse(tools, val("--allow-ops"))
-        {
-            out.push(Narrow {
-                agent: agent.to_string(),
-                fp,
-                spec,
-            });
-        }
-    }
-    out
-}
-
-/// The hub's second guard: a hello that names a narrow key's agent, or
-/// signs in with a narrow key, must carry that key's list exactly, so a
-/// hello cannot simply leave the list out. `narrow` is [`narrow_agents`]
-/// of the hub user's `authorized_keys`.
-pub fn check_hello(
-    narrow: &[Narrow],
-    agent: Option<&str>,
-    key_fp: Option<&str>,
-    allow: Option<&AllowSpec>,
-) -> Result<(), String> {
-    let hits: Vec<&Narrow> = narrow
-        .iter()
-        .filter(|n| {
-            Some(n.agent.as_str()) == agent || (n.fp.is_some() && n.fp.as_deref() == key_fp)
-        })
-        .collect();
-    if hits.is_empty() {
-        return Ok(());
-    }
-    // every matching key's list must be this one
-    match allow {
-        Some(a) if hits.iter().all(|n| &n.spec == a) => Ok(()),
-        _ => Err(format!(
-            "agent {} or its key is a narrow door (a forced command with --allow-tools); this hello does not carry that list",
-            clean_name(agent.unwrap_or("-"))
-        )),
-    }
-}
-
-/// The hub user's `authorized_keys` (`$HOME/.ssh/authorized_keys`), for
-/// [`narrow_agents`]; empty when there is none or it is too large.
-pub fn read_authorized_keys() -> String {
-    let Some(home) = std::env::var_os("HOME") else {
-        return String::new();
-    };
-    let path = std::path::Path::new(&home).join(".ssh/authorized_keys");
-    match std::fs::metadata(&path) {
-        Ok(m) if m.is_file() && m.len() <= MAX_AUTHORIZED_KEYS => {
-            std::fs::read_to_string(&path).unwrap_or_default()
-        }
-        _ => String::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,43 +442,5 @@ mod tests {
         let c = DoorAllow::new(AllowSpec::parse("comment", None).unwrap());
         assert!(c.check_read(false).unwrap_err().contains("needs get"));
         assert!(c.check_read(true).unwrap_err().contains("needs brief"));
-    }
-
-    #[test]
-    fn narrow_keys_come_from_the_forced_commands() {
-        // synthetic key blobs (not real keys): any base64 has a fingerprint
-        let keys = r#"
-# a comment
-restrict,from="127.0.0.1",command="/usr/local/bin/flynnos-mcp --data /d/disc.seg --agent periscope --read-only false --allow-tools brief,get,comment,plan,apply --allow-ops link" ssh-ed25519 QUFBQTE= door
-restrict,from="127.0.0.1",command="/usr/local/bin/flynnos-mcp --data /d/disc.seg --agent copy --read-only true" ssh-ed25519 QUFBQTI= copy
-restrict,command="/usr/local/bin/flynnos-mcp --agent copy-notify --allow-tools brief,comment" ssh-ed25519 QUFBQTM= notify
-command="/usr/bin/other --agent x --allow-tools get" ssh-ed25519 QUFBQTQ= other
-command="/usr/local/bin/flynnos-mcp --agent bad --allow-tools sudo" ssh-ed25519 QUFBQTU= bad
-ssh-ed25519 QUFBQTY= plain
-"#;
-        let n = narrow_agents(keys);
-        let names: Vec<&str> = n.iter().map(|k| k.agent.as_str()).collect();
-        assert_eq!(names, ["periscope", "copy-notify"]);
-        let fp = n[0].fp.clone().expect("the key's fingerprint");
-        assert_eq!(fp, crate::keyid::fingerprint_of_blob("QUFBQTE=").unwrap());
-        let p = AllowSpec::parse("brief,get,comment,plan,apply", Some("link")).unwrap();
-        // a hello for a narrow agent must carry its list
-        assert!(check_hello(&n, Some("periscope"), None, Some(&p)).is_ok());
-        let e = check_hello(&n, Some("periscope"), None, None).unwrap_err();
-        assert!(e.contains("narrow door"), "{e}");
-        let wider = AllowSpec::parse("brief,get,comment,plan,apply,claim", Some("link")).unwrap();
-        assert!(check_hello(&n, Some("periscope"), None, Some(&wider)).is_err());
-        // so must a hello signed in with a narrow key, whatever agent it names
-        assert!(check_hello(&n, Some("code"), Some(&fp), None).is_err());
-        assert!(check_hello(&n, None, Some(&fp), Some(&p)).is_ok());
-        // other agents and keys, and no agent, are not narrowed by it
-        let other = crate::keyid::fingerprint_of_blob("QUFBQTI=").unwrap();
-        assert!(check_hello(&n, Some("copy"), Some(&other), None).is_ok());
-        assert!(check_hello(&n, None, None, None).is_ok());
-        // an escaped quote does not end the command early
-        let esc = r#"command="/usr/local/bin/flynnos-mcp --session \"x\" --agent e --allow-tools get" ssh-ed25519 QUFBQTE= k"#;
-        let e = narrow_agents(esc);
-        assert_eq!(e.len(), 1);
-        assert_eq!(e[0].fp.as_deref(), Some(fp.as_str()));
     }
 }
