@@ -111,9 +111,12 @@ pub fn fp_from_auth_info(text: &str) -> Result<String, String> {
         if parts.next() != Some("publickey") {
             continue;
         }
-        let (Some(_kind), Some(blob)) = (parts.next(), parts.next()) else {
+        let (Some(kind), Some(blob)) = (parts.next(), parts.next()) else {
             return Err("a publickey line has no key".into());
         };
+        if kind.contains("-cert-") {
+            return Err("signed in with an SSH certificate; list plain keys (certificates are not supported here)".into());
+        }
         let fp = fingerprint_of_blob(blob).ok_or("a publickey line's key is not base64")?;
         match &found {
             Some(f) if *f != fp => return Err("more than one key signed in".into()),
@@ -296,6 +299,12 @@ mod tests {
         assert!(fp_from_auth_info("").is_err());
         assert!(fp_from_auth_info("publickey ssh-ed25519\n").is_err());
         assert!(fp_from_auth_info("publickey ssh-ed25519 ***\n").is_err());
+        let cert = format!("publickey ssh-ed25519-cert-v01@openssh.com {k}\n");
+        assert!(
+            fp_from_auth_info(&cert)
+                .unwrap_err()
+                .contains("certificate")
+        );
     }
 
     #[test]

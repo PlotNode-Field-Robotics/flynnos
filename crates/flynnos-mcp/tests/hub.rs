@@ -638,7 +638,8 @@ fn warn_mode_serves_the_listed_keys_agent_and_flags_the_mismatch() {
     assert_eq!(b["actor"]["key"]["check"], "mismatch", "{}", b["actor"]);
     assert_eq!(b["actor"]["key"]["mode"], "warn");
     c.close();
-    // the matching surface is a clean match
+    // the matching surface is a clean match (the running hub read
+    // brief.json at its start; the table is the same, only the key differs)
     let auth = key_setup(&d, "warn", &[("desk-a", 1), ("code", 2)], 2);
     let ssh = [
         ("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22"),
@@ -681,5 +682,29 @@ fn enforce_mode_refuses_an_unlisted_key_with_a_clear_message() {
         err.contains("refused this client") && err.contains("not listed"),
         "{err}"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Enforce refuses an SSH client that brings no key (no ExposeAuthInfo).
+#[test]
+fn enforce_mode_refuses_an_ssh_client_without_a_key() {
+    let d = dir("keym");
+    let ledger = d.join("l.seg");
+    let _hubs = Hubs(ledger.clone());
+    let _ = key_setup(&d, "enforce", &[("code", 2)], 2);
+    let out = Command::new(BIN)
+        .args(["--data", ledger.to_str().unwrap(), "--hub-idle", "5"])
+        .args(["--agent", "code"])
+        .env_remove("FLYNNOS_AGENT")
+        .env_remove("SSH_USER_AUTH")
+        .env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("ExposeAuthInfo"), "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }

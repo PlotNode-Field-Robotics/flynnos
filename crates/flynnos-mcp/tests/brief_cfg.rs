@@ -357,3 +357,35 @@ fn any_agent_name_is_labelled_agent_in_get_and_brief() {
             .contains("unknown_principal")
     );
 }
+
+/// Stage 6: the SSH key settings survive the service writing brief.json and
+/// a hub reading it back, names keep the config's rule, and the enforce
+/// marker never lets a hub drop below enforce.
+#[test]
+fn ssh_key_settings_round_trip_and_fail_closed() {
+    use flynnos_mcp::keyid::KeyMode;
+    let fp = "SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0";
+    let f = BriefFile {
+        key_identity: KeyMode::Enforce,
+        keys: vec![("code".into(), fp.into())],
+        ..BriefFile::default()
+    };
+    let back = BriefFile::from_json(&f.to_json());
+    assert_eq!(back.key_identity, KeyMode::Enforce);
+    assert_eq!(back.keys, vec![("code".to_string(), fp.to_string())]);
+    let cfg = flynnos_mcp::brief_cfg::build(&back, None);
+    assert_eq!(cfg.keys.mode, KeyMode::Enforce);
+    assert_eq!(cfg.keys.agent_of(fp), Some("code"));
+    // reserved and case-variant names never come through the file
+    let odd = format!(
+        r#"{{"ssh_keys":{{"remote-x":"{fp}","Flynn":"{fp}","flynn":"{fp}","bad":"nope"}}}}"#
+    );
+    let got = BriefFile::from_json(&odd).keys;
+    assert_eq!(got, vec![("flynn".to_string(), fp.to_string())]);
+    // fail closed: the marker lifts a missing or warn file to enforce
+    let floor = flynnos_mcp::brief_cfg::enforce_floor(BriefFile::default(), true);
+    assert_eq!(floor.key_identity, KeyMode::Enforce);
+    assert!(floor.keys.is_empty());
+    let none = flynnos_mcp::brief_cfg::enforce_floor(BriefFile::default(), false);
+    assert_eq!(none.key_identity, KeyMode::Warn);
+}

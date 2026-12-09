@@ -533,8 +533,11 @@ where
             hello.human,
         ) {
             Ok(d) => {
+                // quiet until keys are listed: then every unlisted SSH
+                // client is worth a line
                 if d.check != crate::keyid::KeyCheck::Match
                     && d.check != crate::keyid::KeyCheck::Unchecked
+                    && !base.brief_cfg.keys.keys.is_empty()
                 {
                     let line = format!(
                         "flynnos-mcp: hub: key check {} for --agent {} (key {})\n",
@@ -550,7 +553,8 @@ where
                     let _ = std::io::stderr().lock().write_all(line.as_bytes());
                 }
                 if !hello.human {
-                    hello.agent = d.agent;
+                    // a table name still passes the hello's own rule
+                    hello.agent = d.agent.filter(|a| crate::cli::ok_local_agent(a));
                 }
                 key = Some((hello.key_fp.clone(), d.check));
             }
