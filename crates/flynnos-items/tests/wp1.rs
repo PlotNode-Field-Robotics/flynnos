@@ -1414,3 +1414,70 @@ fn commit_checked_refuses_an_id_of_the_wrong_prefix_for_its_kind() {
     }
     assert!(s.read(|v, _| v.items.is_empty()));
 }
+
+#[test]
+fn a_later_op_on_an_item_this_plan_already_wrote_may_omit_its_version() {
+    // FT-395: the first op's version guards the item
+    let s = mem();
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"x"}}]),
+    );
+    let a = actor("a");
+    let p = s
+        .plan(
+            &a,
+            None,
+            &json!([
+                {"op":"update","id":"FT-1","expected_version":"v:1","set":{"status":"doing"}},
+                {"op":"close","id":"FT-1","resolution":"done"}
+            ]),
+        )
+        .unwrap_or_else(|e| panic!("plan refused: {:?}", e.problems));
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({})).unwrap();
+    assert!(version(&s, "FT-1") >= 3);
+
+    // the first op still needs its version
+    run(
+        &s,
+        "a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"y"}}]),
+    );
+    let e = s
+        .plan(
+            &a,
+            None,
+            &json!([{"op":"close","id":"FT-2","resolution":"done"}]),
+        )
+        .unwrap_err();
+    assert!(e.problems.iter().any(|p| p.code == "version_required"));
+
+    // a version given later must be the version after the earlier ops (or the
+    // one the item was read at, as before)
+    let bad = s
+        .plan(
+            &a,
+            None,
+            &json!([
+                {"op":"update","id":"FT-2","expected_version":"v:1","set":{"status":"doing"}},
+                {"op":"close","id":"FT-2","expected_version":"v:1","resolution":"done"}
+            ]),
+        )
+        .unwrap_err();
+    let p = bad
+        .problems
+        .iter()
+        .find(|p| p.path == "/ops/1/expected_version")
+        .expect("a problem at the second op");
+    assert!(p.message.contains("v:2"), "{}", p.message);
+    s.plan(
+        &a,
+        None,
+        &json!([
+            {"op":"update","id":"FT-2","expected_version":"v:1","set":{"status":"doing"}},
+            {"op":"close","id":"FT-2","expected_version":"v:2","resolution":"done"}
+        ]),
+    )
+    .unwrap_or_else(|e| panic!("plan refused: {:?}", e.problems));
+}

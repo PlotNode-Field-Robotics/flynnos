@@ -543,14 +543,13 @@ pub fn is_capture_shape(schema: &dyn Schema, op: &Op) -> bool {
     else {
         return false;
     };
-    let Some(ck) = schema.capture_kind() else {
+    if !schema.capture_kinds().contains(&kind.as_str()) {
+        return false;
+    }
+    let Some(ks) = schema.kind(kind) else {
         return false;
     };
-    let Some(ks) = schema.kind(ck) else {
-        return false;
-    };
-    kind == ck
-        && links.is_empty()
+    links.is_empty()
         && handle.is_none()
         && resolution.is_none()
         && fields.keys().all(|k| {
@@ -606,6 +605,9 @@ struct Parser<'a> {
     /// the live state a `where` selects from; `None` when parsing alone
     scope: Option<(&'a View, i64)>,
     problems: Vec<Problem>,
+    /// existing items an earlier op of this plan already wrote: a later op
+    /// on one may omit `expected_version` (the first op's version guards it)
+    touched: BTreeSet<u64>,
 }
 
 pub use crate::gem::OPS;
@@ -665,6 +667,19 @@ impl<'a> Parser<'a> {
         path: &str,
         required: bool,
     ) -> Option<u32> {
+        // an item an earlier op of this plan wrote is already guarded by that
+        // op's version: this op may omit its own (0 = "the plan's own version")
+        let tid = o
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| parse_id(self.schema, s).ok());
+        let prior = tid.is_some_and(|t| self.touched.contains(&t));
+        if required && let Some(t) = tid {
+            self.touched.insert(t);
+        }
+        if prior && !o.contains_key("expected_version") {
+            return Some(0);
+        }
         match o.get("expected_version") {
             Some(Value::String(s)) => {
                 match s.strip_prefix("v:").and_then(|n| n.parse::<u32>().ok()) {
@@ -1098,7 +1113,7 @@ impl<'a> Parser<'a> {
             "capture" => {
                 // `{"op":"capture","subject":"..."}`: a create of the schema's
                 // capture kind with only its required text field set.
-                let Some(kind) = self.schema.capture_kind().map(str::to_owned) else {
+                let Some(default_kind) = self.schema.capture_kind().map(str::to_owned) else {
                     self.problems.push(
                         Problem::new(
                             format!("{path}/op"),
@@ -1108,6 +1123,28 @@ impl<'a> Parser<'a> {
                         .fix("use create with a kind"),
                     );
                     return None;
+                };
+                // an optional `kind` picks another capturable kind (the
+                // default stays the schema's capture kind)
+                let kind = match o.get("kind") {
+                    None => default_kind,
+                    Some(Value::String(k)) if self.schema.capture_kinds().contains(&k.as_str()) => {
+                        k.clone()
+                    }
+                    Some(k) => {
+                        let allowed = self.schema.capture_kinds().join(", ");
+                        self.problems.push(
+                            Problem::new(
+                                format!("{path}/kind"),
+                                "invalid_argument",
+                                format!("{k} is not a kind a capture can make"),
+                            )
+                            .fix(format!(
+                                "kind is one of: {allowed} (default {default_kind})"
+                            )),
+                        );
+                        return None;
+                    }
                 };
                 let req: Vec<String> = self
                     .schema
@@ -1132,7 +1169,7 @@ impl<'a> Parser<'a> {
                                 .is_some_and(|k| k.field(e).is_some())
                     })
                     .collect();
-                let mut allowed: Vec<&str> = vec!["op", "parent"];
+                let mut allowed: Vec<&str> = vec!["op", "kind", "parent"];
                 allowed.extend(req.iter().map(String::as_str));
                 allowed.extend(extras.iter().copied());
                 self.only_keys(o, &allowed, path);
@@ -1995,6 +2032,7 @@ pub fn parse_ops_partial(
         schema,
         scope,
         problems: Vec::new(),
+        touched: BTreeSet::new(),
     };
     let Some(arr) = ops.as_array() else {
         return (
@@ -2261,6 +2299,12 @@ struct Sim<'a> {
     new: Vec<NewItem>,
     handles: BTreeMap<String, usize>,
     reads: BTreeMap<u64, u32>,
+    /// the version of each existing item after the earlier ops of this plan
+    /// (read version plus one per write); a later op may omit its version
+    inplan: BTreeMap<u64, u32>,
+    /// the version each such item was read at (the first op's guard); a
+    /// later op that repeats it keeps working, as before
+    inplan_read: BTreeMap<u64, u32>,
     effects: Vec<Effect>,
     /// for each effect, the index of the op that produced it
     effect_op: Vec<usize>,
@@ -2608,6 +2652,44 @@ impl<'a> Sim<'a> {
         let Some(it) = self.view.items.get(&id) else {
             return true;
         };
+        if let Some(&pv) = self.inplan.get(&id)
+            && !self.strict
+        {
+            // an earlier op of this plan wrote it: its version guards the item
+            if expected == 0 || expected == pv || self.inplan_read.get(&id) == Some(&expected) {
+                return true;
+            }
+            self.r.problems.push(
+                Problem::new(
+                    format!("{path}/expected_version"),
+                    "conflict",
+                    format!(
+                        "{} is written earlier in this plan; its version after those ops is v:{pv} but you sent v:{expected}",
+                        self.id_s(id)
+                    ),
+                )
+                .fix(format!(
+                    "omit expected_version on this op (the first op's version guards the item) or send v:{pv} (the version after the earlier ops)"
+                )),
+            );
+            self.r.lead = Some("conflict");
+            return false;
+        }
+        if expected == 0 {
+            self.r.problems.push(
+                Problem::new(
+                    format!("{path}/expected_version"),
+                    "version_required",
+                    "expected_version is required: no earlier op of this plan wrote this item",
+                )
+                .fix("get the item by id; it returns v; send it back as expected_version"),
+            );
+            return false;
+        }
+        if let std::collections::btree_map::Entry::Vacant(e) = self.inplan.entry(id) {
+            e.insert(it.version);
+            self.inplan_read.insert(id, expected);
+        }
         if it.version == expected {
             return true;
         }
@@ -2801,6 +2883,7 @@ impl<'a> Sim<'a> {
         for (i, so) in ops.iter().enumerate() {
             let path = so.src.as_str();
             self.strict = so.bound.is_some();
+            let first_effect = self.effects.len();
             match &so.op {
                 Op::Create {
                     kind,
@@ -2861,6 +2944,22 @@ impl<'a> Sim<'a> {
                 } => self.answer(i, path, *id, *expected, answer),
             }
             self.effect_op.resize(self.effects.len(), i);
+            // one version per write on an item this plan has guarded
+            for e in &self.effects[first_effect..] {
+                let id = match e {
+                    Effect::Patch { id, .. }
+                    | Effect::Move { id, .. }
+                    | Effect::Close { id, .. }
+                    | Effect::Reopen { id }
+                    | Effect::KindChange { id, .. }
+                    | Effect::Tag { id, .. }
+                    | Effect::Void { id } => *id,
+                    _ => continue,
+                };
+                if let Some(v) = self.inplan.get_mut(&id) {
+                    *v += 1;
+                }
+            }
         }
         self.finish_links();
         let last = ops.len().saturating_sub(1);
@@ -5480,6 +5579,8 @@ fn plan_inner(
         new: overlay.new,
         handles,
         reads: BTreeMap::new(),
+        inplan: BTreeMap::new(),
+        inplan_read: BTreeMap::new(),
         effects: Vec::new(),
         effect_op: Vec::new(),
         preview: Vec::new(),

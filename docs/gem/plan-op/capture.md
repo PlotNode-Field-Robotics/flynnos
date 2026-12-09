@@ -7,12 +7,14 @@ spec_hash: f8b21de02fee6217
 
 # capture
 
-Quick capture of an idea: only a subject is needed. It cannot clash with anything, so `apply` takes it with no plan.
+Quick capture of an idea (or, with `kind`, a bug, task or chore): only a subject is needed. It cannot clash with anything, so `apply` takes it with no plan.
 
 Examples:
 
 - `{"op":"capture","subject":"a light over the shed door"}`
 - With more: `{"op":"capture","subject":"a light over the shed door","body":"needs a longer cable","tags":["shed"],"parent":"FT-12"}`. `body` and `tags` are optional; `parent` is optional too and must be an item that exists (not a `$handle`) that can have this child, and is not closed.
+
+`kind` is optional: idea (the default), bug, task or chore. Same rules for every kind: only a subject, plus `body`, `tags` and `parent`, so it stays merge-safe and `apply` takes it with no plan. Example: `{"op":"capture","subject":"crash on save","kind":"bug"}`. Any other kind is refused and the fix lists the four.
 
 Anything else (a status, a priority, links) is a `create`, which needs a plan.
 
