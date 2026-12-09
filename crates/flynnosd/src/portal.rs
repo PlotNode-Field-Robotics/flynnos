@@ -17,6 +17,7 @@
 
 use crate::daemon::Runtime;
 use crate::logging;
+use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::store::AUTH_DIR;
 use disc_store_file::FileStore;
 use flynnos_auth::AuthDir;
@@ -121,14 +122,7 @@ impl Commands for TronCommands {
                         }),
                     }
                 }
-                Err(r) => CommandReply {
-                    status: StatusCode::UNPROCESSABLE_ENTITY,
-                    body: json!({
-                        "error": r.lead.or_else(|| r.problems.first().map(|p| p.code)).unwrap_or("invalid_argument"),
-                        "message": format!("{} problem(s); nothing was written", r.problems.len()),
-                        "problems": problem_list(&r.problems),
-                    }),
-                },
+                Err(r) => refusal_reply(StatusCode::UNPROCESSABLE_ENTITY, &r),
             },
             (Mode::Apply, Some(id)) => {
                 let Some(n) = id.strip_prefix("pl-").and_then(|n| n.parse::<u64>().ok()) else {
@@ -192,12 +186,7 @@ fn done(r: Result<Done<ApplyOk>, ApplyErr>) -> CommandReply {
             failure.message,
             problem_list(&failure.problems),
         ),
-        Err(ApplyErr::Refused(r)) => refused(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_argument",
-            format!("{} problem(s); nothing was written", r.problems.len()),
-            problem_list(&r.problems),
-        ),
+        Err(ApplyErr::Refused(r)) => refusal_reply(StatusCode::UNPROCESSABLE_ENTITY, &r),
     }
 }
 
@@ -238,7 +227,9 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
             .with_auth(Arc::clone(auth))
             .with_commands(Arc::new(TronCommands {
                 tron: Arc::clone(&rt.tron),
-            }));
+            }))
+            // the compact item index for the browser (stage 4)
+            .with_index(Arc::new(StoreIndex::new(rt.tron.reader())));
     }
     let app = flynnos_portal_api::router(state);
     logging::info(

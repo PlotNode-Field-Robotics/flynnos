@@ -134,7 +134,9 @@ pub struct ApiState {
     pub(crate) gate: Arc<dyn Gate>,
     /// The sign-in service behind the gate, when there is one.
     pub(crate) auth: Option<Arc<PortalAuth>>,
-    commands: Arc<dyn Commands>,
+    pub(crate) commands: Arc<dyn Commands>,
+    /// The item index behind `GET /api/v1/index` (`None`: 501 after the gate).
+    pub(crate) index: Option<Arc<dyn crate::find::ItemIndex>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -158,6 +160,7 @@ impl ApiState {
             gate,
             auth: None,
             commands: Arc::new(NoCommands),
+            index: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -183,6 +186,12 @@ impl ApiState {
     /// command route answers 501 after the gate and the shape check.
     pub fn with_commands(mut self, commands: Arc<dyn Commands>) -> ApiState {
         self.commands = commands;
+        self
+    }
+
+    /// Where `GET /api/v1/index` reads the compact item index from.
+    pub fn with_index(mut self, index: Arc<dyn crate::find::ItemIndex>) -> ApiState {
+        self.index = Some(index);
         self
     }
 
@@ -228,6 +237,9 @@ pub fn router(state: ApiState) -> Router {
         // not a 405 with an `Allow` header that would name it: the handler
         // itself tells the methods apart (a method router adds `Allow`)
         .route("/api/v1/command", any(command))
+        // find and capture (stage 4): same gate, same page rules
+        .route("/api/v1/index", any(crate::find::index))
+        .route("/api/v1/capture", any(crate::find::capture))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))
@@ -264,7 +276,7 @@ async fn api_rest(State(s): State<ApiState>, req: Request) -> Response {
 }
 
 /// The gate's answer for a request: the person, or the refusal to send.
-fn admit(s: &ApiState, headers: &HeaderMap) -> Result<Access, Response> {
+pub(crate) fn admit(s: &ApiState, headers: &HeaderMap) -> Result<Access, Response> {
     s.gate.check(headers).map_err(|d| d.into_response())
 }
 
