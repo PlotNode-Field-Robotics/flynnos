@@ -45,7 +45,7 @@ fn a_plain_schema_still_has_no_capture() {
     let door = RecordingDoor::new(&core, agent("helper"));
     let (res, err) = door.call(
         "apply",
-        json!({"ops":[{"op":"capture","subject":"x"}],"idempotency_key":"key-cap-0003"}),
+        json!({"ops":[{"op":"capture","title":"x"}],"idempotency_key":"key-cap-0003"}),
     );
     assert!(err, "{res}");
 }

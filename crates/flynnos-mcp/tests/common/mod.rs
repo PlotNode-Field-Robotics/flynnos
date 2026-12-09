@@ -114,10 +114,12 @@ impl<'a> RecordingDoor<'a> {
     }
 
     /// A quick capture (needs a schema with `with_capture`); returns its id.
+    /// The test schema's capture kind takes its text as `title`, the name of
+    /// its required field.
     pub fn capture(&self, subject: &str, key: &str) -> String {
         let r = self.ok(
             "apply",
-            json!({"ops":[{"op":"capture","subject":subject}],"idempotency_key":key}),
+            json!({"ops":[{"op":"capture","title":subject}],"idempotency_key":key}),
         );
         first_created(&r)
     }
