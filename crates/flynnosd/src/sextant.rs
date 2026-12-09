@@ -714,7 +714,7 @@ mod tests {
         c.config.sextant.exempt_agents = vec!["runner".into()];
         c.config.records.handoff_expire_h = 12;
         c.config.records.rule_scopes = vec![("desk-a".into(), vec!["all".into(), "PJ-2".into()])];
-        let state = std::path::PathBuf::from("/var/lib/flynnos/periscope/state.json");
+        let state = std::path::PathBuf::from("/var/lib/flynnos-periscope/state.json");
         c.config.sextant.periscope_state = Some(state.clone());
         let svc = service(&c, None);
         let b = svc.brief_cfg();
