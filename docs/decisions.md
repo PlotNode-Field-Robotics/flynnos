@@ -516,3 +516,17 @@ Flynn's words: everything-app `docs/source/2026-12-07-plugins.md`, 17:46 entry. 
 3. The same bridge goes on all of his machines eventually. The server Mac waits; it becomes a FlynnOS plugin later.
 4. Cloud sessions getting FlynnOS tools through the Mac: yes. Finish the remote MCP (mcp.plotnode.io, FT-60) tonight.
 5. Desktop chat files jobs that bg-agent Claude Code workers do: yes, a favourite. Workers may run on either the Max accounts or API credits, switchable as he likes. Phased later in the build.
+
+## F-060 (2026-12-08 18:23): Orientation round 1 (from the master merge, everything-app docs/research/orientation/MASTER.md)
+1. **Freshness gate:** reads are always free. GRID refuses a write from a session that never oriented, oriented too long ago, or has an unacknowledged safety retraction on the items it touches. The refusal carries the briefing.
+2. **Identity:** principal proven by the SSH key, plus a server-minted session per chat, plus a cursor per session. No account-wide cursor.
+3. **Rules from the chain:** standing rules and instruction files become chained records served in `brief`. The text pasted into each Claude account is a short, versioned bootstrap (`wake-1`), and ARCADE flags old text. Flynn added: **standardise the format so token caching is maximised**, meaning the stable parts are byte-identical across calls and placed first.
+4. **Handoffs** are first-class records (Desktop ↔ Code ↔ the next chat). GRID writes a mechanical checkpoint for a session that changed things and went quiet.
+5. **Custody witnesses:**
+   - signed checkpoints;
+   - USB stick export;
+   - a nightly `verify`;
+   - an OpenTimestamps stamp (hash only);
+   - checkpoint lines in the public repo.
+
+Round 2 is held until the reviewers' replies on Skills over MCP are in.
