@@ -213,6 +213,10 @@ pub fn resolve(
                 id: *id,
                 resolution: resolution.clone(),
             },
+            Effect::CloseNew { idx, resolution } => WriteRec::Close {
+                id: new_id(*idx)?,
+                resolution: resolution.clone(),
+            },
             Effect::Reopen { id } => WriteRec::Reopen { id: *id },
             Effect::KindChange { id, to, set, unset } => WriteRec::KindChange {
                 id: *id,

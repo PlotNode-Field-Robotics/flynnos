@@ -889,7 +889,11 @@ where
                 .or_else(|| r.problems.first().map(|p| p.code))
                 .unwrap_or("invalid_argument"),
         );
-        error(code, msg, json!({"problems": problems}), &[])
+        let mut extra = json!({"problems": problems});
+        if let Some(next) = comment_hint(&r.problems, ops) {
+            extra["legal_next"] = json!([next]);
+        }
+        error(code, msg, extra, &[])
     }
 
     pub(crate) fn apply(&self, args: &Value, who: &Ident) -> CallToolResult {
@@ -1054,6 +1058,30 @@ where
     }
 }
 
+/// A `comment` op sent to plan is not a plan op (comments are never locked
+/// and are their own write): the legal next step is the comment tool, with
+/// the call the op asked for as far as the op says it (its item and body).
+fn comment_hint(problems: &[flynnos_items::schema::Problem], ops: &Value) -> Option<Value> {
+    let p = problems
+        .iter()
+        .find(|p| p.message.starts_with("comment is not a plan op"))?;
+    let op = ops.pointer(p.path.strip_suffix("/op")?.strip_prefix("/ops")?);
+    let text = |k: &str| {
+        op.and_then(|o| o.get(k))
+            .and_then(Value::as_str)
+            .filter(|s| !s.starts_with('$'))
+    };
+    Some(json!({
+        "tool": "comment",
+        "why": "comments are never locked and are not plan ops; make this one with its own call",
+        "args": {
+            "id": text("id").unwrap_or("FT-12"),
+            "body": text("body").unwrap_or("..."),
+            "idempotency_key": "k-<8 to 128 characters, new for each call>"
+        }
+    }))
+}
+
 /// What a masked re-plan carries where a Sensitive value was.
 const SENSITIVE_PLACEHOLDER: &str = "<sensitive>";
 
@@ -1144,6 +1172,8 @@ fn plan_targets(p: &flynnos_items::plan::Planned) -> Vec<u64> {
                 to.iter().for_each(&mut tgt);
             }
             Effect::Unlink { id, to, .. } => direct.extend([*id, *to]),
+            // an item this plan makes: nothing existing to lock
+            Effect::CloseNew { .. } => {}
             Effect::Patch { id, .. }
             | Effect::Close { id, .. }
             | Effect::Reopen { id }
