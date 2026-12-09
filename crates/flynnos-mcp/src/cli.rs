@@ -38,6 +38,9 @@ pub struct Opts {
     pub upload_roots: Vec<String>,
     /// The blob store quota in bytes (`--blob-quota`).
     pub blob_quota: Option<u64>,
+    /// A narrow door (`--allow-tools`, `--allow-ops`): only these tools and
+    /// plan/apply ops, checked by the server on this connection.
+    pub allow: Option<crate::hub::allow::AllowSpec>,
 }
 
 /// What the command line asked for.
@@ -48,7 +51,7 @@ pub enum Parsed {
 }
 
 /// One-line usage, printed for `--help`.
-pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--blobs DIR] [--blob-quota BYTES] [--upload-root DIR]...";
+pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--blobs DIR] [--blob-quota BYTES] [--upload-root DIR]... [--allow-tools LIST [--allow-ops LIST]]";
 
 pub use crate::gem::FLAGS;
 pub use flynnos_auth::client::HUMAN_NAME;
@@ -99,6 +102,7 @@ where
         blobs: None,
         upload_roots: Vec::new(),
         blob_quota: None,
+        allow: None,
     };
     if let Some(v) = env.read_only {
         o.read_only = parse_bool("FLYNNOS_READ_ONLY", &v)?;
@@ -107,6 +111,7 @@ where
         o.time_zone = parse_zone("FLYNNOS_TIME_ZONE", &v)?;
     }
     let mut agent_flag = false;
+    let (mut allow_tools, mut allow_ops): (Option<String>, Option<String>) = (None, None);
     let mut a = args.into_iter();
     while let Some(f) = a.next() {
         let mut val = |n: &str| a.next().ok_or_else(|| format!("{n} needs a value"));
@@ -163,9 +168,27 @@ where
                         .map_err(|_| "--blob-quota needs a number of bytes".to_string())?,
                 )
             }
+            "--allow-tools" if allow_tools.is_some() => {
+                return Err("--allow-tools is given twice; give one list".into());
+            }
+            "--allow-ops" if allow_ops.is_some() => {
+                return Err("--allow-ops is given twice; give one list".into());
+            }
+            "--allow-tools" => allow_tools = Some(val("--allow-tools")?),
+            "--allow-ops" => allow_ops = Some(val("--allow-ops")?),
             "-h" | "--help" => return Ok(Parsed::Help),
             other => return Err(format!("unknown argument {other}; try --help")),
         }
+    }
+    o.allow = match (allow_tools, allow_ops) {
+        (None, None) => None,
+        (None, Some(_)) => return Err("--allow-ops needs --allow-tools".into()),
+        (Some(t), ops) => Some(crate::hub::allow::AllowSpec::parse(&t, ops.as_deref())?),
+    };
+    // the shared service serves many clients: a door narrows its own
+    // connection (each client's list travels in its hello), never the hub
+    if o.hub && o.allow.is_some() {
+        return Err("--allow-tools narrows one client's door; it cannot be used with --hub".into());
     }
     if o.hub && (o.data.is_none() || o.http.is_some()) {
         return Err("--hub needs --data and cannot be used with --http".into());
@@ -449,6 +472,61 @@ mod tests {
         assert_eq!(o.token_env, None);
         assert!(o.allowed_hosts.is_empty());
         assert!(o.allowed_origins.is_empty());
+    }
+
+    #[test]
+    fn a_narrow_door_is_read_and_checked() {
+        let Parsed::Run(o) = parse_args(
+            [
+                "--data",
+                "x",
+                "--agent",
+                "periscope",
+                "--allow-tools",
+                "brief,get,comment,plan,apply",
+                "--allow-ops",
+                "link",
+            ]
+            .map(String::from),
+            EnvSeed::default(),
+        )
+        .unwrap() else {
+            panic!("help")
+        };
+        let a = o.allow.unwrap();
+        assert_eq!(a.tools.len(), 5);
+        assert_eq!(a.ops.iter().collect::<Vec<_>>(), ["link"]);
+        for (args, says) in [
+            (&["--allow-ops", "link"][..], "needs --allow-tools"),
+            (&["--allow-tools", "get,plan"][..], "needs --allow-ops"),
+            (&["--allow-tools", "get,rm"][..], "rm is not a tool"),
+            (
+                &["--allow-tools", "get", "--allow-tools", "claim"][..],
+                "--allow-tools is given twice",
+            ),
+            (
+                &[
+                    "--allow-tools",
+                    "plan",
+                    "--allow-ops",
+                    "link",
+                    "--allow-ops",
+                    "close",
+                ][..],
+                "--allow-ops is given twice",
+            ),
+            (
+                &["--allow-tools", "plan", "--allow-ops", "lnik"][..],
+                "lnik is not an op kind",
+            ),
+            (
+                &["--hub", "--data", "x", "--allow-tools", "get"][..],
+                "cannot be used with --hub",
+            ),
+        ] {
+            let e = parse_args(args.iter().map(|s| s.to_string()), EnvSeed::default()).unwrap_err();
+            assert!(e.contains(says), "{args:?}: {e}");
+        }
     }
 
     #[test]
