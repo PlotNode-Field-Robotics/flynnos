@@ -1,48 +1,48 @@
 {
   "estimated": true,
-  "hash": "5be77e66fdad9eaab7408f840da161a88a6dfd411b5e22e1818f272316b2ad7e",
-  "instructions_tokens": 423,
-  "method": "estimate: characters / 2.19, rounded up (minimum chars per token seen in the 2026-12-06 count_tokens refresh; conservative); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
+  "hash": "d435e4e1e6c083f41c2bc18d999de7094ba9c05690c45235d554ff3234495210",
+  "instructions_tokens": 473,
+  "method": "estimate: characters / 1.96, rounded up (calibrated on the 2026-12-06 and 2026-12-09 count_tokens refreshes so the estimate is at least the exact count); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
   "tools": [
     {
       "name": "brief",
-      "tokens": 459
+      "tokens": 513
     },
     {
       "name": "find",
-      "tokens": 557
+      "tokens": 568
     },
     {
       "name": "get",
-      "tokens": 560
+      "tokens": 599
     },
     {
       "name": "history",
-      "tokens": 532
+      "tokens": 595
     },
     {
       "name": "plan",
-      "tokens": 558
+      "tokens": 597
     },
     {
       "name": "apply",
-      "tokens": 495
+      "tokens": 553
     },
     {
       "name": "claim",
-      "tokens": 548
+      "tokens": 597
     },
     {
       "name": "release",
-      "tokens": 561
+      "tokens": 592
     },
     {
       "name": "comment",
-      "tokens": 557
+      "tokens": 599
     },
     {
       "name": "upload",
-      "tokens": 558
+      "tokens": 598
     }
   ]
 }

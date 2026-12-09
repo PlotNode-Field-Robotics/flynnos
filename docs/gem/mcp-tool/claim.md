@@ -2,7 +2,7 @@
 id: claim
 kind: mcp-tool
 summary: Claim items (a lease) or renew one
-spec_hash: 5c42cfa3010e4083
+spec_hash: f6ac42a06f0784a7
 ---
 
 # claim
@@ -20,3 +20,5 @@ Why: Two agents on the same item would overwrite each other; a lease says who is
 Freshness gate: `claim` is gated, on the item(s) claimed. Where the server runs the gate in `enforce`, a call without a good `session`, with a session that has not briefed for `stale_after_min` minutes or is `stale_after_events` events behind, or that touches an item with an unacknowledged safety retraction, is refused with `orient_required` and nothing is written; the refusal carries a briefing that counts as your orient, so retry once with the `session` it names (a safety retraction needs `brief` with `reconcile.ack` first). In `warn` (the default) the write goes through and the footer says `gate:warn(<reasons>)`; in `off` nothing is checked. Humans, read-only connections and `exempt_agents` are never gated.
 
 Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; `structured_content` is unchanged.
+
+The same `idempotency_key` returns the same token while the lease lives; that memory is lost when the server restarts. A lapsed lease that someone else took is refused as `stale_generation`.

@@ -2,7 +2,7 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: 8fe886e01621e8c0
+spec_hash: 595e1818e8550526
 ---
 
 # plan
@@ -25,3 +25,5 @@ Preview size: in `preview` rows, a changed text field longer than 120 characters
 Freshness gate: `plan` is gated once the planner has run, on the items the plan reads or writes; a refused plan returns no `plan_id`, and a good one remembers its targets so `apply` gates on the same items. Where the server runs the gate in `enforce`, a call without a good `session`, with a session that has not briefed for `stale_after_min` minutes or is `stale_after_events` events behind, or that touches an item with an unacknowledged safety retraction, is refused with `orient_required` and nothing is written; the refusal carries a briefing that counts as your orient, so retry once with the `session` it names (a safety retraction needs `brief` with `reconcile.ack` first). In `warn` (the default) the write goes through and the footer says `gate:warn(<reasons>)`; in `off` nothing is checked. Humans, read-only connections and `exempt_agents` are never gated.
 
 Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; `structured_content` is unchanged.
+
+Detail kept off the tool description to fit the token budget: `where` selects items in place of `id` (for example `{"op":"close","where":{"filter":{...}}}`); `{"op":"create","kind":"task","fields":{...},"as":"$e1"}` names the new item `$e1` for later ops; the plan id is single use and expires; update, move, close and unlink need `expected_version` from a read, while tag, untag and link do not; a device op goes alone (see `@devices`).
