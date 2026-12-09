@@ -196,6 +196,7 @@ fn devices_are_counted_for_callers_who_may_read_them() {
             agent: "remote-claude".into(),
             session: "g0123456789ab.s1".into(),
         }),
+        door: flynnos_sextant::Door::Local,
         scopes: Some(ScopeSet::parse("flynnos:read").unwrap()),
     };
     let r = c.call(

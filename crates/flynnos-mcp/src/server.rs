@@ -1,6 +1,6 @@
 //! The rmcp handler: lists the catalog and hands calls to [`Core`].
 
-use crate::core::{Core, Ident, RemoteIdentity};
+use crate::core::{Core, Door, Ident, RemoteIdentity};
 use flynnos_items::model::Actor;
 use rmcp::{
     ServerHandler,
@@ -37,6 +37,12 @@ fn clean(s: &str) -> Option<String> {
 /// request (headers are then ignored); else HTTP headers (self-asserted,
 /// never a reserved `remote-` name); else the configured default.
 pub fn ident_of(default: &Option<Actor>, ext: &rmcp::model::Extensions) -> Ident {
+    ident_in(default, Door::Local, ext)
+}
+
+/// [`ident_of`] for a core whose stdio-style clients came in by `door`
+/// (HTTP requests are `Http`, remote grants `Remote`, whatever it says).
+pub fn ident_in(default: &Option<Actor>, door: Door, ext: &rmcp::model::Extensions) -> Ident {
     if let Some(parts) = ext.get::<http::request::Parts>() {
         if let Some(r) = parts.extensions.get::<RemoteIdentity>() {
             return Ident {
@@ -44,6 +50,7 @@ pub fn ident_of(default: &Option<Actor>, ext: &rmcp::model::Extensions) -> Ident
                     agent: r.agent.clone(),
                     session: r.session.clone(),
                 }),
+                door: Door::Remote,
                 scopes: Some(r.scopes.clone()),
             };
         }
@@ -62,12 +69,19 @@ pub fn ident_of(default: &Option<Actor>, ext: &rmcp::model::Extensions) -> Ident
                     agent,
                     session: h("x-flynnos-session").unwrap_or_else(|| "http".into()),
                 }),
+                door: Door::Http,
                 scopes: None,
             },
-            None => Ident::local(None),
+            None => Ident {
+                door: Door::Http,
+                ..Ident::local(None)
+            },
         };
     }
-    Ident::local(default.clone())
+    Ident {
+        door,
+        ..Ident::local(default.clone())
+    }
 }
 
 impl<S> ServerHandler for FlynnServer<S>
@@ -95,7 +109,11 @@ where
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + MaybeSendFuture + '_ {
         // a remote caller sees only the tools its scopes allow, so it never
         // tries one it cannot use (no step-up loop)
-        let who = ident_of(&self.core.cfg.default_actor, &context.extensions);
+        let who = ident_in(
+            &self.core.cfg.default_actor,
+            self.core.door,
+            &context.extensions,
+        );
         let tools = self
             .core
             .catalog
@@ -114,7 +132,11 @@ where
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + MaybeSendFuture + '_ {
-        let who = ident_of(&self.core.cfg.default_actor, &context.extensions);
+        let who = ident_in(
+            &self.core.cfg.default_actor,
+            self.core.door,
+            &context.extensions,
+        );
         let core = self.core.clone();
         let meta = crate::activity::meta_of(&request, &context);
         async move {
@@ -175,7 +197,11 @@ where
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ReadResourceResponse, ErrorData>> + MaybeSendFuture + '_ {
         use crate::blobs::ReadErr;
-        let who = ident_of(&self.core.cfg.default_actor, &context.extensions);
+        let who = ident_in(
+            &self.core.cfg.default_actor,
+            self.core.door,
+            &context.extensions,
+        );
         let core = self.core.clone();
         async move {
             let uri = request.uri.clone();

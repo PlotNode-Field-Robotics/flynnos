@@ -149,7 +149,8 @@ where
             default_actor,
             time_zone: o.time_zone.clone(),
         },
-    );
+    )
+    .with_door(flynnos_mcp::hub::door_from_env());
     // the blob store: --blobs, else `blobs` beside the ledger; none for an
     // in-memory ledger without --blobs
     let dir = o.blobs.as_ref().map(std::path::PathBuf::from).or_else(|| {
@@ -344,6 +345,7 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
             session,
             read_only: o.read_only,
             time_zone: o.time_zone.clone(),
+            door: flynnos_mcp::hub::door_from_env(),
         },
         start: Some((exe, args)),
         patience: std::time::Duration::from_secs(30),

@@ -49,6 +49,7 @@ fn who(n: &str) -> Ident {
             agent: n.into(),
             session: format!("{n}-s"),
         }),
+        door: flynnos_sextant::Door::Local,
         scopes: None,
     }
 }
@@ -1642,6 +1643,7 @@ fn seen_markers_through_get_find_and_mark_seen() {
         json!({"ids": ["FT-1"], "seen": true}),
         &Ident {
             actor: None,
+            door: flynnos_sextant::Door::Local,
             scopes: None,
         },
     );

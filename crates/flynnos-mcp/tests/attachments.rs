@@ -97,6 +97,7 @@ fn who() -> Ident {
             agent: "a".into(),
             session: "a-s".into(),
         }),
+        door: flynnos_sextant::Door::Local,
         scopes: None,
     }
 }
@@ -107,6 +108,7 @@ fn remote() -> Ident {
             agent: "remote-x".into(),
             session: "r".into(),
         }),
+        door: flynnos_sextant::Door::Local,
         scopes: Some(flynnos_auth::ScopeSet::full_agent()),
     }
 }
@@ -591,6 +593,7 @@ fn with_scopes(s: flynnos_auth::ScopeSet) -> Ident {
             agent: "remote-y".into(),
             session: "r".into(),
         }),
+        door: flynnos_sextant::Door::Local,
         scopes: Some(s),
     }
 }

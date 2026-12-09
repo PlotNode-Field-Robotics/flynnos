@@ -77,6 +77,7 @@ fn remote(scopes: &str) -> Ident {
             agent: "remote-claude".into(),
             session: "g0123456789ab.s1".into(),
         }),
+        door: flynnos_sextant::Door::Local,
         scopes: Some(ScopeSet::parse(scopes).unwrap()),
     }
 }

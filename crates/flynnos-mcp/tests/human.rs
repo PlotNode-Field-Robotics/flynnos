@@ -41,6 +41,7 @@ fn as_(agent: &str) -> Ident {
             agent: agent.into(),
             session: "s1".into(),
         }),
+        door: flynnos_sextant::Door::Local,
         scopes: None,
     }
 }
