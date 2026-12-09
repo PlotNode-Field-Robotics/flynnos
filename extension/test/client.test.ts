@@ -5,6 +5,8 @@ import type { PortalClient } from "../src/api/types";
 import { TOKEN_KEY, type SessionStore } from "../src/auth";
 import { originFromPattern } from "../src/config";
 import { parsePrUrl } from "../src/github";
+import { isOwnExtensionPage } from "../src/messages";
+import { isAiHost } from "../src/capture";
 
 function store(token?: object): SessionStore {
   const data: Record<string, unknown> = token ? { [TOKEN_KEY]: token } : {};
@@ -90,5 +92,22 @@ describe("config and github helpers", () => {
     expect(parsePrUrl("https://github.com/o/r/issues/12")).toBeNull();
     expect(parsePrUrl("https://evil.example.invalid/o/r/pull/12")).toBeNull();
     expect(parsePrUrl("not a url")).toBeNull();
+  });
+});
+
+describe("sender and host checks", () => {
+  const id = "abcdefghijklmnop";
+  it("accepts only our own extension pages for connect", () => {
+    expect(isOwnExtensionPage({ id, url: `chrome-extension://${id}/popup.html` }, id)).toBe(true);
+    expect(isOwnExtensionPage({ id, tab: {}, url: `chrome-extension://${id}/popup.html` }, id)).toBe(false);
+    expect(isOwnExtensionPage({ id, url: "https://github.com/o/r/pull/1" }, id)).toBe(false);
+    expect(isOwnExtensionPage({ id: "other", url: `chrome-extension://${id}/x` }, id)).toBe(false);
+    expect(isOwnExtensionPage({ id }, id)).toBe(false);
+  });
+  it("types only into the four AI hosts", () => {
+    expect(isAiHost("https://claude.ai/chat/x")).toBe(true);
+    expect(isAiHost("https://grok.com/")).toBe(true);
+    expect(isAiHost("https://claude.ai.example.invalid/")).toBe(false);
+    expect(isAiHost("https://example.invalid/")).toBe(false);
   });
 });

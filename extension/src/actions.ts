@@ -3,8 +3,9 @@
 
 import { chromeSessionStore, clearToken, connect } from "./auth";
 import { HttpPortalClient } from "./api/client";
+import type { ConnectReply } from "./messages";
 import { PortalError, type PortalClient, type ProposalKind } from "./api/types";
-import { FOUR_AI_SITES, buildPin, buildProposal, isCapturableUrl, isPdfUrl, normalizeLink, pageTextFile, safeFilename, siteOf, uploadMeta, type PageSnapshot } from "./capture";
+import { FOUR_AI_SITES, buildPin, isAiHost, buildProposal, isCapturableUrl, isPdfUrl, normalizeLink, pageTextFile, uploadMeta, type PageSnapshot } from "./capture";
 import { portalConfig } from "./config";
 import { insertIntoFocused, readPage } from "./page/inject";
 import { loadSnippets } from "./snippets";
@@ -53,6 +54,13 @@ export async function signIn(): Promise<void> {
   });
 }
 
+/** Ask the service worker to run sign-in (the popup cannot outlive the window). */
+export async function requestConnect(): Promise<void> {
+  const reply = (await chrome.runtime.sendMessage({ type: "connect" })) as ConnectReply | undefined;
+  if (!reply) throw new PortalError("not-connected", "The extension did not answer; try again.");
+  if (!reply.ok) throw new Error(reply.message);
+}
+
 export async function signOut(): Promise<void> {
   await clearToken(chromeSessionStore());
 }
@@ -75,24 +83,11 @@ export async function capturePageToCodex(client: PortalClient): Promise<string> 
   const { tab, snap } = await snapshot(true);
   const now = new Date();
   if (isPdfUrl(tab.url!)) {
-    return capturePdf(client, tab.url!, snap, now);
+    throw new Error("A PDF tab cannot be captured directly. Save the PDF, then use Upload a file in the side panel.");
   }
   const { blob, filename } = pageTextFile(snap, now);
   const res = await client.upload(blob, filename, uploadMeta("page", snap, now));
   return `Page saved to the Codex as outside data (${res.blob.slice(0, 15)}...).`;
-}
-
-async function capturePdf(client: PortalClient, url: string, snap: PageSnapshot, now: Date): Promise<string> {
-  let blob: Blob;
-  try {
-    const r = await fetch(url, { credentials: "omit" });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    blob = await r.blob();
-  } catch {
-    throw new Error("Could not fetch that PDF. Save it and use Choose a file instead.");
-  }
-  const res = await client.upload(blob, safeFilename(siteOf(url) + "-" + snap.title, ".pdf"), uploadMeta("pdf", snap, now));
-  return `PDF saved to the Codex as outside data (${res.blob.slice(0, 15)}...).`;
 }
 
 export async function captureSelectionToCodex(client: PortalClient): Promise<string> {
@@ -105,14 +100,8 @@ export async function captureSelectionToCodex(client: PortalClient): Promise<str
 }
 
 export async function uploadChosenFile(client: PortalClient, file: File): Promise<string> {
-  const now = new Date();
-  let page: PageSnapshot | null = null;
-  try {
-    page = (await snapshot(false)).snap;
-  } catch {
-    page = null;
-  }
-  const res = await client.upload(file, file.name, uploadMeta("file", page, now));
+  // Provenance is the file itself: no tab URL or title is attached.
+  const res = await client.upload(file, file.name, uploadMeta("file", null, new Date()));
   return `${file.name} saved to the Codex as outside data (${res.blob.slice(0, 15)}...).`;
 }
 
@@ -121,9 +110,17 @@ export async function copyToClipboard(text: string): Promise<void> {
   await navigator.clipboard.writeText(text);
 }
 
-/** Insert into the focused chat box, never send. Falls back to the clipboard. */
+/**
+ * Insert into the focused chat box, never send. Only on the four AI chat
+ * hosts; anywhere else (and when the editor refuses) the text goes on the
+ * clipboard and we say so.
+ */
 export async function insertText(text: string): Promise<string> {
   const tab = await activeTab();
+  if (!isAiHost(tab.url!)) {
+    await copyToClipboard(text);
+    return "Not an AI chat site, so nothing was typed. It is on your clipboard; paste it yourself.";
+  }
   let inserted = false;
   try {
     const [res] = await chrome.scripting.executeScript({

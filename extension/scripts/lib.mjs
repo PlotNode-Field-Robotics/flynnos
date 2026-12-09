@@ -22,8 +22,10 @@ export function validateOrigin(origin) {
  * @param {Record<string, unknown>} manifest
  * @param {Record<string, unknown>} allow
  */
-export function checkManifest(manifest, allow) {
+export function checkManifest(manifest, allow, portalOrigin = PLACEHOLDER_ORIGIN) {
   const problems = [];
+  // The one host permission is the Portal origin: the allowlist names it "PORTAL".
+  allow = { ...allow, host_permissions: (allow.host_permissions ?? []).map((h) => (h === "PORTAL" ? `${portalOrigin}/*` : h)) };
   const sorted = (v) => JSON.stringify([...(Array.isArray(v) ? v : [])].sort());
   for (const key of ["permissions", "host_permissions", "optional_permissions", "optional_host_permissions"]) {
     const have = manifest[key] ?? [];
@@ -33,7 +35,7 @@ export function checkManifest(manifest, allow) {
     }
   }
   // Keys that would open more access without being a "permission".
-  for (const key of ["content_scripts", "externally_connectable", "web_accessible_resources", "declarative_net_request", "devtools_page", "chrome_url_overrides", "commands"]) {
+  for (const key of ["content_scripts", "externally_connectable", "web_accessible_resources", "declarative_net_request", "devtools_page", "chrome_url_overrides", "commands", "sandbox", "oauth2", "key", "update_url"]) {
     if (key in manifest) problems.push(`manifest has "${key}", which is not allowed (add it to the design first)`);
   }
   const csp = manifest.content_security_policy;
@@ -45,6 +47,10 @@ export function checkManifest(manifest, allow) {
       if (pages.includes(bad)) problems.push(`CSP contains ${bad}`);
     }
     if (!/script-src 'self'(;|$)/.test(pages)) problems.push("CSP script-src must be exactly 'self'");
+    const connect = /(?:^|;)\s*connect-src ([^;]*)/.exec(pages);
+    if (!connect || connect[1]?.trim() !== portalOrigin) {
+      problems.push("CSP connect-src must be exactly the Portal origin");
+    }
   }
   if (manifest.manifest_version !== 3) problems.push("manifest_version must be 3");
   return problems;
@@ -85,7 +91,7 @@ export function scanText(name, text) {
   for (const m of text.matchAll(/https?:\/\/([A-Za-z0-9.-]+)/g)) {
     const host = m[1] ?? "";
     if (!ALLOWED_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) {
-      problems.push(`${name}: names a host that is not on the allowlist (${host})`);
+      problems.push(`${name}: names a host that is not on the allowlist`);
     }
   }
   return [...new Set(problems)];

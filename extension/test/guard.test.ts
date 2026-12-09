@@ -12,7 +12,7 @@ const good = {
   permissions: ["storage", "activeTab"],
   host_permissions: ["https://portal.example.invalid/*"],
   optional_host_permissions: ["https://github.com/*"],
-  content_security_policy: { extension_pages: "script-src 'self'; object-src 'none'" },
+  content_security_policy: { extension_pages: "script-src 'self'; connect-src https://portal.example.invalid; object-src 'none'" },
 };
 
 describe("manifest guard", () => {
@@ -30,8 +30,29 @@ describe("manifest guard", () => {
   });
   it("fails on content_scripts and a loose CSP", () => {
     expect(checkManifest({ ...good, content_scripts: [{ matches: ["<all_urls>"] }] }, allow)).not.toEqual([]);
-    const loose = { ...good, content_security_policy: { extension_pages: "script-src 'self' 'unsafe-eval'" } };
+    const loose = { ...good, content_security_policy: { extension_pages: "script-src 'self' 'unsafe-eval'; connect-src https://portal.example.invalid" } };
     expect(checkManifest(loose, allow).join()).toContain("unsafe-eval");
+  });
+  it("fails on sandbox, oauth2, key and update_url", () => {
+    for (const k of ["sandbox", "oauth2", "key", "update_url"]) {
+      expect(checkManifest({ ...good, [k]: "x" }, allow).join(), k).toContain(k);
+    }
+  });
+  it("requires connect-src to be exactly the Portal origin", () => {
+    const csp = (c: string) => ({ ...good, content_security_policy: { extension_pages: `script-src 'self'; ${c}` } });
+    expect(checkManifest(csp("connect-src https://portal.example.invalid https://other.example.invalid"), allow)).not.toEqual([]);
+    expect(checkManifest(csp("object-src 'none'"), allow)).not.toEqual([]);
+    expect(checkManifest(csp("connect-src https://other.example.invalid"), allow)).not.toEqual([]);
+  });
+  it("maps the PORTAL token to the build's origin", () => {
+    const real = "https://portal.test.invalid";
+    const m = {
+      ...good,
+      host_permissions: [`${real}/*`],
+      content_security_policy: { extension_pages: `script-src 'self'; connect-src ${real}` },
+    };
+    expect(checkManifest(m, { ...allow, host_permissions: ["PORTAL"] }, real)).toEqual([]);
+    expect(checkManifest(m, { ...allow, host_permissions: ["PORTAL"] })).not.toEqual([]);
   });
 });
 

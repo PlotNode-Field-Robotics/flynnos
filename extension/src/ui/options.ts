@@ -1,4 +1,4 @@
-import { signIn, signOut, describeError } from "../actions";
+import { requestConnect, signOut, describeError } from "../actions";
 import { GITHUB_ORIGIN_PATTERN } from "../github";
 import { portalConfig } from "../config";
 import { addSnippet, deleteSnippet, loadSnippets } from "../snippets";
@@ -18,7 +18,7 @@ async function render(): Promise<void> {
     el("p", { className: "status", text: origin ? `Portal address (set at build): ${origin}` : "No Portal address in this build. Build with PORTAL_ORIGIN or portal.config.json (see the README), then Reload." }),
     el("p", { className: "status", text: connectionText(conn) }),
   );
-  if (conn === "not-connected") app.append(button("Connect", async () => { try { await signIn(); await render(); } catch (e) { say(describeError(e), true); } }));
+  if (conn === "not-connected") app.append(button("Connect", async () => { try { await requestConnect(); await render(); } catch (e) { say(describeError(e), true); } }));
   if (conn === "connected") app.append(button("Disconnect", async () => { await signOut(); await render(); }));
 
   const hasGh = await chrome.permissions.contains({ origins: [GITHUB_ORIGIN_PATTERN] });

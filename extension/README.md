@@ -29,21 +29,25 @@ until you rebuild.
 
 Popup (the extension icon):
 
-- **Connect / Disconnect**: sign in to the Portal with your passkey. The token
-  lasts minutes and is forgotten when Chrome closes.
+- **Connect / Disconnect**: sign in to the Portal with your passkey. The popup
+  asks the extension's background worker to run the sign-in (a popup would
+  close when the sign-in window opens, so the worker does it). The token lasts
+  minutes and is forgotten when Chrome closes.
 - **Open side panel**: the digest (needs you, due soon) and the tiles, each
-  tile with the age of its reading.
+  tile with the age of its reading, plus **Upload a file** into the Codex.
 - **Pin this chat**: saves this tab's link and title to the Portal, optionally
   linked to a ticket or decision such as `FT-12`.
 - **Capture selection as a decision / review proposal**: sends the selected
   text word for word, with the site, the model name if the page shows it, the
   link and the time. It is only a *proposal*; you confirm it in the Portal.
-- **Save this page / Save selected text / Upload the chosen file**: puts it in
-  the Codex as outside data. A PDF tab is fetched and uploaded; if Chrome
-  will not let that happen, save the PDF and use the file chooser.
-- **Orient card / saved snippets**: types the text into the chat box that has
-  focus. It never presses Enter. If the page's editor will not take it, the
-  text goes on your clipboard and the popup says so.
+- **Save this page / Save selected text**: puts it in the Codex as outside data.
+  A PDF tab cannot be captured directly: save the PDF and use the side
+  panel's **Upload a file** (the file chooser lives there because it would
+  close the popup). The upload carries no page address, only the file.
+- **Orient card / saved snippets**: on claude.ai, chatgpt.com,
+  gemini.google.com and grok.com only, types the text into the chat box that
+  has focus. It never presses Enter. On any other site, or if the editor will
+  not take it, the text goes on your clipboard and the popup says so.
 - **Send brief to all four**: copies the brief, then opens claude.ai,
   chatgpt.com, gemini.google.com and grok.com in tabs. You paste it yourself.
   The extension does not drive those sites and does not collect replies.
@@ -62,10 +66,14 @@ a password in one.
   and one host: the Portal. The Portal address is a build-time value; the
   committed manifest uses `https://portal.example.invalid/*`.
   `https://github.com/*` is *optional* and asked for at run time.
-- **Guard.** `npm run guard` (and CI) fails if permissions, host permissions or
-  optional permissions differ from `permissions.allow.json`, or if the manifest
-  gains content scripts, `externally_connectable` or similar. To add one, change
+- **Guard.** `npm run guard` fails if permissions, host permissions or
+  optional permissions differ from `permissions.allow.json`, if the manifest
+  gains content scripts, `externally_connectable`, `sandbox`, `oauth2`, `key`,
+  `update_url` or similar, or if the CSP `connect-src` is anything but the
+  Portal origin. It runs inside the required `ci` check, so it blocks a merge. To add one, change
   the allowlist in the same PR, where a reviewer sees it.
+- **GitHub badge.** Shown in a closed shadow root, lookups are rate-limited per
+  tab, and the background worker answers only for the PR on that tab.
 - **Token.** Short-lived, scoped (capture, codex-upload, digest-read), held only
   in `chrome.storage.session`, never in a page or content script, sent only to
   the Portal origin with no cookies. The passkey stays on the Portal.

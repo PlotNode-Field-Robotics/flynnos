@@ -9,6 +9,8 @@ import { ALL_SCOPES, PortalError, type Scope, type Token } from "./api/types";
 export const TOKEN_KEY = "flynnos.token";
 /** Treat a token as expired this long before it really is. */
 export const EXPIRY_SKEW_MS = 15_000;
+/** A token claiming to live longer than a day is refused as malformed. */
+export const MAX_TOKEN_LIFETIME_S = 86_400;
 
 /** The slice of chrome.storage.StorageArea we use, so tests can fake it. */
 export interface SessionStore {
@@ -152,6 +154,7 @@ export async function connect(origin: string, deps: ConnectDeps): Promise<Token>
       method: "POST",
       headers: { "content-type": "application/json" },
       credentials: "omit",
+      redirect: "error",
       body: JSON.stringify({
         grant_type: "authorization_code",
         code,
@@ -172,6 +175,9 @@ export async function connect(origin: string, deps: ConnectDeps): Promise<Token>
   if (
     typeof body.access_token !== "string" ||
     typeof body.expires_in !== "number" ||
+    !Number.isFinite(body.expires_in) ||
+    body.expires_in <= 0 ||
+    body.expires_in > MAX_TOKEN_LIFETIME_S ||
     typeof body.scope !== "string"
   ) {
     throw new PortalError("rejected", "The Portal sent a token reply we could not read.");

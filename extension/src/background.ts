@@ -5,7 +5,8 @@
 //     token lives here and never in a page.
 // It never reads tabs on its own and never acts without a click or a grant.
 
-import { describeError, makeClient } from "./actions";
+import { describeError, makeClient, signIn } from "./actions";
+import { isOwnExtensionPage, type ConnectReply } from "./messages";
 import { GITHUB_ORIGIN_PATTERN, GITHUB_SCRIPT_ID, parsePrUrl, type PrStatusReply, type PrStatusRequest } from "./github";
 
 async function syncGithubScript(): Promise<void> {
@@ -30,6 +31,23 @@ function isPrRequest(m: unknown): m is PrStatusRequest {
   return !!r && r.type === "pr-status" && typeof r.repo === "string" && typeof r.pr === "number";
 }
 
+// Sign-in runs here: launchWebAuthFlow closes a popup, but not this worker.
+chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse: (r: ConnectReply) => void) => {
+  if ((message as { type?: unknown } | null)?.type !== "connect") return false;
+  if (!isOwnExtensionPage(sender, chrome.runtime.id)) {
+    sendResponse({ ok: false, message: "Refused." });
+    return false;
+  }
+  signIn()
+    .then(() => sendResponse({ ok: true }))
+    .catch((e: unknown) => sendResponse({ ok: false, message: describeError(e) }));
+  return true;
+});
+
+// One status lookup per tab at most every few seconds.
+const MIN_GAP_MS = 3000;
+const lastLookup = new Map<number, number>();
+
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse: (r: PrStatusReply) => void) => {
   if (!isPrRequest(message)) return false;
   // Only our own GitHub content script, on a real PR page, and only for that page's PR.
@@ -38,9 +56,18 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse: (r
     sendResponse({ ok: false, message: "Refused." });
     return false;
   }
+  const tabId = sender.tab?.id ?? -1;
+  const now = Date.now();
+  if (now - (lastLookup.get(tabId) ?? 0) < MIN_GAP_MS) {
+    sendResponse({ ok: false, message: "Too many lookups; try again in a moment." });
+    return false;
+  }
+  lastLookup.set(tabId, now);
   makeClient()
     .prStatus(message.repo, message.pr)
     .then((r) => sendResponse({ ok: true, tickets: r.tickets }))
     .catch((e: unknown) => sendResponse({ ok: false, message: describeError(e) }));
   return true; // reply is async
 });
+
+chrome.tabs.onRemoved.addListener((tabId) => lastLookup.delete(tabId));

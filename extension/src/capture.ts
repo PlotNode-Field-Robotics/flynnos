@@ -110,3 +110,10 @@ export const FOUR_AI_SITES: readonly string[] = [
   "https://gemini.google.com/app",
   "https://grok.com/",
 ];
+
+/** Hosts of the four chat sites: the only pages we ever type into. */
+export const AI_HOSTS: readonly string[] = FOUR_AI_SITES.map((u) => new URL(u).hostname);
+
+export function isAiHost(url: string): boolean {
+  return AI_HOSTS.includes(siteOf(url));
+}

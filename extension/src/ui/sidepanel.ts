@@ -1,4 +1,4 @@
-import { describeError, makeClient, signIn } from "../actions";
+import { describeError, makeClient, requestConnect, uploadChosenFile } from "../actions";
 import type { Digest } from "../api/types";
 import { button, connectionState, connectionText, el } from "./dom";
 
@@ -45,6 +45,27 @@ function renderDigest(d: Digest): Node {
   return wrap;
 }
 
+function uploadSection(): Node {
+  // Lives here, not in the popup: the file chooser closes a popup.
+  const out = el("p", { className: "status" });
+  const file = el("input", { type: "file" });
+  return el("section", {}, [
+    el("h2", { text: "Upload a file into the Codex (outside data)" }),
+    file,
+    button("Upload", async () => {
+      const f = file.files?.[0];
+      if (!f) { out.textContent = "Choose a file first."; return; }
+      out.className = "status";
+      out.textContent = "Working...";
+      try { out.textContent = await uploadChosenFile(makeClient(), f); } catch (e) {
+        out.className = "status error";
+        out.textContent = describeError(e);
+      }
+    }),
+    out,
+  ]);
+}
+
 async function render(): Promise<void> {
   const app = document.getElementById("app");
   if (!app) return;
@@ -53,13 +74,13 @@ async function render(): Promise<void> {
   app.append(el("p", { className: "status", text: connectionText(conn) }));
   if (conn === "not-connected") {
     app.append(button("Connect", async () => {
-      try { await signIn(); await render(); } catch (e) {
+      try { await requestConnect(); await render(); } catch (e) {
         app.append(el("p", { className: "status error", text: describeError(e) }));
       }
     }));
   }
   if (conn !== "connected") return; // honest empty state: no placeholder data
-  app.append(button("Refresh", render));
+  app.append(button("Refresh", render), uploadSection());
   try {
     app.append(renderDigest(await makeClient().digest()));
   } catch (e) {

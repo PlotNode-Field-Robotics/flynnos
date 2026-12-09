@@ -88,4 +88,23 @@ describe("connect", () => {
       }),
     ).rejects.toMatchObject({ code: "not-connected" });
   });
+
+  it("refuses a nonsense expires_in and does not follow redirects", async () => {
+    for (const bad of [0, -5, 1e12, Number.NaN]) {
+      let init: RequestInit | undefined;
+      await expect(
+        connect("https://portal.example.invalid", {
+          store: fakeStore(),
+          clientId: "id",
+          redirectUri,
+          launch: (url) => Promise.resolve(`${redirectUri}?code=c&state=${new URL(url).searchParams.get("state")}`),
+          fetchFn: ((_u: unknown, i?: RequestInit) => {
+            init = i;
+            return Promise.resolve(new Response(JSON.stringify({ access_token: "tok", expires_in: bad, scope: "capture" })));
+          }) as typeof fetch,
+        }),
+      ).rejects.toMatchObject({ code: "rejected" });
+      expect(init?.redirect).toBe("error");
+    }
+  });
 });
