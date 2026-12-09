@@ -315,6 +315,38 @@ pub fn stamp(
     Ok(rel)
 }
 
+/// Stamps every page of `kind` whose `spec_hash` is stale, one `stamp` each,
+/// with the same refusals (stub, text equal to the base's without a reason).
+/// A change that touches the spec of every thing of one kind (a new optional
+/// property on all tools) then needs one command with one reason, not one per
+/// page. Pages already current are left alone. `base_text` gives the base
+/// branch's page text for a path. Stops at the first refusal and names it;
+/// pages stamped before it stay stamped.
+pub fn stamp_stale(
+    root: &Path,
+    items: &[Item],
+    kind: &str,
+    base_text: &dyn Fn(&str) -> Option<String>,
+    text_unchanged: Option<&str>,
+) -> Result<Vec<String>, String> {
+    if !items.iter().any(|i| i.kind == kind) {
+        return Err(format!("no registered things of kind {kind}"));
+    }
+    let mut done = Vec::new();
+    for it in items.iter().filter(|i| i.kind == kind) {
+        let rel = it.path();
+        let current = read(root, &rel)
+            .and_then(|t| Page::parse(&t).ok())
+            .is_some_and(|p| p.spec_hash == it.spec_hash());
+        if current {
+            continue;
+        }
+        let b = base_text(&rel);
+        done.push(stamp(root, it, b.as_deref(), text_unchanged)?);
+    }
+    Ok(done)
+}
+
 /// The pages on `base` (a git ref), read with one `git cat-file --batch`.
 pub fn read_base(root: &Path, base: &str) -> Result<Base, String> {
     let readme = format!("{DIR}/README.md");

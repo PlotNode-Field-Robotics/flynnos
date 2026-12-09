@@ -1,6 +1,8 @@
 //! `brief` v2 (Stage 2 WP-F): result order, session minting, the delta basis,
 //! reconcile, retractions, the budget cutter and compatibility.
 
+mod common;
+
 use disc_store_file::MemStore;
 use flynnos_items::TestSchema;
 use flynnos_items::model::Actor;
@@ -81,15 +83,10 @@ impl T {
         sc
     }
     fn create(&self, title: &str, key: &str, w: &Ident) {
-        let plan = self.ok(
-            "plan",
-            json!({"ops":[{"op":"create","kind":"task","fields":{"title":title}}]}),
-            w,
-        );
-        self.ok(
-            "apply",
-            json!({"plan_id":plan["plan_id"],"idempotency_key":key}),
-            w,
+        common::RecordingDoor::new(&self.core, w.clone()).make_item(
+            "task",
+            json!({"title":title}),
+            key,
         );
     }
 }

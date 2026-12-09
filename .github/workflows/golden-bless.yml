@@ -1,0 +1,89 @@
+# Re-blesses the golden fixtures on GitHub, so nobody runs tests locally to
+# refresh them (SO-4, FT-398). Manual: dispatch it on the branch whose
+# goldens changed, then download the artifact `golden-bless`:
+#
+#   gh run download <run id> -n golden-bless -D "$(mktemp -d)"   # fresh dir
+#   git apply <that dir>/golden.patch      # or copy files from <dir>/files/
+#
+# It runs the golden tests with their bless switches on (the sextant scenarios
+# with SEXTANT_GOLDEN_BLESS=1, the platform unit files with UPDATE_GOLDEN=1),
+# then uploads the changed or new files and a patch of them. It never commits
+# or pushes: a person (or agent) applies the patch and opens the PR, so CI
+# still judges the result. Not a required check.
+#
+# `dispatch` only works for a workflow file that is on the default branch. A
+# change to this file itself runs it on the pull request (the self-test): the
+# job must pass and the artifact must exist, even when nothing changed.
+name: golden-bless
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/golden-bless.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: golden-bless-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  bless:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash # -eo pipefail
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run the golden tests with blessing on
+        env:
+          SEXTANT_GOLDEN_BLESS: "1"
+          UPDATE_GOLDEN: "1"
+        run: |
+          cargo test --locked --no-fail-fast -p flynnos-mcp --test sextant_golden
+          cargo test --locked --no-fail-fast -p flynnos-platform --lib golden
+
+      - name: Collect the changed golden files and a patch
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/golden-bless"
+          mkdir -p "$out/files"
+          git add --intent-to-add .
+          git diff --binary > "$out/golden.patch"
+          git diff --name-only > "$out/changed.txt"
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            mkdir -p "$out/files/$(dirname "$f")"
+            cp "$f" "$out/files/$f"
+          done < "$out/changed.txt"
+          echo "changed files:"; cat "$out/changed.txt"
+          {
+            echo "### golden-bless"
+            echo "Changed files: $(wc -l < "$out/changed.txt")"
+            echo '```'
+            cat "$out/changed.txt"
+            echo '```'
+            echo "Fetch: \`gh run download ${{ github.run_id }} -n golden-bless\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the blessed goldens
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: golden-bless
+          path: ${{ runner.temp }}/golden-bless
+          if-no-files-found: error
+          retention-days: 7

@@ -1218,6 +1218,33 @@ pub fn validate_fields(
 pub struct TestSchema {
     kinds: Vec<KindSpec>,
     links: Vec<LinkType>,
+    capture: bool,
+}
+
+impl TestSchema {
+    /// Turns on the quick `capture` op: it creates a `task` from a subject
+    /// (FT-363). Off by default, so a plain `TestSchema::default()` still
+    /// answers `capture` with `not_supported`.
+    pub fn with_capture(mut self) -> Self {
+        self.capture = true;
+        self
+    }
+
+    /// Adds an optional [`FieldType::Ref`] field `name`, naming items of the
+    /// given id prefixes, to every kind (FT-363).
+    pub fn with_ref_field(mut self, name: &str, namespaces: &[&str]) -> Self {
+        for k in &mut self.kinds {
+            k.fields.push(FieldSpec::new(
+                name,
+                FieldType::Ref {
+                    namespaces: namespaces.iter().map(|n| (*n).to_owned()).collect(),
+                },
+                false,
+                "reference to another item",
+            ));
+        }
+        self
+    }
 }
 
 impl Default for TestSchema {
@@ -1255,6 +1282,7 @@ impl Default for TestSchema {
             ]
         };
         TestSchema {
+            capture: false,
             kinds: vec![
                 KindSpec {
                     name: "epic".into(),
@@ -1297,6 +1325,9 @@ impl Schema for TestSchema {
     }
     fn summary_fields(&self) -> &[&str] {
         &["title", "status"]
+    }
+    fn capture_kind(&self) -> Option<&str> {
+        self.capture.then_some("task")
     }
     /// Before per-prefix numbering this schema's epics were `E-n` and its
     /// tasks `T-n`, one shared counter; they are all `FT-n` now.
@@ -1545,6 +1576,40 @@ mod tests {
             "/c",
         );
         assert_eq!(p[0].path, "/c/1");
+    }
+
+    #[test]
+    fn test_schema_builders_add_capture_and_a_ref_field() {
+        let plain = TestSchema::default();
+        assert_eq!(plain.capture_kind(), None);
+        assert!(
+            plain
+                .kind("task")
+                .unwrap()
+                .fields
+                .iter()
+                .all(|f| f.name != "related")
+        );
+        let s = TestSchema::default()
+            .with_capture()
+            .with_ref_field("related", &["FT"]);
+        assert_eq!(s.capture_kind(), Some("task"));
+        for kind in ["epic", "task"] {
+            let f = s
+                .kind(kind)
+                .unwrap()
+                .fields
+                .iter()
+                .find(|f| f.name == "related")
+                .unwrap();
+            assert!(!f.required);
+            assert_eq!(
+                f.ty,
+                FieldType::Ref {
+                    namespaces: vec!["FT".into()]
+                }
+            );
+        }
     }
 
     #[test]

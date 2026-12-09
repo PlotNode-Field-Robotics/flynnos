@@ -2,7 +2,7 @@
 
 use gem_check::pages::{Page, TODO_MARK};
 use gem_check::surface::Item;
-use gem_check::{Base, Report, audit, check_pr, seed, stamp, surface};
+use gem_check::{Base, Report, audit, check_pr, seed, stamp, stamp_stale, surface};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -273,5 +273,43 @@ fn stamp_fixes_a_stale_hash_after_an_edit_and_refuses_a_stub() {
     written(&root, it);
     stamp(&root, it, None, None).unwrap();
     assert!(!audit(&root, &its).failed());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn stamp_stale_restamps_one_kind_with_one_reason_and_skips_current_pages() {
+    let root = scratch("stampkind");
+    let its = items();
+    seed(&root, &its).unwrap();
+    for it in &its {
+        written(&root, it);
+        stamp(&root, it, None, None).unwrap();
+    }
+    let base = base_of(&root, &its);
+    let kind = its[0].kind;
+    let same_kind: Vec<&Item> = its.iter().filter(|i| i.kind == kind).collect();
+    // a spec change on every page of the kind: all hashes go stale
+    for it in &same_kind {
+        let p = root.join(it.path());
+        let page = Page::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        std::fs::write(&p, page.with_hash("1111111111111111")).unwrap();
+    }
+    let lookup = |rel: &str| base.pages.get(rel).cloned();
+    // the text equals the base's, so a reason is required
+    assert!(stamp_stale(&root, &its, kind, &lookup, None).is_err());
+    let done = stamp_stale(&root, &its, kind, &lookup, Some("additive property")).unwrap();
+    assert_eq!(done.len(), same_kind.len());
+    assert!(!audit(&root, &its).failed());
+    for it in &same_kind {
+        let page = Page::parse(&std::fs::read_to_string(root.join(it.path())).unwrap()).unwrap();
+        assert_eq!(page.text_unchanged.as_deref(), Some("additive property"));
+    }
+    // nothing stale left: a second run stamps nothing
+    assert!(
+        stamp_stale(&root, &its, kind, &lookup, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(stamp_stale(&root, &its, "no-such-kind", &lookup, None).is_err());
     std::fs::remove_dir_all(&root).unwrap();
 }

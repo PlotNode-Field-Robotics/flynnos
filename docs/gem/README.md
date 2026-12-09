@@ -80,6 +80,7 @@ Honest limits:
 2. `cargo run -p gem-check -- seed` writes stubs for new things. A new `ui-action` page also needs its `group:` line.
 3. Write the page (replace the `TODO: write` line).
 4. `cargo run -p gem-check -- --stamp <kind/id>` rewrites the `spec_hash` to match the code. It refuses a stub and a page whose text equals `origin/main`'s (use `--text-unchanged "why"` if the change truly needs no doc change). Do this after editing the text, never instead of it.
+   A spec change that touches every page of one kind (say a new optional property on all tools) needs one command, not one per page: `cargo run -p gem-check -- --stamp-kind mcp-tool [--text-unchanged "why"]` restamps every stale page of that kind with the same refusals; pages already current are left alone.
 5. A removed thing: delete its page (the nightly audit lists orphans).
 6. Changed a ui-action page or its group? `cargo xtask gem-combine`, then `cargo xtask gem-files` if pages were added or removed.
 

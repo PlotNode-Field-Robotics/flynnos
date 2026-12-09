@@ -18,7 +18,9 @@ commands:
   --stamp KEY        after editing the page for KEY (`kind/id`, or a unique id),
                      rewrite its spec_hash. Refuses a stub and text equal to --base's;
                      [--text-unchanged \"reason\"] records a one-time exception in the
-                     page (`pr` prints it for the reviewer).";
+                     page (`pr` prints it for the reviewer).
+  --stamp-kind KIND  the same for every stale page of one kind (e.g. `mcp-tool`), for
+                     a spec change that touches them all; takes --text-unchanged too.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -136,6 +138,17 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 opt(args, "--text-unchanged").as_deref(),
             )?;
             println!("stamped {rel}");
+            Ok(ExitCode::SUCCESS)
+        }
+        "--stamp-kind" => {
+            let kind = args.get(1).ok_or("--stamp-kind needs KIND")?;
+            let reason = opt(args, "--text-unchanged");
+            let lookup = |rel: &str| base_page(&root, &base, rel);
+            let done = gem_check::stamp_stale(&root, &items, kind, &lookup, reason.as_deref())?;
+            for rel in &done {
+                println!("stamped {rel}");
+            }
+            println!("stamped {} stale {kind} pages", done.len());
             Ok(ExitCode::SUCCESS)
         }
         _ => {
