@@ -15,7 +15,8 @@ use crate::limit::Limiter;
 use crate::secret::{self, ct_eq};
 use flynnos_webauthn::{
     AssertionInput, ChallengeBook, Issued, Purpose, RegistrationInput, RelyingParty,
-    StoredCredential, VerifiedAssertion, b64, verify_assertion, verify_registration,
+    StatelessChallenges, StoredCredential, VerifiedAssertion, b64, verify_assertion,
+    verify_registration,
 };
 use std::net::IpAddr;
 use std::time::Instant;
@@ -193,7 +194,13 @@ fn random48(rng: &dyn Rng) -> [u8; 48] {
 
 pub struct Portal {
     cfg: PortalConfig,
+    /// Challenges bound to an enrol link or to a signed-in session
+    /// (registration, re-check). Reachable only with a valid 256-bit link or
+    /// a live session, so a stranger cannot fill it and push Flynn's out.
     book: ChallengeBook,
+    /// Sign-in challenges: stateless (an HMAC under a key held in memory), so
+    /// nothing a stranger does adds an entry anywhere.
+    signin: StatelessChallenges,
     per_addr: Limiter,
     overall: Limiter,
     /// The limiter clock is monotonic (`Instant`), never the wall clock.
@@ -203,21 +210,26 @@ pub struct Portal {
 
 /// The rate-limit key for a request: the real client address.
 ///
-/// Behind Caddy the TCP peer is always 127.0.0.1, so keying on it would put
-/// every client in one bucket. With `behind_trusted_proxy` the LAST entry of
-/// `X-Forwarded-For` is used: Caddy appends the address it saw, and earlier
-/// entries are whatever the client claimed. A missing or unparsable value
-/// falls back to the peer. IPv6 clients are keyed by their /64, so one
-/// household cannot mint endless addresses. Never trust the header when the
-/// request did not come from the proxy (`behind_trusted_proxy = false`).
-pub fn client_key(peer: &str, x_forwarded_for: Option<&str>, behind_trusted_proxy: bool) -> String {
-    let ip = if behind_trusted_proxy {
+/// Behind Caddy the TCP peer is always loopback, so keying on it would put
+/// every client in one bucket. `x_forwarded_for` is therefore trusted ONLY
+/// when `peer` is a loopback address (the proxy on this machine; anything
+/// else could have written the header itself). The HTTP layer passes Caddy's
+/// whole `X-Forwarded-For` value, comma list and all; the LAST entry is used,
+/// because Caddy appends the address it saw and earlier entries are whatever
+/// the client claimed. A missing or unparsable value falls back to the peer.
+/// IPv4-mapped IPv6 addresses are turned into plain IPv4 first, and IPv6
+/// clients are keyed by their /64, so one household cannot mint endless keys.
+pub fn client_key(peer: &str, x_forwarded_for: Option<&str>) -> String {
+    let peer_ip = peer.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+    let from_proxy = peer_ip.is_some_and(|ip| ip.is_loopback());
+    let ip = if from_proxy {
         x_forwarded_for
             .and_then(|h| h.rsplit(',').next())
             .and_then(|last| last.trim().parse::<IpAddr>().ok())
-            .or_else(|| peer.parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+            .or(peer_ip)
     } else {
-        peer.parse::<IpAddr>().ok()
+        peer_ip
     };
     match ip {
         Some(IpAddr::V6(v6)) => {
@@ -230,12 +242,17 @@ pub fn client_key(peer: &str, x_forwarded_for: Option<&str>, behind_trusted_prox
 }
 
 impl Portal {
-    pub fn new(cfg: PortalConfig) -> Portal {
+    /// `rng` makes the in-memory key for sign-in challenges (a restart voids
+    /// sign-ins in flight).
+    pub fn new(cfg: PortalConfig, rng: &dyn Rng) -> Portal {
+        let mut key = [0u8; 32];
+        rng.fill(&mut key);
         let per_addr = Limiter::new(cfg.per_addr_per_min, cfg.per_addr_burst, 1024);
         let overall = Limiter::new(cfg.overall_per_min, cfg.overall_burst, 1);
         Portal {
             cfg,
             book: ChallengeBook::default(),
+            signin: StatelessChallenges::new(&key, flynnos_webauthn::challenge::DEFAULT_TTL_MS),
             per_addr,
             overall,
             start: Instant::now(),
@@ -383,7 +400,8 @@ impl Portal {
         let kind = st.enrol_links[i].kind;
         let revoke_others = st.enrol_links[i].revoke_other_passkeys;
         let binding = st.enrol_links[i].hash.clone();
-        let result = self.register(st, answer, &binding, label, rng, now);
+        let replaces_all = kind == LinkKind::Recovery && revoke_others;
+        let result = self.register(st, answer, &binding, label, replaces_all, rng, now);
         match result {
             Ok(passkey_id) => {
                 st.enrol_links.remove(i);
@@ -408,12 +426,14 @@ impl Portal {
     }
 
     /// Verify a registration and add the passkey; returns its id.
+    #[allow(clippy::too_many_arguments)] // one flat call per request field
     fn register(
         &mut self,
         st: &mut PortalState,
         answer: &RegistrationAnswer<'_>,
         binding: &str,
         label: &str,
+        replaces_all: bool,
         rng: &dyn Rng,
         now: i64,
     ) -> Result<String, PortalError> {
@@ -432,7 +452,9 @@ impl Portal {
         if st.passkeys.iter().any(|p| p.credential_id == cid) {
             return Err(PortalError::DuplicateCredential);
         }
-        if st.passkeys.len() >= MAX_PASSKEYS {
+        // a revoking recovery removes every old passkey right after this, so
+        // the cap must not stop it
+        if !replaces_all && st.passkeys.len() >= MAX_PASSKEYS {
             return Err(PortalError::TooManyPasskeys);
         }
         let label = clean_label(label, st.passkeys.len() + 1)?;
@@ -460,7 +482,9 @@ impl Portal {
         addr: &str,
     ) -> Result<Issued, PortalError> {
         self.spend_addr(addr)?;
-        Ok(self.book.issue(&random48(rng), Purpose::SignIn, "", now))
+        let mut nonce = [0u8; 16];
+        rng.fill(&mut nonce);
+        Ok(self.signin.issue(&nonce, Purpose::SignIn, "", now))
     }
 
     /// The credential ids to offer the browser (`allowCredentials`).
@@ -488,32 +512,35 @@ impl Portal {
             .iter()
             .position(|p| ct_eq(p.credential_id.as_bytes(), cid.as_bytes()))
         else {
-            let _ = self.book.take(a.challenge_id, purpose, binding, now);
+            if purpose != Purpose::SignIn {
+                let _ = self.book.take(a.challenge_id, purpose, binding, now);
+            }
             return Err(PortalError::UnknownCredential);
         };
         let p = &st.passkeys[i];
         let key = b64::decode(&p.key)
             .ok_or(flynnos_webauthn::Error::BadKey)
             .and_then(|k| flynnos_webauthn::PublicKey::from_stored(&p.alg, &k))?;
-        let v = verify_assertion(
-            &self.cfg.rp,
-            &mut self.book,
-            now,
-            &AssertionInput {
-                challenge_id: a.challenge_id,
-                purpose,
-                binding,
-                credential_id: a.credential_id,
-                authenticator_data: a.authenticator_data,
-                client_data_json: a.client_data_json,
-                signature: a.signature,
-            },
-            &StoredCredential {
-                credential_id: a.credential_id,
-                public_key: &key,
-                counter: p.counter,
-            },
-        )?;
+        let input = AssertionInput {
+            challenge_id: a.challenge_id,
+            purpose,
+            binding,
+            credential_id: a.credential_id,
+            authenticator_data: a.authenticator_data,
+            client_data_json: a.client_data_json,
+            signature: a.signature,
+        };
+        let stored = StoredCredential {
+            credential_id: a.credential_id,
+            public_key: &key,
+            counter: p.counter,
+        };
+        // sign-in challenges are stateless; the others live in the book
+        let v = if purpose == Purpose::SignIn {
+            verify_assertion(&self.cfg.rp, &mut self.signin, now, &input, &stored)?
+        } else {
+            verify_assertion(&self.cfg.rp, &mut self.book, now, &input, &stored)?
+        };
         let p = &mut st.passkeys[i];
         p.counter = v.new_counter();
         p.last_used = Some(now);
@@ -736,7 +763,7 @@ impl Portal {
     ) -> Result<String, PortalError> {
         self.spend_addr(addr)?;
         Self::check_proof(st, who, &proof, now)?;
-        self.register(st, answer, who.session_id(), label, rng, now)
+        self.register(st, answer, who.session_id(), label, false, rng, now)
             .map_err(|e| self.note_failure(e))
     }
 }

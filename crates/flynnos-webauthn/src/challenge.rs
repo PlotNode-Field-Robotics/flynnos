@@ -14,6 +14,40 @@
 
 use crate::b64;
 use crate::error::Error;
+use ring::hmac;
+
+/// Where a verifier gets its challenge from. Two phases: `open` finds the
+/// challenge for an answer; `finish` runs once the answer has fully verified.
+/// A [`ChallengeBook`] burns the challenge in `open` (every try uses it up);
+/// [`StatelessChallenges`] records it as used only in `finish` (a bad answer
+/// cannot burn someone else's challenge).
+pub trait ChallengeSource {
+    fn open(
+        &mut self,
+        id: &str,
+        purpose: Purpose,
+        binding: &str,
+        now_ms: i64,
+    ) -> Result<[u8; 32], Error>;
+
+    fn finish(&mut self, id: &str, now_ms: i64) -> Result<(), Error>;
+}
+
+impl ChallengeSource for ChallengeBook {
+    fn open(
+        &mut self,
+        id: &str,
+        purpose: Purpose,
+        binding: &str,
+        now_ms: i64,
+    ) -> Result<[u8; 32], Error> {
+        self.take(id, purpose, binding, now_ms)
+    }
+
+    fn finish(&mut self, _id: &str, _now_ms: i64) -> Result<(), Error> {
+        Ok(())
+    }
+}
 
 /// What a challenge is for. A challenge for one purpose never verifies another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +183,129 @@ impl ChallengeBook {
     }
 }
 
+/// Challenges that need no stored entry, for the one place strangers can
+/// reach: starting a sign-in. Nothing a stranger does adds to memory, so a
+/// flood of begins cannot push anyone's pending challenge out.
+///
+/// The id handed to the browser is `nonce(16) || expiry_ms(8) || mac(32)`,
+/// base64url, where `mac` is HMAC-SHA256 under a key held only in memory
+/// (made at start; a restart voids pending sign-ins) over a tag, the nonce,
+/// the expiry, the purpose and the binding. The challenge itself is a second,
+/// differently tagged HMAC of the same fields, so it is unpredictable
+/// without the key and the server need not store it.
+///
+/// Single use: an id is recorded as used only in [`ChallengeSource::finish`],
+/// i.e. after a fully valid answer, so only a passkey holder can add to the
+/// used set. It is pruned by expiry and bounded; if it were ever full the
+/// next sign-in is refused (fail closed) rather than allowing a replay.
+pub struct StatelessChallenges {
+    key: hmac::Key,
+    ttl_ms: i64,
+    used: Vec<([u8; 16], i64)>,
+}
+
+/// Valid sign-ins inside one expiry window, at most.
+pub const MAX_USED: usize = 4096;
+const ID_LEN: usize = 16 + 8 + 32;
+
+fn fields(tag: &[u8], nonce: &[u8; 16], expiry: i64, purpose: Purpose, binding: &str) -> Vec<u8> {
+    let mut m = Vec::with_capacity(tag.len() + 40 + binding.len());
+    m.extend_from_slice(tag);
+    m.extend_from_slice(nonce);
+    m.extend_from_slice(&expiry.to_be_bytes());
+    m.push(match purpose {
+        Purpose::Register => 1,
+        Purpose::SignIn => 2,
+        Purpose::Reauth => 3,
+    });
+    m.extend_from_slice(binding.as_bytes());
+    m
+}
+
+impl StatelessChallenges {
+    pub fn new(key: &[u8; 32], ttl_ms: i64) -> StatelessChallenges {
+        StatelessChallenges {
+            key: hmac::Key::new(hmac::HMAC_SHA256, key),
+            ttl_ms,
+            used: Vec::new(),
+        }
+    }
+
+    pub fn issue(&self, nonce: &[u8; 16], purpose: Purpose, binding: &str, now_ms: i64) -> Issued {
+        let expiry = now_ms.saturating_add(self.ttl_ms);
+        let mac = hmac::sign(&self.key, &fields(b"id", nonce, expiry, purpose, binding));
+        let chal = hmac::sign(&self.key, &fields(b"chal", nonce, expiry, purpose, binding));
+        let mut id = Vec::with_capacity(ID_LEN);
+        id.extend_from_slice(nonce);
+        id.extend_from_slice(&expiry.to_be_bytes());
+        id.extend_from_slice(mac.as_ref());
+        Issued {
+            id: b64::encode(&id),
+            challenge_b64: b64::encode(&chal.as_ref()[..32]),
+        }
+    }
+
+    pub fn used_len(&self) -> usize {
+        self.used.len()
+    }
+
+    /// Split a checked id into its nonce and expiry (the mac is verified).
+    fn parse(&self, id: &str, purpose: Purpose, binding: &str) -> Result<([u8; 16], i64), Error> {
+        let raw = b64::decode(id).ok_or(Error::ChallengeUnknown)?;
+        if raw.len() != ID_LEN {
+            return Err(Error::ChallengeUnknown);
+        }
+        let nonce: [u8; 16] = raw[..16].try_into().unwrap();
+        let expiry = i64::from_be_bytes(raw[16..24].try_into().unwrap());
+        hmac::verify(
+            &self.key,
+            &fields(b"id", &nonce, expiry, purpose, binding),
+            &raw[24..],
+        )
+        .map_err(|_| Error::ChallengeUnknown)?;
+        Ok((nonce, expiry))
+    }
+}
+
+impl ChallengeSource for StatelessChallenges {
+    fn open(
+        &mut self,
+        id: &str,
+        purpose: Purpose,
+        binding: &str,
+        now_ms: i64,
+    ) -> Result<[u8; 32], Error> {
+        let (nonce, expiry) = self.parse(id, purpose, binding)?;
+        if now_ms > expiry {
+            return Err(Error::ChallengeExpired);
+        }
+        if self.used.iter().any(|(n, _)| *n == nonce) {
+            return Err(Error::ChallengeUnknown);
+        }
+        let chal = hmac::sign(
+            &self.key,
+            &fields(b"chal", &nonce, expiry, purpose, binding),
+        );
+        Ok(chal.as_ref()[..32].try_into().unwrap())
+    }
+
+    fn finish(&mut self, id: &str, now_ms: i64) -> Result<(), Error> {
+        // the id was checked by `open`; re-read its nonce and expiry
+        let raw = b64::decode(id).ok_or(Error::ChallengeUnknown)?;
+        if raw.len() != ID_LEN {
+            return Err(Error::ChallengeUnknown);
+        }
+        let nonce: [u8; 16] = raw[..16].try_into().unwrap();
+        let expiry = i64::from_be_bytes(raw[16..24].try_into().unwrap());
+        self.used.retain(|(_, e)| *e >= now_ms);
+        if self.used.iter().any(|(n, _)| *n == nonce) || self.used.len() >= MAX_USED {
+            return Err(Error::ChallengeUnknown);
+        }
+        self.used.push((nonce, expiry));
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +367,87 @@ mod tests {
             b.take("nothex", Purpose::SignIn, "", 0),
             Err(Error::ChallengeUnknown)
         );
+    }
+
+    #[test]
+    fn stateless_open_finish_and_replay() {
+        let mut c = StatelessChallenges::new(&[7; 32], 1000);
+        let i = c.issue(&[1; 16], Purpose::SignIn, "", 0);
+        let want = b64::decode(&i.challenge_b64).unwrap();
+        assert_eq!(
+            c.open(&i.id, Purpose::SignIn, "", 10).unwrap().as_slice(),
+            want.as_slice()
+        );
+        // opening again is fine until a valid answer finishes it
+        assert!(c.open(&i.id, Purpose::SignIn, "", 11).is_ok());
+        c.finish(&i.id, 12).unwrap();
+        assert_eq!(
+            c.open(&i.id, Purpose::SignIn, "", 13),
+            Err(Error::ChallengeUnknown)
+        );
+        assert_eq!(c.finish(&i.id, 13), Err(Error::ChallengeUnknown));
+    }
+
+    #[test]
+    fn stateless_refusals() {
+        let mut c = StatelessChallenges::new(&[7; 32], 1000);
+        let i = c.issue(&[1; 16], Purpose::SignIn, "", 0);
+        assert_eq!(
+            c.open(&i.id, Purpose::SignIn, "", 1001),
+            Err(Error::ChallengeExpired)
+        );
+        assert_eq!(
+            c.open(&i.id, Purpose::Reauth, "", 1),
+            Err(Error::ChallengeUnknown),
+            "another purpose"
+        );
+        assert_eq!(
+            c.open(&i.id, Purpose::SignIn, "x", 1),
+            Err(Error::ChallengeUnknown),
+            "another binding"
+        );
+        // another key, a flipped bit, junk
+        let mut other = StatelessChallenges::new(&[8; 32], 1000);
+        assert_eq!(
+            other.open(&i.id, Purpose::SignIn, "", 1),
+            Err(Error::ChallengeUnknown)
+        );
+        let mut raw = b64::decode(&i.id).unwrap();
+        raw[3] ^= 1;
+        assert_eq!(
+            c.open(&b64::encode(&raw), Purpose::SignIn, "", 1),
+            Err(Error::ChallengeUnknown)
+        );
+        for junk in ["", "AAAA", "not base64!"] {
+            assert_eq!(
+                c.open(junk, Purpose::SignIn, "", 1),
+                Err(Error::ChallengeUnknown)
+            );
+        }
+    }
+
+    #[test]
+    fn stateless_issue_stores_nothing_and_used_set_is_pruned_and_bounded() {
+        let mut c = StatelessChallenges::new(&[7; 32], 1000);
+        for n in 0..=255u8 {
+            c.issue(&[n; 16], Purpose::SignIn, "", 0);
+        }
+        assert_eq!(c.used_len(), 0, "begins add nothing");
+        let a = c.issue(&[1; 16], Purpose::SignIn, "", 0);
+        c.finish(&a.id, 5).unwrap();
+        assert_eq!(c.used_len(), 1);
+        let b = c.issue(&[2; 16], Purpose::SignIn, "", 5000);
+        c.finish(&b.id, 5001).unwrap();
+        assert_eq!(c.used_len(), 1, "the expired entry was pruned");
+        // fill to the bound: further sign-ins fail closed
+        let mut c = StatelessChallenges::new(&[7; 32], 1_000_000);
+        for n in 0..MAX_USED {
+            let mut nonce = [0u8; 16];
+            nonce[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            let i = c.issue(&nonce, Purpose::SignIn, "", 0);
+            c.finish(&i.id, 1).unwrap();
+        }
+        let extra = c.issue(&[0xff; 16], Purpose::SignIn, "", 0);
+        assert_eq!(c.finish(&extra.id, 2), Err(Error::ChallengeUnknown));
     }
 }

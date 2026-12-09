@@ -18,7 +18,7 @@ fn rp() -> RelyingParty {
 fn portal() -> Portal {
     let mut cfg = PortalConfig::new(rp());
     cfg.per_addr_burst = 1000;
-    Portal::new(cfg)
+    Portal::new(cfg, &CounterRng::default())
 }
 
 fn owner() -> OwnerPath {
@@ -374,10 +374,7 @@ fn a_sign_in_challenge_cannot_pass_as_a_reauth() {
         NOW + 3,
         ADDR,
     );
-    assert_eq!(
-        r.err().map(PortalError::code),
-        Some("challenge_wrong_purpose")
-    );
+    assert_eq!(r.err().map(PortalError::code), Some("challenge_unknown"));
 }
 
 #[test]
@@ -533,7 +530,7 @@ fn absolute_lifetime_is_off_by_default_and_enforced_when_set() {
 
     let mut cfg = PortalConfig::new(rp());
     cfg.absolute_ms = Some(10 * DAY_MS);
-    let mut p = Portal::new(cfg);
+    let mut p = Portal::new(cfg, &CounterRng::default());
     let mut st = PortalState::default();
     let rng = CounterRng::default();
     let link = p
@@ -593,7 +590,7 @@ fn unknown_credentials_and_wrong_keys_get_nothing() {
 #[test]
 fn sign_in_is_rate_limited_per_address_on_a_monotonic_clock() {
     let rng = CounterRng::default();
-    let mut p = Portal::new(PortalConfig::new(rp()));
+    let mut p = Portal::new(PortalConfig::new(rp()), &CounterRng::default());
     for _ in 0..10 {
         assert!(p.begin_signin(&rng, NOW, "192.0.2.1").is_ok());
     }
@@ -620,7 +617,7 @@ fn strangers_cannot_lock_the_owner_out_with_failures() {
         let mut cfg = PortalConfig::new(rp());
         cfg.overall_burst = 3;
         cfg.overall_per_min = 1;
-        let mut p = Portal::new(cfg);
+        let mut p = Portal::new(cfg, &CounterRng::default());
         let mut st = PortalState::default();
         let rng = CounterRng::default();
         let link = p
@@ -684,34 +681,168 @@ fn guessing_enrol_links_costs_nothing_and_finds_nothing() {
 
 #[test]
 fn the_client_key_is_the_real_address() {
-    // behind the proxy: the last X-Forwarded-For entry is the one Caddy added
+    // from the proxy on this machine: the last X-Forwarded-For entry is the
+    // one Caddy added
     assert_eq!(
-        client_key("127.0.0.1", Some("203.0.113.9, 192.0.2.44"), true),
+        client_key("127.0.0.1", Some("203.0.113.9, 192.0.2.44")),
         "192.0.2.44"
     );
+    assert_eq!(client_key("127.0.0.1", Some("192.0.2.44")), "192.0.2.44");
+    assert_eq!(client_key("::1", Some("192.0.2.44")), "192.0.2.44");
     assert_eq!(
-        client_key("127.0.0.1", Some("192.0.2.44"), true),
-        "192.0.2.44"
+        client_key("::ffff:127.0.0.1", Some("192.0.2.44")),
+        "192.0.2.44",
+        "a mapped loopback peer is still the proxy"
     );
     // junk or missing header: the peer
+    assert_eq!(client_key("127.0.0.1", Some("not an ip")), "127.0.0.1");
+    assert_eq!(client_key("127.0.0.1", None), "127.0.0.1");
+    // a peer that is not the proxy cannot choose its own key
+    assert_eq!(client_key("192.0.2.7", Some("203.0.113.9")), "192.0.2.7");
+    // IPv4-mapped IPv6 clients key like their IPv4 address
     assert_eq!(
-        client_key("127.0.0.1", Some("not an ip"), true),
-        "127.0.0.1"
+        client_key("127.0.0.1", Some("::ffff:192.0.2.44")),
+        "192.0.2.44"
     );
-    assert_eq!(client_key("127.0.0.1", None, true), "127.0.0.1");
-    // not behind the proxy: the header is ignored
-    assert_eq!(
-        client_key("192.0.2.7", Some("203.0.113.9"), false),
-        "192.0.2.7"
-    );
+    assert_eq!(client_key("::ffff:192.0.2.7", None), "192.0.2.7");
     // IPv6 clients share a bucket per /64
     assert_eq!(
-        client_key("::1", Some("2001:db8:1:2:aaaa::1"), true),
-        client_key("::1", Some("2001:db8:1:2:bbbb::9"), true)
+        client_key("::1", Some("2001:db8:1:2:aaaa::1")),
+        client_key("::1", Some("2001:db8:1:2:bbbb::9"))
     );
     assert_ne!(
-        client_key("::1", Some("2001:db8:1:2::1"), true),
-        client_key("::1", Some("2001:db8:1:3::1"), true)
+        client_key("::1", Some("2001:db8:1:2::1")),
+        client_key("::1", Some("2001:db8:1:3::1"))
+    );
+}
+
+/// Strangers make 300 sign-in starts (each from its own address) and 300
+/// guesses at enrol links between Flynn's begin and finish.
+fn flood(p: &mut Portal, st: &PortalState, rng: &CounterRng) {
+    for i in 0..300 {
+        let ip = format!("203.0.{}.{}", i / 250, i % 250);
+        p.begin_signin(rng, NOW, &ip).unwrap();
+        let guess = format!("{ENROL_LINK}{}", "Y".repeat(43));
+        assert_eq!(
+            p.begin_enrol(st, &guess, rng, NOW, &ip).err(),
+            Some(PortalError::BadLink)
+        );
+    }
+}
+
+#[test]
+fn a_flood_of_strangers_cannot_push_out_the_owners_sign_in() {
+    let (mut p, mut st, rng, mut a, _) = enrolled();
+    let i = p.begin_signin(&rng, NOW + 1, ADDR).unwrap();
+    let ch = b64::decode(&i.challenge_b64).unwrap();
+    let x = a.assert(&rp(), &ch);
+    flood(&mut p, &st, &rng);
+    let s = p
+        .finish_signin(
+            &mut st,
+            &AssertionAnswer {
+                challenge_id: &i.id,
+                credential_id: &x.credential_id,
+                authenticator_data: &x.authenticator_data,
+                client_data_json: &x.client_data_json,
+                signature: &x.signature,
+            },
+            None,
+            &rng,
+            NOW + 2,
+            ADDR,
+        )
+        .unwrap();
+    assert!(who(&p, &st, &s, NOW + 3).is_ok());
+}
+
+#[test]
+fn a_flood_cannot_push_out_a_reauth_or_a_recovery_enrol() {
+    let (mut p, mut st, rng, mut a, s) = enrolled();
+    let me = who(&p, &st, &s, NOW + 1).unwrap().principal;
+
+    // reauth in flight
+    let ri = p.begin_reauth(&st, &me, &rng, NOW + 2, ADDR).unwrap();
+    let ch = b64::decode(&ri.challenge_b64).unwrap();
+    let x = a.assert(&rp(), &ch);
+    // recovery enrol in flight
+    let link = p
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::Recovery, false, NOW + 2)
+        .unwrap();
+    let ei = p.begin_enrol(&st, &link, &rng, NOW + 2, ADDR).unwrap();
+    let ech = b64::decode(&ei.challenge_b64).unwrap();
+    let new = laptop();
+    let r = new.register(&rp(), &ech, Fmt::None);
+
+    flood(&mut p, &st, &rng);
+
+    let proof = p.finish_reauth(
+        &mut st,
+        &me,
+        &AssertionAnswer {
+            challenge_id: &ri.id,
+            credential_id: &x.credential_id,
+            authenticator_data: &x.authenticator_data,
+            client_data_json: &x.client_data_json,
+            signature: &x.signature,
+        },
+        NOW + 3,
+        ADDR,
+    );
+    assert!(proof.is_ok(), "{:?}", proof.err());
+    let s2 = p.finish_enrol(
+        &mut st,
+        &link,
+        &RegistrationAnswer {
+            challenge_id: &ei.id,
+            client_data_json: &r.client_data_json,
+            attestation_object: &r.attestation_object,
+        },
+        "laptop",
+        &rng,
+        NOW + 3,
+        ADDR,
+    );
+    assert!(s2.is_ok(), "{:?}", s2.err());
+}
+
+#[test]
+fn a_revoking_recovery_works_even_with_a_full_passkey_list() {
+    let fill = |st: &mut PortalState| {
+        while st.passkeys.len() < MAX_PASSKEYS {
+            let n = st.passkeys.len();
+            st.passkeys.push(Passkey {
+                id: format!("fake{n:08}"),
+                credential_id: format!("ZmFrZQ{n}"),
+                alg: "eddsa".into(),
+                key: "AA".into(),
+                counter: 0,
+                created: NOW,
+                last_used: None,
+                label: format!("fake {n}"),
+                backup_eligible: false,
+            });
+        }
+    };
+    // revoking: the cap does not stop it, and only the new passkey is left
+    let (mut p, mut st, rng, _a, _s) = enrolled();
+    fill(&mut st);
+    let link = p
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::Recovery, true, NOW + 2)
+        .unwrap();
+    let s = enrol(&mut p, &mut st, &rng, &link, &laptop(), NOW + 3).unwrap();
+    assert_eq!(st.passkeys.len(), 1);
+    assert_eq!(st.passkeys[0].id, s.passkey_id);
+
+    // keeping the others: the cap holds
+    let (mut p, mut st, rng, _a, _s) = enrolled();
+    fill(&mut st);
+    let link = p
+        .mint_enrol_link(&owner(), &mut st, &rng, LinkKind::Recovery, false, NOW + 2)
+        .unwrap();
+    assert_eq!(
+        enrol(&mut p, &mut st, &rng, &link, &laptop(), NOW + 3).err(),
+        Some(PortalError::TooManyPasskeys)
     );
 }
 

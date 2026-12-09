@@ -35,12 +35,17 @@
 //!    overall (spent only by failed finishes, so strangers cannot lock Flynn
 //!    out). Enrol links are checked before anything is spent. The limiter
 //!    clock is monotonic.
-//!    Revoking a passkey or an agent token needs a fresh passkey check
-//!    bound to the session; sign out everywhere needs only the cookie.
+//! 9. Strangers cannot push Flynn's pending challenge out. Sign-in
+//!    challenges are stateless (an in-memory HMAC key; a stranger's begin
+//!    stores nothing); registration and re-check challenges live in a
+//!    separate book that only a valid enrol link or a live session can reach.
+//! 10. Revoking a passkey or an agent token needs a fresh passkey check bound
+//!     to the session; sign out everywhere needs only the cookie.
+//! 11. Nothing the security page returns is token-shaped ([`leak_scan`]).
 //!
 //! The HTTP stage must request attestation `"none"` and user verification
-//! `"required"` from the browser (see `flynnos-webauthn`).
-//! 9. Nothing the security page returns is token-shaped ([`leak_scan`]).
+//! `"required"` from the browser (see `flynnos-webauthn`), and pass Caddy's
+//! whole `X-Forwarded-For` value to [`client_key`] with the TCP peer.
 
 pub mod model;
 pub mod principal;

@@ -24,7 +24,9 @@
 //! - `synth` (feature `test-util`): a software authenticator for tests.
 //!
 //! Invariants a reviewer should check:
-//! 1. A challenge is removed from the book before anything else is checked.
+//! 1. A stored challenge is removed from the book before anything else is
+//!    checked. A stateless sign-in challenge (`StatelessChallenges`) is
+//!    recorded as used only after a fully valid answer.
 //! 2. The signature is over `authenticatorData || SHA-256(raw clientDataJSON)`
 //!    with the stored key, never a key from the request.
 //! 3. The origin is compared as an exact string against configuration.
@@ -49,7 +51,7 @@ pub mod synth;
 #[cfg(test)]
 mod ceremony_tests;
 
-pub use challenge::{ChallengeBook, Issued, Purpose};
+pub use challenge::{ChallengeBook, ChallengeSource, Issued, Purpose, StatelessChallenges};
 pub use error::Error;
 pub use key::PublicKey;
 pub use verify::{

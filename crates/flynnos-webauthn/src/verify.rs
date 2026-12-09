@@ -15,7 +15,7 @@
 use crate::authdata::{self, AuthData};
 use crate::b64;
 use crate::cbor::{self, Value};
-use crate::challenge::{ChallengeBook, Purpose};
+use crate::challenge::{ChallengeSource, Purpose};
 use crate::client_data;
 use crate::error::Error;
 use crate::key::PublicKey;
@@ -179,9 +179,9 @@ pub struct StoredCredential<'a> {
 
 /// Steps 1 and 2 shared by both ceremonies. Returns the hash to sign over.
 #[allow(clippy::too_many_arguments)] // flat on purpose: each is checked in turn
-fn check_client_data(
+fn check_client_data<S: ChallengeSource + ?Sized>(
     rp: &RelyingParty,
-    book: &mut ChallengeBook,
+    book: &mut S,
     now_ms: i64,
     challenge_id: &str,
     purpose: Purpose,
@@ -189,7 +189,7 @@ fn check_client_data(
     raw: &[u8],
     want_type: &str,
 ) -> Result<[u8; 32], Error> {
-    let want = book.take(challenge_id, purpose, binding, now_ms)?;
+    let want = book.open(challenge_id, purpose, binding, now_ms)?;
     let cd = client_data::parse(raw)?;
     if cd.kind != want_type {
         return Err(Error::WrongType);
@@ -231,9 +231,9 @@ fn signed_message(auth_data: &[u8], client_hash: &[u8; 32]) -> Vec<u8> {
     m
 }
 
-pub fn verify_registration(
+pub fn verify_registration<S: ChallengeSource + ?Sized>(
     rp: &RelyingParty,
-    book: &mut ChallengeBook,
+    book: &mut S,
     now_ms: i64,
     input: &RegistrationInput<'_>,
 ) -> Result<Registered, Error> {
@@ -288,6 +288,7 @@ pub fn verify_registration(
         }
         _ => return Err(Error::UnsupportedAttestation),
     };
+    book.finish(input.challenge_id, now_ms)?;
     Ok(Registered {
         credential_id: attested.credential_id.clone(),
         public_key: attested.public_key.clone(),
@@ -306,9 +307,9 @@ fn counter_ok(stored: u32, new: u32) -> bool {
     (stored == 0 && new == 0) || new > stored
 }
 
-pub fn verify_assertion(
+pub fn verify_assertion<S: ChallengeSource + ?Sized>(
     rp: &RelyingParty,
-    book: &mut ChallengeBook,
+    book: &mut S,
     now_ms: i64,
     input: &AssertionInput<'_>,
     stored: &StoredCredential<'_>,
@@ -341,6 +342,7 @@ pub fn verify_assertion(
     if !counter_ok(stored.counter, auth.counter) {
         return Err(Error::CounterRegressed);
     }
+    book.finish(input.challenge_id, now_ms)?;
     Ok(VerifiedAssertion {
         credential_id: stored.credential_id.to_vec(),
         new_counter: auth.counter,

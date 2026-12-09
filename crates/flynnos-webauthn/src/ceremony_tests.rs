@@ -486,3 +486,46 @@ fn replays_recorded_fixtures() {
         fixture::replay(&f).unwrap();
     }
 }
+
+#[test]
+fn stateless_sign_in_challenge_burns_only_on_a_valid_answer() {
+    use crate::challenge::StatelessChallenges;
+    let mut c = StatelessChallenges::new(&[3; 32], 60_000);
+    let mut a = Authenticator::ed25519(1, b"cred-ed25519-0123456789");
+    let key = a.public_key();
+    let i = c.issue(&[9; 16], Purpose::SignIn, "", 1000);
+    let ch = b64::decode(&i.challenge_b64).unwrap();
+    let good = a.assert(&rp(), &ch);
+    let mut bad = a.assert(&rp(), &ch);
+    bad.signature[0] ^= 1;
+    let go = |c: &mut StatelessChallenges, x: &crate::synth::Assertion, stored: u32| {
+        verify_assertion(
+            &rp(),
+            c,
+            2000,
+            &AssertionInput {
+                challenge_id: &i.id,
+                purpose: Purpose::SignIn,
+                binding: "",
+                credential_id: &x.credential_id,
+                authenticator_data: &x.authenticator_data,
+                client_data_json: &x.client_data_json,
+                signature: &x.signature,
+            },
+            &StoredCredential {
+                credential_id: &x.credential_id,
+                public_key: &key,
+                counter: stored,
+            },
+        )
+        .map(|_| ())
+    };
+    // a forged answer does not use the challenge up...
+    assert_eq!(go(&mut c, &bad, 0), Err(Error::BadSignature));
+    assert_eq!(c.used_len(), 0);
+    // ...the real one still works, once (the second try is refused as used,
+    // before the counter is even looked at)
+    assert_eq!(go(&mut c, &good, 0), Ok(()));
+    assert_eq!(go(&mut c, &good, 0), Err(Error::ChallengeUnknown));
+    assert_eq!(c.used_len(), 1);
+}
