@@ -525,8 +525,9 @@ pub fn is_capture(schema: &dyn Schema, op: &Op) -> bool {
             .all(|k| ks.field(k).is_some_and(|f| f.required))
 }
 
-/// The optional fields a `capture` op takes beside the required ones.
-const CAPTURE_EXTRAS: [&str; 2] = ["body", "tags"];
+/// The optional fields a `capture` op takes beside the required ones
+/// (`category` and `priority` so they can be filled at creation, FT-447).
+const CAPTURE_EXTRAS: [&str; 4] = ["body", "tags", "category", "priority"];
 
 /// Is `op` what a `capture` op parses to, optional `body`, `tags` and
 /// `parent` included: a create of the capture kind with no links, handle or

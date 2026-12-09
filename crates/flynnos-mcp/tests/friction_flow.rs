@@ -169,6 +169,33 @@ fn capture_takes_a_kind_and_an_idea_closes_done_or_dropped() {
     assert_eq!(status_of(&c, "FT-4"), json!("dropped"));
 }
 
+/// FT-447: capture takes category and priority, validated like create,
+/// and still applies without a plan.
+#[test]
+fn capture_takes_category_and_priority() {
+    let c = core();
+    ok(
+        &c,
+        "apply",
+        json!({"ops":[{"op":"capture","subject":"a","category":"home.solar","priority":"high"}],"idempotency_key":"k-fl-0020"}),
+    );
+    let g = ok(&c, "get", json!({"ids":["FT-1"]}));
+    assert_eq!(g["items"][0]["fields"]["category"], json!("home.solar"), "{g}");
+    assert_eq!(g["items"][0]["fields"]["priority"], json!("high"), "{g}");
+    let (r, err) = call(
+        &c,
+        "apply",
+        json!({"ops":[{"op":"capture","subject":"b","priority":"urgentish"}],"idempotency_key":"k-fl-0021"}),
+    );
+    assert!(err, "{r}");
+    let (r, err) = call(
+        &c,
+        "apply",
+        json!({"ops":[{"op":"capture","subject":"c","category":"Not A Code"}],"idempotency_key":"k-fl-0022"}),
+    );
+    assert!(err, "{r}");
+}
+
 /// FT-388: the refusal of an inline create carries the exact plan call.
 #[test]
 fn an_inline_create_refusal_carries_the_plan_call() {
