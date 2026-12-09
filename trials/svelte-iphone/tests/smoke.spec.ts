@@ -102,6 +102,7 @@ test("smoke tour under the strict CSP", async ({ page }) => {
   await expect(page.getByTestId("palette")).toBeHidden();
   await page.goForward();
   await page.getByRole("button", { name: "Open command palette" }).click();
+  await expect(page.getByRole("combobox", { name: "Command" })).toBeFocused(); // the chunk is lazy: wait before typing
   await page.keyboard.type("board");
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(/v=board/);

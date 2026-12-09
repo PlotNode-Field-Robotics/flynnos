@@ -42,13 +42,6 @@
         group: "Tickets",
         run: () => router.go({ v: "tickets", sel: id, at: id, q: null, palette: null }, true),
       });
-    } else if (q) {
-      out.push({
-        id: "filter",
-        label: `Filter tickets for \u201c${q}\u201d`,
-        group: "Tickets",
-        run: () => router.go({ v: "tickets", q, sel: null, at: null, palette: null }, true),
-      });
     }
     for (const v of VIEWS) {
       out.push({ id: `go-${v}`, label: `Go to ${VIEW_LABELS[v]}`, group: "Go to", run: () => router.goView(v, true) });
@@ -59,6 +52,15 @@
       group: "Actions",
       run: () => router.go({ v: "sheet", sheet: "1", palette: null }, true, "sheet"),
     });
+    // Last, so a typed word that names a screen runs that screen on Enter; filtering is the fallback.
+    if (q && !jumpId) {
+      out.push({
+        id: "filter",
+        label: `Filter tickets for \u201c${q}\u201d`,
+        group: "Tickets",
+        run: () => router.go({ v: "tickets", q, sel: null, at: null, palette: null }, true),
+      });
+    }
     return out;
   });
 
