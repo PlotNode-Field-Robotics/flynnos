@@ -132,6 +132,7 @@ impl Schema for ProjectSchema {
         match kind.name.as_str() {
             PROJECT => {
                 m.insert("status".into(), json!(kinds::PROJECT_STATUSES[0]));
+                m.insert("confirm".into(), json!(kinds::CONFIRM[0]));
             }
             STAGE => {
                 m.insert("type".into(), json!(kinds::STAGE_TYPES[0]));
@@ -197,7 +198,7 @@ impl Schema for ProjectSchema {
     }
     fn describe(&self) -> String {
         format!(
-            "Model {}. Projects PJ-N: name*, status, body. Stages ST-N (parent a project): name*, type ({}), status ({}), goal, exit[], effort, order, blocked_note; shown status adds waiting (ready + a need not done). Steps SP-N (parent a stage): text*, effort, done. Links: needs (stage to earlier stage, acyclic), tracks (step to FT/epic/article/asset; ticket closed = step done). Ops: depend, undepend, track, untrack; create/update/void for the rest. get @roadmap.",
+            "Model {}. Projects PJ-N: name*, status, confirm, body. Stages ST-N (parent a project): name*, type ({}), status ({}), goal, exit[], effort, order, blocked_note; shown status adds waiting (ready + a need not done). Steps SP-N (parent a stage): text*, effort, done. Links: needs (stage to earlier stage, acyclic), tracks (step to FT/epic/article/asset; ticket closed = step done). Ops: depend, undepend, track, untrack; create/update/void for the rest. get @roadmap.",
             self.name(),
             kinds::STAGE_TYPES.join("|"),
             kinds::STAGE_STATUSES.join("|")

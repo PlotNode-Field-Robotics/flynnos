@@ -42,6 +42,10 @@ pub const STAGE_STATUSES: &[&str] = &[
 pub const WAITING: &str = "waiting";
 /// The status of a project. The first is a new project's default.
 pub const PROJECT_STATUSES: &[&str] = &["active", "paused", "done", "dropped"];
+/// Whether the owner has confirmed a project (Class 2, Stage 3 §1.3). A new
+/// project starts `unconfirmed`; a project made before this field existed
+/// has none.
+pub const CONFIRM: &[&str] = &["unconfirmed", "confirmed"];
 
 fn text(max: usize) -> FieldType {
     FieldType::Text { max }
@@ -59,6 +63,12 @@ fn project() -> KindSpec {
         fields: vec![
             FieldSpec::new("name", text(120), true, "the project's name, shown large"),
             FieldSpec::new("status", one_of(PROJECT_STATUSES), false, "default active"),
+            FieldSpec::new(
+                "confirm",
+                one_of(CONFIRM),
+                false,
+                "default unconfirmed for a new project; the owner confirms",
+            ),
             FieldSpec::new(
                 "body",
                 FieldType::Markdown { max: 16 * 1024 },

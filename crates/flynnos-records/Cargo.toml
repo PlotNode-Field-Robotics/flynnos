@@ -1,0 +1,22 @@
+[package]
+name = "flynnos-records"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "FlynnOS record types (Stage 3 WP-A): the closed list of thirteen record types and the new kinds inside them (decision F-n and legacy_decision D-n, rule RL-n and instruction IN-n, checkpoint and handoff CP-n, open_loop OL-n, person PE-n, service SV-n, device DV-n), flat payloads with closed lists the server checks, and the registry check that every kind belongs to a type. Writes only through TRON."
+license.workspace = true
+
+[dependencies]
+flynnos-items = { path = "../flynnos-items" }
+# The plugin registers through the kernel (Plugin, RulePack).
+flynnos-tron = { path = "../flynnos-tron" }
+serde_json = "1"
+
+[dev-dependencies]
+disc = { path = "../disc" }
+disc-store-file = { path = "../disc-store-file" }
+flynnos-tickets = { path = "../flynnos-tickets" }
+flynnos-assets = { path = "../flynnos-assets" }
+flynnos-codex = { path = "../flynnos-codex" }
+flynnos-projects = { path = "../flynnos-projects" }

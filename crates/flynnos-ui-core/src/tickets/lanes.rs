@@ -86,9 +86,7 @@ fn seq(v: Vec<LensOutcome>) -> LensOutcome {
 }
 
 const REASONS: &[&str] = &["part", "weather", "agent:claude"];
-const PROMOTE_TO: &[&str] = &[
-    "task", "build", "bug", "chore", "purchase", "decision", "epic",
-];
+const PROMOTE_TO: &[&str] = &["task", "build", "bug", "chore", "purchase", "epic"];
 
 impl State {
     // ---- loading -----------------------------------------------------------

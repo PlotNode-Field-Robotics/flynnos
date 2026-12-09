@@ -23,7 +23,6 @@ pub const TICKETS: &[&str] = &[
     "build",
     "bug",
     "question",
-    "decision",
     "epic",
 ];
 

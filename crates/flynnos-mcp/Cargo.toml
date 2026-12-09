@@ -37,6 +37,7 @@ flynnos-codex = { path = "../flynnos-codex" }
 # Sessions: the handle a call carries, the read log and the `@sessions` registry.
 flynnos-sextant = { path = "../flynnos-sextant" }
 flynnos-projects = { path = "../flynnos-projects" }
+flynnos-records = { path = "../flynnos-records" }
 disc = { path = "../disc" }
 disc-store-file = { path = "../disc-store-file" }
 # The snapshot's surface hash (std only).

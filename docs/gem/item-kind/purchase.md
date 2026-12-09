@@ -2,9 +2,15 @@
 id: purchase
 kind: item-kind
 summary: item kind `purchase`
-spec_hash: db5ce2defac1bba3
+spec_hash: dbda13544b75e12f
 ---
 
 # purchase
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+A purchase (`FT-n`) is something to buy, from wanted to received.
+
+All ticket kinds share the fields `subject`* (one line), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on` (required while waiting). `get @kinds` lists each kind's statuses and extra fields.
+
+Extra fields: `vendor`, `cost`, `url` and `qty`. Statuses: wanted, researching, ordered, received, canceled. Example: `{"op":"create","kind":"purchase","fields":{"subject":"Spare fuses","qty":4}}`.
+
+Why: buying has its own path, from the wish to the box on the doorstep.

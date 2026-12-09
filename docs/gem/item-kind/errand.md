@@ -2,9 +2,15 @@
 id: errand
 kind: item-kind
 summary: item kind `errand`
-spec_hash: b4550450aa0c7b87
+spec_hash: 2e166db08a23f79f
 ---
 
 # errand
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+An errand (`FT-n`) is a trip or a stop to make.
+
+All ticket kinds share the fields `subject`* (one line), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on` (required while waiting). `get @kinds` lists each kind's statuses and extra fields.
+
+Statuses: todo, done, canceled. Example: `{"op":"create","kind":"errand","fields":{"subject":"Pick up the order"}}`.
+
+Why: an errand is either done or not, so it has the shortest list.

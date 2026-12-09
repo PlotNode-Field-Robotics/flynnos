@@ -155,15 +155,6 @@ pub const KINDS: &[KindDef] = &[
         ],
     },
     KindDef {
-        name: "decision",
-        statuses: &[
-            ("proposed", Todo),
-            ("discussing", Active),
-            ("decided", Done),
-            ("rejected", Canceled),
-        ],
-    },
-    KindDef {
         name: "epic",
         statuses: &[
             ("backlog", Backlog),
@@ -356,10 +347,6 @@ fn extra(name: &str) -> Vec<FieldSpec> {
                 "the owner's answer, verbatim (owner only)",
             ),
         ],
-        "decision" => vec![
-            FieldSpec::new("options", list(8, 200), false, "the options"),
-            FieldSpec::new("outcome", text(2000), false, "what was decided"),
-        ],
         "epic" => vec![
             FieldSpec::new("goal", text(500), false, "what it is for"),
             FieldSpec::new(
@@ -373,7 +360,7 @@ fn extra(name: &str) -> Vec<FieldSpec> {
     }
 }
 
-/// Every kind as the item store sees it: the eleven ticket kinds, then the
+/// Every kind as the item store sees it: the ten ticket kinds, then the
 /// category record.
 pub fn kind_specs() -> Vec<KindSpec> {
     // any ticket but an idea can be a parent (an idea can't have children,

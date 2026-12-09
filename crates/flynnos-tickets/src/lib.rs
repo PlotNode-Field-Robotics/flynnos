@@ -2,7 +2,7 @@
 //! F-023).
 //!
 //! The plugin registers with TRON like any other ([`plugin`]):
-//! - **kinds**: eleven ticket kinds numbered `FT-n` (one counter), each with
+//! - **kinds**: ten ticket kinds numbered `FT-n` (one counter), each with
 //!   its own statuses mapped onto the shared groups ([`kinds`]); plus the
 //!   `category` record (`CAT-n`) behind the `@categories` registry;
 //! - **rules**: CLU rules `TK-n` ([`rules`]): status group matches open or
@@ -427,7 +427,7 @@ impl Schema for TicketSchema {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let mut j = json!({"kind": d.name,
+                        let mut j = json!({"kind": d.name, "type": "ticket",
                             "statuses": d.statuses.iter().map(|(s, g)| json!([s, g.as_str()])).collect::<Vec<_>>()});
                         if !extra.is_empty() {
                             j["fields"] = json!(extra);

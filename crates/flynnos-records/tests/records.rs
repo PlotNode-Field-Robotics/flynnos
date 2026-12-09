@@ -1,0 +1,296 @@
+//! Stage 3 WP-A acceptance: the closed list of thirteen record types, flat
+//! payloads, closed lists, decision numbers that survive, and the removed
+//! ticket kind. Every value is synthetic.
+
+use disc_store_file::MemStore;
+use flynnos_items::ManualClock;
+use flynnos_items::ids::{display, make_id};
+use flynnos_items::plan::parse_id;
+use flynnos_items::schema::{FieldType, Schema, validate_fields};
+use flynnos_items::store::CounterRng;
+use flynnos_records::types::{GRANDFATHERED, MAX_DEPTH, depth};
+use flynnos_records::{RECORD_TYPES, RecordSchema, check_registry, type_of};
+use flynnos_tron::{Done, Plugins, Principal, Tron, TronConfig};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+fn plugins() -> Plugins {
+    let mut b = Plugins::builder();
+    b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
+        .unwrap();
+    b.add(flynnos_assets::plugin(flynnos_assets::computed::utc()))
+        .unwrap();
+    b.add(flynnos_tickets::blobs_plugin()).unwrap();
+    b.add(flynnos_codex::plugin()).unwrap();
+    b.add(flynnos_projects::plugin()).unwrap();
+    b.add(flynnos_records::plugin()).unwrap();
+    b.build()
+}
+
+fn boot() -> Tron<MemStore> {
+    Tron::boot(
+        MemStore::new(),
+        plugins(),
+        TronConfig::default(),
+        Arc::new(ManualClock::new(1_796_558_400_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap()
+}
+
+/// T1: every registered kind belongs to a type and the list of types is the
+/// thirteen, all of them present.
+#[test]
+fn every_kind_is_in_one_of_the_thirteen_types() {
+    let p = plugins();
+    let schema = p.schema().clone();
+    check_registry(&*schema).unwrap();
+    let seen: BTreeSet<&str> = schema
+        .kinds()
+        .iter()
+        .map(|k| type_of(&k.name).expect(&k.name))
+        .collect();
+    let all: BTreeSet<&str> = RECORD_TYPES.into_iter().collect();
+    assert_eq!(RECORD_TYPES.len(), 13);
+    assert_eq!(all.len(), 13);
+    assert_eq!(seen, all);
+    // the removed ticket kind is gone, and a made-up kind is in no type
+    assert!(
+        schema
+            .kind_for_prefix("FT")
+            .is_some_and(|k| k.name != "decision")
+    );
+    assert!(
+        schema
+            .kinds()
+            .iter()
+            .filter(|k| k.prefix == "FT")
+            .all(|k| k.name != "decision")
+    );
+    assert_eq!(type_of("gizmo"), None);
+}
+
+/// T1: a registry with a kind in no type is refused.
+#[test]
+fn a_kind_outside_the_types_is_refused() {
+    struct Stray(Vec<flynnos_items::schema::KindSpec>);
+    impl Schema for Stray {
+        fn name(&self) -> &str {
+            "stray/1"
+        }
+        fn kinds(&self) -> &[flynnos_items::schema::KindSpec] {
+            &self.0
+        }
+        fn link_types(&self) -> &[flynnos_items::schema::LinkType] {
+            &[]
+        }
+        fn summary_fields(&self) -> &[&str] {
+            &[]
+        }
+    }
+    let mut k = RecordSchema::default().kinds()[0].clone();
+    k.name = "gizmo".into();
+    let e = check_registry(&Stray(vec![k])).unwrap_err();
+    assert!(e.contains("gizmo"), "{e}");
+}
+
+/// T2: no field of any registered kind nests deeper than two levels, except
+/// the one grandfathered Codex field, which is listed by name.
+#[test]
+fn payloads_are_flat() {
+    let p = plugins();
+    let schema = p.schema().clone();
+    let mut deep: Vec<String> = Vec::new();
+    for k in schema.kinds() {
+        for f in &k.fields {
+            if depth(&f.ty) > MAX_DEPTH {
+                deep.push(format!("{}.{}", k.name, f.name));
+            }
+        }
+    }
+    deep.sort();
+    let mut allowed: Vec<String> = GRANDFATHERED.iter().map(|s| (*s).to_owned()).collect();
+    allowed.sort();
+    assert_eq!(deep, allowed, "fields with more than two levels");
+    // the depth rule itself
+    let s = FieldType::Text { max: 1 };
+    assert_eq!(depth(&s), 1);
+    assert_eq!(
+        depth(&FieldType::TextList {
+            max_items: 2,
+            max_len: 2
+        }),
+        1
+    );
+}
+
+fn enum_fields(ty: &FieldType) -> Option<&Vec<String>> {
+    match ty {
+        FieldType::Enum(v) => Some(v),
+        FieldType::Sensitive(t) => enum_fields(t),
+        _ => None,
+    }
+}
+
+/// T3: every enum of every new kind accepts its values and refuses any
+/// other.
+#[test]
+fn closed_lists_refuse_unknown_values() {
+    let schema = RecordSchema::default();
+    let mut n = 0;
+    for k in schema.kinds() {
+        for f in &k.fields {
+            let Some(values) = enum_fields(&f.ty) else {
+                continue;
+            };
+            n += 1;
+            for v in values {
+                let m = json!({ f.name.clone(): v }).as_object().unwrap().clone();
+                let p = validate_fields(&schema, k, &m, "/f", false);
+                assert!(p.is_empty(), "{}.{} = {v}: {p:?}", k.name, f.name);
+            }
+            let m = json!({ f.name.clone(): "nonsense" })
+                .as_object()
+                .unwrap()
+                .clone();
+            let p = validate_fields(&schema, k, &m, "/f", false);
+            assert!(!p.is_empty(), "{}.{} took an unknown value", k.name, f.name);
+        }
+    }
+    // decision status, words label, rule group, strength, state, goes_live,
+    // instruction file, checkpoint by_kind, handoff state, loop state, plan
+    assert!(n >= 11, "only {n} enums seen");
+    // a nested enum in a list of objects is closed too
+    let d = schema.kind("decision").unwrap();
+    let bad = json!({"addenda":[{"title":"t","body":"b","at":"not a date"}]});
+    let p = validate_fields(&schema, d, bad.as_object().unwrap(), "/f", false);
+    assert!(!p.is_empty());
+}
+
+/// T3: nesting beyond the flat shape is refused (an object inside a list
+/// item cannot even be spelled), and unknown fields are refused.
+#[test]
+fn unknown_and_too_long_values_are_refused() {
+    let schema = RecordSchema::default();
+    let r = schema.kind("rule").unwrap();
+    let m = json!({"code":"RULE-S-01","group":"S","text":"x","strength":"safety",
+        "scope":"all","decisions":["F-069.3"],"extra":1});
+    assert!(!validate_fields(&schema, r, m.as_object().unwrap(), "/f", true).is_empty());
+    let long = "x".repeat(301);
+    let m = json!({"code":"RULE-S-01","group":"S","text":long,"strength":"safety",
+        "scope":"all","decisions":["F-069.3"]});
+    assert!(!validate_fields(&schema, r, m.as_object().unwrap(), "/f", true).is_empty());
+    let ok = json!({"code":"RULE-S-01","group":"S","text":"short","strength":"safety",
+        "scope":"all","decisions":["F-069.3"]});
+    assert!(validate_fields(&schema, r, ok.as_object().unwrap(), "/f", true).is_empty());
+}
+
+/// T4: `F-58` and `F-058` are one id and display `F-058`; `FT-012` is still
+/// refused; only F and D are padded.
+#[test]
+fn decision_ids_parse_and_display_padded() {
+    let p = plugins();
+    let s = p.schema().clone();
+    let id = make_id("F", 58).unwrap();
+    assert_eq!(parse_id(&*s, "F-58"), Ok(id));
+    assert_eq!(parse_id(&*s, "F-058"), Ok(id));
+    assert_eq!(display(id), "F-058");
+    assert_eq!(parse_id(&*s, "D-7"), parse_id(&*s, "D-007"));
+    assert_eq!(display(make_id("D", 176).unwrap()), "D-176");
+    assert!(parse_id(&*s, "F-0058").is_err());
+    assert!(parse_id(&*s, "F-000").is_err());
+    assert!(parse_id(&*s, "F-0").is_err());
+    assert!(parse_id(&*s, "FT-012").is_err());
+    assert!(parse_id(&*s, "RL-05").is_err());
+    assert!(parse_id(&*s, "FT-12").is_ok());
+}
+
+/// T5 (numbers only; the importer is a later package): creating decisions
+/// in order through the kernel hands out exactly F-1, F-2, ... and D-1, ...
+/// and the ticket kind `decision` is gone.
+#[test]
+fn decisions_keep_their_numbers_through_the_kernel() {
+    let t = boot();
+    let who = Principal::mcp("claude", "s1");
+    let run = |ops: Value, key: &str| {
+        let p = t
+            .plan(&who, &ops, None)
+            .map_err(|r| format!("{:?}", r.problems));
+        let p = p.unwrap();
+        match t.apply(&who, p.n, key) {
+            Ok(Done::Applied(a)) => a.committed,
+            other => panic!("{other:?}"),
+        }
+    };
+    let c = run(
+        json!([
+            {"op":"create","kind":"decision","fields":{"title":"first"}},
+            {"op":"create","kind":"decision","fields":{"title":"second","status":"decided",
+                "words":"verbatim","words_label":"relayed"}},
+            {"op":"create","kind":"legacy_decision","fields":{"title":"old one","heading":"D-001: old one"}},
+            {"op":"create","kind":"rule","fields":{"code":"RULE-X-01","group":"S","text":"t",
+                "strength":"must","scope":"all","decisions":["F-001"]}},
+            {"op":"create","kind":"handoff","fields":{"objective":"carry on"}},
+            {"op":"create","kind":"checkpoint","fields":{"summary":"s"}},
+            {"op":"create","kind":"open_loop","fields":{"text":"owed","item":"F-1"}},
+        ]),
+        "k-records-0001",
+    );
+    let ids: Vec<String> = c.created.iter().map(|(id, _)| display(*id)).collect();
+    assert_eq!(
+        ids,
+        ["F-001", "F-002", "D-001", "RL-1", "CP-1", "CP-2", "OL-1"],
+        "{ids:?}"
+    );
+    let s = t.reader().schema().clone();
+    let first = parse_id(&*s, "F-1").unwrap();
+    t.reader().read(|v, _| {
+        let it = v.items.get(&first).unwrap();
+        assert_eq!(it.kind, "decision");
+        // a new decision starts proposed
+        assert_eq!(it.fields["status"], json!("proposed"));
+    });
+    // a decision is no longer a ticket: ticket fields are refused on it
+    let p = t.plan(
+        &who,
+        &json!([{"op":"create","kind":"decision","fields":{"subject":"s"}}]),
+        None,
+    );
+    assert!(p.is_err());
+    // the ledger passes the start-up check
+    t.reader()
+        .read(|v, _| flynnos_records::check_view(v, &*s))
+        .unwrap();
+}
+
+/// Class 2 records start proposed, and the owner-only confirm path is the next package's.
+#[test]
+fn class_two_records_start_proposed() {
+    let t = boot();
+    let who = Principal::mcp("claude", "s1");
+    let p = t
+        .plan(
+            &who,
+            &json!([
+                {"op":"create","kind":"project","fields":{"name":"Rover"}},
+                {"op":"create","kind":"instruction","fields":{"file":"RULES.md","code":"R1","md":"## R1\ntext"}}
+            ]),
+            None,
+        )
+        .unwrap();
+    let Ok(Done::Applied(a)) = t.apply(&who, p.n, "k-records-0002") else {
+        panic!("not applied");
+    };
+    t.reader().read(|v, _| {
+        let pj = v.items.get(&a.committed.created[0].0).unwrap();
+        assert_eq!(pj.fields["confirm"], json!("unconfirmed"));
+        let ins = v.items.get(&a.committed.created[1].0).unwrap();
+        assert_eq!(ins.fields["state"], json!("proposed"));
+        assert_eq!(ins.fields["goes_live"], json!("on_confirm"));
+    });
+    assert_eq!(flynnos_records::class_of("rule"), Some(2));
+    assert_eq!(flynnos_records::class_of("project"), Some(2));
+    assert_eq!(flynnos_records::class_of("decision"), Some(1));
+    assert_eq!(flynnos_records::class_of("gizmo"), None);
+}
