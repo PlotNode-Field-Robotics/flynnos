@@ -10,17 +10,18 @@
  ┃ ▌▲ FT-88   Solar charger firmware 1.4  doing      -1d    │ Update the charge controller to firmware 1.4 for the new lithium profile.             ┃
  ┃  ▲ FT-103  Kia oil change              todo       -2d    │ Back up the current settings first; the update resets absorb voltage.                 ┃
  ┃  ◆ FT-70   Solar upgrade               active     —      │                                                                                       ┃
- ┃  · FT-55   Truck registration     ┏━ NEW TICKET ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
- ┃  · FT-62   Water filter swap      ┃ What kind?                                                               ┃                                   ┃
- ┃  · FT-74   Replace Ring cam batter┃ ▌ idea                                                                   ┃                                   ┃
- ┃  · FT-91   Generator run test     ┃   task                                                                   ┃                                   ┃
- ┃  ? FT-97   Approve: freezer import┃   chore                                                                  ┃                                   ┃
- ┃  ? FT-99   Which LoRa antenna?    ┃   errand                                                                 ┃                                   ┃
- ┃  $ FT-58   Buy freezer thermometer┃   maintenance about                                                      ┃                                   ┃
- ┃  · FT-81   Gate opener replacement┃   purchase                                                               ┃                                   ┃
- ┃  ✦ FT-109  Idea: rain gauge on the┃   build                                                                  ┃                                   ┃
- ┃  ■ FT-77   LoRa antenna (ordered) ┃   bug                                                                    ┃                                   ┃
- ┃  ■ FT-90   Battery bank capacity t┃   question                                                               ┃                                   ┃
+ ┃  · FT-55   Truck registration          todo       dec 14 │ PARTS                                                                                 ┃
+ ┃  · FT-62   Water filter swap      ┏━ NEW TICKET ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓                                   ┃
+ ┃  · FT-74   Replace Ring cam batter┃ What kind?                                                               ┃                                   ┃
+ ┃  · FT-91   Generator run test     ┃ ▌ idea                                                                   ┃                                   ┃
+ ┃  ? FT-97   Approve: freezer import┃   task                                                                   ┃                                   ┃
+ ┃  ? FT-99   Which LoRa antenna?    ┃   chore                                                                  ┃                                   ┃
+ ┃  $ FT-58   Buy freezer thermometer┃   errand                                                                 ┃                                   ┃
+ ┃  · FT-81   Gate opener replacement┃   maintenance about                                                      ┃                                   ┃
+ ┃  ✦ FT-109  Idea: rain gauge on the┃   purchase                                                               ┃                                   ┃
+ ┃  ■ FT-77   LoRa antenna (ordered) ┃   build                                                                  ┃                                   ┃
+ ┃  ■ FT-90   Battery bank capacity t┃   bug                                                                    ┃                                   ┃
+ ┃                                   ┃   question                                                               ┃                                   ┃
  ┃                                   ┃   epic                                                                   ┃                                   ┃
  ┃                                   ┃ j/k move · enter choose · esc cancel                                     ┃                                   ┃
  ┃                                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                                   ┃
