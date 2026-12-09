@@ -361,6 +361,37 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
     }
 }
 
+/// Open the sextant store beside the ledger (`<data dir>/sextant`) with the
+/// default config. A store that cannot open is reported and the hub runs on
+/// without orientation.
+fn open_sextant(ledger: &std::path::Path) -> Option<flynnos_sextant::Sextant> {
+    use flynnos_items::store::{Clock, OsRng, SystemClock};
+    let dir = match ledger.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    }
+    .join("sextant");
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let opened = flynnos_sextant::FileStore::open(&dir, Arc::clone(&clock)).and_then(|s| {
+        flynnos_sextant::Sextant::open(
+            Box::new(s),
+            clock,
+            Arc::new(OsRng),
+            flynnos_sextant::SextantConfig::default(),
+        )
+    });
+    match opened {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!(
+                "flynnos-mcp: hub: sextant store {} not opened: {e}",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
 /// `--hub`: own the ledger and serve its clients on the socket beside it.
 /// Exits [`flynnos_mcp::hub::EXIT_BUSY`] when another process holds the
 /// ledger, 2 when it cannot start, 0 when idle or stopped. Never returns.
@@ -475,6 +506,11 @@ async fn run_hub(o: &Opts) -> ! {
             die(&format!("the kernel did not start: {e}"))
         }
     };
+    // Orientation: the forked hub (no flynnosd) uses the default sextant
+    // config and the same day-file store under its data dir. Core takes it
+    // with the session plumbing; until then it is opened (replayed, pruned)
+    // and made durable at exit.
+    let sextant = open_sextant(&path);
     let _ = tx.send(Some(Arc::clone(&core)));
     let why = served.await.unwrap_or("failed");
     stop.cancel();
@@ -485,6 +521,11 @@ async fn run_hub(o: &Opts) -> ! {
     hub::unbind(&path);
     if let Err(e) = core.tron.sync() {
         eprintln!("flynnos-mcp: hub: final sync failed: {e}");
+    }
+    if let Some(s) = &sextant
+        && let Err(e) = s.sync()
+    {
+        eprintln!("flynnos-mcp: hub: sextant sync failed: {e}");
     }
     eprintln!("flynnos-mcp: hub: {why}, exiting");
     std::process::exit(0)

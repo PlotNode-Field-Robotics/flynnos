@@ -32,6 +32,18 @@
 //! scopes = ["flynnos:read", "flynnos:write"]
 //! preselect = ["flynnos:read"]      # default: scopes
 //! enabled = true
+//!
+//! [sextant]                         # orientation: sessions, the freshness gate, the signed card
+//! gate = "warn"                     # off | warn | enforce (needs a restart)
+//! stale_after_min = 240
+//! stale_after_events = 200
+//! drift_quiet = 20
+//! retention_days = 90
+//! budget_default = 8000
+//! goal = ""                         # owner text on the card, up to 200 characters
+//! principals = ["desk-a", "desk-b", "code", "hook", "phone", "runner"]
+//! exempt_agents = []
+//! card_key = "sextant-card-key"     # the secret's NAME; the value is never in this file
 //! ```
 
 use crate::logging::{Format, Level};
@@ -44,6 +56,68 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7870";
 pub const DEFAULT_REMOTE_LISTEN: &str = "127.0.0.1:8790";
+
+/// The default name of the card signing key in the secrets store.
+pub const DEFAULT_CARD_KEY: &str = "sextant-card-key";
+/// The longest `[sextant].goal`, in characters.
+pub const MAX_GOAL_CHARS: usize = 200;
+/// The most names in `[sextant].principals` or `exempt_agents`.
+pub const MAX_PRINCIPALS: usize = 32;
+
+/// `[sextant]`: orientation (sessions, the freshness gate, the signed card).
+/// Every field has a default, so an absent section behaves exactly like the
+/// defaults. The gate defaults to `warn`, never to `enforce`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sextant {
+    pub gate: flynnos_sextant::gate::GateMode,
+    /// A session whose last brief is older than this is stale (minutes).
+    pub stale_after_min: u32,
+    /// More than this many events by others since a session's cursor is stale.
+    pub stale_after_events: u32,
+    /// The drift count the footer stays quiet below.
+    pub drift_quiet: u32,
+    /// Day files older than this are pruned.
+    pub retention_days: u32,
+    /// The token budget `brief` uses when it is not given one.
+    pub budget_default: u32,
+    /// Owner text on the card.
+    pub goal: String,
+    /// The known surface names; one not listed is served, but flagged.
+    pub principals: Vec<String>,
+    /// Agents the gate never refuses.
+    pub exempt_agents: Vec<String>,
+    /// The NAME of the card signing key in the secrets store.
+    pub card_key: String,
+}
+
+impl Default for Sextant {
+    fn default() -> Sextant {
+        Sextant {
+            gate: flynnos_sextant::gate::GateMode::Warn,
+            stale_after_min: 240,
+            stale_after_events: 200,
+            drift_quiet: 20,
+            retention_days: 90,
+            budget_default: 8000,
+            goal: String::new(),
+            principals: ["desk-a", "desk-b", "code", "hook", "phone", "runner"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            exempt_agents: Vec::new(),
+            card_key: DEFAULT_CARD_KEY.to_string(),
+        }
+    }
+}
+
+impl Sextant {
+    /// The `[sextant]` keys as the library reads them.
+    pub fn library(&self) -> flynnos_sextant::SextantConfig {
+        flynnos_sextant::SextantConfig {
+            retention_days: self.retention_days,
+        }
+    }
+}
 
 /// `[remote]`: the remote MCP endpoints (off unless the section is present
 /// and `enabled`). Checked as a whole when parsed: a bad client, a
@@ -106,6 +180,21 @@ verify_on_start = true     # replay the whole hash chain at start
 # id = \"ha-yellow\"                 #   macbook-a, macbook-b, nuc, solar-pi, pikvm
 # enabled = true                     # same id as an example: this replaces it
 #
+# Orientation: sessions, the freshness gate and the signed card (defaults shown;
+# the card key is made once with `flynnosd sextant keygen`). A gate change needs
+# a restart. The gate is `warn` unless the owner turns it to `enforce`.
+# [sextant]
+# gate = \"warn\"                     # off | warn | enforce
+# stale_after_min = 240
+# stale_after_events = 200
+# drift_quiet = 20
+# retention_days = 90
+# budget_default = 8000
+# goal = \"\"                         # owner text on the card, up to 200 characters
+# principals = [\"desk-a\", \"desk-b\", \"code\", \"hook\", \"phone\", \"runner\"]
+# exempt_agents = []
+# card_key = \"sextant-card-key\"     # the secret's NAME, never the key
+#
 # [[remote.client]]
 # client_id = \"https://...\"          # the app's exact client id URL
 # name = \"Claude\"
@@ -135,6 +224,8 @@ pub struct Config {
     pub targets: Vec<flynnos_devices::health::TargetConfig>,
     /// `[ssh]`: how this box reaches devices over ssh (the CA's certs).
     pub ssh: SshSettings,
+    /// `[sextant]`: orientation (docs/design: sessions, gate, signed card).
+    pub sextant: Sextant,
 }
 
 /// `[ssh]`. Paths default under `<data dir>/secrets/`.
@@ -172,6 +263,7 @@ impl Default for Config {
             up: flynnos_devices::health::UpConfig::default(),
             targets: flynnos_devices::health::seed_targets(),
             ssh: SshSettings::default(),
+            sextant: Sextant::default(),
         }
     }
 }
@@ -329,6 +421,117 @@ fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
     Ok(r)
 }
 
+/// A whole number in `lo..=hi` under `key`, or `default` when absent.
+fn ranged(
+    t: &mut toml::Table,
+    key: &str,
+    full: &str,
+    lo: u32,
+    hi: u32,
+    default: u32,
+) -> Result<u32, ConfigError> {
+    match t.remove(key) {
+        None => Ok(default),
+        Some(toml::Value::Integer(n)) if (i64::from(lo)..=i64::from(hi)).contains(&n) => {
+            Ok(n as u32)
+        }
+        Some(_) => Err(invalid(full, &format!("a whole number from {lo} to {hi}"))),
+    }
+}
+
+/// A list of surface names: each a local agent name, no repeats, few.
+fn name_list(
+    t: &mut toml::Table,
+    key: &str,
+    full: &str,
+) -> Result<Option<Vec<String>>, ConfigError> {
+    let Some(list) = strings(t, key, full)? else {
+        return Ok(None);
+    };
+    let want = "a list of agent names (letters, digits, . _ -; up to 48 each; not remote- or human names; no repeats)";
+    if list.len() > MAX_PRINCIPALS
+        || !list.iter().all(|n| flynnos_mcp::cli::ok_local_agent(n))
+        || list.iter().enumerate().any(|(i, n)| list[..i].contains(n))
+    {
+        return Err(invalid(full, want));
+    }
+    Ok(Some(list))
+}
+
+fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
+    let mut c = Sextant::default();
+    if let Some(s) = string(&mut t, "gate", "sextant.gate")? {
+        c.gate = flynnos_sextant::gate::GateMode::parse(&s)
+            .ok_or_else(|| invalid("sextant.gate", "off, warn or enforce"))?;
+    }
+    c.stale_after_min = ranged(
+        &mut t,
+        "stale_after_min",
+        "sextant.stale_after_min",
+        1,
+        10_080,
+        c.stale_after_min,
+    )?;
+    c.stale_after_events = ranged(
+        &mut t,
+        "stale_after_events",
+        "sextant.stale_after_events",
+        1,
+        1_000_000,
+        c.stale_after_events,
+    )?;
+    c.drift_quiet = ranged(
+        &mut t,
+        "drift_quiet",
+        "sextant.drift_quiet",
+        1,
+        1_000_000,
+        c.drift_quiet,
+    )?;
+    c.retention_days = ranged(
+        &mut t,
+        "retention_days",
+        "sextant.retention_days",
+        1,
+        3650,
+        c.retention_days,
+    )?;
+    c.budget_default = ranged(
+        &mut t,
+        "budget_default",
+        "sextant.budget_default",
+        400,
+        100_000,
+        c.budget_default,
+    )?;
+    if let Some(g) = string(&mut t, "goal", "sextant.goal")? {
+        if g.chars().count() > MAX_GOAL_CHARS || g.chars().any(char::is_control) {
+            return Err(invalid(
+                "sextant.goal",
+                "one line of text, up to 200 characters",
+            ));
+        }
+        c.goal = g;
+    }
+    if let Some(p) = name_list(&mut t, "principals", "sextant.principals")? {
+        c.principals = p;
+    }
+    if let Some(e) = name_list(&mut t, "exempt_agents", "sextant.exempt_agents")? {
+        c.exempt_agents = e;
+    }
+    if let Some(k) = string(&mut t, "card_key", "sextant.card_key")? {
+        if !flynnos_devices::config::valid_credential_name(&k) {
+            return Err(invalid(
+                "sextant.card_key",
+                "a secret name (letters, digits, . _ -), never the key itself",
+            ));
+        }
+        c.card_key = k;
+    }
+    no_leftovers(&t, "sextant.")?;
+    Ok(c)
+}
+
 fn boolean(t: &mut toml::Table, key: &str, full: &str) -> Result<Option<bool>, ConfigError> {
     match t.remove(key) {
         None => Ok(None),
@@ -440,6 +643,8 @@ impl Config {
             c.ssh.allow_addresses = list;
         }
         no_leftovers(&ssh, "ssh.")?;
+
+        c.sextant = sextant(section(&mut root, "sextant")?)?;
 
         // [[device]] is the device hub's own section; it checks its own keys
         if root.remove("device").is_some() {

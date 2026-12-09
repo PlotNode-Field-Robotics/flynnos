@@ -37,6 +37,10 @@ commands:
     init                make the CA key (once)
     status              fingerprint and the settings in force
     trust-bundle        the line a device puts in TrustedUserCAKeys
+  sextant <what>      orientation (the signed anchor card; run as the service's user):
+    keygen              make the card signing key in the secrets store; prints only
+                        the key id and the public key (--rotate replaces an existing
+                        key and keeps the old public key listed)
   owner <what>        owner-only ticket ops from this box (local root only, via sudo;
                       the running service applies them as the owner on the CLI channel):
     add-category <code> <label>   add a top-level category, e.g. saw \"S.A.W.\"
@@ -55,6 +59,7 @@ flags:
 install flags:   --user <name> (Linux service account, default flynnos), --no-start
 import flags:    --sha256 <hex> (refuse unless the archive digest matches)
 secrets flags:   add: --kind <kind>; rotate: --generate
+sextant flags:   keygen: --rotate
 grants flags:    approve: --scopes \"flynnos:read flynnos:write\", --label <name>; revoke: --all
 
 Moving Mac to ARCADE: `flynnosd export f.flynnosx` on the Mac, copy f.flynnosx
@@ -83,6 +88,7 @@ pub enum Command {
     Grants(Grants),
     Secrets(Secrets),
     Ca(CaCmd),
+    Sextant(SextantCmd),
     Owner(OwnerCmd),
     Version,
     Help,
@@ -121,6 +127,11 @@ pub enum OwnerCmd {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum SextantCmd {
+    Keygen { rotate: bool },
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum CaCmd {
     Init,
     Status,
@@ -147,6 +158,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut all = false;
     let mut kind = None;
     let mut generate = false;
+    let mut rotate = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut it = args.iter();
@@ -169,6 +181,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--all" => all = true,
             "--kind" => kind = Some(value("--kind")?),
             "--generate" => generate = true,
+            "--rotate" => rotate = true,
             "-h" | "--help" => positional.push("help".into()),
             "-V" | "--version" => positional.push("version".into()),
             s if s.starts_with("--") => return Err(format!("unknown flag {s}")),
@@ -196,6 +209,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             ("--all", all),
             ("--kind", kind.is_some()),
             ("--generate", generate),
+            ("--rotate", rotate),
         ] {
             if set && !allowed.contains(&flag) {
                 return Err(format!("{flag} does not apply to `{name}`"));
@@ -361,6 +375,19 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 other => return Err(format!("unknown `ca {other}` (try `flynnosd help`)")),
             })
         }
+        "sextant" => {
+            let sub = rest.first().ok_or("`sextant` needs: keygen")?;
+            if rest.len() > 1 {
+                return Err(format!("`sextant {sub}` takes no arguments"));
+            }
+            match sub.as_str() {
+                "keygen" => {
+                    flags_ok(&["--rotate"])?;
+                    Command::Sextant(SextantCmd::Keygen { rotate })
+                }
+                other => return Err(format!("unknown `sextant {other}` (try `flynnosd help`)")),
+            }
+        }
         "owner" => {
             let sub = rest
                 .first()
@@ -510,6 +537,24 @@ mod tests {
         assert!(p(&["owner", "add-category", "x"]).is_err());
         assert!(p(&["owner", "apply"]).is_err());
         assert!(p(&["owner", "nope"]).unwrap_err().contains("unknown"));
+    }
+
+    #[test]
+    fn sextant_keygen() {
+        assert_eq!(
+            p(&["sextant", "keygen"]).unwrap().command,
+            Command::Sextant(SextantCmd::Keygen { rotate: false })
+        );
+        assert_eq!(
+            p(&["sextant", "keygen", "--rotate"]).unwrap().command,
+            Command::Sextant(SextantCmd::Keygen { rotate: true })
+        );
+        assert!(p(&["sextant"]).is_err());
+        assert!(p(&["sextant", "nope"]).unwrap_err().contains("unknown"));
+        assert!(p(&["sextant", "keygen", "x"]).is_err());
+        // --rotate belongs to keygen only
+        assert!(p(&["secrets", "list", "--rotate"]).is_err());
+        assert!(p(&["run", "--rotate"]).is_err());
     }
 
     #[test]
