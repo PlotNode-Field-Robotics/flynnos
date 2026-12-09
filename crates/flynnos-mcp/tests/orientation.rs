@@ -177,10 +177,15 @@ fn every_counter_from_synthetic_sessions_and_records() {
     );
     let cold = r.call(
         "plan",
-        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"x"}}]}),
+        json!({"ops":[{"op":"create","kind":"task","fields":{"subject":"x"}}]}),
         &who("desk-b"),
     );
+    // refused by the gate (not by the planner, which would never reach it)
     assert_eq!(cold.is_error, Some(true));
+    assert_eq!(
+        cold.structured_content.as_ref().unwrap()["error"]["code"],
+        json!("orient_required")
+    );
     r.brief(&a, Some(&sa));
 
     let o = r.orientation();
