@@ -3,8 +3,8 @@
 //! (or the preview service) and caches each answer by (blob hash, media type,
 //! page, width bucket, deriver version, pdfium id), with the viewer cache
 //! trimmed to its size cap. No parser runs here: this module only checks the
-//! request, calls the viewer, decodes the PNG the worker already validated
-//! and carries the untrusted-content label.
+//! request, calls the viewer, base64-decodes the PNG the viewer already
+//! validated and carries the untrusted-content label.
 //!
 //! The worker protocol is unchanged (the `page` job and its cache key are the
 //! same as before), so old cache entries and old callers keep working.
@@ -113,19 +113,21 @@ pub fn render_page(
 /// Turn a viewer answer into a [`PageImage`] (split out so it can be tested
 /// without a worker).
 pub fn from_outcome(o: Outcome, req: PageRequest, origin: Origin) -> Result<PageImage, PageError> {
-    let result = match o {
+    let (result, jail) = match o {
         Outcome::Failed { reason } => return Err(PageError::Unavailable(reason)),
-        Outcome::Done { result, .. } => result,
+        Outcome::Done { result, jail } => (result, jail),
     };
     match result["kind"].as_str().unwrap_or("") {
         "page" | "image" => {}
         "error" => {
-            return Err(PageError::OutOfRange(
-                result["reason"]
-                    .as_str()
-                    .unwrap_or("no such page")
-                    .to_string(),
-            ));
+            let reason = result["reason"].as_str().unwrap_or("error").to_string();
+            // Out of range only when the viewer's own page-count check said
+            // so; any other worker error may be a passing fault (not cached).
+            return Err(if jail["checked_before_render"] == true {
+                PageError::OutOfRange(reason)
+            } else {
+                PageError::Unavailable(reason)
+            });
         }
         "pdf_refused" | "image_refused" => {
             return Err(PageError::Refused(
@@ -231,12 +233,23 @@ mod tests {
             Origin::Outside,
         );
         assert_eq!(e, Err(PageError::Unavailable("busy".into())));
+        // the viewer's own page-count check: out of range
         let e = from_outcome(
-            done(json!({"kind":"error","reason":"page 9 of 3"})),
+            Outcome::Done {
+                result: json!({"kind":"error","reason":"page 9 of 3"}),
+                jail: json!({"checked_before_render": true}),
+            },
             req,
             Origin::Outside,
         );
         assert_eq!(e, Err(PageError::OutOfRange("page 9 of 3".into())));
+        // any other worker error is not a range answer
+        let e = from_outcome(
+            done(json!({"kind":"error","reason":"decoder fault"})),
+            req,
+            Origin::Outside,
+        );
+        assert_eq!(e, Err(PageError::Unavailable("decoder fault".into())));
         let e = from_outcome(
             done(json!({"kind":"pdf_refused","reason":"encrypted (password protected)"})),
             req,

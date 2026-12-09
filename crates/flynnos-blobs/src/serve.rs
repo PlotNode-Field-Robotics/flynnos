@@ -116,22 +116,25 @@ fn content_disposition(kind: &str, filename: Option<&str>) -> String {
         .take(120)
         .collect();
     let mut out = format!("{kind}; filename=\"{ascii}\"");
-    if !base.is_ascii() || base.chars().any(|c| c.is_control() || c == '"') {
+    // Whenever the quoted name had to change anything (non-ASCII, quote,
+    // percent, control, or a cut), the real name goes in `filename*`.
+    if ascii != base {
         let mut enc = String::new();
-        for b in base
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect::<String>()
-            .bytes()
-        {
-            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-                enc.push(b as char);
-            } else {
-                enc.push_str(&format!("%{b:02X}"));
+        // whole characters only, so the cut never splits a UTF-8 sequence
+        for c in base.chars().filter(|c| !c.is_control()) {
+            let mut one = String::new();
+            let mut buf = [0u8; 4];
+            for &b in c.encode_utf8(&mut buf).as_bytes() {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    one.push(b as char);
+                } else {
+                    one.push_str(&format!("%{b:02X}"));
+                }
             }
-            if enc.len() > 360 {
+            if enc.len() + one.len() > 360 {
                 break;
             }
+            enc.push_str(&one);
         }
         out.push_str(&format!("; filename*=UTF-8''{enc}"));
     }
@@ -261,6 +264,29 @@ mod tests {
             assert!(q.header("x-content-type-options").is_some());
             assert!(q.header("cross-origin-resource-policy").is_some());
         }
+    }
+
+    #[test]
+    fn filename_star_is_cut_on_a_character_and_covers_replaced_characters() {
+        // many 3-byte characters: the cut must land between characters
+        let long = "€".repeat(200);
+        let p = policy("application/zip", b"PK", Some(&long), "ab", 1);
+        let v = p.header("content-disposition").unwrap();
+        let enc = v.split("filename*=UTF-8''").nth(1).unwrap();
+        assert!(enc.len() <= 360);
+        assert_eq!(enc.len() % 9, 0, "whole characters only: {enc}");
+        // a percent sign is replaced in the quoted name, so filename* has it
+        let p = policy("application/zip", b"PK", Some("100%.zip"), "ab", 1);
+        let v = p.header("content-disposition").unwrap();
+        assert!(v.contains("filename=\"100_.zip\""), "{v}");
+        assert!(v.contains("filename*=UTF-8''100%25.zip"), "{v}");
+        // a plain name has no filename*
+        let p = policy("application/zip", b"PK", Some("plain.zip"), "ab", 1);
+        assert!(
+            !p.header("content-disposition")
+                .unwrap()
+                .contains("filename*")
+        );
     }
 
     #[test]

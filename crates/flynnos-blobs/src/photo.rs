@@ -30,6 +30,9 @@ pub struct DisplayImage {
     pub media_type: &'static str,
     pub width: u32,
     pub height: u32,
+    /// The stored image's size, before any rotation.
+    pub orig_width: u32,
+    pub orig_height: u32,
     pub bytes: Vec<u8>,
     /// The EXIF orientation that was applied (1 when none).
     pub orientation: u8,
@@ -50,14 +53,41 @@ pub fn apply_orientation(img: DynamicImage, orientation: u8) -> DynamicImage {
     }
 }
 
-/// An upright image no bigger than `max_dim` on its longest side, made from
-/// an open blob file under the store's pixel and memory caps. Only JPEG
-/// carries an orientation here; other formats are shown as stored.
+/// An upright image no bigger than `max_dim` on its longest side, JPEG for a
+/// JPEG original and PNG otherwise.
+///
+/// **Worker only.** This decodes untrusted bytes (EXIF parse, full decode),
+/// so it must run only inside the jailed `flynnos-preview` worker (the image
+/// `page` job calls [`display_png`]), never in the server or MCP process; the
+/// worker pool already limits how many run at once
+/// (`max_concurrent_previews`). It shrinks before it rotates, so the extra
+/// copy the rotation makes is display-sized.
 pub fn display_image<R: Read + Seek>(
+    src: R,
+    media_type: &str,
+    max_dim: u32,
+    cfg: &StoreConfig,
+) -> Result<DisplayImage> {
+    render(src, media_type, max_dim, cfg, true)
+}
+
+/// Like [`display_image`], but always PNG (what the worker's page job
+/// answers with). Worker only.
+pub fn display_png<R: Read + Seek>(
+    src: R,
+    media_type: &str,
+    max_dim: u32,
+    cfg: &StoreConfig,
+) -> Result<DisplayImage> {
+    render(src, media_type, max_dim, cfg, false)
+}
+
+fn render<R: Read + Seek>(
     mut src: R,
     media_type: &str,
     max_dim: u32,
     cfg: &StoreConfig,
+    jpeg_out: bool,
 ) -> Result<DisplayImage> {
     if !is_image(media_type) {
         return Err(Error::Image(format!(
@@ -71,15 +101,19 @@ pub fn display_image<R: Read + Seek>(
     } else {
         1
     };
-    let (img, _, _) = decode_capped(src, media_type, cfg.max_image_pixels, cfg.max_image_alloc)?;
-    let mut img = apply_orientation(img, orientation);
+    let (img, orig_width, orig_height) =
+        decode_capped(src, media_type, cfg.max_image_pixels, cfg.max_image_alloc)?;
+    // shrink first (a square bound is the same either way up), then rotate
     let max_dim = max_dim.max(1);
-    if img.width() > max_dim || img.height() > max_dim {
-        img = img.thumbnail(max_dim, max_dim);
-    }
+    let img = if img.width() > max_dim || img.height() > max_dim {
+        img.thumbnail(max_dim, max_dim)
+    } else {
+        img
+    };
+    let img = apply_orientation(img, orientation);
     let img_err = |e: image::ImageError| Error::Image(e.to_string());
     let mut out = Cursor::new(Vec::new());
-    let mt = if media_type == "image/jpeg" {
+    let mt = if jpeg_out && media_type == "image/jpeg" {
         let rgb = DynamicImage::ImageRgb8(img.to_rgb8());
         rgb.write_with_encoder(JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY))
             .map_err(img_err)?;
@@ -94,6 +128,8 @@ pub fn display_image<R: Read + Seek>(
         media_type: mt,
         width: img.width(),
         height: img.height(),
+        orig_width,
+        orig_height,
         bytes: out.into_inner(),
         orientation,
     })
@@ -248,6 +284,16 @@ mod tests {
         assert_eq!(px(&at(8), 0, 0), blue); // 90 counter-clockwise: left end goes to bottom
         assert_eq!(px(&at(8), 0, 1), red);
         assert_eq!(at(0).dimensions(), (2, 1));
+    }
+
+    #[test]
+    fn display_png_is_png_even_for_a_jpeg() {
+        let cfg = StoreConfig::default();
+        let j = jpeg_with_orientation(Some(6));
+        let d = display_png(Cursor::new(j), "image/jpeg", 100, &cfg).unwrap();
+        assert_eq!((d.media_type, d.width, d.height), ("image/png", 2, 4));
+        assert_eq!((d.orig_width, d.orig_height), (4, 2));
+        assert!(d.bytes.starts_with(b"\x89PNG"));
     }
 
     #[test]

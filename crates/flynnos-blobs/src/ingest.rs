@@ -14,12 +14,12 @@ use std::io::{self, Read};
 use crate::error::{Error, Result};
 use crate::id::BlobId;
 use crate::origin::Origin;
-use crate::record::Attachment;
+use crate::record::{Attachment, check_text, clean_filename};
 use crate::sniff::sniff_media_type;
 use crate::store::{AttachOptions, AttachmentStore};
 
 /// Per-upload choices.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct IngestOptions {
     /// The length the client announced (a `Content-Length`), if any. A
     /// length over the limit is refused before a byte is read; the stream
@@ -28,6 +28,17 @@ pub struct IngestOptions {
     /// Where the content came from; the Portal sets `Outside` for files a
     /// person drops in, the extension `WebClip` for a clipped page.
     pub origin: Origin,
+}
+
+impl Default for IngestOptions {
+    /// Uploaded bytes are outside data unless the caller says otherwise:
+    /// `Own` must be asked for.
+    fn default() -> Self {
+        IngestOptions {
+            declared_len: None,
+            origin: Origin::Outside,
+        }
+    }
 }
 
 /// What an ingest learned.
@@ -129,6 +140,10 @@ pub fn ingest_and_attach(
     added_by: &str,
     opts: &IngestOptions,
 ) -> Result<(Ingested, Attachment)> {
+    // check the text first: a refusal after the store must not leave an
+    // orphan blob that holds quota until GC
+    clean_filename(filename)?;
+    check_text(caption, added_by)?;
     let got = ingest(store, src, opts)?;
     let att = store.attach_existing(
         &got.blob,

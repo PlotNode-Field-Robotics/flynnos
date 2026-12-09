@@ -144,6 +144,47 @@ fn the_store_file_limit_still_caps_a_larger_upload_limit() {
 }
 
 #[test]
+fn uploads_are_outside_data_unless_marked_own() {
+    assert_eq!(IngestOptions::default().origin, Origin::Outside);
+    let d = TempDir::new();
+    let s = store(&d, StoreConfig::default());
+    let (got, att) = ingest_and_attach(
+        &s,
+        &b"some words"[..],
+        "n.txt",
+        "",
+        "t",
+        &IngestOptions::default(),
+    )
+    .unwrap();
+    assert_eq!((got.origin, att.origin), (Origin::Outside, Origin::Outside));
+    let own = IngestOptions {
+        origin: Origin::Own,
+        ..IngestOptions::default()
+    };
+    let (_, att) = ingest_and_attach(&s, &b"my words"[..], "m.txt", "", "t", &own).unwrap();
+    assert_eq!(att.origin, Origin::Own);
+}
+
+#[test]
+fn bad_text_is_refused_before_anything_is_stored() {
+    let d = TempDir::new();
+    let s = store(&d, StoreConfig::default());
+    let long = "x".repeat(flynnos_blobs::MAX_CAPTION + 1);
+    let o = IngestOptions::default();
+    for (name, cap, by) in [
+        ("", "", "t"),
+        ("a.txt", long.as_str(), "t"),
+        ("a.txt", "", "bad\nby"),
+    ] {
+        let r = ingest_and_attach(&s, &b"orphan?"[..], name, cap, by, &o);
+        assert!(matches!(r, Err(Error::Invalid(_))), "{name:?}");
+    }
+    assert_eq!(s.list_blobs().unwrap().len(), 0, "no orphan blob");
+    assert_eq!(s.total_blob_bytes(), 0);
+}
+
+#[test]
 fn an_empty_upload_is_invalid() {
     let d = TempDir::new();
     let s = store(&d, StoreConfig::default());

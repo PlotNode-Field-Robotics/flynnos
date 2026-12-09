@@ -272,14 +272,33 @@ fn record_roundtrip() {
 
 #[test]
 fn version_1_records_still_decode_as_outside() {
-    // A version 1 record is today's encoding without the origin byte.
-    let mut v1 = sample().encode();
-    v1[4] = 1;
-    v1.pop();
-    let a = Attachment::decode(&v1).unwrap();
-    let mut want = sample();
-    want.origin = Origin::Outside;
-    assert_eq!(a, want);
+    // A real version 1 record, written by an independent script and checked
+    // in as fixed bytes (RL-80).
+    let v1 = include_bytes!("data/attachment-v1.rec");
+    let want = Attachment {
+        id: AttachmentId(7),
+        blob: BlobId::of(b"fixture-v1"),
+        filename: "manual.pdf".into(),
+        media_type: "application/pdf".into(),
+        size: 1234,
+        caption: "old record".into(),
+        added_by: "claude".into(),
+        added_at: 1_700_000_000,
+        gps_microdeg: None,
+        forgotten: false,
+        added_at_untrusted: true,
+        origin: Origin::Outside,
+    };
+    assert_eq!(Attachment::decode(v1).unwrap(), want);
+    // and a store opened over a directory holding it loads it, unquarantined
+    let d = TempDir::new();
+    std::fs::create_dir_all(d.path().join("records")).unwrap();
+    std::fs::write(d.path().join("records").join(format!("{:016x}.rec", 7)), v1).unwrap();
+    let s = store_with(&d, &Arc::new(ManualClock::new(T0)), StoreConfig::default());
+    assert!(s.quarantined().is_empty());
+    assert_eq!(s.get(AttachmentId(7)).unwrap(), want);
+    // re-encoded it is version 2 and keeps the label
+    assert_eq!(Attachment::decode(&want.encode()).unwrap(), want);
     // and a new record keeps its origin
     assert_eq!(
         Attachment::decode(&sample().encode()).unwrap().origin,

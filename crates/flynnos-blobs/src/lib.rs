@@ -75,7 +75,7 @@ pub use ingest::{IngestOptions, Ingested, ingest, ingest_and_attach, upload_limi
 pub use origin::Origin;
 pub use photo::{
     DisplayImage, HeicDecoder, HeicError, NOT_CONVERTED_MESSAGE, NotConverted, apply_orientation,
-    display_image, heic_to_jpeg,
+    display_image, display_png, heic_to_jpeg,
 };
 pub use preview::{Preview, make_preview};
 pub use record::{Attachment, AttachmentId, MAX_ADDED_BY, MAX_CAPTION, MAX_FILENAME};

@@ -72,7 +72,8 @@ pub const DERIVER_VERSION: u32 = 2;
 pub const VIEW_DERIVER: &str = "flynnos-view";
 /// Version 2: HTML escaped to inert Markdown, page numbers checked first.
 /// Version 3: a PDF's text has plain newlines (pdfium's CR LF made LF).
-pub const VIEW_DERIVER_VERSION: u32 = 3;
+/// Version 4: an image page is turned upright from its EXIF orientation.
+pub const VIEW_DERIVER_VERSION: u32 = 4;
 /// The largest answer a viewer job may send (a page PNG in base64).
 pub const VIEW_MAX_OUTPUT: usize = 16 * 1024 * 1024;
 /// Wire format version of the worker's answer.
