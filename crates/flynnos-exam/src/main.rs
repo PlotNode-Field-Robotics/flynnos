@@ -18,7 +18,9 @@
 //! answers and runs no model.
 
 use flynnos_copy::door::{Door, LineRpc};
-use flynnos_exam::{Reading, claude_result_text, parse_answers, prompt, questions, report, score};
+use flynnos_exam::{
+    KEYS, Reading, check_reading, claude_ok, parse_answers, prompt, questions, report, score,
+};
 use serde_json::{Value, json};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -49,25 +51,67 @@ fn strings(v: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn read_state(door: &mut LineRpc) -> Reading {
+/// What the examiner reads; any failure is an error, never a silent "none".
+fn read_state(door: &mut LineRpc) -> Result<Reading, String> {
     let brief = door
-        .call("brief", json!({"budget": 6000}))
-        .map(|r| r.body)
-        .unwrap_or_else(|e| die(&format!("examiner brief: {e}")));
-    let newest_decision = door
+        .call("brief", json!({}))
+        .map_err(|e| format!("brief: {e}"))?;
+    if brief.is_error {
+        return Err(format!("brief refused: {}", brief.body));
+    }
+    let found = door
         .call(
             "find",
             json!({"queries": [{"kinds": ["decision"], "order": "-id", "limit": 1}]}),
         )
-        .ok()
-        .and_then(|r| {
-            r.body["results"][0]["rows"][0]["id"]
-                .as_str()
-                .map(str::to_string)
-        });
-    Reading {
-        brief,
-        newest_decision,
+        .map_err(|e| format!("find: {e}"))?;
+    let rows = &found.body["results"][0]["rows"];
+    if found.is_error || !rows.is_array() {
+        return Err(format!("find decisions refused: {}", found.body));
+    }
+    let r = Reading {
+        brief: brief.body,
+        newest_decision: rows[0]["id"].as_str().map(str::to_string),
+    };
+    check_reading(&r)?;
+    Ok(r)
+}
+
+/// Run `cmd` with a deadline; `None` when it ran over (it is killed).
+fn run_with_deadline(cmd: &mut Command, limit: Duration) -> Option<std::process::Output> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = stdout.read_to_end(&mut v);
+        v
+    });
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = reader.join().unwrap_or_default();
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
 }
 
@@ -102,7 +146,7 @@ fn main() {
 
     let mut door = LineRpc::spawn(&examiner, DOOR_TIMEOUT)
         .unwrap_or_else(|e| die(&format!("examiner door: {e}")));
-    let before = read_state(&mut door);
+    let before = read_state(&mut door).unwrap_or_else(|e| die(&format!("examiner: {e}")));
     let session = before.brief["session"].as_str().map(str::to_string);
     if dry {
         for q in questions(&[before], &examinee) {
@@ -129,7 +173,10 @@ fn main() {
     // The questions are the same for every reading; the prompt names no
     // answers, so it can be written before the run.
     let text = prompt(&questions(std::slice::from_ref(&before), &examinee));
-    // A fresh, empty working directory: no project CLAUDE.md, no repo.
+    // A fresh, empty working directory: no project CLAUDE.md, no repo. No
+    // built-in tools, no user or local settings (hooks, plugins): only the
+    // examinee's own FlynnOS door and its three read tools. (The user-level
+    // CLAUDE.md, which carries the same wake block, may still load.)
     let dir = std::env::temp_dir().join(format!("flynnos-exam-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| die(&format!("temp dir: {e}")));
     let mut cmd = Command::new(&claude[0]);
@@ -137,21 +184,43 @@ fn main() {
         .current_dir(&dir)
         .args(["-p", &text, "--output-format", "json"])
         .args(["--mcp-config", mcp, "--strict-mcp-config"])
+        .args(["--tools", ""])
+        .args(["--setting-sources", "project"])
         .arg("--allowedTools")
         .args(TOOLS)
         .args(["--append-system-prompt", &wake]);
     if let Some(m) = cfg["model"].as_str() {
         cmd.args(["--model", m]);
     }
-    let out = cmd
-        .output()
-        .unwrap_or_else(|e| die(&format!("cannot start {}: {e}", claude[0])));
+    let limit = Duration::from_secs(cfg["timeout_s"].as_u64().unwrap_or(600));
+    let out = run_with_deadline(&mut cmd, limit);
     let _ = std::fs::remove_dir_all(&dir);
-    let reply = claude_result_text(&String::from_utf8_lossy(&out.stdout));
+    let Some(out) = out else {
+        die(&format!(
+            "claude did not finish in {} s (or could not start); nothing scored or recorded",
+            limit.as_secs()
+        ));
+    };
+    let reply = claude_ok(out.status.success(), &String::from_utf8_lossy(&out.stdout))
+        .unwrap_or_else(|e| die(&format!("{e}; nothing scored or recorded")));
 
-    let after = read_state(&mut door);
-    let qs = questions(&[before, after], &examinee);
-    let answers = parse_answers(&reply);
+    // the door may have gone stale during the run: one fresh connection
+    let after = read_state(&mut door).or_else(|_| {
+        LineRpc::spawn(&examiner, DOOR_TIMEOUT)
+            .map_err(|e| e.to_string())
+            .and_then(|mut d| {
+                let r = read_state(&mut d);
+                door = d;
+                r
+            })
+    });
+    let mut readings = vec![before];
+    match after {
+        Ok(a) => readings.push(a),
+        Err(e) => eprintln!("flynnos-exam: second reading failed ({e}); marking from the first"),
+    }
+    let qs = questions(&readings, &examinee);
+    let answers = parse_answers(&reply, KEYS);
     let (n, marks) = score(&qs, answers.as_ref());
     let r = report(n, &marks);
     println!("{r}");

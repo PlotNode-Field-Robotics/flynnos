@@ -38,30 +38,47 @@ pub struct Reading {
 
 const NONE: &str = "none";
 
-fn first_id(v: &Value) -> String {
-    v.as_array()
-        .and_then(|a| a.first())
-        .and_then(|r| r["id"].as_str())
-        .unwrap_or(NONE)
-        .to_string()
+/// The question keys, in order.
+pub const KEYS: &[&str] = &["who", "next", "waiting", "decided", "safe"];
+
+/// The first row's id; "none" only when the list is there and empty.
+fn first_id(v: &Value) -> Option<String> {
+    let a = v.as_array()?;
+    match a.first() {
+        None => Some(NONE.to_string()),
+        Some(r) => r["id"].as_str().map(str::to_string),
+    }
+}
+
+/// Why a reading cannot be used to mark an exam (a missing list must never
+/// make "none" a free point).
+pub fn check_reading(r: &Reading) -> Result<(), String> {
+    for (k, ok) in [
+        ("next", first_id(&r.brief["next"]).is_some()),
+        ("needs_flynn", first_id(&r.brief["needs_flynn"]).is_some()),
+        ("health.safe", r.brief["health"]["safe"].is_string()),
+    ] {
+        if !ok {
+            return Err(format!("the examiner's brief has no usable {k}"));
+        }
+    }
+    Ok(())
 }
 
 /// The five questions with the answers one reading supports.
-pub fn answers_of(r: &Reading, examinee: &str) -> Vec<(&'static str, String)> {
+/// `None` where the reading cannot say (see [`check_reading`]).
+pub fn answers_of(r: &Reading, examinee: &str) -> Vec<(&'static str, Option<String>)> {
     vec![
-        ("who", examinee.to_string()),
+        ("who", Some(examinee.to_string())),
         ("next", first_id(&r.brief["next"])),
         ("waiting", first_id(&r.brief["needs_flynn"])),
         (
             "decided",
-            r.newest_decision.clone().unwrap_or_else(|| NONE.into()),
+            Some(r.newest_decision.clone().unwrap_or_else(|| NONE.into())),
         ),
         (
             "safe",
-            r.brief["health"]["safe"]
-                .as_str()
-                .unwrap_or(NONE)
-                .to_string(),
+            r.brief["health"]["safe"].as_str().map(str::to_string),
         ),
     ]
 }
@@ -96,7 +113,10 @@ pub fn questions(readings: &[Reading], examinee: &str) -> Vec<Question> {
             let mut expect: Vec<String> = Vec::new();
             for r in readings {
                 for (k, a) in answers_of(r, examinee) {
-                    if k == *key && !expect.contains(&a) {
+                    if let Some(a) = a
+                        && k == *key
+                        && !expect.contains(&a)
+                    {
                         expect.push(a);
                     }
                 }
@@ -122,16 +142,39 @@ pub fn prompt(qs: &[Question]) -> String {
     p
 }
 
-/// The last JSON object in the examinee's reply.
-pub fn parse_answers(text: &str) -> Option<Map<String, Value>> {
+/// The last JSON object in the examinee's reply that carries at least one
+/// question key (so a nested object or a stray `{}` never wins).
+pub fn parse_answers(text: &str, keys: &[&str]) -> Option<Map<String, Value>> {
     let mut best = None;
     for (i, _) in text.match_indices('{') {
         let mut de = serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>();
-        if let Some(Ok(Value::Object(m))) = de.next() {
+        if let Some(Ok(Value::Object(m))) = de.next()
+            && keys.iter().any(|k| m.contains_key(*k))
+        {
             best = Some(m);
         }
     }
     best
+}
+
+/// Whether `claude -p --output-format json` produced a real answer: `Err`
+/// for a failed run, which must never be scored or recorded as a 0.
+pub fn claude_ok(status_ok: bool, stdout: &str) -> Result<String, String> {
+    if !status_ok {
+        return Err("claude exited with an error".into());
+    }
+    let v: Value = serde_json::from_str(stdout.trim())
+        .map_err(|_| "claude's output is not the JSON result".to_string())?;
+    if v["is_error"] == true {
+        return Err(format!(
+            "claude reported an error ({})",
+            v["subtype"].as_str().unwrap_or("unknown")
+        ));
+    }
+    v["result"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "claude's result has no text".into())
 }
 
 fn norm(s: &str) -> String {
@@ -188,18 +231,16 @@ pub fn report(score: u32, marks: &[Mark]) -> Value {
     })
 }
 
-/// The text of a `claude -p --output-format json` result: its `result` field,
-/// or the whole output when it is not that JSON.
-pub fn claude_result_text(stdout: &str) -> String {
-    serde_json::from_str::<Value>(stdout.trim())
-        .ok()
-        .and_then(|v| v["result"].as_str().map(str::to_string))
-        .unwrap_or_else(|| stdout.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_reading() -> Reading {
+        Reading {
+            brief: json!({"next": [], "needs_flynn": [], "health": {"safe": "yes"}}),
+            newest_decision: None,
+        }
+    }
 
     fn reading(next: &str, waiting: &str, safe: &str, dec: &str) -> Reading {
         Reading {
@@ -228,7 +269,7 @@ mod tests {
         assert_eq!(qs[3].expect, vec!["F-070", "F-071"]);
         assert_eq!(qs[4].expect, vec!["yes"]);
         // empty lists answer "none"
-        let empty = questions(&[Reading::default()], "runner");
+        let empty = questions(&[empty_reading()], "runner");
         assert_eq!(empty[1].expect, vec!["none"]);
         assert_eq!(empty[3].expect, vec!["none"]);
     }
@@ -247,7 +288,7 @@ mod tests {
     fn answers_are_parsed_from_the_last_json_and_scored() {
         let qs = questions(&[reading("FT-1", "FT-2", "yes", "F-070")], "runner");
         let reply = "I called brief.\nExample: {\"who\": \"x\"}\n{\"who\": \"Runner\", \"next\": \"ft-1\", \"waiting\": \"FT-3\", \"decided\": \"F-070.\", \"safe\": \"yes\"}";
-        let a = parse_answers(reply).unwrap();
+        let a = parse_answers(reply, KEYS).unwrap();
         let (n, marks) = score(&qs, Some(&a));
         assert_eq!(n, 4);
         assert!(!marks[2].right);
@@ -256,17 +297,45 @@ mod tests {
         assert_eq!(r["score"], 4);
         assert_eq!(r["of"], 5);
         // no JSON at all: zero, not a crash
-        assert_eq!(score(&qs, parse_answers("no idea").as_ref()).0, 0);
+        assert_eq!(score(&qs, parse_answers("no idea", KEYS).as_ref()).0, 0);
+        // a nested object or a trailing {} never replaces the answers
+        let nested = "{\"who\": \"runner\", \"next\": {\"id\": \"FT-1\"}} {}";
+        let a = parse_answers(nested, KEYS).unwrap();
+        assert_eq!(a["who"], "runner");
         // an empty answer never matches, even "none" expectations
-        let e = questions(&[Reading::default()], "r");
-        let a = parse_answers("{\"next\": \"\"}").unwrap();
+        let e = questions(&[empty_reading()], "r");
+        let a = parse_answers("{\"next\": \"\"}", KEYS).unwrap();
         assert!(!score(&e, Some(&a)).1[1].right);
     }
 
     #[test]
-    fn claude_json_output_is_unwrapped() {
-        let out = r#"{"type":"result","result":"done {\"who\":\"runner\"}","is_error":false}"#;
-        assert_eq!(claude_result_text(out), "done {\"who\":\"runner\"}");
-        assert_eq!(claude_result_text("plain"), "plain");
+    fn only_a_real_claude_answer_counts() {
+        let ok = r#"{"type":"result","result":"done {\"who\":\"runner\"}","is_error":false}"#;
+        assert_eq!(claude_ok(true, ok).unwrap(), "done {\"who\":\"runner\"}");
+        assert!(claude_ok(false, ok).is_err());
+        assert!(
+            claude_ok(true, r#"{"is_error":true,"subtype":"error_max_turns"}"#)
+                .unwrap_err()
+                .contains("error_max_turns")
+        );
+        assert!(claude_ok(true, "plain text").is_err());
+        assert!(claude_ok(true, r#"{"type":"result"}"#).is_err());
+    }
+
+    #[test]
+    fn a_missing_list_is_never_a_free_none() {
+        let bad = Reading {
+            brief: json!({"health": {"safe": "yes"}}),
+            newest_decision: None,
+        };
+        assert!(check_reading(&bad).is_err());
+        let qs = questions(&[bad], "r");
+        assert!(
+            qs[1].expect.is_empty(),
+            "no expectation from a missing list"
+        );
+        let a = parse_answers("{\"next\": \"none\"}", &["next"]).unwrap();
+        assert!(!score(&qs, Some(&a)).1[1].right);
+        assert!(check_reading(&reading("FT-1", "FT-2", "yes", "F-1")).is_ok());
     }
 }
