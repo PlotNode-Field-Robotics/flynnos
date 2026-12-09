@@ -252,8 +252,20 @@ fn opts() -> Opts {
     }
 }
 
+/// Take the run lock, waiting out a moment where another test's child
+/// process briefly shares the descriptor between fork and exec.
+fn acquire_soon(c: &CopyConfig) -> Result<flynnos_copy::lock::RunLock, CopyError> {
+    for _ in 0..50 {
+        match copy::acquire(c) {
+            Err(CopyError::Busy) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            other => return other,
+        }
+    }
+    copy::acquire(c)
+}
+
 fn run_copy(s: &Server, c: &CopyConfig, g: &mut Git) -> Result<Outcome, CopyError> {
-    let lock = copy::acquire(c)?;
+    let lock = acquire_soon(c)?;
     copy::run(&mut CoreDoor(&s.core, "copy"), c, &opts(), g, &lock)
 }
 
@@ -708,7 +720,7 @@ fn a_short_or_damaged_read_fails_with_the_record_class() {
     import_chain(&s, &base, None);
     let bare = seed(&base, |_| {});
     let c = cfg(&base, &bare, Mode::Verify);
-    let lock = copy::acquire(&c).unwrap();
+    let lock = acquire_soon(&c).unwrap();
     for (mode, want) in [
         (1u8, "results"),
         (2, "short"),
