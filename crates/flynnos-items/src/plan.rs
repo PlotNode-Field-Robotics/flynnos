@@ -2648,32 +2648,44 @@ impl<'a> Sim<'a> {
     /// as every field; fields compare whole (no merge inside a text). An op
     /// picked by a `where` is never planned again: its set is only as fresh
     /// as its versions.
-    fn conflict(&mut self, id: u64, expected: u32, path: &str, wanted: Vec<String>) -> bool {
+    fn conflict(&mut self, id: u64, mut expected: u32, path: &str, wanted: Vec<String>) -> bool {
         let Some(it) = self.view.items.get(&id) else {
             return true;
         };
+        // set when this op inherits the version an earlier op of the plan read
+        let mut inherited = false;
         if let Some(&pv) = self.inplan.get(&id)
             && !self.strict
         {
             // an earlier op of this plan wrote it: its version guards the item
-            if expected == 0 || expected == pv || self.inplan_read.get(&id) == Some(&expected) {
-                return true;
+            let read = self.inplan_read.get(&id).copied().unwrap_or(it.version);
+            if expected == 0 || expected == pv || expected == read {
+                if read == it.version {
+                    return true;
+                }
+                // The first op was planned again from a stale read (nobody
+                // touched its fields). That says nothing about this op's
+                // fields: they still have to miss what changed since the
+                // read, or this op would overwrite another writer unseen.
+                expected = read;
+                inherited = true;
+            } else {
+                self.r.problems.push(
+                    Problem::new(
+                        format!("{path}/expected_version"),
+                        "conflict",
+                        format!(
+                            "{} is written earlier in this plan; its version after those ops is v:{pv} but you sent v:{expected}",
+                            self.id_s(id)
+                        ),
+                    )
+                    .fix(format!(
+                        "omit expected_version on this op (the first op's version guards the item) or send v:{pv} (the version after the earlier ops)"
+                    )),
+                );
+                self.r.lead = Some("conflict");
+                return false;
             }
-            self.r.problems.push(
-                Problem::new(
-                    format!("{path}/expected_version"),
-                    "conflict",
-                    format!(
-                        "{} is written earlier in this plan; its version after those ops is v:{pv} but you sent v:{expected}",
-                        self.id_s(id)
-                    ),
-                )
-                .fix(format!(
-                    "omit expected_version on this op (the first op's version guards the item) or send v:{pv} (the version after the earlier ops)"
-                )),
-            );
-            self.r.lead = Some("conflict");
-            return false;
         }
         if expected == 0 {
             self.r.problems.push(
@@ -2711,6 +2723,10 @@ impl<'a> Sim<'a> {
         let readable = expected < it.version && !newer.is_empty();
         if !self.strict && readable && !overlaps(&changed, &wanted) {
             self.reads.insert(id, it.version);
+            if inherited {
+                // the earlier op already reported this item as planned again
+                return true;
+            }
             self.replanned.push(Replanned {
                 id,
                 from: expected,
