@@ -759,6 +759,24 @@ pub fn authorized_keys_findings(text: &str) -> Vec<Finding> {
         let narrow = opts
             .iter()
             .any(|(k, v)| k == "command" && v.contains("--allow-tools"));
+        // options that turn forwarding back on after `restrict`
+        let reopen: Vec<&str> = opts
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|k| matches!(*k, "port-forwarding" | "permitopen" | "permitlisten"))
+            .collect();
+        if narrow && !reopen.is_empty() {
+            f.push(Finding {
+                level: Level::Warn,
+                surface: "authorized_keys".into(),
+                check: "narrow door",
+                detail: format!(
+                    "line {}: a forced command with --allow-tools also has {}: that turns forwarding back on, so the key could reach the ledger socket and skip its list; remove it",
+                    n + 1,
+                    reopen.join(", ")
+                ),
+            });
+        }
         if narrow && !opts.iter().any(|(k, _)| k == "restrict") {
             f.push(Finding {
                 level: Level::Warn,
@@ -1181,6 +1199,21 @@ command="unterminated --allow-tools
         assert_eq!(lines, ["line 5", "line 6", "line 7", "line 11"], "{f:?}");
         assert!(f.iter().all(|x| x.level == Level::Warn));
         assert!(authorized_keys_findings("").is_empty());
+        // restrict, then an option that turns forwarding back on
+        let reopen = r#"
+restrict,port-forwarding,command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA a
+restrict,PermitOpen="127.0.0.1:22",command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA b
+restrict,permitlisten="9000",command="/usr/local/bin/flynnos-mcp --allow-tools get" ssh-ed25519 AAAA c
+restrict,port-forwarding,command="/usr/local/bin/flynnos-mcp --read-only true" ssh-ed25519 AAAA wide
+"#;
+        let f = authorized_keys_findings(reopen);
+        let lines: Vec<&str> = f
+            .iter()
+            .map(|x| x.detail.split(':').next().unwrap())
+            .collect();
+        assert_eq!(lines, ["line 2", "line 3", "line 4"], "{f:?}");
+        assert!(f[0].detail.contains("port-forwarding"), "{f:?}");
+        assert!(f[1].detail.contains("permitopen"), "{f:?}");
     }
 
     #[test]
