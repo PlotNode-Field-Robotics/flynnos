@@ -28,7 +28,7 @@
 
 use crate::RepoCfg;
 pub use crate::{owner_of, valid_owner, valid_repo, valid_team};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -37,7 +37,9 @@ pub const INTERVAL_MAX: u64 = 3600;
 pub const MAX_REPOS: usize = 20;
 /// The token file is one line; anything larger is not a token.
 pub const MAX_TOKEN_FILE: u64 = 4096;
-/// GitHub allows 5000 authenticated requests an hour per token; stay well
+/// GitHub allows 5000 authenticated requests an hour per user account, and
+/// every token that account made (fine-grained ones for an organisation too)
+/// draws on that one pool. So the cap is for all tokens together; stay well
 /// inside it.
 pub const MAX_REQUESTS_PER_HOUR: u64 = 4000;
 
@@ -106,20 +108,22 @@ fn parse_tokens(v: Option<toml::Value>) -> Result<Vec<OwnerToken>, String> {
         Some(_) => return Err(shape()),
     };
     let mut out: Vec<OwnerToken> = Vec::new();
-    for item in list {
+    for (i, item) in list.into_iter().enumerate() {
+        let n = i + 1;
         let toml::Value::Table(mut t) = item else {
             return Err(shape());
         };
         let owner = match t.remove("owner") {
             Some(toml::Value::String(o)) if valid_owner(&o) => o,
-            Some(toml::Value::String(o)) => {
+            // the value is never echoed: a token pasted here must not reach a log
+            Some(toml::Value::String(_)) => {
                 return Err(format!(
-                    "tokens: {:?} is not a GitHub owner (letters, digits and inner hyphens; up to 39)",
-                    crate::clean(&o)
+                    "tokens: entry {n}: `owner` is not a GitHub owner (letters, digits and inner \
+                     hyphens; up to 39)"
                 ));
             }
             Some(_) => return Err(shape()),
-            None => return Err("tokens: every `[[tokens]]` entry needs `owner`".into()),
+            None => return Err(format!("tokens: entry {n} needs `owner`")),
         };
         let token_file = abs_path(&mut t, "token_file")
             .map_err(|e| format!("tokens: owner {owner}: {e}"))?
@@ -284,21 +288,20 @@ impl Config {
         Ok(())
     }
 
-    /// The rate cap, per token: its repositories x 5 lists x polls an hour
-    /// must stay within [`MAX_REQUESTS_PER_HOUR`].
+    /// The rate cap, for all tokens together (they may share one account's
+    /// pool): every repository x 5 lists x polls an hour must stay within
+    /// [`MAX_REQUESTS_PER_HOUR`].
     pub fn check_rate(&self) -> Result<(), String> {
-        for (id, n) in self.repos_per_token() {
-            let rate = requests_per_hour(n, self.interval_s);
-            if rate > MAX_REQUESTS_PER_HOUR {
-                let min_interval = (n as u64 * 5 * 3600).div_ceil(MAX_REQUESTS_PER_HOUR);
-                return Err(format!(
-                    "{}: {n} repositories every {}s is {rate} requests an hour (5 lists each), \
-                     over the limit of {MAX_REQUESTS_PER_HOUR} per token; use `interval_s` of \
-                     {min_interval} or more, or fewer repositories",
-                    id.label(),
-                    self.interval_s
-                ));
-            }
+        let n = self.repos.len();
+        let rate = requests_per_hour(n, self.interval_s);
+        if rate > MAX_REQUESTS_PER_HOUR {
+            let min_interval = (n as u64 * 5 * 3600).div_ceil(MAX_REQUESTS_PER_HOUR);
+            return Err(format!(
+                "{n} repositories every {}s is {rate} requests an hour (5 lists each, all \
+                 tokens together), over the limit of {MAX_REQUESTS_PER_HOUR}; use `interval_s` \
+                 of {min_interval} or more, or fewer repositories",
+                self.interval_s
+            ));
         }
         Ok(())
     }
@@ -412,51 +415,68 @@ pub fn read_token(path: &Path) -> Result<Secret, String> {
     token_from_text(&text)
 }
 
-/// The tokens in use, each under its [`TokenId`]. `Debug` names the ids,
-/// never a token.
+/// The tokens in use, each under its [`TokenId`], and which ids the config
+/// declares (so routing follows [`Config::token_id`]: an owner with its own
+/// entry never falls back to the default). `Debug` names the ids, never a
+/// token.
 #[derive(Clone, Default)]
-pub struct Tokens(BTreeMap<TokenId, Secret>);
+pub struct Tokens {
+    declared: BTreeSet<TokenId>,
+    held: BTreeMap<TokenId, Secret>,
+}
 
 impl fmt::Debug for Tokens {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
-            .entries(self.0.keys().map(TokenId::label))
+            .entries(self.held.keys().map(TokenId::label))
             .finish()
     }
 }
 
 impl Tokens {
-    pub fn new() -> Tokens {
-        Tokens::default()
+    /// No token held yet; `declared` are the config's ids
+    /// ([`Config::token_files`]).
+    pub fn new(declared: impl IntoIterator<Item = TokenId>) -> Tokens {
+        Tokens {
+            declared: declared.into_iter().collect(),
+            held: BTreeMap::new(),
+        }
     }
 
     /// Add or replace one token.
     pub fn set(&mut self, id: TokenId, secret: Secret) {
-        self.0.insert(id, secret);
+        self.held.insert(id, secret);
     }
 
     pub fn ids(&self) -> impl Iterator<Item = &TokenId> {
-        self.0.keys()
+        self.held.keys()
     }
 
     /// The token for a request path `/repos/{owner}/…`: the owner's own
-    /// (case-blind), else the default; `None` when neither is held or the
-    /// path names no owner. The same rule as [`Config::token_id`].
+    /// (case-blind) when the config declares one, else the default when it
+    /// declares that; then only if that exact token is held. `None` means
+    /// the request is not sent.
     pub fn for_path(&self, path: &str) -> Option<(&TokenId, &Secret)> {
         let owner = path.strip_prefix("/repos/")?.split('/').next()?;
         if owner.is_empty() {
             return None;
         }
-        self.0
-            .get_key_value(&TokenId::Owner(owner.to_ascii_lowercase()))
-            .or_else(|| self.0.get_key_value(&TokenId::Default))
+        let own = TokenId::Owner(owner.to_ascii_lowercase());
+        let id = if self.declared.contains(&own) {
+            own
+        } else if self.declared.contains(&TokenId::Default) {
+            TokenId::Default
+        } else {
+            return None;
+        };
+        self.held.get_key_value(&id)
     }
 }
 
 /// Read every token file of `cfg` with [`read_token`]. An error names the
 /// token's owner (or the default token), never the token.
 pub fn read_tokens(cfg: &Config) -> Result<Tokens, String> {
-    let mut t = Tokens::new();
+    let mut t = Tokens::new(cfg.token_files().into_iter().map(|(id, _)| id));
     for (id, path) in cfg.token_files() {
         let s = read_token(path).map_err(|e| format!("{}: {e}", id.label()))?;
         t.set(id, s);
@@ -537,7 +557,6 @@ token_file = "/etc/flynnos/secrets/github-readonly"
         let at = |interval: u64| format!("interval_s = {interval}\n{head}[repos]\n{many}");
         let e = Config::parse(&at(60)).unwrap_err();
         assert!(e.contains("6000 requests an hour"), "{e}");
-        assert!(e.starts_with("the default token: "), "{e}");
         assert!(e.contains("`interval_s` of 90 or more"), "{e}");
         // exactly at the limit is fine: 20 x 5 x 3600 / 90 = 4000
         assert!(Config::parse(&at(90)).is_ok());
@@ -711,9 +730,9 @@ token_file = "/etc/flynnos/secrets/github-example-user"
     }
 
     #[test]
-    fn the_rate_cap_is_per_token_and_names_the_owner() {
-        // 20 repositories over two owners at 60s: 10 x 5 x 60 = 3000 each, fine,
-        // though 6000 in all
+    fn the_rate_cap_counts_all_tokens_together() {
+        // GitHub's limit is per account and every token of it shares the
+        // pool: 10 + 10 repositories on two tokens at 60s is 6000 in all
         let mut repos = String::new();
         for i in 0..10 {
             repos.push_str(&format!("\"example-org/r{i}\" = \"t\"\n"));
@@ -721,33 +740,23 @@ token_file = "/etc/flynnos/secrets/github-example-user"
         }
         let tokens = "[[tokens]]\nowner = \"example-org\"\ntoken_file = \"/a\"\n\
                       [[tokens]]\nowner = \"example-user\"\ntoken_file = \"/b\"\n";
-        let at = |interval: u64, repos: &str| {
+        let at = |interval: u64| {
             format!("interval_s = {interval}\nstate_dir = \"/x\"\n{tokens}[repos]\n{repos}")
         };
-        assert!(Config::parse(&at(60, &repos)).is_ok());
-        // 14 on one owner at 60s: 4200 for that token alone
-        let mut lopsided = String::new();
-        for i in 0..14 {
-            lopsided.push_str(&format!("\"example-org/r{i}\" = \"t\"\n"));
-        }
-        lopsided.push_str("\"example-user/r0\" = \"t\"\n");
-        let e = Config::parse(&at(60, &lopsided)).unwrap_err();
-        assert!(e.starts_with("owner example-org: 14 repositories"), "{e}");
-        assert!(e.contains("4200 requests an hour"), "{e}");
-        assert!(e.contains("`interval_s` of 63 or more"), "{e}");
-        assert!(Config::parse(&at(63, &lopsided)).is_ok());
-        // the default token is named as such
-        let many: String = (0..20).map(|i| format!("\"o/r{i}\" = \"t\"\n")).collect();
-        let e = Config::parse(&format!(
-            "state_dir = \"/x\"\ntoken_file = \"/y\"\n[repos]\n{many}"
-        ))
-        .unwrap_err();
-        assert!(e.starts_with("the default token: 20 repositories"), "{e}");
+        let e = Config::parse(&at(60)).unwrap_err();
+        assert!(e.starts_with("20 repositories every 60s"), "{e}");
+        assert!(e.contains("6000 requests an hour"), "{e}");
+        assert!(e.contains("`interval_s` of 90 or more"), "{e}");
+        assert!(Config::parse(&at(89)).is_err());
+        assert!(Config::parse(&at(90)).is_ok());
     }
 
     #[test]
     fn tokens_route_by_owner_case_blind_and_never_print() {
-        let mut t = Tokens::new();
+        let mut t = Tokens::new([
+            TokenId::Owner("example-org".into()),
+            TokenId::Owner("example-user".into()),
+        ]);
         t.set(
             TokenId::Owner("example-org".into()),
             Secret::new("tok-SYNTHETIC-ORG"),
@@ -778,17 +787,47 @@ token_file = "/etc/flynnos/secrets/github-example-user"
         assert_eq!(pick(&t, "/repos/example-other/x/releases"), None);
         assert_eq!(pick(&t, "/repos//x"), None);
         assert_eq!(pick(&t, "/user"), None);
-        // with a default, other owners use it
+        // a default held but not declared by the config is never used
         t.set(TokenId::Default, Secret::new("tok-SYNTHETIC-DEFAULT"));
-        assert_eq!(
-            pick(&t, "/repos/example-other/x/releases").map(|(i, _)| i),
-            Some(TokenId::Default)
-        );
+        assert_eq!(pick(&t, "/repos/example-other/x/releases"), None);
         let d = format!("{t:?}");
         assert!(
             d.contains("owner example-org") && !d.contains("SYNTHETIC"),
             "{d}"
         );
+    }
+
+    #[test]
+    fn an_owner_with_its_own_entry_never_falls_back_to_the_default() {
+        let org = TokenId::Owner("example-org".into());
+        let mut t = Tokens::new([org.clone(), TokenId::Default]);
+        t.set(TokenId::Default, Secret::new("tok-SYNTHETIC-DEFAULT"));
+        // the org's own token is not held: its requests are refused, not
+        // sent with the default
+        assert!(t.for_path("/repos/example-org/app/pulls").is_none());
+        assert!(t.for_path("/repos/Example-Org/app/pulls").is_none());
+        // owners without an entry use the default
+        assert_eq!(
+            t.for_path("/repos/example-user/tool/pulls")
+                .map(|(i, _)| i.clone()),
+            Some(TokenId::Default)
+        );
+        t.set(org.clone(), Secret::new("tok-SYNTHETIC-ORG"));
+        assert_eq!(
+            t.for_path("/repos/example-org/app/pulls")
+                .map(|(_, s)| s.expose()),
+            Some("tok-SYNTHETIC-ORG")
+        );
+    }
+
+    #[test]
+    fn a_bad_owner_is_reported_by_entry_never_echoed() {
+        let src = TWO.replace("owner = \"Example-User\"", "owner = \"ghp_SYNTHETIC/x\"");
+        let e = Config::parse(&src).unwrap_err();
+        assert!(e.contains("entry 2"), "{e}");
+        assert!(!e.contains("SYNTHETIC") && !e.contains("ghp_"), "{e}");
+        let e = Config::parse(&TWO.replace("owner = \"example-org\"\n", "")).unwrap_err();
+        assert!(e.contains("entry 1 needs `owner`"), "{e}");
     }
 
     #[test]

@@ -49,6 +49,10 @@ pub struct Trouble {
     pub any: bool,
     /// The longest `Retry-After` (seconds) the replies asked for.
     pub retry_after_s: Option<u64>,
+    /// A rate-limit reply (a 429, or a 403 that asks for a wait): GitHub's
+    /// limit is per account and the tokens may share it, so every token
+    /// backs off, not just this one.
+    pub rate_limited: bool,
 }
 
 /// Whether a status asks the whole loop to back off.
@@ -64,6 +68,9 @@ impl Trouble {
             Ok(resp) => {
                 if resp.status == 401 {
                     self.unauthorized = true;
+                }
+                if resp.status == 429 || (resp.status == 403 && resp.retry_after_s.is_some()) {
+                    self.rate_limited = true;
                 }
                 if backs_off(resp.status) {
                     self.any = true;
@@ -234,7 +241,11 @@ pub fn poll_once(
     });
     let mut trouble = w.trouble;
     trouble.retain(|id, _| due.contains(id));
-    let errors = p.state.values().filter(|s| s.error.is_some()).count();
+    let errors = p
+        .state
+        .iter()
+        .filter(|(r, s)| s.error.is_some() && cfg.token_id(r).is_some_and(|id| due.contains(&id)))
+        .count();
     println!(
         "periscope: poll repos={polled} new_events={} errors={errors}",
         events.len()
@@ -301,8 +312,9 @@ pub fn slots(cfg: &Config) -> Vec<Slot> {
 /// One turn of the loop at `now_s` (seconds on a monotonic clock): poll
 /// the repositories of every token that is due, re-read through `reload`
 /// the token of each one that got a 401 (only that one), and set each
-/// polled token's next poll from its own trouble. Returns the earliest
-/// `due_s`.
+/// polled token's next poll from its own trouble. A rate-limit reply on
+/// any token backs off every token (polled now or not), since they may
+/// share one account's limit. Returns the earliest `due_s`.
 pub fn turn<T: Transport>(
     cfg: &Config,
     p: &mut Periscope,
@@ -319,8 +331,35 @@ pub fn turn<T: Transport>(
         .collect();
     if !due.is_empty() {
         let troubles = poll_once(cfg, p, http, now_ms, &due);
+        let limited: Option<Trouble> = troubles
+            .values()
+            .filter(|t| t.rate_limited)
+            .copied()
+            .reduce(|a, b| Trouble {
+                retry_after_s: a.retry_after_s.max(b.retry_after_s),
+                ..a
+            })
+            .map(|t| Trouble {
+                unauthorized: false,
+                any: true,
+                retry_after_s: t.retry_after_s,
+                rate_limited: true,
+            });
+        if limited.is_some() {
+            println!("periscope: rate limited: every token backs off");
+        }
+        for s in slots.iter_mut().filter(|s| !due.contains(&s.id)) {
+            if let Some(g) = &limited {
+                s.delay_s = delay_after(cfg.interval_s, s.delay_s, g);
+                s.due_s = s.due_s.max(now_s + s.delay_s);
+            }
+        }
         for s in slots.iter_mut().filter(|s| due.contains(&s.id)) {
-            let t = troubles.get(&s.id).copied().unwrap_or_default();
+            let mut t = troubles.get(&s.id).copied().unwrap_or_default();
+            if let Some(g) = &limited {
+                t.any = true;
+                t.retry_after_s = t.retry_after_s.max(g.retry_after_s);
+            }
             let who = s.id.label();
             if t.unauthorized {
                 match reload(&s.id) {
@@ -565,6 +604,7 @@ mod tests {
             any: false,
             retry_after_s: Some(500),
             unauthorized: false,
+            rate_limited: false,
         };
         assert_eq!(delay_after(60, 900, &clean), 60);
         // a Retry-After on a 503 is not read
@@ -660,7 +700,7 @@ mod tests {
     }
 
     fn two_tokens() -> crate::config::Tokens {
-        let mut t = crate::config::Tokens::new();
+        let mut t = crate::config::Tokens::new([org(), user()]);
         t.set(org(), Secret::new("tok-SYNTHETIC-ORG"));
         t.set(user(), Secret::new("tok-SYNTHETIC-USER"));
         t
@@ -744,7 +784,8 @@ mod tests {
 
     #[test]
     fn one_tokens_trouble_backs_off_only_its_own_repos() {
-        for bad in [503, 429, 403, 0] {
+        // (a 429 is a rate limit, which backs off every token: see below)
+        for bad in [503, 500, 403, 0] {
             let cfg = two_cfg(&format!("iso-{bad}"));
             let mut p = Periscope::new(cfg.repos.clone());
             let mut http = Authed::new(two_tokens(), ByToken::new(&[("tok-SYNTHETIC-USER", bad)]));
@@ -799,6 +840,84 @@ mod tests {
             assert_eq!(by_id(&slots, &user()).due_s, 120 + 240, "{bad}");
             let _ = fs::remove_dir_all(&cfg.state_dir);
         }
+    }
+
+    #[test]
+    fn a_rate_limit_on_one_token_backs_off_every_token() {
+        let cfg = two_cfg("limit");
+        let mut p = Periscope::new(cfg.repos.clone());
+        let mut http = Authed::new(two_tokens(), ByToken::new(&[("tok-SYNTHETIC-USER", 503)]));
+        let mut slots = super::slots(&cfg);
+        let due = |s: &[Slot], id: &TokenId| s.iter().find(|x| &x.id == id).unwrap().due_s;
+        // t=0: the user's token has a 5xx: only it backs off
+        turn(
+            &cfg,
+            &mut p,
+            &mut http,
+            &mut slots,
+            0,
+            1_000,
+            &mut no_reload,
+        );
+        assert_eq!((due(&slots, &org()), due(&slots, &user())), (60, 120));
+        // t=60: the org's token hits the rate limit; the user's, not polled
+        // now, is pushed back too (its doubled wait from now)
+        http.inner_mut().status.insert("tok-SYNTHETIC-ORG", 429);
+        http.inner_mut().status.remove("tok-SYNTHETIC-USER");
+        http.inner_mut().sent.clear();
+        turn(
+            &cfg,
+            &mut p,
+            &mut http,
+            &mut slots,
+            60,
+            61_000,
+            &mut no_reload,
+        );
+        assert_eq!(http.inner().owners(), BTreeSet::from([ORG.to_string()]));
+        assert_eq!(due(&slots, &org()), 180);
+        assert_eq!(due(&slots, &user()), 60 + 240);
+        let _ = fs::remove_dir_all(&cfg.state_dir);
+        // a 403 without a wait is a permission problem: per token only
+        let cfg = two_cfg("limit-403");
+        let mut p = Periscope::new(cfg.repos.clone());
+        let mut http = Authed::new(two_tokens(), ByToken::new(&[("tok-SYNTHETIC-ORG", 403)]));
+        let mut slots = super::slots(&cfg);
+        turn(
+            &cfg,
+            &mut p,
+            &mut http,
+            &mut slots,
+            0,
+            1_000,
+            &mut no_reload,
+        );
+        assert_eq!((due(&slots, &org()), due(&slots, &user())), (120, 60));
+        let _ = fs::remove_dir_all(&cfg.state_dir);
+    }
+
+    #[test]
+    fn a_rate_limited_403_is_told_from_a_forbidden_one() {
+        let ok = |status, retry| -> Result<Resp, String> {
+            Ok(Resp {
+                status,
+                etag: None,
+                body: String::new(),
+                retry_after_s: retry,
+            })
+        };
+        let mut t = Trouble::default();
+        t.note(&ok(403, None));
+        assert!(t.any && !t.rate_limited);
+        t.note(&ok(403, Some(30)));
+        assert!(t.rate_limited);
+        let mut t = Trouble::default();
+        t.note(&ok(429, None));
+        assert!(t.rate_limited);
+        let mut t = Trouble::default();
+        t.note(&ok(503, Some(30)));
+        t.note(&Err("connection failed".into()));
+        assert!(t.any && !t.rate_limited);
     }
 
     #[test]

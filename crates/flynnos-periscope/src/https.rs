@@ -61,6 +61,31 @@ pub fn retry_after_seconds(v: &str) -> Option<u64> {
         .flatten()
 }
 
+/// The wait a 403 or 429 asks for, as `Retry-After` seconds. GitHub's
+/// primary limit answers with `X-RateLimit-Remaining: 0` and the reset time
+/// (`X-RateLimit-Reset`, epoch seconds) instead of `Retry-After`: that
+/// becomes the seconds until the reset (at least 1; 60 when the reset is
+/// missing), so the loop treats it as a rate limit too.
+pub fn rate_limit_wait(
+    status: u16,
+    retry_after_s: Option<u64>,
+    remaining: Option<&str>,
+    reset: Option<&str>,
+    now_s: u64,
+) -> Option<u64> {
+    if !matches!(status, 403 | 429) {
+        return retry_after_s;
+    }
+    if retry_after_s.is_some() || remaining.map(str::trim) != Some("0") {
+        return retry_after_s;
+    }
+    Some(
+        reset
+            .and_then(retry_after_seconds)
+            .map_or(60, |r| r.saturating_sub(now_s).max(1)),
+    )
+}
+
 /// The reason text for a ureq error: the kind only, never the URL, a header
 /// or a body.
 pub fn why(e: &ureq::Error) -> String {
@@ -154,6 +179,17 @@ impl Transport for Net {
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(retry_after_seconds);
+        let header = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok());
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let retry_after_s = rate_limit_wait(
+            status,
+            retry_after_s,
+            header("x-ratelimit-remaining"),
+            header("x-ratelimit-reset"),
+            now_s,
+        );
         let body = if status == 200 {
             resp.body_mut()
                 .with_config()
@@ -249,6 +285,36 @@ mod tests {
     }
 
     #[test]
+    fn a_spent_primary_limit_reads_as_a_wait() {
+        // Retry-After wins
+        assert_eq!(
+            rate_limit_wait(429, Some(30), Some("0"), Some("999"), 0),
+            Some(30)
+        );
+        // remaining 0: until the reset, at least 1, 60 without one
+        assert_eq!(
+            rate_limit_wait(403, None, Some("0"), Some("1300"), 1000),
+            Some(300)
+        );
+        assert_eq!(
+            rate_limit_wait(403, None, Some("0"), Some("900"), 1000),
+            Some(1)
+        );
+        assert_eq!(rate_limit_wait(429, None, Some("0"), None, 1000), Some(60));
+        // a 403 with requests left is a permission problem, not a limit
+        assert_eq!(
+            rate_limit_wait(403, None, Some("12"), Some("1300"), 1000),
+            None
+        );
+        assert_eq!(rate_limit_wait(403, None, None, None, 1000), None);
+        // other statuses are left alone
+        assert_eq!(
+            rate_limit_wait(200, None, Some("0"), Some("1300"), 1000),
+            None
+        );
+    }
+
+    #[test]
     fn environment_proxies_are_ignored() {
         // ureq's default config reads the proxy from the environment; ours
         // must not, so the token never travels through one
@@ -321,7 +387,10 @@ mod tests {
     }
 
     fn one_token() -> Tokens {
-        let mut t = Tokens::new();
+        let mut t = Tokens::new([
+            TokenId::Owner("example-org".into()),
+            TokenId::Owner("example-user".into()),
+        ]);
         t.set(
             TokenId::Owner("example-org".into()),
             Secret::new("tok-SYNTHETIC"),
