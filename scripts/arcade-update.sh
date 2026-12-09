@@ -148,9 +148,10 @@ if [ "$WEB" = 1 ]; then
   for f in index.html build.json; do
     [ -f "$src/web/$f" ] && [ ! -L "$src/web/$f" ] || die "web/$f is missing or not a regular file in the tarball"
   done
-  web_id=$(sed -n 's/.*"build_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._-]\{1,64\}\)".*/\1/p' "$src/web/build.json")
-  [ -n "$web_id" ] || die "web/build.json has no usable build_id"
-  case "$web_id" in . | .. | .* | placeholder | current | previous | trial) die "unusable web build id: $web_id" ;; esac
+  # a build id is exactly the 12-hex commit prefix CI names the build with;
+  # nothing else (`current`, `previous`, `trial`, `placeholder`...) can be one
+  web_id=$(sed -n 's/.*"build_id"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{12\}\)".*/\1/p' "$src/web/build.json")
+  [ -n "$web_id" ] || die "web/build.json has no usable build_id (12 hex digits)"
   [ "$WEB_KEEP" -ge 2 ] 2> /dev/null || die "WEB_KEEP must be a number, 2 or more"
   [ -d "$WEB_ROOT" ] && [ ! -L "$WEB_ROOT" ] || die "$WEB_ROOT does not exist or is a link (create it, or WEB=0)"
   # Caddy serves from here as root's files: only root may be able to put
@@ -159,6 +160,8 @@ if [ "$WEB" = 1 ]; then
   web_mode=$(stat -c '%a' "$WEB_ROOT") || die "cannot read $WEB_ROOT"
   [ "$web_owner" = 0 ] || die "$WEB_ROOT must be owned by root (it is uid $web_owner)"
   [ $((0$web_mode & 0022)) -eq 0 ] || die "$WEB_ROOT must not be writable by group or others (mode $web_mode)"
+  # the real path, to compare what `current` names against
+  web_root_real=$(readlink -e "$WEB_ROOT") || die "cannot resolve $WEB_ROOT"
 fi
 
 # libpdfium: the pinned build only, whatever the tarball's own file says
@@ -220,9 +223,9 @@ if [ "$WEB" = 1 ]; then
     old_web=$(readlink -e "$WEB_ROOT/current" 2> /dev/null || true)
   fi
   case "$old_web" in
-    "$WEB_ROOT/current" | "$WEB_ROOT/current"/* | "$WEB_ROOT/previous" | "$WEB_ROOT/previous"/*) old_web="" ;;
+    "$web_root_real/current" | "$web_root_real/current"/* | "$web_root_real/previous" | "$web_root_real/previous"/*) old_web="" ;;
   esac
-  case "$old_web" in "$WEB_ROOT"/*) ;; *) old_web="" ;; esac
+  case "$old_web" in "$web_root_real"/*) ;; *) old_web="" ;; esac
   if [ -d "$WEB_ROOT/$web_id" ]; then
     say "Web build $web_id is already installed"
   else
@@ -322,16 +325,18 @@ fi
 
 # keep the newest WEB_KEEP builds, plus whatever `current` and `previous` name
 if [ "$WEB" = 1 ]; then
-  keep_a=$(readlink -f "$WEB_ROOT/current" 2> /dev/null || true)
-  keep_b=$(readlink -f "$WEB_ROOT/previous" 2> /dev/null || true)
+  keep_a=$(readlink -e "$WEB_ROOT/current" 2> /dev/null || true)
+  keep_b=$(readlink -e "$WEB_ROOT/previous" 2> /dev/null || true)
   n=0
   for d in $(cd "$WEB_ROOT" && ls -1t); do
-    # only folders named like a build id; never `placeholder`, links or dot files
-    case "$d" in placeholder | current | previous | .* | *[!A-Za-z0-9._-]*) continue ;; esac
+    # only folders named exactly like a build id (12 hex digits); never
+    # `trial`, `placeholder`, links, dot files or anything else
+    [ "${#d}" -eq 12 ] || continue
+    case "$d" in *[!0-9a-f]*) continue ;; esac
     [ -d "$WEB_ROOT/$d" ] && [ ! -L "$WEB_ROOT/$d" ] || continue
     n=$((n + 1))
     [ "$n" -gt "$WEB_KEEP" ] || continue
-    full=$(readlink -f "$WEB_ROOT/$d")
+    full=$(readlink -e "$WEB_ROOT/$d")
     [ "$full" != "$keep_a" ] && [ "$full" != "$keep_b" ] || continue
     sudo rm -rf "$WEB_ROOT/$d"
     say "Removed old web build $d"

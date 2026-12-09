@@ -109,10 +109,23 @@
 		root * /srv/flynnos-portal/trial
 		header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 		header >Cache-Control "no-cache"
-		try_files {path} /index.html
+		@spa {
+			not file
+			not path_regexp \.[A-Za-z0-9]+$
+		}
+		rewrite @spa /index.html
 		file_server {
 			precompressed br gzip
 		}
+	}
+
+	# Error pages (a 404, a bad gateway) are made by Caddy, not by a handler
+	# above, so they carry the security headers here too.
+	handle_errors {
+		import common_headers
+		import portal_csp
+		header >Cache-Control "no-store"
+		respond "{err.status_code} {err.status_text}" {err.status_code}
 	}
 
 	# the build's hashed files (/_app/*): immutable, and a missing one is a
@@ -137,8 +150,11 @@
 
 		# a path with no file extension and no file is a client-side route and
 		# is the app; a missing file (with an extension) is a 404
-		@route not path_regexp \.[A-Za-z0-9]+$
-		try_files @route {path} /index.html
+		@spa {
+			not file
+			not path_regexp \.[A-Za-z0-9]+$
+		}
+		rewrite @spa /index.html
 		file_server {
 			precompressed br gzip
 		}

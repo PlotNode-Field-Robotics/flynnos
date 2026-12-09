@@ -76,6 +76,12 @@ jobs:
             "$RUNNER_TEMP/caddy-host" adapt --config deploy/caddy/Caddyfile.template --adapter caddyfile > /dev/null
           "$RUNNER_TEMP/caddy-host" list-modules | grep -x 'dns.providers.cloudflare'
 
+      - name: Run the built Caddy against the template (routes, caching, headers)
+        # the real Caddy, not only the test server: a missing file is a 404, a
+        # client-side route is the app, hashed files are immutable, and error
+        # pages carry the security headers
+        run: bash deploy/caddy/test-routes.sh "$RUNNER_TEMP/caddy-host" deploy/caddy/Caddyfile.template
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: caddy-linux-arm64

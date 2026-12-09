@@ -43,4 +43,6 @@ sudo install -m 0755 caddy-linux-arm64 /usr/bin/caddy
 sudo systemctl restart caddy
 ```
 
+`deploy/caddy/test-routes.sh` runs a Caddy binary against the template on loopback (no certificates) and checks, with curl, that a missing file is a 404, a client-side route is the app, hashed files are immutable, `/trial/` is its own, and every answer, error pages included, carries the security headers once. `caddy-build.yml` runs it on the Caddy it builds.
+
 A Caddy upgrade is a change to the three version lines in the workflow, nothing else.
