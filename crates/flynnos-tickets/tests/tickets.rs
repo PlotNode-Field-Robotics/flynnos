@@ -648,6 +648,313 @@ fn apply_without_a_plan_takes_only_merge_safe_ops() {
     assert_eq!(n, 2);
 }
 
+// ------------------------------------------------- plan ergonomics (FT-336)
+
+fn closed_with(t: &T, id: &str) -> Option<Option<String>> {
+    t.item(id).closed.map(|c| c.resolution)
+}
+
+/// FT-338: null clears an optional field like unset does, and a ticket that
+/// stops waiting stops waiting on anything.
+#[test]
+fn ft338_null_clears_a_field_and_leaving_waiting_clears_waiting_on() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(
+        &a,
+        "task",
+        json!({"subject":"order brackets","body":"for the shed"}),
+    );
+    // null on an optional field is an unset
+    t.run(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":null}}]),
+    );
+    assert!(t.item(&id).fields.get("body").is_none());
+    // a required field cannot be cleared
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"subject":null}}]),
+    );
+    assert_eq!(codes(&r), ["invalid_argument"]);
+    assert!(
+        r.problems[0].message.contains("required"),
+        "{:?}",
+        r.problems
+    );
+    // waiting needs waiting_on, so clearing it while waiting is still refused
+    t.run(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"waiting","waiting_on":"part"}}]),
+    );
+    assert_eq!(t.item(&id).fields["waiting_on"], json!("part"));
+    let r = t.refused(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"waiting_on":null}}]),
+    );
+    assert!(has_rule(&r, "TK-002"), "{:?}", r.problems);
+    // moving off waiting clears it, with nothing else sent
+    t.run(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"doing"}}]),
+    );
+    assert_eq!(t.status(&id), "doing");
+    assert!(t.item(&id).fields.get("waiting_on").is_none());
+    // an explicit waiting_on in the same update is the caller's word
+    t.run(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"todo","waiting_on":"weather"}}]),
+    );
+    assert_eq!(t.item(&id).fields["waiting_on"], json!("weather"));
+    // a null together with the status change is fine
+    t.run(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"waiting","waiting_on":"part"}}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"status":"todo","waiting_on":null}}]),
+    );
+    assert!(t.item(&id).fields.get("waiting_on").is_none());
+    // closing a waiting ticket clears it too
+    let w = t.create(
+        &a,
+        "task",
+        json!({"subject":"wait","status":"waiting","waiting_on":"weather"}),
+    );
+    t.run(
+        &a,
+        json!([{"op":"close","id":w,"expected_version":t.v(&w)}]),
+    );
+    assert_eq!(t.status(&w), "done");
+    assert!(t.item(&w).fields.get("waiting_on").is_none());
+}
+
+/// FT-339: a capture may carry body, tags and a parent, in a plan and in
+/// apply's direct ops.
+#[test]
+fn ft339_capture_takes_body_tags_and_parent() {
+    let t = boot();
+    let a = agent();
+    let parent = t.create(&a, "task", json!({"subject":"shed"}));
+    let pn = flynnos_items::plan::parse_id(&*t.tron.reader().schema().clone(), &parent).unwrap();
+    let done = t
+        .tron
+        .apply_inline(
+            &a,
+            &json!([{"op":"capture","subject":"light over the door","body":"needs a longer cable","tags":["shed"],"parent":parent}]),
+            &t.key(),
+        )
+        .unwrap();
+    let Done::Applied(ok) = done else {
+        panic!("{done:?}")
+    };
+    let id = flynnos_items::ids::display(ok.committed.created[0].0);
+    let it = t.item(&id);
+    assert_eq!(it.kind, "idea");
+    assert_eq!(it.fields["body"], json!("needs a longer cable"));
+    assert_eq!(it.fields["tags"], json!(["shed"]));
+    assert_eq!(it.parent, Some(pn));
+    // the parent must exist
+    match t.tron.apply_inline(
+        &a,
+        &json!([{"op":"capture","subject":"orphan","parent":"FT-999"}]),
+        &t.key(),
+    ) {
+        Err(ApplyErr::Refused(r)) => assert_eq!(codes(&r), ["not_found"], "{:?}", r.problems),
+        other => panic!("{other:?}"),
+    }
+    // other fields still go through create, and an explicit create with more
+    // than the subject still needs a plan
+    match t.tron.apply_inline(
+        &a,
+        &json!([{"op":"capture","subject":"x","priority":"high"}]),
+        &t.key(),
+    ) {
+        Err(ApplyErr::Refused(r)) => assert_eq!(codes(&r), ["invalid_argument"]),
+        other => panic!("{other:?}"),
+    }
+    match t.tron.apply_inline(
+        &a,
+        &json!([{"op":"create","kind":"idea","fields":{"subject":"x","body":"more"}}]),
+        &t.key(),
+    ) {
+        Err(ApplyErr::Refused(r)) => assert_eq!(codes(&r), ["not_supported"]),
+        other => panic!("{other:?}"),
+    }
+    // in a plan, the normal parent rules apply: no handle, no closed parent
+    let r = t.refused(&a, json!([{"op":"capture","subject":"x","parent":"$p"}]));
+    assert_eq!(codes(&r), ["invalid_argument"]);
+    t.run(
+        &a,
+        json!([{"op":"close","id":parent,"expected_version":t.v(&parent)}]),
+    );
+    let r = t.refused(
+        &a,
+        json!([{"op":"capture","subject":"late","parent":parent}]),
+    );
+    assert_eq!(codes(&r), ["illegal_state"], "{:?}", r.problems);
+    // a capture with a body is still one new idea in a plan
+    let c = t.run(
+        &a,
+        json!([{"op":"capture","subject":"planned","body":"b","tags":["x"]}]),
+    );
+    assert_eq!(c.created.len(), 1);
+}
+
+/// FT-344 (the smaller fix): a comment op in a plan is refused with the exact
+/// comment call, not the generic unknown-op list.
+#[test]
+fn ft344_a_comment_op_in_a_plan_names_the_comment_tool() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(&a, "task", json!({"subject":"a task"}));
+    let r = t.refused(&a, json!([{"op":"comment","id":id,"body":"seen"}]));
+    assert_eq!(codes(&r), ["invalid_argument"]);
+    assert_eq!(r.problems[0].path, "/ops/0/op");
+    assert!(r.problems[0].message.contains("not a plan op"));
+    let fix = r.problems[0].fix.clone().unwrap();
+    assert!(fix.contains("comment tool"), "{fix}");
+    assert!(fix.contains(&format!("\"id\":\"{id}\"")), "{fix}");
+}
+
+/// FT-346: an already-fixed issue is logged in one plan.
+#[test]
+fn ft346_create_closed_and_edit_what_the_plan_created() {
+    let t = boot();
+    let a = agent();
+    // (a) a closed status closes it on creation
+    let c = t.run(
+        &a,
+        json!([{"op":"create","kind":"task","fields":{"subject":"fixed typo","status":"done"}}]),
+    );
+    let id = flynnos_items::ids::display(c.created[0].0);
+    assert_eq!(t.status(&id), "done");
+    assert_eq!(closed_with(&t, &id), Some(Some("done".into())));
+    // (a) a resolution does too, beside fields or inside them
+    let c = t.run(
+        &a,
+        json!([
+            {"op":"create","kind":"task","resolution":"wont_do","fields":{"subject":"not doing"}},
+            {"op":"create","kind":"task","fields":{"subject":"a dupe","resolution":"obsolete"}}
+        ]),
+    );
+    for (n, res) in [(0, "wont_do"), (1, "obsolete")] {
+        let id = flynnos_items::ids::display(c.created[n].0);
+        assert_eq!(t.status(&id), "canceled", "{id}");
+        assert_eq!(closed_with(&t, &id), Some(Some(res.into())), "{id}");
+    }
+    // an open status with no resolution stays open
+    let c = t.run(
+        &a,
+        json!([{"op":"create","kind":"task","fields":{"subject":"still open","status":"doing"}}]),
+    );
+    let open = flynnos_items::ids::display(c.created[0].0);
+    assert_eq!(closed_with(&t, &open), None);
+    // a resolution that does not fit the status is refused
+    let r = t.refused(
+        &a,
+        json!([{"op":"create","kind":"task","resolution":"done","fields":{"subject":"x","status":"doing"}}]),
+    );
+    assert_eq!(codes(&r), ["invalid_argument"], "{:?}", r.problems);
+    // (b) later ops may update, tag and close a $handle the plan made, with
+    // no version
+    let c = t.run(
+        &a,
+        json!([
+            {"op":"create","kind":"task","as":"$b","fields":{"subject":"plan bug"}},
+            {"op":"update","id":"$b","set":{"body":"cause found"}},
+            {"op":"tag","id":"$b","tags":["bug"]},
+            {"op":"close","id":"$b","resolution":"done"}
+        ]),
+    );
+    assert_eq!(c.created.len(), 1);
+    let b = flynnos_items::ids::display(c.created[0].0);
+    let it = t.item(&b);
+    assert_eq!(it.fields["body"], json!("cause found"));
+    assert_eq!(it.fields["tags"], json!(["bug"]));
+    assert_eq!(t.status(&b), "done");
+    assert_eq!(closed_with(&t, &b), Some(Some("done".into())));
+    // a version for a new item is refused: it has none
+    let r = t.refused(
+        &a,
+        json!([
+            {"op":"create","kind":"task","as":"$b","fields":{"subject":"x"}},
+            {"op":"close","id":"$b","expected_version":"v:1"}
+        ]),
+    );
+    assert_eq!(codes(&r), ["invalid_argument"]);
+    // an undefined handle, and a change after the close, are refused
+    let r = t.refused(&a, json!([{"op":"close","id":"$nope"}]));
+    assert!(
+        r.problems[0].message.contains("not defined"),
+        "{:?}",
+        r.problems
+    );
+    let r = t.refused(
+        &a,
+        json!([
+            {"op":"create","kind":"task","as":"$b","fields":{"subject":"x"}},
+            {"op":"close","id":"$b"},
+            {"op":"update","id":"$b","set":{"body":"late"}}
+        ]),
+    );
+    assert_eq!(codes(&r), ["illegal_state"], "{:?}", r.problems);
+    // the new item's fields are checked like any update
+    let r = t.refused(
+        &a,
+        json!([
+            {"op":"create","kind":"task","as":"$b","fields":{"subject":"x"}},
+            {"op":"update","id":"$b","set":{"priority":"never"}}
+        ]),
+    );
+    assert_eq!(codes(&r), ["invalid_argument"]);
+}
+
+/// FT-371: tag takes add and remove, the names history shows.
+#[test]
+fn ft371_tag_takes_add_and_remove() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(&a, "task", json!({"subject":"tag me"}));
+    let tags = |t: &T| t.item(&id).fields.get("tags").cloned();
+    t.run(&a, json!([{"op":"tag","id":id,"add":["a","b"]}]));
+    assert_eq!(tags(&t), Some(json!(["a", "b"])));
+    t.run(&a, json!([{"op":"tag","id":id,"add":["c"],"remove":["a"]}]));
+    assert_eq!(tags(&t), Some(json!(["b", "c"])));
+    // remove alone takes tags off
+    t.run(&a, json!([{"op":"tag","id":id,"remove":["b"]}]));
+    assert_eq!(tags(&t), Some(json!(["c"])));
+    // the old names still work, and an untag op takes remove for its tags
+    t.run(&a, json!([{"op":"tag","id":id,"tags":["d"],"untag":["c"]}]));
+    assert_eq!(tags(&t), Some(json!(["d"])));
+    t.run(&a, json!([{"op":"untag","id":id,"remove":["d"]}]));
+    assert!(tags(&t).is_none_or(|v| v == json!([])));
+    // one spelling at a time
+    let r = t.refused(&a, json!([{"op":"tag","id":id,"tags":["x"],"add":["y"]}]));
+    assert_eq!(codes(&r), ["invalid_argument"], "{:?}", r.problems);
+    let r = t.refused(&a, json!([{"op":"untag","id":id,"add":["y"]}]));
+    assert!(
+        codes(&r).iter().all(|c| *c == "invalid_argument"),
+        "{:?}",
+        r.problems
+    );
+    // and tag with nothing to add or remove is still refused
+    let r = t.refused(&a, json!([{"op":"tag","id":id}]));
+    assert_eq!(codes(&r), ["invalid_argument"]);
+    // apply's direct ops take the aliases too
+    let done = t
+        .tron
+        .apply_inline(
+            &a,
+            &json!([{"op":"tag","id":id,"add":["direct"]}]),
+            &t.key(),
+        )
+        .unwrap();
+    assert!(matches!(done, Done::Applied(_)));
+    assert_eq!(tags(&t), Some(json!(["direct"])));
+}
+
 // ------------------------------------------------------------- categories
 
 #[test]

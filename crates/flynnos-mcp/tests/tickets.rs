@@ -121,6 +121,39 @@ fn capture_in_one_apply_call_returns_the_new_ids() {
     assert!(err);
 }
 
+/// FT-344, FT-346 and FT-371 through the tools: a comment op in a plan names
+/// the comment call in `legal_next`; an already-fixed issue is logged in one
+/// plan; tag takes add and remove.
+#[test]
+fn plan_ergonomics_through_the_tools() {
+    let c = core();
+    let (r, err) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"comment","id":"FT-4","body":"seen it"}]}),
+    );
+    assert!(err);
+    let next = &r["error"]["legal_next"][0];
+    assert_eq!(next["tool"], json!("comment"), "{r}");
+    assert_eq!(next["args"]["id"], json!("FT-4"));
+    assert_eq!(next["args"]["body"], json!("seen it"));
+    // log a fixed issue: created closed, tagged and noted in one plan
+    let r = plan_apply(
+        &c,
+        json!([
+            {"op":"create","kind":"bug","as":"$b","fields":{"subject":"gauge read zero","status":"fixed"}},
+            {"op":"tag","id":"$b","add":["gauge"]}
+        ]),
+        "k-fixed-0001",
+    );
+    let id = r["data"]["created_ids"][0].as_str().unwrap().to_owned();
+    let g = ok(&c, "get", json!({"ids":[id],"view":"full"}));
+    let row = g["items"][0].to_string();
+    assert!(row.contains("gauge"), "{row}");
+    let f = find(&c, json!({"state":"closed","count_only":true}));
+    assert_eq!(f["counts"]["total"], json!(1), "{f}");
+}
+
 #[test]
 fn registries_computed_fields_and_brief() {
     let c = core();

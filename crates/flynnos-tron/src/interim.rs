@@ -974,7 +974,8 @@ where
     /// Apply a batch in one call, with no plan first (F-012 #1, F-023: no
     /// new tool). Only merge-safe ops are taken, the ones that cannot
     /// conflict with any other writer:
-    /// - a quick capture: `{"op":"capture",...}` or a `create` of the
+    /// - a quick capture: `{"op":"capture",...}` (its required fields, and
+    ///   optionally body, tags and an existing parent) or a `create` of the
     ///   schema's capture kind setting only its required fields, with no
     ///   parent, links or handle;
     /// - `tag` / `untag` of one item by `id`, with no version;
@@ -1099,7 +1100,17 @@ where
         for so in &parsed {
             let safe = match &so.op {
                 flynnos_items::plan::Op::Create { .. } => {
+                    // a capture op may also carry body, tags and a parent
+                    // (it is still a new item nobody else can conflict
+                    // with); an explicit create may not
+                    let is_capture_op = so
+                        .src
+                        .strip_prefix("/ops/")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .and_then(|n| expanded.get(n))
+                        .is_some_and(|o| o.get("op").and_then(Value::as_str) == Some("capture"));
                     flynnos_items::plan::is_merge_safe_create(schema, &so.op)
+                        || (is_capture_op && flynnos_items::plan::is_capture_shape(schema, &so.op))
                 }
                 flynnos_items::plan::Op::Tag { expected, .. } => expected.is_none(),
                 _ => false,
@@ -1109,7 +1120,7 @@ where
                     Problem::new(
                         so.src.clone(),
                         "not_supported",
-                        "apply without a plan takes a create only as a quick capture (the capture kind, its required fields only) or of an append-only kind (a reading), with no parent, links or handle",
+                        "apply without a plan takes a create only as a quick capture (op capture: the capture kind, its required fields, and optionally body, tags and parent) or of an append-only kind (a reading), with no parent, links or handle",
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
                 );

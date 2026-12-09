@@ -223,6 +223,10 @@ impl Schema for Registry {
     fn waiting_status(&self, kind: &KindSpec) -> Option<String> {
         self.plugin_of(kind)?.waiting_status(kind)
     }
+    fn is_waiting_status(&self, kind: &KindSpec, status: &str) -> bool {
+        self.plugin_of(kind)
+            .is_some_and(|p| p.is_waiting_status(kind, status))
+    }
     fn todo_status(&self, kind: &KindSpec) -> Option<String> {
         self.plugin_of(kind)?.todo_status(kind)
     }

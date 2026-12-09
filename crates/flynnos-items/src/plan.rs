@@ -51,6 +51,15 @@ pub enum Op {
         parent: Option<Ref>,
         links: Vec<(String, Ref)>,
         handle: Option<String>,
+        /// A resolution on a create: the item is made and closed in the
+        /// same op (a closed status in `fields` does the same).
+        resolution: Option<String>,
+    },
+    /// An op on an item this same batch creates, named by its `$handle`:
+    /// it needs no version, because the item has none yet.
+    OnNew {
+        handle: String,
+        act: NewAct,
     },
     Update {
         id: u64,
@@ -144,6 +153,24 @@ pub enum Op {
     },
 }
 
+/// What an [`Op::OnNew`] does to the item its handle names.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NewAct {
+    Update {
+        set: FieldMap,
+        unset: Vec<String>,
+    },
+    Close {
+        resolution: Option<String>,
+        status: Option<String>,
+    },
+    Tag {
+        tags: Vec<String>,
+        remove: bool,
+        untag: Vec<String>,
+    },
+}
+
 /// The most tickets one `ask` may be about.
 pub const MAX_ASK_ON: usize = 20;
 /// What a ticket waits on when it waits for the owner.
@@ -223,6 +250,11 @@ pub enum Effect {
     },
     Close {
         id: u64,
+        resolution: Option<String>,
+    },
+    /// Close an item this batch creates (`idx` as in [`Effect::Create`]).
+    CloseNew {
+        idx: usize,
         resolution: Option<String>,
     },
     Reopen {
@@ -462,6 +494,7 @@ pub fn is_capture(schema: &dyn Schema, op: &Op) -> bool {
         parent,
         links,
         handle,
+        resolution,
     } = op
     else {
         return false;
@@ -476,9 +509,46 @@ pub fn is_capture(schema: &dyn Schema, op: &Op) -> bool {
         && parent.is_none()
         && links.is_empty()
         && handle.is_none()
+        && resolution.is_none()
         && fields
             .keys()
             .all(|k| ks.field(k).is_some_and(|f| f.required))
+}
+
+/// The optional fields a `capture` op takes beside the required ones.
+const CAPTURE_EXTRAS: [&str; 2] = ["body", "tags"];
+
+/// Is `op` what a `capture` op parses to, optional `body`, `tags` and
+/// `parent` included: a create of the capture kind with no links, handle or
+/// resolution, setting only its required fields, `body` and `tags`? Still a
+/// new item that no other writer can conflict with, so `apply` may take it
+/// without a plan. An explicit `create` is judged by [`is_capture`] instead:
+/// apply checks the request's op name too.
+pub fn is_capture_shape(schema: &dyn Schema, op: &Op) -> bool {
+    let Op::Create {
+        kind,
+        fields,
+        links,
+        handle,
+        resolution,
+        ..
+    } = op
+    else {
+        return false;
+    };
+    let Some(ck) = schema.capture_kind() else {
+        return false;
+    };
+    let Some(ks) = schema.kind(ck) else {
+        return false;
+    };
+    kind == ck
+        && links.is_empty()
+        && handle.is_none()
+        && resolution.is_none()
+        && fields.keys().all(|k| {
+            ks.field(k).is_some_and(|f| f.required) || CAPTURE_EXTRAS.contains(&k.as_str())
+        })
 }
 
 /// Is `op` a merge-safe create: a quick capture ([`is_capture`]), or a
@@ -492,6 +562,34 @@ pub fn is_merge_safe_create(schema: &dyn Schema, op: &Op) -> bool {
     }
     matches!(op, Op::Create { kind, parent, links, handle, .. }
         if schema.append_only(kind) && parent.is_none() && links.is_empty() && handle.is_none())
+}
+
+/// A tag list after taking tags off and putting tags on (an untag op takes
+/// `tags` off; a tag op puts `tags` on after taking `untag` off): the tags
+/// really added, the tags really removed, and the new list.
+fn merge_tags(
+    have: &[Value],
+    tags: &[String],
+    remove: bool,
+    untag: &[String],
+) -> (Vec<String>, Vec<String>, Vec<Value>) {
+    let (mut add, mut rem) = (Vec::new(), Vec::new());
+    let mut merged = have.to_vec();
+    let (to_remove, to_add): (&[String], &[String]) =
+        if remove { (tags, &[]) } else { (untag, tags) };
+    for t in to_remove {
+        if merged.iter().any(|x| x.as_str() == Some(t.as_str())) && !rem.contains(t) {
+            rem.push(t.clone());
+        }
+    }
+    merged.retain(|x| !x.as_str().is_some_and(|s| rem.iter().any(|r| r == s)));
+    for t in to_add {
+        if !merged.iter().any(|x| x.as_str() == Some(t.as_str())) {
+            merged.push(Value::String(t.clone()));
+            add.push(t.clone());
+        }
+    }
+    (add, rem, merged)
 }
 
 // ---------------------------------------------------------------- parsing
@@ -607,6 +705,51 @@ impl<'a> Parser<'a> {
                 None
             }
             None => None,
+        }
+    }
+
+    /// The `$handle` an op's `id` names, when it names an item this batch
+    /// creates (such an item has no version: none is taken, and one sent is
+    /// refused).
+    fn new_target(&mut self, o: &serde_json::Map<String, Value>, path: &str) -> Option<String> {
+        let h = o.get("id").and_then(Value::as_str)?.strip_prefix('$')?;
+        let h = format!("${h}");
+        if !valid_handle(&h) {
+            self.bad(
+                &format!("{path}/id"),
+                format!(
+                    "{h:?} is not a valid handle; use $ then a letter then letters, digits or _"
+                ),
+            );
+        }
+        if o.contains_key("expected_version") {
+            self.bad(
+                &format!("{path}/expected_version"),
+                "a $handle item is created in this batch and has no version yet; send no expected_version",
+            );
+        }
+        Some(h)
+    }
+
+    /// The key of two spellings of one list that the op uses (`main`, or
+    /// `alt`); both at once is refused.
+    fn alias(
+        &mut self,
+        o: &serde_json::Map<String, Value>,
+        main: &'static str,
+        alt: &'static str,
+        path: &str,
+    ) -> &'static str {
+        if o.contains_key(main) && o.contains_key(alt) {
+            self.bad(
+                &format!("{path}/{alt}"),
+                format!("give {main} or {alt}, not both: they are the same list"),
+            );
+        }
+        if o.contains_key(alt) && !o.contains_key(main) {
+            alt
+        } else {
+            main
         }
     }
 
@@ -970,8 +1113,21 @@ impl<'a> Parser<'a> {
                             .collect()
                     })
                     .unwrap_or_default();
-                let mut allowed: Vec<&str> = vec!["op"];
+                // the optional extras the kind really has (body, tags) and a parent
+                let extras: Vec<&str> = CAPTURE_EXTRAS
+                    .iter()
+                    .copied()
+                    .filter(|e| {
+                        !req.iter().any(|r| r == e)
+                            && self
+                                .schema
+                                .kind(&kind)
+                                .is_some_and(|k| k.field(e).is_some())
+                    })
+                    .collect();
+                let mut allowed: Vec<&str> = vec!["op", "parent"];
                 allowed.extend(req.iter().map(String::as_str));
+                allowed.extend(extras.iter().copied());
                 self.only_keys(o, &allowed, path);
                 let mut fields = FieldMap::new();
                 for f in &req {
@@ -982,16 +1138,45 @@ impl<'a> Parser<'a> {
                         None => self.bad(&format!("{path}/{f}"), format!("{f} is required")),
                     }
                 }
+                for e in &extras {
+                    if let Some(v) = o.get(*e) {
+                        fields.insert((*e).to_owned(), v.clone());
+                    }
+                }
+                let parent = match o.get("parent") {
+                    Some(Value::Null) | None => None,
+                    Some(Value::String(h)) if h.starts_with('$') => {
+                        self.bad(
+                            &format!("{path}/parent"),
+                            "a capture's parent is an item that exists (an id like FT-12); use create with as for a new parent",
+                        );
+                        None
+                    }
+                    Some(p) => self.ref_of(p, &format!("{path}/parent")),
+                };
                 Op::Create {
                     kind,
                     fields,
-                    parent: None,
+                    parent,
                     links: Vec::new(),
                     handle: None,
+                    resolution: None,
                 }
             }
             "create" => {
-                self.only_keys(o, &["op", "kind", "fields", "parent", "links", "as"], path);
+                self.only_keys(
+                    o,
+                    &[
+                        "op",
+                        "kind",
+                        "fields",
+                        "parent",
+                        "links",
+                        "as",
+                        "resolution",
+                    ],
+                    path,
+                );
                 let kind = match o.get("kind").and_then(Value::as_str) {
                     Some(k) if self.schema.kind(k).is_some() => k.to_owned(),
                     Some(k) => {
@@ -1016,7 +1201,41 @@ impl<'a> Parser<'a> {
                         String::new()
                     }
                 };
-                let fields = self.fields_of(o.get("fields"), &format!("{path}/fields"));
+                let mut fields = self.fields_of(o.get("fields"), &format!("{path}/fields"));
+                // a resolution is not a stored field: it closes the new item
+                // (given beside fields, or inside them when the kind has no
+                // field of that name)
+                let mut resolution = None;
+                let in_fields = !self
+                    .schema
+                    .kind(&kind)
+                    .is_some_and(|k| k.field("resolution").is_some());
+                let raw = match (o.get("resolution"), fields.get("resolution")) {
+                    (Some(_), Some(_)) if in_fields => {
+                        self.bad(
+                            &format!("{path}/resolution"),
+                            "resolution is given twice (also in fields)",
+                        );
+                        None
+                    }
+                    (Some(r), _) => Some((r.clone(), format!("{path}/resolution"))),
+                    (None, Some(r)) if in_fields => {
+                        Some((r.clone(), format!("{path}/fields/resolution")))
+                    }
+                    _ => None,
+                };
+                if in_fields {
+                    fields.remove("resolution");
+                }
+                match raw {
+                    None => {}
+                    Some((Value::String(s), _)) if s.chars().count() <= 200 => {
+                        resolution = Some(s);
+                    }
+                    Some((_, at)) => {
+                        self.bad(&at, "resolution must be a string of at most 200 characters")
+                    }
+                }
                 let parent = match o.get("parent") {
                     Some(Value::Null) | None => None,
                     Some(p) => self.ref_of(p, &format!("{path}/parent")),
@@ -1062,13 +1281,18 @@ impl<'a> Parser<'a> {
                     parent,
                     links,
                     handle,
+                    resolution,
                 }
             }
             "update" => {
                 self.only_keys(o, &["op", "id", "expected_version", "set", "unset"], path);
-                let id = self.id_of(o, "id", path);
-                let expected = self.expected_of(o, path, true);
-                let set = self.fields_of(o.get("set"), &format!("{path}/set"));
+                let new = self.new_target(o, path);
+                let (id, expected) = if new.is_some() {
+                    (None, None)
+                } else {
+                    (self.id_of(o, "id", path), self.expected_of(o, path, true))
+                };
+                let mut set = self.fields_of(o.get("set"), &format!("{path}/set"));
                 let mut unset = Vec::new();
                 match o.get("unset") {
                     None => {}
@@ -1087,6 +1311,18 @@ impl<'a> Parser<'a> {
                         "unset must be a list of field names",
                     ),
                 }
+                // null clears an optional field, the same as listing it in unset
+                let nulls: Vec<String> = set
+                    .iter()
+                    .filter(|(k, v)| v.is_null() && k.as_str() != "kind")
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in nulls {
+                    set.remove(&k);
+                    if !unset.contains(&k) {
+                        unset.push(k);
+                    }
+                }
                 if set.is_empty() && unset.is_empty() && self.problems.len() == n0 {
                     self.problems.push(
                         Problem::new(path, "invalid_argument", "an update must set or unset at least one field")
@@ -1096,14 +1332,21 @@ impl<'a> Parser<'a> {
                 if let Some(k) = set.keys().find(|k| unset.contains(k)) {
                     self.bad(path, format!("field {k} is in both set and unset"));
                 }
-                match (id, expected) {
-                    (Some(id), Some(expected)) => Op::Update {
-                        id,
-                        expected,
-                        set,
-                        unset,
-                    },
-                    _ => return None,
+                if let Some(handle) = new {
+                    Op::OnNew {
+                        handle,
+                        act: NewAct::Update { set, unset },
+                    }
+                } else {
+                    match (id, expected) {
+                        (Some(id), Some(expected)) => Op::Update {
+                            id,
+                            expected,
+                            set,
+                            unset,
+                        },
+                        _ => return None,
+                    }
                 }
             }
             "move" => {
@@ -1395,8 +1638,16 @@ impl<'a> Parser<'a> {
                         None
                     }
                 };
-                let id = self.id_of(o, "id", path);
-                let expected = self.expected_of(o, path, true);
+                let new = if name == "close" {
+                    self.new_target(o, path)
+                } else {
+                    None
+                };
+                let (id, expected) = if new.is_some() {
+                    (None, None)
+                } else {
+                    (self.id_of(o, "id", path), self.expected_of(o, path, true))
+                };
                 let resolution = match o.get("resolution") {
                     None => None,
                     Some(Value::String(s)) if s.chars().count() <= 200 => Some(s.clone()),
@@ -1410,6 +1661,16 @@ impl<'a> Parser<'a> {
                 };
                 if name == "reopen" && o.contains_key("resolution") {
                     self.bad(&format!("{path}/resolution"), "reopen takes no resolution");
+                }
+                if let Some(handle) = new {
+                    return if self.problems.len() > n0 {
+                        None
+                    } else {
+                        Some(Op::OnNew {
+                            handle,
+                            act: NewAct::Close { resolution, status },
+                        })
+                    };
                 }
                 match (id, expected) {
                     (Some(id), Some(expected)) if name == "close" => Op::Close {
@@ -1432,49 +1693,104 @@ impl<'a> Parser<'a> {
                 }
             }
             "tag" | "untag" => {
+                // `add` and `remove` are the names history shows for the same
+                // two lists: `add` is tags, `remove` is untag (on an untag op,
+                // `remove` is its tags)
                 if name == "tag" {
-                    self.only_keys(o, &["op", "id", "expected_version", "tags", "untag"], path);
+                    self.only_keys(
+                        o,
+                        &[
+                            "op",
+                            "id",
+                            "expected_version",
+                            "tags",
+                            "untag",
+                            "add",
+                            "remove",
+                        ],
+                        path,
+                    );
                 } else {
-                    self.only_keys(o, &["op", "id", "expected_version", "tags"], path);
+                    self.only_keys(o, &["op", "id", "expected_version", "tags", "remove"], path);
                 }
-                let id = self.id_of(o, "id", path);
-                let expected = self.expected_of(o, path, false);
+                let new = self.new_target(o, path);
+                let id = if new.is_some() {
+                    None
+                } else {
+                    self.id_of(o, "id", path)
+                };
+                let expected = if new.is_some() {
+                    None
+                } else {
+                    self.expected_of(o, path, false)
+                };
+                // which keys carry the two lists
+                let tags_key = self.alias(
+                    o,
+                    "tags",
+                    if name == "tag" { "add" } else { "remove" },
+                    path,
+                );
+                let untag_key = if name == "tag" {
+                    self.alias(o, "untag", "remove", path)
+                } else {
+                    "untag"
+                };
                 let mut untag = Vec::new();
-                match o.get("untag") {
+                match o.get(untag_key) {
                     None => {}
                     Some(Value::Array(a)) if a.len() <= 20 => {
                         for (i, x) in a.iter().enumerate() {
                             match x.as_str() {
                                 Some(t) => untag.push(t.to_owned()),
-                                None => self.bad(&format!("{path}/untag/{i}"), "a tag is a string"),
+                                None => self
+                                    .bad(&format!("{path}/{untag_key}/{i}"), "a tag is a string"),
                             }
                         }
                     }
                     Some(_) => self.bad(
-                        &format!("{path}/untag"),
-                        "untag must be a list of at most 20 tags",
+                        &format!("{path}/{untag_key}"),
+                        format!("{untag_key} must be a list of at most 20 tags"),
                     ),
                 }
                 let mut tags = Vec::new();
-                match o.get("tags") {
+                match o.get(tags_key) {
                     Some(Value::Array(a)) if !a.is_empty() && a.len() <= 20 => {
                         for (i, x) in a.iter().enumerate() {
                             match x.as_str() {
                                 Some(t) => tags.push(t.to_owned()),
-                                None => self.bad(&format!("{path}/tags/{i}"), "a tag is a string"),
+                                None => {
+                                    self.bad(&format!("{path}/{tags_key}/{i}"), "a tag is a string")
+                                }
                             }
                         }
                     }
+                    // a tag op may only take tags off (untag or remove)
+                    None if name == "tag" && !untag.is_empty() => {}
                     _ => self.problems.push(
                         Problem::new(
-                            format!("{path}/tags"),
+                            format!("{path}/{tags_key}"),
                             "invalid_argument",
-                            "tags must be a list of 1 to 20 tags",
+                            format!("{tags_key} must be a list of 1 to 20 tags"),
                         )
                         .fix(format!(
                             "{{\"op\":\"{name}\",\"id\":\"FT-1\",\"tags\":[\"home\"]}}"
                         )),
                     ),
+                }
+                if let Some(handle) = new {
+                    return if self.problems.len() > n0 {
+                        None
+                    } else {
+                        Some(Op::OnNew {
+                            handle,
+                            act: NewAct::Tag {
+                                tags,
+                                remove: name == "untag",
+                                untag,
+                            },
+                        })
+                    };
                 }
                 Op::Tag {
                     id: id?,
@@ -1575,6 +1891,23 @@ impl<'a> Parser<'a> {
                     },
                     _ => return None,
                 }
+            }
+            "comment" => {
+                // comments are their own append-only write, never locked and
+                // never part of a plan: say exactly how to make one
+                let id = o.get("id").and_then(Value::as_str).unwrap_or("FT-12");
+                let id = if id.starts_with('$') { "FT-12" } else { id };
+                self.problems.push(
+                    Problem::new(
+                        format!("{path}/op"),
+                        "invalid_argument",
+                        "comment is not a plan op: comments are never locked, so they go in their own call beside the plan",
+                    )
+                    .fix(format!(
+                        "call the comment tool: {{\"id\":\"{id}\",\"body\":\"...\",\"idempotency_key\":\"k-...\"}} (or apply with ops [{{\"op\":\"comment\",\"id\":\"{id}\",\"body\":\"...\"}}] alone)"
+                    )),
+                );
+                return None;
             }
             other => {
                 self.problems.push(
@@ -1802,6 +2135,7 @@ pub fn parse_ops_partial(
         .filter(|o| {
             matches!(o.op, Op::Create { .. } | Op::Ask { .. })
                 && !is_merge_safe_create(schema, &o.op)
+                && !is_capture_shape(schema, &o.op)
         })
         .count();
     let links: usize = out
@@ -1946,6 +2280,8 @@ struct Sim<'a> {
     replanned: Vec<Replanned>,
     /// the caller is the owner (TRON's verified principal, never the ops)
     owner: bool,
+    /// new items (`Tgt::New` indexes) this batch has closed
+    new_closed: BTreeSet<usize>,
 }
 
 /// An item created earlier in the batch (not in the view yet).
@@ -2465,7 +2801,9 @@ impl<'a> Sim<'a> {
                     parent,
                     links,
                     handle,
-                } => self.create(i, path, kind, fields, parent, links, handle),
+                    resolution,
+                } => self.create(i, path, kind, fields, parent, links, handle, resolution),
+                Op::OnNew { handle, act } => self.on_new(i, path, handle, act),
                 Op::Update {
                     id,
                     expected,
@@ -2636,11 +2974,17 @@ impl<'a> Sim<'a> {
         parent: &Option<Ref>,
         links: &[(String, Ref)],
         handle: &Option<String>,
+        resolution: &Option<String>,
     ) {
         self.add_count("create");
         let Some(ks) = self.schema.kind(kind).cloned() else {
             return;
         };
+        // the status the caller named, before the kind's defaults fill in
+        let given_status = fields
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         // the kind's defaults for what the op leaves out
         let mut with_defaults = self.schema.create_defaults(&ks);
         if with_defaults.is_empty() {
@@ -2808,12 +3152,324 @@ impl<'a> Sim<'a> {
             parent: ptgt,
             links: ltgt,
         });
-        self.preview.push(json!({
+        // made closed: a resolution, or a status of the kind's done or
+        // canceled group, closes the item in the same op (FT-346)
+        let closing = match (resolution, &given_status) {
+            (Some(_), st) => Some((resolution.clone(), st.clone())),
+            (None, Some(st))
+                if self
+                    .schema
+                    .close_status(&ks, fields, None, Some(st))
+                    .is_ok_and(|r| r.is_some()) =>
+            {
+                Some((None, Some(st.clone())))
+            }
+            _ => None,
+        };
+        let closed_as = closing.and_then(|(res, st)| self.close_new(path, idx, &res, &st));
+        let mut row = json!({
             "i": i, "op": "create", "at": path, "kind": kind, "handle": handle,
             "parent": ptgt.map(|t| self.name_t(t)),
-            "fields": Value::Object(crate::schema::mask_fields(&ks, fields, false)),
+            "fields": Value::Object(crate::schema::mask_fields(&ks, &self.new[idx].fields, false)),
             "id": "assigned at apply"
-        }));
+        });
+        if let Some(res) = closed_as {
+            row["closed"] = json!(res);
+        }
+        self.preview.push(row);
+    }
+
+    /// Close the new item `idx` as the kind's rules say (the status it lands
+    /// in and the resolution), recording a [`Effect::CloseNew`]. Returns the
+    /// resolution it closed with, or `None` after reporting a problem.
+    fn close_new(
+        &mut self,
+        path: &str,
+        idx: usize,
+        resolution: &Option<String>,
+        status: &Option<String>,
+    ) -> Option<Option<String>> {
+        let ks = self.schema.kind(&self.new[idx].kind).cloned()?;
+        let mut res = resolution.clone();
+        let mut to_status = None;
+        match self.schema.close_status(
+            &ks,
+            &self.new[idx].fields,
+            resolution.as_deref(),
+            status.as_deref(),
+        ) {
+            Err(mut p) => {
+                p.path = if p.path.is_empty() {
+                    path.to_owned()
+                } else {
+                    format!("{path}/{}", p.path)
+                };
+                self.errp(p);
+                return None;
+            }
+            Ok(Some((st, r))) => {
+                res = Some(r);
+                to_status = Some(st);
+            }
+            Ok(None) if status.is_some() => {
+                self.err(
+                    format!("{path}/status"),
+                    "invalid_argument",
+                    "this kind has no statuses to close into",
+                );
+                return None;
+            }
+            Ok(None) => {}
+        }
+        if let Some(st) = to_status
+            && self.new[idx].fields.get("status").and_then(Value::as_str) != Some(st.as_str())
+        {
+            let mut set = FieldMap::new();
+            set.insert("status".into(), Value::String(st));
+            let mut after = self.new[idx].fields.clone();
+            self.clear_stale_wait(&ks, &mut after, &set, &[]);
+            after.extend(set);
+            self.store_new_fields(path, idx, after)?;
+        }
+        self.new_closed.insert(idx);
+        self.effects.push(Effect::CloseNew {
+            idx,
+            resolution: res.clone(),
+        });
+        Some(res)
+    }
+
+    /// Replace the fields of the new item `idx`, in the item and in its
+    /// create effect (a later op in the batch edits what that create makes).
+    fn store_new_fields(&mut self, path: &str, idx: usize, fields: FieldMap) -> Option<()> {
+        for e in &mut self.effects {
+            if let Effect::Create {
+                idx: j, fields: f, ..
+            } = e
+                && *j == idx
+            {
+                *f = fields.clone();
+                self.new[idx].fields = fields;
+                return Some(());
+            }
+        }
+        self.err(
+            path,
+            "not_supported",
+            "this item was created by an earlier step, which this check cannot edit; give its final fields in the create",
+        );
+        None
+    }
+
+    /// An op on an item this batch creates, named by its handle.
+    fn on_new(&mut self, i: usize, path: &str, handle: &str, act: &NewAct) {
+        let Some(&idx) = self.handles.get(handle) else {
+            self.err(
+                format!("{path}/id"),
+                "invalid_argument",
+                format!(
+                    "handle {handle} is not defined before this operation; define it with \"as\" in an earlier create"
+                ),
+            );
+            return;
+        };
+        let name = match act {
+            NewAct::Update { .. } => "update",
+            NewAct::Close { .. } => "close",
+            NewAct::Tag { remove: true, .. } => "untag",
+            NewAct::Tag { .. } => "tag",
+        };
+        self.add_count(match name {
+            "update" => "update",
+            "close" => "close",
+            "untag" => "untag",
+            _ => "tag",
+        });
+        if self.new_closed.contains(&idx) {
+            self.errp(
+                Problem::new(
+                    format!("{path}/id"),
+                    "illegal_state",
+                    format!("{handle} is closed earlier in this plan and cannot be changed"),
+                )
+                .fix("put the change before the close"),
+            );
+            return;
+        }
+        let Some(ks) = self.schema.kind(&self.new[idx].kind).cloned() else {
+            return;
+        };
+        let before = self.new[idx].fields.clone();
+        match act {
+            NewAct::Close { resolution, status } => {
+                if let Some(res) = self.close_new(path, idx, resolution, status) {
+                    let mut row =
+                        json!({"i": i, "op": "close", "at": path, "id": handle, "resolution": res});
+                    let to = self.new[idx].fields.get("status").cloned();
+                    if to != before.get("status").cloned() {
+                        row["status"] = json!({"from": before.get("status"), "to": to});
+                    }
+                    self.preview.push(row);
+                }
+            }
+            NewAct::Update { set, unset } => {
+                if set.contains_key("kind") {
+                    self.err(
+                        format!("{path}/set/kind"),
+                        "invalid_argument",
+                        "the kind of an item made in this plan is set in its create",
+                    );
+                    return;
+                }
+                let n0 = self.r.problems.len();
+                let probs = validate_fields(self.schema, &ks, set, &format!("{path}/set"), false);
+                self.r.problems.extend(probs);
+                for u in unset {
+                    match ks.field(u) {
+                        None => self.errp(Problem::new(
+                            format!("{path}/unset"),
+                            "invalid_argument",
+                            format!("unknown field {u} for kind {}", ks.name),
+                        )),
+                        Some(f) if f.required => self.err(
+                            format!("{path}/unset"),
+                            "invalid_argument",
+                            format!("{u} is required and cannot be unset"),
+                        ),
+                        _ => {}
+                    }
+                }
+                let mut merged = before.clone();
+                merged.extend(set.clone());
+                for u in unset {
+                    merged.remove(u);
+                }
+                self.clear_stale_wait(&ks, &mut merged, set, unset);
+                if self.r.problems.len() == n0 {
+                    let probs = self.schema.validate(&ks, &merged, &format!("{path}/set"));
+                    self.r.problems.extend(probs);
+                }
+                if self.r.problems.len() > n0 {
+                    return;
+                }
+                let shown = |k: &str, v: &Value| -> Value {
+                    if ks
+                        .field(k)
+                        .is_some_and(|f| crate::schema::is_sensitive(&f.ty))
+                    {
+                        json!(crate::schema::MASK)
+                    } else {
+                        v.clone()
+                    }
+                };
+                let mut changes = Vec::new();
+                for (k, v) in &merged {
+                    if before.get(k) != Some(v) {
+                        changes.push(json!({"field": k, "from": before.get(k).map_or(Value::Null, |x| shown(k, x)), "to": shown(k, v)}));
+                    }
+                }
+                for (k, v) in &before {
+                    if !merged.contains_key(k) {
+                        changes.push(json!({"field": k, "from": shown(k, v), "to": Value::Null}));
+                    }
+                }
+                if changes.is_empty() {
+                    self.preview.push(
+                        json!({"i": i, "op": "update", "at": path, "id": handle, "no_change": true}),
+                    );
+                    return;
+                }
+                if self.store_new_fields(path, idx, merged).is_some() {
+                    self.preview
+                        .push(json!({"i": i, "op": "update", "at": path, "id": handle, "changes": changes}));
+                }
+            }
+            NewAct::Tag {
+                tags,
+                remove,
+                untag,
+            } => {
+                let Some(spec) = ks.field("tags").filter(|f| {
+                    let mut t = &f.ty;
+                    while let FieldType::Sensitive(inner) = t {
+                        t = inner;
+                    }
+                    matches!(t, FieldType::TextList { .. } | FieldType::SlugList { .. })
+                }) else {
+                    self.errp(
+                        Problem::new(
+                            format!("{path}/id"),
+                            "invalid_argument",
+                            format!("kind {} has no tags field", ks.name),
+                        )
+                        .fix("tags go on kinds that define a tags list"),
+                    );
+                    return;
+                };
+                let have: Vec<Value> = before
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let (add, rem, merged) = merge_tags(&have, tags, *remove, untag);
+                if add.is_empty() && rem.is_empty() {
+                    self.warnings.push(Warning {
+                        path: path.to_owned(),
+                        code: "no_change",
+                        message: format!("{handle} already has this tag set"),
+                        score: None,
+                    });
+                    self.preview.push(
+                        json!({"i": i, "op": name, "at": path, "id": handle, "no_change": true}),
+                    );
+                    return;
+                }
+                if !merged.is_empty() {
+                    let probs =
+                        check_value(spec, &Value::Array(merged.clone()), &format!("{path}/tags"));
+                    if !probs.is_empty() {
+                        self.r.problems.extend(probs);
+                        return;
+                    }
+                }
+                let mut after = before.clone();
+                if merged.is_empty() {
+                    after.remove("tags");
+                } else {
+                    after.insert("tags".into(), Value::Array(merged));
+                }
+                if self.store_new_fields(path, idx, after).is_some() {
+                    let tw = self.schema.tag_warnings(self.view, &add, path);
+                    self.warnings.extend(tw);
+                    self.preview.push(
+                        json!({"i": i, "op": name, "at": path, "id": handle, "add": add, "remove": rem}),
+                    );
+                }
+            }
+        }
+    }
+
+    /// An item that stops waiting waits on nothing: when this write moves
+    /// `status` to a status that is not waiting and says nothing about
+    /// `waiting_on`, drop the stale `waiting_on` from `merged`. True when it
+    /// did.
+    fn clear_stale_wait(
+        &self,
+        ks: &KindSpec,
+        merged: &mut FieldMap,
+        set: &FieldMap,
+        unset: &[String],
+    ) -> bool {
+        if ks.field("waiting_on").is_none()
+            || set.contains_key("waiting_on")
+            || unset.iter().any(|u| u == "waiting_on")
+        {
+            return false;
+        }
+        let Some(to) = set.get("status").and_then(Value::as_str) else {
+            return false;
+        };
+        !self.schema.is_waiting_status(ks, to) && merged.remove("waiting_on").is_some()
     }
 
     fn update(
@@ -2892,6 +3548,10 @@ impl<'a> Sim<'a> {
         }
         for u in unset {
             merged.remove(u);
+        }
+        if kc.is_none() {
+            // moving off a waiting status ends the wait
+            self.clear_stale_wait(&ks, &mut merged, &set, unset);
         }
         if kc.is_some() {
             for f in ks.fields.iter().filter(|f| f.required) {
@@ -3281,24 +3941,7 @@ impl<'a> Sim<'a> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let (mut add, mut rem) = (Vec::new(), Vec::new());
-        let mut merged = have.clone();
-        let (to_remove, to_add): (&[String], &[String]) =
-            if remove { (tags, &[]) } else { (untag, tags) };
-        for t in to_remove {
-            if merged.iter().any(|x| x.as_str() == Some(t.as_str())) && !rem.contains(t) {
-                rem.push(t.clone());
-            }
-        }
-        merged.retain(|x| !x.as_str().is_some_and(|s| rem.iter().any(|r| r == s)));
-        {
-            for t in to_add {
-                if !merged.iter().any(|x| x.as_str() == Some(t.as_str())) {
-                    merged.push(Value::String(t.clone()));
-                    add.push(t.clone());
-                }
-            }
-        }
+        let (add, rem, merged) = merge_tags(&have, tags, remove, untag);
         if add.is_empty() && rem.is_empty() {
             self.warnings.push(Warning {
                 path: path.to_owned(),
@@ -4028,15 +4671,27 @@ impl<'a> Sim<'a> {
             }
         }
         if let Some((_, st)) = &status_set {
-            let c = self.cur.get_mut(&id).unwrap();
-            c.fields.insert("status".into(), Value::String(st.clone()));
+            let ks = self
+                .cur
+                .get(&id)
+                .and_then(|c| self.schema.kind(&c.kind))
+                .cloned();
             let mut set = FieldMap::new();
             set.insert("status".into(), Value::String(st.clone()));
-            self.effects.push(Effect::Patch {
-                id,
-                set,
-                unset: Vec::new(),
-            });
+            // a closed ticket waits on nothing
+            let mut unset = Vec::new();
+            if let Some(ks) = &ks {
+                let mut f = self.cur[&id].fields.clone();
+                if self.clear_stale_wait(ks, &mut f, &set, &[]) {
+                    unset.push("waiting_on".to_owned());
+                }
+            }
+            let c = self.cur.get_mut(&id).unwrap();
+            c.fields.insert("status".into(), Value::String(st.clone()));
+            for u in &unset {
+                c.fields.remove(u);
+            }
+            self.effects.push(Effect::Patch { id, set, unset });
         }
         self.cur.get_mut(&id).unwrap().closed = Some(crate::model::Closed {
             resolution: resolution.clone(),
@@ -4129,7 +4784,7 @@ impl<'a> Sim<'a> {
             .iter()
             .map(|id| ("blocks".to_owned(), Ref::Id(*id)))
             .collect();
-        self.create(i, path, &q.kind, &f, &None, &links, handle);
+        self.create(i, path, &q.kind, &f, &None, &links, handle, &None);
         // a link problem points at the ticket it is about
         let links_at = format!("{path}/links/");
         for p in &mut self.r.problems[n0..] {
@@ -4476,9 +5131,29 @@ fn op_json(schema: &dyn Schema, o: &Op) -> Value {
             parent,
             links,
             handle,
+            resolution,
         } => {
-            json!({"op":"create","kind":kind,"fields":fields,"parent":parent.as_ref().map(r),"links":links.iter().map(|(t,x)| json!([t, r(x)])).collect::<Vec<_>>(),"as":handle})
+            let mut j = json!({"op":"create","kind":kind,"fields":fields,"parent":parent.as_ref().map(r),"links":links.iter().map(|(t,x)| json!([t, r(x)])).collect::<Vec<_>>(),"as":handle});
+            if let Some(res) = resolution {
+                j["resolution"] = json!(res);
+            }
+            j
         }
+        Op::OnNew { handle, act } => match act {
+            NewAct::Update { set, unset } => {
+                json!({"op":"update","id":handle,"set":set,"unset":unset})
+            }
+            NewAct::Close { resolution, status } => {
+                json!({"op":"close","id":handle,"resolution":resolution,"status":status})
+            }
+            NewAct::Tag {
+                tags,
+                remove,
+                untag,
+            } => {
+                json!({"op": if *remove {"untag"} else {"tag"},"id":handle,"tags":tags,"untag":untag})
+            }
+        },
         Op::Update {
             id,
             expected,
@@ -4779,6 +5454,7 @@ fn plan_inner(
         unlinked: BTreeSet::new(),
         replanned: Vec::new(),
         owner,
+        new_closed: BTreeSet::new(),
     };
     s.run(&ops);
     if !s.r.problems.is_empty() {
