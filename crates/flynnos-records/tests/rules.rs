@@ -104,7 +104,15 @@ fn key() -> String {
 
 fn problems(ps: &[flynnos_items::schema::Problem]) -> String {
     ps.iter()
-        .map(|p| format!("{} {} {}", p.code, p.path, p.message))
+        .map(|p| {
+            format!(
+                "{} {} {} {}",
+                p.code,
+                p.path,
+                p.message,
+                p.rule.as_deref().unwrap_or("")
+            )
+        })
         .collect::<Vec<_>>()
         .join(" | ")
 }
