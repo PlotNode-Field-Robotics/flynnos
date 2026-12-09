@@ -16,7 +16,7 @@ history {"since": "m:120", "limit": 50}
 
 Why: It is the audit trail, and a feed you can follow from a marker.
 
-Paging (FT-360): a feed read (`since` or no `id`) that is cut says `truncated` and `next_since`; send it as `since` in the next call. The `more` pointer in a `brief` `changes` block carries the same marker as `changes.next_since`.
+Paging (FT-360): a feed read (`since` or no `id`) that is cut says `truncated` and `next_since`; send it as `since` in the next call. In a `brief` `changes` block `more` is a bool (as in the log feeds) and `next_since` is the same marker (FT-412). The old `{tool, arguments}` pointer is kept one release as `changes.more_call`.
 
 `session` (optional, every tool): pass the session handle a `brief` gave you on every call. Write calls made with a good handle are stamped with it in the item history; a handle that is not yours, or unknown, is ignored. A caller that sends none is served exactly as before. `get {"ids":["@sessions"]}` lists the live sessions.
 

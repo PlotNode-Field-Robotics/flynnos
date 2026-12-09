@@ -138,13 +138,15 @@ fn a_cut_feed_gives_next_since_that_pages_on() {
     let ch = &b["changes"];
     assert!(ch["total"].as_u64().unwrap() > 1, "{ch}");
     let ns = ch["next_since"].as_str().unwrap();
-    assert_eq!(ch["more"]["arguments"]["since"], json!(ns));
+    assert_eq!(ch["more"], json!(true), "FT-412: more is a bool");
+    assert_eq!(ch["more_call"]["arguments"]["since"], json!(ns));
     d.ok("history", json!({"since": ns, "limit": 50}));
     // from the very start, the marker is m:none
     let b0 = d.ok("brief", json!({"since": "m:none", "limit": 1}));
     assert_eq!(b0["changes"]["next_since"], "m:none", "{}", b0["changes"]);
     // nothing more: no next_since
     let b2 = d.ok("brief", json!({"since": "m:0", "limit": 50}));
+    assert_eq!(b2["changes"]["more"], json!(false));
     assert!(
         b2["changes"].get("next_since").is_none(),
         "{}",
