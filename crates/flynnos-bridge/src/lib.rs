@@ -33,6 +33,10 @@ pub const BACKOFF_MIN_MS: i64 = 1_000;
 pub const BACKOFF_MAX_MS: i64 = 30_000;
 /// The id prefix of the bridge's own replayed `initialize`.
 pub const REINIT_ID: &str = "flynnos-bridge-reinit";
+/// How long a restarted child has to answer the replayed handshake.
+pub const REPLAY_TIMEOUT_MS: i64 = 15_000;
+/// A child must stay up this long before the backoff starts over.
+pub const STABLE_MS: i64 = 10_000;
 
 /// Something that happened.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +59,8 @@ pub enum Action {
     ToChild(String),
     /// Start child generation `gen`.
     Spawn(u64),
+    /// Kill child generation `gen` (it hung); its reader then reports `Gone`.
+    Kill(u64),
     /// One line for stderr (the app's MCP log).
     Log(String),
 }
@@ -66,10 +72,11 @@ enum State {
         since: i64,
         next_try: i64,
     },
-    /// A child is starting; our `initialize` (id `reinit`) is out. Lines
-    /// from the app wait in `queue`.
+    /// A child is starting; our `initialize` (id `reinit`) is out until
+    /// `deadline`. Lines from the app wait in `queue`.
     Replaying {
         reinit: String,
+        deadline: i64,
     },
     Up,
 }
@@ -79,13 +86,19 @@ enum State {
 struct Pending {
     id: Value,
     tool: Option<String>,
+    /// The app's own `initialize`: never answered with an error; the replay
+    /// answers it instead.
+    init: bool,
 }
 
 pub struct Bridge {
     state: State,
     generation: u64,
     backoff: i64,
+    /// The app's `initialize` (kept for every replay).
     init: Option<Value>,
+    /// The app's `initialize` id while it has had no answer.
+    init_waiting: Option<Value>,
     initialized: Option<Value>,
     pending: HashMap<String, Pending>,
     queue: Vec<String>,
@@ -93,6 +106,8 @@ pub struct Bridge {
     card: Option<(Value, i64)>,
     /// Since when no child has worked (ms); `None` while up.
     down_since: Option<i64>,
+    /// When the current child came up (ms).
+    up_at: Option<i64>,
 }
 
 impl Default for Bridge {
@@ -105,6 +120,10 @@ fn tool_of(v: &Value) -> Option<String> {
     (v["method"] == "tools/call")
         .then(|| v["params"]["name"].as_str().map(str::to_string))
         .flatten()
+}
+
+fn is_request(v: &Value) -> bool {
+    v.get("method").is_some() && v.get("id").is_some_and(|i| !i.is_null())
 }
 
 /// A tool-call result carrying `text` (`is_error` marks it failed), so the
@@ -132,11 +151,13 @@ impl Bridge {
             generation: 0,
             backoff: BACKOFF_MIN_MS,
             init: None,
+            init_waiting: None,
             initialized: None,
             pending: HashMap::new(),
             queue: Vec::new(),
             card: None,
             down_since: Some(now),
+            up_at: None,
         }
     }
 
@@ -149,16 +170,23 @@ impl Bridge {
         self.state == State::Up
     }
 
+    fn is_down(&self) -> bool {
+        matches!(self.state, State::Down { .. })
+    }
+
     /// Handle one event at time `now` (ms).
     pub fn on(&mut self, ev: Event, now: i64) -> Vec<Action> {
         let mut out = Vec::new();
         match ev {
             Event::App(line) => self.on_app_line(line, now, &mut out),
-            Event::Child(g, line) if g == self.generation => {
-                self.on_child_line(line, now, &mut out)
+            Event::Child(g, line) if g == self.generation && !self.is_down() => {
+                self.on_child_line(line, now, &mut out);
             }
             Event::Child(..) => {}
-            Event::Gone(g) if g == self.generation => self.gone(now, &mut out),
+            // a child already given up on (timed out) reports Gone later
+            Event::Gone(g) if g == self.generation && !self.is_down() => {
+                self.gone(now, &mut out);
+            }
             Event::Gone(_) => {}
             Event::Tick => {}
         }
@@ -167,11 +195,18 @@ impl Bridge {
     }
 
     fn tick(&mut self, now: i64, out: &mut Vec<Action>) {
-        let State::Down { next_try, .. } = self.state else {
-            return;
-        };
-        if now < next_try {
-            return;
+        match self.state {
+            State::Replaying { deadline, .. } if now >= deadline => {
+                out.push(Action::Log(format!(
+                    "flynnos-bridge: no answer to the handshake in {} s; restarting",
+                    REPLAY_TIMEOUT_MS / 1000
+                )));
+                out.push(Action::Kill(self.generation));
+                self.gone(now, out);
+                return;
+            }
+            State::Down { next_try, .. } if now >= next_try => {}
+            _ => return,
         }
         self.generation += 1;
         out.push(Action::Spawn(self.generation));
@@ -181,12 +216,15 @@ impl Bridge {
                 let mut req = init.clone();
                 req["id"] = json!(reinit);
                 out.push(Action::ToChild(req.to_string()));
-                self.state = State::Replaying { reinit };
+                self.state = State::Replaying {
+                    reinit,
+                    deadline: now + REPLAY_TIMEOUT_MS,
+                };
             }
             // the app has not said hello yet: its own initialize goes through
             None => {
                 self.state = State::Up;
-                self.down_since = None;
+                self.up_at = Some(now);
             }
         }
     }
@@ -198,23 +236,51 @@ impl Bridge {
             }
             return;
         };
+        if v.is_array() {
+            // MCP 2025-06-18 has no batches; answer instead of leaving the
+            // app waiting on a reply nobody tracks
+            out.push(Action::ToApp(rpc_error(
+                &Value::Null,
+                "flynnos-bridge does not pass JSON-RPC batches; send one message per line",
+            )));
+            return;
+        }
         let method = v["method"].as_str().map(str::to_string);
         match method.as_deref() {
-            Some("initialize") if self.init.is_none() => self.init = Some(v.clone()),
-            Some("notifications/initialized") => self.initialized = Some(v.clone()),
+            Some("initialize") => {
+                self.init = Some(v.clone());
+                self.init_waiting = Some(v["id"].clone());
+                if self.state != State::Up {
+                    // held: the next replay answers it with this id
+                    return;
+                }
+            }
+            Some("notifications/initialized") => {
+                self.initialized = Some(v.clone());
+                if self.state != State::Up {
+                    // sent after every replay; never queued twice
+                    return;
+                }
+            }
             _ => {}
         }
-        let is_request = method.is_some() && v.get("id").is_some_and(|i| !i.is_null());
         match &self.state {
             State::Up => {
-                if is_request {
-                    self.track(&v);
+                if is_request(&v) {
+                    self.pending.insert(
+                        v["id"].to_string(),
+                        Pending {
+                            id: v["id"].clone(),
+                            tool: tool_of(&v),
+                            init: method.as_deref() == Some("initialize"),
+                        },
+                    );
                 }
                 out.push(Action::ToChild(line));
             }
             State::Replaying { .. } => self.queue.push(line),
             State::Down { since, .. } => {
-                if is_request {
+                if is_request(&v) {
                     out.push(Action::ToApp(self.offline_answer(&v, *since, now)));
                 }
                 // notifications and the app's answers wait for nobody
@@ -222,30 +288,34 @@ impl Bridge {
         }
     }
 
-    fn track(&mut self, v: &Value) {
-        self.pending.insert(
-            v["id"].to_string(),
-            Pending {
-                id: v["id"].clone(),
-                tool: tool_of(v),
-            },
-        );
-    }
-
     fn on_child_line(&mut self, line: String, now: i64, out: &mut Vec<Action>) {
         let v = serde_json::from_str::<Value>(&line).ok();
-        if let (State::Replaying { reinit }, Some(v)) = (&self.state, &v)
+        if let (State::Replaying { reinit, .. }, Some(v)) = (&self.state, &v)
             && v["id"].as_str() == Some(reinit.as_str())
         {
-            // our replayed handshake: swallowed, then the app's notification
-            // and whatever it sent meanwhile
+            if v.get("error").is_some() || v.get("result").is_none() {
+                out.push(Action::Log(format!(
+                    "flynnos-bridge: the handshake was refused ({}); restarting",
+                    v.get("error").map_or_else(String::new, Value::to_string)
+                )));
+                out.push(Action::Kill(self.generation));
+                self.gone(now, out);
+                return;
+            }
+            // our replayed handshake: answer a waiting app initialize with
+            // it, then the app's notification and whatever it sent meanwhile
             self.state = State::Up;
-            self.backoff = BACKOFF_MIN_MS;
+            self.up_at = Some(now);
             self.down_since = None;
             out.push(Action::Log(format!(
-                "flynnos-bridge: reconnected (generation {})",
+                "flynnos-bridge: connected (generation {})",
                 self.generation
             )));
+            if let Some(id) = self.init_waiting.take() {
+                let mut ans = v.clone();
+                ans["id"] = id;
+                out.push(Action::ToApp(ans.to_string()));
+            }
             if let Some(n) = &self.initialized {
                 out.push(Action::ToChild(n.to_string()));
             }
@@ -259,7 +329,9 @@ impl Bridge {
             && v.get("method").is_none()
             && let Some(p) = self.pending.remove(&v["id"].to_string())
         {
-            self.backoff = BACKOFF_MIN_MS;
+            if p.init {
+                self.init_waiting = None;
+            }
             if p.tool.as_deref() == Some("brief")
                 && let Some(card) = v["result"]["structuredContent"].get("card")
                 && card.is_object()
@@ -271,9 +343,17 @@ impl Bridge {
     }
 
     fn gone(&mut self, now: i64, out: &mut Vec<Action>) {
+        if self.up_at.is_some_and(|t| now - t >= STABLE_MS) {
+            self.backoff = BACKOFF_MIN_MS;
+        }
+        self.up_at = None;
         let mut dropped: Vec<Pending> = self.pending.drain().map(|(_, p)| p).collect();
         dropped.sort_by_key(|p| p.id.to_string());
         for p in dropped {
+            if p.init {
+                // the app's initialize stays waiting for the next replay
+                continue;
+            }
             let text = "The connection to FlynnOS dropped while this call was running (the Mac slept or the network changed). The bridge is reconnecting: call it again. A write may or may not have landed: read before you retry it.";
             out.push(Action::ToApp(if p.tool.is_some() {
                 tool_text(&p.id, text, None, true)
@@ -281,16 +361,15 @@ impl Bridge {
                 rpc_error(&p.id, text)
             }));
         }
-        // lines queued during a failed replay: answer their requests
+        let since = *self.down_since.get_or_insert(now);
+        // requests queued during a failed replay
         for l in std::mem::take(&mut self.queue) {
             if let Ok(v) = serde_json::from_str::<Value>(&l)
-                && v.get("method").is_some()
-                && v.get("id").is_some_and(|i| !i.is_null())
+                && is_request(&v)
             {
-                out.push(Action::ToApp(self.offline_answer(&v, now, now)));
+                out.push(Action::ToApp(self.offline_answer(&v, since, now)));
             }
         }
-        let since = *self.down_since.get_or_insert(now);
         out.push(Action::Log(format!(
             "flynnos-bridge: ssh ended (generation {}); next try in {} s",
             self.generation,
@@ -306,6 +385,9 @@ impl Bridge {
     /// The answer to a request while no child is up.
     fn offline_answer(&self, v: &Value, since: i64, now: i64) -> String {
         let id = &v["id"];
+        if v["method"] == "ping" {
+            return json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string();
+        }
         let down_s = (now - since).max(0) / 1000;
         if tool_of(v).as_deref() == Some("brief")
             && let Some((card, at)) = &self.card
@@ -458,8 +540,8 @@ mod tests {
         // other calls get a plain retry answer; other methods a JSON-RPC error
         let a = b.on(Event::App(call(8, "plan")), 10_600);
         assert_eq!(to_app(&a)[0]["result"]["isError"], true);
-        let ping = json!({"jsonrpc":"2.0","id":9,"method":"ping"}).to_string();
-        assert!(to_app(&b.on(Event::App(ping), 10_700))[0]["error"].is_object());
+        let list = json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}).to_string();
+        assert!(to_app(&b.on(Event::App(list), 10_700))[0]["error"].is_object());
         // notifications while down are dropped quietly
         assert!(to_app(&b.on(Event::App(note()), 10_800)).is_empty());
     }
@@ -480,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn backoff_doubles_to_a_cap_and_resets_when_up() {
+    fn backoff_doubles_to_a_cap_and_resets_after_a_stable_run() {
         let mut b = Bridge::new(0);
         let mut t = 0;
         b.on(Event::Tick, t);
@@ -503,15 +585,114 @@ mod tests {
             waits,
             vec![1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
         );
-        // an answer from the child resets it
-        b.on(Event::App(call(1, "get")), t);
-        b.on(Event::Child(b.current(), reply(json!(1), json!({}))), t);
+        // a child that dies at once keeps the long wait
+        b.on(Event::Gone(b.current()), t);
+        assert!(
+            !b.on(Event::Tick, t + 1_000)
+                .iter()
+                .any(|x| matches!(x, Action::Spawn(_)))
+        );
+        // one that ran for a while starts over at 1 s
+        b.on(Event::Tick, t + 30_000);
+        t += 30_000 + STABLE_MS;
         b.on(Event::Gone(b.current()), t);
         assert!(
             b.on(Event::Tick, t + 1_000)
                 .iter()
                 .any(|x| matches!(x, Action::Spawn(_)))
         );
+    }
+
+    #[test]
+    fn the_apps_initialize_is_never_an_error_when_arcade_is_down_at_launch() {
+        let mut b = Bridge::new(0);
+        b.on(Event::Tick, 0);
+        b.on(Event::Gone(1), 10); // ssh failed at once
+        // the app says hello while down: held, not answered
+        let a = b.on(Event::App(init()), 20);
+        assert!(to_app(&a).is_empty(), "{a:?}");
+        b.on(Event::App(note()), 21);
+        // the next child gets the replay; its answer goes to the app with the app's id
+        let a = b.on(Event::Tick, 1_010);
+        assert_eq!(a[0], Action::Spawn(2));
+        let a = b.on(
+            Event::Child(
+                2,
+                reply(json!(format!("{REINIT_ID}-2")), json!({"serverInfo":{}})),
+            ),
+            1_100,
+        );
+        let ans = to_app(&a);
+        assert_eq!(ans.len(), 1);
+        assert_eq!(ans[0]["id"], 0);
+        assert!(ans[0]["result"]["serverInfo"].is_object());
+        let c = to_child(&a);
+        assert_eq!(c.len(), 1, "initialized once: {c:?}");
+        assert_eq!(c[0]["method"], "notifications/initialized");
+    }
+
+    #[test]
+    fn an_initialize_in_flight_when_ssh_dies_waits_for_the_replay() {
+        let mut b = Bridge::new(0);
+        b.on(Event::Tick, 0);
+        b.on(Event::App(init()), 1);
+        let a = b.on(Event::Gone(1), 2);
+        assert!(to_app(&a).is_empty(), "no error for the initialize: {a:?}");
+        b.on(Event::Tick, 1_002);
+        let a = b.on(
+            Event::Child(2, reply(json!(format!("{REINIT_ID}-2")), json!({}))),
+            1_003,
+        );
+        assert_eq!(to_app(&a)[0]["id"], 0);
+    }
+
+    #[test]
+    fn a_silent_or_refusing_replay_is_given_up() {
+        let mut b = up_with_card();
+        b.on(Event::Gone(1), 0);
+        b.on(Event::Tick, 1_000); // generation 2 replaying
+        b.on(Event::App(call(5, "find")), 1_100);
+        let a = b.on(Event::Tick, 1_000 + REPLAY_TIMEOUT_MS);
+        assert!(a.contains(&Action::Kill(2)), "{a:?}");
+        assert_eq!(to_app(&a)[0]["id"], 5, "the queued call is answered");
+        // its late Gone changes nothing
+        assert!(to_app(&b.on(Event::Gone(2), 1_000 + REPLAY_TIMEOUT_MS + 1)).is_empty());
+        // a refused handshake is a failure too
+        let mut t = 1_000 + REPLAY_TIMEOUT_MS + 60_000;
+        b.on(Event::Tick, t);
+        let g = b.current();
+        t += 1;
+        let refused = json!({"jsonrpc":"2.0","id":format!("{REINIT_ID}-{g}"),"error":{"code":1,"message":"no"}}).to_string();
+        let a = b.on(Event::Child(g, refused), t);
+        assert!(a.contains(&Action::Kill(g)));
+        assert!(!b.is_up());
+    }
+
+    #[test]
+    fn batches_ping_and_duplicate_notifications() {
+        let mut b = up_with_card();
+        let a = b.on(
+            Event::App("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]".into()),
+            6,
+        );
+        assert!(to_app(&a)[0]["error"].is_object());
+        assert!(to_child(&a).is_empty());
+        b.on(Event::Gone(1), 10);
+        let ping = json!({"jsonrpc":"2.0","id":9,"method":"ping"}).to_string();
+        let a = b.on(Event::App(ping), 20);
+        assert_eq!(to_app(&a)[0]["result"], json!({}));
+        // initialized sent during a replay goes out once
+        b.on(Event::Tick, 1_010);
+        b.on(Event::App(note()), 1_020);
+        let a = b.on(
+            Event::Child(2, reply(json!(format!("{REINIT_ID}-2")), json!({}))),
+            1_030,
+        );
+        let n = to_child(&a)
+            .iter()
+            .filter(|v| v["method"] == "notifications/initialized")
+            .count();
+        assert_eq!(n, 1);
     }
 
     #[test]

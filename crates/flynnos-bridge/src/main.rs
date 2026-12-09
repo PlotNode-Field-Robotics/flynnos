@@ -1,14 +1,27 @@
 //! `flynnos-bridge [--] COMMAND [ARGS…]`: run COMMAND (the app's ssh line)
 //! and keep it running for the app. See the library docs.
+//!
+//! The main loop never blocks on the child: each child has its own writer
+//! thread fed by a channel, so a stalled ssh can never freeze the answers to
+//! the app, the timers or the offline replies.
 
 use flynnos_bridge::{Action, Bridge, Event};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str =
     "usage: flynnos-bridge [--] COMMAND [ARGS...]   (COMMAND is the app's ssh line)";
+/// The most lines waiting for a child before it counts as stuck.
+const MAX_BACKLOG: usize = 256;
+
+enum Msg {
+    Ev(Event),
+    AppEof,
+    /// A writer could not keep up or failed: give the child up.
+    Stuck(u64),
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -17,32 +30,35 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Read lines from `r` into events until end of file, then send `end`.
-fn pump<R: std::io::Read + Send + 'static>(
-    r: R,
-    tx: Sender<Event>,
-    wrap: impl Fn(String) -> Event + Send + 'static,
-    end: Option<Event>,
-) {
-    std::thread::spawn(move || {
-        for line in BufReader::new(r).lines() {
-            let Ok(line) = line else { break };
-            if tx.send(wrap(line)).is_err() {
-                return;
+/// Lines of `r`, read as bytes so a bad byte never ends the stream.
+fn lines<R: Read>(r: R, mut each: impl FnMut(String) -> bool) {
+    let mut br = BufReader::new(r);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match br.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                    buf.pop();
+                }
+                if !each(String::from_utf8_lossy(&buf).into_owned()) {
+                    return;
+                }
             }
         }
-        if let Some(e) = end {
-            let _ = tx.send(e);
-        }
-    });
+    }
 }
 
 struct Running {
+    g: u64,
     child: Child,
-    stdin: ChildStdin,
+    tx: Sender<String>,
+    backlog: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-fn spawn(cmd: &[String], g: u64, tx: &Sender<Event>) -> Option<Running> {
+fn spawn(cmd: &[String], g: u64, tx: &Sender<Msg>) -> Option<Running> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let mut c = match Command::new(&cmd[0])
         .args(&cmd[1..])
         .stdin(Stdio::piped())
@@ -56,15 +72,37 @@ fn spawn(cmd: &[String], g: u64, tx: &Sender<Event>) -> Option<Running> {
             return None;
         }
     };
-    let stdin = c.stdin.take()?;
+    let mut stdin = c.stdin.take()?;
     let stdout = c.stdout.take()?;
-    pump(
-        stdout,
-        tx.clone(),
-        move |l| Event::Child(g, l),
-        Some(Event::Gone(g)),
-    );
-    Some(Running { child: c, stdin })
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            lines(stdout, |l| tx.send(Msg::Ev(Event::Child(g, l))).is_ok());
+            let _ = tx.send(Msg::Ev(Event::Gone(g)));
+        });
+    }
+    let backlog = std::sync::Arc::new(AtomicUsize::new(0));
+    let (wtx, wrx) = mpsc::channel::<String>();
+    {
+        let tx = tx.clone();
+        let backlog = backlog.clone();
+        std::thread::spawn(move || {
+            for l in wrx {
+                let ok = writeln!(stdin, "{l}").and_then(|()| stdin.flush()).is_ok();
+                backlog.fetch_sub(1, Ordering::SeqCst);
+                if !ok {
+                    let _ = tx.send(Msg::Stuck(g));
+                    return;
+                }
+            }
+        });
+    }
+    Some(Running {
+        g,
+        child: c,
+        tx: wtx,
+        backlog,
+    })
 }
 
 fn stop(r: Option<Running>) {
@@ -75,6 +113,7 @@ fn stop(r: Option<Running>) {
 }
 
 fn main() {
+    use std::sync::atomic::Ordering;
     let mut cmd: Vec<String> = std::env::args().skip(1).collect();
     if cmd.first().is_some_and(|a| a == "--") {
         cmd.remove(0);
@@ -83,35 +122,43 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
-    let (tx, rx) = mpsc::channel::<Event>();
-    // the app closing stdin ends the bridge
-    let (app_done_tx, app_done) = mpsc::channel::<()>();
+    let (tx, rx) = mpsc::channel::<Msg>();
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            for line in std::io::stdin().lock().lines() {
-                let Ok(line) = line else { break };
-                if tx.send(Event::App(line)).is_err() {
-                    return;
-                }
-            }
-            let _ = app_done_tx.send(());
-            let _ = tx.send(Event::Tick);
+            lines(std::io::stdin().lock(), |l| {
+                tx.send(Msg::Ev(Event::App(l))).is_ok()
+            });
+            // after every line before it, so nothing the app sent is lost
+            let _ = tx.send(Msg::AppEof);
         });
     }
     let mut bridge = Bridge::new(now_ms());
     let mut child: Option<Running> = None;
     let mut out = std::io::stdout().lock();
     let mut next = Some(Event::Tick);
+    let mut ending = false;
     loop {
-        if app_done.try_recv().is_ok() {
-            stop(child.take());
-            return;
-        }
         let ev = match next.take() {
             Some(e) => e,
             None => match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(e) => e,
+                Ok(Msg::Ev(e)) => e,
+                Ok(Msg::AppEof) => {
+                    // let answers already on their way arrive, briefly
+                    ending = true;
+                    Event::Tick
+                }
+                Ok(Msg::Stuck(g)) => {
+                    if child.as_ref().is_some_and(|r| r.g == g) {
+                        eprintln!("flynnos-bridge: ssh stopped taking input; restarting");
+                        stop(child.take());
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if ending => {
+                    stop(child.take());
+                    return;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => Event::Tick,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             },
@@ -125,13 +172,15 @@ fn main() {
                     }
                 }
                 Action::ToChild(l) => {
-                    let ok = child.as_mut().is_some_and(|r| {
-                        writeln!(r.stdin, "{l}")
-                            .and_then(|()| r.stdin.flush())
-                            .is_ok()
-                    });
-                    if !ok && child.is_some() {
-                        // the child is going away; its reader reports Gone
+                    let Some(r) = child.as_ref() else { continue };
+                    if r.backlog.load(Ordering::SeqCst) >= MAX_BACKLOG {
+                        eprintln!("flynnos-bridge: ssh is not reading; restarting");
+                        // killing it ends its reader, which reports Gone
+                        stop(child.take());
+                        continue;
+                    }
+                    r.backlog.fetch_add(1, Ordering::SeqCst);
+                    if r.tx.send(l).is_err() {
                         stop(child.take());
                     }
                 }
@@ -139,7 +188,12 @@ fn main() {
                     stop(child.take());
                     child = spawn(&cmd, g, &tx);
                     if child.is_none() {
-                        let _ = tx.send(Event::Gone(g));
+                        let _ = tx.send(Msg::Ev(Event::Gone(g)));
+                    }
+                }
+                Action::Kill(g) => {
+                    if child.as_ref().is_some_and(|r| r.g == g) {
+                        stop(child.take());
                     }
                 }
                 Action::Log(l) => eprintln!("{l}"),
