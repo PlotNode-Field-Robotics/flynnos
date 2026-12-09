@@ -311,7 +311,17 @@ fn subst(w: &World, v: &Value, caps: &BTreeMap<String, Value>) -> Value {
                 let g = call(w, "setup", "get", &json!({"ids":[id]}));
                 return g.sc["items"][0]["v"].clone();
             }
-            caps.get(s).cloned().unwrap_or_else(|| v.clone())
+            if let Some(c) = caps.get(s) {
+                return c.clone();
+            }
+            // a capture inside a longer string (a resource uri)
+            let mut t = s.clone();
+            for (k, c) in caps {
+                if let Some(c) = c.as_str() {
+                    t = t.replace(k.as_str(), c);
+                }
+            }
+            Value::String(t)
         }
         Value::Array(a) => Value::Array(a.iter().map(|x| subst(w, x, caps)).collect()),
         Value::Object(m) => Value::Object(
@@ -454,6 +464,8 @@ fn expect_one(
         }
     }
     if let Some(s) = e["contains"].as_str() {
+        let s = subst(w, &json!(s), caps);
+        let s = s.as_str().unwrap_or("");
         let ok = match got {
             Some(Value::String(t)) => t.contains(s),
             Some(Value::Array(a)) => a.iter().any(|x| x.as_str() == Some(s)),
@@ -566,7 +578,6 @@ fn run(name: &str, sc: &Value, restart_before: Option<usize>) -> (Vec<Out>, Vec<
         }
         let args = subst(&w, &step["args"], &caps);
         let out = run_step(&w, i, step, args);
-        check_step(i, step, &out, &w, &caps, &mut bad);
         if let Some(c) = step["capture"].as_object() {
             for (k, p) in c {
                 let p = p.as_str().unwrap_or("");
@@ -578,6 +589,7 @@ fn run(name: &str, sc: &Value, restart_before: Option<usize>) -> (Vec<Out>, Vec<
                 }
             }
         }
+        check_step(i, step, &out, &w, &caps, &mut bad);
         outs.push(out);
     }
     (outs, bad)
