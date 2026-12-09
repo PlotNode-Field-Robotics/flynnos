@@ -127,6 +127,10 @@ for b in $BINS; do chmod 0755 "$src/$b"; done
 (cd "$src" && sha256sum -c PDFIUM.sha256 > /dev/null) || die "PDFIUM.sha256 does not match libpdfium.so"
 
 # Run the new binary before touching BIN_DIR.
+# the nightly copy must parse its settings format on this machine (no key, no network)
+printf '[copy]\nmode = "verify"\n' > "$work/copy-check.toml"
+"$src/flynnos-copy" check-config --parse-only --config "$work/copy-check.toml" > /dev/null \
+  || die "the new flynnos-copy does not run on this machine"
 new_out=$("$src/flynnosd" version) || die "the new flynnosd does not run on this machine"
 new_ver=${new_out#flynnosd }
 [ -n "$new_ver" ] && [ "$new_ver" != "$new_out" ] || die "unexpected output from the new flynnosd: $new_out"

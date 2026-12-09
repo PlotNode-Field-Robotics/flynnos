@@ -10,6 +10,29 @@ use std::path::Path;
 
 pub const SCHEMA: &str = "copy-config/1";
 
+/// GitHub's published ed25519 host key fingerprint (docs.github.com, "GitHub's
+/// SSH key fingerprints"). The pinned known_hosts must hold exactly this key.
+pub const GITHUB_ED25519: &str = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU";
+
+/// The fingerprint of the one `github.com ssh-ed25519 <key>` line in a
+/// known_hosts text; `None` when the text is anything else (more lines, other
+/// hosts or key types, a bad key).
+pub fn known_hosts_fingerprint(text: &str) -> Option<String> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let mut f = line.split_whitespace();
+    let (host, kind, key) = (f.next()?, f.next()?, f.next()?);
+    if host != "github.com" || kind != "ssh-ed25519" {
+        return None;
+    }
+    let blob = crate::util::base64_decode(key)?;
+    let b = crate::util::base64(&disc_sha256::sha256(&blob));
+    Some(format!("SHA256:{}", b.trim_end_matches('=')))
+}
+
 /// The result of the checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -53,6 +76,11 @@ fn plain_file(p: &Path) -> Option<std::fs::Metadata> {
 /// Check one configuration against the machine it runs on. `git_program` is
 /// the git the copy will run.
 pub fn check(cfg: &CopyConfig, git_program: &str) -> Report {
+    check_with(cfg, git_program, GITHUB_ED25519)
+}
+
+/// [`check`] against a given expected host key fingerprint (tests).
+pub fn check_with(cfg: &CopyConfig, git_program: &str, expected_fp: &str) -> Report {
     let mut p: Vec<&'static str> = Vec::new();
     if cfg.mode == Mode::Write && !remote_ok(&cfg.remote) {
         p.push("remote_not_github");
@@ -71,7 +99,14 @@ pub fn check(cfg: &CopyConfig, git_program: &str) -> Report {
         Some(h) => match plain_file(h) {
             None => p.push("known_hosts_missing"),
             Some(m) if mode_bits(&m) & 0o022 != 0 => p.push("known_hosts_writable"),
-            Some(_) => {}
+            Some(_) => {
+                let fp = std::fs::read_to_string(h)
+                    .ok()
+                    .and_then(|t| known_hosts_fingerprint(&t));
+                if fp.as_deref() != Some(expected_fp) {
+                    p.push("known_hosts_fingerprint");
+                }
+            }
         },
     }
     if !cfg.state_dir.is_dir() {
@@ -103,6 +138,19 @@ mod tests {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    /// A known_hosts with one synthetic key, and the fingerprint it must give.
+    fn kh(p: &Path, mode: u32) -> String {
+        let blob = b"synthetic host key blob";
+        std::fs::write(
+            p,
+            format!("github.com ssh-ed25519 {}\n", crate::util::base64(blob)),
+        )
+        .unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        let b = crate::util::base64(&disc_sha256::sha256(blob));
+        format!("SHA256:{}", b.trim_end_matches('='))
+    }
+
     fn cfg(d: &Path) -> CopyConfig {
         CopyConfig {
             mode: Mode::Write,
@@ -117,11 +165,14 @@ mod tests {
     fn a_ready_machine_has_no_problems() {
         let d = tmp("ok");
         file(&d.join("key"), 0o600);
-        file(&d.join("kh"), 0o644);
+        let fp = kh(&d.join("kh"), 0o644);
         let git = d.join("git");
         file(&git, 0o755);
-        let r = check(&cfg(&d), git.to_str().unwrap());
+        let r = check_with(&cfg(&d), git.to_str().unwrap(), &fp);
         assert!(r.ok(), "{:?}", r.problems);
+        // the real pin does not match a synthetic key
+        let r = check(&cfg(&d), git.to_str().unwrap());
+        assert_eq!(r.problems, ["known_hosts_fingerprint"]);
         assert_eq!(r.summary_json()["schema"], SCHEMA);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -130,7 +181,7 @@ mod tests {
     fn each_problem_has_its_own_code_and_no_text() {
         let d = tmp("bad");
         file(&d.join("key"), 0o640);
-        file(&d.join("kh"), 0o666);
+        kh(&d.join("kh"), 0o666);
         let mut c = cfg(&d);
         c.remote = "git@evil.example:o/everything-app.git".into();
         c.state_dir = d.join("nope");
@@ -159,7 +210,7 @@ mod tests {
         let d = tmp("lnk");
         file(&d.join("real"), 0o600);
         std::os::unix::fs::symlink(d.join("real"), d.join("key")).unwrap();
-        file(&d.join("kh"), 0o644);
+        kh(&d.join("kh"), 0o644);
         let r = check(&cfg(&d), "/usr/bin/git");
         assert!(r.problems.contains(&"deploy_key_missing"));
         let _ = std::fs::remove_dir_all(&d);
@@ -169,13 +220,37 @@ mod tests {
     fn verify_mode_does_not_need_the_github_remote() {
         let d = tmp("ver");
         file(&d.join("key"), 0o600);
-        file(&d.join("kh"), 0o644);
+        let fp = kh(&d.join("kh"), 0o644);
         let mut c = cfg(&d);
         c.mode = Mode::Verify;
         c.remote = "/some/local.git".into();
         let git = d.join("git");
         file(&git, 0o755);
-        assert!(check(&c, git.to_str().unwrap()).ok());
+        assert!(check_with(&c, git.to_str().unwrap(), &fp).ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_one_github_ed25519_line_gives_a_fingerprint() {
+        let k = crate::util::base64(b"k");
+        let one = format!("github.com ssh-ed25519 {k}\n");
+        assert!(known_hosts_fingerprint(&one).is_some());
+        assert!(known_hosts_fingerprint(&format!("{one}{one}")).is_none());
+        assert!(known_hosts_fingerprint(&format!("evil.example ssh-ed25519 {k}")).is_none());
+        assert!(known_hosts_fingerprint(&format!("github.com ssh-rsa {k}")).is_none());
+        assert!(known_hosts_fingerprint("github.com ssh-ed25519 !!!").is_none());
+        assert!(known_hosts_fingerprint("").is_none());
+    }
+
+    #[test]
+    fn a_different_key_is_a_fingerprint_mismatch() {
+        let d = tmp("fp");
+        file(&d.join("key"), 0o600);
+        kh(&d.join("kh"), 0o644);
+        let git = d.join("git");
+        file(&git, 0o755);
+        let r = check_with(&cfg(&d), git.to_str().unwrap(), "SHA256:other");
+        assert_eq!(r.problems, ["known_hosts_fingerprint"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

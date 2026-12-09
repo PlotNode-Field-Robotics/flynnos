@@ -30,6 +30,7 @@ on:
       - "scripts/arcade-update.sh"
       - "scripts/arcade-preview-smoke.sh"
       - "scripts/flynnos-copy*"
+      - "scripts/tests/flynnos-copy*"
   workflow_dispatch:
 
 permissions:
@@ -105,17 +106,29 @@ jobs:
 
       - name: The nightly copy unit keeps its sandbox
         run: |
-          # Spec 9.5: a unit that loses one of these lines must fail CI, not ship.
+          # Spec 9.5: a unit that loses (or doubles) one of these lines must fail CI, not ship.
           u=scripts/flynnos-copy.service
-          for d in User=flynnos-copy ProtectSystem=strict NoNewPrivileges=yes PrivateTmp=yes \
-                   'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' IPAddressDeny=any \
-                   IPAddressAllow=localhost UMask=0077 CapabilityBoundingSet= \
-                   SystemCallFilter=@system-service Type=oneshot; do
-            grep -qxF -- "$d" "$u" || { echo "$u lost: $d" >&2; exit 1; }
+          for d in User=flynnos-copy Type=oneshot ProtectSystem=strict ProtectHome=yes \
+                   PrivateDevices=yes PrivateTmp=yes NoNewPrivileges=yes CapabilityBoundingSet= \
+                   RestrictSUIDSGID=yes MemoryDenyWriteExecute=yes UMask=0077 \
+                   SystemCallFilter=@system-service \
+                   'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6' \
+                   IPAddressDeny=any IPAddressAllow=localhost \
+                   ReadWritePaths=/var/lib/flynnos-copy ReadWritePaths=/var/lib/flynnos-copy/everything-app \
+                   ReadOnlyPaths=/var/lib/flynnos-copy/keys ReadOnlyPaths=/var/lib/flynnos-copy/.ssh \
+                   InaccessiblePaths=/var/lib/flynnos; do
+            n=$(grep -cxF -- "$d" "$u" || true)
+            if [ "$n" != 1 ]; then echo "$u must have exactly one '$d' line (has $n)" >&2; exit 1; fi
           done
           # the timer ships off: the unit has no [Install] section of its own
-          ! grep -q '^WantedBy=' "$u"
-          grep -q '^OnCalendar=' scripts/flynnos-copy.timer
+          if grep -q '^WantedBy=' "$u"; then echo "$u must not enable itself" >&2; exit 1; fi
+          # the failure comment goes through copy-notify, never the importer door
+          if grep -q 'importer' "$u"; then echo "$u must not use the importer door" >&2; exit 1; fi
+          grep -q 'flynnos-copy-notify' "$u"
+          for t in scripts/flynnos-copy.timer scripts/flynnos-copy-egress.timer; do
+            grep -q '^OnCalendar=' "$t"
+          done
+          bash scripts/tests/flynnos-copy-egress-test.sh
 
       - name: Fetch and check the pinned libpdfium
         run: |

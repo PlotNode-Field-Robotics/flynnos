@@ -12,10 +12,12 @@
 #
 # GitHub egress is NOT in this file. systemd can allow addresses but not ports,
 # and GitHub's ranges change, so a baked-in list would go stale and break the
-# push at 03:xx with no warning. Instead scripts/flynnos-copy-egress.sh writes
+# push at 03:xx with no warning. Instead flynnos-copy-egress (installed root-owned
+# at /usr/local/sbin, run weekly by flynnos-copy-egress.timer as root) writes
 # /etc/systemd/system/flynnos-copy.service.d/github-egress.conf from GitHub's
-# own meta API (the `git` ranges) plus the machine's DNS servers. Run it at install
-# and then weekly (a root timer or cron). The unit is deny-by-default, so a
+# own meta API (the `git` ranges, size- and address-checked) plus any DNS
+# servers named in a root-owned setting (none are needed with a loopback stub
+# resolver). The unit is deny-by-default, so a
 # missing or stale drop-in fails closed: the run fails with a network error, the
 # failure comment says so, and nothing is pushed.
 #
@@ -32,7 +34,7 @@ Wants=network-online.target
 # do not even start without the settings, the key and the pinned host key
 ConditionPathExists=/etc/flynnos/flynnos.toml
 ConditionPathExists=/var/lib/flynnos-copy/keys/everything-app
-ConditionPathExists=/var/lib/flynnos-copy/keys/known_hosts
+ConditionPathExists=/var/lib/flynnos-copy/.ssh/known_hosts_github
 
 [Service]
 Type=oneshot
@@ -46,12 +48,13 @@ TimeoutStartSec=20min
 # leaves the unit failed, so `systemctl --failed` and the journal show it
 
 # The two doors are `ssh` to localhost: the read door (forced command
-# `flynnos-mcp --agent copy --read-only true`) after `--`, and the write door
-# (agent `importer`), used only to comment on the Sea ticket when a run fails.
+# `flynnos-mcp --agent copy --read-only true`) after `--`, and the notify door
+# (agent `copy-notify`, which is no import agent), used only to comment on the Sea
+# ticket when a run fails.
 ExecStart=/usr/local/bin/flynnos-copy copy --mode write \
   --config /etc/flynnos/flynnos.toml --machine arcade \
   --report-dir /var/lib/flynnos-copy/reports \
-  --notify-door-json '["/usr/bin/ssh","flynnos-copy-rw"]' \
+  --notify-door-json '["/usr/bin/ssh","flynnos-copy-notify"]' \
   -- /usr/bin/ssh flynnos-copy-ro
 
 # --- sandbox -----------------------------------------------------------
@@ -68,6 +71,9 @@ ReadWritePaths=/var/lib/flynnos-copy/everything-app
 # inside the writable state dir, the key and the ssh config are read only
 ReadOnlyPaths=/var/lib/flynnos-copy/keys
 ReadOnlyPaths=/var/lib/flynnos-copy/.ssh
+# the copy talks to FlynnOS only through the ssh doors (sshd runs the server), so
+# it has no use for the data dir or the hub socket under it
+InaccessiblePaths=/var/lib/flynnos
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
