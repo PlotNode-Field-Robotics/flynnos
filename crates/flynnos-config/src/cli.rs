@@ -213,7 +213,17 @@ fn revert_recorder(a: &Args, env: &Env) -> Option<Arc<dyn Recorder>> {
         .map(|d| Arc::new(OwnerSocket::new(d)) as Arc<dyn Recorder>)
 }
 
+/// For commands that change things: who is changing must be known.
+fn build_env_w(a: &Args) -> Result<Env, String> {
+    build_env_with(a, true)
+}
+
+/// For commands that only read: a missing login uid does not matter.
 fn build_env(a: &Args) -> Result<Env, String> {
+    build_env_with(a, false)
+}
+
+fn build_env_with(a: &Args, strict: bool) -> Result<Env, String> {
     let master = a
         .val("--config")
         .map(PathBuf::from)
@@ -250,7 +260,11 @@ fn build_env(a: &Args) -> Result<Env, String> {
         machine: a
             .val("--machine")
             .map_or_else(default_machine, String::from),
-        author: author()?,
+        author: match author() {
+            Ok(n) => n,
+            Err(e) if strict => return Err(e),
+            Err(_) => "unknown".into(),
+        },
     })
 }
 
@@ -360,14 +374,14 @@ fn run(args: &[String]) -> Res {
             Ok(0)
         }
         ["keep"] => {
-            let env = build_env(&a).map_err(|e| (2, e))?;
+            let env = build_env_w(&a).map_err(|e| (2, e))?;
             let n = apply::keep_with(&env, store::now(), revert_recorder(&a, &env))
                 .map_err(|e| (1, e.to_string()))?;
             println!("kept generation {n}");
             Ok(0)
         }
         ["revert-due"] => {
-            let env = build_env(&a).map_err(|e| (2, e))?;
+            let env = build_env_w(&a).map_err(|e| (2, e))?;
             match apply::revert_due_with(&env, store::now(), revert_recorder(&a, &env))
                 .map_err(|e| (1, e.to_string()))?
             {
@@ -377,7 +391,7 @@ fn run(args: &[String]) -> Res {
             Ok(0)
         }
         ["revert-now"] => {
-            let env = build_env(&a).map_err(|e| (2, e))?;
+            let env = build_env_w(&a).map_err(|e| (2, e))?;
             match apply::revert_now_with(&env, store::now(), revert_recorder(&a, &env))
                 .map_err(|e| (1, e.to_string()))?
             {
@@ -389,7 +403,7 @@ fn run(args: &[String]) -> Res {
         ["try-watch"] => {
             // Never gives up while a try is waiting: a busy lock or a failed
             // attempt is retried, so one bad moment cannot drop the deadman.
-            let env = build_env(&a).map_err(|e| (2, e))?;
+            let env = build_env_w(&a).map_err(|e| (2, e))?;
             let s = Store::new(&env.state_dir);
             while s.pending().is_some() {
                 match apply::revert_due_with(&env, store::now(), revert_recorder(&a, &env)) {
@@ -453,7 +467,7 @@ fn migrate_cmd(a: &Args) -> Res {
 
 /// `apply` (`target` None) or `rollback` (`Some(n)`).
 fn change(a: &Args, target: Option<Option<u32>>) -> Res {
-    let env = build_env(a).map_err(|e| (2, e))?;
+    let env = build_env_w(a).map_err(|e| (2, e))?;
     let plan = match target {
         None => apply::preview(&env),
         Some(n) => apply::preview_rollback(&env, n),
@@ -565,7 +579,7 @@ fn change(a: &Args, target: Option<Option<u32>>) -> Res {
 /// `flynnos config migrate`: flynnos.toml from the live flynnosd.toml, the
 /// old file kept; `--undo` puts it all back.
 fn config_migrate_cmd(a: &Args) -> Res {
-    let env = build_env(a).map_err(|e| (2, e))?;
+    let env = build_env_w(a).map_err(|e| (2, e))?;
     let flynnosd = a
         .val("--flynnosd")
         .map(PathBuf::from)

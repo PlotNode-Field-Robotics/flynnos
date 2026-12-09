@@ -270,19 +270,28 @@ pub fn resolve_author(
     if !is_root {
         return Ok(env_author.or(user).unwrap_or("unknown").to_string());
     }
-    if let Some(n) = loginuid.filter(|u| *u != u32::MAX).and_then(name_of) {
-        return Ok(n);
-    }
+    let login = loginuid.filter(|u| *u != u32::MAX);
+    let login_name = login.and_then(name_of);
     let sudo_name = sudo_uid
         .and_then(|u| u.parse::<u32>().ok())
         .and_then(name_of)
         .or_else(|| sudo_user.map(String::from));
-    match sudo_name {
-        Some(n) if n == "flynn" => Err(
+    let sudo_uid_n = sudo_uid.and_then(|u| u.parse::<u32>().ok());
+    match (login_name, sudo_name) {
+        // the login uid survives `sudo -iu` and `su`: bare flynn only when
+        // sudo is missing or is the same person
+        (Some(l), None) => Ok(l),
+        (Some(l), Some(_)) if sudo_uid_n.is_none() || sudo_uid_n == login => Ok(l),
+        (Some(l), Some(sn)) if sn == l => Ok(l),
+        (Some(l), Some(sn)) if sn == "flynn" => Err(format!(
+            "the name flynn is reserved for the owner's own login; sudo's say-so is not proof (login {l})"
+        )),
+        (Some(l), Some(sn)) => Ok(format!("{sn} (sudo; login {l})")),
+        (None, Some(n)) if n == "flynn" => Err(
             "the name flynn is reserved for the owner's own login; sudo's say-so is not proof"
                 .into(),
         ),
-        Some(n) => Ok(format!("{n} (as reported by sudo)")),
-        None => Ok("root (login user unknown)".into()),
+        (None, Some(n)) => Ok(format!("{n} (as reported by sudo)")),
+        (None, None) => Ok("root (login user unknown)".into()),
     }
 }

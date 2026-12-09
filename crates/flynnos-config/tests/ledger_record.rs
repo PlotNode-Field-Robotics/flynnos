@@ -342,7 +342,7 @@ fn the_owner_socket_client_sends_the_checkpoint_and_reads_the_answer() {
     );
     // nobody listening: an error, which stops the apply
     let none = OwnerSocket::new(t.path("nothing")).record(&c).unwrap_err();
-    assert!(none.contains("cannot"), "{none}");
+    assert!(none.contains("cannot look at"), "{none}");
 }
 
 #[test]
@@ -591,6 +591,47 @@ fn authors_come_from_the_login_uid_not_the_environment() {
     assert_eq!(
         resolve_author(true, Some(1001), passwd, None, None, None, None).unwrap(),
         "flynn"
+    );
+    // his login uid with the same sudo uid is still flynn
+    assert_eq!(
+        resolve_author(
+            true,
+            Some(1001),
+            passwd,
+            Some("1001"),
+            Some("flynn"),
+            None,
+            None
+        )
+        .unwrap(),
+        "flynn"
+    );
+    // an agent started from his login and sudo'd to another user is not bare flynn
+    assert_eq!(
+        resolve_author(
+            true,
+            Some(1001),
+            passwd,
+            Some("1000"),
+            Some("alice"),
+            None,
+            None
+        )
+        .unwrap(),
+        "alice (sudo; login flynn)"
+    );
+    // and flynn by sudo over someone else's login is refused
+    assert!(
+        resolve_author(
+            true,
+            Some(1000),
+            passwd,
+            Some("1001"),
+            Some("flynn"),
+            None,
+            None
+        )
+        .is_err()
     );
 }
 
