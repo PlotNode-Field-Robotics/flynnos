@@ -109,7 +109,7 @@ fn work(r: &mut Rig) -> (String, String) {
         json!([
             {"op":"create","kind":"task","fields":{"subject":"alpha work","status":"doing"}},
             {"op":"create","kind":"task","fields":{"subject":"alpha chore"}},
-            {"op":"create","kind":"decision","fields":{"title":"alpha choice","status":"decided"}},
+            {"op":"create","kind":"decision","fields":{"title":"alpha choice","status":"decided","decided_at":"2026-12-09","source":"synthetic test"}},
         ]),
     );
     let v = r.version("FT-2");
