@@ -137,6 +137,56 @@ pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
     }
 }
 
+/// The refusal a client prints when this user cannot reach the ledger's data
+/// dir (or the run directory in it): names the data dir and says what to do,
+/// because an MCP client only shows "Connection closed" and hides stderr.
+fn no_access(ledger: &Path, why: &str) -> String {
+    let data_dir = ledger.parent().unwrap_or(Path::new("."));
+    format!(
+        "this user (uid {}) cannot use the data dir {}: {why}. Run flynnos-mcp as the service user \
+         that owns the data dir, or connect with the dedicated key (the remote/HTTP endpoint) \
+         instead of opening the ledger files directly",
+        euid(),
+        data_dir.display()
+    )
+}
+
+/// Check, before any hub is started, that this user can reach the ledger's
+/// data dir and its run directory, so a permission problem is a clear refusal
+/// naming the data dir and not an unexplained exit (R7: the 12-06 Stage 0
+/// bridge "Connection closed").
+pub fn preflight(ledger: &Path) -> Result<(), String> {
+    let run = run_dir(ledger);
+    match std::fs::symlink_metadata(&run) {
+        Ok(m) if m.uid() != euid() => Err(no_access(
+            ledger,
+            &format!("{} belongs to another user", run.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // the run directory is made on first start: the data dir must be writable
+            let dir = ledger.parent().unwrap_or(Path::new("."));
+            let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())
+                .map_err(|e| e.to_string())?;
+            // SAFETY: `c` is a valid NUL-terminated path for the call.
+            let ok = unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } == 0;
+            if ok {
+                Ok(())
+            } else {
+                Err(no_access(
+                    ledger,
+                    &format!(
+                        "cannot create {} ({})",
+                        run.display(),
+                        io::Error::last_os_error()
+                    ),
+                ))
+            }
+        }
+        Err(e) => Err(no_access(ledger, &format!("{}: {e}", run.display()))),
+    }
+}
+
 /// Create the run directory (mode 0700) or check an existing one: a real
 /// directory (not a link), owned by this user, with no group or other access.
 /// An existing directory with looser bits is tightened, since only its owner

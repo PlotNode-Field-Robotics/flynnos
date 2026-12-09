@@ -348,6 +348,9 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
         start: Some((exe, args)),
         patience: std::time::Duration::from_secs(30),
     };
+    if let Err(e) = hub::preflight(&opts.ledger) {
+        die(&e);
+    }
     eprintln!(
         "flynnos-mcp: stdio, read_only={}, via the shared ledger service",
         o.read_only
