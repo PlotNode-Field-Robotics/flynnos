@@ -15,7 +15,7 @@ flynnos-periscope run --config /etc/flynnos/periscope.toml
 
 ```toml
 interval_s = 60                                        # 30 to 3600
-state_dir = "/var/lib/flynnos/periscope"               # absolute
+state_dir = "/var/lib/flynnos-periscope"               # absolute
 token_file = "/etc/flynnos/secrets/github-readonly"    # absolute; mode 0600 or 0400, owned by the service user
 [repos]
 "example-org/app" = "core"                             # owner/name = team; 1 to 20 repositories

@@ -3,8 +3,13 @@
 # events.jsonl. Settings: /etc/flynnos/periscope.toml (`flynnos-periscope
 # check-config --config ...` before installing). GEM: flynnos-periscope run.
 #
-# It runs as the hub's user `flynnos`, which owns the read-only token file
-# (mode 0600) named by `token_file`; the token is never logged. It reaches only
+# It runs as its own user `flynnos-periscope`, which alone owns the read-only
+# token file (mode 0600) named by `token_file`; the token is never logged. The
+# hub's data dir is hidden from it, and the hub cannot read the token. The hub's
+# user `flynnos` is in the `flynnos-periscope` group, so it can read the state
+# (0640, dir 0750). The config's `state_dir` must be /var/lib/flynnos-periscope
+# (the only writable place) and flynnosd's periscope_state
+# /var/lib/flynnos-periscope/state.json. It reaches only
 # api.github.com over HTTPS. GitHub's addresses change, so the unit does not
 # pin IP ranges; the program itself refuses any other host, redirects and proxies.
 [Unit]
@@ -16,12 +21,15 @@ ConditionPathExists=/etc/flynnos/periscope.toml
 
 [Service]
 Type=simple
-User=flynnos
-Group=flynnos
+User=flynnos-periscope
+Group=flynnos-periscope
 Environment=TZ=UTC
 ExecStart=/usr/local/bin/flynnos-periscope run --config /etc/flynnos/periscope.toml
 Restart=on-failure
 RestartSec=30s
+# a start error (bad settings, the rate cap, an unreadable token) exits 1:
+# do not retry that forever, the journal says why
+RestartPreventExitStatus=1
 
 # --- sandbox -----------------------------------------------------------
 NoNewPrivileges=yes
@@ -31,10 +39,10 @@ PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
-# only its own state dir is writable; the rest of the hub's data is hidden
-StateDirectory=flynnos/periscope
+# only its own state dir is writable; the hub's data is not even visible
+StateDirectory=flynnos-periscope
 StateDirectoryMode=0750
-ReadWritePaths=/var/lib/flynnos/periscope
+InaccessiblePaths=/var/lib/flynnos
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
