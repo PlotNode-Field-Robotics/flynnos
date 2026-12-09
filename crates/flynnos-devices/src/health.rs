@@ -29,6 +29,13 @@ pub const CONFIRM_S: u64 = 5;
 pub const DEFAULT_TIMEOUT_MS: u64 = 2_000;
 /// The least time between two "last seen" writes for one target.
 pub const SEEN_EVERY_S: u64 = 900;
+/// The least time between two ledger readings of a state change for one
+/// target, so a flapping target cannot flood its asset's log. A Down -> Up
+/// after an alert always gets its reading.
+pub const READING_EVERY_S: u64 = 300;
+/// "Updating" longer than this counts as down for alerting: an update that
+/// never ends is a problem somebody should look at.
+pub const UPDATING_CAP_S: u64 = 1_800;
 
 /// The four things checked, in order (cheapest first).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -415,16 +422,64 @@ pub trait Reach: Send + Sync {
     fn reach(&self, host: &str, port: u16, timeout: Duration) -> Result<u64, String>;
 }
 
+/// Name lookups running now (see [`lookup_within`]).
+static LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The most name lookups left running at once.
+const LOOKUPS_MAX: usize = 8;
+
+/// Run a name lookup, waiting for it no longer than `timeout`. The system
+/// resolver has no deadline of its own, so it runs on a thread; one still
+/// stuck inside the resolver is left to finish alone.
+///
+/// At most [`LOOKUPS_MAX`] lookups run at once: a resolver that never returns
+/// must not pile up one thread per check on a small box. Past that the check
+/// fails ("name lookup busy") until one of them ends.
+fn lookup_within<F>(f: F, timeout: Duration) -> Result<Vec<std::net::SocketAddr>, String>
+where
+    F: FnOnce() -> std::io::Result<Vec<std::net::SocketAddr>> + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+    if LOOKUPS.fetch_add(1, Ordering::SeqCst) >= LOOKUPS_MAX {
+        LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+        return Err("name lookup busy".into());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("up-lookup".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let r = f();
+            LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+            let _ = tx.send(r);
+        });
+    if spawned.is_err() {
+        LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+        return Err("name lookup could not start".into());
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(a)) => Ok(a),
+        Ok(Err(_)) => Err("name not found".into()),
+        Err(_) => Err("name lookup timed out".into()),
+    }
+}
+
 /// A TCP connect: the port answering is the proof, the time is the latency.
 /// (ICMP needs raw sockets or root; a port that answers says more.)
 pub struct TcpReach;
 
 impl Reach for TcpReach {
     fn reach(&self, host: &str, port: u16, timeout: Duration) -> Result<u64, String> {
-        let addrs: Vec<_> = (host, port)
-            .to_socket_addrs()
-            .map_err(|_| "name not found".to_string())?
-            .collect();
+        // an address needs no lookup (and no thread)
+        let addrs = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => vec![std::net::SocketAddr::new(ip, port)],
+            Err(_) => {
+                let name = host.to_string();
+                lookup_within(
+                    move || (name.as_str(), port).to_socket_addrs().map(|a| a.collect()),
+                    timeout,
+                )?
+            }
+        };
         if addrs.is_empty() {
             return Err("name not found".into());
         }
@@ -594,6 +649,10 @@ pub enum Effect {
         to: State,
         why: Option<String>,
         at_ms: i64,
+        /// Write a ledger reading for it. False when this target already had
+        /// one within [`READING_EVERY_S`] (a flapping target); the change is
+        /// still logged and still closes a question.
+        record: bool,
     },
     /// The target answered: its asset's "last seen".
     Seen {
@@ -610,7 +669,12 @@ pub enum Effect {
         since_ms: i64,
     },
     /// It is fine again: close that question.
-    Clear { id: String, name: String },
+    Clear {
+        id: String,
+        name: String,
+        /// What it is now: Up, or Updating (not a problem, but not "back").
+        to: State,
+    },
 }
 
 struct Tracker {
@@ -629,6 +693,10 @@ struct Tracker {
     confirming: bool,
     next_due_ms: i64,
     alerted: bool,
+    updating_since_ms: Option<i64>,
+    reading_written_ms: Option<i64>,
+    /// The state the last ledger reading left it in (Unknown before any).
+    recorded: State,
 }
 
 /// What one target looks like right now, for `get @health` and PORTAL.
@@ -662,7 +730,7 @@ impl TargetStatus {
             "state": self.state.as_str(),
             "word": self.state.word(),
             "important": self.important,
-            "gem": format!("gem://config-key/{}", "flynnosd.target.id"),
+            "gem": "registry/health",
         });
         let o = v.as_object_mut().expect("object");
         if let Some(w) = &self.why {
@@ -730,6 +798,9 @@ impl Monitor {
                     confirming: false,
                     next_due_ms: now_ms,
                     alerted: false,
+                    updating_since_ms: None,
+                    reading_written_ms: None,
+                    recorded: State::Unknown,
                 })
                 .collect(),
             up,
@@ -814,7 +885,27 @@ impl Monitor {
         }
         let from = t.state;
         t.why = r.why.clone();
+        if r.state == State::Updating {
+            t.updating_since_ms.get_or_insert(now_ms);
+        } else {
+            t.updating_since_ms = None;
+        }
         if r.state != from {
+            // a flapping target gets one reading per window, except the
+            // recovery of a target Flynn was asked about
+            // (the first answer after a start is not a flap and does not
+            // use the window up)
+            let recovery = from == State::Down && r.state == State::Up && t.alerted;
+            let record = recovery
+                || from == State::Unknown
+                || t.reading_written_ms
+                    .is_none_or(|w| now_ms - w >= (READING_EVERY_S * 1000) as i64);
+            if record && from != State::Unknown {
+                t.reading_written_ms = Some(now_ms);
+            }
+            if record {
+                t.recorded = r.state;
+            }
             t.state = r.state;
             t.last_change_ms = Some(now_ms);
             fx.push(Effect::Transition {
@@ -825,8 +916,34 @@ impl Monitor {
                 to: r.state,
                 why: r.why.clone(),
                 at_ms: now_ms,
+                record,
             });
+        } else if t.recorded != State::Unknown
+            && t.recorded != t.state
+            && t.reading_written_ms
+                .is_none_or(|w| now_ms - w >= (READING_EVERY_S * 1000) as i64)
+        {
+            // a flap left the ledger on a state it is no longer in (say the
+            // last change written was Down -> Up, and it is Down again): once
+            // the window is over, write where it settled
+            fx.push(Effect::Transition {
+                id: t.cfg.id.clone(),
+                name: t.cfg.name.clone(),
+                asset: t.cfg.asset.clone(),
+                from: t.recorded,
+                to: t.state,
+                why: t.why.clone(),
+                at_ms: now_ms,
+                record: true,
+            });
+            t.reading_written_ms = Some(now_ms);
+            t.recorded = t.state;
         }
+        // "Updating" for too long is a problem too (for the alert only: the
+        // state stays Updating, and the checks keep their normal rhythm)
+        let stuck = r.state == State::Updating
+            && t.updating_since_ms
+                .is_some_and(|u| now_ms - u >= (UPDATING_CAP_S * 1000) as i64);
         if r.state.is_bad() {
             t.fails = t.fails.saturating_add(1);
             t.bad_since_ms.get_or_insert(now_ms);
@@ -847,11 +964,23 @@ impl Monitor {
             t.fails = 0;
             t.bad_since_ms = None;
             t.next_due_ms = now_ms + base;
-            if t.alerted {
+            if stuck {
+                if t.cfg.important && !t.alerted {
+                    t.alerted = true;
+                    fx.push(Effect::Raise {
+                        id: t.cfg.id.clone(),
+                        name: t.cfg.name.clone(),
+                        state: r.state,
+                        why: Some("still updating".into()),
+                        since_ms: t.updating_since_ms.unwrap_or(now_ms),
+                    });
+                }
+            } else if t.alerted {
                 t.alerted = false;
                 fx.push(Effect::Clear {
                     id: t.cfg.id.clone(),
                     name: t.cfg.name.clone(),
+                    to: r.state,
                 });
             }
         }
@@ -1464,15 +1593,177 @@ port = 445
 
     #[test]
     fn tcp_reach_tells_open_from_closed() {
+        // open: a listener we hold for the whole test
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let ok = TcpReach.reach("127.0.0.1", port, Duration::from_secs(2));
         assert!(ok.is_ok(), "{ok:?}");
-        drop(l);
-        let r = TcpReach.reach("127.0.0.1", port, Duration::from_secs(2));
-        assert_eq!(r, Err("connection refused".to_string()));
-        let r = TcpReach.reach("no-such-host.invalid", 80, Duration::from_millis(500));
+        // closed: a socket bound but never listening refuses connections on
+        // every platform, and nobody else can take its port while it is held
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let closed = s.local_addr().unwrap().port();
+        let r = TcpReach.reach("127.0.0.1", closed, Duration::from_secs(2));
+        assert!(r.is_err(), "{r:?}");
+        // a name that cannot be looked up is an error whatever the resolver says
+        let r = TcpReach.reach("not an address", 80, Duration::from_millis(500));
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    #[test]
+    fn a_name_lookup_that_hangs_is_given_up_on() {
+        let t = Instant::now();
+        let r = lookup_within(
+            || {
+                std::thread::sleep(Duration::from_secs(5));
+                Ok(Vec::new())
+            },
+            Duration::from_millis(100),
+        );
+        assert_eq!(r, Err("name lookup timed out".to_string()));
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let r = lookup_within(|| Err(std::io::Error::other("no")), Duration::from_secs(1));
         assert_eq!(r, Err("name not found".to_string()));
+    }
+
+    #[test]
+    fn a_flapping_target_gets_one_reading_per_window() {
+        let mut m = mon(false);
+        m.record(0, up(), 0);
+        let rec = |fx: &[Effect]| {
+            fx.iter().find_map(|e| match e {
+                Effect::Transition { record, .. } => Some(*record),
+                _ => None,
+            })
+        };
+        let mut t = 60_000;
+        // down, up, down, up inside five minutes: only the first change is
+        // recorded (the first answer after the start does not count)
+        let mut seen = Vec::new();
+        for r in [down(), down(), up(), down(), down(), up()] {
+            let fx = m.record(0, r, t);
+            if let Some(x) = rec(&fx) {
+                seen.push(x);
+            }
+            t += 5_000;
+        }
+        assert_eq!(seen, [true, false, false, false], "{seen:?}");
+        // after the window the next change is recorded again
+        m.record(0, down(), 400_000);
+        let fx = m.record(0, down(), 405_000);
+        assert_eq!(rec(&fx), Some(true));
+    }
+
+    #[test]
+    fn a_flap_that_settles_down_gets_its_reading_after_the_window() {
+        let mut m = mon(false);
+        m.record(0, up(), 0);
+        let written = |fx: &[Effect]| {
+            fx.iter()
+                .filter_map(|e| match e {
+                    Effect::Transition {
+                        from,
+                        to,
+                        record: true,
+                        ..
+                    } => Some((*from, *to)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // up -> down (written), down -> up (held back), up -> down (held back)
+        m.record(0, down(), 60_000);
+        assert_eq!(
+            written(&m.record(0, down(), 65_000)),
+            [(State::Up, State::Down)]
+        );
+        assert!(written(&m.record(0, up(), 70_000)).is_empty());
+        m.record(0, down(), 75_000);
+        assert!(written(&m.record(0, down(), 80_000)).is_empty());
+        // still down inside the window: nothing yet (the ledger says Down,
+        // which is where it is)
+        assert!(written(&m.record(0, down(), 200_000)).is_empty());
+        // a flap that ends Up: held back, then written once the window is over
+        assert!(written(&m.record(0, up(), 210_000)).is_empty());
+        assert!(written(&m.record(0, up(), 300_000)).is_empty());
+        assert_eq!(
+            written(&m.record(0, up(), 366_000)),
+            [(State::Down, State::Up)]
+        );
+        // and only once
+        assert!(written(&m.record(0, up(), 400_000)).is_empty());
+    }
+
+    #[test]
+    fn recovery_after_an_alert_is_always_recorded() {
+        let mut m = mon(true);
+        m.record(0, up(), 0);
+        m.record(0, down(), 30_000);
+        m.record(0, down(), 35_000);
+        let fx = m.record(0, down(), 35_000 + 300_000);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Raise { .. })));
+        // a change a moment ago would normally hold the next one back
+        let fx = m.record(0, up(), 35_000 + 301_000);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::Transition {
+                from: State::Down,
+                to: State::Up,
+                record: true,
+                ..
+            }
+        )));
+    }
+
+    fn updating() -> Reading {
+        Reading {
+            state: State::Updating,
+            why: Some("update".into()),
+            failed: None,
+            latency_ms: None,
+            seen: false,
+            version: None,
+        }
+    }
+
+    #[test]
+    fn updating_too_long_counts_as_down_for_alerting() {
+        let mut m = mon(true);
+        m.record(0, up(), 0);
+        let cap = (UPDATING_CAP_S * 1000) as i64;
+        let fx = m.record(0, updating(), 1_000);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Raise { .. })));
+        let fx = m.record(0, updating(), 1_000 + cap - 1);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Raise { .. })));
+        let fx = m.record(0, updating(), 1_000 + cap);
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                Effect::Raise {
+                    state: State::Updating,
+                    since_ms: 1_000,
+                    ..
+                }
+            )),
+            "{fx:?}"
+        );
+        // once only, and the state stays Updating
+        assert!(m.record(0, updating(), 1_000 + cap + 60_000).is_empty());
+        assert_eq!(m.status()[0].state, State::Updating);
+        // done: the question closes, as "updating" no longer
+        let fx = m.record(0, up(), 1_000 + cap + 120_000);
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::Clear { to: State::Up, .. }))
+        );
+        // an ordinary target never raises
+        let mut m = mon(false);
+        m.record(0, up(), 0);
+        m.record(0, updating(), 1_000);
+        assert!(
+            !m.record(0, updating(), 1_000 + cap)
+                .iter()
+                .any(|e| matches!(e, Effect::Raise { .. }))
+        );
     }
 
     #[test]

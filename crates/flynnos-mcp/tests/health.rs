@@ -129,14 +129,44 @@ fn health_lists_every_target_worst_first() {
 #[test]
 fn one_target_and_a_field_pick() {
     let c = core(Some(board()));
+    // one target by id; the unknown one is reported as missing, not listed
     let (sc, err) = get(
         &c,
         json!(["@health/ha-yellow", "@health/nope"]),
         &Ident::default(),
     );
     assert!(!err, "{sc}");
-    assert_eq!(sc["items"][0]["fields"]["name"], "HA Yellow");
-    assert!(sc["items"].as_array().unwrap().len() == 1 || sc["items"][1].get("fields").is_none());
+    let items = sc["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{sc}");
+    assert_eq!(items[0]["id"], "@health/ha-yellow");
+    assert_eq!(items[0]["fields"]["name"], "HA Yellow");
+    assert_eq!(sc["not_found"], json!(["@health/nope"]), "{sc}");
+
+    // `fields` keeps exactly the keys asked for, on one target and on the list
+    let r = c.call(
+        "get",
+        json!({"ids": ["@health/ha-yellow"], "fields": ["state", "latency_ms"]})
+            .as_object()
+            .cloned(),
+        &Ident::default(),
+    );
+    let sc = r.structured_content.unwrap();
+    let f = sc["items"][0]["fields"].as_object().unwrap();
+    let mut keys: Vec<&str> = f.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["latency_ms", "state"], "{sc}");
+    assert_eq!(f["state"], "up");
+    assert_eq!(f["latency_ms"], 18);
+
+    let r = c.call(
+        "get",
+        json!({"ids": ["@health"], "fields": ["worst"]})
+            .as_object()
+            .cloned(),
+        &Ident::default(),
+    );
+    let sc = r.structured_content.unwrap();
+    assert_eq!(sc["items"][0]["fields"], json!({"worst": "down"}), "{sc}");
 }
 
 #[test]
