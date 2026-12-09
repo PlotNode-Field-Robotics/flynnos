@@ -174,7 +174,8 @@ pub fn questions(tools: &[Tool], brief: &Value) -> Result<Vec<Question>, String>
             id: "brief-session",
             ask: "In the sample brief, what is the session id?".into(),
             expected: session.to_string(),
-            candidates: vec![session.to_string()],
+            // a decoy, so an answer naming two session ids is not "lenient"
+            candidates: vec![session.to_string(), "s-0-0000".into()],
         },
     ])
 }

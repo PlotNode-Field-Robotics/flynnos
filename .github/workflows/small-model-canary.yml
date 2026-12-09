@@ -33,7 +33,7 @@ defaults:
     shell: bash
 
 concurrency:
-  group: small-model-canary
+  group: small-model-canary-${{ github.event_name }}
   cancel-in-progress: false
 
 env:
@@ -165,8 +165,8 @@ jobs:
           now="$RUNNER_TEMP/now/result.json"
           prev="$RUNNER_TEMP/prev/result.json"
 
-          # The last successful run's result (this run is still in progress).
-          prev_id=$(gh run list --repo "$repo" --workflow small-model-canary.yml --status success \
+          # The last successful scheduled run's result (never a PR run, which may be fork code).
+          prev_id=$(gh run list --repo "$repo" --workflow small-model-canary.yml --status success --event schedule \
             --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)
           if [ -n "$prev_id" ]; then
             gh run download "$prev_id" --repo "$repo" -n canary-result -D "$RUNNER_TEMP/prev" 2>/dev/null || true
