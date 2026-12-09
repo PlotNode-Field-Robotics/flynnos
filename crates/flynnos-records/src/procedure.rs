@@ -94,9 +94,12 @@ pub fn hidden_char(c: char) -> bool {
 
 /// The first hidden character in `text` and its line: a [`hidden_char`], or
 /// a carriage return not followed by a newline (a lone one makes a terminal
-/// write over the text before it).
+/// write over the text before it). A byte-order mark as the very first
+/// character is the file's encoding mark, not text, and is allowed there
+/// only.
 fn first_hidden(text: &str) -> Option<(usize, char)> {
     let mut line = 1;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut it = text.chars().peekable();
     while let Some(c) = it.next() {
         if c == '\n' {
@@ -133,8 +136,10 @@ pub fn check_file(path: &str, bytes: &[u8]) -> Result<String, String> {
 }
 
 /// `text` with every hidden character (a lone carriage return too) written
-/// as `<U+XXXX>`, and whether there was one (for the owner's `show`).
+/// as `<U+XXXX>`, and whether there was one (for the owner's `show`). A
+/// leading byte-order mark is allowed ([`text_ok`]) and left out.
 pub fn visible(text: &str) -> (String, bool) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut out = String::with_capacity(text.len());
     let mut any = false;
     let mut it = text.chars().peekable();
@@ -987,6 +992,12 @@ mod tests {
         let fine = "---\r\nname: orient\r\ndescription: d \u{00E9}\u{4E2D}\t\r\n---\r\nok\n";
         assert!(parse_skill_md(fine).is_ok());
         assert_eq!(visible(fine), (fine.to_owned(), false));
+        // a byte-order mark only as the very first character
+        assert!(check_file("a.md", "\u{feff}ok\n".as_bytes()).is_ok());
+        assert_eq!(visible("\u{feff}ok\n"), ("ok\n".to_owned(), false));
+        for late in ["a\u{feff}\n", "\u{feff}\u{feff}a\n", "\n\u{feff}"] {
+            assert!(text_ok(late).is_err(), "{late:?}");
+        }
         // a carriage return only before a newline
         for lone in ["a\rb\n", "a\r", "\r\r\n"] {
             let e = text_ok(lone).unwrap_err();

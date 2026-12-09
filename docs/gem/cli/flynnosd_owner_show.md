@@ -23,7 +23,7 @@ Lines starting `!!!` need your eye before you confirm:
 - the `SKILL.md` fails the check, or names another procedure;
 - the record's digest is not its own.
 
-All the text is shown up to 1 MiB. A file past that says `NOT SHOWN` with the command that prints it alone; read it before you confirm.
+All the text is shown up to 1 MiB. A file past that says `NOT SHOWN` with the command that prints it alone; read it before you confirm. With a path, that file is printed with `SKILL.md`, and the others are listed.
 
 The proof is the same as `owner confirm`: being root on this box, until FLYNN KEY (Touch ID) exists. It only reads. Never reachable over MCP or HTTP.
 

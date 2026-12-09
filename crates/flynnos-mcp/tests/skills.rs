@@ -290,8 +290,9 @@ fn get_skill_serves_only_what_the_owner_confirmed() {
     assert_eq!(l["procedures"][0]["name"], "work-ticket");
     assert_eq!(l["procedures"][0]["digest"], digest.as_str());
     // a malformed id is not a skill
-    let g = t.ok("get", json!({"ids": ["@skill/Work"]}));
-    assert!(!g["not_found"].is_null(), "{g}");
+    let (g, err) = t.call("get", json!({"ids": ["@skill/Work"]}));
+    assert!(err, "{g}");
+    assert_eq!(g["error"]["not_found"], json!(["@skill/Work"]), "{g}");
     // a load is on the log feed
     let tail = t.core.logs.tail(&iotower::Filter::default(), None, 200);
     assert!(

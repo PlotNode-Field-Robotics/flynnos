@@ -436,7 +436,8 @@ pub fn show_procedure(
     for x in order {
         let mut row = x.to_json();
         let skill = x.path == SKILL_FILE;
-        let wanted = path.is_none_or(|p| p == x.path);
+        // SKILL.md is always shown: it is what a reader of the skill sees
+        let wanted = skill || path.is_none_or(|p| p == x.path);
         let cap = if skill {
             procedure::MAX_SKILL_MD
         } else {
