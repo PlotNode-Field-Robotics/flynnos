@@ -103,7 +103,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search, list and count items (tasks, epics, tickets) by kind, status, tag, text, blocked, closed or filter. Returns rows (v = expected_version) and cursor. Examples: {\"queries\":[{\"text\":\"login\"}]}; {\"queries\":[{\"filter\":{\"updated\":{\"gte\":\"2026-12-01\"}}}]} (updated: ms or home-zone date). view:logs = log feed.".into(),
+            description: "Search, list, count items (tasks, epics, tickets) by kind, status, tag, text, blocked or closed. Rows: v = expected_version. Example: {\"queries\":[{\"filter\":{\"updated\":{\"gte\":\"2026-12-01\"}}}]}. view:logs: logs.".into(),
             schema: {
                 // Everything is a batch: one query is a one-item list. The
                 // Query schema is inline (it is used once; no $ref needed).
@@ -126,7 +126,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "get",
             title: "Get items by id (several at once)",
-            description: "Get (read, open, load) up to 50 items by id: details, current version. views: summary (default), work (to act: links, blockers, children, live claim, last comment), full (every field and stamp), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\",\"FT-3\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. Registry @system: this machine's CPU, memory, disk, power and links (full adds sparklines). @logs: log counts. @devices: device list; @device/<id>: its ops. @view/sha256:<hex>: a stored file in the viewer (/page/N, /text). Also @kinds, @categories, @tags, @sessions. Read-only.".into(),
+            description: "Get (read, open, load) up to 50 items by id: details, current version. views: summary (default), work (to act: links, blockers, children, claim, last comment), full (every field), history (recent changes). Every item returns v. Examples: {\"ids\":[\"FT-12\"]}; {\"ids\":[\"FT-1\",\"FT-2\"],\"view\":\"work\"}; {\"ids\":[\"FT-12\"],\"view\":\"full\",\"fields\":[\"title\",\"status\"]}. @system: this machine's CPU, memory, disk, power, links (full: sparklines). @logs: log counts. @devices: device list; @device/<id>: its ops. @view/sha256:<hex>: a stored file (/page/N, /text). Also @kinds, @categories, @tags, @sessions. Read-only.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "view":{"type":"string","enum":["summary","work","full","history"]},
@@ -153,7 +153,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "plan",
             title: "Plan a batch of changes (preview, nothing is written)",
-            description: "Preview (dry run) up to 200 ops; nothing is written, all or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo, device ({\"op\":\"device\",\"device\",\"action\",\"args\",\"why\"}; alone, see @devices). Examples: {\"op\":\"create\",\"kind\":\"task\",\"fields\":{...},\"as\":\"$e1\"}; {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"link\",\"from\":\"FT-5\",\"type\":\"blocks\",\"to\":\"FT-6\"}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, unlinks need expected_version from a read; tag, untag, link do not.".into(),
+            description: "Preview (dry run) up to 200 ops; nothing is written, all or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo, device ({\"op\":\"device\",\"device\",\"action\",\"args\",\"why\"}; alone, see @devices). Examples: {\"op\":\"create\",\"kind\":\"task\",\"fields\":{...}}; {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, unlinks need expected_version from a read; tag, untag, link do not.".into(),
             schema: obj(json!({
                 "ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},
                 "claim":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}},"description":"Claim you hold, if the items are claimed."},
@@ -171,7 +171,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "claim",
             title: "Claim items (a lease) or renew one",
-            description: "Claim (lock, reserve, take, assign, own) items with a lease so others cannot change them until it expires. Returns claim id, a token (keep it) and a generation per item. Same idempotency_key: same token while the lease lives (memory only; lost on restart). Writes to claimed items must present the claim; a lapsed lease someone else took is refused as stale_generation. Example: {\"ids\":[\"FT-12\"],\"idempotency_key\":\"k-1a2b3c4d\"}; renew: {\"renew\":{\"id\":\"cl-3\",\"token\":\"...\"},\"idempotency_key\":\"k-5e6f7a8b\"}.".into(),
+            description: "Claim (lock, reserve, take, assign, own) items with a lease so others cannot change them until it expires. Returns claim id, a token (keep it) and a generation per item. Same idempotency_key: same token while the lease lives (memory only). Writes to claimed items must present the claim; a lapsed lease someone else took is stale_generation. Example: {\"ids\":[\"FT-12\"],\"idempotency_key\":\"k-1a2b3c4d\"}; renew: {\"renew\":{\"id\":\"cl-3\",\"token\":\"...\"},\"idempotency_key\":\"k-5e6f7a8b\"}.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "ttl_s":{"type":"integer","minimum":1,"maximum":3600,"description":"Lease length (default 900)."},
@@ -184,7 +184,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "release",
             title: "Release claims (one or many, all or nothing)",
-            description: "Release (unlock, free, return, hand back, done) a lease you hold: one claim, or up to 50 at once, each with its token (over MCP the token is always needed). Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"reason\":\"done\",\"idempotency_key\":\"k-9d8c7b6a\"}. Batch, all or nothing under one key (one bad or duplicate claim refuses all and names each problem): {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"},{\"claim\":\"cl-4\",\"token\":\"...\"}],\"idempotency_key\":\"k-9d8c7b6c\"}.".into(),
+            description: "Release (unlock, free, return, hand back, done) a lease you hold: one claim, or up to 50, each with its token. Example: {\"claim\":\"cl-3\",\"token\":\"...\",\"reason\":\"done\",\"idempotency_key\":\"k-9d8c7b6a\"}. Batch, all or nothing under one key (one bad claim refuses all, naming each): {\"claims\":[{\"claim\":\"cl-3\",\"token\":\"...\"},{\"claim\":\"cl-4\",\"token\":\"...\"}],\"idempotency_key\":\"k-9d8c7b6c\"}.".into(),
             schema: obj(json!({
                 "claim":{"type":"string"},"token":{"type":"string"},
                 "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},
@@ -195,7 +195,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "comment",
             title: "Add comments (append-only, one or many)",
-            description: "Append a note to an item, or up to 50 notes to many items in one call. Never locked, never edits anything, merges with any other writer. Example: {\"id\":\"FT-12\",\"body\":\"Blocked on the schema; see FT-1.\",\"idempotency_key\":\"k-aa11bb22\"}. Batch, all or nothing under one key (one bad id or body refuses all and names each problem; the same item may appear more than once): {\"comments\":[{\"id\":\"FT-12\",\"body\":\"Blocked on the schema.\"},{\"id\":\"FT-13\",\"body\":\"Done in PR 7.\"}],\"idempotency_key\":\"k-aa11bb23\"}.".into(),
+            description: "Append a note to an item, or up to 50 notes to many items in one call. Never locked, edits nothing, merges with any writer. Example: {\"id\":\"FT-12\",\"body\":\"Blocked on the schema; see FT-1.\",\"idempotency_key\":\"k-aa11bb22\"}. Batch, all or nothing under one key (one bad id or body refuses all, naming each; an item may repeat): {\"comments\":[{\"id\":\"FT-12\",\"body\":\"Blocked on the schema.\"},{\"id\":\"FT-13\",\"body\":\"Done in PR 7.\"}],\"idempotency_key\":\"k-aa11bb23\"}.".into(),
             schema: obj(json!({
                 "id":{"type":"string"},"body":{"type":"string","minLength":1,"maxLength":4000},
                 "comments":{"type":"array","minItems":1,"maxItems":50,"description":"Many comments at once; instead of id and body.","items":{"type":"object","additionalProperties":false,"required":["id","body"],"properties":{"id":{"type":"string"},"body":{"type":"string","minLength":1,"maxLength":4000}}}},
@@ -205,7 +205,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "upload",
             title: "Upload files (store attachments)",
-            description: "Upload (store, add) files as blobs to attach to tickets or other items; returns each blob id, size and sniffed type. Same bytes are stored once. Example, then attach with plan: {\"op\":\"attach\",\"id\":\"FT-12\",\"blob\":\"blob:sha256:...\",\"filename\":\"wiring.jpg\"}. A local file under the server's upload roots: {\"files\":[{\"path\":\"/home/me/scan.pdf\"}],\"idempotency_key\":\"k-up00001\"}. Inline, at most 1 MiB: {\"files\":[{\"base64\":\"iVBORw0...\",\"filename\":\"pic.png\"}],\"idempotency_key\":\"k-up00002\"}. Up to 20 files per call.".into(),
+            description: "Upload (store, add) files as blobs to attach to tickets or other items; returns blob id, size, type. Same bytes: stored once. Example, then attach with plan: {\"op\":\"attach\",\"id\":\"FT-12\",\"blob\":\"blob:sha256:...\",\"filename\":\"wiring.jpg\"}. A local file under the upload roots: {\"files\":[{\"path\":\"/home/me/scan.pdf\"}],\"idempotency_key\":\"k-up00001\"}. Inline, at most 1 MiB: {\"files\":[{\"base64\":\"iVBORw0...\",\"filename\":\"pic.png\"}],\"idempotency_key\":\"k-up00002\"}.".into(),
             schema: obj(json!({
                 "files":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"properties":{
                     "path":{"type":"string","maxLength":4096,"description":"Absolute path under an upload root."},

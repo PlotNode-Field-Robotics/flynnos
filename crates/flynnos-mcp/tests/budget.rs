@@ -26,6 +26,28 @@ fn token_budget_holds_and_snapshot_is_fresh() {
 }
 
 #[test]
+fn estimate_is_at_least_the_exact_counts() {
+    // R7 guard for the calibration (2026-12-09): each pair is the rendered
+    // character count of a tool and its exact count_tokens result. An
+    // estimate below an exact count let the refresh workflow fail on find
+    // after the offline check had passed. Fixed-length sample text keeps the
+    // pin independent of the tool descriptions, which change.
+    for (chars, exact) in [(1304_usize, 639_u64), (1219, 607)] {
+        let sample = "a".repeat(chars);
+        let est = budget::estimate_tokens(&sample);
+        assert!(
+            est >= exact,
+            "{chars} chars estimate {est} tokens, below the exact {exact}"
+        );
+        // headroom stays small: no more than 10% over
+        assert!(
+            est * 10 <= exact * 11,
+            "estimate {est} too far above {exact}"
+        );
+    }
+}
+
+#[test]
 fn limits_are_enforced() {
     // The checker itself: break each limit on a copy and see it fail.
     let catalog = tools::catalog();
@@ -37,8 +59,8 @@ fn limits_are_enforced() {
     stale.hash = "0".repeat(64);
     assert!(budget::check(&catalog, &instr, &stale).errors[0].contains("stale"));
 
-    // Exact counts fail above 600; estimates fail above the 570 margin
-    // (the estimate under-counted find by about 7%, so 571 could be 600+).
+    // Exact counts and estimates both fail above 600: the estimate is
+    // calibrated to be at least the exact count (see the calibration test).
     let mut fat = good.clone();
     fat.estimated = false;
     fat.tools[0].1 = budget::TOOL_MAX + 1;
@@ -56,7 +78,7 @@ fn limits_are_enforced() {
         budget::check(&catalog, &instr, &est)
             .errors
             .iter()
-            .any(|e| e.contains("max 570"))
+            .any(|e| e.contains("max 600"))
     );
     est.tools[0].1 = budget::TOOL_MAX_ESTIMATED;
     assert!(budget::check(&catalog, &instr, &est).errors.is_empty());

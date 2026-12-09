@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! tool-budget check      # offline: the same checks CI makes
-//! tool-budget estimate   # rewrite tool-tokens.json with chars/2.19 estimates
+//! tool-budget estimate   # rewrite tool-tokens.json with chars/1.96 estimates
 //!                        # (refuses to replace real counts without --force)
 //! tool-budget chars      # rendered characters per tool (to recalibrate)
 //! tool-budget refresh    # rewrite it with Anthropic count_tokens numbers

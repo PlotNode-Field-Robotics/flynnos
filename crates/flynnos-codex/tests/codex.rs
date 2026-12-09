@@ -231,6 +231,40 @@ fn similar_tags_warn() {
     assert!(w.contains("similar_tag"), "{w}");
 }
 
+/// FT-356: a `tag` op that adds a brand-new tag is not refused (flows that
+/// tag without a reason keep working) but the plan carries a `new_tag`
+/// warning that names the tag and asks for a reason; a reason answers it,
+/// and a known tag never warns.
+#[test]
+fn a_brand_new_tag_without_a_reason_warns_new_tag() {
+    let t = boot();
+    let id = t.article(json!({"title":"a"}));
+    let who = agent();
+    let warnings = |ops: Value| {
+        let p = t.tron.plan(&who, &ops, None).expect("not refused");
+        p.planned
+            .warnings
+            .iter()
+            .filter(|w| w.code == "new_tag")
+            .map(|w| w.message.clone())
+            .collect::<Vec<_>>()
+    };
+    let w = warnings(json!([{"op":"tag","id":id,"tags":["pinout-notes"]}]));
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(
+        w[0].contains("pinout-notes") && w[0].contains("reason"),
+        "{w:?}"
+    );
+    // a reason answers it
+    let w = warnings(
+        json!([{"op":"tag","id":id,"tags":["pinout-notes"],"reason":"no starter tag covers pinouts"}]),
+    );
+    assert!(w.is_empty(), "{w:?}");
+    // a starter tag is not new
+    let w = warnings(json!([{"op":"tag","id":id,"tags":["solar"]}]));
+    assert!(w.is_empty(), "{w:?}");
+}
+
 #[test]
 fn every_version_is_kept_with_diff_and_rollback() {
     let t = boot();

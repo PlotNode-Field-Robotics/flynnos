@@ -354,7 +354,13 @@ where
                 .map(str::to_owned),
             ..Default::default()
         };
+        // the items the call names, for the refusal's `legal_next`
+        let named = args
+            .as_ref()
+            .map(|m| result::named_ids(m, 5))
+            .unwrap_or_default();
         let r = self.dispatch_inner(name, args, who, &mut note);
+        let r = result::refine(name, &named, r);
         self.log_refused(name, who, &r);
         (r, note)
     }
@@ -856,6 +862,16 @@ where
     pub(crate) fn hist_json_pub(&self, v: &View, id: u64, h: &HistEntry) -> Value {
         let mut o = json!({"seq": h.seq, "v": vtok(h.version), "t": h.meta.t, "t_local": self.local(h.meta.t), "agent": h.meta.agent, "session": h.meta.session,
             "op": h.ev.name(), "changed": h.ev.changed(), "receipt": format!("rc-{}", h.meta.rc), "id": id_str(self, v, id)});
+        // a row an undo wrote names the receipt it undid
+        if let Some(u) = v
+            .journal
+            .get(&h.meta.rc)
+            .and_then(|j| j.blob.get("undoes"))
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            o["undoes"] = if u.len() == 1 { u[0].clone() } else { json!(u) };
+        }
         use flynnos_items::model::Event::*;
         match &h.ev {
             Patched { set, unset, before } => {

@@ -754,10 +754,14 @@ pub struct Finding {
     pub panicked: bool,
     /// The pointer of the last step that touched the item.
     pub at: String,
-    /// `CLU TK-001: FT-3: An epic can't be done while a child is still open (FT-14).`
+    /// `FT-3: An epic can't be done while a child is still open (FT-14).`
+    /// The rule's id and GEM page are not in the text: they are `rule` and
+    /// `gem`, so the message reads as plain words.
     pub message: String,
-    /// The rule's fix and its GEM page.
+    /// The rule's fix, in plain words.
     pub fix: String,
+    /// The rule's GEM page (`rules/TK-001`).
+    pub gem: &'static str,
 }
 
 impl Finding {
@@ -791,16 +795,11 @@ impl Finding {
             .unwrap_or_default();
         let message = if panicked {
             format!(
-                "{NAME} {}: {}: the rule could not be judged (its check failed); refused to be safe.",
-                rule.id,
+                "{}: the rule could not be judged (its check failed); refused to be safe.",
                 flynnos_items::ids::display(item)
             )
         } else {
-            format!(
-                "{NAME} {}: {}: {says}{others}.",
-                rule.id,
-                flynnos_items::ids::display(item)
-            )
+            format!("{}: {says}{others}.", flynnos_items::ids::display(item))
         };
         Finding {
             rule: rule.id,
@@ -816,7 +815,8 @@ impl Finding {
             panicked,
             at,
             message,
-            fix: format!("{} (GEM {})", rule.fix, rule.gem),
+            fix: rule.fix.to_owned(),
+            gem: rule.gem,
         }
     }
 }
@@ -911,6 +911,8 @@ impl Judgement {
             .map(|f| {
                 let mut p = Problem::new(f.at.clone(), f.code, f.message.clone());
                 p.fix = Some(f.fix.clone());
+                p.rule = Some(f.rule.into());
+                p.gem = Some(f.gem.into());
                 p
             })
             .collect()
@@ -930,6 +932,8 @@ impl Judgement {
                 },
                 message: f.message.clone(),
                 score: None,
+                rule: Some(f.rule.to_owned()),
+                gem: Some(f.gem.to_owned()),
             })
             .collect()
     }

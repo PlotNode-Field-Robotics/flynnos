@@ -821,6 +821,15 @@ where
             crate::undo::remap_planned(&mut planned, m, &undos);
         }
         self.judge_plan(who, &mut planned, &reasons)?;
+        // a `new_tag` warning asks for a reason: an op that gave one has answered it
+        planned.warnings.retain(|w| {
+            !(w.code == "new_tag"
+                && w.path
+                    .strip_prefix("/ops/")
+                    .and_then(|r| r.split('/').next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| reasons.contains_key(&n)))
+        });
         let now = self.reader.now_ms();
         let mut im = self.im();
         im.prune(now);
