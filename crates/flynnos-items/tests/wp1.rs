@@ -1517,3 +1517,17 @@ fn the_size_limit_problem_carries_limit_and_got() {
         "{fix}"
     );
 }
+
+/// A problem's machine-readable extras never replace its core keys.
+#[test]
+fn problem_extras_cannot_overwrite_core_keys() {
+    let p = flynnos_items::schema::Problem::new("/ops", "invalid_argument", "msg")
+        .fix("the fix")
+        .extra(json!({"path": "x", "code": "x", "message": "x", "fix": "x", "limit": 1}));
+    let j = p.to_json();
+    assert_eq!(j["path"], json!("/ops"));
+    assert_eq!(j["code"], json!("invalid_argument"));
+    assert_eq!(j["message"], json!("msg"));
+    assert_eq!(j["fix"], json!("the fix"));
+    assert_eq!(j["limit"], json!(1));
+}

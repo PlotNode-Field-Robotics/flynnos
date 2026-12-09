@@ -165,7 +165,13 @@ impl Problem {
         let mut v = json!({"path": self.path, "code": self.code, "message": self.message});
         if let Some(Value::Object(m)) = self.extra.as_deref() {
             for (k, x) in m {
-                v[k.as_str()] = x.clone();
+                // the core keys are never replaced by an extra
+                if !matches!(
+                    k.as_str(),
+                    "path" | "code" | "message" | "fix" | "rule" | "gem"
+                ) {
+                    v[k.as_str()] = x.clone();
+                }
             }
         }
         if let Some(f) = &self.fix {
