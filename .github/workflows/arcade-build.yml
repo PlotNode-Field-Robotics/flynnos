@@ -2,7 +2,7 @@
 #
 # - Push to main (or run it by hand on main): builds `flynnosd`, `flynnos-mcp`,
 #   the preview worker `flynnos-preview`, the preview service
-#   `flynnos-previewd` and the nightly copy `flynnos-copy` for aarch64-unknown-linux-gnu, adds the pinned libpdfium
+#   `flynnos-previewd`, the nightly copy `flynnos-copy` and the GitHub watcher `flynnos-periscope` for aarch64-unknown-linux-gnu, adds the pinned libpdfium
 #   (F-041, sha256-checked, ELF-checked), attests them, and publishes them to the rolling
 #   prerelease `arcade-latest` (assets replaced) plus the per-commit file name
 #   `flynnos-aarch64-linux-<shortsha>.tar.gz`.
@@ -31,6 +31,7 @@ on:
       - "scripts/arcade-preview-smoke.sh"
       - "scripts/flynnos-copy*"
       - "scripts/tests/flynnos-copy*"
+      - "scripts/flynnos-periscope*"
   workflow_dispatch:
 
 permissions:
@@ -84,15 +85,16 @@ jobs:
               echo "$sum  /tmp/rustup-init" | sha256sum -c -
               chmod +x /tmp/rustup-init
               /tmp/rustup-init -y --profile minimal --default-toolchain none >/dev/null
-              cargo build --release --locked -p flynnosd -p flynnos-mcp -p flynnos-preview -p flynnos-copy \
-                --bin flynnosd --bin flynnos-mcp --bin flynnos-preview --bin flynnos-previewd --bin flynnos-copy \
+              cargo build --release --locked -p flynnosd -p flynnos-mcp -p flynnos-preview -p flynnos-copy -p flynnos-periscope \
+                --features flynnos-periscope/service \
+                --bin flynnosd --bin flynnos-mcp --bin flynnos-preview --bin flynnos-previewd --bin flynnos-copy --bin flynnos-periscope \
                 --target aarch64-unknown-linux-gnu
             '
 
       - name: Check the binaries
         run: |
           out=target/aarch64-unknown-linux-gnu/release
-          for b in flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy; do
+          for b in flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope; do
             file "$out/$b"
             # The glibc floor must stay at Debian 12's 2.36 (trixie has 2.41).
             newest=$(objdump -T "$out/$b" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
@@ -171,7 +173,7 @@ jobs:
           out=target/aarch64-unknown-linux-gnu/release
           name="flynnos-aarch64-linux-$SHORT"
           mkdir -p dist "stage/$name/pdfium-licenses"
-          cp "$out/flynnosd" "$out/flynnos-mcp" "$out/flynnos-preview" "$out/flynnos-previewd" "$out/flynnos-copy" "stage/$name/"
+          cp "$out/flynnosd" "$out/flynnos-mcp" "$out/flynnos-preview" "$out/flynnos-previewd" "$out/flynnos-copy" "$out/flynnos-periscope" "stage/$name/"
           # libpdfium (BSD-3/Apache-2.0) with its licence texts, 0644
           install -m 0644 pdfium/lib/libpdfium.so "stage/$name/libpdfium.so"
           cp pdfium/LICENSE "stage/$name/pdfium-licenses/LICENSE"
