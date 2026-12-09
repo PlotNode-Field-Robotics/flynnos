@@ -577,6 +577,19 @@ where
             }
         }
     }
+    // a narrow key's agent, or a hello signed with a narrow key, must carry
+    // that key's list (so a hello cannot just leave it out)
+    if let Err(e) = allow::check_hello(
+        &allow::narrow_agents(&allow::read_authorized_keys()),
+        hello.agent.as_deref(),
+        hello.key_fp.as_deref(),
+        hello.allow.as_ref(),
+    ) {
+        let line = format!("flynnos-mcp: hub: refused a hello: {e}\n");
+        use std::io::Write;
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        return send_line(&mut stream, json!({"ok": false, "error": e})).await;
+    }
     let mine = Arc::new(
         base.for_client(hello.config(opts.read_only))
             .with_door(hello.door)

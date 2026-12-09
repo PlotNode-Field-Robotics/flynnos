@@ -168,6 +168,12 @@ where
                         .map_err(|_| "--blob-quota needs a number of bytes".to_string())?,
                 )
             }
+            "--allow-tools" if allow_tools.is_some() => {
+                return Err("--allow-tools is given twice; give one list".into());
+            }
+            "--allow-ops" if allow_ops.is_some() => {
+                return Err("--allow-ops is given twice; give one list".into());
+            }
             "--allow-tools" => allow_tools = Some(val("--allow-tools")?),
             "--allow-ops" => allow_ops = Some(val("--allow-ops")?),
             "-h" | "--help" => return Ok(Parsed::Help),
@@ -494,6 +500,25 @@ mod tests {
             (&["--allow-ops", "link"][..], "needs --allow-tools"),
             (&["--allow-tools", "get,plan"][..], "needs --allow-ops"),
             (&["--allow-tools", "get,rm"][..], "rm is not a tool"),
+            (
+                &["--allow-tools", "get", "--allow-tools", "claim"][..],
+                "--allow-tools is given twice",
+            ),
+            (
+                &[
+                    "--allow-tools",
+                    "plan",
+                    "--allow-ops",
+                    "link",
+                    "--allow-ops",
+                    "close",
+                ][..],
+                "--allow-ops is given twice",
+            ),
+            (
+                &["--allow-tools", "plan", "--allow-ops", "lnik"][..],
+                "lnik is not an op kind",
+            ),
             (
                 &["--hub", "--data", "x", "--allow-tools", "get"][..],
                 "cannot be used with --hub",

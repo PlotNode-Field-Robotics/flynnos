@@ -212,6 +212,10 @@ where
         let core = self.core.clone();
         async move {
             let uri = request.uri.clone();
+            // a narrow door reads what its tools read (FT-452)
+            if let Err(e) = core.door_read(&uri, &who) {
+                return Err(ErrorData::invalid_request(e, None));
+            }
             let r = tokio::task::spawn_blocking(move || {
                 if request.uri.starts_with(crate::gate::CARD_URI) {
                     core.read_card(&request.uri, &who)

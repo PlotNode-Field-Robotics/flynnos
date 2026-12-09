@@ -95,3 +95,55 @@ fn a_narrow_door_allows_only_its_tools_ops_and_plans() {
     // (repeats of one tool may be folded into one line with a count)
     assert!(entries.len() >= 4, "{entries:?}");
 }
+
+#[test]
+fn a_narrow_door_reads_and_releases_only_what_its_tools_allow() {
+    let wide = core_of(rich_schema());
+    let narrow = wide
+        .for_client(wide.cfg.clone())
+        .with_door_allow(Some(spec()));
+    let notify = wide
+        .for_client(wide.cfg.clone())
+        .with_door_allow(Some(AllowSpec::parse("comment", None).unwrap()));
+    let who = agent("periscope");
+    let blob = "blob:sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    let card = flynnos_mcp::gate::CARD_URI;
+    // with get and brief: every resource is open to it, as to a wide door
+    assert!(narrow.door_read(blob, &who).is_ok());
+    assert!(narrow.door_read("flynn://view/x", &who).is_ok());
+    assert!(narrow.door_read(card, &who).is_ok());
+    assert!(wide.door_read(blob, &who).is_ok());
+    // without them: files, views and the card are refused
+    assert!(
+        notify
+            .door_read(blob, &who)
+            .unwrap_err()
+            .contains("needs get")
+    );
+    assert!(notify.door_read("flynn://view/x", &who).is_err());
+    assert!(
+        notify
+            .door_read(card, &who)
+            .unwrap_err()
+            .contains("needs brief")
+    );
+
+    // release_after needs release
+    let w = RecordingDoor::new(&wide, agent("desk"));
+    let n = RecordingDoor::new(&narrow, who);
+    let a = w.capture("one", "k-door-0101");
+    let b = w.capture("two", "k-door-0102");
+    let plan = n.ok(
+        "plan",
+        json!({"ops": [{"op": "link", "from": b, "type": "relates", "to": a}]}),
+    );
+    let m = refused(&n.call(
+        "apply",
+        json!({"plan_id": plan["plan_id"], "idempotency_key": "k-door-0103", "release_after": true}),
+    ));
+    assert!(m.contains("release"), "{m}");
+    n.ok(
+        "apply",
+        json!({"plan_id": plan["plan_id"], "idempotency_key": "k-door-0104"}),
+    );
+}

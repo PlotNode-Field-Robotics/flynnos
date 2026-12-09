@@ -512,7 +512,11 @@ where
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         };
         if let Some(a) = &self.door_allow {
-            a.note(name, r.structured_content.as_ref());
+            a.note(
+                name,
+                r.is_error == Some(true),
+                r.structured_content.as_ref(),
+            );
         }
         self.log_reads(name, &ctx, &r);
         r
@@ -531,6 +535,17 @@ where
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         self.note_refused(name, who, code);
+    }
+
+    /// May this connection read the resource `uri`? Without a narrow door
+    /// always; with one, stored files and page views need `get` and the
+    /// card needs `brief` (FT-452). A refusal is logged like a refused call.
+    pub fn door_read(&self, uri: &str, who: &Ident) -> Result<(), String> {
+        let Some(a) = &self.door_allow else {
+            return Ok(());
+        };
+        a.check_read(uri.starts_with(crate::gate::CARD_URI))
+            .inspect_err(|_| self.note_refused("resources/read", who, "not_permitted"))
     }
 
     /// Record a refused call on the log feed: tool, agent and code only.
