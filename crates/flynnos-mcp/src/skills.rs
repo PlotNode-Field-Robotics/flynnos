@@ -21,6 +21,7 @@
 use crate::blobs::{ReadErr, blob_uri};
 use crate::core::{Core, Ident, id_str, vtok};
 use crate::validate::ArgError;
+use flynnos_records::kinds::PROCEDURE;
 use flynnos_records::procedure::{self, SKILL_FILE};
 use serde_json::{Value, json};
 
@@ -42,6 +43,16 @@ where
 {
     /// The text of one blob, checked against its hash and read as UTF-8.
     fn blob_text(&self, hex: &str, who: &Ident) -> Result<String, String> {
+        // the size the ledger recorded, before any byte is read
+        let size = self.store.read(|v, _| v.blobs.get(hex).map(|b| b.size));
+        if let Some(n) = size
+            && n > procedure::MAX_SKILL_MD
+        {
+            return Err(format!(
+                "it is {n} bytes; a {SKILL_FILE} is at most {}",
+                procedure::MAX_SKILL_MD
+            ));
+        }
         let (_, bytes) = self.read_blob(&blob_uri(hex), who).map_err(|e| why(&e))?;
         String::from_utf8(bytes).map_err(|_| format!("{SKILL_FILE} is not UTF-8 text"))
     }
@@ -54,7 +65,7 @@ where
                 let mut names: Vec<&str> = v
                     .items
                     .values()
-                    .filter(|it| it.kind == flynnos_records::kinds::PROCEDURE && !it.voided)
+                    .filter(|it| it.kind == PROCEDURE && !it.voided)
                     .filter_map(|it| it.fields.get("name").and_then(Value::as_str))
                     .collect();
                 names.sort_unstable();
@@ -159,51 +170,173 @@ where
         );
     }
 
-    /// The `SKILL.md` of each `propose` op in a plan, read from the blob
-    /// store and checked: the Agent Skills front matter, and its name is the
-    /// procedure's. A blob that is not recorded is left to the op itself,
-    /// which says so.
+    /// The `SKILL.md` of every procedure a plan proposes or writes, read
+    /// from the blob store and checked: the Agent Skills front matter, and
+    /// its name is the procedure's. It looks at `propose`, a `create` of a
+    /// `procedure`, an `update` whose `set` has `files` or `name` (merged
+    /// with the record it names), and the template of a `for_each`. A blob
+    /// that is not recorded is left to the op itself, which says so; a value
+    /// a template fills in later is checked when the procedure is served.
     pub(crate) fn check_proposals(&self, ops: &Value, who: &Ident) -> Vec<ArgError> {
-        let mut errs = Vec::new();
+        let mut found: Vec<(String, Option<String>, String)> = Vec::new();
         for (i, op) in ops.as_array().into_iter().flatten().enumerate() {
-            if op.get("op").and_then(Value::as_str) != Some("propose") {
+            self.skill_mds(op, &format!("/ops/{i}"), &mut found);
+        }
+        let mut errs = Vec::new();
+        for (at, name, hex) in found.into_iter().take(procedure::MAX_FILES) {
+            let res = self.blob_text(&hex, who);
+            let msg = match res {
+                Err(m) if m == why(&ReadErr::NotFound) => continue,
+                Err(m) => format!("{SKILL_FILE} cannot be read: {m}"),
+                Ok(text) => {
+                    let checked = match &name {
+                        Some(n) => procedure::check_skill_md(&text, n).map(|_| ()),
+                        None => procedure::parse_skill_md(&text).map(|_| ()),
+                    };
+                    match checked {
+                        Ok(()) => continue,
+                        Err(m) => format!("{SKILL_FILE}: {m}"),
+                    }
+                }
+            };
+            errs.push(ArgError {
+                argument: at,
+                code: "invalid_argument",
+                message: msg,
+            });
+        }
+        errs
+    }
+
+    /// Every `SKILL.md` one op writes: (pointer, the procedure's name when
+    /// known, the blob's hex).
+    fn skill_mds(&self, op: &Value, at: &str, out: &mut Vec<(String, Option<String>, String)>) {
+        let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        let (name, files, files_at) = match op.get("op").and_then(Value::as_str) {
+            Some("propose") => (
+                s(op, "name"),
+                op.get("files").cloned(),
+                format!("{at}/files"),
+            ),
+            Some("create") if op.get("kind").and_then(Value::as_str) == Some(PROCEDURE) => {
+                let f = &op["fields"];
+                (
+                    s(f, "name"),
+                    f.get("files").cloned(),
+                    format!("{at}/fields/files"),
+                )
+            }
+            Some("update") => {
+                let set = &op["set"];
+                if set.get("files").is_none() && set.get("name").is_none() {
+                    return;
+                }
+                // the record it names, for what the set leaves as it is
+                let item = op.get("id").and_then(Value::as_str).and_then(|id| {
+                    self.store.read(|v, _| {
+                        flynnos_items::plan::parse_id(&**self.store.schema(), id)
+                            .ok()
+                            .and_then(|n| v.items.get(&n))
+                            .filter(|it| it.kind == PROCEDURE)
+                            .map(|it| {
+                                (
+                                    it.fields.get("name").cloned(),
+                                    it.fields.get("files").cloned(),
+                                )
+                            })
+                    })
+                });
+                if op.get("id").is_some() && item.is_none() {
+                    return; // not a procedure
+                }
+                let (iname, ifiles) = item.unwrap_or_default();
+                let name =
+                    s(set, "name").or_else(|| iname.and_then(|n| n.as_str().map(str::to_owned)));
+                let files = set.get("files").cloned().or(ifiles);
+                (name, files, format!("{at}/set/files"))
+            }
+            Some("for_each") => {
+                if let Some(t) = op.get("template") {
+                    self.skill_mds(t, &format!("{at}/template"), out);
+                }
+                return;
+            }
+            _ => return,
+        };
+        let Some(files) = files else { return };
+        for (j, f) in files.as_array().into_iter().flatten().enumerate() {
+            if f.get("path").and_then(Value::as_str) != Some(SKILL_FILE) {
                 continue;
             }
-            let Some(name) = op.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let files = op.get("files").and_then(Value::as_array);
-            let Some((j, sha)) = files.into_iter().flatten().enumerate().find_map(|(j, f)| {
-                (f.get("path").and_then(Value::as_str) == Some(SKILL_FILE))
-                    .then(|| f.get("sha256").and_then(Value::as_str).map(|s| (j, s)))
-                    .flatten()
-            }) else {
+            let Some(sha) = f.get("sha256").and_then(Value::as_str) else {
                 continue;
             };
             let hex = sha.strip_prefix("blob:").unwrap_or(sha);
             let hex = hex.strip_prefix("sha256:").unwrap_or(hex);
-            if !procedure::hex64_ok(hex) {
-                continue;
-            }
-            let at = format!("/ops/{i}/files/{j}/sha256");
-            match self.blob_text(hex, who) {
-                Err(m) if m == why(&ReadErr::NotFound) => {}
-                Err(m) => errs.push(ArgError {
-                    argument: at,
-                    code: "invalid_argument",
-                    message: format!("{SKILL_FILE} cannot be read: {m}"),
-                }),
-                Ok(text) => {
-                    if let Err(m) = procedure::check_skill_md(&text, name) {
-                        errs.push(ArgError {
-                            argument: at,
-                            code: "invalid_argument",
-                            message: format!("{SKILL_FILE}: {m}"),
-                        });
-                    }
-                }
+            if procedure::hex64_ok(hex) {
+                out.push((
+                    format!("{files_at}/{j}/sha256"),
+                    name.clone(),
+                    hex.to_owned(),
+                ));
             }
         }
-        errs
     }
+}
+
+/// What the owner reads before he confirms (`sudo flynnosd owner show
+/// PRC-n`): every field that the digest covers, the digest worked out again
+/// from them, the `SKILL.md` text read from the store at `blob_dir` and
+/// checked against its hash, and every front-matter key, `allowed-tools`
+/// flagged. Shown whatever the state, so a proposal can be read.
+pub fn show_procedure(
+    view: &flynnos_items::model::View,
+    schema: &dyn flynnos_items::Schema,
+    blob_dir: &std::path::Path,
+    id: &str,
+) -> Result<Value, String> {
+    let n = flynnos_items::plan::parse_id(schema, id)?;
+    let it = view
+        .items
+        .get(&n)
+        .filter(|it| !it.voided && it.kind == PROCEDURE)
+        .ok_or_else(|| format!("{id} is not a procedure"))?;
+    let f = &it.fields;
+    let m = procedure::manifest_of(f).ok_or("the record's manifest is not well formed")?;
+    let digest = m.digest();
+    let stored = f.get("digest").and_then(Value::as_str).unwrap_or("");
+    let skill = m
+        .files
+        .iter()
+        .find(|x| x.path == SKILL_FILE)
+        .ok_or("no SKILL.md")?;
+    let (text, front) =
+        match crate::blobs::read_stored(blob_dir, &skill.sha256, procedure::MAX_SKILL_MD)
+            .and_then(|b| String::from_utf8(b).map_err(|_| "SKILL.md is not UTF-8 text".to_owned()))
+        {
+            Ok(t) => {
+                let front = match procedure::parse_skill_md(&t) {
+                    Ok(fm) => json!({"ok": true, "name": fm.name, "description": fm.description,
+                        "other_keys": fm.other_keys,
+                        "allowed_tools": fm.other_keys.iter().any(|k| k == "allowed-tools")}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                };
+                (Value::String(t), front)
+            }
+            Err(e) => (Value::Null, json!({"ok": false, "error": e})),
+        };
+    Ok(json!({
+        "id": flynnos_items::ids::display(it.id),
+        "v": crate::core::vtok(it.version),
+        "state": f.get("state").cloned().unwrap_or(json!("proposed")),
+        "name": m.name,
+        "version": m.version,
+        "focus_on": m.focus_on,
+        "files": m.files.iter().map(procedure::ManifestFile::to_json).collect::<Vec<_>>(),
+        "digest": digest,
+        "digest_matches_record": stored == digest,
+        "proposed_by": f.get("proposed_by").cloned().unwrap_or(Value::Null),
+        "front_matter": front,
+        "skill_md": text,
+    }))
 }

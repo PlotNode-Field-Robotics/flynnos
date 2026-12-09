@@ -128,7 +128,12 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "owner confirm",
         "owner confirm ID [DIGEST]",
-        "confirm a proposed rule, instruction or procedure as the owner (local root only)",
+        "confirm a proposed rule, instruction or procedure as the owner (local root only); a procedure needs the digest from owner show",
+    ),
+    (
+        "owner show",
+        "owner show ID",
+        "print a procedure as the owner would confirm it: SKILL.md, files, digest, front-matter keys (local root only)",
     ),
     (
         "sextant keygen",

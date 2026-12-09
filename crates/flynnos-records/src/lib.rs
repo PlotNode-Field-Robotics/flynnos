@@ -133,20 +133,19 @@ fn validate_procedure(fields: &FieldMap, path: &str) -> Vec<Problem> {
             "digest is sha256: and 64 hex",
         ));
     }
-    if let (Some(n), Some(Ok(files)), Some(d)) = (name, &files, digest)
+    if let (Some(_), Some(Ok(_)), Some(d), Some(_)) = (name, &files, digest, fields.get("version"))
         && out.is_empty()
+        && let Some(want) = procedure::digest_of(fields)
+        && d != want
     {
-        let want = procedure::manifest_digest(n, files);
-        if d != want {
-            out.push(
-                Problem::new(
-                    format!("{path}/digest"),
-                    "illegal_state",
-                    format!("digest mismatch: the name and files give {want}"),
-                )
-                .fix("send the digest of the manifest, or use the propose op, which works it out"),
-            );
-        }
+        out.push(
+            Problem::new(
+                format!("{path}/digest"),
+                "illegal_state",
+                format!("digest mismatch: the name, version, focus_on and files give {want}"),
+            )
+            .fix("send the digest of the manifest, or use the propose op, which works it out"),
+        );
     }
     out
 }

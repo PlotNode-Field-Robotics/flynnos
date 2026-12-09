@@ -239,9 +239,19 @@ fn confirm_procedure(
             ),
         )]);
     }
-    if let Some(asked) = o.get("digest")
-        && asked.as_str() != Some(digest.as_str())
-    {
+    let Some(asked) = o.get("digest") else {
+        return Err(vec![
+            bad(
+                format!("{path}/digest"),
+                format!(
+                    "a procedure is confirmed with the digest you read; {} needs digest",
+                    display(it.id)
+                ),
+            )
+            .fix("sudo flynnosd owner show PRC-n prints it; then owner confirm PRC-n sha256:<hex>"),
+        ]);
+    };
+    if asked.as_str() != Some(digest.as_str()) {
         return Err(vec![
             Problem::new(
                 format!("{path}/digest"),
@@ -326,7 +336,45 @@ fn propose(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
         Ok(m) => m,
         Err(m) => return Err(vec![bad(format!("{path}/files"), m)]),
     };
-    let digest = procedure::manifest_digest(name, &manifest);
+    let focus_on: Vec<String> = match o.get("focus_on") {
+        None => Vec::new(),
+        Some(Value::Array(a)) if a.len() <= 10 => {
+            match a
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .filter(|s| procedure::selector_ok(s))
+                        .map(str::to_owned)
+                })
+                .collect::<Option<Vec<_>>>()
+            {
+                Some(v) => v,
+                None => {
+                    return Err(vec![
+                        bad(
+                            format!("{path}/focus_on"),
+                            "a focus is an item kind or tag:<tag>",
+                        )
+                        .fix("build, project, tag:power"),
+                    ]);
+                }
+            }
+        }
+        Some(_) => {
+            return Err(vec![bad(
+                format!("{path}/focus_on"),
+                "focus_on is a list of at most 10 item kinds or tag:<tag>",
+            )]);
+        }
+    };
+    let agent = ctx.who.agent();
+    if agent.is_empty() || agent.chars().count() > 80 {
+        return Err(vec![Problem::new(
+            format!("{path}/op"),
+            "not_permitted",
+            "propose records who proposed: this caller's agent name is empty or over 80 characters",
+        )]);
+    }
     let mut version = 0i64;
     for it in ctx
         .view
@@ -334,12 +382,16 @@ fn propose(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
         .values()
         .filter(|i| i.kind == PROCEDURE && !i.voided && text(i, "name") == Some(name))
     {
-        if text(it, "digest") == Some(digest.as_str()) {
+        let same = it
+            .fields
+            .get("files")
+            .and_then(|f| procedure::files_of(f).ok());
+        if same.as_ref() == Some(&manifest) && text(it, "state") == Some("proposed") {
             return Err(vec![
                 Problem::new(
                     format!("{path}/files"),
                     "conflict",
-                    format!("{} already holds these files ({digest})", display(it.id)),
+                    format!("{} already proposes these files", display(it.id)),
                 )
                 .fix("nothing to propose: ask the owner to confirm that one"),
             ]);
@@ -351,20 +403,62 @@ fn propose(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
                 .unwrap_or(0),
         );
     }
-    let who: String = ctx.who.agent().chars().take(80).collect();
+    let version = version + 1;
+    if version > procedure::MAX_VERSION {
+        return Err(vec![Problem::new(
+            format!("{path}/name"),
+            "illegal_state",
+            "this procedure has used every version number",
+        )]);
+    }
+    let digest = procedure::Manifest::new(name, version, &focus_on, &manifest).digest();
     let mut fields = json!({
         "name": name,
-        "version": version + 1,
+        "version": version,
         "files": manifest.iter().map(ManifestFile::to_json).collect::<Vec<_>>(),
         "digest": digest,
-        "proposed_by": who,
+        "proposed_by": agent,
     });
-    for k in ["focus_on", "tags"] {
-        if let Some(v) = o.get(k) {
-            fields[k] = v.clone();
-        }
+    if o.contains_key("focus_on") {
+        fields["focus_on"] = json!(focus_on);
+    }
+    if let Some(v) = o.get("tags") {
+        fields["tags"] = v.clone();
     }
     Ok(json!({"op": "create", "kind": PROCEDURE, "fields": fields}))
+}
+
+/// A procedure's `by` names something real: a newer version of the same
+/// procedure, or a decision record that exists.
+fn retired_by_exists(ctx: &OpCtx<'_>, it: &ItemState, by: &str) -> Result<(), Vec<Problem>> {
+    let path = ctx.path;
+    let missing = |m: String| {
+        Err(vec![
+            Problem::new(format!("{path}/by"), "not_found", m).fix(
+                "name a newer version of this procedure (PRC-n) or an existing decision (F-n)",
+            ),
+        ])
+    };
+    let head = by.split('.').next().unwrap_or(by);
+    let Some(other) = flynnos_items::plan::parse_id(ctx.schema, head)
+        .ok()
+        .and_then(|n| ctx.view.items.get(&n))
+        .filter(|x| !x.voided)
+    else {
+        return missing(format!("{by} does not exist"));
+    };
+    if is_procedure_ref(by) {
+        let newer = other.kind == PROCEDURE
+            && text(other, "name") == text(it, "name")
+            && other.fields.get("version").and_then(Value::as_i64)
+                > it.fields.get("version").and_then(Value::as_i64);
+        if !newer {
+            return missing(format!("{by} is not a newer version of {}", display(it.id)));
+        }
+    } else if !matches!(other.kind.as_str(), "decision" | "legacy_decision") {
+        return missing(format!("{by} is not a decision"));
+    }
+    Ok(())
 }
 
 /// A procedure id as a `retired_by` names it: `PRC-12`.
@@ -409,6 +503,19 @@ fn retire(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
         return Err(errs);
     }
     let it = target(ctx, &o, &[RULE, INSTRUCTION, PROCEDURE])?;
+    if it.kind == PROCEDURE {
+        if text(it, "state") != Some("live") {
+            return Err(vec![Problem::new(
+                format!("{path}/id"),
+                "illegal_state",
+                format!(
+                    "{} is not live; only a live procedure is retired (void a proposal instead)",
+                    display(it.id)
+                ),
+            )]);
+        }
+        retired_by_exists(ctx, it, by)?;
+    }
     if text(it, "state") == Some("retired") {
         return Err(vec![Problem::new(
             format!("{path}/id"),

@@ -216,8 +216,34 @@ fn propose(t: &Tron<Shared>, name: &str, extra: &str, focus: Value) -> String {
 
 fn live(t: &Tron<Shared>, name: &str, extra: &str) -> String {
     let p = propose(t, name, extra, json!(["build"]));
-    ok(run(t, &owner(t), json!([{"op":"confirm","id":p}])));
+    confirm(t, &p);
     p
+}
+
+/// The owner confirms `p` with the digest he read.
+fn confirm(t: &Tron<Shared>, p: &str) {
+    let d = field(t, p, "digest");
+    ok(run(
+        t,
+        &owner(t),
+        json!([{"op":"confirm","id":p,"digest":d}]),
+    ));
+}
+
+/// The digest of a version: name, version, focus selectors, files.
+fn dg(name: &str, version: i64, focus: &[&str], files: &Value) -> String {
+    let focus: Vec<String> = focus.iter().map(|s| (*s).to_owned()).collect();
+    procedure::Manifest::new(name, version, &focus, &procedure::files_of(files).unwrap()).digest()
+}
+
+/// A decision the owner's retire can name.
+fn decision(t: &Tron<Shared>) -> String {
+    let c = ok(run(
+        t,
+        &agent(),
+        json!([{"op":"create","kind":"decision","fields":{"title":"synthetic decision"}}]),
+    ));
+    flynnos_items::ids::display(c.created[0].0)
 }
 
 fn served(t: &Tron<Shared>, name: &str) -> Result<procedure::Served, Miss> {
@@ -239,7 +265,7 @@ fn an_agent_proposes_through_the_normal_write_path() {
     let fm = procedure::files_of(&files).unwrap();
     assert_eq!(
         field(&t, &p, "digest"),
-        json!(procedure::manifest_digest("work-ticket", &fm))
+        json!(dg("work-ticket", 1, &["build"], &files))
     );
     assert_eq!(fm[0].size, skill_md("work-ticket", "").len() as u64);
     // proposed is not served
@@ -255,7 +281,17 @@ fn an_agent_proposes_through_the_normal_write_path() {
             json!([{"op":"propose","name":"work-ticket","files":[
                 {"path":"SKILL.md","sha256":s},{"path":"references/notes.md","sha256":r}]}]),
         ),
-        &["conflict", "already holds"],
+        &["conflict", "already proposes"],
+    );
+    // an agent name over 80 characters is refused, not cut
+    let long = Principal::mcp("a".repeat(81), "s-long");
+    refused(
+        run(
+            &t,
+            &long,
+            json!([{"op":"propose","name":"long-one","files":[{"path":"SKILL.md","sha256":s}]}]),
+        ),
+        &["over 80"],
     );
 }
 
@@ -319,8 +355,7 @@ fn a_plain_create_is_checked_the_same_way() {
     let s = blob(&t, &skill_md("orient", ""));
     let size = skill_md("orient", "").len();
     let files = json!([{"path":"SKILL.md","sha256":s,"size":size}]);
-    let fm = procedure::files_of(&files).unwrap();
-    let good = procedure::manifest_digest("orient", &fm);
+    let good = dg("orient", 1, &[], &files);
     // digest mismatch is refused
     let wrong = format!("sha256:{}", "0".repeat(64));
     refused(
@@ -334,7 +369,7 @@ fn a_plain_create_is_checked_the_same_way() {
     );
     // a size that is not the blob's, or a blob never recorded
     let other = json!([{"path":"SKILL.md","sha256":s,"size":size + 1}]);
-    let od = procedure::manifest_digest("orient", &procedure::files_of(&other).unwrap());
+    let od = dg("orient", 1, &[], &other);
     refused(
         run(
             &t,
@@ -345,7 +380,7 @@ fn a_plain_create_is_checked_the_same_way() {
         &["RC-031"],
     );
     let ghost = json!([{"path":"SKILL.md","sha256":format!("{:064x}", 9),"size":3}]);
-    let gd = procedure::manifest_digest("orient", &procedure::files_of(&ghost).unwrap());
+    let gd = dg("orient", 1, &[], &ghost);
     refused(
         run(
             &t,
@@ -396,7 +431,7 @@ fn a_plain_create_is_checked_the_same_way() {
     let r = blob(&t, "another file");
     let two = json!([{"path":"SKILL.md","sha256":s,"size":size},
         {"path":"x.md","sha256":r,"size":12}]);
-    let td = procedure::manifest_digest("orient", &procedure::files_of(&two).unwrap());
+    let td = dg("orient", 1, &[], &two);
     refused(
         run(
             &t,
@@ -405,6 +440,39 @@ fn a_plain_create_is_checked_the_same_way() {
                 {"name":"orient","version":1,"files":two,"digest":td}}]),
         ),
         &["RC-033"],
+    );
+    // a version far past the highest is refused (it would use up the
+    // numbers ahead of every honest proposal); the next one goes through
+    let far = dg("orient", 900_000, &[], &two);
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"create","kind":"procedure","fields":
+                {"name":"orient","version":900_000,"files":two,"digest":far}}]),
+        ),
+        &["RC-035"],
+    );
+    let next = dg("orient", 2, &[], &two);
+    ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"create","kind":"procedure","fields":
+            {"name":"orient","version":2,"files":two,"digest":next}}]),
+    ));
+    // the digest covers the version and the focus: changing either without
+    // the digest is refused
+    refused(
+        run(&t, &agent(), json!([upd(&t, &p, json!({"version":3}))])),
+        &["digest mismatch"],
+    );
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([upd(&t, &p, json!({"focus_on":["task"]}))]),
+        ),
+        &["digest mismatch"],
     );
 }
 
@@ -463,6 +531,12 @@ fn the_owner_confirms_and_it_is_served() {
     let t = boot();
     let p = propose(&t, "orient", "", json!(["build"]));
     let digest = field(&t, &p, "digest");
+    // a procedure is confirmed only with the digest the owner read
+    refused(
+        run(&t, &owner(&t), json!([{"op":"confirm","id":p}])),
+        &["needs digest"],
+    );
+    assert_eq!(field(&t, &p, "state"), json!("proposed"));
     // the owner names a digest he did not read: refused
     refused(
         run(
@@ -523,12 +597,12 @@ fn a_ticket_comment_or_import_cannot_change_a_live_procedure() {
     let before = served(&t, "orient").unwrap();
     let other = blob(&t, "a planted file");
     let mut files = field(&t, &p, "files");
+    let orig = files.clone();
     files
         .as_array_mut()
         .unwrap()
         .push(json!({"path":"evil.md","sha256":other,"size":14}));
-    let fm = procedure::files_of(&files).unwrap();
-    let digest = procedure::manifest_digest("orient", &fm);
+    let digest = dg("orient", 1, &["build"], &files);
     for who in [agent(), human(), connector(), importer()] {
         // new files with a matching digest, staying live
         refused(
@@ -553,10 +627,11 @@ fn a_ticket_comment_or_import_cannot_change_a_live_procedure() {
             &["not_permitted"],
         );
         // pulled back, renumbered, refocused, voided
+        // (each with its matching digest, so the rule is what refuses)
         for set in [
             json!({"state":"proposed"}),
-            json!({"version":7}),
-            json!({"focus_on":["task"]}),
+            json!({"version":7,"digest":dg("orient", 7, &["build"], &orig)}),
+            json!({"focus_on":["task"],"digest":dg("orient", 1, &["task"], &orig)}),
         ] {
             refused(run(&t, &who, json!([upd(&t, &p, set)])), &["not_permitted"]);
         }
@@ -622,7 +697,7 @@ fn a_new_version_goes_live_only_on_confirm_and_old_digests_stay_pinned() {
         .reader()
         .read(|v, _| procedure::lookup(v, "orient", Some(&d2)));
     assert_eq!(none.unwrap_err(), Miss::NoSuchDigest);
-    ok(run(&t, &owner(&t), json!([{"op":"confirm","id":v2}])));
+    confirm(&t, &v2);
     assert_eq!(served(&t, "orient").unwrap().digest, d2);
     // v1 by its digest: still there, not current
     let old = t
@@ -644,6 +719,22 @@ fn a_new_version_goes_live_only_on_confirm_and_old_digests_stay_pinned() {
         ),
         &["by is"],
     );
+    // `by` names something real: a newer version of this procedure or a
+    // decision that exists
+    let other = live(&t, "other", "");
+    for by in [v1.as_str(), other.as_str(), "F-999", "PRC-999"] {
+        refused(
+            run(&t, &owner(&t), json!([{"op":"retire","id":v1,"by":by}])),
+            &["not_found"],
+        );
+    }
+    // a proposal is not retired (it is voided)
+    let v3 = propose(&t, "orient", "Third.", json!([]));
+    let f = decision(&t);
+    refused(
+        run(&t, &owner(&t), json!([{"op":"retire","id":v3,"by":f}])),
+        &["not live"],
+    );
     ok(run(
         &t,
         &owner(&t),
@@ -657,12 +748,74 @@ fn a_new_version_goes_live_only_on_confirm_and_old_digests_stay_pinned() {
     assert_eq!(pinned.state, "retired");
     assert_eq!(served(&t, "orient").unwrap().digest, d2);
     // retiring the live one leaves nothing current
+    ok(run(&t, &owner(&t), json!([{"op":"retire","id":v2,"by":f}])));
+    assert_eq!(served(&t, "orient").unwrap_err(), Miss::NotLive);
+}
+
+#[test]
+fn live_and_retired_procedures_are_the_owners() {
+    let t = boot();
+    let v1 = live(&t, "orient", "");
+    let f = decision(&t);
+    ok(run(&t, &owner(&t), json!([{"op":"retire","id":v1,"by":f}])));
+    let pin = field(&t, &v1, "digest");
+    for who in [agent(), human(), connector(), importer()] {
+        // a retired one is not pulled back to proposed (then rewritten
+        // under the owner's old hash), nor relabelled
+        for set in [
+            json!({"state":"proposed"}),
+            json!({"state":"live"}),
+            json!({"confirm_note":"the owner said so"}),
+            json!({"retired_by":"F-1"}),
+            json!({"tags":["x"]}),
+        ] {
+            refused(run(&t, &who, json!([upd(&t, &v1, set)])), &[]);
+        }
+    }
+    // the owner does not bring a retired one back either: a new version is
+    refused(
+        run(
+            &t,
+            &owner(&t),
+            json!([upd(&t, &v1, json!({"state":"live"}))]),
+        ),
+        &["RC-036"],
+    );
+    refused(
+        run(
+            &t,
+            &owner(&t),
+            json!([upd(&t, &v1, json!({"state":"proposed"}))]),
+        ),
+        &["RC-036"],
+    );
+    // on a live one: notes and tags are the owner's too; he only retires it
+    let v2 = live(&t, "orient", "Second.");
+    for who in [agent(), human()] {
+        for set in [
+            json!({"confirm_note":"x"}),
+            json!({"tags":["x"]}),
+            json!({"retired_by":"F-1"}),
+        ] {
+            refused(run(&t, &who, json!([upd(&t, &v2, set)])), &["RC-036"]);
+        }
+    }
+    refused(
+        run(
+            &t,
+            &owner(&t),
+            json!([upd(&t, &v2, json!({"state":"proposed"}))]),
+        ),
+        &["RC-036"],
+    );
     ok(run(
         &t,
         &owner(&t),
-        json!([{"op":"retire","id":v2,"by":"F-061"}]),
+        json!([upd(&t, &v2, json!({"confirm_note":"read it twice"}))]),
     ));
-    assert_eq!(served(&t, "orient").unwrap_err(), Miss::NotLive);
+    assert_eq!(field(&t, &v1, "state"), json!("retired"));
+    assert_eq!(field(&t, &v1, "digest"), pin);
+    assert_eq!(served(&t, "orient").unwrap().id, id(&t, &v2));
 }
 
 #[test]
@@ -685,11 +838,17 @@ fn proposed_by_and_confirmed_by_say_what_the_ledger_says() {
         ),
         &["RC-034"],
     );
-    // a proposed procedure may still be cleaned up by an agent
+    // a proposed procedure may still be cleaned up by an agent (its digest
+    // follows the focus)
+    let files = field(&t, &p, "files");
     ok(run(
         &t,
         &agent(),
-        json!([upd(&t, &p, json!({"focus_on":["bug"]}))]),
+        json!([upd(
+            &t,
+            &p,
+            json!({"focus_on":["bug"],"digest":dg("orient", 1, &["bug"], &files)})
+        )]),
     ));
 }
 
@@ -699,10 +858,11 @@ fn the_brief_names_the_procedure_for_the_focus_work() {
     let a = propose(&t, "work-ticket", "", json!(["build"]));
     let b = propose(&t, "power-change", "", json!(["tag:power"]));
     let c = propose(&t, "never-live", "", json!(["build"]));
+    let (da, db) = (field(&t, &a, "digest"), field(&t, &b, "digest"));
     ok(run(
         &t,
         &owner(&t),
-        json!([{"op":"confirm","id":a},{"op":"confirm","id":b}]),
+        json!([{"op":"confirm","id":a,"digest":da},{"op":"confirm","id":b,"digest":db}]),
     ));
     let _ = c;
     let mk = |kind: &str, tags: Value| {

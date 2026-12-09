@@ -28,8 +28,10 @@ use flynnos_items::schema::FieldMap;
 use serde_json::{Value, json};
 
 /// The manifest format the digest is taken over. A change to what the digest
-/// covers is a new format number; old digests keep their meaning.
-pub const MANIFEST_FORMAT: &str = "procedure-manifest/1";
+/// covers is a new format number. `/2` covers the name, the version, the
+/// focus selectors and the files: everything that freezes at confirm. (No
+/// `/1` record was ever confirmed, so `/1` is not read.)
+pub const MANIFEST_FORMAT: &str = "procedure-manifest/2";
 /// The file every procedure has, at the top of its file tree.
 pub const SKILL_FILE: &str = "SKILL.md";
 /// The most files one procedure has.
@@ -45,6 +47,14 @@ pub const MAX_COMPATIBILITY: usize = 500;
 /// The largest file a manifest may name (the blob store's own limit is the
 /// real one; this keeps a manifest's sizes sane).
 pub const MAX_FILE_SIZE: i64 = 1 << 30;
+/// The largest `SKILL.md` (the Agent Skills guide asks for under 500 lines).
+pub const MAX_SKILL_MD: u64 = 256 * 1024;
+/// The most bytes of front matter read.
+pub const MAX_FRONT_BYTES: usize = 64 * 1024;
+/// The most lines of front matter read.
+pub const MAX_FRONT_LINES: usize = 200;
+/// The highest version number.
+pub const MAX_VERSION: i64 = 1_000_000;
 
 /// One file of a procedure.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,36 +162,108 @@ pub fn files_of(v: &Value) -> Result<Vec<ManifestFile>, String> {
         });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    if let Some(w) = out.windows(2).find(|w| w[0].path == w[1].path) {
-        return Err(format!("{} is listed twice", w[0].path));
+    // paths compared without case: two that differ only in case, and a file
+    // that is also a folder (`a` and `a/b`), would clash when written out
+    let mut lower: Vec<String> = out.iter().map(|f| f.path.to_ascii_lowercase()).collect();
+    lower.sort();
+    if let Some(w) = lower.windows(2).find(|w| w[0] == w[1]) {
+        return Err(format!(
+            "{} is listed twice (paths are compared without case)",
+            w[0]
+        ));
     }
-    if !out.iter().any(|f| f.path == SKILL_FILE) {
-        return Err(format!("a procedure has a {SKILL_FILE} at the top"));
+    let top = SKILL_FILE.to_ascii_lowercase();
+    for p in &lower {
+        let folder = format!("{p}/");
+        if lower.iter().any(|q| q.starts_with(&folder)) {
+            return Err(format!("{p} is both a file and a folder"));
+        }
+        if *p != top && p.rsplit('/').next() == Some(top.as_str()) {
+            return Err(format!("{p}: {SKILL_FILE} is only at the top"));
+        }
+    }
+    match out.iter().find(|f| f.path.eq_ignore_ascii_case(SKILL_FILE)) {
+        Some(f) if f.path != SKILL_FILE => {
+            return Err(format!("{} is spelled {SKILL_FILE}", f.path));
+        }
+        Some(f) if f.size > MAX_SKILL_MD => {
+            return Err(format!(
+                "{SKILL_FILE} is {} bytes; at most {MAX_SKILL_MD}",
+                f.size
+            ));
+        }
+        Some(_) => {}
+        None => return Err(format!("a procedure has a {SKILL_FILE} at the top")),
     }
     Ok(out)
 }
 
-/// The manifest digest: `sha256:` and the SHA-256 of the canonical JSON
-/// (RFC 8785) of `{format, name, files}`, the files sorted by path, each
-/// `{path, sha256, size}`. This is the procedure's content hash.
-pub fn manifest_digest(name: &str, files: &[ManifestFile]) -> String {
-    let mut files: Vec<&ManifestFile> = files.iter().collect();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    let m = json!({
-        "format": MANIFEST_FORMAT,
-        "name": name,
-        "files": files.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
-    });
-    format!("sha256:{}", canon::hash_value(&m))
+/// What a procedure version is: everything its digest covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    pub name: String,
+    pub version: i64,
+    /// Sorted, no repeats.
+    pub focus_on: Vec<String>,
+    /// Sorted by path.
+    pub files: Vec<ManifestFile>,
 }
 
-/// The digest of a record's own `name` and `files`, or `None` when either is
-/// missing or not well formed.
-pub fn digest_of(fields: &FieldMap) -> Option<String> {
+impl Manifest {
+    pub fn new(name: &str, version: i64, focus_on: &[String], files: &[ManifestFile]) -> Self {
+        let mut focus_on = focus_on.to_vec();
+        focus_on.sort();
+        focus_on.dedup();
+        let mut files = files.to_vec();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Manifest {
+            name: name.to_owned(),
+            version,
+            focus_on,
+            files,
+        }
+    }
+
+    /// The manifest digest: `sha256:` and the SHA-256 of the canonical JSON
+    /// (RFC 8785) of `{format, name, version, focus_on, files}`, the
+    /// selectors sorted, the files sorted by path, each `{path, sha256,
+    /// size}`. This is the procedure's content hash.
+    pub fn digest(&self) -> String {
+        let m = json!({
+            "format": MANIFEST_FORMAT,
+            "name": self.name,
+            "version": self.version,
+            "focus_on": self.focus_on,
+            "files": self.files.iter().map(ManifestFile::to_json).collect::<Vec<_>>(),
+        });
+        format!("sha256:{}", canon::hash_value(&m))
+    }
+}
+
+/// The manifest of a record's own fields, or `None` when one is missing or
+/// not well formed (`focus_on` may be absent: no selectors).
+pub fn manifest_of(fields: &FieldMap) -> Option<Manifest> {
     let name = fields.get("name").and_then(Value::as_str)?;
     name_ok(name).ok()?;
+    let version = fields
+        .get("version")
+        .and_then(Value::as_i64)
+        .filter(|v| (1..=MAX_VERSION).contains(v))?;
+    let focus_on: Vec<String> = match fields.get("focus_on") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| x.as_str().filter(|s| selector_ok(s)).map(str::to_owned))
+            .collect::<Option<_>>()?,
+        Some(_) => return None,
+    };
     let files = files_of(fields.get("files")?).ok()?;
-    Some(manifest_digest(name, &files))
+    Some(Manifest::new(name, version, &focus_on, &files))
+}
+
+/// The digest of a record's own fields ([`manifest_of`]).
+pub fn digest_of(fields: &FieldMap) -> Option<String> {
+    manifest_of(fields).map(|m| m.digest())
 }
 
 /// Whether `s` selects a focus: an item kind (`build`, `project`) or
@@ -313,6 +395,11 @@ fn split(text: &str) -> Result<(Vec<&str>, &str), String> {
         if bare == "---" || bare == "..." {
             return Ok((head, &text[at..]));
         }
+        if head.len() >= MAX_FRONT_LINES || at > MAX_FRONT_BYTES {
+            return Err(format!(
+                "the front matter is over {MAX_FRONT_LINES} lines or {MAX_FRONT_BYTES} bytes"
+            ));
+        }
         head.push(bare);
     }
     Err(format!(
@@ -327,8 +414,12 @@ fn split(text: &str) -> Result<(Vec<&str>, &str), String> {
 /// single- or double-quoted one-line values, `|` and `>` blocks, indented
 /// continuation lines, `#` comments.
 pub fn parse_skill_md(text: &str) -> Result<Frontmatter, String> {
+    if text.len() as u64 > MAX_SKILL_MD {
+        return Err(format!("{SKILL_FILE} is over {MAX_SKILL_MD} bytes"));
+    }
     let (head, _body) = split(text)?;
     let mut keys: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut i = 0;
     while i < head.len() {
         let l = head[i];
@@ -347,7 +438,7 @@ pub fn parse_skill_md(text: &str) -> Result<Frontmatter, String> {
         if k.is_empty() || k.contains(' ') {
             return Err(format!("{t:?} is not a key: value line"));
         }
-        if keys.iter().any(|(x, _)| x == k) {
+        if !seen.insert(k.to_owned()) {
             return Err(format!("{k} is given twice"));
         }
         // the indented lines that belong to this key
@@ -453,10 +544,8 @@ pub fn trusted(view: &View, it: &ItemState) -> Option<Served> {
     if !matches!(state, "live" | "retired") {
         return None;
     }
-    let name = text(it, "name")?;
-    name_ok(name).ok()?;
-    let files = files_of(it.fields.get("files")?).ok()?;
-    let digest = manifest_digest(name, &files);
+    let m = manifest_of(&it.fields)?;
+    let digest = m.digest();
     if text(it, "digest") != Some(digest.as_str())
         || text(it, "confirmed_hash") != Some(digest.as_str())
     {
@@ -468,23 +557,13 @@ pub fn trusted(view: &View, it: &ItemState) -> Option<Served> {
     Some(Served {
         id: it.id,
         item_version: it.version,
-        name: name.to_owned(),
-        version: it.fields.get("version").and_then(Value::as_i64)?,
+        name: m.name,
+        version: m.version,
         digest,
-        files,
+        files: m.files,
         state: state.to_owned(),
         current: false,
-        focus_on: it
-            .fields
-            .get("focus_on")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        focus_on: m.focus_on,
         confirmed_by: text(it, "confirmed_by").map(str::to_owned),
     })
 }
@@ -655,20 +734,36 @@ mod tests {
         }
     }
 
+    fn digest(name: &str, version: i64, focus: &[&str], files: &[ManifestFile]) -> String {
+        let focus: Vec<String> = focus.iter().map(|s| (*s).to_owned()).collect();
+        Manifest::new(name, version, &focus, files).digest()
+    }
+
     #[test]
-    fn the_digest_is_over_the_sorted_manifest() {
+    fn the_digest_covers_everything_that_freezes() {
         let a = vec![file("SKILL.md", 1), file("ref/a.md", 2)];
         let b = vec![file("ref/a.md", 2), file("SKILL.md", 1)];
-        let d = manifest_digest("orient", &a);
+        let d = digest("orient", 1, &["build", "tag:x"], &a);
         assert!(digest_ok(&d), "{d}");
-        assert_eq!(d, manifest_digest("orient", &b));
-        assert_ne!(d, manifest_digest("orient-2", &a));
+        // order of files and selectors, and repeats, do not matter
+        assert_eq!(d, digest("orient", 1, &["tag:x", "build", "build"], &b));
+        assert_ne!(d, digest("orient-2", 1, &["build", "tag:x"], &a));
+        assert_ne!(d, digest("orient", 2, &["build", "tag:x"], &a));
+        assert_ne!(d, digest("orient", 1, &["build"], &a));
         let mut c = a.clone();
         c[1].sha256 = format!("{:064x}", 3);
-        assert_ne!(d, manifest_digest("orient", &c));
+        assert_ne!(d, digest("orient", 1, &["build", "tag:x"], &c));
         let mut s = a.clone();
         s[0].size = 11;
-        assert_ne!(d, manifest_digest("orient", &s));
+        assert_ne!(d, digest("orient", 1, &["build", "tag:x"], &s));
+        // a record's fields give the same digest; no focus_on is none
+        let f = json!({"name":"orient","version":1,"files":[a[0].to_json(),a[1].to_json()]});
+        assert_eq!(
+            digest_of(f.as_object().unwrap()),
+            Some(digest("orient", 1, &[], &a))
+        );
+        let bad = json!({"name":"orient","version":0,"files":[a[0].to_json()]});
+        assert_eq!(digest_of(bad.as_object().unwrap()), None);
     }
 
     #[test]
@@ -686,6 +781,71 @@ mod tests {
         let upper = json!([{"path":"SKILL.md","sha256":"A".repeat(64),"size":3}]);
         assert!(files_of(&upper).is_err());
         assert!(files_of(&json!([])).is_err());
+        let h = |n: u8| format!("{n:064x}");
+        let bad = [
+            (
+                json!([{"path":"SKILL.md","sha256":h(1),"size":3},
+                {"path":"a.md","sha256":h(2),"size":3},{"path":"A.md","sha256":h(3),"size":3}]),
+                "twice",
+            ),
+            (
+                json!([{"path":"SKILL.md","sha256":h(1),"size":3},
+                {"path":"ref","sha256":h(2),"size":3},{"path":"ref/x.md","sha256":h(3),"size":3}]),
+                "file and a folder",
+            ),
+            (
+                json!([{"path":"SKILL.md","sha256":h(1),"size":3},
+                {"path":"sub/skill.md","sha256":h(2),"size":3}]),
+                "only at the top",
+            ),
+            (
+                json!([{"path":"skill.md","sha256":h(1),"size":3}]),
+                "spelled",
+            ),
+            (
+                json!([{"path":"SKILL.md","sha256":h(1),"size":MAX_SKILL_MD + 1}]),
+                "at most",
+            ),
+        ];
+        for (v, want) in bad {
+            let e = files_of(&v).unwrap_err();
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        let edge = json!([{"path":"SKILL.md","sha256":h(1),"size":MAX_SKILL_MD}]);
+        assert!(files_of(&edge).is_ok());
+    }
+
+    #[test]
+    fn front_matter_is_read_within_its_caps() {
+        let many: String = (0..MAX_FRONT_LINES + 1)
+            .map(|i| format!("k{i}: v\n"))
+            .collect();
+        let t = format!("---\nname: orient\ndescription: d\n{many}---\n");
+        assert!(
+            parse_skill_md(&t)
+                .unwrap_err()
+                .contains("front matter is over")
+        );
+        let wide = format!(
+            "---\nname: orient\ndescription: d\nx: {}\n---\n",
+            "y".repeat(MAX_FRONT_BYTES)
+        );
+        assert!(
+            parse_skill_md(&wide)
+                .unwrap_err()
+                .contains("front matter is over")
+        );
+        let big = format!(
+            "---\nname: orient\ndescription: d\n---\n{}",
+            "z".repeat(MAX_SKILL_MD as usize)
+        );
+        assert!(parse_skill_md(&big).unwrap_err().contains("bytes"));
+        // just under the line cap is read
+        let fine: String = (0..MAX_FRONT_LINES - 2)
+            .map(|i| format!("k{i}: v\n"))
+            .collect();
+        let t = format!("---\nname: orient\ndescription: d\n{fine}---\n");
+        assert!(parse_skill_md(&t).is_ok());
     }
 
     #[test]

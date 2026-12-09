@@ -121,20 +121,32 @@ impl T {
             json!({"plan_id": p["plan_id"], "idempotency_key": key}),
         )
     }
-    /// The owner's confirm, through the kernel with an owner proof (as
-    /// `flynnosd owner confirm` does; never over MCP).
-    fn confirm(&self, id: &str) {
+    /// What `sudo flynnosd owner show` prints from (the service's read of
+    /// the record and the stored SKILL.md).
+    fn show(&self, id: &str) -> Result<Value, String> {
+        let r = self.core.tron.reader();
+        let schema = r.schema().clone();
+        r.read(|v, _| flynnos_mcp::skills::show_procedure(v, &*schema, &self.dir.join("blobs"), id))
+    }
+    fn owner(&self) -> Principal {
         let cli = Principal::cli("owner", "cli:local-root:01");
         let proof = OwnerProof {
             key_id: "owner-key".into(),
             signed: b"cli:local-root:01".to_vec(),
             signature: b"ok".to_vec(),
         };
-        let o = self.core.tron.owner(&cli, &proof).unwrap();
+        self.core.tron.owner(&cli, &proof).unwrap()
+    }
+    /// The owner's confirm, through the kernel with an owner proof (as
+    /// `flynnosd owner confirm` does; never over MCP), with the digest he
+    /// read from `show`.
+    fn confirm(&self, id: &str) {
+        let o = self.owner();
+        let digest = self.show(id).unwrap()["digest"].clone();
         let p = self
             .core
             .tron
-            .plan(&o, &json!([{"op":"confirm","id":id}]), None)
+            .plan(&o, &json!([{"op":"confirm","id":id,"digest":digest}]), None)
             .unwrap_or_else(|r| panic!("{:?}", r.problems));
         assert!(matches!(
             self.core.tron.apply(&o, p.n, &format!("key-own-{id}")),
@@ -204,6 +216,16 @@ fn get_skill_serves_only_what_the_owner_confirmed() {
     let (sc, err) = t.call("plan", json!({"ops": [{"op":"confirm","id":p}]}));
     assert!(err, "{sc}");
     assert!(sc.to_string().contains("not_permitted"), "{sc}");
+    // the owner's confirm without the digest he read is refused
+    let r = t
+        .core
+        .tron
+        .plan(&t.owner(), &json!([{"op":"confirm","id":p}]), None);
+    let Err(r) = r else {
+        panic!("a confirm without the digest was planned")
+    };
+    let e = format!("{:?}", r.problems);
+    assert!(e.contains("needs digest"), "{e}");
     t.confirm(&p);
     let f = t.skill("@skill/work-ticket");
     assert_eq!(f["served"], true, "{f}");
@@ -283,4 +305,92 @@ fn brief_names_the_procedure_for_the_focus_work() {
     // a chore is not the procedure's focus
     let b = t.ok("brief", json!({"focus": "FT-2"}));
     assert!(b["focus"]["procedures"].is_null(), "{}", b["focus"]);
+}
+
+#[test]
+fn owner_show_prints_what_the_owner_confirms() {
+    let t = t("show");
+    let tools = "---\nname: work-ticket\ndescription: d\nallowed-tools: Bash(rm:*)\nlicense: MIT\n---\n# body\n";
+    let p = propose(&t, tools, 1);
+    let s = t.show(&p).unwrap();
+    assert_eq!(s["state"], "proposed");
+    assert_eq!(s["name"], "work-ticket");
+    assert_eq!(s["version"], 1);
+    assert_eq!(s["focus_on"], json!(["task"]));
+    assert_eq!(s["skill_md"], tools);
+    assert_eq!(s["front_matter"]["allowed_tools"], true, "{s}");
+    assert_eq!(
+        s["front_matter"]["other_keys"],
+        json!(["allowed-tools", "license"])
+    );
+    assert_eq!(s["digest_matches_record"], true);
+    assert_eq!(s["files"].as_array().unwrap().len(), 2);
+    assert_eq!(s["files"][0]["size"], tools.len());
+    // the digest shown is the one confirm takes
+    t.confirm(&p);
+    assert_eq!(t.show(&p).unwrap()["state"], "live");
+    let f = t.skill("@skill/work-ticket");
+    assert_eq!(f["digest"], s["digest"]);
+    // not a procedure
+    assert!(t.show("FT-1").is_err());
+    assert!(t.show("PRC-99").is_err());
+}
+
+#[test]
+fn every_write_of_procedure_files_has_its_skill_md_checked() {
+    let t = t("writes");
+    let bad = t.upload("# no front matter\n", "SKILL.md", "key-bad-00001");
+    let hex = bad.trim_start_matches("blob:sha256:").to_owned();
+    let files = json!([{"path":"SKILL.md","sha256":hex,"size":18}]);
+    let create = json!({"op":"create","kind":"procedure","fields":
+        {"name":"work-ticket","version":1,"files":files,"digest":format!("sha256:{}", "0".repeat(64))}});
+    for ops in [
+        json!([create.clone()]),
+        json!([{"op":"for_each","values":["a"],"template":create}]),
+    ] {
+        let (sc, err) = t.call("plan", json!({"ops": ops}));
+        assert!(err, "{sc}");
+        assert!(sc.to_string().contains("front matter"), "{sc}");
+    }
+    // an update that swaps the files of a proposal is checked too, with the
+    // record's own name
+    let p = propose(&t, SKILL, 2);
+    let (sc, err) = t.call(
+        "plan",
+        json!({"ops": [{"op":"update","id":p,"expected_version":"v:1","set":{"files":files}}]}),
+    );
+    assert!(err, "{sc}");
+    assert!(sc.to_string().contains("front matter"), "{sc}");
+    let other = t.upload(
+        "---\nname: other-name\ndescription: d\n---\n",
+        "SKILL.md",
+        "key-oth-00001",
+    );
+    let (sc, err) = t.call(
+        "plan",
+        json!({"ops": [{"op":"update","id":p,"expected_version":"v:1","set":{"files":[
+            {"path":"SKILL.md","sha256":other.trim_start_matches("blob:sha256:")}]}}]}),
+    );
+    assert!(err, "{sc}");
+    assert!(sc.to_string().contains("other-name"), "{sc}");
+}
+
+#[test]
+fn a_skill_md_over_the_cap_is_refused_before_it_is_read() {
+    let t = t("cap");
+    let big = format!(
+        "---\nname: work-ticket\ndescription: d\n---\n{}",
+        "x".repeat(flynnos_records::procedure::MAX_SKILL_MD as usize)
+    );
+    let s = t.upload(&big, "SKILL.md", "key-big-00001");
+    let (sc, err) = t.call(
+        "plan",
+        json!({"ops": [{"op":"propose","name":"work-ticket","files":[{"path":"SKILL.md","sha256":s}]}]}),
+    );
+    assert!(err, "{sc}");
+    assert!(
+        sc.to_string()
+            .contains(&flynnos_records::procedure::MAX_SKILL_MD.to_string()),
+        "{sc}"
+    );
 }

@@ -2,12 +2,12 @@
 id: flynnosd owner confirm
 kind: cli
 summary: flynnosd owner confirm ID [DIGEST]
-spec_hash: 95e7242b001b7696
+spec_hash: 45c8f6733d3476c9
 ---
 
 # flynnosd owner confirm
 
-Confirms one proposed rule, instruction or procedure as the owner. For a procedure, give the digest you read: the confirm is refused if the procedure's files give another one.
+Confirms one proposed rule, instruction or procedure as the owner. A procedure needs its digest: run `sudo flynnosd owner show PRC-3` first, read what it prints, and copy the digest from its last line. Without the digest the confirm is refused, and it is refused too if the procedure's name, version, focus or files give another one.
 
 ```
 sudo flynnosd owner confirm RL-12

@@ -79,6 +79,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("cli", "flynnosd_owner_add-category", include_str!("../../../docs/gem/cli/flynnosd_owner_add-category.md")),
     ("cli", "flynnosd_owner_apply", include_str!("../../../docs/gem/cli/flynnosd_owner_apply.md")),
     ("cli", "flynnosd_owner_confirm", include_str!("../../../docs/gem/cli/flynnosd_owner_confirm.md")),
+    ("cli", "flynnosd_owner_show", include_str!("../../../docs/gem/cli/flynnosd_owner_show.md")),
     ("cli", "flynnosd_paths", include_str!("../../../docs/gem/cli/flynnosd_paths.md")),
     ("cli", "flynnosd_run", include_str!("../../../docs/gem/cli/flynnosd_run.md")),
     ("cli", "flynnosd_secrets_add", include_str!("../../../docs/gem/cli/flynnosd_secrets_add.md")),

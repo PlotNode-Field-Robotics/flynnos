@@ -34,6 +34,8 @@
 //! | RC-032 | a live or retired procedure's content never changes, by anyone |
 //! | RC-033 | a procedure's name and version name one record |
 //! | RC-034 | `proposed_by` is the creating writer's agent and never changes; `confirmed_by` is the owner's |
+//! | RC-035 | a non-owner's procedure version is at most one past the highest of its name |
+//! | RC-036 | a live or retired procedure changes only by the owner, and he only retires a live one |
 //!
 //! A procedure (Stage 4) is Class 2 like a rule: RC-001..008 hold for it,
 //! its `confirmed_hash` being the full manifest digest ([`content_hash`]).
@@ -858,6 +860,86 @@ fn who_is_the_ledgers(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     }
 }
 
+/// RC-035: the next version is the next number, so no proposal can jump
+/// ahead of every later one (and use up the numbers).
+pub const RC_035: Rule = Rule {
+    id: "RC-035",
+    rev: 1,
+    says: "A procedure version written by anyone but the owner is at most one past the highest version of its name",
+    fix: "use the propose op, which picks the next version",
+    gem: "rules/RC-035",
+    code: RuleCode::IllegalState,
+    mode: Mode::Enforce,
+    watch: watch(PROC, &["name", "version"], &[]),
+    check: Check::State(version_is_next),
+};
+
+fn version_is_next(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    if l.role() == Role::Owner {
+        return None;
+    }
+    let a = l.item(id)?;
+    if a.voided || a.kind != PROCEDURE {
+        return None;
+    }
+    // only a write that sets the name or version is judged
+    if let Some(b) = l.before(id)
+        && b.fields.get("name") == a.fields.get("name")
+        && b.fields.get("version") == a.fields.get("version")
+    {
+        return None;
+    }
+    let name = text(a, "name")?;
+    let v = a.fields.get("version")?.as_i64()?;
+    let top = l
+        .items_with_prefix(&prefix_of(id)?)
+        .into_iter()
+        .filter(|c| c.id != id && !c.voided && c.kind == PROCEDURE && text(c, "name") == Some(name))
+        .filter_map(|c| c.fields.get("version").and_then(Value::as_i64))
+        .max()
+        .unwrap_or(0);
+    (v > top + 1).then(|| Witness::at("version"))
+}
+
+/// RC-036: once the owner confirmed a version, it is his: nobody else
+/// changes any field or its state (a retired one cannot be pulled back to
+/// proposed and rewritten under his hash), and he only retires a live one.
+pub const RC_036: Rule = Rule {
+    id: "RC-036",
+    rev: 1,
+    says: "A live or retired procedure changes only by the owner, and the owner only moves it from live to retired",
+    fix: "propose a new version; the owner confirms it and retires the old one",
+    gem: "rules/RC-036",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(PROC, &[], &[]),
+    check: Check::State(confirmed_procedure_is_the_owners),
+};
+
+fn confirmed_procedure_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness> {
+    let (b, a) = (l.before(id)?, l.item(id)?);
+    let was = state_of(b);
+    if b.kind != PROCEDURE || !matches!(was, "live" | "retired") {
+        return None;
+    }
+    let now = state_of(a);
+    if l.role() == Role::Owner {
+        return (now != was && !(was == "live" && now == "retired")).then(|| Witness::at("state"));
+    }
+    if now != was {
+        return Some(Witness::at("state"));
+    }
+    if a.kind != b.kind {
+        return Some(Witness::at("kind"));
+    }
+    let mut keys: Vec<&String> = b.fields.keys().chain(a.fields.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .find(|k| b.fields.get(*k) != a.fields.get(*k))
+        .map(|k| Witness::at(k.as_str()))
+}
+
 /// The records plugin's rule pack.
 pub fn pack() -> RulePack {
     RulePack {
@@ -865,7 +947,7 @@ pub fn pack() -> RulePack {
         rules: vec![
             RC_001, RC_002, RC_003, RC_004, RC_005, RC_006, RC_007, RC_008, RC_009, RC_010, RC_011,
             RC_012, RC_013, RC_014, RC_020, RC_021, RC_022, RC_023, RC_030, RC_031, RC_032, RC_033,
-            RC_034,
+            RC_034, RC_035, RC_036,
         ],
     }
 }
@@ -909,6 +991,6 @@ mod tests {
         // RuleSet::add checks ids, says, fix and gem
         let mut set = flynnos_tron::clu::RuleSet::default();
         set.add(pack()).unwrap();
-        assert_eq!(set.rules().len(), 23);
+        assert_eq!(set.rules().len(), 25);
     }
 }

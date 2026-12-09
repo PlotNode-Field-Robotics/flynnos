@@ -127,6 +127,8 @@ pub fn serve(
     shutdown: Shutdown,
 ) -> Result<JoinHandle<()>, String> {
     let path = socket_path(data);
+    // the blob store beside the ledger, read by `owner show`
+    let blobs = data.join("blobs");
     let dir = path.parent().expect("the socket has a directory");
     flynnos_mcp::hub::ensure_run_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // a socket left by a crash; the data lock says nobody else is serving
@@ -154,7 +156,7 @@ pub fn serve(
                     }
                     // one at a time: a person at a prompt, and a peer that
                     // is not root is turned away before anything is read
-                    handle(stream, &tron, &verifier);
+                    handle(stream, &tron, &verifier, &blobs);
                 }
             }
             let _ = std::fs::remove_file(&path);
@@ -166,10 +168,10 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
     flynnos_mcp::hub::peer_uid(stream)
 }
 
-fn handle(stream: UnixStream, tron: &Tron<FileStore>, verifier: &LocalRoot) {
+fn handle(stream: UnixStream, tron: &Tron<FileStore>, verifier: &LocalRoot, blobs: &Path) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let reply = match respond(&stream, tron, verifier) {
+    let reply = match respond(&stream, tron, verifier, blobs) {
         Ok(v) | Err(v) => v,
     };
     let mut s = &stream;
@@ -184,6 +186,7 @@ fn respond(
     stream: &UnixStream,
     tron: &Tron<FileStore>,
     verifier: &LocalRoot,
+    blobs: &Path,
 ) -> Result<Value, Value> {
     match peer_uid(stream) {
         Some(uid) if is_owner_uid(uid) => {}
@@ -200,6 +203,16 @@ fn respond(
         .map_err(|e| refuse("invalid_argument", format!("cannot read the request: {e}")))?;
     let req: Value = serde_json::from_str(line.trim())
         .map_err(|e| refuse("invalid_argument", format!("the request is not JSON: {e}")))?;
+    // `owner show`: a read, for root only like every request here
+    if let Some(id) = req.get("show") {
+        let id = id.as_str().unwrap_or("");
+        let schema = tron.reader().schema().clone();
+        return tron
+            .reader()
+            .read(|v, _| flynnos_mcp::skills::show_procedure(v, &*schema, blobs, id))
+            .map(|shown| json!({"ok": true, "show": shown}))
+            .map_err(|m| refuse("not_found", m));
+    }
     let ops = req
         .get("ops")
         .filter(|o| o.is_array())
@@ -270,6 +283,18 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
     let ops = match cmd {
         OwnerCmd::AddCategory { code, label } => {
             json!([{"op": "add_category", "code": code, "label": label}])
+        }
+        OwnerCmd::Show { id } => {
+            let reply = send_request(&socket_path(&ctx.dirs.data), &json!({"v": 1, "show": id}))?;
+            if reply["ok"] != json!(true) {
+                return Err(format!(
+                    "{}: {}",
+                    clean(reply["code"].as_str().unwrap_or("refused")),
+                    clean(reply["message"].as_str().unwrap_or("refused"))
+                ));
+            }
+            print!("{}", show_text(&reply["show"]));
+            return Ok(0);
         }
         OwnerCmd::Confirm { id, digest } => {
             let mut op = json!({"op": "confirm", "id": id});
@@ -377,8 +402,96 @@ fn sudo_home_for(macos: bool, root: bool, var: &dyn Fn(&str) -> Option<String>) 
     ok.then(|| PathBuf::from("/Users").join(user))
 }
 
+/// What `owner show` prints: plain text, every line cleaned of control
+/// characters (the record and the file are agents' text).
+pub fn show_text(s: &Value) -> String {
+    let t = |v: &Value| match v {
+        Value::String(x) => clean(x),
+        Value::Null => "-".into(),
+        other => clean(&other.to_string()),
+    };
+    let mut o = String::new();
+    let fm = &s["front_matter"];
+    o.push_str(&format!(
+        "{} {} ({}): {} version {}\n",
+        t(&s["id"]),
+        t(&s["v"]),
+        t(&s["state"]),
+        t(&s["name"]),
+        t(&s["version"])
+    ));
+    o.push_str(&format!("proposed by: {}\n", t(&s["proposed_by"])));
+    let focus: Vec<String> = s["focus_on"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(&t)
+        .collect();
+    o.push_str(&format!(
+        "brief names it for: {}\n",
+        if focus.is_empty() {
+            "nothing".into()
+        } else {
+            focus.join(", ")
+        }
+    ));
+    o.push_str("files:\n");
+    for f in s["files"].as_array().into_iter().flatten() {
+        o.push_str(&format!(
+            "  {}  {} bytes  sha256 {}\n",
+            t(&f["path"]),
+            t(&f["size"]),
+            t(&f["sha256"])
+        ));
+    }
+    if fm["ok"] == json!(true) {
+        let keys: Vec<String> = std::iter::once("name".to_owned())
+            .chain(std::iter::once("description".to_owned()))
+            .chain(fm["other_keys"].as_array().into_iter().flatten().map(&t))
+            .collect();
+        o.push_str(&format!("front matter keys: {}\n", keys.join(", ")));
+        o.push_str(&format!("description: {}\n", t(&fm["description"])));
+        if fm["allowed_tools"] == json!(true) {
+            o.push_str(
+                "!!! allowed-tools is set: this skill asks to run tools without asking. Read it in SKILL.md below. !!!\n",
+            );
+        }
+    } else {
+        o.push_str(&format!(
+            "!!! SKILL.md does not pass the check: {} !!!\n",
+            t(&fm["error"])
+        ));
+    }
+    if s["digest_matches_record"] != json!(true) {
+        o.push_str("!!! the record's digest is not its manifest's: confirm will refuse it !!!\n");
+    }
+    o.push_str("----- SKILL.md -----\n");
+    for line in s["skill_md"].as_str().unwrap_or("(not readable)").lines() {
+        o.push_str(
+            &line
+                .chars()
+                .map(|c| if c.is_control() && c != '\t' { '?' } else { c })
+                .collect::<String>(),
+        );
+        o.push('\n');
+    }
+    o.push_str("----- end -----\n");
+    o.push_str(&format!("digest: {}\n", t(&s["digest"])));
+    o.push_str(&format!(
+        "to confirm exactly this: sudo flynnosd owner confirm {} {}\n",
+        t(&s["id"]),
+        t(&s["digest"])
+    ));
+    o
+}
+
 /// Send `ops`, read the answer.
 pub fn send(socket: &Path, ops: &Value) -> Result<Value, String> {
+    send_request(socket, &json!({"v": 1, "ops": ops}))
+}
+
+/// Send one request line, read the answer.
+pub fn send_request(socket: &Path, req: &Value) -> Result<Value, String> {
     let mut s = UnixStream::connect(socket).map_err(|e| {
         format!(
             "cannot reach the service's owner socket {}: {e} (is flynnosd running?)",
@@ -387,7 +500,7 @@ pub fn send(socket: &Path, ops: &Value) -> Result<Value, String> {
     })?;
     s.set_read_timeout(Some(IO_TIMEOUT)).ok();
     s.set_write_timeout(Some(IO_TIMEOUT)).ok();
-    writeln!(s, "{}", json!({"v": 1, "ops": ops})).map_err(|e| format!("send failed: {e}"))?;
+    writeln!(s, "{req}").map_err(|e| format!("send failed: {e}"))?;
     let mut line = String::new();
     BufReader::new((&s).take(MAX_REPLY))
         .read_line(&mut line)
@@ -398,6 +511,30 @@ pub fn send(socket: &Path, ops: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_text_flags_allowed_tools_and_cleans_lines() {
+        let s = json!({"id":"PRC-3","v":"v:1","state":"proposed","name":"orient","version":2,
+            "proposed_by":"desk-a","focus_on":["build"],
+            "files":[{"path":"SKILL.md","sha256":"ab","size":40}],
+            "digest":"sha256:cd","digest_matches_record":true,
+            "front_matter":{"ok":true,"description":"d","other_keys":["allowed-tools"],"allowed_tools":true},
+            "skill_md":"---\nname: orient\n---\nhi \u{1b}[31mred"});
+        let o = show_text(&s);
+        assert!(o.contains("allowed-tools is set"), "{o}");
+        assert!(
+            o.contains("front matter keys: name, description, allowed-tools"),
+            "{o}"
+        );
+        assert!(o.contains("SKILL.md  40 bytes"), "{o}");
+        assert!(o.contains("owner confirm PRC-3 sha256:cd"), "{o}");
+        assert!(!o.contains('\u{1b}'), "{o}");
+        let bad = json!({"id":"PRC-4","front_matter":{"ok":false,"error":"no name"},
+            "digest_matches_record":false,"skill_md":null});
+        let o = show_text(&bad);
+        assert!(o.contains("does not pass the check: no name"), "{o}");
+        assert!(o.contains("confirm will refuse it"), "{o}");
+    }
 
     #[test]
     fn clean_strips_control_characters_and_length() {
