@@ -109,6 +109,10 @@ pub const FLAGS: &[(&str, &str)] = &[
         "FILE: migrate, where to write the new flynnos.toml (default: print it)",
     ),
     ("--force", ": migrate, overwrite an existing --out file"),
+    (
+        "--live",
+        ": bridge doctor, also start each app's line once and wait for its first reply",
+    ),
 ];
 
 /// Every key `flynnos.toml` adds or documents as a section (`machine.NAME`
