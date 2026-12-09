@@ -150,6 +150,9 @@ fn plan_ergonomics_through_the_tools() {
     let g = ok(&c, "get", json!({"ids":[id],"view":"full"}));
     let row = g["items"][0].to_string();
     assert!(row.contains("gauge"), "{row}");
+    // the summary view shows tags too (FT-379)
+    let g = ok(&c, "get", json!({"ids":[id]}));
+    assert_eq!(g["items"][0]["fields"]["tags"], json!(["gauge"]), "{g}");
     let f = find(&c, json!({"state":"closed","count_only":true}));
     assert_eq!(f["counts"]["total"], json!(1), "{f}");
 }

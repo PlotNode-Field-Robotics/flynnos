@@ -3497,6 +3497,11 @@ impl<'a> Sim<'a> {
             .chain(unset.iter())
             .map(|k| format!("/fields/{k}"))
             .collect();
+        // a status change may clear waiting_on (FT-380): a concurrent change
+        // to it must conflict, not be cleared unseen
+        if set.contains_key("status") && !wanted.iter().any(|w| w == "/fields/waiting_on") {
+            wanted.push("/fields/waiting_on".into());
+        }
         if kind_val.is_some() {
             // setting kind wants every field
             wanted.extend(all_fields());

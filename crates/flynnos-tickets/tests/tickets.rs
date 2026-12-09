@@ -730,6 +730,44 @@ fn ft338_null_clears_a_field_and_leaving_waiting_clears_waiting_on() {
     assert!(t.item(&w).fields.get("waiting_on").is_none());
 }
 
+/// FT-380: moving status off waiting clears waiting_on, so a concurrent change
+/// to waiting_on must conflict instead of being cleared unseen.
+#[test]
+fn ft380_a_concurrent_waiting_on_change_conflicts_with_the_auto_clear() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(
+        &a,
+        "task",
+        json!({"subject":"wait","status":"waiting","waiting_on":"part"}),
+    );
+    let v = t.v(&id);
+    let p1 = t
+        .tron
+        .plan(
+            &a,
+            &json!([{"op":"update","id":id,"expected_version":v,"set":{"waiting_on":"weather"}}]),
+            None,
+        )
+        .unwrap();
+    let p2 = t
+        .tron
+        .plan(
+            &a,
+            &json!([{"op":"update","id":id,"expected_version":v,"set":{"status":"doing"}}]),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        t.tron.apply(&a, p1.n, &t.key()),
+        Ok(Done::Applied(_))
+    ));
+    let r = t.tron.apply(&a, p2.n, &t.key());
+    assert!(!matches!(r, Ok(Done::Applied(_))), "{r:?}");
+    assert_eq!(t.status(&id), "waiting");
+    assert_eq!(t.item(&id).fields["waiting_on"], json!("weather"));
+}
+
 /// FT-339: a capture may carry body, tags and a parent, in a plan and in
 /// apply's direct ops.
 #[test]
