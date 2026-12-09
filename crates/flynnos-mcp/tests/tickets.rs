@@ -209,7 +209,7 @@ fn plan_preview_is_compact_for_long_text_and_full_on_request() {
     let rows = compact["preview"][0]["changes"].as_array().unwrap();
     let b = rows.iter().find(|r| r["field"] == "body").unwrap();
     assert_eq!(b["from_len"], 900);
-    assert_eq!(b["to_len"], 919);
+    assert_eq!(b["to_len"], 918);
     assert_eq!(b["appended"], "\nnote one\nnote two");
     assert!(b.get("from").is_none() && b.get("to").is_none());
     let s = rows.iter().find(|r| r["field"] == "subject").unwrap();
@@ -226,6 +226,6 @@ fn plan_preview_is_compact_for_long_text_and_full_on_request() {
         .find(|r| r["field"] == "body")
         .unwrap();
     assert_eq!(b["from"].as_str().unwrap().len(), 900);
-    assert_eq!(b["to"].as_str().unwrap().len(), 919);
+    assert_eq!(b["to"].as_str().unwrap().len(), 918);
     assert_eq!(compact["digest"], full["digest"]);
 }

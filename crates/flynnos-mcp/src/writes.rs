@@ -1343,7 +1343,7 @@ mod compact_tests {
         let new = format!("{old}\nnote one\nnote two");
         let o = compact_change(&ch(json!(old), json!(new))).unwrap();
         assert_eq!(o["from_len"], 900);
-        assert_eq!(o["to_len"], 900 + 19);
+        assert_eq!(o["to_len"], 900 + 18);
         assert_eq!(o["appended"], "\nnote one\nnote two");
         assert!(o.get("from").is_none() && o.get("to").is_none());
     }
