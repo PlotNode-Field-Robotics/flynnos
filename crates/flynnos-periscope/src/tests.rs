@@ -1130,6 +1130,26 @@ mod ledger_writes {
     }
 
     #[test]
+    fn a_sit_out_survives_a_reload() {
+        let mut o = Outbox::default();
+        o.offer("l".into(), link("FT-1", 1), 0);
+        o.offer("c".into(), comment("FT-2"), 0);
+        assert!(!o.settle("l", &Outcome::Wait, 1_000));
+        // saved and loaded again, as every turn does
+        let text = o.to_json().to_string();
+        let back = Outbox::from_json(&serde_json::from_str(&text).unwrap(), 61_000);
+        assert_eq!(back, o);
+        let keys: Vec<String> = back.batch(61_000).into_iter().map(|p| p.key).collect();
+        assert_eq!(keys, ["c"], "the claimed link still sits out");
+        assert_eq!(back.batch(1_000 + WAIT_RETRY_MS).len(), 2);
+        // a saved sit-out far in the future is cut to one wait from now
+        let far = json!({"outbox": 1, "done": [], "pending": [
+            {"w": "comment", "key": "k", "ticket": "FT-4", "body": "b", "since": 0, "next": i64::MAX}]});
+        let o = Outbox::from_json(&far, 5_000);
+        assert_eq!(o.pending().next().unwrap().next_ms, 5_000 + WAIT_RETRY_MS);
+    }
+
+    #[test]
     fn a_full_queue_never_evicts_a_comment_for_a_link() {
         let mut o = Outbox::default();
         o.offer("c0".into(), comment("FT-1"), 0);
