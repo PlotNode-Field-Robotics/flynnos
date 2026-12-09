@@ -199,11 +199,37 @@ jobs:
           python3 -I .github/scripts/mcp_seed.py "$PWD/target/debug/flynnos-mcp" "$d/ledger.seg"
           pkill -f "flynnos-mcp .*--hub" -u "$(id -u)" || true
 
+  # The Chrome extension (extension/): lockfile install, typecheck, lint, unit
+  # tests, a build, the manifest guard and the privacy check over the build.
+  # Always runs (about a minute) so the guard blocks merges, not just warns.
+  extension:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm run guard
+      - run: npm run privacy
+
   # The one check branch protection requires. It fails if any job above
   # failed, was cancelled or was skipped.
   ci:
     if: always()
-    needs: [fmt, clippy, test, deny, recur-serde, mcp-conformance]
+    needs: [fmt, clippy, test, deny, recur-serde, mcp-conformance, extension]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
