@@ -121,6 +121,42 @@ fn capture_in_one_apply_call_returns_the_new_ids() {
     assert!(err);
 }
 
+/// FT-344, FT-346 and FT-371 through the tools: a comment op in a plan names
+/// the comment call in `legal_next`; an already-fixed issue is logged in one
+/// plan; tag takes add and remove.
+#[test]
+fn plan_ergonomics_through_the_tools() {
+    let c = core();
+    let (r, err) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"comment","id":"FT-4","body":"seen it"}]}),
+    );
+    assert!(err);
+    let next = &r["error"]["legal_next"][0];
+    assert_eq!(next["tool"], json!("comment"), "{r}");
+    assert_eq!(next["args"]["id"], json!("FT-4"));
+    assert_eq!(next["args"]["body"], json!("seen it"));
+    // log a fixed issue: created closed, tagged and noted in one plan
+    let r = plan_apply(
+        &c,
+        json!([
+            {"op":"create","kind":"bug","as":"$b","fields":{"subject":"gauge read zero","status":"fixed"}},
+            {"op":"tag","id":"$b","add":["gauge"]}
+        ]),
+        "k-fixed-0001",
+    );
+    let id = r["data"]["created_ids"][0].as_str().unwrap().to_owned();
+    let g = ok(&c, "get", json!({"ids":[id],"view":"full"}));
+    let row = g["items"][0].to_string();
+    assert!(row.contains("gauge"), "{row}");
+    // the summary view shows tags too (FT-379)
+    let g = ok(&c, "get", json!({"ids":[id]}));
+    assert_eq!(g["items"][0]["fields"]["tags"], json!(["gauge"]), "{g}");
+    let f = find(&c, json!({"state":"closed","count_only":true}));
+    assert_eq!(f["counts"]["total"], json!(1), "{f}");
+}
+
 #[test]
 fn registries_computed_fields_and_brief() {
     let c = core();
@@ -187,4 +223,45 @@ fn categories_stay_out_of_plain_finds() {
     );
     let f = find(&c, json!({"count_only":true}));
     assert_eq!(f["counts"]["total"], json!(1));
+}
+
+/// FT-342: a plan preview shows long text as a compact diff by default,
+/// the full from/to with `preview:"full"`; the digest does not change.
+#[test]
+fn plan_preview_is_compact_for_long_text_and_full_on_request() {
+    let c = core();
+    let body = "x".repeat(900);
+    plan_apply(
+        &c,
+        json!([{"op":"create","kind":"task","fields":{"subject":"long one","status":"todo","body":body}}]),
+        "k-prev-0001",
+    );
+    let got = ok(&c, "get", json!({"ids":["FT-1"]}));
+    let v = got["items"][0]["v"].clone();
+    let longer = format!("{body}\nnote one\nnote two");
+    let ops = json!([{"op":"update","id":"FT-1","expected_version":v,"set":{"body":longer,"subject":"renamed"}}]);
+
+    let compact = ok(&c, "plan", json!({"ops": ops}));
+    let rows = compact["preview"][0]["changes"].as_array().unwrap();
+    let b = rows.iter().find(|r| r["field"] == "body").unwrap();
+    assert_eq!(b["from_len"], 900);
+    assert_eq!(b["to_len"], 918);
+    assert_eq!(b["appended"], "\nnote one\nnote two");
+    assert!(b.get("from").is_none() && b.get("to").is_none());
+    let s = rows.iter().find(|r| r["field"] == "subject").unwrap();
+    assert_eq!(
+        (s["from"].as_str(), s["to"].as_str()),
+        (Some("long one"), Some("renamed"))
+    );
+
+    let full = ok(&c, "plan", json!({"ops": ops, "preview": "full"}));
+    let b = full["preview"][0]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["field"] == "body")
+        .unwrap();
+    assert_eq!(b["from"].as_str().unwrap().len(), 900);
+    assert_eq!(b["to"].as_str().unwrap().len(), 918);
+    assert_eq!(compact["digest"], full["digest"]);
 }

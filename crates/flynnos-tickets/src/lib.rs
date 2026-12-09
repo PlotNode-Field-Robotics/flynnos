@@ -534,6 +534,10 @@ impl Schema for TicketSchema {
             .first_in(Group::Waiting)
             .map(str::to_owned)
     }
+    /// A status in the kind's waiting group.
+    fn is_waiting_status(&self, kind: &KindSpec, status: &str) -> bool {
+        kinds::def(&kind.name).and_then(|d| d.group_of(status)) == Some(Group::Waiting)
+    }
     /// The kind's first status in the todo group, else its open status.
     fn todo_status(&self, kind: &KindSpec) -> Option<String> {
         let d = kinds::def(&kind.name)?;

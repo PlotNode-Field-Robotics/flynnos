@@ -966,6 +966,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-copy"
+version = "0.1.0"
+dependencies = [
+ "disc-sha256",
+ "disc-store-file",
+ "flynnos-items",
+ "flynnos-mcp",
+ "flynnos-mirror",
+ "flynnos-platform",
+ "flynnos-records",
+ "flynnos-sextant",
+ "flynnos-tron",
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-devices"
 version = "0.1.0"
 dependencies = [

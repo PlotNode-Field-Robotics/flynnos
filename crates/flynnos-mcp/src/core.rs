@@ -657,7 +657,13 @@ where
             }
             None if all_default => m = it.fields.clone(),
             None => {
-                for f in self.store.schema().summary_fields_of(&it.kind) {
+                // the summary view of get also shows tags (FT-379); find rows
+                // keep the schema's summary fields only
+                let mut names = self.store.schema().summary_fields_of(&it.kind);
+                if !names.iter().any(|n| n == "tags") {
+                    names.push("tags".into());
+                }
+                for f in names {
                     if let Some(v) = it.fields.get(&f) {
                         m.insert(f, v.clone());
                     }

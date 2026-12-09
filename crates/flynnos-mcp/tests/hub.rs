@@ -96,8 +96,13 @@ impl Client {
 
     fn send(&mut self, v: Value) {
         let s = self.stdin.as_mut().unwrap();
-        writeln!(s, "{v}").unwrap();
-        s.flush().unwrap();
+        let sent = writeln!(s, "{v}").and_then(|()| s.flush());
+        if let Err(e) = sent {
+            // the client process is gone: say how it ended (a client must
+            // survive its hub dying, so this is a real failure, not noise)
+            let st = self.child.try_wait();
+            panic!("write to the client failed ({e}); client status {st:?}");
+        }
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
@@ -342,6 +347,33 @@ fn clients_reconnect_when_the_owner_dies_and_a_dead_socket_is_replaced() {
         x.close();
     }
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// R7 guard for FT-376: a client must outlive its hub dying, every time.
+/// The scenario runs 20 times over fresh ledgers; a client that exits on the
+/// hub's death shows up as a failed write or a closed stdout.
+#[test]
+fn a_client_survives_its_owner_dying_repeatedly() {
+    for round in 0..20 {
+        let d = dir(&format!("rep{round}"));
+        let ledger = d.join("l.seg");
+        let _hubs = Hubs(ledger.clone());
+        let mut a = Client::start(&ledger, "alpha", 30);
+        a.create("before", "key-alpha-0001");
+        let first = hub_pids(&ledger);
+        assert_eq!(first.len(), 1);
+        // SAFETY: kill(2) on a pid this test's clients started.
+        assert_eq!(unsafe { libc::kill(first[0], libc::SIGKILL) }, 0);
+        // write at once, while the client may be mid-connect to the dead hub
+        a.settle();
+        assert_eq!(a.total(), 1);
+        assert!(
+            a.child.try_wait().unwrap().is_none(),
+            "client exited in round {round}"
+        );
+        a.close();
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 #[test]

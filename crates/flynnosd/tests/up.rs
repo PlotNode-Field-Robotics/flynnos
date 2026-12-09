@@ -38,6 +38,7 @@ stale_after_s = 600
 
 struct Rig {
     tron: Arc<Tron<MemStore>>,
+    clock: Arc<ManualClock>,
     monitor: Monitor,
     sink: LedgerSink<MemStore>,
     reach: Scripted,
@@ -48,12 +49,13 @@ struct Rig {
 
 fn rig() -> Rig {
     let plugins = flynnos_mcp::default_plugins(&HomeZone::default()).unwrap();
+    let clock = Arc::new(ManualClock::new(1_796_472_000_000));
     let tron = Arc::new(
         Tron::boot(
             MemStore::new(),
             plugins,
             TronConfig::default(),
-            Arc::new(ManualClock::new(1_796_472_000_000)),
+            clock.clone(),
             Arc::new(CounterRng::default()),
         )
         .unwrap(),
@@ -67,6 +69,7 @@ fn rig() -> Rig {
         sink: LedgerSink::new(Arc::clone(&tron), "t1"),
         monitor: Monitor::new(up, targets, 0),
         tron,
+        clock,
         reach: Scripted(Mutex::new(Ok(12))),
         fake,
         hub,
@@ -170,6 +173,32 @@ fn up_down_and_back_is_recorded_on_the_asset_and_asked_once() {
     assert_eq!(q.len(), 1);
     assert!(q[0].2, "closed again: {q:?}");
     assert_eq!(r.items("reading").len(), 3);
+    assert_eq!(r.items("asset").len(), 1);
+}
+
+/// FT-377 (R7): a restart with nothing really changed writes nothing to the
+/// asset, so no session is told that the asset changed.
+#[test]
+fn a_restart_with_no_real_change_leaves_the_asset_untouched() {
+    let mut r = rig();
+    r.step(1_000_000);
+    let before = r.tron.reader().read(|v, _| {
+        let a = v.items.values().find(|i| i.kind == "asset").unwrap();
+        (a.id, a.version, a.fields.clone())
+    });
+    // a day later the service restarts; the target still answers
+    r.clock.advance(2 * 86_400_000);
+    let (up, raw) = parse_targets(CFG).unwrap();
+    let targets = resolve(&raw, &parse_devices(CFG).unwrap()).unwrap();
+    r.monitor = Monitor::new(up, targets, 90_000_000);
+    r.sink = LedgerSink::new(Arc::clone(&r.tron), "t2");
+    r.step(90_000_000);
+    r.step(90_000_000 + 70_000);
+    let after = r.tron.reader().read(|v, _| {
+        let a = v.items.values().find(|i| i.kind == "asset").unwrap();
+        (a.id, a.version, a.fields.clone())
+    });
+    assert_eq!(before, after);
     assert_eq!(r.items("asset").len(), 1);
 }
 
