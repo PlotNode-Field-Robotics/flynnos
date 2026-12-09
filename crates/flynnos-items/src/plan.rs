@@ -5561,12 +5561,40 @@ mod tests {
         );
         let f = fix(json!({"op":"close","id":"FT-77","resolution":"done"}));
         assert!(f.contains("FT-77") && !f.contains("FT-1\""), "{f}");
-        let f = fix(json!({"op":"update","id":"$e1","set":{"status":"done"}}));
+        // update, close, tag and untag take a $handle (FT-346); void does not
+        let f = fix(json!({"op":"void","id":"$e1"}));
         assert!(
             f.contains("$e1") && f.contains("needs no expected_version"),
             "{f}"
         );
         assert!(!f.contains("get {"), "{f}");
+    }
+
+    #[test]
+    fn handle_ops_parse_without_a_version() {
+        let s = TestSchema::default();
+        let ops = parse_ops(
+            &s,
+            &json!([
+                {"op":"update","id":"$e1","set":{"status":"done","note":null}},
+                {"op":"close","id":"$e1","resolution":"done"},
+                {"op":"tag","id":"$e1","add":["a"],"remove":["b"]},
+                {"op":"untag","id":"$e1","remove":["a"]}
+            ]),
+        )
+        .unwrap();
+        assert!(ops.iter().all(|o| matches!(o.op, Op::OnNew { .. })));
+        assert!(matches!(
+            &ops[0].op,
+            Op::OnNew { act: NewAct::Update { set, unset }, .. }
+                if set.len() == 1 && unset == &["note".to_owned()]
+        ));
+        let e = parse_ops(
+            &s,
+            &json!([{"op":"close","id":"$e1","expected_version":"v:1"}]),
+        )
+        .unwrap_err();
+        assert_eq!(e[0].path, "/ops/0/expected_version");
     }
 
     #[test]
