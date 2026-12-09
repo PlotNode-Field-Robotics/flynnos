@@ -115,7 +115,10 @@ fn later_briefs_send_only_safety_rules_and_the_card_keeps_all() {
     // safety is never dropped; the non-safety rule is not repeated
     assert_eq!(ids(&later["rules"]), ["RL-1"]);
     let note = later["rules_note"].as_str().unwrap();
-    assert!(note.contains("rules unchanged") && note.contains(&rv), "{note}");
+    assert!(
+        note.contains("rules unchanged") && note.contains(&rv),
+        "{note}"
+    );
     // the card is untouched
     assert_eq!(later["card"]["rules_v"], json!(rv));
     assert_eq!(first["card"]["rules_top"], later["card"]["rules_top"]);

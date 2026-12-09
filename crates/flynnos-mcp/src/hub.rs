@@ -28,7 +28,12 @@
 //! carries plain MCP JSON-RPC, one message per line, exactly as on stdio.
 //! Identity stays per client: each connection gets its own [`Config`] over the
 //! hub's one kernel. Every connection is an MCP principal (role `Agent`); the
-//! hello has no way to ask for more, and owner proof is never over MCP.
+//! hello has no way to ask for more, and owner proof is never over MCP. A
+//! hello may ask for *less*: a narrow door's `allow` list ([`allow`]), which
+//! the hub enforces on that connection and acknowledges (`"allow": true`);
+//! a client that sent one refuses a hub that does not acknowledge it.
+
+pub mod allow;
 
 use crate::cli::ok_name;
 use crate::core::{Config, Core, Door};
@@ -292,6 +297,9 @@ pub struct Hello {
     /// `SHA256:…`. Read only on the SSH door; anything not shaped like a
     /// fingerprint is dropped.
     pub key_fp: Option<String>,
+    /// A narrow door's allowlist (`--allow-tools`, `--allow-ops`): only
+    /// these tools and plan/apply ops for this connection.
+    pub allow: Option<allow::AllowSpec>,
 }
 
 /// The door of this process: `ssh` when `SSH_CONNECTION` is set and not empty.
@@ -313,6 +321,7 @@ impl Hello {
             "time_zone": self.time_zone.name(),
             "door": self.door.as_str(),
             "key_fp": self.key_fp,
+            "allow": self.allow.as_ref().map(allow::AllowSpec::to_json),
         })
         .to_string();
         s.push('\n');
@@ -373,6 +382,10 @@ impl Hello {
                 .map(str::to_string),
             _ => None,
         };
+        let allow = match v.get("allow") {
+            None | Some(Value::Null) => None,
+            Some(a) => Some(allow::AllowSpec::from_json(a)?),
+        };
         Ok(Hello {
             agent,
             human,
@@ -381,6 +394,7 @@ impl Hello {
             time_zone,
             door,
             key_fp,
+            allow,
         })
     }
 
@@ -566,11 +580,13 @@ where
     let mine = Arc::new(
         base.for_client(hello.config(opts.read_only))
             .with_door(hello.door)
-            .with_key(key),
+            .with_key(key)
+            .with_door_allow(hello.allow.clone()),
     );
     send_line(
         &mut stream,
-        json!({"ok": true, "pid": std::process::id(), "read_only": mine.cfg.read_only}),
+        json!({"ok": true, "pid": std::process::id(), "read_only": mine.cfg.read_only,
+               "allow": mine.door_allow.is_some()}),
     )
     .await?;
     let server = FlynnServer { core: mine };
@@ -916,6 +932,14 @@ async fn try_connect(sock: &Path, hello: &Hello) -> Result<Attempt, String> {
     if v.get("ok") == Some(&Value::Bool(true)) {
         let hub_pid = v.get("pid").and_then(Value::as_u64).unwrap_or(0);
         let read_only = v.get("read_only") == Some(&Value::Bool(true));
+        // a narrow door never runs wide: a hub that does not say it enforces
+        // the allowlist (one older than this program) is refused
+        if hello.allow.is_some() && v.get("allow") != Some(&Value::Bool(true)) {
+            return Err(
+                "the ledger service does not enforce this door's --allow-tools (it is older than this program); restart it and try again"
+                    .into(),
+            );
+        }
         eprintln!(
             "flynnos-mcp: connected to the ledger service (pid {hub_pid}, read_only={read_only})"
         );
@@ -1102,8 +1126,21 @@ mod tests {
             time_zone: HomeZone::parse("Europe/Berlin").unwrap(),
             door: Door::Ssh,
             key_fp: Some("SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0".into()),
+            allow: None,
         };
         assert_eq!(Hello::parse(h.to_line().trim_end()).unwrap(), h);
+        // a narrow door's list travels too, and is checked again
+        let narrow = Hello {
+            allow: Some(allow::AllowSpec::parse("get,comment,plan,apply", Some("link")).unwrap()),
+            ..h.clone()
+        };
+        assert_eq!(Hello::parse(narrow.to_line().trim_end()).unwrap(), narrow);
+        let bad =
+            r#"{"flynnos_hub":1,"agent":"a","session":"s","allow":{"tools":["plan"],"ops":[]}}"#;
+        assert!(Hello::parse(bad).unwrap_err().contains("allow"));
+        let bad =
+            r#"{"flynnos_hub":1,"agent":"a","session":"s","allow":{"tools":["sudo"],"ops":[]}}"#;
+        assert!(Hello::parse(bad).is_err());
         // a key is read only on the SSH door, and only a fingerprint's shape
         let local = r#"{"flynnos_hub":1,"agent":"a","session":"s","key_fp":"SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0"}"#;
         assert_eq!(Hello::parse(local).unwrap().key_fp, None);

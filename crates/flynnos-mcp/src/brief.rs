@@ -1275,7 +1275,20 @@ where
                         level = nxt;
                     }
                     kids.truncate(LIST_ROWS);
-                    (row(it), kids, Some(id_str(self, v, it.id)))
+                    let mut r = row(it);
+                    // the procedures the owner confirmed for this work
+                    // (their focus_on names its kind or a tag); none, no key
+                    let procs: Vec<Value> = flynnos_records::procedure::for_focus(v, it)
+                        .into_iter()
+                        .map(|p| {
+                            json!({"name": p.name, "version": p.version, "digest": p.digest,
+                                "get": format!("{}/{}", crate::skills::REGISTRY, p.name)})
+                        })
+                        .collect();
+                    if !procs.is_empty() {
+                        r["procedures"] = json!(procs);
+                    }
+                    (r, kids, Some(id_str(self, v, it.id)))
                 }
             }
         });

@@ -1,0 +1,1018 @@
+//! The sign-in routes end to end through the router, with the software
+//! authenticator (synthetic keys). The flows, the refusals, CSRF, the stream
+//! cap, the X-Forwarded-For handling and the stamp of a Portal write.
+
+use crate::test_support::{
+    COOKIE, HOST, ORIGIN, Rig, T0, get, laptop, phone, post, read_until, rq, send,
+};
+use crate::{ApiState, CommandEnvelope, CommandReply, Commands, PeerAddr, router};
+use axum::body::Body;
+use flynnos_auth::portal_session::{DAY_MS, LinkKind, Principal, Role, Stamp};
+use flynnos_webauthn::synth::Authenticator;
+use http::StatusCode;
+use serde_json::{Value, json};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tower::ServiceExt;
+
+/// Every route that needs a session, with the method it answers to.
+const GATED: &[(&str, &str)] = &[
+    ("GET", "/events"),
+    ("POST", "/api/v1/command"),
+    ("GET", "/api/v1/items"),
+    ("POST", "/api/v1/auth/reauth/begin"),
+    ("POST", "/api/v1/auth/reauth/finish"),
+    ("POST", "/api/v1/auth/passkeys/add/begin"),
+    ("POST", "/api/v1/auth/passkeys/add/finish"),
+    ("POST", "/api/v1/auth/passkeys/revoke"),
+    ("POST", "/api/v1/auth/tokens/revoke"),
+    ("POST", "/api/v1/auth/sessions/revoke"),
+    ("POST", "/api/v1/auth/signout"),
+    ("POST", "/api/v1/auth/signout-everywhere"),
+    ("GET", "/api/v1/auth/passkeys"),
+    ("GET", "/api/v1/auth/sessions"),
+    ("GET", "/api/v1/auth/tokens"),
+    ("GET", "/api/v1/auth/security"),
+    ("GET", "/api/v1/auth/no-such-route"),
+];
+
+fn req_with(method: &str, path: &str, headers: &[(&str, &str)]) -> http::Request<Body> {
+    let mut b = rq(method, path).header("content-type", "application/json");
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    b.body(Body::from("{}")).unwrap()
+}
+
+fn token() -> String {
+    format!("fos_at_{}", "A".repeat(43))
+}
+
+// ------------------------------------------------------------- signed out
+
+#[tokio::test]
+async fn nothing_is_reachable_without_a_session() {
+    let rig = Rig::new();
+    let app = rig.app();
+    // before anyone has enrolled, and after: the same
+    for round in 0..2 {
+        for (m, p) in GATED {
+            let r = send(&app, req_with(m, p, &[])).await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{m} {p} round {round}");
+            assert_eq!(r.headers["cache-control"], "no-store");
+            assert!(r.body.contains("sign_in_required"), "{}", r.body);
+        }
+        if round == 0 {
+            rig.first_session(&app, &phone()).await;
+        }
+    }
+    // the open routes and nothing else
+    for p in ["/api/v1/health", "/api/v1/build"] {
+        assert_eq!(send(&app, get(p, None)).await.status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn a_forged_or_malformed_cookie_is_401() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let real = rig.first_session(&app, &phone()).await;
+    let shaped_but_unknown = format!("{COOKIE}=fos_ps_{}", "Z".repeat(43));
+    let tail = real.rsplit('=').next().unwrap();
+    for bad in [
+        shaped_but_unknown,
+        format!("{COOKIE}="),
+        format!("{COOKIE}=nonsense"),
+        // the right value under the wrong name (no __Host- prefix)
+        format!("session={tail}"),
+        // the name twice: a tossed cookie
+        format!("{real}; {COOKIE}=fos_ps_{}", "Y".repeat(43)),
+    ] {
+        let r = send(&app, get("/api/v1/auth/security", Some(&bad))).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{bad}");
+    }
+    // the real one still works, and a Cookie header split over two lines
+    // is read as one
+    assert_eq!(
+        send(&app, get("/api/v1/auth/security", Some(&real)))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let split = rq("GET", "/api/v1/auth/security")
+        .header("cookie", "theme=dark")
+        .header("cookie", &real)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, split).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_agent_token_is_not_a_way_in() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let real = rig.first_session(&app, &phone()).await;
+    let t = token();
+    let bearer = format!("Bearer {t}");
+    for (m, p) in GATED {
+        // a token alone
+        let r = send(&app, req_with(m, p, &[("authorization", &bearer)])).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{m} {p}");
+        // a token next to a good cookie: still refused, and the reply says why
+        let r = send(
+            &app,
+            req_with(m, p, &[("authorization", &bearer), ("cookie", &real)]),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{m} {p}");
+        assert!(
+            r.body.contains("agent_credential_on_portal_route"),
+            "{}",
+            r.body
+        );
+        // a token in the cookie's place
+        let r = send(
+            &app,
+            req_with(m, p, &[("cookie", &format!("{COOKIE}={t}"))]),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{m} {p}");
+    }
+    // a Portal session secret sent as a bearer token is no better
+    let secret = real.split('=').nth(1).unwrap();
+    let r = send(
+        &app,
+        req_with(
+            "GET",
+            "/api/v1/auth/security",
+            &[("authorization", &format!("Bearer {secret}"))],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_unreadable_store_fails_closed() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let c = rig.first_session(&app, &phone()).await;
+    std::fs::write(rig.auth_dir.path().join("portal.json"), "{ not json").unwrap();
+    let r = send(&app, get("/api/v1/auth/security", Some(&c))).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    let r = send(&app, get("/events", Some(&c))).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    let r = send(&app, post("/api/v1/auth/signin/begin", &json!({}), None)).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+// ---------------------------------------------------- enrol and sign in
+
+#[tokio::test]
+async fn enrol_then_sign_in_then_the_old_cookie_is_dropped() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut a = phone();
+
+    // the options the browser gets: attestation none, UV required, the two
+    // algorithms, no secret
+    let link = rig.link(LinkKind::First, true);
+    let b = send(
+        &app,
+        post("/api/v1/auth/enrol/begin", &json!({"link": link}), None),
+    )
+    .await;
+    assert_eq!(b.status, StatusCode::OK, "{}", b.body);
+    let o = b.json();
+    let pk = &o["publicKey"];
+    assert_eq!(pk["attestation"], "none");
+    assert_eq!(pk["authenticatorSelection"]["userVerification"], "required");
+    assert_eq!(pk["rp"]["id"], HOST);
+    let algs: Vec<i64> = pk["pubKeyCredParams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["alg"].as_i64().unwrap())
+        .collect();
+    assert_eq!(algs, vec![-7, -8]);
+    assert!(!b.body.contains(&link), "the link is not echoed");
+    assert_eq!(b.headers["cache-control"], "no-store");
+
+    // finish (a second enrol from the top, with a fresh link)
+    let link2 = rig.link(LinkKind::First, true);
+    let r = rig.enrol(&app, &link2, &a).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // cookie attributes
+    let line = r
+        .set_cookie_lines()
+        .into_iter()
+        .find(|l| l.starts_with("__Host-session=fos_ps_"))
+        .unwrap();
+    for want in [
+        "Secure",
+        "HttpOnly",
+        "SameSite=Strict",
+        "Path=/",
+        "Max-Age=",
+    ] {
+        assert!(line.contains(want), "{line}");
+    }
+    assert!(!line.contains("Domain"));
+    assert!(
+        !r.body.contains("fos_ps_"),
+        "the secret is only in the cookie"
+    );
+    let first = r.cookie().unwrap();
+    assert_eq!(
+        send(&app, get("/api/v1/auth/passkeys", Some(&first)))
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // sign-in options: UV required and the enrolled credential listed
+    let o = rig.signin_begin(&app).await;
+    assert_eq!(o["publicKey"]["userVerification"], "required");
+    assert_eq!(o["publicKey"]["rpId"], HOST);
+    assert_eq!(
+        o["publicKey"]["allowCredentials"].as_array().unwrap().len(),
+        1
+    );
+
+    // sign in again, presenting the old cookie: a new cookie, the old one dies
+    rig.advance(1000);
+    let s = rig.signin(&app, &mut a, Some(&first)).await;
+    assert_eq!(s.status, StatusCode::OK, "{}", s.body);
+    let second = s.cookie().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        send(&app, get("/api/v1/auth/passkeys", Some(&first)))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED,
+        "rotation"
+    );
+    assert_eq!(
+        send(&app, get("/api/v1/auth/passkeys", Some(&second)))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert!(rig.audit_has("signin ok"));
+}
+
+#[tokio::test]
+async fn a_signin_cannot_be_replayed_and_a_wrong_key_is_one_plain_answer() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut a = phone();
+    rig.first_session(&app, &a).await;
+    let body = rig.signin_body(&app, &mut a).await;
+    let ok = send(&app, post("/api/v1/auth/signin/finish", &body, None)).await;
+    assert_eq!(ok.status, StatusCode::OK);
+    // the same answer again, now and after the clock moved back
+    for _ in 0..2 {
+        let again = send(&app, post("/api/v1/auth/signin/finish", &body, None)).await;
+        assert_eq!(again.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(again.json(), json!({"error": "failed"}));
+        rig.clock
+            .fetch_sub(60_000, std::sync::atomic::Ordering::SeqCst);
+    }
+    // an authenticator nobody enrolled
+    let mut stranger = laptop();
+    let r = rig.signin(&app, &mut stranger, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.json(), json!({"error": "failed"}));
+    assert!(rig.audit_has("signin_failed"));
+    // junk
+    for b in [
+        json!({}),
+        json!({"challenge_id": "x", "credential_id": "!", "authenticator_data": "a",
+               "client_data_json": "a", "signature": "a"}),
+        json!({"challenge_id": "x", "credential_id": "AA", "authenticator_data": "AA",
+               "client_data_json": "AA", "signature": "AA", "extra": 1}),
+    ] {
+        let r = send(&app, post("/api/v1/auth/signin/finish", &b, None)).await;
+        assert!(
+            r.status == StatusCode::BAD_REQUEST || r.status == StatusCode::UNAUTHORIZED,
+            "{} {}",
+            r.status,
+            r.body
+        );
+        assert!(r.cookie().is_none());
+    }
+}
+
+#[tokio::test]
+async fn the_enrol_link_is_single_use_and_a_first_link_dies_once_enrolled() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let link = rig.link(LinkKind::First, true);
+    let r = rig.enrol(&app, &link, &phone()).await;
+    assert_eq!(r.status, StatusCode::OK);
+    // the same link again
+    let b = send(
+        &app,
+        post("/api/v1/auth/enrol/begin", &json!({"link": link}), None),
+    )
+    .await;
+    assert_eq!(b.status, StatusCode::BAD_REQUEST);
+    assert_eq!(b.json()["error"], "bad_link");
+    // junk, and a made-up link of the right shape
+    for l in ["", "nope", &format!("fos_el_{}", "Q".repeat(43))] {
+        let b = send(
+            &app,
+            post("/api/v1/auth/enrol/begin", &json!({"link": l}), None),
+        )
+        .await;
+        assert_eq!(b.status, StatusCode::BAD_REQUEST, "{l}");
+    }
+    // no first link can be minted any more
+    assert!(
+        rig.auth
+            .mint_link(
+                &flynnos_auth::portal_session::OwnerPath::from_local_owner_cli(),
+                LinkKind::First,
+                true
+            )
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_recovery_link_signs_out_other_sessions_and_revokes_old_passkeys() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut old = phone();
+    let lost = rig.first_session(&app, &old).await;
+
+    // recovery that keeps the other passkeys: the old one still signs in
+    let keep = rig.link(LinkKind::Recovery, false);
+    let new1 = laptop();
+    let r = rig.enrol(&app, &keep, &new1).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        send(&app, get("/api/v1/auth/security", Some(&lost)))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED,
+        "every other session is out"
+    );
+    let page = send(
+        &app,
+        get("/api/v1/auth/passkeys", Some(&r.cookie().unwrap())),
+    )
+    .await;
+    assert_eq!(page.json()["passkeys"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        rig.signin(&app, &mut old, None).await.status,
+        StatusCode::OK
+    );
+
+    // the default recovery revokes every other passkey
+    let revoke = rig.link(LinkKind::Recovery, true);
+    let new2 = Authenticator::ed25519(3, b"tablet-credential-id-0003");
+    let r = rig.enrol(&app, &revoke, &new2).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let page = send(
+        &app,
+        get("/api/v1/auth/passkeys", Some(&r.cookie().unwrap())),
+    )
+    .await;
+    assert_eq!(page.json()["passkeys"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rig.signin(&app, &mut old, None).await.status,
+        StatusCode::UNAUTHORIZED,
+        "the lost device's passkey no longer works"
+    );
+}
+
+// ------------------------------------------------- re-check, add, revoke
+
+#[tokio::test]
+async fn adding_and_revoking_passkeys_needs_a_fresh_check_each_time() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut a = phone();
+    let c = rig.first_session(&app, &a).await;
+    let b = laptop();
+
+    // no check yet: refused, nothing changed
+    let r = rig.add_passkey(&app, &c, &b).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["error"], "reauth_required");
+
+    // check, add
+    let r = rig.reauth(&app, &c, &mut a).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["fresh_for_s"], 120);
+    let r = rig.add_passkey(&app, &c, &b).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let second_id = r.json()["passkey_id"].as_str().unwrap().to_string();
+    let list = send(&app, get("/api/v1/auth/passkeys", Some(&c)))
+        .await
+        .json();
+    assert_eq!(list["passkeys"].as_array().unwrap().len(), 2);
+
+    // the proof was used up by the add: a revoke now needs a new check
+    let revoke = |id: &str| post("/api/v1/auth/passkeys/revoke", &json!({"id": id}), Some(&c));
+    let r = send(&app, revoke(&second_id)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["error"], "reauth_required");
+
+    // a check that is too old is no check
+    assert_eq!(rig.reauth(&app, &c, &mut a).await.status, StatusCode::OK);
+    rig.advance(3 * 60 * 1000);
+    let r = send(&app, revoke(&second_id)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // a fresh one revokes
+    assert_eq!(rig.reauth(&app, &c, &mut a).await.status, StatusCode::OK);
+    let r = send(&app, revoke(&second_id)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // single use: the same proof does not revoke twice
+    let r = send(&app, revoke(&second_id)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // the last passkey is never removed by one tap
+    let only = send(&app, get("/api/v1/auth/passkeys", Some(&c)))
+        .await
+        .json();
+    let only_id = only["passkeys"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(rig.reauth(&app, &c, &mut a).await.status, StatusCode::OK);
+    let r = send(&app, revoke(&only_id)).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json()["error"], "last_passkey");
+
+    // another session's check is not mine
+    let other = rig.signin(&app, &mut a, None).await.cookie().unwrap();
+    assert_eq!(
+        rig.reauth(&app, &other, &mut a).await.status,
+        StatusCode::OK
+    );
+    let r = send(
+        &app,
+        post(
+            "/api/v1/auth/passkeys/revoke",
+            &json!({"id": only_id}),
+            Some(&c),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+}
+
+#[tokio::test]
+async fn revoking_an_agent_token_needs_a_fresh_check_and_lists_no_secret() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut a = phone();
+    let c = rig.first_session(&app, &a).await;
+    rig.auth_dir
+        .update(|g| {
+            g.grants.push(flynnos_auth::state::Grant {
+                id: "0123456789ab".into(),
+                client_id: "claude-web".into(),
+                label: "main".into(),
+                agent: "remote-claude.work".into(),
+                scopes: flynnos_auth::ScopeSet::full_agent(),
+                resource: "https://mcp.example.test/mcp".into(),
+                created: T0,
+                ends: i64::MAX,
+                last_used: T0,
+                approved_by: "pin".into(),
+                refresh: flynnos_auth::state::Refresh {
+                    hash: "aa".repeat(32),
+                    expires: T0 + 1000,
+                    generation: 1,
+                    prev_hash: None,
+                    rotated_at: 0,
+                    grace_used: 0,
+                    retired: vec![],
+                },
+                access: vec![],
+                revoked: None,
+            })
+        })
+        .unwrap();
+    let toks = send(&app, get("/api/v1/auth/tokens", Some(&c))).await;
+    assert_eq!(toks.status, StatusCode::OK);
+    assert_eq!(toks.json()["tokens"][0]["agent"], "remote-claude.work");
+    assert!(!toks.body.contains("aaaa"), "no hash in the page");
+    let sec = send(&app, get("/api/v1/auth/security", Some(&c)))
+        .await
+        .json();
+    assert_eq!(sec["tokens"].as_array().unwrap().len(), 1);
+    assert_eq!(sec["sessions"][0]["current"], true);
+
+    let revoke = |id: &str| post("/api/v1/auth/tokens/revoke", &json!({"id": id}), Some(&c));
+    assert_eq!(
+        send(&app, revoke("0123456789ab")).await.status,
+        StatusCode::FORBIDDEN,
+        "no fresh check"
+    );
+    assert_eq!(rig.reauth(&app, &c, &mut a).await.status, StatusCode::OK);
+    assert_eq!(
+        send(&app, revoke("ffffffffffff")).await.status,
+        StatusCode::NOT_FOUND,
+        "no such live grant (and the check is used up)"
+    );
+    assert_eq!(rig.reauth(&app, &c, &mut a).await.status, StatusCode::OK);
+    assert_eq!(
+        send(&app, revoke("0123456789ab")).await.status,
+        StatusCode::OK
+    );
+    let toks = send(&app, get("/api/v1/auth/tokens", Some(&c)))
+        .await
+        .json();
+    assert!(toks["tokens"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sign_out_and_sign_out_everywhere() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut a = phone();
+    let one = rig.first_session(&app, &a).await;
+    let two = rig.signin(&app, &mut a, None).await.cookie().unwrap();
+    let three = rig.signin(&app, &mut a, None).await.cookie().unwrap();
+
+    let sessions = send(&app, get("/api/v1/auth/sessions", Some(&one)))
+        .await
+        .json();
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 3);
+
+    // end one session by its listed id (a cookie is enough)
+    let id_of_two = {
+        let rows = sessions["sessions"].as_array().unwrap();
+        rows.iter().find(|r| r["current"] == false).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let r = send(
+        &app,
+        post(
+            "/api/v1/auth/sessions/revoke",
+            &json!({"id": id_of_two}),
+            Some(&one),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let alive = |c: &str| {
+        let r = get("/api/v1/auth/sessions", Some(c));
+        let app = app.clone();
+        async move { send(&app, r).await.status == StatusCode::OK }
+    };
+    assert_eq!(
+        [alive(&two).await, alive(&three).await]
+            .iter()
+            .filter(|x| **x)
+            .count(),
+        1,
+        "exactly one of the others ended"
+    );
+
+    // sign out: this cookie ends and the browser is told to drop it
+    let r = send(&app, post("/api/v1/auth/signout", &json!({}), Some(&one))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.set_cookie_lines()
+            .iter()
+            .any(|l| l.starts_with("__Host-session=;") && l.contains("Max-Age=0"))
+    );
+    assert!(!alive(&one).await);
+
+    // everywhere: whatever is left
+    let left = if alive(&two).await { two } else { three };
+    let r = send(
+        &app,
+        post("/api/v1/auth/signout-everywhere", &json!({}), Some(&left)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!alive(&left).await);
+}
+
+#[tokio::test]
+async fn an_idle_session_ends_and_a_busy_one_is_renewed() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let c = rig.first_session(&app, &phone()).await;
+    // an hour later the cookie is re-sent (the session slides)
+    rig.advance(61 * 60 * 1000);
+    let r = send(&app, get("/api/v1/auth/security", Some(&c))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.set_cookie_lines()
+            .iter()
+            .any(|l| l.starts_with("__Host-session=fos_ps_") && l.contains("SameSite=Strict")),
+        "{:?}",
+        r.set_cookie_lines()
+    );
+    // 29 days on: still fine; 31 days idle: gone
+    rig.advance(29 * DAY_MS);
+    assert_eq!(
+        send(&app, get("/api/v1/auth/security", Some(&c)))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    rig.advance(31 * DAY_MS);
+    assert_eq!(
+        send(&app, get("/api/v1/auth/security", Some(&c)))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn the_clock_stepping_back_does_not_age_or_revive_anything() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let c = rig.first_session(&app, &phone()).await;
+    rig.advance(5 * DAY_MS);
+    assert_eq!(
+        send(&app, get("/api/v1/auth/security", Some(&c)))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    // a wall clock that jumps back a year: the session is neither younger
+    // than it is nor broken
+    rig.clock
+        .fetch_sub(365 * DAY_MS, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        send(&app, get("/api/v1/auth/security", Some(&c)))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, post("/api/v1/auth/signin/begin", &json!({}), None))
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+// ---------------------------------------------------------------- CSRF
+
+#[tokio::test]
+async fn a_cross_site_post_is_refused_and_does_nothing() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut a = phone();
+    let c = rig.first_session(&app, &a).await;
+    let evil = |path: &str, extra: &[(&str, &str)]| {
+        let mut b = http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", HOST)
+            .header("cookie", &c)
+            .header("content-type", "application/json")
+            .extension(PeerAddr(IpAddr::from([127, 0, 0, 1])));
+        for (k, v) in extra {
+            b = b.header(*k, *v);
+        }
+        b.body(Body::from("{}")).unwrap()
+    };
+    for path in [
+        "/api/v1/auth/signout",
+        "/api/v1/auth/signout-everywhere",
+        "/api/v1/auth/signin/begin",
+        "/api/v1/auth/enrol/begin",
+        "/api/v1/auth/passkeys/revoke",
+        "/api/v1/command",
+    ] {
+        for extra in [
+            vec![
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "https://evil.example"),
+            ],
+            vec![("sec-fetch-site", "same-site"), ("origin", ORIGIN)],
+            vec![("origin", "https://evil.example")],
+            vec![],
+        ] {
+            let r = send(&app, evil(path, &extra)).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{path} {extra:?}");
+        }
+    }
+    // nothing happened: the session lives and a fresh check still works
+    assert_eq!(rig.reauth(&app, &c, &mut a).await.status, StatusCode::OK);
+    // and a form post is not JSON, so it is not read at all
+    let form = rq("POST", "/api/v1/auth/signin/begin")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("a=b"))
+        .unwrap();
+    // begin takes no body, so it answers; the routes that read one refuse it
+    assert_eq!(send(&app, form).await.status, StatusCode::OK);
+    let form = rq("POST", "/api/v1/auth/enrol/begin")
+        .header("content-type", "text/plain")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(
+        send(&app, form).await.status,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    let big = rq("POST", "/api/v1/auth/enrol/begin")
+        .header("content-type", "application/json")
+        .body(Body::from(" ".repeat(20 * 1024)))
+        .unwrap();
+    assert_eq!(send(&app, big).await.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+// ----------------------------------------------------- the stream caps
+
+fn events(cookie: &str) -> http::Request<Body> {
+    rq("GET", "/events")
+        .header("cookie", cookie)
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn one_session_cannot_use_up_the_streams() {
+    let rig = Rig::new();
+    let app = router(rig.state().with_session_stream_cap(2));
+    let mut a = phone();
+    let one = rig.first_session(&app, &a).await;
+    let two = rig.signin(&app, &mut a, None).await.cookie().unwrap();
+
+    let s1 = app.clone().oneshot(events(&one)).await.unwrap();
+    let s2 = app.clone().oneshot(events(&one)).await.unwrap();
+    assert_eq!(s1.status(), StatusCode::OK);
+    assert_eq!(s2.status(), StatusCode::OK);
+    let r = send(&app, events(&one)).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert!(r.body.contains("too_many_streams_for_session"));
+    // another session is not shut out
+    let other = app.clone().oneshot(events(&two)).await.unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+    // closing one gives the place back
+    drop(s1);
+    let mut again = None;
+    for _ in 0..50 {
+        let r = app.clone().oneshot(events(&one)).await.unwrap();
+        if r.status() == StatusCode::OK {
+            again = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(again.is_some(), "the slot was never given back");
+    drop((s2, other));
+}
+
+#[tokio::test]
+async fn a_stream_ends_when_its_session_is_signed_out() {
+    let rig = Rig::new();
+    let app = router(rig.state().with_stream_recheck(Duration::from_millis(50)));
+    let c = rig.first_session(&app, &phone()).await;
+    let r = app.clone().oneshot(events(&c)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let mut body = r.into_body();
+    let out = send(&app, post("/api/v1/auth/signout", &json!({}), Some(&c))).await;
+    assert_eq!(out.status, StatusCode::OK);
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        use http_body_util::BodyExt;
+        while body.frame().await.is_some() {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the stream outlived its session");
+}
+
+#[tokio::test]
+async fn the_stream_needs_a_session() {
+    let rig = Rig::new();
+    let app = rig.app();
+    assert_eq!(
+        send(&app, get("/events", None)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let c = rig.first_session(&app, &phone()).await;
+    let r = app.clone().oneshot(events(&c)).await.unwrap();
+    let mut body = r.into_body();
+    rig.hub.publish("FT", "FT-9", 9);
+    let got = read_until(&mut body, "FT-9").await;
+    assert!(got.contains("event: changed"));
+}
+
+// ------------------------------------------- the client address (FT-454)
+
+#[tokio::test]
+async fn the_rate_limit_key_is_the_real_client_address() {
+    let rig = Rig::with_cfg(|c| {
+        c.per_addr_burst = 3;
+        c.per_addr_per_min = 1;
+    });
+    let app = rig.app();
+    let begin = |peer: [u8; 4], xff: &[&str]| {
+        let mut b = rq("POST", "/api/v1/auth/signin/begin")
+            .header("content-type", "application/json")
+            .extension(PeerAddr(IpAddr::from(peer)));
+        for x in xff {
+            b = b.header("x-forwarded-for", *x);
+        }
+        b.body(Body::from("{}")).unwrap()
+    };
+    // behind Caddy (loopback peer): each real client has its own bucket
+    for _ in 0..3 {
+        assert_eq!(
+            send(&app, begin([127, 0, 0, 1], &["203.0.113.1"]))
+                .await
+                .status,
+            StatusCode::OK
+        );
+    }
+    let r = send(&app, begin([127, 0, 0, 1], &["203.0.113.1"])).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(r.headers.contains_key("retry-after"));
+    assert_eq!(
+        send(&app, begin([127, 0, 0, 1], &["203.0.113.2"]))
+            .await
+            .status,
+        StatusCode::OK,
+        "another client has its own bucket"
+    );
+    // an earlier entry the client made up changes nothing: the last wins
+    let r = send(&app, begin([127, 0, 0, 1], &["198.51.100.77, 203.0.113.1"])).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    // several header lines are one list, in order
+    let r = send(
+        &app,
+        begin([127, 0, 0, 1], &["198.51.100.78", "203.0.113.1"]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    // junk in the header: the proxy's own address, one bucket
+    for _ in 0..3 {
+        send(&app, begin([127, 0, 0, 1], &["not an address"])).await;
+    }
+    assert_eq!(
+        send(&app, begin([127, 0, 0, 1], &["also junk"]))
+            .await
+            .status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // a peer that is not the proxy cannot pick its own key
+    for n in 0..3 {
+        let who = format!("198.51.100.{}", 100 + n);
+        assert_eq!(
+            send(&app, begin([192, 0, 2, 7], &[&who])).await.status,
+            StatusCode::OK
+        );
+    }
+    let r = send(&app, begin([192, 0, 2, 7], &["198.51.100.200"])).await;
+    assert_eq!(
+        r.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "its header was ignored"
+    );
+    // a request with no peer at all is treated the same way
+    let nopeer = http::Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/signin/begin")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", "203.0.113.50")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(send(&app, nopeer).await.status, StatusCode::OK);
+}
+
+// ------------------------------------------------------ who wrote it
+
+/// What a runner saw: writer, role, self-reported name, session.
+type Seen = (String, Role, Option<String>, String);
+
+struct Capture(Mutex<Vec<Seen>>);
+
+impl Commands for Capture {
+    fn run(&self, who: &Stamp, env: CommandEnvelope) -> CommandReply {
+        let session = match who.principal() {
+            Principal::Portal(p) => p.session_id().to_string(),
+            Principal::Agent(_) => "agent".into(),
+        };
+        self.0.lock().unwrap().push((
+            who.writer_name().to_string(),
+            who.role(),
+            who.self_reported().map(str::to_string),
+            session,
+        ));
+        CommandReply {
+            status: StatusCode::OK,
+            body: json!({"ok": true, "ops": env.ops.len()}),
+        }
+    }
+}
+
+#[tokio::test]
+async fn portal_writes_are_stamped_flynn_and_no_request_can_say_otherwise() {
+    let rig = Rig::new();
+    let cap = Arc::new(Capture(Mutex::new(Vec::new())));
+    let app = router(rig.state().with_commands(cap.clone()));
+    let c = rig.first_session(&app, &phone()).await;
+    let page = send(&app, get("/api/v1/auth/sessions", Some(&c)))
+        .await
+        .json();
+    let my_session = page["sessions"][0]["id"].as_str().unwrap().to_string();
+
+    let env = r#"{"v":1,"mode":"plan","ops":[{"op":"capture","subject":"x"}],"idempotency_key":"k-12345678"}"#;
+    let cmd = |extra: &[(&str, &str)], body: &str| {
+        let mut b = rq("POST", "/api/v1/command")
+            .header("cookie", &c)
+            .header("content-type", "application/json");
+        for (k, v) in extra {
+            b = b.header(*k, *v);
+        }
+        b.body(Body::from(body.to_string())).unwrap()
+    };
+    // headers that try to name a writer, an agent or an owner
+    let r = send(
+        &app,
+        cmd(
+            &[
+                ("x-flynn-agent", "claude"),
+                ("x-agent", "claude"),
+                ("x-actor", "owner"),
+                ("x-forwarded-user", "owner"),
+                ("remote-user", "owner"),
+            ],
+            env,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // body fields that try the same are refused as unknown
+    for field in [
+        "agent",
+        "actor",
+        "role",
+        "who",
+        "session",
+        "principal",
+        "writer",
+    ] {
+        let body = env.replace("\"v\":1", &format!("\"v\":1,\"{field}\":\"owner\""));
+        let r = send(&app, cmd(&[], &body)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{field}");
+        assert!(r.body.contains("bad_envelope"));
+    }
+    // an agent token cannot run a command, and a signed-out caller reaches nothing
+    let t = format!("Bearer {}", token());
+    let r = send(&app, cmd(&[("authorization", &t)], env)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = send(
+        &app,
+        rq("POST", "/api/v1/command")
+            .header("content-type", "application/json")
+            .body(Body::from(env))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    let seen = cap.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "only the one real call ran");
+    assert_eq!(seen[0].0, "flynn");
+    assert_eq!(seen[0].1, Role::Human);
+    assert_eq!(seen[0].2, None, "nothing the caller said is kept");
+    assert_eq!(seen[0].3, my_session, "bound to the session that asked");
+}
+
+// --------------------------------------------------- not configured
+
+#[tokio::test]
+async fn without_a_sign_in_service_nobody_gets_in_and_the_open_routes_say_so() {
+    let rig = Rig::new();
+    // the gate is DenyAll and no auth service is wired
+    let app = router(
+        ApiState::new(
+            Arc::new(crate::DenyAll),
+            Arc::clone(&rig.hub),
+            crate::BuildInfo {
+                server: "t".into(),
+                web_dir: None,
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .with_hosts(&[HOST.to_string()], 8791),
+    );
+    for (m, p) in GATED {
+        assert_eq!(
+            send(&app, req_with(m, p, &[])).await.status,
+            StatusCode::UNAUTHORIZED,
+            "{m} {p}"
+        );
+    }
+    let r = send(&app, post("/api/v1/auth/signin/begin", &json!({}), None)).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.json()["error"], "sign_in_not_configured");
+    let _: Value = r.json();
+}

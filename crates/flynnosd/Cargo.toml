@@ -40,6 +40,8 @@ flynnos-records = { path = "../flynnos-records" }
 # The Home Assistant status publisher ([ha_export], off by default): MQTT with
 # discovery, read-only. Its own crate so rumqttc stays out of the kernel path.
 flynnos-ha-export = { path = "../flynnos-ha-export" }
+# The Portal's API listener: /api/v1 and /events (`[portal]`, off by default).
+flynnos-portal-api = { path = "../flynnos-portal-api" }
 # The runtime the MCP socket is served on (already in the tree via flynnos-mcp).
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
 tokio-util = "0.7"
