@@ -395,3 +395,236 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 1. A step whose ticket is closed as won't-fix or duplicate (any non-done close) drops out of the progress math: it counts toward neither done nor total.
 2. A deferred stage still blocks the stages that need it: "waiting on an earlier stage" stays while the `needs` link exists. To let a later stage go ahead, remove its `needs` on the deferred stage, or split the deferred stage so the later stage needs only the finished part.
 3. The PORTAL owner unlock (Touch ID, F-032.2, GH #70, Sea FT-74) is **parked** (Flynn, 07:39: skip the fingerprint work for now; the focus is getting the OS working). The design draft stays in PR #251, unmerged. Until it exists, owner powers (incl. Codex pinning) run as `sudo flynnosd owner ...` on ARCADE.
+
+## F-045 (2026-12-07): the real HA Yellow replaces Solar Assistant; Home Assistant plugin first
+Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-07 11:38–11:45).
+1. The freshly installed Home Assistant Yellow replaces Solar Assistant. Its first job is reading Flynn's two EG4 3000EHV 48 V charge controllers (today wired to the Solar Assistant Pi 5). No Solar Assistant plugin is built; the Pi 5 gets a new role later.
+2. The Home Assistant plugin is built now, ahead of other device plugins (changes the devices.md order, which had Solar Assistant first). Main door: Home Assistant's own MCP server, reached through FlynnOS with the token kept only on ARCADE; Home Assistant's admin API (same token) for setup work MCP does not cover.
+3. Claude also gets direct SSH to the Yellow for OS and hardware maintenance.
+4. First setup is done by Claude in Flynn's Chrome after Flynn creates the owner account.
+5. Before building, Claude writes down clearly what a FlynnOS plugin / connector is (Flynn: "we should think clearly about this").
+
+## F-046 (2026-12-07): what a plugin is, and how "Up" is shown
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (11:54, 12:01).
+1. A FlynnOS plugin is: a key-holding doorway (keys stay on ARCADE; Claude never handles them); a map of the thing (devices, entities, add-ons, settings, kept current); rules (free / needs Flynn's OK — anything touching the EG4s — / never); a record of every call in the FlynnOS ledger; one shape for every device so Claude and Grok see them alike; GEM pages and asset links.
+2. Health, one status per plugin or device, worst problem first: reachable (ping or port), logged in (the key still works), doing its job (one small real read), data fresh (last good reading recent; e.g. EG4 numbers unchanged for 10 minutes = stale).
+3. Main view, left under System: one line each, e.g. `● HA Yellow · Up · 18 ms · just now`; the word is **Up**; a failure line says why.
+4. The same check runs for every networked thing, plugin or not (ARCADE, Macs, NUC, Solar Pi, PiKVM); each asset gets a "last seen" time.
+5. Checks every 30–60 s, backing off while something is down; important things (EG4s, Home Assistant) down for a while are raised in "waiting on Flynn", later also by ntfy; a device being updated shows "updating", not broken.
+
+## F-047 (2026-12-07): our own EG4 3000EHV reader/writer replaces Solar Assistant; who may write
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (12:25, 12:41, 12:43). Findings: everything-app `docs/design/eg4-reader.md`.
+1. No bridge from Solar Assistant and no side-by-side run: the Pi 5 is being freed. The EG4 cables move to the HA Yellow.
+2. FlynnOS builds its own Rust EG4 3000EHV-48 Home Assistant add-on (Modbus RTU, 9600 baud, slave 1), "whatever it takes". It does full read **and** write of every register the map marks writable, and is published on GitHub so others can use it.
+3. Writes ship **off** (`allow_writes`). Remote on/off (reg 420) has its own separate switch (`allow_power_control`). Every write is range-checked, read back and logged.
+4. Claude and agents never write to the EG4s without Flynn's physical OK plus a cited safety case (the standing rule, reconfirmed). Flynn writes freely from Home Assistant.
+
+## F-048 (2026-12-07): temporary Home Assistant token until the vault exists
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (12:46, 12:55).
+1. Exception to "Flynn creates all tokens": Claude created one long-lived HA token, `claude-temp-delete-after-vault`. It is kept only on ARCADE at `/etc/flynnos/keys/ha-temp-token` (root, 0600). The value is never printed, logged or committed.
+2. It is used for HA API and MCP work until Vaultwarden is running. Then Flynn creates the real token, stores it in the vault, and watches Claude delete this one (in HA, plus the file on ARCADE).
+3. The public EG4 add-on moves to its own repo once it is verified working on the bench.
+
+## F-049 (2026-12-07): no extra gating on EG4 settings; EcoFlow via developer keys
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (13:41).
+1. The EG4 add-on keeps exactly two switches: `allow_writes`, and `allow_power_control` for reg 420 only. No other settings get extra gating ("I know what I am doing with it and what can break"). Don't propose more safety add-ons for his own use of the write side.
+2. The EcoFlow Delta Pro 3 (plus extra battery) joins Home Assistant through EcoFlow's official developer API keys (cloud), not Bluetooth, because the unit moves between the house build, the caravan and the shed. Flynn creates the keys.
+
+## F-050 (2026-12-07): Home Assistant dashboards, locations and own code
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (14:45–15:23). Design notes: everything-app `docs/design/ha-dashboards-sme.md` and `ha-theme-plotnode.md`.
+1. Claude may install third-party code (Marketplace integrations, cards, add-ons) for this work (14:45).
+2. Locations: HA floors = buildings (House, Utilities Shed, Pole Barn, Pump House, Caravan, …), areas = spots inside, labels = systems. Build them in HA now; once FlynnOS has places, sync HA → FlynnOS once, then FlynnOS → HA from then on.
+3. Views: Overview, Live Power, Batteries, Solar Charts, Totals (Energy dashboard), Security (Ring), Systems (ARCADE, Up status, network). Visually rich: icons and colors; the look is plotnode.io's gritty 80s Tron (Sawbones palette), more than PORTAL.
+4. Own code where the community falls short: a FlynnOS power-flow card (two EG4s, each inverter's AC output to the house, bank with BMS SOC, EcoFlow, charge rate, full at / lasts until, PV vs forecast, inverter temps and status); a live force-directed network map (all radios); a FlynnOS eero plugin in Rust (nodes, clients, which eero, band and signal, usage).
+5. Import Solar Assistant's 21-month archive (CDX-2) into HA long-term statistics.
+6. Batteries: a round-robin reader (connect, read, disconnect) instead of one held connection per pack; the EcoFlow over BLE (no developer keys).
+7. Later: a LAN traffic monitor; a local weather station and forecast tie-in; the pump-house Victron and gate systems.
+
+## F-051 (2026-12-07): batteries stopgap, EcoFlow model, eero as an HA app, rustls, caravan load
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (15:33–16:23).
+1. Batteries: batmon-ha (third-party) is the stopgap round-robin reader for the 6 packs on the Yellow (15:33 "YEp"). The own reader comes later on an ESP32 Bluetooth-to-network bridge that Flynn builds once S.A.W. is on the bench (Sea FT-111). RS485 to the packs is dropped for now.
+2. The EcoFlow is the **original DELTA Pro** (3.6 kWh) with one extra battery, not a Delta Pro 3 (16:05). This corrects the model named in F-049.2. Whether to write an own Rust BLE reader is still open.
+3. The eero reader runs as a Home Assistant app on the Yellow (16:23 "Yes that makes more sense to me"). Its MQTT topics stay usable by ARCADE's network monitor later.
+4. Rule 4 wording: Flynn's R4 is "Rust first; other languages only when needed, and record why". The stricter "no C" text in CLAUDE.md was agents' own wording. Rustls (with `ring`) is allowed for HTTPS; shelling out to curl is dropped (16:23 "Yes please!"). Dependencies stay vetted, with a reason, passing `cargo deny`; still no openssl.
+5. The EG4 output currently feeds the **Caravan** (30A RV plug); dashboards show it there. It moves to the house later; Shelly meters may split it later.
+
+## F-052 (2026-12-07): EcoFlow over local Wi-Fi, full control, Bluetooth fallback
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (16:29, 16:33).
+1. The EcoFlow DELTA Pro's local Wi-Fi port 8055 (unencrypted, no login, found 16:30) is the primary path. FlynnOS builds its own Rust Home Assistant app for it.
+2. Full read **and** control: every field and every control the unit supports. Same pattern as the EG4 app: `allow_writes` ships off for people installing from GitHub, Flynn turns it on, every write range-checked, read back and logged, no other gating (F-047, F-049).
+3. Fallback: the ready-made Bluetooth integration (ha-ef-ble) takes over when the Wi-Fi app stops. Flynn enters his EcoFlow login for it himself.
+
+## F-053 (2026-12-07): HA app images built on GitHub; HA test bench in CI
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (16:45–16:53).
+1. FlynnOS Home Assistant app images (EG4, eero, EcoFlow, Dashboards) are built on GitHub runners (arm64 for the Yellow, amd64 too) and published to GitHub's container registry; the apps' `config.yaml` points at those images, so the Yellow pulls instead of compiling.
+2. A GitHub Actions job runs real Home Assistant Core and Mosquitto with fake devices (EG4 Modbus, EcoFlow port 8055 replay, eero API) and the dashboards in HA's real frontend. Every app passes it before it is installed on the Yellow. The Supervisor install step and real hardware stay on the property.
+3. Reminder (SO-4, R2a): every test GitHub can run runs there; the Mac fast path is only for queued macOS jobs; local runs only for real hardware.
+
+## F-052 addendum (2026-12-07 17:30): EcoFlow power off yes, factory reset no
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (17:30).
+1. The EcoFlow app adds **power off** as a Home Assistant button, behind `allow_writes` like every control. **Factory reset is not exposed.**
+
+## F-053 clarification (2026-12-07 17:52)
+Flynn: the HA test bench (F-053.2) is not a blocker until it is built ("we can continue to deploy stuff"). Until then apps go on the Yellow after review; once the bench passes in CI it becomes the gate.
+
+## F-054 (2026-12-07 18:16): no fake motion; Claude does dashboard work directly
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (18:16).
+1. Dashboards show no fake data or fake activity: nothing may imply data that is not real (e.g. traffic pulses on network links with no measured traffic, an offline node drawn as live). Movement that represents data only follows real values (power-flow dots from watts, pulses on links with measured traffic). Purely decorative styling (glows, gentle drift, spinning rings) is fine and stays (18:19: "these were working why are you removing them?").
+2. Dashboard and card tweaks (HA Lovelace cards, theme, dashboard layout) are done by Claude directly, without a separate reviewer agent. This narrows P4 (independent review per change) for dashboard/UI work only; device code that reads or writes hardware (EG4, EcoFlow, batteries, eero) keeps its independent review.
+3. Workflow (18:17): Claude may tweak the live HA dashboards directly, then push the same change into the repo afterwards so nothing is lost.
+
+## F-055 (2026-12-08 12:13): Mac app redesign scope
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (2026-12-08 11:36, 11:37, 12:13).
+1. The Mac app (PORTAL) gets a full visual redesign. The current character-grid PORTAL becomes the SSH / text-only version.
+2. FlynnOS does not rebuild Home Assistant or solar dashboards. Flynn watches those in HA. FlynnOS may show HA's own dashboards inside the app, ideally the way HA itself serves them.
+3. The earlier asks (Space to switch sections, the keybinding limits) are lifted for this round: Claude has open design rights. The design should use the real Mac menu bar (e.g. Go → the devices FlynnOS connects to).
+4. Text size of the first mockups (15 px rows, 16 px reading) is about right; slightly smaller is fine if space needs it.
+Status: design round in progress; the chosen direction will be recorded as its own decision.
+
+## F-056 (2026-12-08 14:46): PORTAL becomes a web portal served by ARCADE (replaces F-055's Mac app)
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (2026-12-08 14:36 note "FlynnOS 2.0" and 14:46).
+1. PORTAL is a web portal, built for Chrome and mobile-first for the iPhone, served by ARCADE. It replaces the native Mac app of F-055, including the Mac menu bar menus and the menu bar icon. A lightweight Mac menu bar helper may come back later as an option.
+2. ARCADE stays Rust as it is now (the backend). The browser side uses whatever is best for the web; the reason is recorded per R4 once chosen.
+3. Claude keeps working through the Claude desktop app, MCP and SSH. The portal is for Flynn. The "Needs you" decision cards and the "what is Claude doing" views are dropped from the portal.
+4. Login is always required, on the LAN too (the Tron loading screen lives there), so the portal is ready for remote use over Tailscale, heavily locked down.
+5. The portal is built to be easy to change (new ticket kinds, fields, views, looks) and links out to other systems (HA, GitHub) instead of rebuilding them. HA integration both ways is to be researched.
+6. The 2027 look and screens (canvas page v2) carry over. Passkeys (Face ID / Touch ID in the browser) are to be researched as the login and as the physical OK for big changes (R10, FT-74).
+7. GitHub Project #4 is renamed "FlynnOS Portal". Next: deep research, a master document, then the three external AIs (Grok, Gemini, ChatGPT).
+
+## F-057 (2026-12-08 16:26): Portal working model, round 1 of questions
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (16:26). Options and reviewer positions: everything-app `docs/research/portal/MASTER.md` §5 (v2), questions 1–5.
+1. **Agent activity in the Portal:** no live feed and no review queue. A quiet "since you last looked" digest of outcomes. Decisions stay in chat with Claude. The only approval in the Portal is the iPhone physical OK for big changes. Refines F-056.3.
+2. **Checkpoints and open loops:** yes. Claude writes a checkpoint at each milestone (done, decided, next, blocked) and logs every "I'll do that later" as an open loop until closed; each project shows its latest checkpoint; new sessions read them first. Before designing it, Claude personally (not an agent) researches the archived original IsoKron tools (Sextant, the orient command and card, and the single hash-chained event chain all agents oriented to as the source of truth) and how they can fill the gaps in "who knows what and what is true" on ARCADE. The findings go back to the same four reviewers to riff on.
+3. **Decision register in FlynnOS:** yes. Searchable decisions with Flynn's exact words kept apart from Claude's reading, alternatives and what each supersedes; the verbatim record stays in the design repo. Expected to fit with item 2.
+4. **Deep links both ways (Talk about this, Start here, Portal links in replies, iPhone Ask Claude shortcut):** conditional. Only worth it if items 2 and 3 make a fresh Claude conversation genuinely know the current state and orient without Flynn explaining. Revisit after 2 and 3 are proven.
+5. **Host name:** try Claude's way first (one name on Flynn's own domain whose public DNS points at ARCADE's LAN address, plus a local answer on ARCADE for offline use); if that fails, Gemini's (tailnet name with a local DNS entry); then fall back to two names / two passkeys.
+
+## F-058 (2026-12-08 16:49): Orientation on ARCADE, modelled on IsoKron's Sextant
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md` (16:49). Research: everything-app `docs/research/isokron-orientation/2026-12-08-isokron-orientation-review.md`.
+Flynn: "If we can pull this off on Arcade, with the exact same level of detail it would change my life! … keep it as close to that to start and only improve on the design from there."
+1. GRID's chain is the single authority for decisions, checkpoints, open loops, standing rules and facts. The design repo becomes a mirror or archive, not a second authority.
+2. Flynn's exact words live on ARCADE (private) as the source and are mirrored to the private design repo. Backup options to be discussed (USB sticks are available).
+3. The IsoKron orientation ideas are built natively into GRID in Rust wherever possible, not run as kronicle-lite / cc-anchor / sea-lite beside it.
+4. The "orient" code-word and the wake contract return, carried by the FlynnOS Claude Project and by the Claude desktop app's app-level instructions (which apply to every Claude), since all work should flow through FlynnOS.
+5. Start as close to the IsoKron setup as possible (rules, CLAUDE.md, skills, project instructions, memory seed, hooks, the whole set), then improve it for what exists today (current Claude app features, deep links, skills, workflows).
+6. External round on this before answering Portal questions 6–18: the four reviewers get everything, personal details included (old system, current system, the workflow and this discussion).
+
+## F-059 (2026-12-08 17:46): The Claude bridge (local MCP over a forced-command SSH key)
+Flynn's words: everything-app `docs/source/2026-12-07-plugins.md`, 17:46 entry. Draft ideas: everything-app `docs/design/claude-bridge.md`.
+1. Running `claude -p` workers on his own Max accounts is fine. Flynn checked with Anthropic support years ago; it is dropped as a question.
+2. Narrow named tools (deploy, logs, status, backup now) are built **in addition to** the full shell, not instead of it. Once the narrow tools are proven to meet his needs, the full shell is made harder to reach. It is not removed.
+3. The same bridge goes on all of his machines eventually. The server Mac waits; it becomes a FlynnOS plugin later.
+4. Cloud sessions getting FlynnOS tools through the Mac: yes. Finish the remote MCP (mcp.plotnode.io, FT-60) tonight.
+5. Desktop chat files jobs that bg-agent Claude Code workers do: yes, a favourite. Workers may run on either the Max accounts or API credits, switchable as he likes. Phased later in the build.
+
+## F-060 (2026-12-08 18:23): Orientation round 1 (from the master merge, everything-app docs/research/orientation/MASTER.md)
+1. **Freshness gate:** reads are always free. GRID refuses a write from a session that never oriented, oriented too long ago, or has an unacknowledged safety retraction on the items it touches. The refusal carries the briefing.
+2. **Identity:** principal proven by the SSH key, plus a server-minted session per chat, plus a cursor per session. No account-wide cursor.
+3. **Rules from the chain:** standing rules and instruction files become chained records served in `brief`. The text pasted into each Claude account is a short, versioned bootstrap (`wake-1`), and ARCADE flags old text. Flynn added: **standardise the format so token caching is maximised**, meaning the stable parts are byte-identical across calls and placed first.
+4. **Handoffs** are first-class records (Desktop ↔ Code ↔ the next chat). GRID writes a mechanical checkpoint for a session that changed things and went quiet.
+5. **Custody witnesses:**
+   - signed checkpoints;
+   - USB stick export;
+   - a nightly `verify`;
+   - an OpenTimestamps stamp (hash only);
+   - checkpoint lines in the public repo.
+
+Round 2 is held until the reviewers' replies on Skills over MCP are in.
+
+## F-061 (2026-12-08 18:58): Orientation round 2
+1. **ARCADE is the single home of every procedure:** orient, decision rounds, capture, checkpoint, work-ticket, review, power-change, runbooks.
+   - Each is a chain record that goes live only when Flynn confirms it.
+   - Delivery: native skills where the client supports them (Claude Code with the server added directly), a plugin for chat, a "read procedure" tool fallback everywhere, and a pinned copy for workers.
+   - Runbooks (R9) use the same format.
+2. **Two doors.** The SSH link stays the main door on the Mac. The remote connector (mcp.plotnode.io through Cloudflare) is a smaller, scoped second door and the only door for the web and the iPhone. Big changes through it start restricted.
+3. **Closed list of record types:** Fable's thirteen (ticket, project, article, decision, rule, asset, place, person, service, device, checkpoint, open_loop, reading). A new type needs a decision record. Flynn: the flat, standard JSON structure "will help a lot".
+4. **No lead-lease build.** Flynn already runs teams on separate work, and claims fence tickets. Keep only the "other live sessions and what they hold" line in `brief` (part of F-060.2).
+5. Design repo as a nightly mirror written from FlynnOS: **pending**. Flynn asked for an ELI5 first.
+
+## F-062 (2026-12-08 19:33): Orientation round 3, and F-061.5
+0. (F-061.5) **FlynnOS becomes the original; the private design repo becomes its automatic nightly copy**, after the one-time import is proven. SO-1 is reworded to "capture into FlynnOS; the repo is the nightly copy". USB sticks hold a copy too.
+1. **Mac Touch ID owner key** (a Secure Enclave SSH key, pinned on ARCADE to owner-OK actions). Reuse the TOWER gate's earlier working code where possible. The iPhone passkey stays the OK for big and power changes. This revives FT-74.
+2. **Routes to hands-on work, in this order:** (A) a one-click link that opens a Code-tab session for a ticket; (B) a scheduled task in the Code tab; (C) the bg-agent headless loop.
+3. **Merge and deploy behind ARCADE** (a merge tool checking CI green, reviewer ≠ author and PR linked): the **final stage only**, once the whole system is built and tested, for upkeep after development.
+4. **GitHub status mirrored into FlynnOS permanently** (Flynn's direction: "makes orient stronger"): PRs, merges, CI runs, the queue and runners, as observed facts in `brief`, so agents needn't check GitHub and both teams see each other's merges. Sea is the single source of truth outside code and CI. Flynn's new want: **watch CI live in Home Assistant** (queue, running jobs, which runner, which code), read off ARCADE. The GitHub Projects retirement follows once the Portal shows status.
+5. **Power-change approval flow:** the tool call pauses with a link to the Portal approval page and the safety case. Flynn approves with Face ID on the iPhone. The approval is a chain record bound to that exact change. A timeout is retried later. Unattended workers escalate to "waiting on Flynn".
+
+## F-063 (2026-12-08 20:33): Portal round A (partial)
+1. Front end: **open**. Flynn leans to Svelte for lightness as the Portal grows. Three Claude agents are weighing it: hands-on Svelte / React / Preact prototypes with measured numbers, and an analysis of what Svelte would give up for us.
+2. Security must-list: **M1–M6 yes** (real HTTPS and one door; passkey sign-in with recovery; locked session and page rules; uploaded files kept apart; the server stamps who did it; keys never reach the browser). **M7 kept without the 7-day cool-down** (Flynn: "hell no"). Lock file, no install scripts, pinned and verified builds and a dependency budget stay. The iPhone physical OK is required before any power-equipment control (as F-062.5).
+3. HA boundary: **yes overall**. Flynn sees useful overlap: assets (Kia, Honda generator, Pi 5, S.A.W.) usable in HA too, and the GitHub runner/CI status in HA (F-062.4). Claude to riff; final shape **open**.
+4. Live HA facts on the Portal home: **yes**, small and tasteful, as glanceable widget tiles: Power, ARCADE, HA, Pi 5, S.A.W., media server, Portal health. Same data from HA via ARCADE (no rebuilding), either Portal-native tiles fed through ARCADE, or embedded custom HA cards. Flynn is still thinking about the exact approach: **Claude reminds him regularly until he decides**, as late as possible before it blocks. Plus a time-of-day greeting ("Good evening, Flynn. Welcome back to the Grid").
+5. Notifications: **both, tested**. Smart routing: browser push on the desktop, the HA Companion app on the phone. Plus Flynn's asks:
+   - **HA sidebar restructure**: not one "FlynnOS" entry, but sections such as Homestead and FlynnOS, organised by areas / locations.
+   - **Research a FlynnOS Chrome extension**: a Claude agent is researching it.
+
+## F-064 (2026-12-08 20:45): FlynnOS Chrome extension
+1. **Yes, build it** (Portal build, after the Portal sign-in and token work). It is user-click only.
+2. **v1 features:**
+   - pin this chat (save the chat link and title to a ticket or decision);
+   - capture selected text as a decision or review record (word for word; a decision still needs Flynn's OK);
+   - one-click insert of the orient card or saved snippets into any chat box;
+   - a side panel with the digest and power tiles;
+   - capture a page, a selection, **a PDF, a photo or any file straight into the Codex** (Flynn: "an awesome feature");
+   - Sea ticket status on GitHub PRs.
+3. **Skip for now:** automatically collecting replies from AI sites (their terms ban it). "Send brief to all four" opens the tabs and puts the brief on the clipboard.
+4. **Install:** "Load unpacked" from a folder that updates from GitHub, as long as it works.
+5. **Security:**
+   - the extension talks only to the Portal's address;
+   - it touches a chat site only on the clicked tab;
+   - it holds a short-lived scoped token (capture, file upload to the Codex, digest read);
+   - passkey sign-in stays on the Portal.
+
+## F-065 (2026-12-08 21:07–21:12): Portal round B, and the FlynnOS ↔ HA design
+1. **Approvals cover agent-proposed big changes only.** Flynn's own actions (in HA or the Portal) never need one. Keeps F-049.
+2. **Provenance display:**
+   - a quiet "who made this" mark;
+   - AI guesses shown with a dotted underline and a Confirm button;
+   - one swipe stack for unconfirmed items;
+   - undo by change set.
+3. **"Show me" follow mode: yes, ON by default.** Flynn: "a major feature and I want it." It is look-only and never used on approval pages. Later it extends to showing on TVs, tablets and laptops (ties to FT-36, cast to screens).
+4. **HA's Install button** may install the latest signed FlynnOS build on ARCADE, with rollback.
+5. **Our own small pure-Rust passkey verifier** (Flynn 21:15: "lets write our own!"), built on proven Rust crypto crates (ring / RustCrypto). Scope: Flynn's passkeys, one relying party, ES256 and EdDSA. It checks the signature, challenge, origin and counter. It needs real-device fixtures, fuzzing in CI and an independent review. First an agent checks whether a maintained pure-Rust library now exists; if one does, use it. No OpenSSL (consistent with F-051.4).
+6. **A page-rule (CSP) violation is crash-class in the CI UI tour** (keeps F-040). Flynn: "still yes, agreed", after hearing it adds seconds to CI and only blocks real violations.
+7. **FlynnOS ↔ HA (final shape of F-063.3):**
+   - one "FlynnOS" summary device in HA (needs-you, due today, overdue, next due, backup age), plus a per-asset HA device for assets with a "show in HA" switch (vehicles, generators, solar gear, computers);
+   - HA's device registry *suggests* asset links and Flynn confirms by swipe; a linked asset shows live HA status and opens its HA page;
+   - health both ways (HA's disk wear, backups, low batteries and updates into FlynnOS; FlynnOS health into HA for alarms);
+   - events: allowlisted HA changes go onto asset timelines and can open tickets by rule; FlynnOS fires HA events when something needs Flynn;
+   - HA run-time counters become maintenance meter readings;
+   - places stay in sync (F-050.2);
+   - no device control from FlynnOS at first;
+   - one connection each way: HA WebSocket in as a non-admin user, MQTT out;
+   - only an allowlist of HA values comes across; whichever side is down greys out and shows its age.
+
+## F-066 (2026-12-08 21:20): Portal front end
+1. **Svelte 5, plain Vite single-page app (no SvelteKit)**, in runes mode, with `svelte-check`, eslint-plugin-svelte and a pinned style guide/skill for agents. Measured on the same screen (docs/research/portal/9-frontend-measured.md): about 18 KB first load vs 67 KB for React; clean under strict CSP; fewest lines of code.
+2. **Gate:** the first Portal stage's iPhone trial (bottom sheet, drag and drop, accessibility pieces, strict CSP). If it fails, switch to React 19 + Vite before other work.
+3. **Why light matters (Flynn):** the Portal must also run well on low-powered devices: Raspberry Pis, and his Chromebook Slate (8 GB RAM total; modded to run Fedora Workstation / GNOME, dual-booted with ChromeOS via MrChromebox's scripts). "A light fast website that looks amazing."
+
+## F-067 (2026-12-08 21:56): Portal build doc, final points
+1. **HA's Install button** reaches ARCADE as one narrow MQTT command: one topic, one fixed payload. The updater re-verifies the signed build anyway. This is the only inbound MQTT command and refines F-065.7's "MQTT out".
+2. **ntfy is dropped.** Browser push on the desktop plus the HA Companion app on the iPhone replace it (supersedes F-046.5's ntfy mention).
+3. **A fresh Portal passkey check (Face ID / Touch ID) counts as owner proof** for owner-only actions (F-032.2), alongside the Mac Touch ID owner key (F-062.1).
+4. **Portal look tweaks** (colours, spacing, fonts, styling only) are done by Claude directly with no separate reviewer, like the HA dashboards (F-054). Behaviour changes keep P4's independent review.
+5. **Chromebook Slate browser: Chrome** (Fedora side too). CI tests Chromium/Chrome plus iPhone Safari; no Firefox run for now.
+6. **Inside the thirteen record types,** new ticket kinds, fields, views and looks are data edits. Only a brand-new top-level record type needs a decision record (squares F-056.5 with F-061.3).
+
+## F-068 (2026-12-08 22:18): The wake rollout waits for Stage 3
+Flynn: "Let's just do this in phase 3 when its ready, this is putting the cart before the horse man."
+1. Pasting the wake-1 starter text (FT-141), the new Project instructions (FT-142), the CLAUDE.md wake block (FT-143), the memory pointer line (FT-144), "always allow" for brief (FT-146) and installing the orient plugin (FT-147, already built and pushed) all move to orientation **Stage 3**. They roll out once `brief` v2 (Stage 2) and the record types and import (Stage 3) exist.
+2. Stage 1 keeps only prep: the rules draft (FT-148, done), the plugin repo and skill (built), and adding the FlynnOS door to Claude Code (FT-145).
+3. The other walkthrough items wait for their own stages: FT-167 SO-1 wording (Stage 3), FT-180 read-only GitHub token (Stage 5), FT-205 keep-forever (Stage 9), FT-214 UI rig (Stage 11), FT-215 write token (Stage 12).
+
+## F-069 (2026-12-08 22:32): Overnight run, and rule clean-up
+0. **Merges:** Claude is lead engineer and PM and **always merges**, with no asking (Flynn: "YOU ALWAYS MERGE FOR ME DUDE, STOP ASKING EVERY TIME"). This includes PRs that touch CLAUDE.md wording already settled by decisions.
+1. **The freshness gate ships in `warn` mode overnight.** Flynn enables `enforce` after reviewing the log.
+2. **PR #266 (decisions F-045..F-068 + CLAUDE.md rewording): merge.**
+3. **Pre-reset rules:**
+   - keep R7 (every bug a guard), R9 (one runbook format), P2 (ideas never die), P3 (anti-cheating, as agent behaviour) and P13 (ELI5 help, as GEM);
+   - retire R5's tool-qa reuse and P1's requirement-ID CI;
+   - keep R11 for later.
+4. **Flynn's "yes" in chat is the approval.** Remove the GitHub CODEOWNERS approval requirement (F-032.5). Overnight, Claude is fully authorised in advance for all build, merge, release, CI and deploy actions under the orientation build doc.
+5. **The private-data report goes to Sea, not the design repo.** F-037.5's interim clause ("Claude manages agents' Sea tickets until the internet MCP is live") has expired.
+6. **SO-1 new wording approved** (FT-167; live once the Stage 3 import is proven): "Everything Flynn says about FlynnOS is captured into FlynnOS: his exact words as owner-word records, decisions as decision records, work as Sea tickets. The private design repo is FlynnOS's automatic nightly copy."
+7. **Most important directive:** keep the build going all night, so Flynn comes back to an orientation build as close to 100% built and ready to use as possible.
