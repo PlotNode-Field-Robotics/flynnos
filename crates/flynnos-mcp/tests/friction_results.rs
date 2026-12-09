@@ -362,3 +362,19 @@ fn an_in_plan_conflict_does_not_blame_another_writer() {
         "{sc}"
     );
 }
+
+/// FT-409: an update sends no empty `created` / `created_ids`.
+#[test]
+fn an_update_apply_omits_empty_created() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = long_item(&a, "k-fr-0901");
+    let v = v_of(&a, &id);
+    let r = a.ok(
+        "apply",
+        json!({"ops":[{"op":"update","id":id,"expected_version":v,"set":{"status":"done"}}],
+            "idempotency_key":"k-fr-0902"}),
+    );
+    assert!(r["data"].get("created").is_none(), "{r}");
+    assert!(r["data"].get("created_ids").is_none(), "{r}");
+}
