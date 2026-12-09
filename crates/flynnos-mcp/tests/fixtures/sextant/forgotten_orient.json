@@ -1,0 +1,70 @@
+{
+ "config": {
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ],
+  "gate": "enforce"
+ },
+ "steps": [
+  {
+   "as": "desk-a",
+   "call": "apply",
+   "args": {
+    "ops": [
+     {
+      "op": "capture",
+      "subject": "Shed light"
+     }
+    ]
+   },
+   "golden": true,
+   "error": true,
+   "capture": {
+    "$s1": "/error/session"
+   },
+   "expect": [
+    {
+     "ptr": "/error/code",
+     "eq": "orient_required"
+    },
+    {
+     "ptr": "/error/reasons",
+     "eq": [
+      "no_session"
+     ]
+    },
+    {
+     "ptr": "/briefing/session",
+     "eq": "$s1"
+    }
+   ]
+  },
+  {
+   "as": "desk-a",
+   "call": "apply",
+   "args": {
+    "ops": [
+     {
+      "op": "capture",
+      "subject": "Shed light"
+     }
+    ],
+    "session": "$s1"
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/data/created_ids",
+     "eq": [
+      "FT-1"
+     ]
+    }
+   ]
+  }
+ ]
+}

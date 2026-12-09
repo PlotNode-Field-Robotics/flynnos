@@ -1,0 +1,84 @@
+{
+ "config": {
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ],
+  "drift_quiet": 1
+ },
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Wire the shed",
+       "status": "todo"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "golden": true,
+   "capture": {
+    "$s1": "/session"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$sb": "/session"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Add a battery",
+       "status": "todo"
+      }
+     }
+    ],
+    "session": "$sb"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/drift/basis",
+     "eq": "principal"
+    },
+    {
+     "ptr": "/others",
+     "has": {
+      "session": "$s1",
+      "mine": true
+     }
+    }
+   ]
+  }
+ ]
+}

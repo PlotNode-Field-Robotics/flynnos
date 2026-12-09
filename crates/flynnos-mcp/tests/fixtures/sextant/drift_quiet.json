@@ -1,0 +1,94 @@
+{
+ "config": {
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ]
+ },
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Wire the shed",
+       "status": "todo"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$s1": "/session"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$sb": "/session"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "apply",
+   "args": {
+    "ops": [
+     {
+      "op": "capture",
+      "subject": "idea 0"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 1"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 2"
+     }
+    ],
+    "session": "$sb"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "find",
+   "args": {
+    "queries": [
+     {
+      "count_only": true
+     }
+    ],
+    "session": "$s1"
+   },
+   "golden": true
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/drift",
+     "absent": true
+    }
+   ]
+  }
+ ]
+}

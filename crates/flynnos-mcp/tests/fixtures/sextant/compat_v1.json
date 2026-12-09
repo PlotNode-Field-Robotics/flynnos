@@ -1,0 +1,196 @@
+{
+ "config": {
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ],
+  "gate": "enforce"
+ },
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Wire the shed",
+       "status": "todo"
+      }
+     },
+     {
+      "op": "ask",
+      "fields": {
+       "subject": "Which breaker?",
+       "choices": [
+        "20A",
+        "30A"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "golden": true,
+   "keys": [
+    "marker",
+    "home_zone",
+    "now_local",
+    "today",
+    "model",
+    "counts",
+    "in_progress",
+    "blocked",
+    "blocked_total",
+    "dangling",
+    "dangling_total",
+    "changes",
+    "next",
+    "needs_flynn_total",
+    "needs_flynn"
+   ]
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "limit": 1
+   },
+   "golden": true,
+   "keys": [
+    "marker",
+    "home_zone",
+    "now_local",
+    "today",
+    "model",
+    "counts",
+    "in_progress",
+    "blocked",
+    "blocked_total",
+    "dangling",
+    "dangling_total",
+    "changes",
+    "next"
+   ]
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "since": "m:0"
+   },
+   "golden": true,
+   "keys": [
+    "marker",
+    "home_zone",
+    "now_local",
+    "today",
+    "model",
+    "counts",
+    "in_progress",
+    "blocked",
+    "blocked_total",
+    "dangling",
+    "dangling_total",
+    "changes",
+    "next"
+   ]
+  },
+  {
+   "as": "portal-human",
+   "call": "brief",
+   "args": {},
+   "keys": [
+    "marker",
+    "home_zone",
+    "now_local",
+    "today",
+    "model",
+    "counts",
+    "in_progress",
+    "blocked",
+    "blocked_total",
+    "dangling",
+    "dangling_total",
+    "changes",
+    "next"
+   ],
+   "expect": [
+    {
+     "ptr": "/session",
+     "eq": null
+    },
+    {
+     "ptr": "/actor/role",
+     "eq": "human"
+    }
+   ]
+  },
+  {
+   "as": "portal-human",
+   "call": "brief",
+   "args": {
+    "limit": 1
+   },
+   "keys": [
+    "marker",
+    "home_zone",
+    "now_local",
+    "today",
+    "model",
+    "counts",
+    "in_progress",
+    "blocked",
+    "blocked_total",
+    "dangling",
+    "dangling_total",
+    "changes",
+    "next"
+   ],
+   "expect": [
+    {
+     "ptr": "/session",
+     "eq": null
+    }
+   ]
+  },
+  {
+   "as": "portal-human",
+   "call": "brief",
+   "args": {
+    "limit": 10
+   },
+   "keys": [
+    "marker",
+    "home_zone",
+    "now_local",
+    "today",
+    "model",
+    "counts",
+    "in_progress",
+    "blocked",
+    "blocked_total",
+    "dangling",
+    "dangling_total",
+    "changes",
+    "next"
+   ],
+   "expect": [
+    {
+     "ptr": "/session",
+     "eq": null
+    }
+   ]
+  }
+ ]
+}
