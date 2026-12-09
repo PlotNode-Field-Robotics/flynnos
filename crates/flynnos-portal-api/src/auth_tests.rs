@@ -231,14 +231,12 @@ async fn enrol_then_sign_in_then_the_old_cookie_is_dropped() {
         StatusCode::OK
     );
 
-    // sign-in options: UV required and the enrolled credential listed
+    // sign-in options: UV required, and no credential listed (the open
+    // endpoint says nothing about what is enrolled)
     let o = rig.signin_begin(&app).await;
     assert_eq!(o["publicKey"]["userVerification"], "required");
     assert_eq!(o["publicKey"]["rpId"], HOST);
-    assert_eq!(
-        o["publicKey"]["allowCredentials"].as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(o["publicKey"]["allowCredentials"], json!([]));
 
     // sign in again, presenting the old cookie: a new cookie, the old one dies
     rig.advance(1000);
@@ -1015,4 +1013,198 @@ async fn without_a_sign_in_service_nobody_gets_in_and_the_open_routes_say_so() {
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(r.json()["error"], "sign_in_not_configured");
     let _: Value = r.json();
+}
+
+// ------------------------------------------------- hardening (follow-up)
+
+fn cookie_headers(c: &str) -> http::HeaderMap {
+    let mut h = http::HeaderMap::new();
+    h.insert("cookie", c.parse().unwrap());
+    h
+}
+
+#[tokio::test]
+async fn sign_in_options_name_no_credential_and_enrol_wants_discoverable_keys() {
+    let rig = Rig::new();
+    let app = rig.app();
+    // nobody enrolled yet: an empty list, UV required
+    let before = rig.signin_begin(&app).await;
+    assert_eq!(before["publicKey"]["allowCredentials"], json!([]));
+    assert_eq!(before["publicKey"]["userVerification"], "required");
+    // the enrol options ask for a discoverable key
+    let link = rig.link(LinkKind::First, true);
+    let b = send(
+        &app,
+        post("/api/v1/auth/enrol/begin", &json!({"link": link}), None),
+    )
+    .await;
+    assert_eq!(b.status, StatusCode::OK, "{}", b.body);
+    let opts = b.json();
+    let sel = &opts["publicKey"]["authenticatorSelection"];
+    assert_eq!(sel["residentKey"], "required");
+    assert_eq!(sel["requireResidentKey"], true);
+    assert_eq!(sel["userVerification"], "required");
+
+    // one enrolled: the open sign-in answer is the same shape, no id in it
+    let mut a = phone();
+    let c = rig.first_session(&app, &a).await;
+    let after = rig.signin_begin(&app).await;
+    assert_eq!(after["publicKey"]["allowCredentials"], json!([]));
+    let id = flynnos_webauthn::b64::encode(b"phone-credential-id-0001");
+    let (b_text, a_text) = (before.to_string(), after.to_string());
+    assert!(!b_text.contains(&id) && !a_text.contains(&id));
+    // a signed-in re-check may list the credentials: it is not an open door
+    let r = send(
+        &app,
+        post("/api/v1/auth/reauth/begin", &json!({}), Some(&c)),
+    )
+    .await;
+    assert_eq!(
+        r.json()["publicKey"]["allowCredentials"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // and the empty-list sign-in still signs in (the answer names its key)
+    let s = rig.signin(&app, &mut a, None).await;
+    assert_eq!(s.status, StatusCode::OK, "{}", s.body);
+}
+
+#[tokio::test]
+async fn a_peek_does_not_slide_the_session_but_a_check_does() {
+    use crate::Gate;
+    let rig = Rig::new();
+    let app = rig.app();
+    let c = rig.first_session(&app, &phone()).await;
+    let h = cookie_headers(&c);
+
+    // an hour on, a stream's peek: valid, no renewing cookie, nothing written
+    rig.advance(61 * 60 * 1000);
+    let seen = rig.auth.peek(&h).unwrap();
+    assert!(seen.set_cookie.is_none());
+    // 30 days after the sign-in (the idle limit) the peek never kept it alive
+    rig.advance(30 * DAY_MS - 61 * 60 * 1000 + 1000);
+    assert!(rig.auth.peek(&h).is_err(), "a peek must not touch");
+
+    // the same walk with a real request in between keeps it
+    let rig = Rig::new();
+    let app = rig.app();
+    let c = rig.first_session(&app, &phone()).await;
+    let h = cookie_headers(&c);
+    rig.advance(61 * 60 * 1000);
+    let used = rig.auth.check(&h).unwrap();
+    assert!(used.set_cookie.is_some(), "a check slides and renews");
+    rig.advance(30 * DAY_MS - 61 * 60 * 1000 + 1000);
+    assert!(rig.auth.peek(&h).is_ok());
+}
+
+#[tokio::test]
+async fn a_stream_does_not_keep_its_session_alive() {
+    use crate::Gate;
+    let rig = Rig::new();
+    let app = router(rig.state().with_stream_recheck(Duration::from_millis(20)));
+    let c = rig.first_session(&app, &phone()).await;
+    let h = cookie_headers(&c);
+    rig.advance(2 * 60 * 60 * 1000);
+    let r = app
+        .clone()
+        .oneshot(
+            rq("GET", "/events")
+                .header("cookie", &c)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    // several rechecks later nothing was renewed behind the stream's back
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    rig.advance(30 * DAY_MS);
+    assert!(
+        rig.auth.peek(&h).is_err(),
+        "the stream's checks must not slide the idle limit"
+    );
+    drop(r);
+}
+
+#[tokio::test]
+async fn the_absolute_limit_ends_a_busy_session_and_the_daemon_default_is_90_days() {
+    let rig = Rig::with_cfg(|c| c.absolute_ms = Some(10 * DAY_MS));
+    let app = rig.app();
+    let c = rig.first_session(&app, &phone()).await;
+    let status = |c: String| {
+        let app = app.clone();
+        async move {
+            send(&app, get("/api/v1/auth/security", Some(&c)))
+                .await
+                .status
+        }
+    };
+    rig.advance(5 * DAY_MS);
+    assert_eq!(status(c.clone()).await, StatusCode::OK);
+    rig.advance(4 * DAY_MS);
+    assert_eq!(status(c.clone()).await, StatusCode::OK);
+    // used two days ago, nowhere near idle, but past its absolute age
+    rig.advance(2 * DAY_MS);
+    assert_eq!(status(c).await, StatusCode::UNAUTHORIZED);
+
+    // what the daemon builds: 90 days (a suggestion)
+    let r2 = Rig::new();
+    let daemon =
+        crate::PortalAuth::for_host(r2.auth_dir.clone(), HOST, Arc::new(|_: &str, _: &str| {}))
+            .unwrap();
+    assert_eq!(daemon.absolute_ms(), Some(90 * DAY_MS));
+}
+
+#[tokio::test]
+async fn revoking_your_own_session_clears_the_cookie() {
+    let rig = Rig::new();
+    let app = rig.app();
+    let mut a = phone();
+    let one = rig.first_session(&app, &a).await;
+    let _two = rig.signin(&app, &mut a, None).await.cookie().unwrap();
+    let sessions = send(&app, get("/api/v1/auth/sessions", Some(&one)))
+        .await
+        .json();
+    let rows = sessions["sessions"].as_array().unwrap();
+    let id_of = |current: bool| {
+        rows.iter().find(|r| r["current"] == current).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let revoke = |id: String, cookie: String| {
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                post(
+                    "/api/v1/auth/sessions/revoke",
+                    &json!({"id": id}),
+                    Some(&cookie),
+                ),
+            )
+            .await
+        }
+    };
+    let clears = |r: &crate::test_support::Resp| {
+        r.set_cookie_lines()
+            .iter()
+            .any(|l| l.starts_with("__Host-session=;") && l.contains("Max-Age=0"))
+    };
+    // ending another session leaves this browser's cookie alone
+    let r = revoke(id_of(false), one.clone()).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!clears(&r), "{:?}", r.set_cookie_lines());
+    // ending this one tells the browser to drop it
+    let r = revoke(id_of(true), one.clone()).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(clears(&r), "{:?}", r.set_cookie_lines());
+    assert_eq!(
+        send(&app, get("/api/v1/auth/security", Some(&one)))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
 }
