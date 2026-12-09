@@ -61,9 +61,9 @@ jobs:
         run: |
           out="$RUNNER_TEMP/golden-bless"
           mkdir -p "$out/files"
-          git add --intent-to-add -- . ':!target'
-          git diff --binary -- . ':!target' > "$out/golden.patch"
-          git diff --name-only -- . ':!target' > "$out/changed.txt"
+          git add --intent-to-add .
+          git diff --binary > "$out/golden.patch"
+          git diff --name-only > "$out/changed.txt"
           while IFS= read -r f; do
             [ -n "$f" ] || continue
             mkdir -p "$out/files/$(dirname "$f")"
