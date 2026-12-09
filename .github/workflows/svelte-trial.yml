@@ -1,0 +1,68 @@
+# Portal stage 0: the throwaway Svelte iPhone trial (trials/svelte-iphone).
+#
+# Type-checks (svelte-check, warnings fail), lints, builds, reports the first-load JS
+# sizes (gzip and brotli) in the job summary, then runs a Playwright smoke tour in
+# Chromium and WebKit at 390px and 1440px against dist/ served with the real strict
+# CSP header. The tour FAILS on any securitypolicyviolation event and on any console
+# error. A 4x CPU-throttled Chromium run reports timings in the summary and never fails.
+# `dist/` is uploaded as the artifact `svelte-trial-dist`. Nothing is deployed.
+#
+# Not a required check. Free runners only.
+name: svelte-trial
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "trials/svelte-iphone/**"
+      - ".github/workflows/svelte-trial.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: svelte-trial-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  trial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: trials/svelte-iphone
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: trials/svelte-iphone/package-lock.json
+      - name: Install (lockfile, no install scripts)
+        run: npm ci --ignore-scripts
+      - name: Type-check (warnings fail)
+        run: npm run check
+      - name: Lint
+        run: npm run lint
+      - name: Build
+        run: npm run build
+      - name: Upload dist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: svelte-trial-dist
+          path: trials/svelte-iphone/dist
+          if-no-files-found: error
+      - name: First-load sizes
+        run: npm run -s sizes >> "$GITHUB_STEP_SUMMARY"
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium webkit
+      - name: Smoke tour (fails on CSP violations and console errors)
+        run: npx playwright test --grep-invert @perf
+      - name: 4x CPU-throttled Chromium timings (report only)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          TRIAL_PERF_OUT: ${{ github.step_summary }}
+        run: npx playwright test --grep @perf --project=chromium-390

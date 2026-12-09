@@ -1,0 +1,106 @@
+<script lang="ts">
+  import type { Component } from "svelte";
+  import { router, navClick, VIEWS, VIEW_LABELS, type ViewId } from "./lib/router.svelte";
+
+  import Home from "./views/Home.svelte";
+
+  // Home ships in the first load (it is the first screen); every other view is its own chunk.
+  const loaders: Record<ViewId, () => Promise<{ default: Component }>> = {
+    home: () => Promise.resolve({ default: Home }),
+    sheet: () => import("./views/SheetDemo.svelte"),
+    board: () => import("./views/Board.svelte"),
+    tickets: () => import("./views/Tickets.svelte"),
+    parts: () => import("./views/Parts.svelte"),
+    docs: () => import("./views/Docs.svelte"),
+  };
+
+  const paletteOpen = $derived(router.param("palette") === "1");
+
+  function onKey(e: KeyboardEvent) {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      router.go({ palette: paletteOpen ? null : "1" });
+    }
+  }
+</script>
+
+<svelte:window onkeydown={onKey} />
+
+<div class="shell">
+  <header>
+    <h1>Svelte iPhone trial</h1>
+    <button type="button" aria-label="Open command palette" onclick={() => router.go({ palette: "1" })}>
+      Search
+    </button>
+  </header>
+
+  <main id="main">
+    {#await loaders[router.view]() then m}
+      {@const View = m.default}
+      <View />
+    {:catch err}
+      <p role="alert">Could not load this view: {String(err)}</p>
+    {/await}
+  </main>
+
+  <nav aria-label="Views">
+    {#each VIEWS as v (v)}
+      <a
+        href={router.href({ v: v === "home" ? null : v, palette: null, sheet: null, sel: null, q: null })}
+        aria-current={router.view === v ? "page" : undefined}
+        onclick={(e) => navClick(e, v)}>{VIEW_LABELS[v]}</a
+      >
+    {/each}
+  </nav>
+</div>
+
+{#if paletteOpen}
+  {#await import("./lib/CommandPalette.svelte") then m}
+    {@const Palette = m.default}
+    <Palette onclose={() => router.go({ palette: null })} />
+  {/await}
+{/if}
+
+<style>
+  .shell {
+    height: 100dvh;
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: calc(var(--safe-t) + 8px) 16px 8px;
+    border-bottom: 1px solid var(--line);
+  }
+  h1 {
+    font-size: 1.1rem;
+  }
+  main {
+    min-height: 0;
+    overflow: auto;
+    padding: 16px;
+    -webkit-overflow-scrolling: touch;
+  }
+  nav {
+    display: flex;
+    border-top: 1px solid var(--line);
+    background: var(--panel);
+    padding-bottom: var(--safe-b);
+  }
+  nav a {
+    flex: 1;
+    display: grid;
+    place-items: center;
+    min-height: var(--nav-h);
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 0.85rem;
+  }
+  nav a[aria-current="page"] {
+    color: var(--accent);
+    font-weight: 700;
+  }
+</style>
