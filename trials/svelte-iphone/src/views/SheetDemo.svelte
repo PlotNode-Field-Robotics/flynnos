@@ -13,13 +13,13 @@
     Open it, then drag the handle down (or flick it) to dismiss. Escape and the Close button also work, and
     Back closes it.
   </p>
-  <button type="button" class="primary" onclick={() => router.go({ sheet: "1" })}>Open sheet</button>
+  <button type="button" class="primary" onclick={() => router.go({ sheet: "1" }, false, "sheet")}>Open sheet</button>
 </section>
 
 <BottomSheet
   {open}
   title="Synthetic sheet"
-  onopenchange={(next) => router.go({ sheet: next ? "1" : null })}
+  onopenchange={(next) => (next ? router.go({ sheet: "1" }, false, "sheet") : router.close({ sheet: null }, "sheet"))}
 >
   <ul>
     {#each items as item (item)}

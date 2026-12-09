@@ -78,6 +78,18 @@
     void refocus(card.id);
   }
 
+  // Leaving a grabbed card drops it where it is. Moving a card re-creates its button and
+  // refocuses it, so wait a tick and only drop if focus really went elsewhere.
+  function onBlur(card: Card) {
+    if (grabbed?.id !== card.id) return;
+    setTimeout(() => {
+      if (grabbed?.id === card.id && document.activeElement?.id !== `card-${card.id}`) {
+        live = `Dropped ${card.title}, ${where(card.id)}.`;
+        grabbed = null;
+      }
+    }, 0);
+  }
+
   // ---- pointer drag from the grip handle ----
   function dropTarget(x: number, y: number, draggedId: string): { col: ColId; index: number } | null {
     const list = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-col]");
@@ -142,6 +154,7 @@
                 aria-pressed={grabbed?.id === card.id}
                 aria-roledescription="draggable card"
                 onkeydown={(e) => onKey(e, card)}
+                onblur={() => onBlur(card)}
               >
                 {card.title}
               </button>
@@ -218,6 +231,7 @@
     background: var(--panel-2);
     border: 1px solid var(--line);
     border-radius: 12px;
+    min-height: 48px;
   }
   li.lifted {
     opacity: 0.35;
@@ -240,7 +254,7 @@
   .grip {
     display: grid;
     place-items: center;
-    width: 36px;
+    width: 44px; /* touch target */
     color: var(--muted);
     cursor: grab;
     touch-action: none; /* only the grip captures touch; the page still scrolls elsewhere */

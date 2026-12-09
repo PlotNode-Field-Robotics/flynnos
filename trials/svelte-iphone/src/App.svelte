@@ -3,6 +3,7 @@
   import { router, navClick, VIEWS, VIEW_LABELS, type ViewId } from "./lib/router.svelte";
 
   import Home from "./views/Home.svelte";
+  import { raiseKeyboard } from "./lib/keyboard-bridge";
 
   // Home ships in the first load (it is the first screen); every other view is its own chunk.
   const loaders: Record<ViewId, () => Promise<{ default: Component }>> = {
@@ -16,10 +17,16 @@
 
   const paletteOpen = $derived(router.param("palette") === "1");
 
+  function openPalette() {
+    raiseKeyboard(); // must happen synchronously inside the tap (iOS)
+    router.go({ palette: "1" }, false, "palette");
+  }
+
   function onKey(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      router.go({ palette: paletteOpen ? null : "1" });
+      if (paletteOpen) router.close({ palette: null }, "palette");
+      else openPalette();
     }
   }
 </script>
@@ -29,7 +36,7 @@
 <div class="shell">
   <header>
     <h1>Svelte iPhone trial</h1>
-    <button type="button" aria-label="Open command palette" onclick={() => router.go({ palette: "1" })}>
+    <button type="button" aria-label="Open command palette" onclick={openPalette}>
       Search
     </button>
   </header>
@@ -57,7 +64,7 @@
 {#if paletteOpen}
   {#await import("./lib/CommandPalette.svelte") then m}
     {@const Palette = m.default}
-    <Palette onclose={() => router.go({ palette: null })} />
+    <Palette onclose={() => router.close({ palette: null }, "palette")} />
   {/await}
 {/if}
 

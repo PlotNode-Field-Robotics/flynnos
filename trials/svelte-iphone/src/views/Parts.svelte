@@ -10,8 +10,9 @@
 
   const places = ["Shed", "Garage", "Loft", "Cellar", "Yard", "Workshop", "Pantry", "Greenhouse"];
   let place = $state("");
-  let search = $state("");
-  const shown = $derived(places.filter((p) => p.toLowerCase().includes(search.trim().toLowerCase())));
+  let typed = $state("");
+  let comboInput = $state<HTMLInputElement | null>(null);
+  const shown = $derived(places.filter((p) => p.toLowerCase().includes(typed.trim().toLowerCase())));
 </script>
 
 <section>
@@ -76,14 +77,20 @@
       type="single"
       bind:value={place}
       items={places.map((p) => ({ value: p, label: p }))}
-      onOpenChange={(o) => o && (search = "")}
+      onOpenChange={(o) => {
+        // Bits UI's inputValue is read-only from outside, so on close put the DOM text right
+        // ourselves: the chosen option, or empty when nothing was chosen.
+        typed = "";
+        if (!o) setTimeout(() => comboInput && (comboInput.value = place), 0); // after a pick has landed
+      }}
     >
       <div class="combo">
         <Combobox.Input
           class="combo-input"
           placeholder="Pick a place"
           aria-label="Place"
-          oninput={(e) => (search = e.currentTarget.value)}
+          bind:ref={comboInput}
+          oninput={(e) => (typed = e.currentTarget.value)}
         />
         <Combobox.Trigger class="combo-trigger" aria-label="Show places">▾</Combobox.Trigger>
       </div>

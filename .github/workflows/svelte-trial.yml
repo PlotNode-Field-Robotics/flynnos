@@ -63,6 +63,4 @@ jobs:
       - name: 4x CPU-throttled Chromium timings (report only)
         if: ${{ !cancelled() }}
         continue-on-error: true
-        env:
-          TRIAL_PERF_OUT: ${{ github.step_summary }}
-        run: npx playwright test --grep @perf --project=chromium-390
+        run: TRIAL_PERF_OUT="$GITHUB_STEP_SUMMARY" npx playwright test --grep @perf --project=chromium-390

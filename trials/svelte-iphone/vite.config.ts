@@ -3,11 +3,11 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { defineConfig, type Plugin } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
-import { cspMeta, cspHeader } from "./csp.mjs";
+import { cspMeta } from "./csp.mjs";
 
 const require = createRequire(import.meta.url);
 
-/** Emit the CSP as a <meta> tag (first thing in <head>) and as a _headers file. */
+/** Emit the CSP as a <meta> tag (first thing in <head>). The real header comes from the host (README). */
 function csp(): Plugin {
   return {
     name: "trial-csp",
@@ -21,13 +21,6 @@ function csp(): Plugin {
           injectTo: "head-prepend",
         },
       ],
-    },
-    generateBundle() {
-      this.emitFile({
-        type: "asset",
-        fileName: "_headers",
-        source: `/*\n  Content-Security-Policy: ${cspHeader}\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: no-referrer\n`,
-      });
     },
   };
 }

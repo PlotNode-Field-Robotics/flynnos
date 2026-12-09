@@ -57,10 +57,30 @@ img-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self';
 base-uri 'none'; form-action 'none'; frame-ancestors 'none'
 ```
 
-One source of truth: `csp.mjs`. It is sent as a header by `scripts/serve.mjs`,
-written to `dist/_headers`, and emitted as a `<meta http-equiv>` tag first in
-`<head>` of the built `index.html` for hosts that cannot set headers (the meta
-version omits `frame-ancestors`, which browsers ignore in a meta tag).
+One source of truth: `csp.mjs`. It is sent as a header by `scripts/serve.mjs`
+(local preview and the Playwright tour), and emitted as a `<meta http-equiv>`
+tag first in `<head>` of the built `index.html` for hosts that cannot set
+headers (the meta version omits `frame-ancestors`, which browsers ignore in a
+meta tag). In production the header comes from the web server, for example Caddy:
+
+```caddyfile
+# dist/ of the svelte-trial-dist artifact lives in /srv/trial/ (any directory works)
+handle_path /trial/* {
+	root * /srv/trial
+	header {
+		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+	try_files {path} /index.html
+	file_server
+}
+redir /trial /trial/
+```
+
+Caddy's `file_server` already sends the right MIME types (`.mjs` and `.js` as
+`text/javascript`, `.webmanifest` as `application/manifest+json`); keep
+`X-Content-Type-Options nosniff` on, so a wrong type is an error, not a guess.
 
 Differences from the plain baseline, each with its reason:
 
@@ -129,13 +149,13 @@ From `npm run sizes` on this build (the CI summary repeats it on every run):
 
 | | raw KB | gzip KB | brotli KB |
 |---|---:|---:|---:|
-| First-load JavaScript (1 file, includes the Home view) | 63.2 | 24.3 | 22.0 |
+| First-load JavaScript (1 file, includes the Home view) | 63.7 | 24.5 | 22.2 |
 | First-load CSS | 2.9 | 1.1 | 0.9 |
-| Lazy: PDF viewer chunk | 434.6 | 129.2 | 107.7 |
+| Lazy: PDF viewer chunk | 434.7 | 129.2 | 107.7 |
 | Lazy: PDF.js worker | 1242.1 | 369.5 | 303.6 |
 | Lazy: note editor chunk | 269.9 | 86.5 | 75.3 |
-| Lazy: Parts view (Bits UI) | 103.8 | 28.4 | 24.4 |
-| Lazy: shared dialog chunk | 48.4 | 15.6 | 14.0 |
+| Lazy: Parts view (Bits UI) | 103.9 | 28.5 | 24.5 |
+| Lazy: shared dialog chunk | 48.5 | 15.5 | 14.0 |
 
 Time to first screen on the iPhone is shown on the Home view ("First screen") and
 must be read there. The 4x-throttled Chromium timings are in the CI job summary.
@@ -145,39 +165,44 @@ must be read there. The 4x-throttled Chromium timings are in the CI job summary.
 Open the CI artifact build at the trial address on each device. The Home view
 shows "CSP violations": it must say 0 at the end of every check.
 
-### iPhone 15 Pro, installed from Safari (Share, Add to Home Screen)
+### iPhone 15 Pro, installed from Safari (Share, then Add to Home Screen)
 
-1. Launch from the Home Screen icon: opens full screen (no Safari bars), dark
-   status bar area, the right icon. **Pass:** standalone, no layout under the
-   notch, "First screen" under about one second.
-2. Sheet: open it, drag the handle down slowly and release (snaps back), then
-   flick it down. **Pass:** it follows the finger with no lag, snaps back or
-   dismisses, the page behind does not scroll, Back closes it.
-3. Board: drag a card by the grip between columns, and scroll the page with a
-   finger elsewhere. **Pass:** the card follows the finger, a blue line shows
-   the drop point, the page still scrolls when you do not start on a grip.
-4. Tickets: fling-scroll the 5,000 rows, then type in the filter and in the
-   palette (Search button). **Pass:** scrolling stays smooth with no blank
-   gaps, typing never lags, the on-screen keyboard does not zoom the page.
-5. Parts: open the dialog (try VoiceOver if you like), the menu, the tabs, the
-   combobox. **Pass:** each opens, closes, and focus returns sensibly.
-6. Docs: load the PDF page and flip to page 2; load the note and type.
-   **Pass:** the page renders crisp, the note edits and undo works.
-7. Reload while on a deep view (for example Tickets with a filter). **Pass:**
-   you land on the same screen.
+Open the trial page in Safari, add it to the Home Screen, then do everything
+below from the new icon. The Home page has a "CSP violations" line: it must read 0
+at the end.
 
-### Chromebook Slate (Fedora/GNOME, Chrome)
+1. Tap the icon. Pass: it fills the whole screen with no Safari bars, and "First screen" says under about a second.
+2. Sheet: tap Open sheet, drag the grey bar down a little and let go. Pass: the sheet follows your finger and springs back.
+3. Sheet: open it again and flick the bar down fast. Pass: it closes; swiping Back afterwards does not bring it back.
+4. Board: touch the dotted grip on a card and drag it to another column. Pass: the card follows your finger, a blue line shows where it will land, and it lands there.
+5. Board: put a finger on the empty part of a card and scroll the page. Pass: the page scrolls and no card moves.
+6. Tickets: flick through the long list as fast as you can. Pass: no white gaps and no stutter.
+7. Tickets: tap Search. Pass: the keyboard comes up by itself with the cursor in the box (if it does not, tell me: that is the iOS rule about focus I tried to work around).
+8. Tickets: type T-0500 and press Go or Enter. Pass: the list jumps to that ticket and marks it; swiping Back does not reopen Search.
+9. Parts: open the dialog, the menu, the tabs and the combobox, and pick a place. Pass: each opens and closes, and the chosen place stays in the box.
+10. Docs: tap Load PDF viewer, then Next and Previous quickly a few times. Pass: a crisp page shows every time, no blank page, no error text.
+11. Docs: tap Load note editor and type. Pass: the keyboard works, text appears, undo works.
+12. Pull down the page or rotate the phone, then reload while on Tickets. Pass: you land on the same screen with the same filter.
 
-Repeat 2, 3, 4 and 6 with the mouse and keyboard, plus Ctrl+K for the palette
-and Tab, Space and arrows on the board. **Pass:** the same smoothness, no
-visible stutter scrolling 5,000 rows, keyboard moves cards and the focus ring is
-always visible.
+### Pixel Slate, Chrome (Fedora/GNOME)
+
+Same steps with the mouse and keyboard. Use the trial page in a normal Chrome tab,
+and if Chrome offers Install, install it and use that window too.
+
+1. Open the page. Pass: first screen appears quickly and "CSP violations" says 0.
+2. Sheet: drag the grey bar down with the mouse. Pass: it follows the mouse and closes, and Back does not reopen it.
+3. Board: with Tab go to a card, press Space, arrow keys to move it, Space to drop. Pass: it moves, a ring is always visible, and Escape puts it back.
+4. Board: drag by the grip with the mouse or the touchscreen. Pass: the same as on the iPhone.
+5. Tickets: scroll the long list with the wheel, the touchscreen and Page Down. Pass: smooth, with no blank areas.
+6. Press Ctrl+K and type a ticket number such as T-1200, then Enter. Pass: the list jumps there; Up and Down arrows then walk row by row.
+7. Parts and Docs: same as iPhone steps 9 to 11. Pass: the same.
 
 ### Raspberry Pi browser
 
-Repeat 2, 4 and 6. **Pass:** the row scroll and the palette typing are
-usable (a little slower than the others is fine, a frozen page is not), the
-sheet opens and closes, the PDF page appears. Note anything that is slow.
+1. Tickets: scroll the list. Pass: usable (a bit slower than the others is fine, frozen is not).
+2. Tickets: open Search and type slowly. Pass: letters appear without long pauses.
+3. Sheet: open and close it. Pass: it opens and closes.
+4. Docs: Load PDF viewer. Pass: the page appears. Note anything that feels slow.
 
 ### What counts as a fail
 

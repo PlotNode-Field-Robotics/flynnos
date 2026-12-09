@@ -119,7 +119,7 @@
   .grab {
     display: grid;
     place-items: center;
-    height: 36px;
+    height: 44px; /* touch target */
     touch-action: none; /* the handle owns the gesture; the body still scrolls */
     cursor: grab;
   }

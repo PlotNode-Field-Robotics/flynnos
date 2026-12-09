@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Dialog } from "bits-ui";
   import { TICKETS } from "./data";
+  import { releaseKeyboard } from "./keyboard-bridge";
   import { router, VIEWS, VIEW_LABELS } from "./router.svelte";
 
   // Bits UI's Dialog gives the focus trap, Escape and screen-reader semantics. The list is ours:
@@ -14,6 +15,14 @@
 
   let query = $state("");
   let active = $state(0);
+  let input = $state<HTMLInputElement>();
+
+  // Focus the real input and drop the iOS keyboard-bridge input (see keyboard-bridge.ts).
+  $effect(() => {
+    if (!input) return;
+    input.focus();
+    releaseKeyboard();
+  });
 
   const jumpId = $derived.by(() => {
     const m = /^t-?(\d{1,4})$/i.exec(query.trim());
@@ -31,24 +40,24 @@
         id: `jump-${id}`,
         label: `Jump to ${id}`,
         group: "Tickets",
-        run: () => router.go({ v: "tickets", sel: id, at: id, q: null, palette: null }),
+        run: () => router.go({ v: "tickets", sel: id, at: id, q: null, palette: null }, true),
       });
     } else if (q) {
       out.push({
         id: "filter",
         label: `Filter tickets for \u201c${q}\u201d`,
         group: "Tickets",
-        run: () => router.go({ v: "tickets", q, sel: null, at: null, palette: null }),
+        run: () => router.go({ v: "tickets", q, sel: null, at: null, palette: null }, true),
       });
     }
     for (const v of VIEWS) {
-      out.push({ id: `go-${v}`, label: `Go to ${VIEW_LABELS[v]}`, group: "Go to", run: () => router.goView(v) });
+      out.push({ id: `go-${v}`, label: `Go to ${VIEW_LABELS[v]}`, group: "Go to", run: () => router.goView(v, true) });
     }
     out.push({
       id: "sheet",
       label: "Open bottom sheet",
       group: "Actions",
-      run: () => router.go({ v: "sheet", sheet: "1", palette: null }),
+      run: () => router.go({ v: "sheet", sheet: "1", palette: null }, true, "sheet"),
     });
     return out;
   });
@@ -63,9 +72,8 @@
 
   function choose(c: Cmd | undefined) {
     if (!c) return;
+    // Every command REPLACES the palette's history entry, so Back never lands on an open palette.
     c.run();
-    // goView and go both leave the palette closed unless `palette` is still set.
-    router.go({ palette: null });
   }
 
   function onKey(e: KeyboardEvent) {
@@ -96,6 +104,7 @@
         aria-label="Command"
         placeholder="Type a command or a ticket id (T-0123)"
         autocomplete="off"
+        bind:this={input}
         bind:value={query}
         oninput={() => (active = 0)}
         onkeydown={onKey}

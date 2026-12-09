@@ -31,26 +31,31 @@
     />
   </label>
   <div class="table">
-    <VirtualList items={rows} rowHeight={ROW_HEIGHT} label="Tickets" scrollTo={atIndex >= 0 ? atIndex : null}>
+    <VirtualList
+      items={rows}
+      rowHeight={ROW_HEIGHT}
+      label="Tickets"
+      itemKey={(t) => t.id}
+      scrollTo={atIndex >= 0 ? atIndex : null}
+      onscrolled={() => router.go({ at: null }, true)}
+    >
       {#snippet header()}
-        <div class="line">
-          <span role="columnheader">Id</span>
-          <span role="columnheader">Title</span>
-          <span role="columnheader" class="hide-narrow">Owner</span>
-        </div>
+        <span role="columnheader">Id</span>
+        <span role="columnheader">Title</span>
+        <span role="columnheader" class="hide-narrow">Owner</span>
       {/snippet}
       {#snippet row(t)}
-        <button
-          type="button"
-          class="line cell"
-          aria-current={sel === t.id ? "true" : undefined}
-          data-id={t.id}
-          onclick={() => router.go({ sel: t.id }, true)}
-        >
-          <span role="cell" class="mono">{t.id}</span>
-          <span role="cell" class="title">{t.title}</span>
-          <span role="cell" class="hide-narrow">{t.owner}</span>
-        </button>
+        <span role="cell" class="mono">
+          <!-- The button sits inside the id cell; its ::after stretches over the whole row. -->
+          <button
+            type="button"
+            class="pick"
+            aria-current={sel === t.id ? "true" : undefined}
+            onclick={() => router.go({ sel: t.id }, true)}>{t.id}</button
+          >
+        </span>
+        <span role="cell" class="title">{t.title}</span>
+        <span role="cell" class="hide-narrow">{t.owner}</span>
       {/snippet}
     </VirtualList>
   </div>
@@ -75,31 +80,32 @@
   .table {
     min-height: 0;
   }
-  .line {
-    display: grid;
-    grid-template-columns: 72px 1fr auto;
-    gap: 12px;
-    align-items: center;
-    padding: 0 12px;
+  .pick {
+    min-height: 0;
     height: 100%;
-    min-height: 40px;
-  }
-  .cell {
-    width: 100%;
+    padding: 0;
     border: 0;
-    border-bottom: 1px solid var(--line);
-    border-radius: 0;
     background: transparent;
+    font: inherit;
+    color: inherit;
     text-align: left;
-    padding: 0 12px;
+    font-variant-numeric: tabular-nums;
   }
-  .cell[aria-current="true"] {
-    background: var(--panel-2);
-    box-shadow: inset 4px 0 0 var(--accent);
+  .pick::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+  .pick[aria-current="true"]::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 4px;
+    background: var(--accent);
   }
   .mono {
-    font-variant-numeric: tabular-nums;
     color: var(--muted);
+    min-width: 0;
   }
   .title {
     overflow: hidden;
@@ -109,9 +115,6 @@
   @media (max-width: 520px) {
     .hide-narrow {
       display: none;
-    }
-    .line {
-      grid-template-columns: 72px 1fr;
     }
   }
 </style>

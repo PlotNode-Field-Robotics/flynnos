@@ -19,6 +19,10 @@
 
   const numPages = $derived(doc?.numPages ?? 0);
 
+  // pdf.js refuses a second render() on a canvas whose previous render (even a cancelled
+  // one) has not settled. Each render waits for the one before it to finish.
+  let lastRender: Promise<unknown> = Promise.resolve();
+
   $effect(() => {
     const task = pdfjs.getDocument({ url: src, useWasm: false, disableFontFace: true, standardFontDataUrl: fontsUrl });
     task.promise.then(
@@ -43,9 +47,13 @@
     if (!d || !c || !w) return;
     let cancelled = false;
     let task: RenderTask | null = null;
+    const before = lastRender;
     void (async () => {
       try {
+        await before;
+        if (cancelled) return;
         const page = await d.getPage(n);
+        if (cancelled) return;
         const base = page.getViewport({ scale: 1 });
         const cssWidth = Math.max(160, w.clientWidth);
         const scale = cssWidth / base.width;
@@ -56,6 +64,7 @@
         c.style.width = `${cssWidth}px`;
         c.style.height = `${Math.floor(viewport.height / dpr)}px`;
         task = page.render({ canvas: c, viewport });
+        lastRender = task.promise.catch(() => undefined);
         await task.promise;
         if (!cancelled) status = "ready";
       } catch (err) {

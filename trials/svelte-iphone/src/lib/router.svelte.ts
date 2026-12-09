@@ -51,21 +51,41 @@ class Router {
     return `${location.pathname}${this.apply(patch)}`;
   }
 
-  /** Change view state. `replace` avoids a history entry (typing in a filter, say). */
-  go(patch: Patch, replace = false): void {
+  /**
+   * Change view state. `replace` avoids a history entry (typing in a filter, say).
+   * `tag` marks the entry an overlay (sheet, palette) opened, so `close` can undo exactly it.
+   */
+  go(patch: Patch, replace = false, tag?: string): void {
     const next = this.apply(patch);
-    if (next === this.search) return;
+    if (next === this.search && !tag) return;
     const url = `${location.pathname}${next}`;
-    if (replace) history.replaceState(null, "", url);
-    else history.pushState(null, "", url);
+    const state = tag ? { tag } : null;
+    if (replace) history.replaceState(state, "", url);
+    else history.pushState(state, "", url);
     this.search = next;
   }
 
+  /** True when the current history entry was pushed by opening this overlay. */
+  openedBy(tag: string): boolean {
+    return (history.state as { tag?: string } | null)?.tag === tag;
+  }
+
+  /**
+   * Close an overlay. If its open pushed the current entry, go Back so history has no
+   * stale "open" entry for Back to reopen; otherwise (deep link, reload) replace in place.
+   */
+  close(patch: Patch, tag: string): void {
+    if (this.openedBy(tag)) history.back();
+    else this.go(patch, true);
+  }
+
   /** Go to a view, dropping the other view's state. */
-  goView(view: ViewId): void {
+  goView(view: ViewId, replace = false): void {
     const url = view === "home" ? "" : `?v=${view}`;
     if (url === this.search) return;
-    history.pushState(null, "", `${location.pathname}${url}`);
+    const to = `${location.pathname}${url}`;
+    if (replace) history.replaceState(null, "", to);
+    else history.pushState(null, "", to);
     this.search = url;
   }
 }
