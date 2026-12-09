@@ -34,6 +34,7 @@ fn file() -> BriefFile {
         stale_after_events: 55,
         exempt_agents: vec!["runner".into()],
         prev_keys: vec![("k-00000001".into(), "cHVibGljLWtleS1vbmU=".into())],
+        ..Default::default()
     }
 }
 

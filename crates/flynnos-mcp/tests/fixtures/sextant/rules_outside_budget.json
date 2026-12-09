@@ -1,0 +1,284 @@
+{
+ "config": {
+  "records": true,
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "code",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ],
+  "goal": "Keep the shed solar running."
+ },
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-01",
+       "group": "W",
+       "text": "Rule number 1: keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. ",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-02",
+       "group": "W",
+       "text": "Rule number 2: keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. ",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-03",
+       "group": "W",
+       "text": "Rule number 3: keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. ",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-04",
+       "group": "W",
+       "text": "Rule number 4: keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. ",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-05",
+       "group": "W",
+       "text": "Rule number 5: keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. ",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-06",
+       "group": "W",
+       "text": "Rule number 6: keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. ",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-07",
+       "group": "W",
+       "text": "Rule number 7: keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. ",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-08",
+       "group": "W",
+       "text": "Rule number 8: keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. ",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-09",
+       "group": "W",
+       "text": "Rule number 9: keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. ",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-10",
+       "group": "W",
+       "text": "Rule number 10: keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. ",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-11",
+       "group": "W",
+       "text": "Rule number 11: keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. ",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-12",
+       "group": "W",
+       "text": "Rule number 12: keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. keep every line of work in the repository and the project. ",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "owner",
+   "call": "owner_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "confirm",
+      "id": "RL-1",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-2",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-3",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-4",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-5",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-6",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-7",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-8",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-9",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-10",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-11",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-12",
+      "note": "chat: yes"
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "budget": 500,
+    "limit": 1
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/rules",
+     "len": 12
+    }
+   ],
+   "never_in": {
+    "ptrs": [
+     "/cut"
+    ],
+    "strings": [
+     "rules"
+    ]
+   }
+  }
+ ]
+}

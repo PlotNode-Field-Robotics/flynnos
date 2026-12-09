@@ -53,6 +53,10 @@ pub struct BriefFile {
     /// Replaced card keys, oldest first: `(kid, public key)`. Public halves
     /// only, never a seed.
     pub prev_keys: Vec<(String, String)>,
+    /// `[records].rule_scopes`: principal to rule scopes.
+    pub rule_scopes: Vec<(String, Vec<String>)>,
+    /// `[records].handoff_expire_h`.
+    pub handoff_expire_h: u64,
 }
 
 impl Default for BriefFile {
@@ -69,6 +73,8 @@ impl Default for BriefFile {
             stale_after_events: d.stale_after_events,
             exempt_agents: Vec::new(),
             prev_keys: Vec::new(),
+            rule_scopes: d.rule_scopes,
+            handoff_expire_h: d.handoff_expire_h,
         }
     }
 }
@@ -90,6 +96,11 @@ impl BriefFile {
                 .iter()
                 .map(|(kid, pubkey)| json!({"kid": kid, "pubkey": pubkey}))
                 .collect::<Vec<_>>(),
+            "rule_scopes": self.rule_scopes
+                .iter()
+                .map(|(n, s)| (n.clone(), json!(s)))
+                .collect::<serde_json::Map<String, Value>>(),
+            "handoff_expire_h": self.handoff_expire_h,
         })
         .to_string()
             + "\n"
@@ -141,6 +152,28 @@ impl BriefFile {
                 .map(str::to_string)
                 .collect();
         }
+        if let Some(m) = v["rule_scopes"].as_object() {
+            f.rule_scopes = m
+                .iter()
+                .take(MAX_PRINCIPALS)
+                .map(|(n, s)| {
+                    let scopes = s
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .take(MAX_PRINCIPALS)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (n.clone(), scopes)
+                })
+                .collect();
+        }
+        if let Some(h) = v["handoff_expire_h"].as_u64() {
+            f.handoff_expire_h = h;
+        }
         if let Some(p) = v["prev"].as_array() {
             f.prev_keys = p
                 .iter()
@@ -167,7 +200,9 @@ impl BriefFile {
 }
 
 /// The `brief` configuration for these settings and this key (`None`: the
-/// card is served unsigned). Rules stay [`NoRules`](flynnos_sextant::rules::NoRules).
+/// card is served unsigned). Rules come from the `rule` records
+/// ([`RecordRules`](flynnos_records::RecordRules)): only live, owner-confirmed
+/// rules whose hash matches reach `brief` and the card.
 pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
     let mut c = BriefCfg::default().with_goal(&f.goal);
     c.budget_default = f.budget_default;
@@ -179,6 +214,9 @@ pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
     c.stale_after_events = f.stale_after_events;
     c.exempt_agents = f.exempt_agents.clone();
     c.prev_keys = f.prev_keys.clone();
+    c.rules = Arc::new(flynnos_records::RecordRules);
+    c.rule_scopes = f.rule_scopes.clone();
+    c.handoff_expire_h = f.handoff_expire_h;
     c
 }
 

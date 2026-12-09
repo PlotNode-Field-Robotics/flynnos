@@ -1,0 +1,338 @@
+{
+ "config": {
+  "records": true,
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "code",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ],
+  "goal": "Keep the shed solar running."
+ },
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-S-01",
+       "group": "S",
+       "text": "Never switch off the pump breaker unasked.",
+       "strength": "safety",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-02",
+       "group": "W",
+       "text": "Plan before you build.",
+       "strength": "must",
+       "scope": "pm",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-C-03",
+       "group": "C",
+       "text": "Run the checks before you push.",
+       "strength": "must",
+       "scope": "code",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-04",
+       "group": "W",
+       "text": "Keep answers short.",
+       "strength": "should",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-W-05",
+       "group": "W",
+       "text": "Never confirmed.",
+       "strength": "must",
+       "scope": "all",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "owner",
+   "call": "owner_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "confirm",
+      "id": "RL-1",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-2",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-3",
+      "note": "chat: yes"
+     },
+     {
+      "op": "confirm",
+      "id": "RL-4",
+      "note": "chat: yes"
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "golden": true,
+   "capture": {
+    "$rv1": "/rules_v",
+    "$s1": "/session"
+   },
+   "expect": [
+    {
+     "ptr": "/rules",
+     "len": 3
+    },
+    {
+     "ptr": "/rules/0/id",
+     "eq": "RL-1"
+    },
+    {
+     "ptr": "/rules/0/str",
+     "eq": "safety"
+    },
+    {
+     "ptr": "/rules/1/id",
+     "eq": "RL-2"
+    },
+    {
+     "ptr": "/rules/2/id",
+     "eq": "RL-4"
+    }
+   ]
+  },
+  {
+   "as": "code",
+   "call": "brief",
+   "args": {},
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/rules",
+     "len": 3
+    },
+    {
+     "ptr": "/rules/0/id",
+     "eq": "RL-1"
+    },
+    {
+     "ptr": "/rules/1/id",
+     "eq": "RL-3"
+    },
+    {
+     "ptr": "/rules/2/id",
+     "eq": "RL-4"
+    }
+   ]
+  },
+  {
+   "as": "remote-x",
+   "call": "brief",
+   "args": {},
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/rules",
+     "len": 2
+    },
+    {
+     "ptr": "/rules/0/id",
+     "eq": "RL-1"
+    },
+    {
+     "ptr": "/rules/1/id",
+     "eq": "RL-4"
+    }
+   ]
+  },
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "count_prevented",
+      "id": "RL-4"
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "expect": [
+    {
+     "ptr": "/rules_v",
+     "eq": "$rv1"
+    },
+    {
+     "ptr": "/rules",
+     "len": 3
+    }
+   ]
+  },
+  {
+   "as": "owner",
+   "call": "owner_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "confirm",
+      "id": "RL-5",
+      "note": "chat: yes"
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/rules",
+     "len": 4
+    }
+   ]
+  },
+  {
+   "as": "owner",
+   "call": "owner_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "project",
+      "fields": {
+       "name": "Rover",
+       "confirm": "confirmed"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "rule",
+      "fields": {
+       "code": "RULE-P-06",
+       "group": "W",
+       "text": "On the rover, charge before you drive.",
+       "strength": "must",
+       "scope": "PJ-1",
+       "decisions": [
+        "F-069.3"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "owner",
+   "call": "owner_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "confirm",
+      "id": "RL-6",
+      "note": "chat: yes"
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "expect": [
+    {
+     "ptr": "/rules",
+     "len": 4
+    }
+   ]
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1",
+    "focus": "PJ-1"
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/rules",
+     "len": 5
+    },
+    {
+     "ptr": "/focus/id",
+     "eq": "PJ-1"
+    }
+   ]
+  }
+ ]
+}

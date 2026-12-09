@@ -22,7 +22,6 @@ use flynnos_items::plan::parse_id;
 use flynnos_sextant::card::{Card, CardInput, CardSafe};
 use flynnos_sextant::footer::{FooterIn, Safe, footer, safe_from};
 use flynnos_sextant::gate::{GateMode, GateOutcome, GateView, Targets, Verdict, decide, is_exempt};
-use flynnos_sextant::rules::gather;
 use flynnos_sextant::{Principal, Resolved, Retraction};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
@@ -454,9 +453,15 @@ where
             Safe::Partial => CardSafe::Partial,
             Safe::No => CardSafe::No,
         };
-        let (rules, marker, now) = self
-            .store
-            .read(|v, now| (gather(&*cfg.rules, v), v.last_seq, now));
+        let focus = session.as_ref().and_then(|s| s.focus.as_deref());
+        let (rules, checkpoint, marker, now) = self.store.read(|v, now| {
+            (
+                self.rules_for(v, agent, focus),
+                self.card_checkpoint(v, agent, focus),
+                v.last_seq,
+                now,
+            )
+        });
         let marker_text = format!("m:{marker}");
         let input = CardInput {
             t: now.max(0) as u64,
@@ -466,7 +471,7 @@ where
             goal: &cfg.goal,
             focus: session.as_ref().and_then(|s| s.focus.as_deref()),
             rules: &rules,
-            checkpoint: None,
+            checkpoint: checkpoint.as_deref(),
             safe,
         };
         let card = match cfg.card_key.as_deref() {

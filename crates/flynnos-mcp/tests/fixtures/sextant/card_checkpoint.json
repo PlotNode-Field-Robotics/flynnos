@@ -1,0 +1,152 @@
+{
+ "config": {
+  "records": true,
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "code",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ],
+  "goal": "Keep the shed solar running."
+ },
+ "steps": [
+  {
+   "as": "owner",
+   "call": "owner_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "project",
+      "fields": {
+       "name": "Rover",
+       "confirm": "confirmed"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$s1": "/session"
+   },
+   "expect": [
+    {
+     "ptr": "/card/checkpoint",
+     "eq": null
+    }
+   ]
+  },
+  {
+   "as": "desk-a",
+   "call": "plan_apply",
+   "args": {
+    "session": "$s1",
+    "ops": [
+     {
+      "op": "create",
+      "kind": "checkpoint",
+      "fields": {
+       "summary": "desk-a's own"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/card/checkpoint",
+     "eq": "CP-1"
+    }
+   ]
+  },
+  {
+   "as": "desk-b",
+   "call": "brief",
+   "args": {},
+   "expect": [
+    {
+     "ptr": "/card/checkpoint",
+     "eq": null
+    }
+   ],
+   "capture": {
+    "$s2": "/session"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "plan_apply",
+   "args": {
+    "session": "$s2",
+    "ops": [
+     {
+      "op": "create",
+      "kind": "checkpoint",
+      "fields": {
+       "summary": "Rover status",
+       "project": "PJ-1"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "expect": [
+    {
+     "ptr": "/card/checkpoint",
+     "eq": "CP-1"
+    }
+   ]
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1",
+    "focus": "PJ-1"
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/card/checkpoint",
+     "eq": "CP-2"
+    }
+   ]
+  },
+  {
+   "as": "desk-a",
+   "call": "get",
+   "args": {
+    "ids": [
+     "@card"
+    ],
+    "session": "$s1"
+   },
+   "expect": [
+    {
+     "ptr": "/items/0/fields/card/checkpoint",
+     "eq": "CP-2"
+    }
+   ]
+  }
+ ]
+}

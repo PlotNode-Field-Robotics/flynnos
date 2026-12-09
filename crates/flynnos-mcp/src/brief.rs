@@ -71,6 +71,13 @@ pub struct BriefCfg {
     /// Open events by others at which `drift` appears.
     pub drift_quiet: u64,
     pub rules: Arc<dyn RuleSource + Send + Sync>,
+    /// Which rule scopes each principal gets (`[records].rule_scopes`, C-26):
+    /// `(agent, scopes)`. Anyone not listed gets `["all"]`. A rule whose
+    /// scope is a project id is added when that project is the `focus`.
+    pub rule_scopes: Vec<(String, Vec<String>)>,
+    /// Open handoffs older than this many hours read as expired
+    /// (`[records].handoff_expire_h`).
+    pub handoff_expire_h: u64,
     /// `None`: the card is served unsigned.
     pub card_key: Option<Arc<CardKey>>,
     /// Session handle to the model hash last sent to it (memory only: after a
@@ -91,13 +98,80 @@ impl Default for BriefCfg {
             principals: Vec::new(),
             drift_quiet: flynnos_sextant::footer::DRIFT_QUIET,
             rules: Arc::new(NoRules),
+            rule_scopes: default_rule_scopes(),
+            handoff_expire_h: 72,
             card_key: None,
             model_sent: Arc::default(),
         }
     }
 }
 
+/// The default `[records].rule_scopes`: the Claude surfaces that plan get the
+/// `pm` rules, the code surfaces get the `code` rules, everyone else `all`.
+pub fn default_rule_scopes() -> Vec<(String, Vec<String>)> {
+    let set = |names: &[&str], scopes: &[&str]| -> Vec<(String, Vec<String>)> {
+        names
+            .iter()
+            .map(|n| {
+                (
+                    (*n).to_owned(),
+                    scopes.iter().map(|s| (*s).to_owned()).collect(),
+                )
+            })
+            .collect()
+    };
+    let mut v = set(&["desk-a", "desk-b", "phone"], &["all", "pm"]);
+    v.extend(set(&["code", "hook", "runner"], &["all", "code"]));
+    v
+}
+
+/// The rules of the daemon's own `card.json`: the live, owner-confirmed rule
+/// records of scope `all` (the file belongs to no surface in particular).
+pub fn card_file_rules(view: &View) -> Vec<RuleRow> {
+    scoped_rules(
+        gather(&flynnos_records::RecordRules, view),
+        &["all".to_owned()],
+        None,
+    )
+}
+
+/// Keep the rows whose scope is one of `scopes`, or is the project id
+/// `focus`. The order of `rows` is kept.
+pub fn scoped_rules(rows: Vec<RuleRow>, scopes: &[String], focus: Option<&str>) -> Vec<RuleRow> {
+    rows.into_iter()
+        .filter(|r| scopes.iter().any(|s| s == r.scope()) || focus == Some(r.scope()))
+        .collect()
+}
+
 impl BriefCfg {
+    /// The scopes `agent` gets (`["all"]` for anyone not listed).
+    pub fn scopes_for(&self, agent: Option<&str>) -> Vec<String> {
+        agent
+            .and_then(|a| self.rule_scopes.iter().find(|(n, _)| n == a))
+            .map_or_else(|| vec!["all".to_owned()], |(_, s)| s.clone())
+    }
+
+    /// Whether `agent` is a known Claude surface for `prov` labels: on the
+    /// `[sextant].principals` list (an empty list knows everyone), or one of
+    /// the service principals.
+    fn knows(&self, agent: &str) -> bool {
+        self.principals.is_empty()
+            || self.principals.iter().any(|p| p == agent)
+            || matches!(agent, "importer" | "copy" | "sextant")
+    }
+
+    /// The `prov` label of a write by `agent` under `role` (the role TRON
+    /// recorded, when it is known): `owner`, `flynn`, `agent` or `outside`.
+    pub fn prov_of(&self, role: Option<&str>, agent: &str) -> &'static str {
+        match role {
+            Some("owner") => "owner",
+            Some("human") => "flynn",
+            Some("connector") => "outside",
+            _ if self.knows(agent) => "agent",
+            _ => "outside",
+        }
+    }
+
     /// The goal text, cut to the 200 characters the card allows.
     pub fn with_goal(mut self, goal: &str) -> Self {
         self.goal = goal.chars().filter(|c| !c.is_control()).take(200).collect();
@@ -199,6 +273,7 @@ struct Gathered {
     dangling_total: usize,
     tail: Vec<(String, Value)>,
     drift: Option<Value>,
+    checkpoint: Option<String>,
     model: String,
     versions: BTreeMap<u64, u32>,
 }
@@ -475,7 +550,7 @@ where
             goal: &cfg.goal,
             focus: focus_id.as_deref(),
             rules: &g.rules,
-            checkpoint: None,
+            checkpoint: g.checkpoint.as_deref(),
             safe: card_safe,
         };
         let card = match cfg.card_key.as_deref() {
@@ -596,6 +671,153 @@ where
         }
 
         (Value::Object(o.to_map()), o.to_text())
+    }
+
+    /// The rules this principal is served: the confirmed, live rule records,
+    /// cut to the principal's scopes (and the focus project's own), safety
+    /// first (C-26). Both `brief` and the card use it.
+    pub(crate) fn rules_for(
+        &self,
+        v: &View,
+        agent: Option<&str>,
+        focus: Option<&str>,
+    ) -> Vec<RuleRow> {
+        let cfg = &self.brief_cfg;
+        scoped_rules(gather(&*cfg.rules, v), &cfg.scopes_for(agent), focus)
+    }
+
+    /// The `prov` label of an item: who created it, from the role TRON
+    /// recorded for that write. An item with no history reads as `outside`.
+    pub(crate) fn item_prov(&self, v: &View, it: &ItemState) -> &'static str {
+        let Some(h) = it.history.first() else {
+            return "outside";
+        };
+        let role = v
+            .journal
+            .get(&h.meta.rc)
+            .and_then(|j| j.blob.get("role"))
+            .and_then(Value::as_str);
+        self.brief_cfg.prov_of(role, &h.meta.agent)
+    }
+
+    /// Add `prov` to every row that names an item.
+    fn tag_rows(&self, v: &View, rows: &mut [Value]) {
+        let schema = self.store.schema().clone();
+        for r in rows {
+            let it = r
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| parse_id(&*schema, s).ok())
+                .and_then(|id| v.items.get(&id));
+            if let (Some(it), Some(o)) = (it, r.as_object_mut()) {
+                o.insert("prov".into(), json!(self.item_prov(v, it)));
+            }
+        }
+    }
+
+    fn creator(it: &ItemState) -> Option<&flynnos_items::model::Meta> {
+        it.history.first().map(|h| &h.meta)
+    }
+
+    /// The newest checkpoint of the focus project, else of the principal.
+    pub(crate) fn card_checkpoint(
+        &self,
+        v: &View,
+        agent: Option<&str>,
+        focus: Option<&str>,
+    ) -> Option<String> {
+        let newest = |keep: &dyn Fn(&ItemState) -> bool| {
+            v.items
+                .values()
+                .filter(|i| i.kind == "checkpoint" && !i.voided && keep(i))
+                .max_by_key(|i| i.history.first().map_or(0, |h| h.seq))
+                .map(|i| id_str(self, v, i.id))
+        };
+        focus
+            .and_then(|f| newest(&|i| i.fields.get("project").and_then(Value::as_str) == Some(f)))
+            .or_else(|| {
+                agent.and_then(|a| newest(&|i| Self::creator(i).is_some_and(|m| m.agent == a)))
+            })
+    }
+
+    /// The typed `you` rows from records: loops the principal owes or
+    /// opened, its latest checkpoint and the focus project's, and the open
+    /// handoffs addressed to it (or to `any`).
+    fn record_you_rows(
+        &self,
+        v: &View,
+        now: i64,
+        agent: Option<&str>,
+        focus: Option<&str>,
+    ) -> Vec<Value> {
+        let age = |it: &ItemState| Self::creator(it).map_or(0, |m| (now - m.t).max(0) / 1000);
+        let created_seq = |it: &ItemState| it.history.first().map_or(0, |h| h.seq);
+        let mut out = Vec::new();
+        let Some(agent) = agent else {
+            return out;
+        };
+        let text = |it: &ItemState, f: &str| it.fields.get(f).cloned().unwrap_or(Value::Null);
+        fn field<'a>(it: &'a ItemState, f: &str) -> Option<&'a str> {
+            it.fields.get(f).and_then(Value::as_str)
+        }
+
+        let mut loops: Vec<&ItemState> = v
+            .items
+            .values()
+            .filter(|i| i.kind == "open_loop" && !i.voided)
+            .filter(|i| field(i, "state").unwrap_or("open") == "open")
+            .filter(|i| {
+                field(i, "owes").is_some_and(|o| o.strip_prefix("agent:") == Some(agent))
+                    || Self::creator(i).is_some_and(|m| m.agent == agent)
+            })
+            .collect();
+        loops.sort_by_key(|i| std::cmp::Reverse(created_seq(i)));
+        for it in loops.into_iter().take(LIST_ROWS) {
+            out.push(
+                json!({"type": "loop", "id": id_str(self, v, it.id), "text": text(it, "text"),
+                "owes": text(it, "owes"), "age_s": age(it), "prov": self.item_prov(v, it)}),
+            );
+        }
+
+        let mut cps: Vec<&ItemState> = Vec::new();
+        let newest = |keep: &dyn Fn(&ItemState) -> bool| {
+            v.items
+                .values()
+                .filter(|i| i.kind == "checkpoint" && !i.voided && keep(i))
+                .max_by_key(|i| created_seq(i))
+        };
+        cps.extend(newest(&|i| {
+            Self::creator(i).is_some_and(|m| m.agent == agent)
+        }));
+        if let Some(f) = focus
+            && let Some(c) = newest(&|i| field(i, "project") == Some(f))
+            && !cps.iter().any(|x| x.id == c.id)
+        {
+            cps.push(c);
+        }
+        for it in cps {
+            out.push(json!({"type": "checkpoint", "id": id_str(self, v, it.id),
+                "summary": text(it, "summary"), "project": text(it, "project"), "age_s": age(it)}));
+        }
+
+        let expire_s = i64::try_from(self.brief_cfg.handoff_expire_h)
+            .unwrap_or(i64::MAX / 4096)
+            .saturating_mul(3600);
+        let mut hos: Vec<&ItemState> = v
+            .items
+            .values()
+            .filter(|i| i.kind == "handoff" && !i.voided)
+            .filter(|i| field(i, "state").unwrap_or("open") == "open")
+            .filter(|i| age(i) < expire_s)
+            .filter(|i| matches!(field(i, "receiver"), Some(r) if r == agent || r == "any"))
+            .collect();
+        hos.sort_by_key(|i| std::cmp::Reverse(created_seq(i)));
+        for it in hos.into_iter().take(5) {
+            out.push(json!({"type": "handoff", "id": id_str(self, v, it.id),
+                "objective": text(it, "objective"),
+                "from": Self::creator(it).map_or("", |m| m.agent.as_str()), "age_s": age(it)}));
+        }
+        out
     }
 
     /// The read-model part of a brief (one read, no side effects).
@@ -880,18 +1102,26 @@ where
             }
         });
 
-        // decisions with a history entry after the basis
+        // decision records (F-n) and legacy decisions (D-n) with a history
+        // entry after the basis
         let mut decisions: Vec<(u64, Value)> = Vec::new();
         for it in v
             .items
             .values()
-            .filter(|i| i.kind == "decision" && !i.voided)
+            .filter(|i| matches!(i.kind.as_str(), "decision" | "legacy_decision") && !i.voided)
         {
             if let Some(h) = it.history.iter().rev().find(|h| h.seq >= lo) {
+                let status = if it.kind == "legacy_decision" {
+                    json!("decided")
+                } else {
+                    status_of(it)
+                };
                 decisions.push((
                     h.seq,
                     json!({"id": id_str(self, v, it.id), "title": title_of(it),
-                        "status": status_of(it), "seq": h.seq, "by": h.meta.agent}),
+                        "status": status, "seq": h.seq, "by": h.meta.agent,
+                        "prov": self.item_prov(v, it),
+                        "words_label": it.fields.get("words_label").cloned().unwrap_or(Value::Null)}),
                 ));
             }
         }
@@ -902,11 +1132,39 @@ where
             .map(|(_, j)| j)
             .collect();
 
+        // records for this principal, the focus project's last checkpoint
+        let focus_id: Option<String> = focus.as_ref().and_then(|f| f.2.clone());
+        you.extend(self.record_you_rows(v, now, agent, focus_id.as_deref()));
+        let checkpoint = self.card_checkpoint(v, agent, focus_id.as_deref());
+
+        // every row that carries item text gets its `prov` label
+        for (k, x) in needs.iter_mut() {
+            if k == "needs_flynn"
+                && let Some(a) = x.as_array_mut()
+            {
+                self.tag_rows(v, a);
+            }
+        }
+        let mut focus = focus;
+        if let Some((_, items, _)) = focus.as_mut() {
+            self.tag_rows(v, items);
+        }
+        let mut changes = changes;
+        if let Some(a) = changes.get_mut("recent").and_then(Value::as_array_mut) {
+            for r in a.iter_mut() {
+                let p = self.brief_cfg.prov_of(
+                    r.get("role").and_then(Value::as_str),
+                    r.get("agent").and_then(Value::as_str).unwrap_or(""),
+                );
+                r["prov"] = json!(p);
+            }
+        }
+
         let computed = match sid {
             Some(s) => retract::compute(s, shown, v),
             None => retract::Computed::default(),
         };
-        let rules = gather(&*self.brief_cfg.rules, v);
+        let rules = self.rules_for(v, agent, focus_id.as_deref());
 
         let mut g = Gathered {
             marker,
@@ -931,6 +1189,7 @@ where
             dangling: dangling.into_iter().take(limit).collect(),
             tail,
             drift,
+            checkpoint,
             model: schema.describe(),
             versions: BTreeMap::new(),
         };
@@ -962,11 +1221,15 @@ where
 }
 
 /// Trim rows from the bottom of lists until the text fits `budget` tokens,
-/// in the order the spec fixes. The first 14 keys and the card are never cut.
+/// in the order the spec fixes. The first 14 keys and the card are never cut,
+/// and the `rules` block is not counted (C-27).
 /// Returns the names of the lists that lost rows.
 fn cut_to_budget(o: &mut Ordered, budget: usize, tail_keys: &[String]) -> Vec<String> {
     let mut cut: Vec<String> = Vec::new();
-    let over = |o: &Ordered| tokens_of(&o.to_text()) > budget;
+    // C-27: the `rules` block is part of the cached prefix and never cut, so
+    // it is not counted against the budget either.
+    let rules_tokens = o.get("rules").map_or(0, |r| tokens_of(&r.to_string()));
+    let over = |o: &Ordered| tokens_of(&o.to_text()).saturating_sub(rules_tokens) > budget;
     if !over(o) {
         return cut;
     }
@@ -1030,4 +1293,72 @@ fn cut_to_budget(o: &mut Ordered, budget: usize, tail_keys: &[String]) -> Vec<St
         }
     }
     cut
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(n: usize) -> Value {
+        json!(
+            (0..n)
+                .map(|i| json!({"id": format!("FT-{i}")}))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    /// C-27: a long `rules` block does not make the cutter drop rows, and the
+    /// rules themselves are never cut.
+    #[test]
+    fn the_rules_block_is_outside_the_budget() {
+        let big = json!(
+            (0..60)
+                .map(
+                    |i| json!({"id": format!("RL-{i}"), "str": "must", "scope": "all",
+                    "text": "x".repeat(280), "src": "F-1"})
+                )
+                .collect::<Vec<_>>()
+        );
+        let mut o = Ordered::new();
+        o.push("rules", big.clone());
+        o.push("next", list(5));
+        o.push("cut", json!([]));
+        let tokens_all = tokens_of(&o.to_text());
+        let budget = BUDGET_MIN;
+        assert!(tokens_all > 4 * budget, "the rules alone are over budget");
+        let cut = cut_to_budget(&mut o, budget, &[]);
+        assert!(cut.is_empty(), "nothing is cut for the rules: {cut:?}");
+        assert_eq!(o.get("rules"), Some(&big));
+        // a list that is itself too long still loses rows
+        let mut o = Ordered::new();
+        o.push("rules", big);
+        o.push("next", list(400));
+        o.push("cut", json!([]));
+        let cut = cut_to_budget(&mut o, budget, &[]);
+        assert_eq!(cut, vec!["next".to_owned()]);
+    }
+
+    #[test]
+    fn scopes_per_surface_and_the_focus_project() {
+        let cfg = BriefCfg::default();
+        assert_eq!(cfg.scopes_for(Some("desk-a")), ["all", "pm"]);
+        assert_eq!(cfg.scopes_for(Some("phone")), ["all", "pm"]);
+        assert_eq!(cfg.scopes_for(Some("runner")), ["all", "code"]);
+        assert_eq!(cfg.scopes_for(Some("someone")), ["all"]);
+        assert_eq!(cfg.scopes_for(None), ["all"]);
+    }
+
+    #[test]
+    fn prov_labels() {
+        let mut cfg = BriefCfg::default();
+        // no list: every principal is known
+        assert_eq!(cfg.prov_of(None, "anyone"), "agent");
+        cfg.principals = vec!["desk-a".into()];
+        assert_eq!(cfg.prov_of(Some("agent"), "desk-a"), "agent");
+        assert_eq!(cfg.prov_of(Some("agent"), "bot-x"), "outside");
+        assert_eq!(cfg.prov_of(Some("agent"), "importer"), "agent");
+        assert_eq!(cfg.prov_of(Some("owner"), "owner-cli"), "owner");
+        assert_eq!(cfg.prov_of(Some("human"), "flynn"), "flynn");
+        assert_eq!(cfg.prov_of(Some("connector"), "desk-a"), "outside");
+    }
 }
