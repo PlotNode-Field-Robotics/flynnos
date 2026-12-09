@@ -958,6 +958,7 @@ name = "flynnos-config"
 version = "0.1.0"
 dependencies = [
  "disc-sha256",
+ "flynnos-copy",
  "flynnos-platform",
  "flynnosd",
  "libc",
@@ -979,6 +980,7 @@ dependencies = [
  "flynnos-sextant",
  "flynnos-tron",
  "serde_json",
+ "toml",
 ]
 
 [[package]]

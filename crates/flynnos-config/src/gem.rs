@@ -133,6 +133,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "table: [portal.terminal], the pop-up terminal's host",
     ),
     (
+        "copy",
+        "table: [copy], read by flynnos-copy (the nightly copy): mode, repo_dir, remote, branch, on_hand_edit, push_retries, switch_marker, state_dir, deploy_key_path, known_hosts_path, sea_ticket; no file is generated from it",
+    ),
+    (
         "machine.NAME",
         "table: overrides for one machine; tables merge, scalars and lists replace",
     ),

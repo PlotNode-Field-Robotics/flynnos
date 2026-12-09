@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "FlynnOS copy (Stage 3 WP-E): the one-time, idempotent importer of the design repo into FlynnOS records (`flynnos-copy import`, with a dry-run report). Talks to FlynnOS only through the normal MCP door (brief, find, plan, apply, upload); never writes the store itself."
+description = "FlynnOS copy (Stage 3 WP-E, WP-F): the nightly copy (render, verify, write, push) and the one-time, idempotent importer of the design repo into FlynnOS records (`flynnos-copy import`, with a dry-run report). Talks to FlynnOS only through the normal MCP door (brief, find, plan, apply, upload); never writes the store itself."
 license.workspace = true
 
 [lib]
@@ -22,6 +22,8 @@ flynnos-records = { path = "../flynnos-records" }
 # sha256 for import_hash and the batch idempotency keys (std only).
 disc-sha256 = { path = "../disc-sha256" }
 serde_json = "1"
+# `[copy]` in flynnos.toml: parsed into a generic table, no derive (as in flynnosd).
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
 [dev-dependencies]
 # The in-process server for the idempotency tests: Core over a MemStore.
