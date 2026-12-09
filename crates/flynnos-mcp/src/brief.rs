@@ -18,11 +18,11 @@ use flynnos_items::canon::sha256_hex;
 use flynnos_items::model::{ItemState, View};
 use flynnos_items::plan::parse_id;
 use flynnos_sextant::card::{Card, CardInput, CardKey, CardSafe};
-use flynnos_sextant::footer::{Safe, safe_from};
+use flynnos_sextant::footer::Safe;
 use flynnos_sextant::gate::GateMode;
 use flynnos_sextant::retract::{self, CheckState};
 use flynnos_sextant::rules::{NoRules, RuleRow, RuleSource, gather, rules_json, rules_v};
-use flynnos_sextant::{AckResult, Door, Ordered, RClass, Resolved, Retraction};
+use flynnos_sextant::{AckResult, Ordered, RClass, Resolved, Retraction};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -442,40 +442,10 @@ where
         });
 
         // ---- health
-        // A remote grant's agent (`remote-<client>`) is named by the grant,
-        // not by `[sextant].principals` (which refuses such names), so the
-        // door is what makes it known.
-        let from_grant =
-            who.door == Door::Remote && agent.as_deref().is_some_and(|a| a.starts_with("remote-"));
-        let known = from_grant
-            || cfg.principals.is_empty()
-            || agent
-                .as_deref()
-                .is_some_and(|a| cfg.principals.iter().any(|p| p == a));
-        if !known {
-            why.insert("unknown_principal");
-        }
-        let degraded = sx.is_some_and(|s| s.degraded());
-        if degraded {
-            why.insert("store_degraded");
-        }
-        if ack_open.iter().any(|r| r.class == RClass::Safety) {
-            why.insert("ack_safety");
-        }
-        if ack_open.iter().any(|r| r.class == RClass::Behavioural) {
-            why.insert("ack_behavioural");
-        }
-        let signed_possible = cfg.card_key.is_some();
-        if !signed_possible {
-            why.insert("card_unsigned");
-        }
-        let other_partial = why.iter().any(|w| {
-            matches!(
-                *w,
-                "card_unsigned" | "unknown_principal" | "wake_outdated" | "session_replaced"
-            )
-        });
-        let safe = safe_from(&ack_open, degraded, other_partial);
+        let transient = why.contains("wake_outdated") || why.contains("session_replaced");
+        let (safe, durable) = self.safe_state(who, &ack_open, transient);
+        why.extend(durable);
+        let known = !why.contains("unknown_principal");
         let order = [
             "ack_safety",
             "ack_behavioural",
