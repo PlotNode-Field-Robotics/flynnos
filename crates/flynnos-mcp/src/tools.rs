@@ -88,7 +88,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "brief",
             title: "Orient: what changed, who holds what, what is blocked",
-            description: "Start here: orient with state, changes since your last brief, who holds what, blocked work, open retractions (ack them) and suggested next work, as ids and short rows. First call mints your session: pass it on every call. Example: {} first; then {\"session\":\"s-1-ab12\",\"reconcile\":{\"ack\":[\"r:12:FT-3\"]}}. focus names a project or item id; budget caps tokens. Read-only.".into(),
+            description: "Start here: orient with state, changes since your last brief, who holds what, blocked work, open retractions (ack them) and suggested next work, as ids and short rows. The first call mints your session; pass it as session on every call (writes without it are warned or refused). Example: {} first; then {\"session\":\"s-1-ab12\",\"reconcile\":{\"ack\":[\"r:12:FT-3\"]}}. focus names a project or item id; budget caps tokens. Read-only.".into(),
             schema: obj(json!({
                 "since":{"type":"string","description":"A marker from an earlier brief, like \"m:120\". Omit for what changed since your last brief."},
                 "focus":{"type":"string"},
@@ -103,7 +103,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "find",
             title: "Find items: filters plus text, compact rows",
-            description: "Search (look up, locate), list and count items (tasks, epics, tickets) by kind, status, tag, text, blocked, closed or filter. Returns compact rows (v = expected_version) and cursor. Example: {\"queries\":[{\"text\":\"login\"}]}. Queries share max_bytes (see next_cursor, skipped_queries). view:logs = log feed.".into(),
+            description: "Search (look up, locate), list and count items (tasks, epics, tickets) by kind, status, tag, text, blocked, closed or filter. Returns compact rows (v = expected_version) and cursor. Examples: {\"queries\":[{\"text\":\"login\"}]}; {\"queries\":[{\"filter\":{\"updated\":{\"gte\":\"2026-12-01\"}}}]} (updated: ms or home-zone date). Queries share max_bytes (see next_cursor, skipped_queries). view:logs = log feed.".into(),
             schema: {
                 // Everything is a batch: one query is a one-item list. The
                 // Query schema is inline (it is used once; no $ref needed).
@@ -153,7 +153,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "plan",
             title: "Plan a batch of changes (preview, nothing is written)",
-            description: "Preview (dry run: what happens if I do this) a batch of up to 200 ops to review before committing; nothing is written. All or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo. Device ops ({\"op\":\"device\",\"device\",\"action\",\"args\",\"why\"}; see @devices) go alone, in order. An op takes id, or targets {\"FT-12\":\"v:3\"}, or where {...}. \"as\":\"$e1\" names a new item for later ops. A good plan returns plan_id (single use, yours, expires) and the exact apply call. Example: {\"ops\":[{\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{\"status\":\"doing\"}},{\"op\":\"close\",\"id\":\"FT-7\",\"expected_version\":\"v:3\",\"resolution\":\"done\"}]}. Updates, moves, closes, unlinks need expected_version from a read; tag, untag, link do not.".into(),
+            description: "Preview (dry run) up to 200 ops; nothing is written, all or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo, device ({\"op\":\"device\",\"device\",\"action\",\"args\",\"why\"}; alone, see @devices). Shapes: {\"op\":\"create\",\"kind\":\"task\",\"fields\":{...},\"as\":\"$e1\"}; {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"link\",\"from\":\"FT-5\",\"type\":\"blocks\",\"to\":\"FT-6\"}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, unlinks need expected_version from a read; tag, untag, link do not.".into(),
             schema: obj(json!({
                 "ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},
                 "claim":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}},"description":"Claim you hold, if the items are claimed."}
