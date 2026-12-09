@@ -739,7 +739,7 @@ fn mask_model(text: &str) -> String {
         return text.to_owned();
     };
     format!(
-        "{}\"<model {model_v}>\"{}",
+        "{}<model {model_v}>\"{}",
         &text[..body_start],
         &text[body_start + end + 1..]
     )
