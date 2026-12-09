@@ -312,13 +312,19 @@ fn a_reason_on_one_op_is_recorded_on_that_ops_items_only() {
     // FT-347: one op with a reason among several; the others show none
     let t = boot(MemStore::new());
     seed(&t);
+    run(
+        &t,
+        &Principal::mcp("a", "s"),
+        json!([{"op": "create", "kind": "task", "fields": {"title": "Second", "description": "d"}}]),
+        "second-task",
+    );
     let a = Principal::mcp("a", "s");
     run(
         &t,
         &a,
         json!([
             {"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"title": "Fit it now"}},
-            {"op": "tag", "id": "FT-1", "add": ["dash"], "reason": "group dashboard display bugs"},
+            {"op": "tag", "id": "FT-1", "tags": ["dash"], "reason": "group dashboard display bugs"},
             {"op": "create", "kind": "task", "fields": {"title": "New one", "description": "d"}}
         ]),
         "per-op-1",
@@ -344,6 +350,12 @@ fn a_reason_on_one_op_is_recorded_on_that_ops_items_only() {
 fn every_op_that_gave_a_reason_keeps_its_own() {
     let t = boot(MemStore::new());
     seed(&t);
+    run(
+        &t,
+        &Principal::mcp("a", "s"),
+        json!([{"op": "create", "kind": "task", "fields": {"title": "Second", "description": "d"}}]),
+        "second-task",
+    );
     let a = Principal::mcp("a", "s");
     // the same reason on every op: each item shows it
     run(
