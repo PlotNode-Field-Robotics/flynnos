@@ -28,7 +28,7 @@ const WINDOWS: [(&str, i64); 3] = [("24h", DAY_MS), ("7d", 7 * DAY_MS), ("30d", 
 const LINE_WINDOW: usize = 1;
 
 /// The meter the cold-start exam records its score on (`flynnos-exam`).
-pub const EXAM_METER: &str = "orient_exam";
+pub const EXAM_METER: &str = "orient-exam";
 /// The exam is five questions, a point each (`flynnos-exam` `KEYS`).
 const EXAM_OUT_OF: u64 = 5;
 
@@ -274,7 +274,7 @@ fn how() -> Value {
         "retraction_ack": "n, median and max seconds from a safety or behavioural retraction being delivered to its acknowledgement, for those acknowledged in the window (lower median). retractions_unacked counts the open ones on sessions still in use (last call under 24 h) and the age of the oldest; ended_sessions_n counts open ones on ended sessions, which nobody can acknowledge any more.",
         "checkpoints": "checkpoint records created in the window: mechanical (by_kind mechanical, written by the quiet-session sweep) and written (any other). mechanical_share = mechanical / (mechanical + written); null when none. Handoffs are not checkpoints here.",
         "open_loops": "open loop records (state open, not closed or voided) now: count, and oldest and median age in days (from when each was created).",
-        "exam": "the newest uncorrected reading of the orient_exam meter (flynnos-exam), a score out of 5; null when the exam never recorded one.",
+        "exam": "the newest uncorrected reading of the orient-exam meter (flynnos-exam), a score out of 5; null when the exam never recorded one.",
         "windows": "24h, 7d and 30d back from now; the sextant keeps its day files for retention_days (default 90)."
     })
 }

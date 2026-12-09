@@ -147,9 +147,9 @@ fn every_counter_from_synthetic_sessions_and_records() {
     r.seed(json!([
         {"op":"assess","id":"AS-1","confidence":0.95,"reason":"synthetic test match"},
         {"op":"confirm","id":"AS-1"},
-        {"op":"add_meter","id":"AS-1","name":"orient_exam","unit":"cycles","kind":"gauge"}
+        {"op":"add_meter","id":"AS-1","name":"orient-exam","unit":"cycles","kind":"gauge"}
     ]));
-    r.seed(json!([{"op":"record_meter","asset":"AS-1","meter":"orient_exam","value":4}]));
+    r.seed(json!([{"op":"record_meter","asset":"AS-1","meter":"orient-exam","value":4}]));
 
     // sessions: two agents orient first, one writes cold and is refused (its
     // refusal mints a session that must not count as oriented), one re-briefs

@@ -20,7 +20,7 @@ The counters:
 - `retraction_ack`: for safety and behavioural retractions acknowledged in the window, how many (`n`) and the median and longest time (seconds) from delivery to acknowledgement. `retractions_unacked` is how many are open right now on sessions still in use (last call under 24 hours) and how old the oldest is; `ended_sessions_n` counts the open ones on ended sessions separately, since nobody can acknowledge those any more.
 - `checkpoints`: checkpoint records created in the window, `mechanical` (written by the quiet-session sweep) against `written` (everything else), and `mechanical_share`.
 - `open_loops`: open loop records now, with the oldest and median age in days.
-- `exam`: the newest reading of the `orient_exam` meter (the cold-start exam, out of 5), or `null` if none was ever recorded.
+- `exam`: the newest reading of the `orient-exam` meter (the cold-start exam, out of 5), or `null` if none was ever recorded.
 
 `partial` is `true` on a window that starts before `recording_since_ms` (the oldest line the sextant holds): its orient-first, gate, rebrief and acknowledgement numbers cover only part of the window, and the compact line says `(partial)`. `capped` is `true` when the in-memory event cap dropped older events. Checkpoints, open loops and the exam come from the chain and are never partial.
 
