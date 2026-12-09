@@ -166,6 +166,10 @@ fn serve_mcp_socket(
     )
     .with_logs(Arc::clone(&rt.logs))
     .with_system(system, true);
+    let core = match &rt.sextant {
+        Some(x) => core.with_sextant(Arc::clone(&x.sextant)),
+        None => core,
+    };
     // the blob store beside the ledger; base64 uploads only (no path roots
     // are configured on the service yet)
     let core = match ledger.parent() {
@@ -285,6 +289,10 @@ fn serve_remote(
     )
     .with_logs(Arc::clone(&rt.logs))
     .with_system(system, true);
+    let core = match &rt.sextant {
+        Some(x) => core.with_sextant(Arc::clone(&x.sextant)),
+        None => core,
+    };
     let core = Arc::new(match &rt.devices {
         Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
         None => core.with_up(rt.up.clone()),

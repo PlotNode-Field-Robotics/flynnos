@@ -60,8 +60,6 @@ flynnos-preview = { path = "../flynnos-preview" }
 flynnos-links = { path = "../flynnos-links" }
 # Remote MCP authorization: the scopes a remote caller's grant carries.
 flynnos-auth = { path = "../flynnos-auth" }
-# Orientation: the forked hub opens the sextant day-file store under its data dir.
-flynnos-sextant = { path = "../flynnos-sextant", default-features = false }
 # default-features = false turns off chrono (RUSTSEC-2026-0543).
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "io-std", "time", "sync"] }
