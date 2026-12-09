@@ -601,3 +601,11 @@ Round 2 is held until the reviewers' replies on Skills over MCP are in.
 1. **Svelte 5, plain Vite single-page app (no SvelteKit)**, in runes mode, with `svelte-check`, eslint-plugin-svelte and a pinned style guide/skill for agents. Measured on the same screen (docs/research/portal/9-frontend-measured.md): about 18 KB first load vs 67 KB for React; clean under strict CSP; fewest lines of code.
 2. **Gate:** the first Portal stage's iPhone trial (bottom sheet, drag and drop, accessibility pieces, strict CSP). If it fails, switch to React 19 + Vite before other work.
 3. **Why light matters (Flynn):** the Portal must also run well on low-powered devices: Raspberry Pis, and his Chromebook Slate (8 GB RAM total; modded to run Fedora Workstation / GNOME, dual-booted with ChromeOS via MrChromebox's scripts). "A light fast website that looks amazing."
+
+## F-067 (2026-12-08 21:56): Portal build doc, final points
+1. **HA's Install button** reaches ARCADE as one narrow MQTT command: one topic, one fixed payload. The updater re-verifies the signed build anyway. This is the only inbound MQTT command and refines F-065.7's "MQTT out".
+2. **ntfy is dropped.** Browser push on the desktop plus the HA Companion app on the iPhone replace it (supersedes F-046.5's ntfy mention).
+3. **A fresh Portal passkey check (Face ID / Touch ID) counts as owner proof** for owner-only actions (F-032.2), alongside the Mac Touch ID owner key (F-062.1).
+4. **Portal look tweaks** (colours, spacing, fonts, styling only) are done by Claude directly with no separate reviewer, like the HA dashboards (F-054). Behaviour changes keep P4's independent review.
+5. **Chromebook Slate browser: Chrome** (Fedora side too). CI tests Chromium/Chrome plus iPhone Safari; no Firefox run for now.
+6. **Inside the thirteen record types,** new ticket kinds, fields, views and looks are data edits. Only a brand-new top-level record type needs a decision record (squares F-056.5 with F-061.3).
