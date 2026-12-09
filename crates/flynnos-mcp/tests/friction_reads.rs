@@ -58,7 +58,7 @@ fn a_small_budget_cuts_the_model_to_a_pointer() {
     );
     assert!(!full["cut"].as_array().unwrap().contains(&json!("model")));
 
-    let small = d.ok("brief", json!({"budget": 800}));
+    let small = d.ok("brief", json!({"budget": 500}));
     let ptr = small["model"].as_str().unwrap();
     assert!(ptr.starts_with("model cut: brief with budget >= "), "{ptr}");
     assert!(ptr.len() < 100, "{ptr}");
@@ -109,16 +109,32 @@ fn a_cut_feed_gives_next_since_that_pages_on() {
     for i in 0..4 {
         cap(&d, &format!("item {i}"), &format!("k-ns-{i:04}"));
     }
-    // history: a cut feed
-    let h1 = d.ok("history", json!({"since": "m:none", "limit": 2}));
-    assert_eq!(h1["truncated"], true);
-    let n1 = h1["next_since"].as_str().unwrap().to_owned();
-    let h2 = d.ok("history", json!({"since": n1, "limit": 2}));
-    let first2 = h2["entries"][0]["seq"].as_u64().unwrap();
-    let last1 = h1["entries"].as_array().unwrap().last().unwrap()["seq"]
-        .as_u64()
-        .unwrap();
-    assert_eq!(first2, last1 + 1, "the next page starts right after");
+    // history: follow next_since to the end; the pages join up to the whole feed
+    let whole = d.ok("history", json!({"since": "m:none", "limit": 50}));
+    let want: Vec<u64> = whole["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert!(want.len() >= 4, "{want:?}");
+    let mut got: Vec<u64> = Vec::new();
+    let mut since = "m:none".to_owned();
+    for _ in 0..10 {
+        let h = d.ok("history", json!({"since": since, "limit": 2}));
+        got.extend(
+            h["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["seq"].as_u64().unwrap()),
+        );
+        if h["truncated"] != true {
+            break;
+        }
+        since = h["next_since"].as_str().unwrap().to_owned();
+    }
+    assert_eq!(got, want, "paging by next_since loses or repeats nothing");
 
     // brief changes: `more` and `next_since` agree, and history takes it
     let b = d.ok("brief", json!({"since": "m:0", "limit": 1}));
