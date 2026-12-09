@@ -873,6 +873,11 @@ where
                 .collect();
             return arg_refused(self.def(op), &errs);
         }
+        // a proposed procedure's SKILL.md: only the server can read the blob
+        let bad = self.check_proposals(&args["ops"], who);
+        if !bad.is_empty() {
+            return arg_refused(self.def(op), &bad);
+        }
         if flynnos_tron::Tron::<S>::is_device_batch(&args["ops"]) {
             let r = self.plan_device_ops(&args["ops"], who, &self.principal(&actor));
             return self.gate_after_plan(who, note, r, Vec::new());
