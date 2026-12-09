@@ -11,6 +11,10 @@
 //! Prints a counts-only JSON summary. Exit codes: 0 done, 2 usage, 3 blockers
 //! (nothing applied), 1 any other failure.
 //!
+//! `flynnos-copy pin DIR [--name NAME]... -- <door command...>` and
+//! `flynnos-copy pin-verify DIR`: the workers' pinned procedures (FT-174,
+//! [`flynnos_copy::pin`]).
+//!
 //! `flynnos-copy check-config [--config FILE] [--machine NAME] [--parse-only]`:
 //! checks the `[copy]` settings and (unless `--parse-only`) the key, the pinned
 //! known_hosts, the state dir and git they point to. Reads no key bytes, opens
@@ -28,7 +32,9 @@ use std::time::Duration;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: flynnos-copy check-config|copy|verify|import ...\n\
+        "usage: flynnos-copy check-config|copy|verify|import|pin|pin-verify ...\n\
+         usage: flynnos-copy pin DIR [--name NAME]... [--timeout-s N] -- <door command...>\n\
+         usage: flynnos-copy pin-verify DIR\n\
          usage: flynnos-copy import --design DIR [--path OWNED_PATH] [--config FILE] [--machine NAME] [--public DIR] [--dry-run] [--state FILE] \
          [--report-dir DIR] [--date YYYY-MM-DD] [--zone-offset -07:00] [--zone-name NAME] \
          [--timeout-s N] -- <door command...>"
@@ -43,7 +49,97 @@ fn main() -> ExitCode {
         Some("copy") => copy_main(&args, false),
         Some("verify") => copy_main(&args, true),
         Some("check-config") => check_main(&args),
+        Some("pin") => pin_main(&args),
+        Some("pin-verify") => pin_verify_main(&args),
         _ => usage(),
+    }
+}
+
+/// `pin DIR [--name N]... [--timeout-s N] -- <door...>`: the workers'
+/// pinned procedures (FT-174). Prints `{"pinned":[{name,version,digest}]}`;
+/// exit 0 done, 1 refused (nothing written), 2 usage.
+fn pin_main(args: &[String]) -> ExitCode {
+    let (mut dir, mut names, mut timeout, mut door) = (None, Vec::new(), 120u64, Vec::new());
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" if i + 1 < args.len() => {
+                names.push(args[i + 1].clone());
+                i += 1;
+            }
+            "--timeout-s" if i + 1 < args.len() => match args[i + 1].parse() {
+                Ok(n) => {
+                    timeout = n;
+                    i += 1;
+                }
+                Err(_) => return usage(),
+            },
+            "--" => {
+                door = args[i + 1..].to_vec();
+                break;
+            }
+            a if dir.is_none() && !a.starts_with('-') => dir = Some(PathBuf::from(a)),
+            _ => return usage(),
+        }
+        i += 1;
+    }
+    let (Some(dir), false) = (dir, door.is_empty()) else {
+        return usage();
+    };
+    let mut rpc = match LineRpc::spawn(&door, Duration::from_secs(timeout)) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("flynnos-copy pin: the door does not open: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let pins = match flynnos_copy::pin::fetch(&mut rpc, &names) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("flynnos-copy pin: refused, nothing written: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let now = format!("{}", now_secs());
+    if let Err(e) = flynnos_copy::pin::write(&dir, &pins, &now) {
+        eprintln!("flynnos-copy pin: {e}");
+        return ExitCode::from(1);
+    }
+    if let Err(errs) = flynnos_copy::pin::verify(&dir) {
+        for e in errs {
+            eprintln!("flynnos-copy pin: written but does not verify: {e}");
+        }
+        return ExitCode::from(1);
+    }
+    let list: Vec<serde_json::Value> = pins
+        .iter()
+        .map(|(p, _)| serde_json::json!({"name": p.name, "version": p.version, "digest": p.digest}))
+        .collect();
+    println!("{}", serde_json::json!({"pinned": list}));
+    ExitCode::SUCCESS
+}
+
+/// `pin-verify DIR`: exit 0 when the pinned copy is whole, 1 with every
+/// problem on stderr, 2 usage.
+fn pin_verify_main(args: &[String]) -> ExitCode {
+    let [_, dir] = args else {
+        return usage();
+    };
+    match flynnos_copy::pin::verify(std::path::Path::new(dir)) {
+        Ok(pins) => {
+            let list: Vec<serde_json::Value> = pins
+                .iter()
+                .map(|p| serde_json::json!({"name": p.name, "version": p.version, "digest": p.digest}))
+                .collect();
+            println!("{}", serde_json::json!({"verified": list}));
+            ExitCode::SUCCESS
+        }
+        Err(errs) => {
+            for e in errs {
+                eprintln!("flynnos-copy pin-verify: {e}");
+            }
+            ExitCode::from(1)
+        }
     }
 }
 

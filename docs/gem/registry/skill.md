@@ -2,7 +2,7 @@
 id: @skill
 kind: registry
 summary: `get` registry @skill
-spec_hash: 22dcec55e2f6d16a
+spec_hash: 1b4bd27f31c222cf
 ---
 
 # @skill
@@ -15,7 +15,7 @@ get {"ids": ["@skill/work-ticket"]}                    the live version
 get {"ids": ["@skill/work-ticket@sha256:<hex>"]}       that exact version (a pin), live or retired
 ```
 
-The fields of a served version: `served` true, `name`, `description` (from the front matter), `version`, `state`, `current` (whether it is the version served now), `digest`, `pin` (the id to load exactly this version again), `record` (its `PRC-n` and `v`), `confirmed_by`, `files` (each `path`, `sha256`, `size` and `uri`, a `flynn://blob/...` link for `resources/read`) and `skill_md`, the text of `SKILL.md`. Text over `max_bytes` is cut: `text_truncated` and `text_more` say so.
+The fields of a served version: `served` true, `name`, `description` (from the front matter), `version`, `state`, `current` (whether it is the version served now), `digest`, `pin` (the id to load exactly this version again), `record` (its `PRC-n` and `v`), `confirmed_by`, `focus_on`, `files` (each `path`, `sha256`, `size` and `uri`, a `flynn://blob/...` link for `resources/read`) and `skill_md`, the text of `SKILL.md`. Text over `max_bytes` is cut: `text_truncated` and `text_more` say so.
 
 `served` false comes with a `reason`: no procedure has the name, none is live, no confirmed version has that digest, or the stored `SKILL.md` cannot be read or does not pass the Agent Skills check.
 
@@ -26,5 +26,7 @@ Every load is recorded: the session's read log keeps the record and version it l
 A changed procedure is a retraction. A session that loaded the version that was current is told in its next `brief`, once per change, when another version becomes current or none is live any more: the row names the record it loaded, `changed` is `current`, and `is` names the version to load now. Ack it like any other retraction. A session that asked for an older version by its pin is not told.
 
 `brief` with a `focus` names the procedures whose `focus_on` matches the focus item's kind or one of its tags, as `focus.procedures` (name, version, digest and the `get` id).
+
+Workers (`claude -p`, the Agent SDK, CI) get no skills from a server: `flynnos-copy pin` writes the current versions into a clone's `.claude/skills` and `flynnos-copy pin-verify` checks them before the worker starts.
 
 Why: every Claude follows the same current procedure wherever it runs (F-061.1).

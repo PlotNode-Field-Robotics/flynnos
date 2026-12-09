@@ -169,6 +169,7 @@ where
             "pin": format!("{REGISTRY}/{}@{}", s.name, s.digest),
             "record": record,
             "confirmed_by": s.confirmed_by,
+            "focus_on": s.focus_on,
             "files": files,
         });
         // the text gets what is left of the budget
