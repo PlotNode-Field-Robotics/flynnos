@@ -28,6 +28,10 @@
 //! - The pseudo call `plan_apply` runs `plan` and then `apply` of its plan
 //!   (with the same `session`) and returns the apply, or the refusal of the
 //!   plan. `@resource` reads the card resource (`args.uri`).
+//! - `config.records: true` registers every plugin (the record kinds too) and
+//!   serves `RecordRules`. The pseudo call `owner_apply` runs `args.ops` as
+//!   the owner (the interim owner proof, a test verifier) and returns
+//!   `{"created":[ids]}`; no MCP caller is ever the owner.
 //! - `golden:true` steps are pinned in `<name>.expected.txt`: the text blocks
 //!   of the result (the ordered mirror, then the footer), joined by a newline,
 //!   steps separated by `\n---\n`.
@@ -54,7 +58,7 @@ use flynnos_sextant::card::{CardKey, Seed, verify_value};
 use flynnos_sextant::gate::GateMode;
 use flynnos_sextant::rules::{OwnerToken, Provenance, RuleRow, RuleSource, RuleStrength};
 use flynnos_sextant::{Door, MemOpStore, Sextant, SextantConfig};
-use flynnos_tron::{Tron, TronConfig};
+use flynnos_tron::{Done, OwnerProof, OwnerVerifier, Principal, Tron, TronConfig};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -89,6 +93,14 @@ impl RuleSource for OneRule {
     }
 }
 
+/// Accepts the one synthetic owner proof the fixtures use.
+struct Verifier;
+impl OwnerVerifier for Verifier {
+    fn verify(&self, session: &str, p: &OwnerProof) -> bool {
+        p.key_id == "owner-key" && p.signature == b"ok" && p.signed == session.as_bytes()
+    }
+}
+
 fn brief_cfg(c: &Value) -> BriefCfg {
     let mut b = BriefCfg::default().with_goal(c["goal"].as_str().unwrap_or(""));
     if let Some(g) = c["gate"].as_str() {
@@ -119,6 +131,9 @@ fn brief_cfg(c: &Value) -> BriefCfg {
         let key = CardKey::from_seed(&Seed::from_bytes(TEST_SEED)).expect("the test seed loads");
         b.card_key = Some(Arc::new(key));
     }
+    if c["records"] == json!(true) {
+        b.rules = Arc::new(flynnos_records::RecordRules);
+    }
     if let Some(r) = c["rule"].as_str() {
         b.rules = Arc::new(OneRule(r.to_owned()));
     }
@@ -144,13 +159,22 @@ impl World {
         ));
         let zone = HomeZone::default();
         let z = zone.clone();
-        let plugins = flynnos_tickets::default_plugins(Arc::new(move |ms| z.date(ms)))
-            .expect("the tickets plugin loads");
+        let records = sc["config"]["records"] == json!(true);
+        let plugins = if records {
+            flynnos_mcp::default_plugins(&zone).expect("the plugins load")
+        } else {
+            flynnos_tickets::default_plugins(Arc::new(move |ms| z.date(ms)))
+                .expect("the tickets plugin loads")
+        };
         let tron = Arc::new(
             Tron::boot(
                 MemStore::new(),
                 plugins,
-                TronConfig::default(),
+                TronConfig {
+                    owner_verifier: Some(Arc::new(Verifier)),
+                    exporter: None,
+                    devices: None,
+                },
                 clock.clone(),
                 Arc::new(CounterRng::default()),
             )
@@ -375,6 +399,35 @@ fn run_step(w: &World, i: usize, step: &Value, args: Value) -> Out {
                 },
             }
         }
+        "owner_apply" => {
+            let cli = Principal::cli("owner-cli", "cli-1");
+            let proof = OwnerProof {
+                key_id: "owner-key".into(),
+                signed: b"cli-1".to_vec(),
+                signature: b"ok".to_vec(),
+            };
+            let who = w.tron.owner(&cli, &proof).expect("a valid owner proof");
+            let key = format!("k-gold-{i:03}");
+            let done = w
+                .tron
+                .plan(&who, &args["ops"], None)
+                .map_err(|r| format!("{:?}", r.problems))
+                .and_then(|p| w.tron.apply(&who, p.n, &key).map_err(|e| format!("{e:?}")));
+            let (sc, is_error) = match done {
+                Ok(Done::Applied(a)) => (
+                    json!({"created": a.committed.created.iter()
+                        .map(|c| flynnos_items::ids::display(c.0)).collect::<Vec<_>>()}),
+                    false,
+                ),
+                Ok(_) => (json!({"error": "not applied"}), true),
+                Err(e) => (json!({"error": e}), true),
+            };
+            Out {
+                texts: Vec::new(),
+                sc,
+                is_error,
+            }
+        }
         "apply" | "comment" | "claim" | "release" | "upload" => call(w, as_, name, &keyed(args)),
         _ => call(w, as_, name, &args),
     }
@@ -508,7 +561,7 @@ fn check_step(
     }
     // every result of every tool ends with a footer block (spec 9)
     match out.texts.last() {
-        _ if step["call"] == "@resource" => {}
+        _ if step["call"] == "@resource" || step["call"] == "owner_apply" => {}
         Some(f) if footer_ok(f) => {}
         other => here.push(format!("the last block is not a footer: {other:?}")),
     }
@@ -839,6 +892,12 @@ scenarios! {
     g14_footer_everywhere => "footer_everywhere",
     g15_recovery_by_principal => "recovery_by_principal",
     g16_restart_replay => "restart_replay",
+    g17_rules_served => "rules_served",
+    g18_you_rows => "you_rows",
+    g19_decisions_since_records => "decisions_since_records",
+    g20_card_checkpoint => "card_checkpoint",
+    g21_injection_records => "injection_records",
+    g22_rules_outside_budget => "rules_outside_budget",
 }
 
 /// A fixture file nobody runs is a lost scenario (R7).

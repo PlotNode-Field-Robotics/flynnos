@@ -1096,3 +1096,22 @@ fn a_config_the_service_would_refuse_is_refused_here() {
     );
     assert!(e.contains("would not start"), "{e}");
 }
+
+#[test]
+fn the_copy_section_is_checked_by_the_type_flynnos_copy_reads() {
+    let ok = "schema = 1\n[copy]\nmode = \"write\"\npush_retries = 3\ndeploy_key_path = \"/var/lib/flynnos-copy/keys/everything-app\"\nswitch_marker = \"m:120\"\n[machine.arcade]\nruns = [\"flynnosd\"]\n[machine.arcade.copy]\non_hand_edit = \"stop\"";
+    let c = Config::parse(ok).unwrap();
+    c.check().unwrap();
+    // nothing is generated from it
+    let r = c.resolve("arcade").unwrap();
+    assert!(r.components.iter().all(|x| !x.text.contains("[copy]")));
+    let e = err("schema = 1\n[copy]\nnope = 1");
+    assert!(e.contains("copy.nope"), "{e}");
+    let e = err("schema = 1\n[copy]\nmode = \"push\"");
+    assert!(e.contains("copy.mode"), "{e}");
+    let e = err("schema = 1\n[machine.arcade.copy]\nbranch = \"-x\"");
+    assert!(e.contains("copy.branch"), "{e}");
+    // a key value is never written here: only its path
+    let e = err("schema = 1\n[copy]\ndeploy_key = \"abc\"");
+    assert!(e.contains("copy.deploy_key"), "{e}");
+}

@@ -42,6 +42,12 @@ impl std::error::Error for DoorError {}
 /// Anything that can call a FlynnOS tool.
 pub trait Door {
     fn call(&mut self, tool: &str, args: Value) -> Result<Reply, DoorError>;
+
+    /// The bytes of a stored file (`resources/read flynn://blob/sha256:<hex>`),
+    /// checked against their hash. `hex` is 64 lower-case hex digits.
+    fn read_blob(&mut self, _hex: &str) -> Result<Vec<u8>, DoorError> {
+        Err(DoorError::Protocol("this door cannot read stored files"))
+    }
 }
 
 /// A line JSON-RPC client over a reader and a writer.
@@ -159,6 +165,28 @@ impl LineRpc {
 }
 
 impl Door for LineRpc {
+    fn read_blob(&mut self, hex: &str) -> Result<Vec<u8>, DoorError> {
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(DoorError::Protocol("not a blob hash"));
+        }
+        let r = self.request(
+            "resources/read",
+            json!({"uri": format!("flynn://blob/sha256:{hex}")}),
+        )?;
+        let b64 = r["contents"][0]["blob"]
+            .as_str()
+            .ok_or(DoorError::Protocol("blob reply has no bytes"))?;
+        let bytes = crate::util::base64_decode(b64).ok_or(DoorError::Protocol("bad base64"))?;
+        if crate::util::sha_hex(&bytes) != hex {
+            return Err(DoorError::Protocol("blob bytes do not match their hash"));
+        }
+        Ok(bytes)
+    }
+
     fn call(&mut self, tool: &str, args: Value) -> Result<Reply, DoorError> {
         let r = self.request("tools/call", json!({"name": tool, "arguments": args}))?;
         let body = match r.get("structuredContent") {

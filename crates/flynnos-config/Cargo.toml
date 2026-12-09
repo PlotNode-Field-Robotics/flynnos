@@ -12,6 +12,8 @@ license.workspace = true
 # service config (and the [[device]] checks it runs) and PORTAL's connector.
 flynnosd = { path = "../flynnosd" }
 portal-live = { path = "../portal-live" }
+# `[copy]` is checked against the type flynnos-copy reads (light: no service code).
+flynnos-copy = { path = "../flynnos-copy" }
 # Default directories per OS.
 flynnos-platform = { path = "../flynnos-platform" }
 # The plan hash.

@@ -1,4 +1,11 @@
-//! `flynnos-copy import --design DIR [--public DIR] [--dry-run] [--state FILE]
+//! `flynnos-copy copy [--config FILE] [--machine NAME] [--mode verify|write]
+//! [--against REV] [--report-dir DIR] [--date D] [--notify-door-json JSON]
+//! -- <read door command...>` (and `verify`, the same with `--mode verify`):
+//! the nightly copy. Stdout is a counts-only JSON summary (`copy/1`). Exit
+//! codes: 0 done, 1 failure, 2 usage, 3 content diff (nothing pushed), 4 a
+//! hand edit was left alone, 5 push refused after every retry, 75 busy.
+//!
+//! `flynnos-copy import --design DIR [--path OWNED_PATH] [--config FILE] [--machine NAME] [--public DIR] [--dry-run] [--state FILE]
 //! [--report-dir DIR] [--date YYYY-MM-DD] [--timeout-s N] -- <door command...>`
 //!
 //! Prints a counts-only JSON summary. Exit codes: 0 done, 2 usage, 3 blockers
@@ -8,13 +15,14 @@ use flynnos_copy::convert::Zone;
 use flynnos_copy::door::LineRpc;
 use flynnos_copy::import::{ImportError, Opts, run};
 use flynnos_copy::source::load;
+use flynnos_copy::{config, copy, git};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: flynnos-copy import --design DIR [--public DIR] [--dry-run] [--state FILE] \
+        "usage: flynnos-copy import --design DIR [--path OWNED_PATH] [--config FILE] [--machine NAME] [--public DIR] [--dry-run] [--state FILE] \
          [--report-dir DIR] [--date YYYY-MM-DD] [--zone-offset -07:00] [--zone-name NAME] \
          [--timeout-s N] -- <door command...>"
     );
@@ -23,12 +31,208 @@ fn usage() -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) != Some("import") {
-        return usage();
+    match args.first().map(String::as_str) {
+        Some("import") => import_main(&args),
+        Some("copy") => copy_main(&args, false),
+        Some("verify") => copy_main(&args, true),
+        _ => usage(),
     }
+}
+
+/// The git the copy runs. Not from the shared config: a setting in
+/// `flynnos.toml` must not choose which program runs with the deploy key.
+const GIT_PROGRAM: &str = "/usr/bin/git";
+
+fn copy_usage() -> ExitCode {
+    eprintln!(
+        "usage: flynnos-copy copy|verify [--allow-local-remote] [--git-program PATH] [--config FILE] [--machine NAME] [--mode verify|write] \
+         [--against REV] [--report-dir DIR] [--date YYYY-MM-DD] [--zone-offset -07:00] \
+         [--zone-name NAME] [--timeout-s N] [--notify-door-json '[\"prog\",\"arg\"]'] \
+         -- <read door command...>"
+    );
+    ExitCode::from(copy::exit::USAGE)
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn copy_main(args: &[String], verify_only: bool) -> ExitCode {
+    let (mut config, mut machine, mut mode, mut against) = (None, None, None, None);
+    let mut git_program = GIT_PROGRAM.to_string();
+    let mut allow_local_remote = false;
+    let (mut report_dir, mut date, mut timeout) = (None, None, 300u64);
+    let mut zone = Zone::default();
+    let (mut notify_json, mut door): (Option<String>, Vec<String>) = (None, Vec::new());
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            door = args[i + 1..].to_vec();
+            break;
+        }
+        if a == "--allow-local-remote" {
+            allow_local_remote = true;
+            i += 1;
+            continue;
+        }
+        let Some(v) = args.get(i + 1).cloned() else {
+            return copy_usage();
+        };
+        match a {
+            "--git-program" => git_program = v,
+            "--config" => config = Some(PathBuf::from(v)),
+            "--machine" => machine = Some(v),
+            "--mode" => mode = Some(v),
+            "--against" => against = Some(v),
+            "--report-dir" => report_dir = Some(PathBuf::from(v)),
+            "--date" => date = Some(v),
+            "--zone-offset" => zone.offset = v,
+            "--zone-name" => zone.name = v,
+            "--notify-door-json" => notify_json = Some(v),
+            "--timeout-s" => match v.parse() {
+                Ok(n) => timeout = n,
+                Err(_) => return copy_usage(),
+            },
+            _ => return copy_usage(),
+        }
+        i += 2;
+    }
+    if door.is_empty() {
+        return copy_usage();
+    }
+    let mut cfg = match &config {
+        Some(p) => match std::fs::read_to_string(p)
+            .map_err(|_| "cannot read the config file".to_string())
+            .and_then(|t| copy::config_from_text(&t, machine.as_deref()))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("flynnos-copy: {e}");
+                return ExitCode::from(copy::exit::USAGE);
+            }
+        },
+        None => config::CopyConfig::default(),
+    };
+    if let Some(m) = mode {
+        match config::Mode::parse(&m) {
+            Some(m) => cfg.mode = m,
+            None => return copy_usage(),
+        }
+    }
+    if verify_only {
+        cfg.mode = config::Mode::Verify;
+    }
+    let ssh = match (&cfg.deploy_key_path, &cfg.known_hosts_path) {
+        (Some(k), Some(h)) => match git::ssh_command(k, h) {
+            Some(s) => Some(s),
+            None => {
+                eprintln!("flynnos-copy: the key or known_hosts path is not a plain path");
+                return ExitCode::from(copy::exit::USAGE);
+            }
+        },
+        (None, None) => None,
+        _ => {
+            eprintln!(
+                "flynnos-copy: deploy_key_path needs known_hosts_path (and the other way round)"
+            );
+            return ExitCode::from(copy::exit::USAGE);
+        }
+    };
+    let notify_cmd: Option<Vec<String>> = match notify_json {
+        Some(j) => match serde_json::from_str(&j) {
+            Ok(v) => Some(v),
+            Err(_) => return copy_usage(),
+        },
+        None => None,
+    };
+    let now = now_secs();
+    // the lock comes before any door is opened
+    let lock = match copy::acquire(&cfg) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("flynnos-copy: {e}");
+            return ExitCode::from(e.exit_code());
+        }
+    };
+    let opts = copy::Opts {
+        zone,
+        date: date.unwrap_or_else(flynnos_copy::util::today_utc),
+        report_dir: report_dir.clone(),
+        against,
+        allow_local_remote,
+        allow_case_insensitive: false,
+    };
+    let last_path = cfg.state_dir.join("last.json");
+    let mut git = git::Git::new(&git_program, &cfg.repo_dir, ssh, now);
+    git.allow_file = allow_local_remote;
+    let result = match LineRpc::spawn(&door, Duration::from_secs(timeout)) {
+        Ok(mut rpc) => copy::run(&mut rpc, &cfg, &opts, &mut git, &lock),
+        Err(e) => Err(copy::CopyError::Door(e)),
+    };
+    let (code, status, error, counts) = match &result {
+        Ok(o) => {
+            if let Some(dir) = &report_dir {
+                let path = dir.join(format!("{}-copy-{}.md", opts.date, o.mode.as_str()));
+                if std::fs::create_dir_all(dir)
+                    .and_then(|()| copy::write_private(&path, &o.report))
+                    .is_err()
+                {
+                    eprintln!("flynnos-copy: cannot write the report");
+                }
+            }
+            println!("{}", o.summary_json());
+            (
+                o.status.exit_code(),
+                o.status.word().to_string(),
+                None,
+                o.counts.clone(),
+            )
+        }
+        Err(e) => {
+            eprintln!("flynnos-copy: {e}");
+            (
+                e.exit_code(),
+                "failed".to_string(),
+                Some(e.label()),
+                Default::default(),
+            )
+        }
+    };
+    let last = match &result {
+        Ok(o) => o.last(now),
+        Err(_) => flynnos_copy::state::LastRun {
+            status: status.clone(),
+            mode: cfg.mode.as_str().into(),
+            marker: String::new(),
+            counts: counts.clone(),
+            error: error.clone(),
+            at: now,
+        },
+    };
+    if last.save(&last_path).is_err() {
+        eprintln!("flynnos-copy: cannot write last.json");
+    }
+    if code != copy::exit::OK
+        && !cfg.sea_ticket.is_empty()
+        && let Some(cmd) = notify_cmd
+    {
+        let text = copy::failure_text(&status, error.as_deref(), &counts);
+        if let Ok(mut d) = LineRpc::spawn(&cmd, Duration::from_secs(timeout)) {
+            let _ = copy::notify(&mut d, &cfg.sea_ticket, &text, now);
+        }
+    }
+    ExitCode::from(code)
+}
+
+fn import_main(args: &[String]) -> ExitCode {
     let (mut design, mut public, mut state, mut report_dir) = (None, None, None, None);
     let (mut dry, mut date, mut timeout) = (false, None, 300u64);
     let mut zone = Zone::default();
+    let (mut config, mut machine, mut only): (Option<PathBuf>, Option<String>, Option<String>) =
+        (None, None, None);
     let mut door: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -47,6 +251,9 @@ fn main() -> ExitCode {
         };
         match a {
             "--design" => design = Some(PathBuf::from(v)),
+            "--config" => config = Some(PathBuf::from(v)),
+            "--machine" => machine = Some(v),
+            "--path" => only = Some(v),
             "--public" => public = Some(PathBuf::from(v)),
             "--state" => state = Some(PathBuf::from(v)),
             "--report-dir" => report_dir = Some(PathBuf::from(v)),
@@ -64,13 +271,42 @@ fn main() -> ExitCode {
     let (Some(design), false) = (design, door.is_empty()) else {
         return usage();
     };
-    let src = match load(&design, public.as_deref()) {
+    // the importer and the nightly copy never run at the same time
+    let cfg = match &config {
+        Some(p) => match std::fs::read_to_string(p)
+            .map_err(|_| "cannot read the config file".to_string())
+            .and_then(|t| copy::config_from_text(&t, machine.as_deref()))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("flynnos-copy: {e}");
+                return ExitCode::from(copy::exit::USAGE);
+            }
+        },
+        None => config::CopyConfig::default(),
+    };
+    let _lock = match copy::acquire(&cfg) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("flynnos-copy: {e}");
+            return ExitCode::from(e.exit_code());
+        }
+    };
+    let mut src = match load(&design, public.as_deref()) {
         Ok(s) => s,
         Err(_) => {
             eprintln!("flynnos-copy: cannot read the checkout");
             return ExitCode::from(1);
         }
     };
+    if let Some(p) = &only {
+        // bring one hand-edited owned path into FlynnOS (spec 9.6)
+        if !copy::safe_owned(p) {
+            eprintln!("flynnos-copy: --path must be an owned path");
+            return usage();
+        }
+        src = flynnos_copy::source::only_path(src, p);
+    }
     let opts = Opts {
         dry_run: dry,
         zone,
@@ -101,7 +337,7 @@ fn main() -> ExitCode {
         let dir = report_dir.unwrap_or_else(|| design.join("docs/import"));
         let path = dir.join(format!("{}-report.md", opts.date));
         if std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&path, out.report.render()))
+            .and_then(|()| copy::write_private(&path, &out.report.render()))
             .is_err()
         {
             eprintln!("flynnos-copy: cannot write the report");

@@ -91,6 +91,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("config-key", "flynnos.connectors.arcade.program", include_str!("../../../docs/gem/config-key/flynnos.connectors.arcade.program.md")),
     ("config-key", "flynnos.connectors.arcade.ssh_args", include_str!("../../../docs/gem/config-key/flynnos.connectors.arcade.ssh_args.md")),
     ("config-key", "flynnos.connectors.arcade.transport", include_str!("../../../docs/gem/config-key/flynnos.connectors.arcade.transport.md")),
+    ("config-key", "flynnos.copy", include_str!("../../../docs/gem/config-key/flynnos.copy.md")),
     ("config-key", "flynnos.device", include_str!("../../../docs/gem/config-key/flynnos.device.md")),
     ("config-key", "flynnos.home.time_zone", include_str!("../../../docs/gem/config-key/flynnos.home.time_zone.md")),
     ("config-key", "flynnos.machine.NAME", include_str!("../../../docs/gem/config-key/flynnos.machine.NAME.md")),

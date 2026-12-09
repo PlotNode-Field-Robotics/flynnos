@@ -1,0 +1,195 @@
+{
+ "config": {
+  "records": true,
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "code",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ],
+  "goal": "Keep the shed solar running."
+ },
+ "steps": [
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$s1": "/session"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$s2": "/session"
+   }
+  },
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "open_loop",
+      "fields": {
+       "text": "Send the pump quote to the owner",
+       "owes": "agent:desk-a"
+      }
+     },
+     {
+      "op": "create",
+      "kind": "open_loop",
+      "fields": {
+       "text": "Chase the breaker supplier",
+       "owes": "agent:desk-b"
+      }
+     },
+     {
+      "op": "create",
+      "kind": "checkpoint",
+      "fields": {
+       "summary": "setup checkpoint, not desk-a's"
+      }
+     },
+     {
+      "op": "create",
+      "kind": "handoff",
+      "fields": {
+       "objective": "Wire the sub-panel",
+       "receiver": "code"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "plan_apply",
+   "args": {
+    "session": "$s1",
+    "ops": [
+     {
+      "op": "create",
+      "kind": "open_loop",
+      "fields": {
+       "text": "Ask which breaker size",
+       "owes": "owner"
+      }
+     },
+     {
+      "op": "create",
+      "kind": "checkpoint",
+      "fields": {
+       "summary": "Panel plan drafted",
+       "done": [
+        "panel sketch"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "plan_apply",
+   "args": {
+    "session": "$s2",
+    "ops": [
+     {
+      "op": "create",
+      "kind": "handoff",
+      "fields": {
+       "objective": "Finish the load table",
+       "receiver": "desk-a"
+      }
+     },
+     {
+      "op": "create",
+      "kind": "handoff",
+      "fields": {
+       "objective": "Anyone may check the shed lights",
+       "receiver": "any"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/you",
+     "has": {
+      "type": "loop",
+      "text": "Send the pump quote to the owner"
+     }
+    },
+    {
+     "ptr": "/you",
+     "has": {
+      "type": "loop",
+      "text": "Ask which breaker size"
+     }
+    },
+    {
+     "ptr": "/you",
+     "has": {
+      "type": "checkpoint",
+      "summary": "Panel plan drafted"
+     }
+    },
+    {
+     "ptr": "/you",
+     "has": {
+      "type": "handoff",
+      "objective": "Finish the load table",
+      "from": "desk-b"
+     }
+    },
+    {
+     "ptr": "/you",
+     "has": {
+      "type": "handoff",
+      "objective": "Anyone may check the shed lights"
+     }
+    }
+   ],
+   "never_in": {
+    "ptrs": [
+     "/you"
+    ],
+    "strings": [
+     "Chase the breaker supplier",
+     "setup checkpoint",
+     "Wire the sub-panel"
+    ]
+   }
+  },
+  {
+   "as": "code",
+   "call": "brief",
+   "args": {},
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/you",
+     "has": {
+      "type": "handoff",
+      "objective": "Wire the sub-panel"
+     }
+    }
+   ]
+  }
+ ]
+}
