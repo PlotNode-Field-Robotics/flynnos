@@ -753,9 +753,11 @@ fn golden_text(sc: &Value, outs: &[Out]) -> Option<String> {
         .zip(outs)
         .filter(|(s, _)| s["golden"] == json!(true))
         .map(|(_, o)| {
-            o.texts
-                .iter()
-                .map(|t| mask_model(t))
+            // a block may hold a prose line and then the brief (a refusal
+            // that embeds its briefing), so mask line by line
+            o.text()
+                .split('\n')
+                .map(mask_model)
                 .collect::<Vec<_>>()
                 .join("\n")
         })
