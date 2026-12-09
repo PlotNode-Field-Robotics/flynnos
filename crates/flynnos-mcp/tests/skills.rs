@@ -603,3 +603,100 @@ fn a_changed_procedure_is_a_retraction_for_who_loaded_it() {
     let b = t.ok("brief", json!({"session": s}));
     assert_eq!(b["retractions"].as_array().unwrap().len(), 1, "{b}");
 }
+
+/// Propose `skill` under `name` (one file) through the MCP tools and have
+/// the owner confirm it.
+fn confirmed(t: &T, name: &str, skill: &str, n: u32) {
+    let s = t.upload(skill, "SKILL.md", &format!("key-cat-s{n:05}"));
+    let a = t.apply(
+        json!([{"op":"propose","name":name,"files":[{"path":"SKILL.md","sha256":s}]}]),
+        &format!("key-cat-p{n:05}"),
+    );
+    t.confirm(a["data"]["created_ids"][0].as_str().unwrap());
+}
+
+fn as_agent(agent: &str) -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: agent.into(),
+            session: format!("{agent}-conn"),
+        }),
+        door: Door::Local,
+        scopes: None,
+    }
+}
+
+/// FT-171: `skills/list` shows each key its catalogue (desk or worker; the
+/// phone none), runbooks are in none but load by URI, and every file's
+/// sha256 and size is in the manifest and matches what `resources/read`
+/// returns.
+#[test]
+fn skills_are_listed_per_key_and_runbooks_load_by_uri() {
+    let t = t("catalogues");
+    let v1 = propose(&t, SKILL, 1);
+    t.confirm(&v1);
+    confirmed(
+        &t,
+        "fix-ci",
+        "---\nname: fix-ci\ndescription: Fix a red CI run.\nmetadata:\n  flynnos-catalogue: worker\n---\n# Fix CI\n",
+        2,
+    );
+    let oil = "---\nname: oil-change\ndescription: Change the generator oil.\nmetadata:\n  flynnos-catalogue: runbook\n---\n# Oil\n";
+    confirmed(&t, "oil-change", oil, 3);
+    let names = |agent: &str| -> Vec<String> {
+        t.core
+            .skills_list(&as_agent(agent))
+            .into_iter()
+            .map(|e| e.name)
+            .collect()
+    };
+    assert_eq!(names("desk-a"), ["work-ticket"]);
+    assert_eq!(names("desk-b"), ["work-ticket"]);
+    assert_eq!(names("code"), ["fix-ci", "work-ticket"]);
+    assert_eq!(names("runner"), ["fix-ci", "work-ticket"]);
+    assert!(names("phone").is_empty());
+    assert!(names("someone-else").is_empty());
+    // a runbook loads by its URI for anyone who may read, and is a load
+    let phone = as_agent("phone");
+    let e = t.core.skills_get("oil-change", &phone).unwrap();
+    assert!(e.catalogues.is_empty());
+    let (_, bytes) = t
+        .core
+        .read_skill_file("skill://oil-change/SKILL.md", &phone)
+        .unwrap();
+    assert_eq!(bytes, oil.as_bytes());
+    let list = t.ok("get", json!({"ids": ["@skill"]}));
+    let row = list["items"][0]["fields"]["procedures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "oil-change")
+        .unwrap()
+        .clone();
+    assert!(row["loads"]["loads"].as_u64().unwrap() >= 1, "{row}");
+    // the manifest matches the bytes, file by file
+    let desk = as_agent("desk-a");
+    let w = t.core.skills_get("work-ticket", &desk).unwrap();
+    assert_eq!(w.description, "Work one Sea ticket from claim to PR.");
+    assert_eq!(w.files.len(), 2);
+    for f in &w.files {
+        let uri = flynnos_mcp::skills::skill_uri("work-ticket", &f.path);
+        let (_, b) = t.core.read_skill_file(&uri, &desk).unwrap();
+        assert_eq!(b.len() as u64, f.size, "{uri}");
+        let hex: String = disc_sha256::sha256(&b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect();
+        assert_eq!(hex, f.sha256, "{uri}");
+    }
+    // nothing else answers
+    for uri in [
+        "skill://work-ticket/references/other.md",
+        "skill://nope/SKILL.md",
+        "skill://work-ticket/../SKILL.md",
+        "flynn://work-ticket/SKILL.md",
+    ] {
+        assert!(t.core.read_skill_file(uri, &desk).is_err(), "{uri}");
+    }
+    assert!(t.core.skills_get("nope", &desk).is_err());
+}

@@ -9,6 +9,10 @@
 //!   live or retired, as long as the owner confirmed it;
 //! - `get @skill`: the names, versions and digests served now.
 //!
+//! With the skills extension (SEP-2640, FT-171) the same versions are served
+//! natively: `skills/list` per key catalogue, `skills/get` and
+//! `resources/read` of `skill://<name>/<path>` ([`Core::skills_list`]).
+//!
 //! A load is recorded: the result names the record (`record.id`), so the
 //! session's read log keeps which version (and so which digest) it loaded,
 //! and the log feed gets one `procedure loaded` line (name, digest, agent).
@@ -31,6 +35,52 @@ use std::sync::Arc;
 
 /// The registry's name in `get`.
 pub const REGISTRY: &str = "@skill";
+
+/// The skills extension's URIs (FT-171): `skill://<name>/<path>`, the
+/// current version's file at that path.
+pub const SKILL_SCHEME: &str = "skill://";
+
+/// `SKILL.md`, for matching in patterns.
+pub const SKILL_FILE_NAME: &str = "SKILL.md";
+
+/// The most skills one `skills/list` names (the format's advice: under 100
+/// per server).
+pub const MAX_LISTED: usize = 99;
+
+/// A file's URI in the skills extension.
+pub fn skill_uri(name: &str, path: &str) -> String {
+    format!("{SKILL_SCHEME}{name}/{path}")
+}
+
+/// `skill://<name>/<path>` split, or `None` when it is not one.
+pub fn parse_skill_uri(uri: &str) -> Option<(&str, &str)> {
+    let (name, path) = uri.strip_prefix(SKILL_SCHEME)?.split_once('/')?;
+    (procedure::name_ok(name).is_ok() && procedure::path_ok(path).is_ok()).then_some((name, path))
+}
+
+/// One skill as the skills extension serves it: the current version,
+/// every check passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillEntry {
+    pub name: String,
+    pub description: String,
+    pub version: i64,
+    pub digest: String,
+    /// The `PRC-n` that holds it.
+    pub record: String,
+    /// The catalogues it is listed in (none: a runbook).
+    pub catalogues: Vec<&'static str>,
+    pub files: Vec<procedure::ManifestFile>,
+}
+
+/// Why a skill or skill file is not served.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillMiss {
+    /// No current version passes its checks (the text says why).
+    NotServed(String),
+    /// The connection may not read.
+    NotPermitted,
+}
 
 fn why(e: &ReadErr) -> String {
     match e {
@@ -591,6 +641,113 @@ where
 {
     /// Keep the procedure-load record in a file (FT-177), shared by every
     /// client of this kernel.
+    /// The current version of `name` for the skills extension, checked as
+    /// `get @skill/<name>` checks it (owner-confirmed digest, `SKILL.md`
+    /// against the format and the name, every file text). Not a load.
+    fn skill_entry_of(&self, name: &str, who: &Ident) -> Result<SkillEntry, SkillMiss> {
+        if who.missing_scope(false).is_some() {
+            return Err(SkillMiss::NotPermitted);
+        }
+        let (s, record) = self
+            .store
+            .read(|v, _| {
+                procedure::current(v, name).map(|s| {
+                    let r = id_str(self, v, s.id);
+                    (s, r)
+                })
+            })
+            .ok_or_else(|| SkillMiss::NotServed(format!("no live procedure is named {name}")))?;
+        let text = self
+            .blob_text(&s.skill_file().sha256, who)
+            .map_err(|m| SkillMiss::NotServed(format!("{SKILL_FILE}: {m}")))?;
+        let front = procedure::check_skill_md(&text, &s.name)
+            .map_err(|m| SkillMiss::NotServed(format!("{SKILL_FILE}: {m}")))?;
+        self.other_files_ok(&s.digest, &s.files, who)
+            .map_err(SkillMiss::NotServed)?;
+        Ok(SkillEntry {
+            catalogues: procedure::catalogues(&front),
+            name: s.name,
+            description: front.description,
+            version: s.version,
+            digest: s.digest,
+            record,
+            files: s.files,
+        })
+    }
+
+    /// `skills/list` (FT-171): the current procedures in the catalogue this
+    /// caller's agent is shown (`desk` or `worker`), by name, at most
+    /// [`MAX_LISTED`]. The phone, the remote connector and anyone not
+    /// configured get none; runbooks are in no catalogue. A procedure that
+    /// fails a check is left out.
+    pub fn skills_list(&self, who: &Ident) -> Vec<SkillEntry> {
+        let agent = who.actor.as_ref().map(|a| a.agent.as_str());
+        let Some(cat) = self.brief_cfg.catalogue_for(agent).map(str::to_owned) else {
+            return Vec::new();
+        };
+        if who.missing_scope(false).is_some() {
+            return Vec::new();
+        }
+        let names = self.store.read(|v, _| {
+            let mut n: Vec<String> = v
+                .items
+                .values()
+                .filter(|it| it.kind == PROCEDURE && !it.voided)
+                .filter_map(|it| it.fields.get("name").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect();
+            n.sort_unstable();
+            n.dedup();
+            n
+        });
+        names
+            .iter()
+            .filter_map(|n| self.skill_entry_of(n, who).ok())
+            .filter(|e| e.catalogues.contains(&cat.as_str()))
+            .take(MAX_LISTED)
+            .collect()
+    }
+
+    /// `skills/get`: the current version of `name`, listed or not (a runbook
+    /// loads here by its URI). Recorded as a load (FT-177).
+    pub fn skills_get(&self, name: &str, who: &Ident) -> Result<SkillEntry, SkillMiss> {
+        let e = self.skill_entry_of(name, who)?;
+        self.note_load(&e.name, &e.record, &e.digest, who);
+        Ok(e)
+    }
+
+    /// `resources/read` of `skill://<name>/<path>`: that file of the current
+    /// version, its bytes checked against the manifest. Reading `SKILL.md`
+    /// is recorded as a load.
+    pub fn read_skill_file(&self, uri: &str, who: &Ident) -> Result<(String, Vec<u8>), ReadErr> {
+        let (name, path) = parse_skill_uri(uri).ok_or(ReadErr::NotFound)?;
+        let e = match self.skill_entry_of(name, who) {
+            Ok(e) => e,
+            Err(SkillMiss::NotPermitted) => return Err(ReadErr::NotPermitted),
+            Err(SkillMiss::NotServed(_)) => return Err(ReadErr::NotFound),
+        };
+        let f = e
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .ok_or(ReadErr::NotFound)?;
+        let (_, bytes) = self.read_blob(&blob_uri(&f.sha256), who)?;
+        if bytes.len() as u64 != f.size {
+            return Err(ReadErr::Unavailable(
+                "the stored file is not its manifest's size".into(),
+            ));
+        }
+        if path == SKILL_FILE {
+            self.note_load(&e.name, &e.record, &e.digest, who);
+        }
+        let mime = if path.ends_with(".md") {
+            "text/markdown"
+        } else {
+            "text/plain"
+        };
+        Ok((mime.to_owned(), bytes))
+    }
+
     pub fn with_procedure_loads(mut self, l: Arc<crate::loads::Loads>) -> Self {
         self.procedure_loads = l;
         self

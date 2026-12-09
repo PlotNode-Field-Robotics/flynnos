@@ -390,6 +390,68 @@ pub struct Frontmatter {
     pub description: String,
     /// Other top-level keys, in order (`license`, `metadata`, ...).
     pub other_keys: Vec<String>,
+    /// The `metadata` map's plain `key: value` lines (the format's string to
+    /// string map), in order; other lines under it are not read.
+    pub metadata: Vec<(String, String)>,
+}
+
+impl Frontmatter {
+    /// One `metadata` value.
+    pub fn meta(&self, key: &str) -> Option<&str> {
+        self.metadata
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// The `metadata` key that says which skills catalogue a procedure is in
+/// (FT-171): `desk`, `worker` or both (space or comma separated), or
+/// `runbook` (listed in none, loaded by its URI). Without it a procedure is
+/// in both catalogues.
+pub const CATALOGUE_KEY: &str = "flynnos-catalogue";
+
+/// The catalogues a procedure is listed in, from its front matter.
+pub fn catalogues(f: &Frontmatter) -> Vec<&'static str> {
+    let Some(v) = f.meta(CATALOGUE_KEY) else {
+        return vec!["desk", "worker"];
+    };
+    let words: Vec<&str> = v
+        .split([' ', ','])
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.contains(&"runbook") {
+        return Vec::new();
+    }
+    ["desk", "worker"]
+        .into_iter()
+        .filter(|c| words.contains(c))
+        .collect()
+}
+
+/// The plain `key: value` lines of a `metadata` block.
+fn metadata_lines(more: &[&str]) -> Vec<(String, String)> {
+    more.iter()
+        .filter_map(|l| {
+            let (k, v) = l.trim().split_once(':')?;
+            let k = k.trim();
+            if k.is_empty()
+                || !k
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return None;
+            }
+            let v = v.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
+                .unwrap_or(v);
+            Some((k.to_owned(), v.to_owned()))
+        })
+        .collect()
 }
 
 /// One scalar of the YAML subset front matter is read with.
@@ -523,6 +585,7 @@ pub fn parse_skill_md(text: &str) -> Result<Frontmatter, String> {
     text_ok(text).map_err(|e| format!("{SKILL_FILE}: {e}"))?;
     let (head, _body) = split(text)?;
     let mut keys: Vec<(String, String)> = Vec::new();
+    let mut metadata = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut i = 0;
     while i < head.len() {
@@ -561,6 +624,9 @@ pub fn parse_skill_md(text: &str) -> Result<Frontmatter, String> {
             i += 1;
         }
         let more = &head[start..i];
+        if k == "metadata" {
+            metadata = metadata_lines(more);
+        }
         let v = if matches!(k, "name" | "description" | "compatibility") {
             scalar(v, more, k)?
         } else {
@@ -593,6 +659,7 @@ pub fn parse_skill_md(text: &str) -> Result<Frontmatter, String> {
             .map(|(k, _)| k)
             .filter(|k| k != "name" && k != "description")
             .collect(),
+        metadata,
     })
 }
 
@@ -817,6 +884,32 @@ mod tests {
             sha256: format!("{n:064x}"),
             size: 10,
         }
+    }
+
+    #[test]
+    fn the_catalogue_comes_from_metadata() {
+        let fm = |extra: &str| {
+            parse_skill_md(&format!("---\nname: n\ndescription: d\n{extra}---\nbody\n")).unwrap()
+        };
+        assert_eq!(catalogues(&fm("")), ["desk", "worker"]);
+        assert_eq!(
+            catalogues(&fm("metadata:\n  author: x\n")),
+            ["desk", "worker"]
+        );
+        let f = fm("metadata:\n  author: x\n  flynnos-catalogue: worker\n");
+        assert_eq!(f.meta("author"), Some("x"));
+        assert_eq!(catalogues(&f), ["worker"]);
+        assert_eq!(
+            catalogues(&fm("metadata:\n  flynnos-catalogue: \"desk, worker\"\n")),
+            ["desk", "worker"]
+        );
+        assert!(catalogues(&fm("metadata:\n  flynnos-catalogue: runbook\n")).is_empty());
+        assert!(catalogues(&fm("metadata:\n  flynnos-catalogue: phone\n")).is_empty());
+        // a catalogue line outside metadata is not read
+        assert_eq!(
+            catalogues(&fm("license: flynnos-catalogue: runbook\n")),
+            ["desk", "worker"]
+        );
     }
 
     #[test]

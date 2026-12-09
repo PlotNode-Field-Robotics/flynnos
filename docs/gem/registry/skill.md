@@ -27,6 +27,13 @@ A changed procedure is a retraction. A session that loaded the version that was 
 
 `brief` with a `focus` names the procedures whose `focus_on` matches the focus item's kind or one of its tags, as `focus.procedures` (name, version, digest and the `get` id).
 
+Clients with the skills extension (`io.modelcontextprotocol/skills`, declared on both protocol eras: `server/discover` on MCP 2026-07-28 and `initialize` before it) get the same procedures natively:
+
+- `skills/list` shows each key its catalogue: `desk-a` and `desk-b` the desk catalogue, `code`, `hook` and `runner` the worker catalogue, anyone else (the phone, the remote connector) none. At most 99 are listed.
+- A procedure picks its catalogue in `SKILL.md`'s front matter, `metadata: flynnos-catalogue: desk`, `worker`, `desk worker` (the default when the key is absent) or `runbook`. A runbook is in no list.
+- `skills/get {"uri": "skill://<name>/SKILL.md"}` loads any current procedure, listed or not, so `brief` can point at a runbook by URI. It counts as a load.
+- Each entry carries the manifest: every file's `skill://<name>/<path>` URI, `sha256:` digest and size, which the client checks; `_meta` has the FlynnOS `io.flynnos/digest`, `version` and `record`. `resources/read` of a `skill://` URI returns that file of the current version as text.
+
 Workers (`claude -p`, the Agent SDK, CI) get no skills from a server: `flynnos-copy pin` writes the current versions into a clone's `.claude/skills` and `flynnos-copy pin-verify` checks them before the worker starts, against the launcher's expected digests or the server.
 
 Why: every Claude follows the same current procedure wherever it runs (F-061.1).
