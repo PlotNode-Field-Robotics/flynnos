@@ -291,7 +291,7 @@ fn who(agent: &str) -> Ident {
 /// Create one task as `agent`; returns its id.
 fn make_task(c: &Core<MemStore>, agent: &str) -> String {
     let ident = who(agent);
-    let ops = json!({"ops":[{"op":"create","kind":"task","as":"$t","fields":{"subject":format!("by {agent}"),"status":"todo"}}]});
+    let ops = json!({"ops":[{"op":"create","kind":"task","as":"$t","fields":{"title":format!("by {agent}"),"status":"todo"}}]});
     let p = c.call("plan", ops.as_object().cloned(), &ident);
     assert_ne!(p.is_error, Some(true), "{:?}", p.structured_content);
     let plan_id = p.structured_content.unwrap()["plan_id"]
@@ -313,7 +313,7 @@ fn make_task(c: &Core<MemStore>, agent: &str) -> String {
             .cloned(),
         &ident,
     );
-    f.structured_content.unwrap()["results"][0]["items"][0]["id"]
+    f.structured_content.unwrap()["results"][0]["rows"][0]["id"]
         .as_str()
         .unwrap()
         .to_owned()
