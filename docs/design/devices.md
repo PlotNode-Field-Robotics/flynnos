@@ -432,6 +432,28 @@ apply {"plan_id":"…","key":"…"}
   screen honest, even though the gate behind it is advisory.
 - **ARCADE:** a registry device, reached locally. Claude's `claude` login
   (F-031) stays the maintenance path.
+- **ARCADE's narrow tools (built, FT-190, F-059.2):** the `arcade` plugin,
+  door `local` (no network: flynnosd runs `/usr/bin/journalctl` and
+  `/usr/bin/systemctl` itself with fixed argument lists, never a shell).
+  Turned on by a `[[device]] id = "arcade" plugin = "arcade"` section;
+  `[device.arcade]` holds the unit allowlist and the caps. They are **in
+  addition to** the full shell; the shell is made harder to reach only after
+  Flynn agrees these meet his needs.
+
+  | op | class | args | what |
+  |---|---|---|---|
+  | `arcade.logs.tail` | R0 | `unit` (allowlisted), `lines` 1..500 (capped by `max_lines`) | journal tail, masked (secret values, token shapes, `password=`-style pairs, URL passwords), lines cut to 400 chars, text to 7000 |
+  | `arcade.service.status` | R0 | `unit` (allowlisted) or none for all | load, active, sub, result, restarts, memory, since |
+  | `arcade.deploy.status` | R0 | none | `/health` body, the installed build (`<sha> <epoch>` from `arcade-update.sh`'s state file), its time as the last deploy, `.prev` files and whether a rollback is ready, whether the running flynnosd is the installed file |
+  | `arcade.backup.now` | R2 | none | `systemctl start --no-block --no-ask-password -- sea-backup.service`; once per 10 minutes; refused while the unit runs |
+
+  Reads apply without a plan and leave no record. `backup.now` needs a plan
+  (the preview shows the command, the unit's state and the newest backup)
+  and apply writes the intent and outcome records. flynnosd runs as
+  `flynnos` without sudo: reading other units' journals needs the
+  `systemd-journal` group, and `backup.now` needs a polkit rule allowing
+  `flynnos` to `start` exactly the backup unit. Without them the op answers
+  `not_permitted` with the ops step in its fix.
 
 ---
 

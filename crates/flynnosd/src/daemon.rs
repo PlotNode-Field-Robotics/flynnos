@@ -560,7 +560,13 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     // The plugins register here, once, at start (kernel spec §2.4): tickets
     // and assets by default, with today's date in the home zone (F-013).
     let plugins = flynnos_mcp::default_plugins(&ctx.config.time_zone)?;
-    let devices = crate::devices::build(&ctx.config, data)?;
+    // made before the device hub: `arcade.deploy.status` reads this health
+    let status = Status::new();
+    let health: flynnos_devices::arcade::HealthFn = {
+        let st = Arc::clone(&status);
+        Arc::new(move || serde_json::from_str(&st.json()).unwrap_or(serde_json::Value::Null))
+    };
+    let devices = crate::devices::build_with(&ctx.config, data, &health)?;
     let local_root = crate::owner::LocalRoot::new();
     let tron = Tron::boot(
         opened.store,
@@ -592,7 +598,6 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
             None
         }
     };
-    let status = Status::new();
     status.set_card(
         sextant
             .as_ref()

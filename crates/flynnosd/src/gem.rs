@@ -322,6 +322,30 @@ pub const KEYS: &[(&str, &str)] = &[
         "login name the certs log in as, default flynnos",
     ),
     (
+        "device[].arcade.units",
+        "list of systemd unit names the arcade tools may read (logs, status); default FlynnOS's own units",
+    ),
+    (
+        "device[].arcade.max_lines",
+        "1..500, default 200: the most log lines one arcade.logs.tail returns",
+    ),
+    (
+        "device[].arcade.backup_unit",
+        "a .service unit, default sea-backup.service: what arcade.backup.now starts",
+    ),
+    (
+        "device[].arcade.backup_dir",
+        "absolute path, default /var/backups/flynnos: where the nightly backups are",
+    ),
+    (
+        "device[].arcade.bin_dir",
+        "absolute path, default /usr/local/bin: where deploys install binaries and .prev",
+    ),
+    (
+        "device[].arcade.deploy_state",
+        "absolute path, default /usr/local/share/flynnos/arcade-build: the last deploy's build",
+    ),
+    (
         "up.interval_s",
         "30..60 seconds between checks of a healthy target, default 30",
     ),

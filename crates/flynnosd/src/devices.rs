@@ -4,6 +4,7 @@
 
 use crate::config::Config;
 use crate::store::SECRETS_DIR;
+use flynnos_devices::arcade::{Arcade, HealthFn, SystemLocal};
 use flynnos_devices::ca::{Ca, CaKey, CertCache, CertPolicy, SystemRunner};
 use flynnos_devices::linux_host::LinuxHost;
 use flynnos_devices::secrets::SecretStore;
@@ -198,10 +199,23 @@ pub type Plugins = (Vec<Arc<dyn DevicePlugin>>, Vec<&'static str>);
 /// The device plugins this build has, and the plugin names left out because
 /// they are not set up. Each later build step adds its own (Home Assistant,
 /// Solar Assistant, the S.A.W.). `linux-host` needs the CA: without one it is
-/// off, with a warning, and the box still starts.
-pub fn plugins(config: &Config, data: &Path) -> Result<Plugins, String> {
+/// off, with a warning, and the box still starts. `arcade` (the narrow tools
+/// for this box, FT-190) needs nothing but `health`, the service's own
+/// `/health` body.
+pub fn plugins(config: &Config, data: &Path, health: &HealthFn) -> Result<Plugins, String> {
     let mut v: Vec<Arc<dyn DevicePlugin>> = Vec::new();
     let mut off = Vec::new();
+    if config
+        .devices
+        .iter()
+        .any(|d| d.plugin == flynnos_devices::arcade::KIND)
+    {
+        v.push(Arc::new(Arcade::new(
+            Arc::new(SystemLocal),
+            Arc::clone(health),
+            std::env::current_exe().ok(),
+        )));
+    }
     if config.devices.iter().any(|d| d.plugin == "linux-host") {
         match open_ca(config, data) {
             Ok(ca) => {
@@ -231,14 +245,29 @@ pub fn plugins(config: &Config, data: &Path) -> Result<Plugins, String> {
     Ok((v, off))
 }
 
+/// A health source for a hub built outside the running service (`flynnos
+/// apply`'s dry start): it says so instead of reporting a health.
+pub fn no_health() -> HealthFn {
+    Arc::new(|| serde_json::json!({"status": "not running"}))
+}
+
 /// Build the hub from the config: `None` when no `[[device]]` is set. A
 /// device naming a plugin this build does not have stops the start.
 pub fn build(config: &Config, data: &Path) -> Result<Option<Arc<Hub>>, String> {
+    build_with(config, data, &no_health())
+}
+
+/// [`build`], with the running service's health for `arcade.deploy.status`.
+pub fn build_with(
+    config: &Config,
+    data: &Path,
+    health: &HealthFn,
+) -> Result<Option<Arc<Hub>>, String> {
     if config.devices.is_empty() {
         return Ok(None);
     }
     let secrets = SecretStore::open(secret_paths(data).values).map_err(|e| e.to_string())?;
-    let (plugins, off) = plugins(config, data)?;
+    let (plugins, off) = plugins(config, data, health)?;
     let devices: Vec<_> = config
         .devices
         .iter()
@@ -343,6 +372,43 @@ mod tests {
         // (a long temp dir, as on macOS, then fails later for its own reason)
         assert!(ssh_run_dir(&c, &d).is_ok());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_arcade_device_needs_no_ca_and_its_settings_are_checked() {
+        let d = crate::store::testutil::tmpdir("dev-arcade");
+        let c = Config::parse(
+            "[[device]]\nid=\"arcade\"\nplugin=\"arcade\"\n[device.arcade]\nunits=[\"flynnosd.service\"]",
+        )
+        .unwrap();
+        let hub = build(&c, &d).unwrap().unwrap();
+        let ops = hub.read("@device/arcade/ops").unwrap();
+        assert_eq!(ops["count"], 4);
+        assert_eq!(
+            hub.read("@devices").unwrap()["devices"][0]["doors"][0],
+            "local"
+        );
+        // a wrong key or a door stops the start, as `flynnos apply` checks
+        let bad = Config::parse(
+            "[[device]]\nid=\"arcade\"\nplugin=\"arcade\"\n[device.arcade]\nunits=[\"a;b.service\"]",
+        )
+        .unwrap();
+        assert!(build(&bad, &d).err().unwrap().contains("units"));
+        let bad = Config::parse(
+            "[[device]]\nid=\"arcade\"\nplugin=\"arcade\"\n[device.ssh]\nhost=\"h.example\"",
+        )
+        .unwrap();
+        assert!(build(&bad, &d).err().unwrap().contains("this box only"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_arcade_settings_keys_are_the_documented_ones() {
+        let documented: Vec<&str> = crate::gem::KEYS
+            .iter()
+            .filter_map(|(k, _)| k.strip_prefix("device[].arcade."))
+            .collect();
+        assert_eq!(documented, flynnos_devices::arcade::SETTINGS_KEYS);
     }
 
     #[test]

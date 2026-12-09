@@ -10,6 +10,9 @@ pub enum Door {
     Native,
     /// ssh with a short-lived certificate: repairs, updates, logs.
     Ssh,
+    /// This box itself (the `arcade` plugin): fixed programs run by the
+    /// service, no network. Always configured.
+    Local,
 }
 
 impl Door {
@@ -17,6 +20,7 @@ impl Door {
         match self {
             Door::Native => "native",
             Door::Ssh => "ssh",
+            Door::Local => "local",
         }
     }
 }
@@ -25,7 +29,7 @@ impl Door {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DoorSpec {
     pub door: Door,
-    /// `http`, `ws`, `mcp`, `mqtt` or `ssh`.
+    /// `http`, `ws`, `mcp`, `mqtt`, `ssh` or `local`.
     pub via: &'static str,
 }
 

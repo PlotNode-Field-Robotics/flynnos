@@ -237,6 +237,7 @@ impl Hub {
         match door {
             Door::Native => d.cfg.native.is_some(),
             Door::Ssh => d.cfg.ssh.is_some(),
+            Door::Local => true,
         }
     }
 
@@ -270,7 +271,7 @@ impl Hub {
             .devices
             .values()
             .map(|d| {
-                let doors: Vec<&str> = [Door::Native, Door::Ssh]
+                let doors: Vec<&str> = [Door::Native, Door::Ssh, Door::Local]
                     .into_iter()
                     .filter(|x| Self::door_configured(d, *x))
                     .map(Door::as_str)
@@ -393,7 +394,7 @@ impl Hub {
                 "add [device.{}] to its [[device]] section",
                 match o.door {
                     Door::Native => "native",
-                    Door::Ssh => "ssh",
+                    Door::Ssh | Door::Local => "ssh",
                 }
             )));
         }

@@ -10,13 +10,16 @@
 //!   [`OpSpec`]s, the [`Risk`] classes and the [`Scope`] each one needs;
 //! - [`hub`]: the [`Hub`] (registry, scope checks, op routing) and the
 //!   `get @devices` / `get @device/<id>` reads;
-//! - [`fake`]: a fake device for tests.
+//! - [`fake`]: a fake device for tests;
+//! - [`arcade`]: the narrow tools for this box (logs, service status,
+//!   deploy status, backup now), FT-190.
 //!
 //! Nothing here opens a socket or starts a process. Plugins do that behind
 //! their own doors, and the hub never holds a credential value: it names
 //! credentials and a [`Credentials`] source hands them to plugins.
 #![forbid(unsafe_code)]
 
+pub mod arcade;
 pub mod ca;
 pub mod config;
 pub mod fake;
