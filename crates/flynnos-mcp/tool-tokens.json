@@ -1,48 +1,48 @@
 {
-  "estimated": true,
+  "estimated": false,
   "hash": "e61c826cdab74fa8e9106cbca97bb755d1081f47106cd0846b5b3025fbd554aa",
-  "instructions_tokens": 473,
-  "method": "estimate: characters / 1.96, rounded up (calibrated on the 2026-12-06 and 2026-12-09 count_tokens refreshes so the estimate is at least the exact count); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
+  "instructions_tokens": 337,
+  "method": "count_tokens, model claude-sonnet-5-5; each tool minus a one-tool filler baseline; instructions minus a one-character system prompt",
   "tools": [
     {
       "name": "brief",
-      "tokens": 513
+      "tokens": 411
     },
     {
       "name": "find",
-      "tokens": 568
+      "tokens": 560
     },
     {
       "name": "get",
-      "tokens": 598
+      "tokens": 540
     },
     {
       "name": "history",
-      "tokens": 595
+      "tokens": 488
     },
     {
       "name": "plan",
-      "tokens": 578
+      "tokens": 510
     },
     {
       "name": "apply",
-      "tokens": 553
+      "tokens": 475
     },
     {
       "name": "claim",
-      "tokens": 597
+      "tokens": 529
     },
     {
       "name": "release",
-      "tokens": 592
+      "tokens": 537
     },
     {
       "name": "comment",
-      "tokens": 599
+      "tokens": 548
     },
     {
       "name": "upload",
-      "tokens": 596
+      "tokens": 550
     }
   ]
 }
