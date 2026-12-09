@@ -19,12 +19,9 @@ pub fn list(view: &View, it: &ItemState) -> Value {
         let mut j = json!({"v": h.version, "at": h.meta.t, "by": h.meta.agent,
             "what": h.ev.name(), "fields": fields});
         if let Some(r) = view.journal.get(&h.meta.rc).and_then(|j| {
-            j.blob
-                .get("reasons")
-                .and_then(Value::as_object)
-                .and_then(|o| o.values().next())
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+            flynnos_items::store::reasons_of(&j.blob, it.id)
+                .into_iter()
+                .next()
         }) {
             j["reason"] = json!(r);
         }

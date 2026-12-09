@@ -922,9 +922,9 @@ where
                 o["role"] = json!(r);
             }
             let mut reasons: Vec<&str> = Vec::new();
-            if let Some(m) = j.blob.get("reasons").and_then(Value::as_object) {
-                reasons.extend(m.values().filter_map(Value::as_str));
-            }
+            // only the reasons of the ops that touched this item (FT-347)
+            let mine = flynnos_items::store::reasons_of(&j.blob, id);
+            reasons.extend(mine.iter().map(String::as_str));
             if let Some(st) = j.blob.pointer("/intent/steps").and_then(Value::as_array) {
                 reasons.extend(
                     st.iter()
