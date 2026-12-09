@@ -29,6 +29,10 @@ pub const DEFAULT_CARD_KEY: &str = "sextant-card-key";
 const MAX_FILE_BYTES: u64 = 16 * 1024;
 /// The most principal names read from the file.
 const MAX_PRINCIPALS: usize = 32;
+/// The most replaced keys read from the file.
+const MAX_PREV_KEYS: usize = 16;
+/// The longest kid or public key text read from the file.
+const MAX_KEY_TEXT: usize = 128;
 
 /// The `[sextant]` keys that `brief` uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +44,15 @@ pub struct BriefFile {
     pub drift_quiet: u64,
     /// The NAME of the card key secret (never the key).
     pub card_key: String,
+    /// Gate: minutes since the last brief before a write is stale.
+    pub stale_after_min: u32,
+    /// Gate: foreign events since the cursor before a write is stale.
+    pub stale_after_events: u64,
+    /// Agents the gate never refuses.
+    pub exempt_agents: Vec<String>,
+    /// Replaced card keys, oldest first: `(kid, public key)`. Public halves
+    /// only, never a seed.
+    pub prev_keys: Vec<(String, String)>,
 }
 
 impl Default for BriefFile {
@@ -52,6 +65,10 @@ impl Default for BriefFile {
             principals: Vec::new(),
             drift_quiet: d.drift_quiet,
             card_key: DEFAULT_CARD_KEY.to_string(),
+            stale_after_min: d.stale_after_min,
+            stale_after_events: d.stale_after_events,
+            exempt_agents: Vec::new(),
+            prev_keys: Vec::new(),
         }
     }
 }
@@ -66,6 +83,13 @@ impl BriefFile {
             "principals": self.principals,
             "drift_quiet": self.drift_quiet,
             "card_key": self.card_key,
+            "stale_after_min": self.stale_after_min,
+            "stale_after_events": self.stale_after_events,
+            "exempt_agents": self.exempt_agents,
+            "prev": self.prev_keys
+                .iter()
+                .map(|(kid, pubkey)| json!({"kid": kid, "pubkey": pubkey}))
+                .collect::<Vec<_>>(),
         })
         .to_string()
             + "\n"
@@ -100,6 +124,34 @@ impl BriefFile {
         if let Some(k) = v["card_key"].as_str().filter(|k| !k.is_empty()) {
             f.card_key = k.to_string();
         }
+        if let Some(m) = v["stale_after_min"]
+            .as_u64()
+            .and_then(|m| u32::try_from(m).ok())
+        {
+            f.stale_after_min = m;
+        }
+        if let Some(e) = v["stale_after_events"].as_u64() {
+            f.stale_after_events = e;
+        }
+        if let Some(p) = v["exempt_agents"].as_array() {
+            f.exempt_agents = p
+                .iter()
+                .filter_map(Value::as_str)
+                .take(MAX_PRINCIPALS)
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(p) = v["prev"].as_array() {
+            f.prev_keys = p
+                .iter()
+                .filter_map(|e| {
+                    let kid = e["kid"].as_str().filter(|t| t.len() <= MAX_KEY_TEXT)?;
+                    let pubkey = e["pubkey"].as_str().filter(|t| t.len() <= MAX_KEY_TEXT)?;
+                    Some((kid.to_string(), pubkey.to_string()))
+                })
+                .take(MAX_PREV_KEYS)
+                .collect();
+        }
         f
     }
 
@@ -123,6 +175,10 @@ pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
     c.principals = f.principals.clone();
     c.drift_quiet = f.drift_quiet;
     c.card_key = key;
+    c.stale_after_min = f.stale_after_min;
+    c.stale_after_events = f.stale_after_events;
+    c.exempt_agents = f.exempt_agents.clone();
+    c.prev_keys = f.prev_keys.clone();
     c
 }
 

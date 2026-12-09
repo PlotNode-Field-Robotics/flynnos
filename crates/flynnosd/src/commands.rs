@@ -186,6 +186,13 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             println!("time_zone={}", ctx.config.time_zone);
             Ok(0)
         }
+        Command::CheckConfig => {
+            // The same resolution and parser `run` uses (`context`), nothing
+            // else started; an error is the text `run` would print.
+            let ctx = context(cli)?;
+            println!("ok: {}", ctx.config_file.display());
+            Ok(0)
+        }
         Command::Install { user, start } => install(&context(cli)?, user.as_deref(), *start),
         Command::Uninstall => {
             let msg = service::uninstall().map_err(|e| e.to_string())?;

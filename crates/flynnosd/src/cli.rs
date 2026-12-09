@@ -17,6 +17,8 @@ commands:
   export <file>       copy the data dir into one verified archive (service must be stopped)
   import <file>       verify an archive and unpack it into an empty data dir
   paths               print the config file and the data, config and log dirs
+  check-config        check the config file `run` would use, without starting anything;
+                      prints `ok: <file>` (exit 0) or the error `run` would print (exit 1)
   grants <what>       remote MCP access (run as the service's user):
     set-pin             set or change the owner PIN typed on the consent page
     unlock              unlock the PIN and blocked sources after too many wrong tries
@@ -85,6 +87,7 @@ pub enum Command {
         sha256: Option<String>,
     },
     Paths,
+    CheckConfig,
     Grants(Grants),
     Secrets(Secrets),
     Ca(CaCmd),
@@ -245,6 +248,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             exactly(0, "no arguments")?;
             flags_ok(&[])?;
             Command::Paths
+        }
+        "check-config" => {
+            exactly(0, "no arguments")?;
+            flags_ok(&[])?;
+            Command::CheckConfig
         }
         "export" => {
             exactly(1, "one argument: the archive file to create")?;

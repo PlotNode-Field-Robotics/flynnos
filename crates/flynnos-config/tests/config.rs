@@ -166,6 +166,26 @@ fn secrets_are_named_never_written() {
 }
 
 #[test]
+fn ha_export_lives_under_service_and_names_its_password_file() {
+    let text = "schema = 1\n[service.ha_export]\nenabled = true\nhost = \"mqtt.example\"\nusername = \"flynnos\"\npassword_file = \"/etc/flynnos/mqtt-password\"\n";
+    let c = Config::parse(text).unwrap();
+    let r = c.resolve("arcade").unwrap();
+    let d = &r.components[0];
+    assert_eq!(d.name, "flynnosd");
+    assert!(d.text.contains("[ha_export]"), "{}", d.text);
+    assert!(
+        d.text
+            .contains("password_file = \"/etc/flynnos/mqtt-password\"")
+    );
+    // the value itself can never be written here
+    let e = err("schema = 1\n[service.ha_export]\nusername = \"u\"\npassword = \"hunter2\"");
+    assert!(e.contains("secret"), "{e}");
+    // and the real type has the last word on the other keys
+    let e = err("schema = 1\n[service.ha_export]\nport = 0");
+    assert!(e.contains("ha_export.port"), "{e}");
+}
+
+#[test]
 fn the_sextant_section_is_checked_by_the_real_type() {
     let ok = "schema = 1\n[service.sextant]\ngate = \"warn\"\nstale_after_min = 120\ncard_key = \"sextant-card-key\"";
     Config::parse(ok).unwrap().check().unwrap();

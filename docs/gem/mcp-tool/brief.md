@@ -24,3 +24,5 @@ The changes are counted from, in order: `since`, your session's last brief, the 
 Pass the `session` this returns on every later call, to every tool: a write without one is warned about (or refused, when the gate is enforcing) and a read without one is not counted as seen.
 
 `session` (optional, every tool): pass the session handle a `brief` gave you on every call. Write calls made with a good handle are stamped with it in the item history; a handle that is not yours, or unknown, is ignored. A caller that sends none is served exactly as before. `get {"ids":["@sessions"]}` lists the live sessions.
+
+Every result of every tool ends with a separate last text block, the drift footer, for example `DISC:1254 · session:1250 · retractions:0 · safe:yes` (head marker, your session's cursor or `none`, open retractions, health). It grows only when relevant (`drift:`, `ack:`, `gate:`, `call brief`) and is at most 160 characters; `structured_content` is unchanged.

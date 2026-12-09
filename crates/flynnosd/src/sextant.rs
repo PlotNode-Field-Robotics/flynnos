@@ -139,8 +139,12 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// The `[sextant]` keys that `brief` uses.
-pub fn brief_file(c: &crate::config::Sextant) -> flynnos_mcp::brief_cfg::BriefFile {
+/// The `[sextant]` keys that `brief` and the gate use, plus the replaced
+/// keys' public halves (from [`prev_keys`]).
+pub fn brief_file(
+    c: &crate::config::Sextant,
+    prev_keys: Vec<(String, String)>,
+) -> flynnos_mcp::brief_cfg::BriefFile {
     flynnos_mcp::brief_cfg::BriefFile {
         goal: c.goal.clone(),
         budget_default: c.budget_default as usize,
@@ -148,6 +152,10 @@ pub fn brief_file(c: &crate::config::Sextant) -> flynnos_mcp::brief_cfg::BriefFi
         principals: c.principals.clone(),
         drift_quiet: u64::from(c.drift_quiet),
         card_key: c.card_key.clone(),
+        stale_after_min: c.stale_after_min,
+        stale_after_events: u64::from(c.stale_after_events),
+        exempt_agents: c.exempt_agents.clone(),
+        prev_keys,
     }
 }
 
@@ -241,7 +249,7 @@ impl Service {
             ],
         );
         let key = key.map(Arc::new);
-        let file = brief_file(&config.sextant);
+        let file = brief_file(&config.sextant, prev_keys(&d));
         let brief = flynnos_mcp::brief_cfg::build(&file, key.clone());
         // The forked hub reads the same settings from this file (no key in it).
         if let Err(e) = write_atomic(
@@ -675,6 +683,9 @@ mod tests {
         c.config.sextant.drift_quiet = 9;
         c.config.sextant.principals = vec!["desk-a".into()];
         c.config.sextant.gate = flynnos_sextant::gate::GateMode::Off;
+        c.config.sextant.stale_after_min = 33;
+        c.config.sextant.stale_after_events = 44;
+        c.config.sextant.exempt_agents = vec!["runner".into()];
         let svc = service(&c, None);
         let b = svc.brief_cfg();
         assert_eq!(b.goal, "keep the lights on");
@@ -683,11 +694,38 @@ mod tests {
         assert_eq!(b.principals, vec!["desk-a".to_string()]);
         assert_eq!(b.gate, flynnos_sextant::gate::GateMode::Off);
         assert!(b.card_key.is_none());
+        assert_eq!(b.stale_after_min, 33);
+        assert_eq!(b.stale_after_events, 44);
+        assert_eq!(b.exempt_agents, vec!["runner".to_string()]);
         // the hub's settings file carries the same values and no key
         let text = fs::read_to_string(dir(&c.dirs.data).join("brief.json")).unwrap();
         let f = flynnos_mcp::brief_cfg::BriefFile::from_json(&text);
-        assert_eq!(f, brief_file(&c.config.sextant));
+        assert_eq!(
+            f,
+            brief_file(&c.config.sextant, prev_keys(&dir(&c.dirs.data)))
+        );
         assert_eq!(f.budget_default, 4321);
+        assert_eq!(f.stale_after_events, 44);
+        assert_eq!(f.exempt_agents, vec!["runner".to_string()]);
+    }
+
+    #[test]
+    fn a_rotated_key_reaches_the_brief_cfg_and_the_hub_file() {
+        let c = ctx("sx-briefprev");
+        run_keygen(&c, false, 1_000).0.unwrap();
+        let key1 = stored_key(&c);
+        run_keygen(&c, true, 2_000).0.unwrap();
+        let key2 = stored_key(&c);
+        let svc = service(&c, Some(key2));
+        let want = vec![(key1.kid().to_string(), key1.public_key_b64())];
+        assert_eq!(svc.brief_cfg().prev_keys, want);
+        let text = fs::read_to_string(dir(&c.dirs.data).join("brief.json")).unwrap();
+        assert_eq!(
+            flynnos_mcp::brief_cfg::BriefFile::from_json(&text).prev_keys,
+            want
+        );
+        // public halves only: no seed in the file
+        assert!(!text.contains(&stored_seed(&c)));
     }
 
     #[test]

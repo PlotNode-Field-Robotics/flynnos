@@ -19,6 +19,7 @@ pub mod budget;
 pub mod cli;
 pub mod core;
 pub mod devices;
+pub mod gate;
 pub mod gem;
 mod gem_files;
 pub mod gem_pages;

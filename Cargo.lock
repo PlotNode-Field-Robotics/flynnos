@@ -975,6 +975,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-ha-export"
+version = "0.1.0"
+dependencies = [
+ "flynnos-devices",
+ "libc",
+ "recognizer",
+ "rumqttc",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "flynnos-items"
 version = "0.1.0"
 dependencies = [
@@ -1156,6 +1168,7 @@ dependencies = [
  "flynnos-auth",
  "flynnos-blobs",
  "flynnos-devices",
+ "flynnos-ha-export",
  "flynnos-items",
  "flynnos-mcp",
  "flynnos-platform",
