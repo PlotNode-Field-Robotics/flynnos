@@ -10,11 +10,16 @@
 //!   decode, retention (section 1.1);
 //! - [`state`]: [`state::Sextant`], the session, read-log and retraction-state
 //!   holder, rebuilt by replaying the store (sections 5 and 6);
+//! - [`retract`], [`gate`], [`footer`]: retractions, the freshness gate
+//!   decision and the drift footer (sections 4, 8 and 9), pure functions;
 //! - [`ojson`]: the ordered JSON writer for the brief text mirror (section 3.2).
 #![forbid(unsafe_code)]
 
+pub mod footer;
+pub mod gate;
 pub mod model;
 pub mod ojson;
+pub mod retract;
 pub mod state;
 pub mod store;
 
