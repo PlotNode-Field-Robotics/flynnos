@@ -2,7 +2,9 @@
 //!
 //! The door is a child process speaking MCP on its stdio, normally `ssh` to
 //! this machine's own sshd with a key whose forced command is `flynnos-mcp
-//! --data … --agent periscope`. So PERISCOPE opens no listener (RL-57), it
+//! --data … --agent periscope --allow-tools brief,get,comment,plan,apply
+//! --allow-ops link` (a narrow door, FT-452: the server refuses anything
+//! else). So PERISCOPE opens no listener (RL-57), it
 //! never touches the store itself, and every write goes through the normal
 //! write path stamped with its own agent name. It sends only `brief` (for a
 //! session), `get`, `comment`, and a `plan` of `link` ops with its `apply`.

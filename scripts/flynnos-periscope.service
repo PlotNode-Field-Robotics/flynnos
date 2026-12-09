@@ -15,7 +15,8 @@
 # pin IP ranges; the program itself refuses any other host, redirects and proxies.
 # With `[ledger]` in its config it also runs `ssh` to this machine's own sshd
 # (127.0.0.1) with its key in /var/lib/flynnos-periscope/door, whose forced
-# command is `flynnos-mcp --agent periscope`: links and comments go through
+# command is `flynnos-mcp --agent periscope --allow-tools brief,get,comment,plan,apply
+# --allow-ops link` (a narrow door, FT-452): links and comments go through
 # the normal write path, and no new listener opens (RL-57).
 [Unit]
 Description=FlynnOS: PERISCOPE, GitHub as observed facts
