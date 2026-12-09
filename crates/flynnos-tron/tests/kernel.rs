@@ -295,6 +295,95 @@ fn a_reason_travels_with_the_change_and_a_bad_one_is_refused() {
     });
 }
 
+/// What history would show for `FT-n` on the write `rc`: its reasons.
+fn reasons_on<S: disc::Store>(t: &Tron<S>, n: u64) -> Vec<String>
+where
+    S::Error: std::fmt::Debug,
+{
+    let id = flynnos_items::ids::make_id("FT", n).unwrap();
+    t.reader().read(|v, _| {
+        let rc = v.items[&id].history.last().unwrap().meta.rc;
+        flynnos_items::store::reasons_of(&v.journal[&rc].blob, id)
+    })
+}
+
+#[test]
+fn a_reason_on_one_op_is_recorded_on_that_ops_items_only() {
+    // FT-347: one op with a reason among several; the others show none
+    let t = boot(MemStore::new());
+    seed(&t);
+    let a = Principal::mcp("a", "s");
+    run(
+        &t,
+        &a,
+        json!([
+            {"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"title": "Fit it now"}},
+            {"op": "tag", "id": "FT-1", "add": ["dash"], "reason": "group dashboard display bugs"},
+            {"op": "create", "kind": "task", "fields": {"title": "New one", "description": "d"}}
+        ]),
+        "per-op-1",
+    );
+    assert_eq!(reasons_on(&t, 1), vec!["group dashboard display bugs"]);
+    assert!(reasons_on(&t, 2).is_empty());
+    assert!(reasons_on(&t, 3).is_empty());
+    // a reason on a create lands on the new item
+    run(
+        &t,
+        &a,
+        json!([
+            {"op": "update", "id": "FT-2", "expected_version": "v:2", "set": {"title": "Again"}},
+            {"op": "create", "kind": "task", "fields": {"title": "Another", "description": "d"}, "reason": "split out"}
+        ]),
+        "per-op-2",
+    );
+    assert!(reasons_on(&t, 2).is_empty());
+    assert_eq!(reasons_on(&t, 4), vec!["split out"]);
+}
+
+#[test]
+fn every_op_that_gave_a_reason_keeps_its_own() {
+    let t = boot(MemStore::new());
+    seed(&t);
+    let a = Principal::mcp("a", "s");
+    // the same reason on every op: each item shows it
+    run(
+        &t,
+        &a,
+        json!([
+            {"op": "update", "id": "FT-1", "expected_version": "v:1", "set": {"title": "One"}, "reason": "tidy up"},
+            {"op": "update", "id": "FT-2", "expected_version": "v:1", "set": {"title": "Two"}, "reason": "tidy up"}
+        ]),
+        "all-same",
+    );
+    assert_eq!(reasons_on(&t, 1), vec!["tidy up"]);
+    assert_eq!(reasons_on(&t, 2), vec!["tidy up"]);
+    // different reasons: each item shows its own
+    run(
+        &t,
+        &a,
+        json!([
+            {"op": "update", "id": "FT-1", "expected_version": "v:2", "set": {"title": "A"}, "reason": "first"},
+            {"op": "update", "id": "FT-2", "expected_version": "v:2", "set": {"title": "B"}, "reason": "second"}
+        ]),
+        "all-diff",
+    );
+    assert_eq!(reasons_on(&t, 1), vec!["first"]);
+    assert_eq!(reasons_on(&t, 2), vec!["second"]);
+}
+
+#[test]
+fn a_record_from_before_per_op_reasons_still_reads_as_it_did() {
+    // P11: no `reasons_at` means the old rule, every reason on every item
+    let old = json!({"reasons": {"0": "old one", "2": "old two"}});
+    let id = flynnos_items::ids::make_id("FT", 9).unwrap();
+    let mut got = flynnos_items::store::reasons_of(&old, id);
+    got.sort();
+    assert_eq!(got, vec!["old one", "old two"]);
+    let new = json!({"reasons": {"0": "x", "2": "y"}, "reasons_at": {"FT-9": [2]}});
+    assert_eq!(flynnos_items::store::reasons_of(&new, id), vec!["y"]);
+    assert!(flynnos_items::store::reasons_of(&new, 1).is_empty());
+}
+
 #[test]
 fn idempotency_survives_a_restart() {
     let dir = std::env::temp_dir().join(format!("flynnos-tron-k1-{}", std::process::id()));

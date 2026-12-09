@@ -171,14 +171,7 @@ fn seen_row(view: &View, user: &str, id: u64, seen: Option<u32>) -> Option<SeenR
         for h in it.history.iter().filter(|h| h.version > m) {
             let j = view.journal.get(&h.meta.rc);
             let mut reasons: Vec<String> = j
-                .and_then(|j| j.blob.get("reasons"))
-                .and_then(Value::as_object)
-                .map(|m| {
-                    m.values()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
+                .map(|j| flynnos_items::store::reasons_of(&j.blob, id))
                 .unwrap_or_default();
             reasons.sort();
             reasons.dedup();
