@@ -215,3 +215,37 @@ fn a_ledger_in_a_running_flynnosd_data_dir_is_refused() {
     drop(held);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// R7, Stage 0 bridge (12-06): a data dir this user cannot open must end with
+/// a clear, actionable message on stderr and a non-zero exit, not an
+/// unexplained exit that a client shows as "Connection closed". A true
+/// cross-user dir cannot be made on a runner, so the dir is chmod 000 (and the
+/// test does nothing as root, which ignores the mode).
+#[test]
+fn an_inaccessible_data_dir_is_refused_with_a_clear_message() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: running as root, which ignores directory modes");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("flynnos-mcp-noaccess-{}", std::process::id()));
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let ledger = dir.join("disc.seg");
+    let o = finish(cmd(&["--data", ledger.to_str().unwrap(), "--agent", "a"]));
+    // restore before asserting so a failure still cleans up
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains(dir.to_str().unwrap()),
+        "names the data dir: {err}"
+    );
+    assert!(err.contains("Permission denied"), "{err}");
+    assert!(err.contains("service user"), "says what to do: {err}");
+    assert!(err.contains("dedicated key"), "says what to do: {err}");
+}
