@@ -226,7 +226,10 @@ jobs:
       - run: npm run privacy
 
   # The one check branch protection requires. It fails if any job above
-  # failed, was cancelled or was skipped.
+  # failed, was cancelled or was skipped. A job cancelled with nothing failed
+  # (the macOS runner queue timeout, FT-410) is reported as "rerun needed"
+  # (a notice and a step summary line), not as a failure; the check stays red
+  # because that job's tests did not run. Re-run the cancelled jobs.
   ci:
     if: always()
     needs: [fmt, clippy, test, deny, recur-serde, mcp-conformance, extension]
@@ -238,4 +241,14 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
+          if echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null; then
+            exit 0
+          fi
+          if echo "$NEEDS" | jq -e 'any(.[]; .result == "failure" or .result == "skipped")' > /dev/null; then
+            echo "::error::a job failed or was skipped"
+            exit 1
+          fi
+          # only cancelled jobs are left: a queue timeout, not a test failure
+          echo "::notice::RERUN NEEDED: a job was cancelled (runner queue timeout?), none failed. Re-run the cancelled jobs."
+          echo "### Rerun needed: a job was cancelled, none failed" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
