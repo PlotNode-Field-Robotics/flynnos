@@ -1,0 +1,11 @@
+[package]
+name = "flynnos-periscope"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "PERISCOPE core: GitHub pull requests, CI runs and releases as observed facts. Polls through a caller-given HTTP transport with ETags, keeps a projection, derives the few meaningful events (merged, main red/green, release), finds FT-n references and builds the brief's GitHub lines. No I/O of its own."
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
