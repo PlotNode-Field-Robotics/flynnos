@@ -368,7 +368,11 @@ fn every_violation_of_a_batch_comes_back_together() {
             None,
         )
         .unwrap_err();
-    let rules: Vec<&str> = r.problems.iter().map(|p| &p.message[4..10]).collect();
+    let rules: Vec<&str> = r
+        .problems
+        .iter()
+        .map(|p| p.rule.as_deref().unwrap_or(""))
+        .collect();
     assert_eq!(rules, ["TK-001", "TK-002"], "{r:?}");
 }
 

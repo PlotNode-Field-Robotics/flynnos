@@ -54,7 +54,7 @@ impl FindErr {
     fn to_value(&self) -> Value {
         let mut err = json!({"code": self.code, "message": self.message,
             "argument_errors": self.errs.iter().map(|a| json!({"argument": a.argument, "code": a.code, "message": a.message})).collect::<Vec<_>>()});
-        err["legal_next"] = json!(crate::result::legal_next_for("find", &json!({}), &err));
+        err["legal_next"] = json!(crate::result::legal_next_for("find", &[], &err));
         json!({"error": err})
     }
 }

@@ -72,31 +72,32 @@ pub fn legal_next(code: &str) -> Vec<Value> {
 
 /// Item ids a call named, in the order given (at most `n`): `id`, `ids`,
 /// comment and plan-op ids, and a plan's `targets` keys.
-fn named_ids(args: &Value, n: usize) -> Vec<String> {
+pub fn named_ids(args: &serde_json::Map<String, Value>, n: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |v: &Value| {
         if let Some(s) = v.as_str()
             && !s.starts_with('$')
             && !s.starts_with('@')
             && !out.iter().any(|x| x == s)
+            && out.len() < n
         {
             out.push(s.to_owned());
         }
     };
-    push(&args["id"]);
-    for v in args["ids"].as_array().into_iter().flatten() {
+    let list = |k: &str| args.get(k).and_then(Value::as_array);
+    push(args.get("id").unwrap_or(&Value::Null));
+    for v in list("ids").into_iter().flatten() {
         push(v);
     }
-    for c in args["comments"].as_array().into_iter().flatten() {
+    for c in list("comments").into_iter().flatten() {
         push(&c["id"]);
     }
-    for o in args["ops"].as_array().into_iter().flatten() {
+    for o in list("ops").into_iter().flatten() {
         push(&o["id"]);
         for k in o["targets"].as_object().into_iter().flat_map(|m| m.keys()) {
             push(&json!(k));
         }
     }
-    out.truncate(n);
     out
 }
 
@@ -108,9 +109,8 @@ fn key_hint() -> &'static str {
 /// call that fixes the refusal as far as the request says it, or says
 /// plainly that only the owner can (`owner_only`). `err` is the error object
 /// (its problems and argument errors say what to fix).
-pub fn legal_next_for(tool: &str, args: &Value, err: &Value) -> Vec<Value> {
+pub fn legal_next_for(tool: &str, ids: &[String], err: &Value) -> Vec<Value> {
     let code = err["code"].as_str().unwrap_or("");
-    let ids = named_ids(args, 5);
     let first_id = ids.first().cloned().unwrap_or_else(|| "FT-12".to_owned());
     let call =
         |tool: &str, args: Value, why: String| json!({"tool": tool, "args": args, "why": why});
@@ -258,7 +258,7 @@ pub fn legal_next_for(tool: &str, args: &Value, err: &Value) -> Vec<Value> {
 /// Replace a refusal's generic `legal_next` (the code's default) with the
 /// call-specific one from [`legal_next_for`], in the structured content and
 /// in its text mirror. A refusal that set its own `legal_next` is kept.
-pub fn refine(tool: &str, args: &Value, mut r: CallToolResult) -> CallToolResult {
+pub fn refine(tool: &str, ids: &[String], mut r: CallToolResult) -> CallToolResult {
     if r.is_error != Some(true) {
         return r;
     }
@@ -272,7 +272,7 @@ pub fn refine(tool: &str, args: &Value, mut r: CallToolResult) -> CallToolResult
         return r;
     }
     let mut new = sc.clone();
-    new["error"]["legal_next"] = Value::Array(legal_next_for(tool, args, &sc["error"]));
+    new["error"]["legal_next"] = Value::Array(legal_next_for(tool, ids, &sc["error"]));
     let (old_text, new_text) = (mirror(&sc), mirror(&new));
     for c in &mut r.content {
         if let Some(t) = c.as_text()
@@ -427,7 +427,7 @@ mod tests {
                     continue;
                 }
                 let err = json!({"code": code});
-                let next = legal_next_for(tool, &json!({"id": "FT-3"}), &err);
+                let next = legal_next_for(tool, &["FT-3".to_owned()], &err);
                 assert!(!next.is_empty(), "{tool} {code}");
                 for n in &next {
                     assert!(n["why"].is_string(), "{tool} {code}: {n}");
@@ -450,6 +450,6 @@ mod tests {
             &[],
         );
         let before = r.structured_content.clone();
-        assert_eq!(refine("plan", &json!({}), r).structured_content, before);
+        assert_eq!(refine("plan", &[], r).structured_content, before);
     }
 }

@@ -354,7 +354,13 @@ where
                 .map(str::to_owned),
             ..Default::default()
         };
+        // the items the call names, for the refusal's `legal_next`
+        let named = args
+            .as_ref()
+            .map(|m| result::named_ids(m, 5))
+            .unwrap_or_default();
         let r = self.dispatch_inner(name, args, who, &mut note);
+        let r = result::refine(name, &named, r);
         self.log_refused(name, who, &r);
         (r, note)
     }
@@ -439,7 +445,7 @@ where
             _ => error("internal_error", "tool has no handler", json!({}), &[]),
         };
         self.log_reads(name, &ctx, &r);
-        result::refine(name, &args, r)
+        r
     }
 
     /// A refused call goes to the log feed as one `mcp` line: tool, agent and

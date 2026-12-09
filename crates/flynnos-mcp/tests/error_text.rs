@@ -258,7 +258,11 @@ fn refusals_name_the_call_that_fixes_them() {
     assert!(next.iter().all(|n| n["why"].is_string()), "{r}");
     assert!(next.iter().all(|n| n["tool"] != json!("plan")), "{r}");
     // an invalid argument is no longer an empty list
-    let (r, err) = call(&c, "comment", json!({"id":"FT-1"}));
+    let (r, err) = call(
+        &c,
+        "comment",
+        json!({"id":"FT-1","idempotency_key":"k-cmt-00002"}),
+    );
     assert!(err, "{r}");
     assert_eq!(r["error"]["legal_next"][0]["tool"], json!("comment"), "{r}");
 }
