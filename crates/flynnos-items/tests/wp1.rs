@@ -1724,4 +1724,3 @@ fn update_append_body_adds_text_and_set_body_that_drops_most_warns() {
         .unwrap_err();
     assert_eq!(e.problems[0].code, "invalid_argument");
 }
-

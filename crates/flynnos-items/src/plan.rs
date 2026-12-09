@@ -1339,7 +1339,14 @@ impl<'a> Parser<'a> {
             "update" => {
                 self.only_keys(
                     o,
-                    &["op", "id", "expected_version", "set", "unset", "append_body"],
+                    &[
+                        "op",
+                        "id",
+                        "expected_version",
+                        "set",
+                        "unset",
+                        "append_body",
+                    ],
                     path,
                 );
                 let new = self.new_target(o, path);
