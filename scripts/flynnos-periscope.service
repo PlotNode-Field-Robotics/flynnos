@@ -25,6 +25,9 @@ Type=simple
 User=flynnos-periscope
 Group=flynnos-periscope
 Environment=TZ=UTC
+# FlynnOS's own journal namespace (journalctl --namespace=flynnos), which
+# flynnosd's narrow log tool may read (docs/design/devices.md §6.4)
+LogNamespace=flynnos
 ExecStart=/usr/local/bin/flynnos-periscope run --config /etc/flynnos/periscope.toml
 Restart=on-failure
 RestartSec=30s

@@ -144,7 +144,7 @@ Use this to install `flynnos-copy` and its systemd timer on ARCADE for the first
     printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/flynnos-copy verify --config /etc/flynnos/flynnos.toml --machine arcade --report-dir /var/lib/flynnos-copy/reports -- /usr/bin/ssh flynnos-copy-ro\n' \
       | sudo tee /run/systemd/system/flynnos-copy.service.d/verify-only.conf > /dev/null
     sudo systemctl daemon-reload && sudo systemctl start flynnos-copy.service; systemctl status flynnos-copy.service --no-pager
-    sudo journalctl -u flynnos-copy.service -n 30 --no-pager
+    sudo journalctl --namespace=flynnos -u flynnos-copy.service -n 30 --no-pager
     sudo rm /run/systemd/system/flynnos-copy.service.d/verify-only.conf && sudo systemctl daemon-reload
     ```
     It must end the same as step 11. If it is killed with `SIGSYS`, the sandbox's system call filter stopped something: tell Claude (do not loosen the unit by hand). If ssh says it cannot connect, the egress drop-in or the DNS entry is missing (step 9).

@@ -399,7 +399,22 @@ mod tests {
         )
         .unwrap();
         assert!(build(&bad, &d).err().unwrap().contains("this box only"));
+        // one arcade device per box
+        let two = Config::parse(
+            "[[device]]\nid=\"arcade\"\nplugin=\"arcade\"\n[[device]]\nid=\"box2\"\nplugin=\"arcade\"",
+        )
+        .unwrap();
+        assert!(build(&two, &d).err().unwrap().contains("only one"));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_log_tool_reads_the_namespace_the_units_log_into() {
+        assert_eq!(
+            flynnos_devices::arcade::JOURNAL_NAMESPACE,
+            flynnos_platform::service::LOG_NAMESPACE
+        );
+        // (flynnos-platform's own test checks the unit carries the line)
     }
 
     #[test]

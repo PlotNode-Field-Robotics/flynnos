@@ -214,13 +214,86 @@ fn logs_apply_without_a_plan_capped_masked_and_unrecorded() {
         calls[0].1,
         [
             "--no-pager",
+            "--namespace=flynnos",
             "--no-hostname",
             "--output=short-iso",
             "--lines=100",
             "--unit=flynnosd.service"
         ]
     );
-    // a read leaves no record
+    // a log read leaves one record: who, why, the unit and the count asked,
+    // the summary; never the text
+    t.reader().read(|v, _| {
+        let recs: Vec<_> = v.device_actions.values().collect();
+        assert_eq!(recs.len(), 1);
+        let r = &recs[0];
+        assert_eq!(r.rec.phase, "read");
+        assert_eq!(r.rec.action, "arcade.logs.tail");
+        assert_eq!(r.meta.agent, "claude");
+        assert_eq!(r.rec.why, "check the box after the update");
+        assert_eq!(
+            r.rec.args,
+            Some(json!({"unit": "flynnosd.service", "lines": 400}))
+        );
+        assert_eq!(r.rec.ok, Some(true));
+        assert_eq!(r.rec.fence, 0);
+        let all = serde_json::to_string(&r.rec).unwrap();
+        assert!(!all.contains("login") && !all.contains("hunter2"), "{all}");
+    });
+    assert!(a.results[0].receipt.is_some());
+    // a retry with the same key reads again (a read's record binds no key)
+    let again = applied(
+        t.apply_devices_inline(
+            &me(),
+            &Grant::all(),
+            &op("arcade.logs.tail", json!({"unit": "flynnosd.service"})),
+            "k-logs",
+        )
+        .unwrap(),
+    );
+    assert!(again.ok());
+    assert_eq!(r.calls().len(), 2);
+    assert_eq!(records(&t), 2);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn the_remote_connector_cannot_read_logs_but_can_read_status() {
+    let d = tmpdir("remote");
+    let r = FakeRunner::new(Box::new(healthy));
+    let t = boot(r.clone(), &d);
+    let remote = Grant::from_scopes(["devices:read", "devices:write"]);
+    let e = t
+        .plan_devices(
+            &me(),
+            &remote,
+            &op("arcade.logs.tail", json!({"unit": "flynnosd.service"})),
+        )
+        .unwrap_err();
+    assert_eq!(e.problems[0].code, "not_permitted");
+    assert!(e.problems[0].message.contains("local callers"));
+    assert!(r.calls().is_empty());
+    // a plan made locally, applied through the remote door: nothing runs
+    let p = t
+        .plan_devices(
+            &me(),
+            &Grant::all(),
+            &op("arcade.logs.tail", json!({"unit": "flynnosd.service"})),
+        )
+        .unwrap();
+    assert!(t.apply_devices(&me(), &remote, p.n, "k-r").is_err());
+    assert!(r.calls().is_empty());
+    // status and deploy reads are open to devices:read
+    let a = applied(
+        t.apply_devices_inline(
+            &me(),
+            &remote,
+            &op("arcade.deploy.status", json!({})),
+            "k-r2",
+        )
+        .unwrap(),
+    );
+    assert!(a.ok());
     assert_eq!(records(&t), 0);
     std::fs::remove_dir_all(&d).unwrap();
 }
@@ -251,6 +324,13 @@ fn a_journal_flynnos_cannot_read_says_which_ops_step_fixes_it() {
     assert!(!a.ok());
     assert_eq!(a.results[0].code, Some("not_permitted"));
     assert!(a.results[0].message.as_deref().unwrap().contains("journal"));
+    // the refused read is recorded too
+    t.reader().read(|v, _| {
+        let r = v.device_actions.values().next().unwrap();
+        assert_eq!(r.rec.phase, "read");
+        assert_eq!(r.rec.ok, Some(false));
+        assert_eq!(r.rec.code.as_deref(), Some("not_permitted"));
+    });
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -446,6 +526,13 @@ fn backup_now_without_the_polkit_rule_fails_recorded_and_names_the_fix() {
         assert_eq!(o.rec.ok, Some(false));
         assert_eq!(o.rec.code.as_deref(), Some("not_permitted"));
     });
+    // a refused start does not use up the 10-minute window: once the rule
+    // is in place, the next try runs (here it is still refused, not limited)
+    let p = t
+        .plan_devices(&me(), &Grant::all(), &op("arcade.backup.now", json!({})))
+        .unwrap();
+    let a = applied(t.apply_devices(&me(), &Grant::all(), p.n, "k2").unwrap());
+    assert_eq!(a.results[0].code, Some("not_permitted"));
     std::fs::remove_dir_all(&d).unwrap();
 }
 

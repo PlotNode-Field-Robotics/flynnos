@@ -153,7 +153,7 @@ impl Hub {
                 return Err(bad("two plugins have this name".into()));
             }
         }
-        let mut devices = BTreeMap::new();
+        let mut devices: BTreeMap<String, Device> = BTreeMap::new();
         for cfg in configs {
             let plugin = by_kind
                 .get(cfg.plugin.as_str())
@@ -162,6 +162,17 @@ impl Hub {
                     plugin: cfg.plugin.clone(),
                 })?
                 .clone();
+            if plugin.one_per_box()
+                && let Some(other) = devices.values().find(|o| o.cfg.plugin == cfg.plugin)
+            {
+                return Err(HubError::Settings {
+                    device: cfg.id.clone(),
+                    message: format!(
+                        "only one [[device]] may use plugin {:?} (device {} already does)",
+                        cfg.plugin, other.cfg.id
+                    ),
+                });
+            }
             plugin
                 .check_settings(&cfg)
                 .map_err(|message| HubError::Settings {
@@ -237,7 +248,7 @@ impl Hub {
         match door {
             Door::Native => d.cfg.native.is_some(),
             Door::Ssh => d.cfg.ssh.is_some(),
-            Door::Local => true,
+            Door::Local => d.plugin.doors().iter().any(|s| s.door == Door::Local),
         }
     }
 
@@ -382,6 +393,14 @@ impl Hub {
     ) -> Result<(&'h Device, &'h OpSpec), Problem> {
         let (d, o) = self.find(call)?;
         if !Self::door_configured(d, o.door) {
+            let fix = match o.door {
+                Door::Native => "add [device.native] to its [[device]] section".to_owned(),
+                Door::Ssh => "add [device.ssh] to its [[device]] section".to_owned(),
+                Door::Local => format!(
+                    "the {} plugin has no local door: use a plugin that runs on this box",
+                    d.cfg.plugin
+                ),
+            };
             return Err(Problem::new(
                 "not_supported",
                 format!(
@@ -390,13 +409,7 @@ impl Hub {
                     o.door.as_str()
                 ),
             )
-            .fix(format!(
-                "add [device.{}] to its [[device]] section",
-                match o.door {
-                    Door::Native => "native",
-                    Door::Ssh | Door::Local => "ssh",
-                }
-            )));
+            .fix(fix));
         }
         match o.risk {
             Risk::Shell => {
@@ -420,6 +433,15 @@ impl Hub {
                 ));
             }
             _ => {}
+        }
+        if o.local_only && grant.remote {
+            return Err(Problem::new(
+                "not_permitted",
+                format!(
+                    "{} is for local callers (the SSH bridge or PORTAL), not the remote connector; nothing was done",
+                    o.name
+                ),
+            ));
         }
         let need = o.scope();
         if !grant.has(need) {
@@ -492,9 +514,9 @@ impl Hub {
     /// change, then the op.
     pub fn run(&self, grant: &Grant, call: &Call<'_>, now_ms: i64) -> Result<Outcome, Problem> {
         let (d, o) = self.gate_masked(grant, call)?;
+        let key = (d.cfg.id.clone(), o.name.clone());
         if o.min_interval_ms > 0 {
-            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            let key = (d.cfg.id.clone(), o.name.clone());
+            let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(t) = last.get(&key)
                 && now_ms < t + o.min_interval_ms as i64
             {
@@ -510,8 +532,9 @@ impl Hub {
                 )
                 .fix(format!("try again in about {wait} s")));
             }
-            last.insert(key, now_ms);
-            self.save_rates(&last);
+            // stamped below, once the op ran (or may still be running): a
+            // refused or failed start does not use up the window. Two runs
+            // cannot race past this check: a write holds the device.
         }
         let cx = Ctx {
             device: &d.cfg,
@@ -526,10 +549,22 @@ impl Hub {
         } else {
             None
         };
-        let mut out = d
-            .plugin
-            .run(&cx, o, call.args)
-            .map_err(|p| Self::mask_problem(&m, p))?;
+        let ran = d.plugin.run(&cx, o, call.args);
+        if o.min_interval_ms > 0
+            && matches!(
+                &ran,
+                Ok(_)
+                    | Err(Problem {
+                        code: "timeout",
+                        ..
+                    })
+            )
+        {
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            last.insert(key, now_ms);
+            self.save_rates(&last);
+        }
+        let mut out = ran.map_err(|p| Self::mask_problem(&m, p))?;
         if out.snapshot.is_none() {
             out.snapshot = snap;
         }

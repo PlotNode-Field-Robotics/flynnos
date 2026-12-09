@@ -442,18 +442,67 @@ apply {"plan_id":"…","key":"…"}
 
   | op | class | args | what |
   |---|---|---|---|
-  | `arcade.logs.tail` | R0 | `unit` (allowlisted), `lines` 1..500 (capped by `max_lines`) | journal tail, masked (secret values, token shapes, `password=`-style pairs, URL passwords), lines cut to 400 chars, text to 7000 |
+  | `arcade.logs.tail` | R0, recorded, local callers only | `unit` (allowlisted), `lines` 1..500 (capped by `max_lines`) | `journalctl --namespace=flynnos --unit=U` tail, masked (secret values, token shapes, private-key blocks incl. PGP, `password=`-style pairs with quoted or spaced values, `Authorization`/`Cookie` headers to the end of the line, URL passwords), lines cut to 400 chars, text to 7000 |
   | `arcade.service.status` | R0 | `unit` (allowlisted) or none for all | load, active, sub, result, restarts, memory, since |
   | `arcade.deploy.status` | R0 | none | `/health` body, the installed build (`<sha> <epoch>` from `arcade-update.sh`'s state file), its time as the last deploy, `.prev` files and whether a rollback is ready, whether the running flynnosd is the installed file |
   | `arcade.backup.now` | R2 | none | `systemctl start --no-block --no-ask-password -- sea-backup.service`; once per 10 minutes; refused while the unit runs |
 
-  Reads apply without a plan and leave no record. `backup.now` needs a plan
-  (the preview shows the command, the unit's state and the newest backup)
-  and apply writes the intent and outcome records. flynnosd runs as
-  `flynnos` without sudo: reading other units' journals needs the
-  `systemd-journal` group, and `backup.now` needs a polkit rule allowing
-  `flynnos` to `start` exactly the backup unit. Without them the op answers
-  `not_permitted` with the ops step in its fix.
+  Reads apply without a plan. Status and deploy reads leave no record; a
+  log read leaves one `read` record (who, when, why, the unit and the line
+  count asked, the summary; never the text) and returns nothing if that
+  record can't be written. Log reads are refused to the remote connector
+  (`Grant.remote`, `OpSpec.local_only`): a remote agent with `devices:read`
+  reaches only `service.status` and `deploy.status`, and with
+  `devices:write` also `backup.now`. `backup.now` needs a plan (the preview
+  shows the command, the unit's state and the newest backup), apply writes
+  the intent and outcome records, and its 10-minute limit is stamped only
+  when the start succeeded (or timed out). One `arcade` device per box.
+
+  **Logs come from FlynnOS's own journal namespace, never the system
+  journal.** flynnosd, flynnos-preview, flynnos-periscope and flynnos-copy
+  set `LogNamespace=flynnos`, so their lines go to
+  `systemd-journald@flynnos` and are read with `journalctl
+  --namespace=flynnos`. flynnosd runs as `flynnos` without sudo and in no
+  journal group; it gets read access to that one namespace's directory by an
+  ACL. Ops steps, once, on ARCADE:
+
+  1. `printf '[Journal]\nStorage=persistent\n' | sudo tee /etc/systemd/journald@flynnos.conf`
+     (so the namespace lives under `/var/log/journal`, where an ACL
+     survives a reboot);
+  2. install the units from this repo (`sudo flynnosd install` rewrites
+     flynnosd's and the preview's; copy the `scripts/*.service` ones), then
+     `sudo systemctl daemon-reload` and restart them, so the namespace
+     directory exists;
+  3. `sudo setfacl -R -m u:flynnos:rX -m d:u:flynnos:rX /var/log/journal/$(cat /etc/machine-id).flynnos`
+     (the default ACL makes journal files written later readable too);
+  4. for `sea-backup` lines, a drop-in with `[Service]` / `LogNamespace=flynnos`
+     on the box's `sea-backup.service` (it is not in this repo).
+
+  What moves: `journalctl -u flynnosd` now needs `--namespace=flynnos`
+  (arcade-update.sh and the copy runbook say so). systemd's own lines about
+  a unit (started, stopped, failed) stay in the system journal, which
+  flynnosd cannot read; `arcade.service.status` gives the state, result and
+  restart count instead. Without the ACL, `journalctl` hints at missing
+  permissions and the op answers `not_permitted` with these steps.
+
+  `backup.now` needs a polkit rule allowing `flynnos` to `start` exactly the
+  backup unit, from flynnosd's process only:
+
+  ```js
+  // /etc/polkit-1/rules.d/50-flynnos-backup.rules
+  polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "sea-backup.service" &&
+        action.lookup("verb") == "start" &&
+        subject.user == "flynnos" &&
+        subject.system_unit == "flynnosd.service") {  // polkit 121+ (trixie: 126)
+      return polkit.Result.YES;
+    }
+  });
+  ```
+
+  On a polkit older than 121, drop the `system_unit` line. Without the rule
+  the op answers `not_permitted` with this step in its fix.
 
 ---
 

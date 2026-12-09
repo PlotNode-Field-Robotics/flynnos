@@ -43,6 +43,9 @@ Group=flynnos-copy
 # HOME is the state dir: the two door aliases live in its .ssh/config
 WorkingDirectory=/var/lib/flynnos-copy
 Environment=TZ=UTC
+# FlynnOS's own journal namespace (journalctl --namespace=flynnos), which
+# flynnosd's narrow log tool may read (docs/design/devices.md §6.4)
+LogNamespace=flynnos
 TimeoutStartSec=20min
 # any non-zero exit (content diff 3, hand edit 4, push refused 5, busy 75 ...)
 # leaves the unit failed, so `systemctl --failed` and the journal show it

@@ -17,14 +17,17 @@
 //!
 //! | op | class | what |
 //! |---|---|---|
-//! | `arcade.logs.tail` | R0 | the last lines of one allowlisted unit's journal |
+//! | `arcade.logs.tail` | R0, recorded, local callers only | the last lines of one allowlisted unit, from FlynnOS's own journal namespace |
 //! | `arcade.service.status` | R0 | state, since, restarts and memory of allowlisted units |
 //! | `arcade.deploy.status` | R0 | the running version and health, the installed build, `.prev`, the last deploy |
 //! | `arcade.backup.now` | R2 | start the nightly backup unit now (no arguments) |
 //!
-//! Reads apply without a plan and leave no record; `backup.now` changes the
-//! world, so it needs a plan, and apply writes the intent and outcome
-//! records (who, when, why) like any write.
+//! Reads apply without a plan. Status reads leave no record; a log read
+//! leaves one (who, when, why, the unit and the line count asked; never the
+//! text), and only local callers (the SSH bridge, PORTAL) may make one, not
+//! the remote connector. `backup.now` changes the world, so it needs a
+//! plan, and apply writes the intent and outcome records (who, when, why)
+//! like any write.
 //!
 //! Nothing here builds a shell string. Each op runs one fixed program
 //! (`/usr/bin/journalctl` or `/usr/bin/systemctl`) with a fixed argument
@@ -34,10 +37,13 @@
 //! shapes) and a `key=value` redactor before any cut to size.
 //!
 //! flynnosd runs as the `flynnos` user with no sudo. What that user can do
-//! decides what works: `systemctl show` needs nothing; reading other units'
-//! journals needs the `systemd-journal` group; starting the backup unit
-//! needs a polkit rule for exactly that unit. Without them the op fails
-//! with `not_permitted` and a fix that names the ops step.
+//! decides what works: `systemctl show` needs nothing; logs come only from
+//! the `flynnos` journal namespace (the FlynnOS units set
+//! `LogNamespace=flynnos`), which `flynnos` reads through an ACL on that
+//! namespace's directory alone, never the system journal or a group;
+//! starting the backup unit needs a polkit rule for exactly that unit.
+//! Without them the op fails with `not_permitted` and a fix that names the
+//! ops step.
 
 use crate::config::DeviceConfig;
 use crate::linux_host::{valid_service, valid_unit};
@@ -106,7 +112,12 @@ pub const MAX_OUTPUT: usize = 1 << 20;
 pub const BACKUP_INTERVAL_MS: u64 = 600_000;
 
 /// The ops step that lets `flynnos` read the journal.
-pub const JOURNAL_FIX: &str = "ops step on the box: `sudo usermod -aG systemd-journal flynnos`, then `sudo systemctl restart flynnosd`";
+pub const JOURNAL_FIX: &str = "ops step on the box (once): put `[Journal]` / `Storage=persistent` in /etc/systemd/journald@flynnos.conf, restart the FlynnOS units (they log with LogNamespace=flynnos), then give flynnos read access to that namespace only: `sudo setfacl -R -m u:flynnos:rX -m d:u:flynnos:rX /var/log/journal/$(cat /etc/machine-id).flynnos` (no group, not the system journal)";
+
+/// The journal namespace the FlynnOS units log into (`LogNamespace=`), the
+/// only part of the journal `arcade.logs.tail` reads. The same name as
+/// `flynnos_platform::service::LOG_NAMESPACE` (a flynnosd test checks it).
+pub const JOURNAL_NAMESPACE: &str = "flynnos";
 
 /// The properties `service.status` reads.
 const SHOW_PROPS: &str = "Id,LoadState,ActiveState,SubState,Result,NRestarts,MemoryCurrent,ActiveEnterTimestamp,StateChangeTimestamp";
@@ -385,7 +396,17 @@ impl Settings {
 
 // ------------------------------------------------------------- redaction
 
-/// Words whose value, after `=` or `:`, is masked in log text.
+/// Keys whose value runs to the end of the line: an HTTP auth header is a
+/// scheme and then the credential (`Basic x`, `Digest k="v", ...`,
+/// `token x`), and a cookie header is many pairs. Longest first.
+const LINE_KEYS: &[&str] = &[
+    "proxy-authorization",
+    "authorization",
+    "set-cookie",
+    "cookie",
+];
+
+/// Keys whose value, after `=` or `:`, is masked in log text.
 const SECRET_KEYS: &[&str] = &[
     "password",
     "passwd",
@@ -397,35 +418,83 @@ const SECRET_KEYS: &[&str] = &[
     "api-key",
     "access_key",
     "private_key",
-    "authorization",
-    "cookie",
 ];
 
-fn key_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+fn key_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')
 }
 
-/// Mask the value after a secret-looking key (`password=x`, `"token": "x"`,
-/// `client_secret: x`) and the password of a URL's user info
-/// (`https://user:x@host`). Line by line; the key stays, so a reader can
-/// tell what was there.
+/// Does a `name=` or `name:` (the next pair) start at `b[i]`?
+fn pair_starts(b: &[u8], i: usize) -> bool {
+    let mut j = i;
+    while j < b.len() && (key_char(b[j]) || b[j] == b'.') {
+        j += 1;
+    }
+    j > i && j < b.len() && matches!(b[j], b'=' | b':')
+}
+
+/// The end of an unquoted value that starts at `k`: the next `,` `;` `&`
+/// `}` or quote, a space before the next `name=` pair, or the line's end.
+/// A value with spaces in it is masked whole.
+fn unquoted_end(b: &[u8], k: usize) -> usize {
+    let mut e = k;
+    while e < b.len() {
+        match b[e] {
+            b',' | b';' | b'&' | b'}' | b'"' | b'\'' => break,
+            b' ' | b'\t' => {
+                let mut n = e;
+                while n < b.len() && matches!(b[n], b' ' | b'\t') {
+                    n += 1;
+                }
+                if n >= b.len() || pair_starts(b, n) {
+                    break;
+                }
+                e = n;
+            }
+            _ => e += 1,
+        }
+    }
+    e
+}
+
+/// The end of a quoted value that starts after the opening quote at `k`:
+/// the closing quote (a backslash escapes one), or the line's end.
+fn quoted_end(b: &[u8], k: usize, q: u8) -> usize {
+    let mut e = k;
+    while e < b.len() && b[e] != q {
+        e += if b[e] == b'\\' { 2 } else { 1 };
+    }
+    e.min(b.len())
+}
+
+/// Mask secret values in one line of log text; the keys stay, so a reader
+/// can tell what was there:
+/// - `Authorization:`, `Proxy-Authorization:`, `Cookie:`, `Set-Cookie:`:
+///   everything after the key, to the end of the line;
+/// - `password=x`, `"token": "x y"`, `client_secret: x`: a quoted value
+///   whole, an unquoted one to the next delimiter or the next `name=` pair;
+/// - the password of a URL's user info (`https://user:x@host`).
 pub fn redact_pairs(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
     let b = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     while i < b.len() {
-        let hit = SECRET_KEYS
-            .iter()
-            .find(|k| lower[i..].starts_with(*k))
-            .map(|k| k.len());
-        let Some(klen) = hit else {
+        let rest = &lower[i..];
+        let (klen, to_eol) = match LINE_KEYS.iter().find(|k| rest.starts_with(*k)) {
+            Some(k) => (k.len(), true),
+            None => match SECRET_KEYS.iter().find(|k| rest.starts_with(*k)) {
+                Some(k) => (k.len(), false),
+                None => (0, false),
+            },
+        };
+        if klen == 0 {
             // URL user info: `://user:pass@`
-            if lower[i..].starts_with("://") {
-                let rest = &line[i + 3..];
-                let auth_end = rest.find(['/', ' ', '"', '\'']).unwrap_or(rest.len());
-                if let Some(at) = rest[..auth_end].rfind('@')
-                    && let Some(colon) = rest[..at].find(':')
+            if rest.starts_with("://") {
+                let r = &line[i + 3..];
+                let auth_end = r.find(['/', ' ', '"', '\'']).unwrap_or(r.len());
+                if let Some(at) = r[..auth_end].rfind('@')
+                    && let Some(colon) = r[..at].find(':')
                     && colon + 1 < at
                 {
                     out.push_str(&line[i..i + 3 + colon + 1]);
@@ -438,13 +507,13 @@ pub fn redact_pairs(line: &str) -> String {
             out.push(c);
             i += c.len_utf8();
             continue;
-        };
+        }
         // the rest of the key word (`token_value`, `secret-key`)
         let mut j = i + klen;
-        while j < b.len() && key_char(b[j] as char) {
+        while j < b.len() && key_char(b[j]) {
             j += 1;
         }
-        // then optional quote and spaces, `=` or `:`, spaces and a quote
+        // then optional quote and spaces, `=` or `:`, then spaces
         let mut k = j;
         while k < b.len() && matches!(b[k], b'"' | b'\'' | b' ') {
             k += 1;
@@ -455,13 +524,29 @@ pub fn redact_pairs(line: &str) -> String {
             continue;
         }
         k += 1;
-        while k < b.len() && matches!(b[k], b' ' | b'"' | b'\'') {
+        while k < b.len() && matches!(b[k], b' ' | b'\t') {
             k += 1;
         }
-        let mut e = k;
-        while e < b.len() && !matches!(b[e], b' ' | b'"' | b'\'' | b',' | b';' | b'&' | b'}') {
-            e += 1;
+        if k >= b.len() {
+            out.push_str(&line[i..]);
+            break;
         }
+        if to_eol {
+            out.push_str(&line[i..k]);
+            out.push_str(MASK);
+            break;
+        }
+        if matches!(b[k], b'"' | b'\'') {
+            let q = b[k];
+            let e = quoted_end(b, k + 1, q);
+            out.push_str(&line[i..=k]);
+            if e > k + 1 {
+                out.push_str(MASK);
+            }
+            i = e;
+            continue;
+        }
+        let e = unquoted_end(b, k);
         out.push_str(&line[i..k]);
         if e > k {
             out.push_str(MASK);
@@ -625,8 +710,10 @@ impl Arcade {
                 "arcade.logs.tail",
                 Door::Local,
                 Risk::R0Read,
-                "Last journal lines of one allowlisted unit (secrets masked)",
+                "Last journal lines of one allowlisted unit (secrets masked; recorded; local callers only)",
             )
+            .audited()
+            .local_only()
             .args(
                 json!({"type":"object","additionalProperties":false,"required":["unit"],
                 "properties":{"unit":{"type":"string","maxLength":64},
@@ -679,6 +766,7 @@ impl Arcade {
         let n = asked.min(s.max_lines);
         let argv = vec![
             "--no-pager".to_owned(),
+            format!("--namespace={JOURNAL_NAMESPACE}"),
             "--no-hostname".to_owned(),
             "--output=short-iso".to_owned(),
             format!("--lines={n}"),
@@ -825,10 +913,13 @@ pub fn start_denied(stderr: &str) -> bool {
         || l.contains("permission denied")
 }
 
-/// The polkit rule that lets `flynnos` start exactly the backup unit.
+/// The polkit rule that lets `flynnos` start exactly the backup unit, and
+/// only from flynnosd's own process. `subject.system_unit` exists from
+/// polkit 121 (Debian trixie ships 126); on an older polkit leave that
+/// clause out.
 pub fn polkit_fix(unit: &str) -> String {
     format!(
-        "ops step on the box: a polkit rule in /etc/polkit-1/rules.d/50-flynnos-backup.rules that returns polkit.Result.YES when action.id == \"org.freedesktop.systemd1.manage-units\" && action.lookup(\"unit\") == \"{unit}\" && action.lookup(\"verb\") == \"start\" && subject.user == \"flynnos\" (nothing else)"
+        "ops step on the box: a polkit rule in /etc/polkit-1/rules.d/50-flynnos-backup.rules that returns polkit.Result.YES when action.id == \"org.freedesktop.systemd1.manage-units\" && action.lookup(\"unit\") == \"{unit}\" && action.lookup(\"verb\") == \"start\" && subject.user == \"flynnos\" && subject.system_unit == \"flynnosd.service\" (polkit 121 or later; nothing else)"
     )
 }
 
@@ -843,6 +934,10 @@ impl DevicePlugin for Arcade {
 
     fn ops(&self) -> &[OpSpec] {
         &self.ops
+    }
+
+    fn one_per_box(&self) -> bool {
+        true
     }
 
     fn check_settings(&self, cfg: &DeviceConfig) -> Result<(), String> {
@@ -1049,21 +1144,63 @@ mod tests {
     #[test]
     fn pairs_and_url_passwords_are_redacted_and_keys_stay() {
         for (input, want) in [
-            ("login password=hunter2 ok", "login password=[masked] ok"),
+            ("login password=hunter2", "login password=[masked]"),
             (
                 "{\"token\": \"abc123\", \"n\": 1}",
                 "{\"token\": \"[masked]\", \"n\": 1}",
             ),
-            ("client_secret: s3 rest", "client_secret: [masked] rest"),
+            ("client_secret: s3", "client_secret: [masked]"),
             ("API_KEY=xyz;next", "API_KEY=[masked];next"),
             (
                 "db https://u:pw1@db.example/x",
                 "db https://u:[masked]@db.example/x",
             ),
-            ("Cookie: a=b", "Cookie: [masked]"),
             ("no secrets here: just text", "no secrets here: just text"),
             ("the token was refreshed", "the token was refreshed"),
             ("password=", "password="),
+            // values with spaces: quoted whole, unquoted up to the next pair
+            (
+                "password=\"my secret phrase\" next",
+                "password=\"[masked]\" next",
+            ),
+            (
+                "password=my secret phrase user=bob",
+                "password=[masked] user=bob",
+            ),
+            ("password=my secret phrase", "password=[masked]"),
+            (
+                "{\"password\": \"a b\\\"c\", \"ok\": 1}",
+                "{\"password\": \"[masked]\", \"ok\": 1}",
+            ),
+            ("'passwd': 'x y'", "'passwd': '[masked]'"),
+        ] {
+            assert_eq!(redact_pairs(input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn auth_and_cookie_headers_are_masked_to_the_end_of_the_line() {
+        for (input, want) in [
+            (
+                "Authorization: Basic dXNlcjpodW50ZXIy",
+                "Authorization: [masked]",
+            ),
+            (
+                "authorization: Digest username=\"u\", response=\"6629fae49393a053\"",
+                "authorization: [masked]",
+            ),
+            (
+                "Proxy-Authorization: Basic dXNlcjpodW50ZXIy",
+                "Proxy-Authorization: [masked]",
+            ),
+            ("Authorization: token abc123", "Authorization: [masked]"),
+            ("hdr authorization=Bearer x y", "hdr authorization=[masked]"),
+            ("Cookie: a=b; session=SECRET", "Cookie: [masked]"),
+            (
+                "Set-Cookie: sid=abc; Path=/; HttpOnly",
+                "Set-Cookie: [masked]",
+            ),
+            ("cookie jar is empty", "cookie jar is empty"),
         ] {
             assert_eq!(redact_pairs(input), want, "{input}");
         }

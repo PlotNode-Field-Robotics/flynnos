@@ -21,6 +21,10 @@ use std::process::Command;
 pub const LAUNCHD_LABEL: &str = "io.plotnode.flynnosd";
 /// The systemd unit name.
 pub const SYSTEMD_UNIT: &str = "flynnosd.service";
+/// The journal namespace FlynnOS's units log into (`LogNamespace=`): read
+/// with `journalctl --namespace=flynnos`. flynnosd's `arcade.logs.tail` may
+/// read this namespace and nothing else of the journal (devices.md §6.4).
+pub const LOG_NAMESPACE: &str = "flynnos";
 /// Where the systemd unit is written.
 pub const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/flynnosd.service";
 /// The default Linux service account.
@@ -254,6 +258,9 @@ UMask=0077
 # A private /run/flynnos for ssh connection sockets (devices.md: device access).
 RuntimeDirectory=flynnos
 RuntimeDirectoryMode=0700
+# Logs go to FlynnOS's own journal namespace (journalctl --namespace=flynnos);
+# the narrow log tool reads that namespace only, never the system journal.
+LogNamespace={LOG_NAMESPACE}
 
 # Hardening: the service can write its data dir and nothing else.
 NoNewPrivileges=yes
@@ -395,6 +402,8 @@ ExecStart={daemon} --worker {worker} --pdfium {PDFIUM_PATH}
 Restart=on-failure
 RestartSec=2s
 UMask=0077
+# Logs in FlynnOS's own journal namespace, like flynnosd.
+LogNamespace={LOG_NAMESPACE}
 
 # Its own user, made up at start and gone at stop.
 DynamicUser=yes
@@ -832,6 +841,7 @@ mod tests {
             "PrivateIPC=yes",
             "PrivateUsers=yes",
             "SystemCallErrorNumber=EPERM",
+            "LogNamespace=flynnos",
         ] {
             assert!(u.lines().any(|l| l == line), "{line}");
         }
@@ -908,6 +918,7 @@ mod tests {
             "MemoryMax=768M",
             "User=flynnos",
             "RuntimeDirectory=flynnos",
+            "LogNamespace=flynnos",
         ] {
             assert!(u.lines().any(|l| l == line), "missing {line}");
         }
