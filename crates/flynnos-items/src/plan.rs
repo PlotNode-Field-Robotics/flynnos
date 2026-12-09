@@ -3742,6 +3742,7 @@ impl<'a> Sim<'a> {
         !self.schema.is_waiting_status(ks, to) && merged.remove("waiting_on").is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
         i: usize,
@@ -3919,24 +3920,23 @@ impl<'a> Sim<'a> {
             );
             return;
         }
-        if append_body.is_none() {
-            if let (Some(Value::String(new)), Some(Value::String(old))) =
+        if append_body.is_none()
+            && let (Some(Value::String(new)), Some(Value::String(old))) =
                 (set.get("body"), it.fields.get("body"))
-            {
-                let (n, o) = (new.chars().count(), old.chars().count());
-                if o > 0 && n * 2 < o {
-                    self.warnings.push(Warning {
-                        path: format!("{path}/set/body"),
-                        code: "body_shrinks",
-                        message: format!(
-                            "set.body replaces the whole body of {}: {o} characters become {n}; to add text use append_body",
-                            self.id_s(id)
-                        ),
-                        score: None,
-                        rule: None,
-                        gem: None,
-                    });
-                }
+        {
+            let (n, o) = (new.chars().count(), old.chars().count());
+            if o > 0 && n * 2 < o {
+                self.warnings.push(Warning {
+                    path: format!("{path}/set/body"),
+                    code: "body_shrinks",
+                    message: format!(
+                        "set.body replaces the whole body of {}: {o} characters become {n}; to add text use append_body",
+                        self.id_s(id)
+                    ),
+                    score: None,
+                    rule: None,
+                    gem: None,
+                });
             }
         }
         if let Some(t) = set.get("tags") {
