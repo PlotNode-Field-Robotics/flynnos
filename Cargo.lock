@@ -1023,6 +1023,7 @@ dependencies = [
  "flynnos-platform",
  "flynnos-preview",
  "flynnos-projects",
+ "flynnos-sextant",
  "flynnos-tickets",
  "flynnos-tron",
  "http",
