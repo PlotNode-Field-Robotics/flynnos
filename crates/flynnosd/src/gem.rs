@@ -270,6 +270,14 @@ pub const KEYS: &[(&str, &str)] = &[
         "secret name, default sextant-card-key: the card signing key in the secrets store (never the key)",
     ),
     (
+        "sextant.ssh_identity",
+        "off|warn|enforce, default warn: what the SSH key check does (warn serves a listed key's agent and flags the rest; enforce refuses an unlisted or mismatched key)",
+    ),
+    (
+        "sextant.ssh_keys",
+        "table of agent = \"SHA256:...\" (ssh-keygen -lf key.pub), default empty: which SSH key is which surface, one key each; flynn = the --human door",
+    ),
+    (
         "records.quiet_min",
         "1..10080 minutes, default 30: a session that wrote and was quiet this long gets one mechanical checkpoint",
     ),

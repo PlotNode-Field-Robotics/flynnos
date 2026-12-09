@@ -9,6 +9,7 @@
 //! or key falls back to the defaults and an unsigned card, never an error.
 
 use crate::brief::BriefCfg;
+use crate::keyid::KeyMode;
 use flynnos_devices::plugin::Credentials;
 use flynnos_devices::secrets::SecretStore;
 use flynnos_sextant::card::{CardKey, Seed};
@@ -19,6 +20,10 @@ use std::sync::Arc;
 
 /// The settings file the service writes beside the day files.
 pub const BRIEF_FILE: &str = "brief.json";
+/// Present while `[sextant] ssh_identity = "enforce"`: a hub that sees it
+/// stays in enforce even when `brief.json` is missing or unreadable (fail
+/// closed, never a silent drop to warn).
+pub const SSH_ENFORCE_FILE: &str = "ssh_enforce";
 /// The sextant store directory under the data dir.
 pub const SEXTANT_DIR: &str = "sextant";
 /// The secret values directory under the data dir (the service's layout).
@@ -57,6 +62,11 @@ pub struct BriefFile {
     pub rule_scopes: Vec<(String, Vec<String>)>,
     /// `[records].handoff_expire_h`.
     pub handoff_expire_h: u64,
+    /// `[sextant].ssh_identity`.
+    pub key_identity: KeyMode,
+    /// `[sextant].ssh_keys`: `(agent, SHA256 fingerprint)`. Public fingerprints
+    /// only.
+    pub keys: Vec<(String, String)>,
 }
 
 impl Default for BriefFile {
@@ -75,6 +85,8 @@ impl Default for BriefFile {
             prev_keys: Vec::new(),
             rule_scopes: d.rule_scopes,
             handoff_expire_h: d.handoff_expire_h,
+            key_identity: d.keys.mode,
+            keys: Vec::new(),
         }
     }
 }
@@ -101,6 +113,11 @@ impl BriefFile {
                 .map(|(n, s)| (n.clone(), json!(s)))
                 .collect::<serde_json::Map<String, Value>>(),
             "handoff_expire_h": self.handoff_expire_h,
+            "ssh_identity": self.key_identity.as_str(),
+            "ssh_keys": self.keys
+                .iter()
+                .map(|(a, fp)| (a.clone(), json!(fp)))
+                .collect::<serde_json::Map<String, Value>>(),
         })
         .to_string()
             + "\n"
@@ -174,6 +191,20 @@ impl BriefFile {
         if let Some(h) = v["handoff_expire_h"].as_u64() {
             f.handoff_expire_h = h;
         }
+        if let Some(m) = v["ssh_identity"].as_str().and_then(KeyMode::parse) {
+            f.key_identity = m;
+        }
+        if let Some(m) = v["ssh_keys"].as_object() {
+            f.keys = m
+                .iter()
+                .filter_map(|(a, fp)| {
+                    let fp = fp.as_str().filter(|f| crate::keyid::valid_fp(f))?;
+                    let ok = crate::cli::ok_local_agent(a) || a == crate::cli::HUMAN_NAME;
+                    ok.then(|| (a.clone(), fp.to_string()))
+                })
+                .take(MAX_PRINCIPALS)
+                .collect();
+        }
         if let Some(p) = v["prev"].as_array() {
             f.prev_keys = p
                 .iter()
@@ -217,6 +248,10 @@ pub fn build(f: &BriefFile, key: Option<Arc<CardKey>>) -> BriefCfg {
     c.rules = Arc::new(flynnos_records::RecordRules);
     c.rule_scopes = f.rule_scopes.clone();
     c.handoff_expire_h = f.handoff_expire_h;
+    c.keys = crate::keyid::KeyTable {
+        mode: f.key_identity,
+        keys: f.keys.clone(),
+    };
     c
 }
 
@@ -240,16 +275,34 @@ pub fn load_key(creds: &dyn Credentials, name: &str) -> Result<CardKey, KeyProbl
         .map_err(|_| KeyProblem::Unusable("the secret is not a 32-byte seed"))
 }
 
+/// With the enforce marker present, the key check never runs below enforce:
+/// a missing or older settings file then refuses SSH clients it cannot place
+/// instead of letting them in.
+pub fn enforce_floor(mut f: BriefFile, marker: bool) -> BriefFile {
+    if marker && f.key_identity != KeyMode::Enforce {
+        eprintln!(
+            "flynnos-mcp: hub: ssh_identity is enforce (marker) but the settings file says {}: staying in enforce",
+            f.key_identity.as_str()
+        );
+        f.key_identity = KeyMode::Enforce;
+    }
+    f
+}
+
 /// The configuration for a forked hub whose ledger lives in `data_dir`: the
 /// service's `brief.json` and the key from the service's secrets directory.
 /// Anything missing gives the defaults and an unsigned card; the one-line
 /// notes go to stderr and never hold key material.
 pub fn for_hub(data_dir: &Path) -> BriefCfg {
-    let file = BriefFile::read(&data_dir.join(SEXTANT_DIR));
+    let sx_dir = data_dir.join(SEXTANT_DIR);
+    let file = BriefFile::read(&sx_dir);
     if file.is_none() {
         eprintln!("flynnos-mcp: hub: no sextant settings file: brief uses its defaults");
     }
-    let file = file.unwrap_or_default();
+    let file = enforce_floor(
+        file.unwrap_or_default(),
+        sx_dir.join(SSH_ENFORCE_FILE).exists(),
+    );
     let values = SECRET_VALUES
         .iter()
         .fold(data_dir.to_path_buf(), |p, s| p.join(s));

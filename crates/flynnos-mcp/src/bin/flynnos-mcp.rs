@@ -351,6 +351,16 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
     } else {
         format!("stdio-{}", std::process::id())
     };
+    // Stage 6: the key this SSH session signed in with, when sshd exposes it
+    let door = flynnos_mcp::hub::door_from_env();
+    let key_fp = match (door, flynnos_mcp::keyid::key_fp_from_env()) {
+        (flynnos_mcp::core::Door::Ssh, Some(Ok(fp))) => Some(fp),
+        (flynnos_mcp::core::Door::Ssh, Some(Err(e))) => {
+            eprintln!("flynnos-mcp: the SSH key is not known ({e}); sending none");
+            None
+        }
+        _ => None,
+    };
     let opts = ClientOptions {
         ledger,
         hello: Hello {
@@ -359,7 +369,8 @@ async fn run_client(o: &Opts, ledger: std::path::PathBuf) -> ! {
             session,
             read_only: o.read_only,
             time_zone: o.time_zone.clone(),
-            door: flynnos_mcp::hub::door_from_env(),
+            door,
+            key_fp,
         },
         start: Some((exe, args)),
         patience: std::time::Duration::from_secs(30),

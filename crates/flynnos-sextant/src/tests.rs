@@ -109,6 +109,7 @@ fn sample_lines() -> Vec<Line> {
             d: Door::Ssh,
             c: "stdio".into(),
             t: 5,
+            kf: Some("SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0".into()),
         },
         Line::Brief {
             s: "s-1-0123".into(),
@@ -182,6 +183,7 @@ fn sample_lines() -> Vec<Line> {
             cursor: Some(1300),
             focus: Some("PJ-2".into()),
             wake: None,
+            key_fp: Some("SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0".into()),
             briefs: 4,
             calls: 9,
             writes: 2,
@@ -220,6 +222,7 @@ fn lines_are_flat_json_with_short_keys() {
         d: Door::Local,
         c: "stdio".into(),
         t: 5,
+        kf: None,
     };
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&mint.encode()).unwrap(),
@@ -881,6 +884,7 @@ fn replay_skips_torn_unknown_and_orphan_lines() {
         d: Door::Ssh,
         c: "stdio".into(),
         t: t0(),
+        kf: None,
     };
     mem.push_raw(today, "{\"k\":\"b\",\"s\":\"s-9-orph\"");
     mem.push_raw(today, &mint.encode());
@@ -932,6 +936,7 @@ fn start_prunes_old_days_and_keeps_live_sessions_findable() {
             d: Door::Ssh,
             c: "stdio".into(),
             t: t0() - 91 * MS_PER_DAY,
+            kf: None,
         }
         .encode(),
     );

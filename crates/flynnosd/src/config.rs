@@ -96,6 +96,11 @@ pub struct Sextant {
     pub exempt_agents: Vec<String>,
     /// The NAME of the card signing key in the secrets store.
     pub card_key: String,
+    /// Stage 6: what the SSH key check does (`off`, `warn`, `enforce`).
+    pub key_identity: flynnos_mcp::keyid::KeyMode,
+    /// Stage 6: `[sextant.ssh_keys]`, agent name to the SHA256 fingerprint of
+    /// its one SSH key (`ssh-keygen -lf key.pub`). Public, never a key.
+    pub keys: Vec<(String, String)>,
 }
 
 impl Default for Sextant {
@@ -114,6 +119,8 @@ impl Default for Sextant {
                 .collect(),
             exempt_agents: Vec::new(),
             card_key: DEFAULT_CARD_KEY.to_string(),
+            key_identity: flynnos_mcp::keyid::KeyMode::Warn,
+            keys: Vec::new(),
         }
     }
 }
@@ -246,6 +253,9 @@ verify_on_start = true     # replay the whole hash chain at start
 # principals = [\"desk-a\", \"desk-b\", \"code\", \"hook\", \"phone\", \"runner\"]
 # exempt_agents = []
 # card_key = \"sextant-card-key\"     # the secret's NAME, never the key
+# ssh_identity = \"warn\"           # off | warn | enforce: the SSH key check
+# [sextant.ssh_keys]                 # agent = fingerprint (ssh-keygen -lf key.pub)
+# code = \"SHA256:...\"
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
@@ -538,6 +548,32 @@ fn name_list(
     Ok(Some(list))
 }
 
+/// `[sextant.ssh_keys]`: `agent = "SHA256:…"`, one key per agent, no key twice.
+fn key_table(v: toml::Value) -> Result<Vec<(String, String)>, ConfigError> {
+    let want =
+        "a table of agent = \"SHA256:…\" (ssh-keygen -lf key.pub), one key per agent, no key twice";
+    let toml::Value::Table(t) = v else {
+        return Err(invalid("sextant.ssh_keys", want));
+    };
+    if t.len() > MAX_PRINCIPALS {
+        return Err(invalid("sextant.ssh_keys", want));
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (agent, fp) in t {
+        let at = format!("sextant.ssh_keys.{agent}");
+        let ok_agent =
+            flynnos_mcp::cli::ok_local_agent(&agent) || agent == flynnos_mcp::cli::HUMAN_NAME;
+        let Some(fp) = fp.as_str().filter(|f| flynnos_mcp::keyid::valid_fp(f)) else {
+            return Err(invalid(&at, want));
+        };
+        if !ok_agent || out.iter().any(|(_, f)| f == fp) {
+            return Err(invalid(&at, want));
+        }
+        out.push((agent, fp.to_string()));
+    }
+    Ok(out)
+}
+
 fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
     let mut c = Sextant::default();
     if let Some(s) = string(&mut t, "gate", "sextant.gate")? {
@@ -607,6 +643,13 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
             ));
         }
         c.card_key = k;
+    }
+    if let Some(m) = string(&mut t, "ssh_identity", "sextant.ssh_identity")? {
+        c.key_identity = flynnos_mcp::keyid::KeyMode::parse(&m)
+            .ok_or_else(|| invalid("sextant.ssh_identity", "off, warn or enforce"))?;
+    }
+    if let Some(v) = t.remove("ssh_keys") {
+        c.keys = key_table(v)?;
     }
     no_leftovers(&t, "sextant.")?;
     Ok(c)
@@ -1187,5 +1230,29 @@ enabled = false
             Config::load(Path::new("/nonexistent/flynnosd.toml")).unwrap(),
             Config::default()
         );
+    }
+
+    #[test]
+    fn ssh_keys_and_identity_parse_and_refuse() {
+        use flynnos_mcp::keyid::KeyMode;
+        let fp_a = "SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0";
+        let fp_b = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
+        let c = Config::parse(&format!(
+            "[sextant]\nssh_identity = \"enforce\"\n[sextant.ssh_keys]\ncode = \"{fp_a}\"\nflynn = \"{fp_b}\"\n"
+        ))
+        .unwrap();
+        assert_eq!(c.sextant.key_identity, KeyMode::Enforce);
+        assert_eq!(c.sextant.keys.len(), 2);
+        assert!(c.sextant.keys.contains(&("code".into(), fp_a.into())));
+        assert_eq!(Config::default().sextant.key_identity, KeyMode::Warn);
+        let bad = |text: &str| matches!(Config::parse(text), Err(ConfigError::Invalid { .. }));
+        assert!(bad("[sextant]\nssh_identity = \"on\""));
+        assert!(bad("[sextant]\nssh_keys = 1"));
+        assert!(bad("[sextant.ssh_keys]\ncode = \"ssh-ed25519 AAAA\""));
+        assert!(bad(&format!("[sextant.ssh_keys]\nremote-x = \"{fp_a}\"")));
+        // one key cannot be two surfaces
+        assert!(bad(&format!(
+            "[sextant.ssh_keys]\ncode = \"{fp_a}\"\nhook = \"{fp_a}\""
+        )));
     }
 }

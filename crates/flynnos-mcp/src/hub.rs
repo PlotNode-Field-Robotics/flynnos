@@ -288,6 +288,10 @@ pub struct Hello {
     /// so does any value but `ssh` (a socket client cannot claim `remote` or
     /// `http`).
     pub door: Door,
+    /// The SSH key the client signed in with (`SSH_USER_AUTH`, Stage 6):
+    /// `SHA256:…`. Read only on the SSH door; anything not shaped like a
+    /// fingerprint is dropped.
+    pub key_fp: Option<String>,
 }
 
 /// The door of this process: `ssh` when `SSH_CONNECTION` is set and not empty.
@@ -308,6 +312,7 @@ impl Hello {
             "read_only": self.read_only,
             "time_zone": self.time_zone.name(),
             "door": self.door.as_str(),
+            "key_fp": self.key_fp,
         })
         .to_string();
         s.push('\n');
@@ -360,6 +365,14 @@ impl Hello {
             Some("ssh") => Door::Ssh,
             _ => Door::Local,
         };
+        let key_fp = match door {
+            Door::Ssh => v
+                .get("key_fp")
+                .and_then(Value::as_str)
+                .filter(|f| crate::keyid::valid_fp(f))
+                .map(str::to_string),
+            _ => None,
+        };
         Ok(Hello {
             agent,
             human,
@@ -367,6 +380,7 @@ impl Hello {
             read_only,
             time_zone,
             door,
+            key_fp,
         })
     }
 
@@ -508,9 +522,51 @@ where
             ch = core.changed() => if ch.is_err() { return Ok(()) },
         }
     };
+    // Stage 6: on the SSH door the key decides who the client is
+    // ([sextant].ssh_keys and ssh_identity).
+    let mut hello = hello;
+    let mut key = None;
+    if hello.door == Door::Ssh {
+        match base.brief_cfg.keys.decide(
+            hello.agent.as_deref(),
+            hello.key_fp.as_deref(),
+            hello.human,
+        ) {
+            Ok(d) => {
+                // quiet until keys are listed: then every unlisted SSH
+                // client is worth a line
+                if d.check != crate::keyid::KeyCheck::Match
+                    && d.check != crate::keyid::KeyCheck::Unchecked
+                    && !base.brief_cfg.keys.keys.is_empty()
+                {
+                    let line = format!(
+                        "flynnos-mcp: hub: key check {} for --agent {} (key {})\n",
+                        d.check.as_str(),
+                        hello.agent.as_deref().unwrap_or("-"),
+                        hello
+                            .key_fp
+                            .as_deref()
+                            .map(crate::keyid::short_fp)
+                            .unwrap_or_else(|| "none".into()),
+                    );
+                    use std::io::Write;
+                    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+                }
+                if !hello.human {
+                    // a table name still passes the hello's own rule
+                    hello.agent = d.agent.filter(|a| crate::cli::ok_local_agent(a));
+                }
+                key = Some((hello.key_fp.clone(), d.check));
+            }
+            Err(e) => {
+                return send_line(&mut stream, json!({"ok": false, "error": e})).await;
+            }
+        }
+    }
     let mine = Arc::new(
         base.for_client(hello.config(opts.read_only))
-            .with_door(hello.door),
+            .with_door(hello.door)
+            .with_key(key),
     );
     send_line(
         &mut stream,
@@ -1045,8 +1101,14 @@ mod tests {
             read_only: true,
             time_zone: HomeZone::parse("Europe/Berlin").unwrap(),
             door: Door::Ssh,
+            key_fp: Some("SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0".into()),
         };
         assert_eq!(Hello::parse(h.to_line().trim_end()).unwrap(), h);
+        // a key is read only on the SSH door, and only a fingerprint's shape
+        let local = r#"{"flynnos_hub":1,"agent":"a","session":"s","key_fp":"SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0"}"#;
+        assert_eq!(Hello::parse(local).unwrap().key_fp, None);
+        let junk = r#"{"flynnos_hub":1,"agent":"a","session":"s","door":"ssh","key_fp":"ssh-ed25519 AAAA"}"#;
+        assert_eq!(Hello::parse(junk).unwrap().key_fp, None);
         // without a door the client is local; a socket cannot claim remote
         let l = r#"{"flynnos_hub":1,"agent":"a","session":"s"}"#;
         assert_eq!(Hello::parse(l).unwrap().door, Door::Local);

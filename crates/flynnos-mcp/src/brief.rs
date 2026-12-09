@@ -86,6 +86,9 @@ pub struct BriefCfg {
     pub handoff_expire_h: u64,
     /// `None`: the card is served unsigned.
     pub card_key: Option<Arc<CardKey>>,
+    /// Stage 6: which SSH key is which agent, and what a mismatch does
+    /// (`[sextant].ssh_keys`, `[sextant].ssh_identity`).
+    pub keys: crate::keyid::KeyTable,
     /// Session handle to the model hash last sent to it (memory only: after a
     /// restart the model is simply sent again).
     model_sent: Arc<Mutex<HashMap<String, String>>>,
@@ -107,6 +110,7 @@ impl Default for BriefCfg {
             rule_scopes: default_rule_scopes(),
             handoff_expire_h: 72,
             card_key: None,
+            keys: crate::keyid::KeyTable::default(),
             model_sent: Arc::default(),
         }
     }
@@ -392,7 +396,10 @@ where
                         why.insert("session_replaced");
                     }
                     let conn = who.actor.as_ref().map_or("", |a| a.session.as_str());
-                    sid = Some(sx.mint(agent, who.door, conn).id);
+                    sid = Some(
+                        sx.mint_keyed(agent, who.door, conn, self.key_fp_for(who).as_deref())
+                            .id,
+                    );
                 }
             }
         }
@@ -610,11 +617,20 @@ where
         o.push("goal", json!(cfg.goal));
         o.push("marker", json!(marker_text));
         o.push("session", json!(sid));
-        o.push(
-            "actor",
-            json!({"agent": agent, "door": who.door.as_str(),
-                   "role": if human { "human" } else { "agent" }, "known": known}),
-        );
+        let mut actor = json!({"agent": agent, "door": who.door.as_str(),
+                   "role": if human { "human" } else { "agent" }, "known": known});
+        // Stage 6: the key this SSH client signed in with, and whether it is
+        // the one listed for this agent
+        if who.door == crate::core::Door::Ssh
+            && let Some((fp, check)) = &self.key
+        {
+            actor["key"] = json!({
+                "fp": fp.as_deref().map(crate::keyid::short_fp),
+                "check": check.as_str(),
+                "mode": cfg.keys.mode.as_str(),
+            });
+        }
+        o.push("actor", actor);
         o.push("now_local", json!(g.now_local));
         o.push("today", json!(g.today));
         o.push(
