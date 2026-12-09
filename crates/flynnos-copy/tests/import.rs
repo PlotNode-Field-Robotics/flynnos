@@ -537,3 +537,74 @@ fn a_server_check_failure_keeps_the_server_text() {
     assert!(line.len() < 700, "{}", line.len());
     assert!(!o.report.summary_json().to_string().contains("too many"));
 }
+
+/// Records what `plan` and `apply` were sent, to look at the ops.
+struct Rec<'a> {
+    inner: CoreDoor<'a>,
+    ops: Vec<Value>,
+}
+
+impl Door for Rec<'_> {
+    fn call(&mut self, tool: &str, args: Value) -> Result<Reply, DoorError> {
+        if matches!(tool, "plan" | "apply")
+            && let Some(a) = args["ops"].as_array()
+        {
+            self.ops.extend(a.iter().cloned());
+        }
+        self.inner.call(tool, args)
+    }
+}
+
+/// FT-381a and FT-383: question tickets carry `import_key` and
+/// `import_hash` (not an origin_note), and every op the importer sends names
+/// its source file as its reason.
+#[test]
+fn questions_carry_import_fields_and_every_op_a_reason() {
+    let s = server("fields");
+    let (design, public) = checkouts("fields-src");
+    let mut door = Rec {
+        inner: CoreDoor(&s.core),
+        ops: Vec::new(),
+    };
+    run(&mut door, &src(&design, &public), &opts(&design, false)).unwrap();
+    assert!(!door.ops.is_empty());
+    for o in &door.ops {
+        let why = o["reason"].as_str().unwrap_or("");
+        assert!(why.starts_with("import: "), "{o}");
+    }
+    let qs: Vec<&Value> = door
+        .ops
+        .iter()
+        .filter(|o| o["op"] == "create" && o["kind"] == "question")
+        .collect();
+    assert!(!qs.is_empty());
+    for q in qs {
+        assert!(q["fields"]["import_key"].is_string(), "{q}");
+        assert!(q["fields"]["import_hash"].is_string(), "{q}");
+        assert!(q["fields"].get("origin_note").is_none(), "{q}");
+    }
+    // addenda carry pos and heading as fields
+    let with_add = door
+        .ops
+        .iter()
+        .filter_map(|o| o["fields"]["addenda"].as_array())
+        .flatten()
+        .count();
+    assert!(with_add > 0);
+    for a in door
+        .ops
+        .iter()
+        .filter_map(|o| o["fields"]["addenda"].as_array())
+        .flatten()
+    {
+        assert!(a["heading"].is_string() && !a["title"].as_str().unwrap().starts_with('@'));
+    }
+    // a second run finds the questions again by their fields: nothing sent
+    let again = run(
+        &mut CoreDoor(&s.core),
+        &src(&design, &public),
+        &opts(&design, false),
+    )
+    .unwrap();
+    assert_eq!(again.ops_sent, 0, "{:?}", again.report.summary_json());
+}

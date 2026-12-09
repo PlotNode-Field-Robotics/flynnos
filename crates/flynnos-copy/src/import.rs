@@ -11,7 +11,7 @@ use crate::door::{Door, DoorError};
 use crate::report::{Report, RuleLine, Totals};
 use crate::source::Source;
 use crate::state::{Entry, State};
-use crate::util::{base64, sha_hex};
+use crate::util::{self, base64, sha_hex};
 use flynnos_mirror::check::compare;
 use flynnos_mirror::parse::{parse_d_file, parse_f_file, parse_instructions};
 use flynnos_mirror::render::{render_d_file, render_f_file, render_instructions};
@@ -245,8 +245,19 @@ fn fetch_existing(c: &mut Client<'_>) -> Result<Existing, ImportError> {
             }
         }
     }
+    // questions: the key and hash fields; before they existed both rode in
+    // origin_note as `import <key> <hash>`, which is still read
+    let f = json!({"import_key": {"exists": true}});
+    for r in find_all(c, "question", &["import_key", "import_hash"], Some(f))? {
+        if let Some(k) = r["import_key"].as_str() {
+            ex.by_key.insert(k.to_string(), row_ex(&r));
+        }
+    }
     let f = json!({"origin_note": {"contains": "import "}});
-    for r in find_all(c, "question", &["origin_note"], Some(f))? {
+    for r in find_all(c, "question", &["origin_note", "import_key"], Some(f))? {
+        if r["import_key"].as_str().is_some() {
+            continue;
+        }
         let note = r["origin_note"].as_str().unwrap_or("");
         let mut it = note
             .strip_prefix("import ")
@@ -382,12 +393,22 @@ fn build_plan<'a>(conv: &'a Converted, ex: &Existing, st: &State) -> Plan<'a> {
 
 // ----------------------------------------------------------- batches
 
+/// The per-op `reason` of an import op: `import: <source path>`, the path
+/// being the part of the record key between `<repo>:` and `#<anchor>`.
+pub fn reason_of(key: &str) -> String {
+    let rest = key.split_once(':').map_or(key, |(_, p)| p);
+    let path = rest.split('#').next().unwrap_or(rest);
+    format!("import: {}", util::clip(path, 400))
+}
+
 fn create_op(rec: &Rec, handle: &str) -> Value {
-    json!({"op": "create", "kind": rec.kind, "as": handle, "fields": rec.fields})
+    json!({"op": "create", "kind": rec.kind, "as": handle, "fields": rec.fields,
+        "reason": reason_of(&rec.key)})
 }
 
 fn update_op(rec: &Rec, id: &str, v: &str) -> Value {
-    let mut o = json!({"op": "update", "id": id, "expected_version": v, "set": rec.update_set()});
+    let mut o = json!({"op": "update", "id": id, "expected_version": v, "set": rec.update_set(),
+        "reason": reason_of(&rec.key)});
     let unset = rec.update_unset();
     if !unset.is_empty() {
         o["unset"] = json!(unset);
@@ -718,11 +739,12 @@ fn run_words(
                 let parts = split_parts(&w.text);
                 let h = format!("$w{n}");
                 n += 1;
+                let why = reason_of(&w.key);
                 let mut g = vec![json!({"op": "create", "kind": "article", "as": h,
-                    "fields": words_fields(w, w.text.len())})];
+                    "fields": words_fields(w, w.text.len()), "reason": why})];
                 for i in 0..parts.len() {
                     let fname = part_name(&w.file, i as u32 + 1);
-                    g.push(json!({"op": "attach", "id": h,
+                    g.push(json!({"op": "attach", "id": h, "reason": why,
                         "blob": blobs[&format!("{}|{}", w.key, fname)], "filename": fname}));
                 }
                 groups.push(g);
@@ -739,11 +761,13 @@ fn run_words(
                 let full = words_fields(w, w.text.len());
                 f.insert("import_hash".into(), full["import_hash"].clone());
                 f.insert("import_len".into(), full["import_len"].clone());
-                let mut g =
-                    vec![json!({"op": "update", "id": id, "expected_version": v, "set": f})];
+                let why = reason_of(&w.key);
+                let mut g = vec![
+                    json!({"op": "update", "id": id, "expected_version": v, "set": f, "reason": why}),
+                ];
                 for i in 0..parts.len() {
                     let fname = part_name(&w.file, next_part + i as u32);
-                    g.push(json!({"op": "attach", "id": id,
+                    g.push(json!({"op": "attach", "id": id, "reason": why,
                         "blob": blobs[&format!("{}|{}", w.key, fname)], "filename": fname}));
                 }
                 groups.push(g);
@@ -812,7 +836,8 @@ fn run_links(
             skipped += 1;
             continue;
         };
-        let mut o = json!({"op": "link", "from": a, "type": l.ty, "to": b});
+        let mut o = json!({"op": "link", "from": a, "type": l.ty, "to": b,
+            "reason": reason_of(&l.from)});
         if let Some(n) = &l.note {
             o["note"] = json!(n);
         }
@@ -1078,7 +1103,7 @@ fn server_check(c: &mut Client<'_>, plan: &Plan<'_>) -> Vec<String> {
     for (n, w) in plan.conv.words.iter().zip(&plan.words).enumerate() {
         if matches!(w.1, WAct::New) {
             let o = json!({"op": "create", "kind": "article", "as": format!("$w{n}"),
-                "fields": words_fields(w.0, w.0.text.len())});
+                "fields": words_fields(w.0, w.0.text.len()), "reason": reason_of(&w.0.key)});
             all.push(Sent {
                 ops: vec![o],
                 handles: Vec::new(),
@@ -1222,5 +1247,85 @@ mod tests {
         let bs = chunk(links);
         assert_eq!(bs.len(), 2);
         assert!(bs.iter().all(|b| b.len() <= MAX_LINKS));
+    }
+
+    fn find_stub(args: &Value) -> Vec<Value> {
+        let q = &args["queries"][0];
+        let kinds = q["kinds"][0].as_str().unwrap_or("");
+        let f = &q["filter"];
+        if kinds != "question" {
+            return Vec::new();
+        }
+        if f.get("import_key").is_some() {
+            return vec![json!({"id": "FT-5", "v": "v:3",
+                "import_key": "ea:docs/p.md#Q1", "import_hash": "h1"})];
+        }
+        vec![
+            // written in the old form: key and hash ride in origin_note
+            json!({"id": "FT-6", "v": "v:1", "origin_note": "import ea:docs/p.md#Q2 h2"}),
+            // has both: the fields win
+            json!({"id": "FT-5", "v": "v:3", "import_key": "ea:docs/p.md#Q1",
+                "origin_note": "import ea:docs/p.md#Q1 stale"}),
+        ]
+    }
+
+    struct Stub;
+    impl Door for Stub {
+        fn call(&mut self, _tool: &str, args: Value) -> Result<crate::door::Reply, DoorError> {
+            let rows = find_stub(&args);
+            Ok(crate::door::Reply {
+                body: json!({"results": [{"rows": rows}]}),
+                is_error: false,
+            })
+        }
+    }
+
+    /// FT-381a: questions are found by `import_key`/`import_hash`, and the
+    /// old `origin_note` form still counts.
+    #[test]
+    fn questions_are_found_by_their_fields_and_by_the_old_note() {
+        let mut door = Stub;
+        let mut c = Client {
+            door: &mut door,
+            session: None,
+        };
+        let ex = fetch_existing(&mut c).unwrap();
+        let new = &ex.by_key["ea:docs/p.md#Q1"];
+        assert_eq!((new.id.as_str(), new.hash.as_deref()), ("FT-5", Some("h1")));
+        let old = &ex.by_key["ea:docs/p.md#Q2"];
+        assert_eq!((old.id.as_str(), old.hash.as_deref()), ("FT-6", Some("h2")));
+        assert_eq!(ex.by_key.len(), 2);
+    }
+
+    /// FT-383: every import op names its source file as its reason.
+    #[test]
+    fn reasons_name_the_source_path() {
+        assert_eq!(
+            reason_of("ea:docs/decisions.md#preamble"),
+            "import: docs/decisions.md"
+        );
+        assert_eq!(reason_of("ea:RULES.md"), "import: RULES.md");
+        assert!(
+            reason_of(&format!("ea:{}", "p".repeat(900)))
+                .chars()
+                .count()
+                <= 500
+        );
+        let rec = Rec {
+            group: Group::Questions,
+            kind: "question",
+            key: "ea:docs/p.md#Q1".into(),
+            hash: "h".into(),
+            title: "t".into(),
+            num: None,
+            fields: Map::new(),
+            create_only: &[],
+            optional: &[],
+        };
+        assert_eq!(create_op(&rec, "$c0")["reason"], "import: docs/p.md");
+        assert_eq!(
+            update_op(&rec, "FT-1", "v:1")["reason"],
+            "import: docs/p.md"
+        );
     }
 }

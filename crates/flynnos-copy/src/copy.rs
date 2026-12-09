@@ -636,11 +636,19 @@ pub fn read_chain(door: &mut dyn Door, cfg: &CopyConfig, zone: &Zone) -> Result<
     if !cfg.switch_marker.is_empty() {
         for r in c.rows(
             "question",
-            &["subject", "body", "status", "answer", "origin_note"],
+            &[
+                "subject",
+                "body",
+                "status",
+                "answer",
+                "origin_note",
+                "import_key",
+            ],
             None,
         )? {
             let status = s_of(&r, "status").unwrap_or_default();
-            let imported = s_of(&r, "origin_note").is_some_and(|n| n.starts_with("import "));
+            let imported = s_of(&r, "import_key").is_some()
+                || s_of(&r, "origin_note").is_some_and(|n| n.starts_with("import "));
             if imported || status == "dropped" {
                 continue;
             }

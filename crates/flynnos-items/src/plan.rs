@@ -383,6 +383,9 @@ pub struct Planned {
     /// handle -> index of the created item
     pub handles: BTreeMap<String, usize>,
     pub created_kinds: Vec<String>,
+    /// The id each created item would get at plan time (advisory; apply
+    /// reports the ones that moved).
+    pub would_assign: Vec<u64>,
     /// For each effect, the index into `ops` of the op that produced it, so
     /// a later check (the rules layer) can point at the step that touched an
     /// item (`ops[effect_op[i]].src`).
@@ -2192,16 +2195,23 @@ pub fn parse_ops_partial(
             _ => 0,
         })
         .sum();
-    if creates > MAX_CREATES {
-        p.bad(
-            "/ops",
-            format!("too many creates: {creates} (limit {MAX_CREATES}); split the batch"),
-        );
-    }
-    if links > MAX_LINKS {
-        p.bad(
-            "/ops",
-            format!("too many links: {links} (limit {MAX_LINKS}); split the batch"),
+    if creates > MAX_CREATES || links > MAX_LINKS {
+        let mut what = Vec::new();
+        if creates > MAX_CREATES {
+            what.push(format!("too many creates: {creates} (limit {MAX_CREATES})"));
+        }
+        if links > MAX_LINKS {
+            what.push(format!("too many links: {links} (limit {MAX_LINKS})"));
+        }
+        p.problems.push(
+            Problem::new("/ops", "invalid_argument", what.join("; "))
+                .fix(format!(
+                    "split the batch: at most {MAX_CREATES} creates and {MAX_LINKS} links per plan"
+                ))
+                .extra(json!({
+                    "limit": {"creates": MAX_CREATES, "links": MAX_LINKS},
+                    "got": {"creates": creates, "links": links},
+                })),
         );
     }
     (out, p.problems)
@@ -3116,6 +3126,7 @@ impl<'a> Sim<'a> {
                 with_defaults.insert(k.clone(), v.clone());
             }
         }
+        crate::schema::canon_refs(&ks, &mut with_defaults);
         let fields = &with_defaults;
         let n0 = self.r.problems.len();
         let probs = validate_fields(self.schema, &ks, fields, &format!("{path}/fields"), true);
@@ -3297,10 +3308,30 @@ impl<'a> Sim<'a> {
             "fields": Value::Object(crate::schema::mask_fields(&ks, &self.new[idx].fields, false)),
             "id": "assigned at apply"
         });
+        if let Some(id) = self.would_assign(idx) {
+            row["would_assign"] = json!(crate::ids::display(id));
+            row["advisory"] = json!(true);
+        }
         if let Some(res) = closed_as {
             row["closed"] = json!(res);
         }
         self.preview.push(row);
+    }
+
+    /// The id the new item `idx` would get if the plan were applied now: the
+    /// view's next number of its prefix, plus the earlier new items of that
+    /// prefix. Advisory: another writer may take the number first.
+    fn would_assign(&self, idx: usize) -> Option<u64> {
+        let prefix = self.schema.kind(&self.new.get(idx)?.kind)?.prefix.clone();
+        let before = self.new[..idx]
+            .iter()
+            .filter(|n| {
+                self.schema
+                    .kind(&n.kind)
+                    .is_some_and(|k| k.prefix == prefix)
+            })
+            .count() as u64;
+        crate::ids::make_id(&prefix, self.view.next_number(&prefix) + before)
     }
 
     /// Close the new item `idx` as the kind's rules say (the status it lands
@@ -3466,6 +3497,7 @@ impl<'a> Sim<'a> {
                 }
                 let mut merged = before.clone();
                 merged.extend(set.clone());
+                crate::schema::canon_refs(&ks, &mut merged);
                 for u in unset {
                     merged.remove(u);
                 }
@@ -3689,6 +3721,7 @@ impl<'a> Sim<'a> {
         for (k, v) in &set {
             merged.insert(k.clone(), v.clone());
         }
+        crate::schema::canon_refs(&ks, &mut merged);
         for u in unset {
             merged.remove(u);
         }
@@ -5626,6 +5659,7 @@ fn plan_inner(
         "reads": s.reads.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
     }));
     let created_kinds = s.new.iter().map(|n| n.kind.clone()).collect();
+    let would_assign = (0..s.new.len()).filter_map(|i| s.would_assign(i)).collect();
     let mut preview = bulk_rows(schema, &ops);
     preview.extend(s.preview);
     let planned = Planned {
@@ -5638,6 +5672,7 @@ fn plan_inner(
         digest,
         handles: s.handles,
         created_kinds,
+        would_assign,
         effect_op: s.effect_op,
         replanned: s.replanned,
         owner,
@@ -5710,7 +5745,7 @@ mod tests {
             let e = parse_ops(&s, &json!([op])).unwrap_err();
             e.iter()
                 .find(|p| p.code == "version_required")
-                .and_then(|p| p.fix.clone())
+                .and_then(|p| p.fix.as_deref().map(str::to_owned))
                 .expect("a version_required problem with a fix")
         };
         let f = fix(json!({"op":"update","id":"FT-4","set":{"status":"done"}}));

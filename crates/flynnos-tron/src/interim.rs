@@ -112,6 +112,9 @@ pub struct ApplyOk {
     /// How many ops the plan had.
     pub ops: usize,
     pub warnings: Vec<Value>,
+    /// The ids the plan said it would assign (advisory), in creation order;
+    /// empty for a call that had no plan.
+    pub would_assign: Vec<u64>,
 }
 
 /// Why an apply wrote nothing.
@@ -975,6 +978,7 @@ where
                     committed: c,
                     ops: rec.planned.ops.len(),
                     warnings: rec.planned.warnings.iter().map(|w| w.to_json()).collect(),
+                    would_assign: rec.planned.would_assign.clone(),
                 }))
             }
         }
@@ -1192,6 +1196,7 @@ where
                     committed: c,
                     ops: planned.ops.len(),
                     warnings: planned.warnings.iter().map(|w| w.to_json()).collect(),
+                    would_assign: Vec::new(),
                 }))
             }
         }
@@ -1283,6 +1288,7 @@ where
                 committed: c,
                 ops: out.len(),
                 warnings: Vec::new(),
+                would_assign: Vec::new(),
             })),
             Ok(Done::Replay { rc, token }) => Ok(Done::Replay { rc, token }),
             Ok(Done::Reused { rc }) => Ok(Done::Reused { rc }),

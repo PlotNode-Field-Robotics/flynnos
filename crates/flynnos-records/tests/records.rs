@@ -323,3 +323,23 @@ fn a_sensitive_field_name_is_sensitive_in_every_kind() {
         }
     }
 }
+
+/// FT-381b and FT-381c: an addendum can hold its file position and verbatim
+/// heading; a Ref field takes the padded form of a padded prefix.
+#[test]
+fn addenda_hold_pos_and_heading_and_refs_take_the_padded_form() {
+    let schema = RecordSchema::default();
+    let d = schema.kind("decision").unwrap();
+    let ok = json!({"addenda":[{"title":"t","body":"b","pos":7,"heading":"## F-004 addendum"}]});
+    assert!(validate_fields(&schema, d, ok.as_object().unwrap(), "/f", false).is_empty());
+    let bad = json!({"addenda":[{"title":"t","body":"b","pos":"7"}]});
+    assert!(!validate_fields(&schema, d, bad.as_object().unwrap(), "/f", false).is_empty());
+    let ld = schema.kind("legacy_decision").unwrap();
+    for g in ["D-6", "D-006"] {
+        let m = json!({"group_of": g});
+        let p = validate_fields(&schema, ld, m.as_object().unwrap(), "/f", false);
+        assert!(p.is_empty(), "{g}: {p:?}");
+    }
+    let m = json!({"group_of": "D-0006"});
+    assert!(!validate_fields(&schema, ld, m.as_object().unwrap(), "/f", false).is_empty());
+}

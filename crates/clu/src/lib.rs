@@ -910,7 +910,7 @@ impl Judgement {
             .into_iter()
             .map(|f| {
                 let mut p = Problem::new(f.at.clone(), f.code, f.message.clone());
-                p.fix = Some(f.fix.clone());
+                p.fix = Some(f.fix.clone().into());
                 p.rule = Some(f.rule.into());
                 p.gem = Some(f.gem.into());
                 p

@@ -304,6 +304,28 @@ pub fn encode_addendum_title(pos: Option<u32>, heading: &str) -> String {
     }
 }
 
+/// The short `title` of an addendum whose position and heading have their
+/// own fields: the parsed title, else the heading, clipped to the field.
+fn add_title(title: &str, heading: &str) -> String {
+    let t = title.trim();
+    clip(if t.is_empty() { heading } else { t }, 200)
+}
+
+/// Read an addendum object back: its `pos` and verbatim `heading`. Records
+/// written before those fields existed carry both in `title`
+/// ([`encode_addendum_title`]); that form still decodes.
+pub fn addendum_parts(x: &Value) -> Option<(Option<u32>, String)> {
+    if let Some(h) = x.get("heading").and_then(Value::as_str) {
+        let pos = x
+            .get("pos")
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok());
+        return Some((pos, h.to_string()));
+    }
+    let (pos, h) = decode_addendum_title(x.get("title")?.as_str()?)?;
+    Some((pos, h.to_string()))
+}
+
 /// Inverse of [`encode_addendum_title`].
 pub fn decode_addendum_title(t: &str) -> Option<(Option<u32>, &str)> {
     let rest = t.strip_prefix('@')?;
@@ -374,8 +396,8 @@ fn d_rec(c: &mut Converted, d: &LegacyDecision, z: &Zone) {
         }
         let mut items = Vec::new();
         for a in &d.addenda {
-            let t = encode_addendum_title(Some(a.file_pos), &a.heading);
-            let ok = c.fit(&at, "status update heading", &t, 200)
+            let t = add_title(&a.title, &a.heading);
+            let ok = c.fit(&at, "status update heading", &a.heading, 300)
                 & c.fit(&at, "status update", &a.md, 16 * 1024);
             if ok {
                 let mut o = Map::new();
@@ -383,6 +405,8 @@ fn d_rec(c: &mut Converted, d: &LegacyDecision, z: &Zone) {
                     o.insert("at".into(), json!(d));
                 }
                 o.insert("title".into(), json!(t));
+                o.insert("pos".into(), json!(a.file_pos));
+                o.insert("heading".into(), json!(a.heading));
                 o.insert("body".into(), json!(a.md));
                 items.push(Value::Object(o));
             }
@@ -454,8 +478,8 @@ fn f_rec(c: &mut Converted, d: &FDecision, z: &Zone, amends: &[String]) {
         let mut items = Vec::new();
         for a in &d.addenda {
             let head = format!("## {}", f_add_head(d.n, a));
-            let t = encode_addendum_title(a.file_pos, &head);
-            let ok = c.fit(&at, "addendum heading", &t, 200)
+            let t = add_title(&a.title, &head);
+            let ok = c.fit(&at, "addendum heading", &head, 300)
                 & c.fit(&at, "addendum", &a.body, 16 * 1024);
             if ok {
                 let mut o = Map::new();
@@ -463,6 +487,10 @@ fn f_rec(c: &mut Converted, d: &FDecision, z: &Zone, amends: &[String]) {
                     o.insert("at".into(), json!(day));
                 }
                 o.insert("title".into(), json!(t));
+                if let Some(p) = a.file_pos {
+                    o.insert("pos".into(), json!(p));
+                }
+                o.insert("heading".into(), json!(head));
                 o.insert("body".into(), json!(a.body));
                 items.push(Value::Object(o));
             }
@@ -812,8 +840,8 @@ fn question_recs(c: &mut Converted, path: &str, text: &str, archive_key: &str) {
         }
         f.insert("status".into(), json!("open"));
         let hash = sha_hex(item.text.as_bytes());
-        // tickets have no import fields: the key and hash ride in origin_note
-        f.insert("origin_note".into(), json!(format!("import {key} {hash}")));
+        f.insert("import_key".into(), json!(key));
+        f.insert("import_hash".into(), json!(hash));
         c.look.push(format!("open question found: {path} {anchor}"));
         c.add_link(LinkWant {
             from: key.clone(),
@@ -1076,13 +1104,12 @@ pub fn d_from_fields(n: u32, f: &Map<String, Value>) -> LegacyDecision {
         .map(|a| {
             a.iter()
                 .filter_map(|x| {
-                    let t = x.get("title")?.as_str()?;
-                    let (pos, heading) = decode_addendum_title(t)?;
+                    let (pos, heading) = addendum_parts(x)?;
                     let h = flynnos_mirror::parse::head::parse_d_heading(
                         heading.strip_prefix("## ").unwrap_or(""),
                     );
                     Some(DAddendum {
-                        heading: heading.to_string(),
+                        heading,
                         md: x.get("body")?.as_str()?.to_string(),
                         title: h.as_ref().map(|h| h.title.clone()).unwrap_or_default(),
                         stamp: h.and_then(|h| h.stamp),
@@ -1122,8 +1149,7 @@ pub fn f_from_fields(n: u32, f: &Map<String, Value>) -> FDecision {
         .map(|a| {
             a.iter()
                 .filter_map(|x| {
-                    let t = x.get("title")?.as_str()?;
-                    let (pos, heading) = decode_addendum_title(t)?;
+                    let (pos, heading) = addendum_parts(x)?;
                     let h = parse_f_heading(heading.strip_prefix("## ")?)?;
                     Some(FAddendum {
                         kind: h.kind.unwrap_or(AddKind::Addendum),
@@ -1180,6 +1206,41 @@ mod tests {
         let t = encode_addendum_title(None, "## F-004 addendum");
         assert_eq!(decode_addendum_title(&t), Some((None, "## F-004 addendum")));
         assert_eq!(decode_addendum_title("no at sign"), None);
+    }
+
+    /// FT-381b: the position and verbatim heading have their own fields; a
+    /// record written with the old `@pos heading` title still reads back.
+    #[test]
+    fn addenda_read_both_the_new_fields_and_the_old_title() {
+        let head = "## D-005 status update (2026-01-05): x";
+        let new = json!({"title": "x", "pos": 7, "heading": head, "body": "b"});
+        assert_eq!(addendum_parts(&new), Some((Some(7), head.to_string())));
+        let old = json!({"title": encode_addendum_title(Some(7), head), "body": "b"});
+        assert_eq!(addendum_parts(&old), Some((Some(7), head.to_string())));
+        let no_pos = json!({"title": "x", "heading": "## F-004 addendum", "body": "b"});
+        assert_eq!(
+            addendum_parts(&no_pos),
+            Some((None, "## F-004 addendum".to_string()))
+        );
+        assert_eq!(
+            addendum_parts(&json!({"title": "plain", "body": "b"})),
+            None
+        );
+        for item in [new, old] {
+            let f = json!({"heading": "## D-005 x", "md": "m", "addenda": [item]});
+            let d = d_from_fields(5, f.as_object().unwrap());
+            assert_eq!(d.addenda.len(), 1);
+            assert_eq!(d.addenda[0].file_pos, 7);
+            assert_eq!(d.addenda[0].heading, head);
+            assert_eq!(d.addenda[0].md, "b");
+        }
+    }
+
+    #[test]
+    fn a_short_title_stands_in_for_a_long_or_blank_one() {
+        assert_eq!(add_title("  ", "## F-1 addendum"), "## F-1 addendum");
+        assert_eq!(add_title("T", "## F-1 addendum"), "T");
+        assert_eq!(add_title("", &"h".repeat(300)).chars().count(), 200);
     }
 
     #[test]
