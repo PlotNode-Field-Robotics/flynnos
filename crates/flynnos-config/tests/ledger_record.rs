@@ -5,7 +5,10 @@
 use flynnos_config::apply::{self, Env, Opts, Targets};
 use flynnos_config::migrate::{self, MigrateJob, Sources};
 use flynnos_config::model::Config;
-use flynnos_config::record::{Change, OwnerSocket, Recorder, checkpoint_ops};
+use flynnos_config::record::{
+    Change, OwnerSocket, Recorder, check_unrecorded_allowed, checkpoint_ops, recording_required,
+    resolve_author, unrecorded_why,
+};
 use flynnos_config::store::Store;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -269,6 +272,8 @@ fn a_long_change_still_fits_the_checkpoint_limits() {
         settings: (0..60)
             .map(|i| format!("flynnosd.key{i} (RESTART)"))
             .collect(),
+        rollback_of: None,
+        master_rewritten: false,
         failed: None,
     };
     let ops = checkpoint_ops(&c);
@@ -315,9 +320,16 @@ fn the_owner_socket_client_sends_the_checkpoint_and_reads_the_answer() {
         plan_hash: "abc".into(),
         files: vec![],
         settings: vec![],
+        rollback_of: None,
+        master_rewritten: false,
         failed: None,
     };
-    let id = OwnerSocket { data: data.clone() }.record(&c).unwrap();
+    let id = OwnerSocket {
+        data: data.clone(),
+        owner_uid: flynnos_mcp::hub::euid(),
+    }
+    .record(&c)
+    .unwrap();
     assert_eq!(id, "CP-42");
     let sent = srv.join().unwrap();
     let v: serde_json::Value = serde_json::from_str(sent.trim()).unwrap();
@@ -329,12 +341,8 @@ fn the_owner_socket_client_sends_the_checkpoint_and_reads_the_answer() {
             .contains("because")
     );
     // nobody listening: an error, which stops the apply
-    let none = OwnerSocket {
-        data: t.path("nothing"),
-    }
-    .record(&c)
-    .unwrap_err();
-    assert!(none.contains("cannot reach"), "{none}");
+    let none = OwnerSocket::new(t.path("nothing")).record(&c).unwrap_err();
+    assert!(none.contains("cannot"), "{none}");
 }
 
 #[test]
@@ -511,4 +519,358 @@ fn migrate_for_a_machine_names_only_flynnosd() {
     assert!(text.contains("[machine.arcade]"), "{text}");
     let c = Config::parse(&text).unwrap();
     assert_eq!(c.machines(), ["arcade"]);
+}
+
+// ---- review round: author, socket trust, follow-ups, recorder choice ----
+
+fn change() -> Change {
+    Change {
+        kind: "apply".into(),
+        machine: "arcade".into(),
+        author: "tester".into(),
+        why: "because".into(),
+        generation: Some(1),
+        plan_hash: "abc".into(),
+        files: vec![],
+        settings: vec![],
+        rollback_of: None,
+        master_rewritten: false,
+        failed: None,
+    }
+}
+
+/// A fake owner socket that answers once with `reply`.
+fn serve(t: &Tmp, reply: &'static str) -> (PathBuf, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let data = t.path("d");
+    let sock = flynnosd::owner::socket_path(&data);
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let l = UnixListener::bind(&sock).unwrap();
+    let h = std::thread::spawn(move || {
+        if let Ok((s, _)) = l.accept() {
+            let mut line = String::new();
+            let _ = BufReader::new(&s).read_line(&mut line);
+            let mut w = &s;
+            let _ = writeln!(w, "{reply}");
+        }
+    });
+    (data, h)
+}
+
+#[test]
+fn authors_come_from_the_login_uid_not_the_environment() {
+    let passwd = "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\nflynn:x:1001:1001::/h:/bin/sh\n";
+    // root: FLYNNOS_AUTHOR and USER are ignored
+    let a = resolve_author(
+        true,
+        Some(1000),
+        passwd,
+        None,
+        None,
+        Some("flynn"),
+        Some("flynn"),
+    );
+    assert_eq!(a.unwrap(), "alice");
+    // no login uid: sudo's word, labelled
+    let a = resolve_author(
+        true,
+        Some(u32::MAX),
+        passwd,
+        Some("1000"),
+        Some("zed"),
+        Some("flynn"),
+        None,
+    );
+    assert_eq!(a.unwrap(), "alice (as reported by sudo)");
+    let a = resolve_author(true, None, passwd, None, Some("zed"), None, None).unwrap();
+    assert_eq!(a, "zed (as reported by sudo)");
+    // flynn by sudo's say-so is refused; by his own login uid it is fine
+    assert!(resolve_author(true, None, passwd, Some("1001"), None, None, None).is_err());
+    assert!(resolve_author(true, None, passwd, None, Some("flynn"), None, None).is_err());
+    assert_eq!(
+        resolve_author(true, Some(1001), passwd, None, None, None, None).unwrap(),
+        "flynn"
+    );
+}
+
+#[test]
+fn a_socket_that_says_ok_without_a_record_id_is_not_a_record() {
+    let t = Tmp::new();
+    let (data, h) = serve(&t, "{\"ok\":true}");
+    let uid = flynnos_mcp::hub::euid();
+    let r = OwnerSocket {
+        data,
+        owner_uid: uid,
+    }
+    .record(&change());
+    h.join().unwrap();
+    assert!(r.unwrap_err().contains("not recorded"));
+    let t = Tmp::new();
+    let (data, h) = serve(&t, "{\"ok\":true,\"created\":[\"\"]}");
+    let r = OwnerSocket {
+        data,
+        owner_uid: uid,
+    }
+    .record(&change());
+    h.join().unwrap();
+    assert!(r.is_err());
+}
+
+#[test]
+fn a_socket_not_owned_by_the_expected_uid_is_refused() {
+    let t = Tmp::new();
+    let (data, h) = serve(&t, "{\"ok\":true,\"created\":[\"CP-1\"]}");
+    // real use expects root (uid 0); this socket is the test user's
+    let uid = flynnos_mcp::hub::euid();
+    let r = OwnerSocket {
+        data: data.clone(),
+        owner_uid: uid.wrapping_add(1),
+    }
+    .record(&change());
+    assert!(r.unwrap_err().contains("not owned"));
+    // let the fake server finish
+    let _ = std::os::unix::net::UnixStream::connect(flynnosd::owner::socket_path(&data));
+    h.join().unwrap();
+}
+
+#[test]
+fn recording_is_required_as_root_or_under_etc_flynnos() {
+    let home = Path::new("/home/u/.config/flynnos/flynnos.toml");
+    assert!(!recording_required(false, &[home]));
+    assert!(recording_required(true, &[home]));
+    assert!(recording_required(
+        false,
+        &[home, Path::new("/etc/flynnos/portal.toml")]
+    ));
+}
+
+#[test]
+fn unrecorded_is_marked_and_refused_while_the_ledger_answers() {
+    assert_eq!(unrecorded_why("first setup"), "UNRECORDED: first setup");
+    let t = Tmp::new();
+    let none = t.path("none");
+    assert!(
+        check_unrecorded_allowed(&none, false)
+            .unwrap_err()
+            .contains("--yes")
+    );
+    check_unrecorded_allowed(&none, true).unwrap();
+    let (data, h) = serve(&t, "{}");
+    let r = check_unrecorded_allowed(&data, true).unwrap_err();
+    assert!(r.contains("running"), "{r}");
+    h.join().unwrap();
+}
+
+#[test]
+fn the_first_record_says_applying_and_the_id_is_stored_with_the_generation() {
+    let t = Tmp::new();
+    let e = env(&t);
+    live(&t, &e, "debug");
+    std::fs::write(&e.targets.flynnosd, OLD).unwrap();
+    let rec = Arc::new(Fake::default());
+    let out = apply::apply(&e, &opts("x", &rec)).unwrap();
+    assert_eq!(out.record_id.as_deref(), Some("CP-1"));
+    let g = Store::new(&e.state_dir).load(1).unwrap();
+    assert!(g.why.contains("[ledger CP-1]"), "{}", g.why);
+    let ops = checkpoint_ops(&rec.seen.lock().unwrap()[0]).to_string();
+    assert!(ops.contains("applying"), "{ops}");
+}
+
+#[test]
+fn a_failed_write_after_the_record_gets_a_failed_follow_up() {
+    if flynnos_platform::paths::running_as_root() {
+        return; // root writes through a read-only dir
+    }
+    let t = Tmp::new();
+    let e = env(&t);
+    live(&t, &e, "debug");
+    std::fs::write(&e.targets.flynnosd, OLD).unwrap();
+    std::fs::set_permissions(t.path("etc"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let rec = Arc::new(Fake::default());
+    let r = apply::apply(&e, &opts("x", &rec));
+    std::fs::set_permissions(t.path("etc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(r.is_err());
+    assert_eq!(std::fs::read_to_string(&e.targets.flynnosd).unwrap(), OLD);
+    let seen = rec.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "applying, then failed");
+    assert!(seen[0].failed.is_none());
+    assert!(seen[1].failed.is_some());
+    assert!(checkpoint_ops(&seen[1]).to_string().contains("FAILED"));
+}
+
+#[test]
+fn a_rollback_record_names_the_generation_and_the_master_rewrite() {
+    let t = Tmp::new();
+    let e = env(&t);
+    live(&t, &e, "info");
+    std::fs::write(&e.targets.flynnosd, OLD).unwrap();
+    let rec = Arc::new(Fake::default());
+    apply::apply(&e, &opts("one", &rec)).unwrap();
+    std::fs::write(&e.master, master("debug")).unwrap();
+    apply::apply(&e, &opts("two", &rec)).unwrap();
+    apply::rollback(&e, Some(1), &opts("back", &rec)).unwrap();
+    let seen = rec.seen.lock().unwrap();
+    let last = seen.last().unwrap();
+    assert_eq!(last.rollback_of, Some(1));
+    assert!(last.master_rewritten);
+    let ops = checkpoint_ops(last).to_string();
+    assert!(ops.contains("puts generation 1 back"), "{ops}");
+    assert!(ops.contains("flynnos.toml is rewritten"), "{ops}");
+}
+
+#[test]
+fn the_way_back_is_never_blocked_by_the_ledger() {
+    let t = Tmp::new();
+    let e = env(&t);
+    live(&t, &e, "info");
+    std::fs::write(&e.targets.flynnosd, OLD).unwrap();
+    apply::apply(
+        &e,
+        &Opts {
+            approved: true,
+            now: 1,
+            ..Opts::default()
+        },
+    )
+    .unwrap();
+    let down: Arc<dyn Recorder> = Arc::new(Fake {
+        fail: true,
+        ..Fake::default()
+    });
+    // a try that runs out: the deadman reverts even though the ledger is down
+    std::fs::write(&e.master, master("debug")).unwrap();
+    apply::apply(
+        &e,
+        &Opts {
+            approved: true,
+            now: 10,
+            try_secs: Some(100),
+            ..Opts::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        apply::revert_due_with(&e, 500, Some(down.clone())).unwrap(),
+        Some(3)
+    );
+    // revert-now with a working ledger records first; with it down it still goes back
+    std::fs::write(&e.master, master("debug")).unwrap();
+    apply::apply(
+        &e,
+        &Opts {
+            approved: true,
+            now: 600,
+            try_secs: Some(100),
+            ..Opts::default()
+        },
+    )
+    .unwrap();
+    let up = Arc::new(Fake::default());
+    let up_dyn: Arc<dyn Recorder> = up.clone();
+    assert!(
+        apply::revert_now_with(&e, 610, Some(up_dyn))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(up.seen.lock().unwrap().len(), 1);
+    assert_eq!(up.seen.lock().unwrap()[0].kind, "revert");
+    std::fs::write(&e.master, master("debug")).unwrap();
+    apply::apply(
+        &e,
+        &Opts {
+            approved: true,
+            now: 700,
+            try_secs: Some(100),
+            ..Opts::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        apply::revert_now_with(&e, 710, Some(down))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn an_older_prev_with_another_mode_is_replaced_not_inherited() {
+    let t = Tmp::new();
+    let e = env(&t);
+    live(&t, &e, "debug");
+    std::fs::write(&e.targets.flynnosd, OLD).unwrap();
+    std::fs::set_permissions(&e.targets.flynnosd, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let prev = t.path("etc/flynnosd.toml.prev");
+    std::fs::write(&prev, "older").unwrap();
+    std::fs::set_permissions(&prev, std::fs::Permissions::from_mode(0o666)).unwrap();
+    // a planted link where .prev goes is replaced, never followed
+    let other = t.path("other");
+    std::fs::write(&other, "keep me").unwrap();
+    std::fs::remove_file(&prev).unwrap();
+    std::os::unix::fs::symlink(&other, &prev).unwrap();
+    let rec = Arc::new(Fake::default());
+    apply::apply(&e, &opts("x", &rec)).unwrap();
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep me");
+    let m = std::fs::symlink_metadata(&prev).unwrap();
+    assert!(m.is_file());
+    assert_eq!(m.permissions().mode() & 0o7777, 0o640);
+    assert_eq!(std::fs::read_to_string(&prev).unwrap(), OLD);
+    // a symlinked live file is never copied into .prev
+    let link = t.path("etc/link.toml");
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    assert!(flynnos_config::store::keep_prev(&link, b"x").is_err());
+    assert!(!t.path("etc/link.toml.prev").exists());
+}
+
+#[test]
+fn the_preview_hides_an_old_secret_looking_value() {
+    let t = Tmp::new();
+    let e = env(&t);
+    live(&t, &e, "info");
+    let old = format!("{OLD}\n[ssh]\nbogus_token = \"hunter2hunter2\"\n");
+    std::fs::write(&e.targets.flynnosd, old).unwrap();
+    let p = apply::preview(&e).unwrap().render();
+    assert!(p.contains("bogus_token"), "{p}");
+    assert!(p.contains("(hidden)"), "{p}");
+    assert!(!p.contains("hunter2"), "{p}");
+}
+
+#[test]
+fn migrate_undo_dry_run_changes_nothing() {
+    let t = Tmp::new();
+    let flynnosd = t.path("flynnosd.toml");
+    let master_path = t.path("flynnos.toml");
+    std::fs::write(&flynnosd, OLD).unwrap();
+    migrate::install(&job(&flynnosd, &master_path, None, "")).unwrap();
+    assert_eq!(
+        std::fs::metadata(&master_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+    let before = std::fs::read_to_string(&master_path).unwrap();
+    let plan = migrate::undo_plan(&job(&flynnosd, &master_path, None, "")).unwrap();
+    assert!(plan.iter().any(|l| l.contains("set aside")), "{plan:?}");
+    assert_eq!(std::fs::read_to_string(&master_path).unwrap(), before);
+    assert!(!migrate::undone_path(&master_path).exists());
+    assert_eq!(std::fs::read_to_string(&flynnosd).unwrap(), OLD);
+    // a migrate whose master write fails sends the FAILED follow-up
+    if !flynnos_platform::paths::running_as_root() {
+        let t2 = Tmp::new();
+        let f2 = t2.path("flynnosd.toml");
+        std::fs::write(&f2, OLD).unwrap();
+        std::fs::create_dir(t2.path("ro")).unwrap();
+        let m2 = t2.path("ro/flynnos.toml");
+        std::fs::set_permissions(t2.path("ro"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let rec = Fake::default();
+        let r = migrate::install(&job(&f2, &m2, Some(&rec), "x"));
+        std::fs::set_permissions(t2.path("ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err());
+        let seen = rec.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].failed.is_some());
+        assert!(!migrate::pre_migrate_path(&f2).exists());
+    }
 }

@@ -116,6 +116,17 @@ pub fn private_dir(dir: &Path) -> Result<(), String> {
 ///   must not turn `root:flynnos 0640` into `root:root`); a new one gets
 ///   `new_mode`.
 pub fn write_atomic(path: &Path, bytes: &[u8], new_mode: u32) -> Result<(), String> {
+    write_atomic_as(path, bytes, new_mode, None)
+}
+
+/// `write_atomic` with an explicit `(mode, uid, gid)` applied to the open
+/// temp file before the rename, instead of whatever the target had.
+pub fn write_atomic_as(
+    path: &Path,
+    bytes: &[u8],
+    new_mode: u32,
+    explicit: Option<(u32, u32, u32)>,
+) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let existing = match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
@@ -146,15 +157,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8], new_mode: u32) -> Result<(), Stri
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)?;
         f.write_all(bytes)?;
-        let mode = match &existing {
-            Some(m) => {
+        let mode = match (&explicit, &existing) {
+            (Some((mode, uid, gid)), _) => {
+                let mine = f.metadata()?;
+                if (mine.uid(), mine.gid()) != (*uid, *gid) {
+                    std::os::unix::fs::fchown(&f, Some(*uid), Some(*gid))?;
+                }
+                *mode & 0o7777
+            }
+            (None, Some(m)) => {
                 let mine = f.metadata()?;
                 if (mine.uid(), mine.gid()) != (m.uid(), m.gid()) {
                     std::os::unix::fs::fchown(&f, Some(m.uid()), Some(m.gid()))?;
                 }
                 m.permissions().mode() & 0o7777
             }
-            None => new_mode,
+            (None, None) => new_mode,
         };
         f.set_permissions(fs::Permissions::from_mode(mode))?;
         f.sync_all()?;
@@ -170,22 +188,38 @@ pub fn write_atomic(path: &Path, bytes: &[u8], new_mode: u32) -> Result<(), Stri
     res.map_err(|e| io(&format!("cannot write {}", path.display()), e))
 }
 
-/// Keep what `path` held as `<path>.prev`, with the same mode and owner,
-/// before it is replaced (one step back, beside the file, where an operator
-/// looks first). Returns where the copy is.
-pub fn keep_prev(path: &Path, before: &[u8]) -> Result<PathBuf, String> {
+/// Mode, uid and gid of a regular file (never through a link).
+pub fn mode_owner(path: &Path) -> Result<(u32, u32, u32), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let m = fs::symlink_metadata(path)
+        .map_err(|e| io(&format!("cannot look at {}", path.display()), e))?;
+    if !m.is_file() {
+        return Err(format!(
+            "{} is a link or not a regular file: refusing to copy it",
+            path.display()
+        ));
+    }
+    Ok((m.permissions().mode() & 0o7777, m.uid(), m.gid()))
+}
+
+/// Keep what `path` held as `<path>.prev`, with the same mode and owner
+/// (set on the open file, so there is no moment it is more open than the
+/// original), before it is replaced. An older `.prev` is unlinked first, so
+/// nothing planted there is followed or inherited. A live file that is a
+/// symlink is refused. Returns where the copy is.
+pub fn keep_prev(path: &Path, before: &[u8]) -> Result<PathBuf, String> {
+    let (mode, uid, gid) = mode_owner(path)?;
     let mut name = path
         .file_name()
         .map_or_else(|| "file".into(), |n| n.to_os_string());
     name.push(".prev");
     let prev = path.with_file_name(name);
-    let m = fs::metadata(path).map_err(|e| io(&format!("cannot look at {}", path.display()), e))?;
-    let mode = m.permissions().mode() & 0o7777;
-    write_atomic(&prev, before, mode)?;
-    // an older .prev keeps its own mode and owner through write_atomic
-    let _ = std::os::unix::fs::chown(&prev, Some(m.uid()), Some(m.gid()));
-    let _ = fs::set_permissions(&prev, fs::Permissions::from_mode(mode));
+    match fs::remove_file(&prev) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(&format!("cannot replace {}", prev.display()), e)),
+    }
+    write_atomic_as(&prev, before, mode, Some((mode, uid, gid)))?;
     Ok(prev)
 }
 

@@ -2,7 +2,7 @@
 id: flynnos --undo
 kind: cli
 summary: flynnos flag --undo
-spec_hash: 018f99bf20c9021a
+spec_hash: 5b464894393f6753
 ---
 
 # flynnos --undo
@@ -12,3 +12,5 @@ For `flynnos config migrate`: put flynnosd.toml back exactly as it was before th
 ```
 sudo flynnos config migrate --undo --why "back to the hand-edited file"
 ```
+
+With `--dry-run` it only says what it would do, after making every check, and changes nothing. When it is done it reminds you that flynnosd is still running the old setup and may need a restart.

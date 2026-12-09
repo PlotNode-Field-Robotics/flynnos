@@ -2,7 +2,7 @@
 id: flynnos --unrecorded
 kind: cli
 summary: flynnos flag --unrecorded
-spec_hash: f068bab916e91301
+spec_hash: 8ca61852ef55c278
 ---
 
 # flynnos --unrecorded
@@ -14,3 +14,5 @@ flynnos apply --yes --why "first setup" --unrecorded
 ```
 
 Normal changes are recorded first and are refused if the record fails (RL-47).
+
+It is refused while the ledger service answers (then there is no reason to skip the record), and it needs `--yes` as well. It only matters where recording is required: as root on Linux, or when a file under /etc/flynnos is involved.

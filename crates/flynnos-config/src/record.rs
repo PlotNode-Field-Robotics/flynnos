@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use std::fmt::Debug;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The longest summary a checkpoint takes.
@@ -54,6 +54,10 @@ pub struct Change {
     pub files: Vec<FileChange>,
     /// `component.key (IMPACT)` for each changed setting: names only.
     pub settings: Vec<String>,
+    /// A rollback: the generation it puts back.
+    pub rollback_of: Option<u32>,
+    /// The master flynnos.toml is rewritten too (rollback, revert).
+    pub master_rewritten: bool,
     /// Set on the follow-up record when the write did not finish.
     pub failed: Option<String>,
 }
@@ -79,8 +83,8 @@ fn clip(s: &str, max: usize) -> String {
 /// The ops that write the record: one checkpoint.
 pub fn checkpoint_ops(c: &Change) -> Value {
     let what = match &c.failed {
-        None => format!("config {} on {}", c.kind, c.machine),
-        Some(_) => format!("config {} on {} FAILED", c.kind, c.machine),
+        None => format!("config {} on {}: applying", c.kind, c.machine),
+        Some(_) => format!("config {} on {}: FAILED", c.kind, c.machine),
     };
     let summary = clip(&format!("{what} by {}: {}", c.author, c.why), SUMMARY_MAX);
     let mut done: Vec<String> = Vec::new();
@@ -88,6 +92,12 @@ pub fn checkpoint_ops(c: &Change) -> Value {
         done.push(format!("generation {n}, plan {}", c.plan_hash));
     } else {
         done.push(format!("plan {}", c.plan_hash));
+    }
+    if let Some(n) = c.rollback_of {
+        done.push(format!("puts generation {n} back"));
+    }
+    if c.master_rewritten {
+        done.push("flynnos.toml is rewritten too".into());
     }
     if let Some(why) = &c.failed {
         done.push(format!("not written: {why}"));
@@ -126,22 +136,81 @@ pub fn checkpoint_ops(c: &Change) -> Value {
     }])
 }
 
+/// The marker a reason carries when the change is not in the ledger.
+pub fn unrecorded_why(why: &str) -> String {
+    format!("UNRECORDED: {why}")
+}
+
+/// Whether anything accepts connections on the owner socket of `data`.
+pub fn socket_accepts(data: &Path) -> bool {
+    UnixStream::connect(flynnosd::owner::socket_path(data)).is_ok()
+}
+
+/// `--unrecorded` is for when the ledger service is not up: refuse it while
+/// the socket accepts, and ask for `--yes`.
+pub fn check_unrecorded_allowed(data: &Path, yes: bool) -> Result<(), String> {
+    if !yes {
+        return Err("--unrecorded needs --yes too: it skips the ledger on purpose".into());
+    }
+    if socket_accepts(data) {
+        return Err(
+            "the ledger service is running: record this change (leave out --unrecorded)".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether a change here must be recorded: as root on Linux, or when any of
+/// the files it touches is under /etc/flynnos.
+pub fn recording_required(is_root_linux: bool, paths: &[&Path]) -> bool {
+    is_root_linux || paths.iter().any(|p| p.starts_with("/etc/flynnos"))
+}
+
 /// Records through flynnosd's owner socket (local root only).
 #[derive(Clone, Debug)]
 pub struct OwnerSocket {
     /// The service's data dir (the ledger's folder).
     pub data: PathBuf,
+    /// The uid the socket and its folder must belong to, and the peer must
+    /// be: 0 for real use (tests name their own uid).
+    pub owner_uid: u32,
+}
+
+impl OwnerSocket {
+    pub fn new(data: PathBuf) -> OwnerSocket {
+        OwnerSocket { data, owner_uid: 0 }
+    }
 }
 
 impl Recorder for OwnerSocket {
     fn record(&self, c: &Change) -> Result<String, String> {
+        use std::os::unix::fs::MetadataExt;
         let sock = flynnosd::owner::socket_path(&self.data);
+        // the socket and its folder must be ours to trust (root's, in real use)
+        for p in [sock.parent().unwrap_or(&sock), sock.as_path()] {
+            let m = std::fs::symlink_metadata(p)
+                .map_err(|e| format!("cannot look at {}: {e}", p.display()))?;
+            if m.file_type().is_symlink() || m.uid() != self.owner_uid {
+                return Err(format!(
+                    "{} is not owned by uid {} (or is a link): refusing to talk to it",
+                    p.display(),
+                    self.owner_uid
+                ));
+            }
+        }
         let stream = UnixStream::connect(&sock).map_err(|e| {
             format!(
                 "cannot reach the ledger service at {} ({e}); is flynnosd running, and are you root?",
                 sock.display()
             )
         })?;
+        if flynnos_mcp::hub::peer_uid(&stream) != Some(self.owner_uid) {
+            return Err(format!(
+                "the other end of {} is not uid {}: refusing it",
+                sock.display(),
+                self.owner_uid
+            ));
+        }
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         let req = json!({ "ops": checkpoint_ops(c) });
@@ -153,17 +222,67 @@ impl Recorder for OwnerSocket {
             .map_err(|e| format!("no answer from the ledger service: {e}"))?;
         let v: Value = serde_json::from_str(line.trim())
             .map_err(|_| "the ledger service's answer was not JSON".to_string())?;
-        if v.get("ok") == Some(&Value::Bool(true)) {
-            let ids: Vec<&str> = v["created"]
-                .as_array()
-                .map(|a| a.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            Ok(ids.join(","))
-        } else {
-            Err(format!(
+        if v.get("ok") != Some(&Value::Bool(true)) {
+            return Err(format!(
                 "the ledger refused the record: {}",
                 v["message"].as_str().unwrap_or("no reason given")
-            ))
+            ));
         }
+        // an "ok" with no record id counts for nothing
+        let id = v["created"]
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .find(|i| i.starts_with("CP-"))
+            })
+            .unwrap_or("");
+        if id.len() <= 3 || !id[3..].chars().all(|c| c.is_ascii_digit()) {
+            return Err(
+                "the ledger answered ok but named no checkpoint (CP-n): not recorded".into(),
+            );
+        }
+        Ok(id.to_string())
+    }
+}
+
+/// Who is changing things. As root the name comes from the kernel's login
+/// uid (`/proc/self/loginuid`, set at login and not changeable by the user),
+/// never from an environment variable; failing that, from what `sudo` says,
+/// labelled so. `flynn` is reserved for the owner: only his own login uid
+/// may be named that.
+pub fn resolve_author(
+    is_root: bool,
+    loginuid: Option<u32>,
+    passwd: &str,
+    sudo_uid: Option<&str>,
+    sudo_user: Option<&str>,
+    env_author: Option<&str>,
+    user: Option<&str>,
+) -> Result<String, String> {
+    let name_of = |uid: u32| {
+        passwd.lines().find_map(|l| {
+            let mut f = l.split(':');
+            let (n, _, u) = (f.next()?, f.next()?, f.next()?);
+            (u.parse::<u32>().ok() == Some(uid)).then(|| n.to_string())
+        })
+    };
+    if !is_root {
+        return Ok(env_author.or(user).unwrap_or("unknown").to_string());
+    }
+    if let Some(n) = loginuid.filter(|u| *u != u32::MAX).and_then(name_of) {
+        return Ok(n);
+    }
+    let sudo_name = sudo_uid
+        .and_then(|u| u.parse::<u32>().ok())
+        .and_then(name_of)
+        .or_else(|| sudo_user.map(String::from));
+    match sudo_name {
+        Some(n) if n == "flynn" => Err(
+            "the name flynn is reserved for the owner's own login; sudo's say-so is not proof"
+                .into(),
+        ),
+        Some(n) => Ok(format!("{n} (as reported by sudo)")),
+        None => Ok("root (login user unknown)".into()),
     }
 }

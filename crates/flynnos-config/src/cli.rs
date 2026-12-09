@@ -132,13 +132,27 @@ fn root_master() -> Option<PathBuf> {
         .map(|d| d.config.join("flynnos.toml"))
 }
 
-/// Who is changing things: `FLYNNOS_AUTHOR`, else the user `sudo` came from,
-/// else the user.
-fn author() -> String {
-    env_var("FLYNNOS_AUTHOR")
-        .or_else(|| env_var("SUDO_USER"))
-        .or_else(|| env_var("USER"))
-        .unwrap_or_else(|| "unknown".into())
+/// Who is changing things. As root the name comes from the kernel's login
+/// uid, never from an environment variable (see `record::resolve_author`).
+fn author() -> Result<String, String> {
+    let is_root = flynnos_platform::paths::running_as_root();
+    let loginuid = std::fs::read_to_string("/proc/self/loginuid")
+        .ok()
+        .and_then(|t| t.trim().parse::<u32>().ok());
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    crate::record::resolve_author(
+        is_root,
+        loginuid,
+        &passwd,
+        env_var("SUDO_UID").as_deref(),
+        env_var("SUDO_USER").as_deref(),
+        env_var("FLYNNOS_AUTHOR").as_deref(),
+        env_var("USER").as_deref(),
+    )
+}
+
+fn is_root_linux() -> bool {
+    cfg!(target_os = "linux") && flynnos_platform::paths::running_as_root()
 }
 
 /// The ledger's data dir for recording: `--ledger-data`, else the running
@@ -158,23 +172,45 @@ fn ledger_data(a: &Args, flynnosd_file: &std::path::Path) -> Option<PathBuf> {
     })
 }
 
-/// The recorder for a change to flynnosd's setup, or none with `--unrecorded`
-/// (bootstrap only: the service is not up yet). The generation's reason then
-/// says so.
+/// Whether this run must be recorded: as root on Linux, or when any file it
+/// touches is under /etc/flynnos (RL-47).
+fn must_record(env: &Env) -> bool {
+    crate::record::recording_required(
+        is_root_linux(),
+        &[&env.master, &env.targets.flynnosd, &env.targets.portal],
+    )
+}
+
+/// The recorder for a change, or none when recording is not required or
+/// `--unrecorded` is allowed (bootstrap only: the ledger service is not up,
+/// and `--yes` is given). The reason then says UNRECORDED.
 fn recorder(
     a: &Args,
-    flynnosd_file: &std::path::Path,
+    env: &Env,
     why: &mut String,
 ) -> Result<Option<Arc<dyn Recorder>>, (u8, String)> {
-    if a.flag("--unrecorded") {
-        *why = format!("UNRECORDED: {why}");
+    if !must_record(env) {
         return Ok(None);
     }
-    let data = ledger_data(a, flynnosd_file).ok_or((
+    let data = ledger_data(a, &env.targets.flynnosd).ok_or((
         2,
         "cannot find the ledger's data dir: give --ledger-data DIR".to_string(),
     ))?;
-    Ok(Some(Arc::new(OwnerSocket { data })))
+    if a.flag("--unrecorded") {
+        crate::record::check_unrecorded_allowed(&data, a.flag("--yes")).map_err(|e| (2, e))?;
+        *why = crate::record::unrecorded_why(why);
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(OwnerSocket::new(data))))
+}
+
+/// The recorder the way back uses (revert-now, the deadman, keep).
+fn revert_recorder(a: &Args, env: &Env) -> Option<Arc<dyn Recorder>> {
+    if !must_record(env) {
+        return None;
+    }
+    ledger_data(a, &env.targets.flynnosd)
+        .map(|d| Arc::new(OwnerSocket::new(d)) as Arc<dyn Recorder>)
 }
 
 fn build_env(a: &Args) -> Result<Env, String> {
@@ -214,7 +250,7 @@ fn build_env(a: &Args) -> Result<Env, String> {
         machine: a
             .val("--machine")
             .map_or_else(default_machine, String::from),
-        author: author(),
+        author: author()?,
     })
 }
 
@@ -325,13 +361,16 @@ fn run(args: &[String]) -> Res {
         }
         ["keep"] => {
             let env = build_env(&a).map_err(|e| (2, e))?;
-            let n = apply::keep(&env, store::now()).map_err(|e| (1, e.to_string()))?;
+            let n = apply::keep_with(&env, store::now(), revert_recorder(&a, &env))
+                .map_err(|e| (1, e.to_string()))?;
             println!("kept generation {n}");
             Ok(0)
         }
         ["revert-due"] => {
             let env = build_env(&a).map_err(|e| (2, e))?;
-            match apply::revert_due(&env, store::now()).map_err(|e| (1, e.to_string()))? {
+            match apply::revert_due_with(&env, store::now(), revert_recorder(&a, &env))
+                .map_err(|e| (1, e.to_string()))?
+            {
                 Some(n) => println!("the --try ran out: went back, recorded as generation {n}"),
                 None => println!("nothing to revert"),
             }
@@ -339,7 +378,9 @@ fn run(args: &[String]) -> Res {
         }
         ["revert-now"] => {
             let env = build_env(&a).map_err(|e| (2, e))?;
-            match apply::revert_now(&env, store::now()).map_err(|e| (1, e.to_string()))? {
+            match apply::revert_now_with(&env, store::now(), revert_recorder(&a, &env))
+                .map_err(|e| (1, e.to_string()))?
+            {
                 Some(n) => println!("the --try is aborted: went back, recorded as generation {n}"),
                 None => println!("there is no --try waiting"),
             }
@@ -351,7 +392,7 @@ fn run(args: &[String]) -> Res {
             let env = build_env(&a).map_err(|e| (2, e))?;
             let s = Store::new(&env.state_dir);
             while s.pending().is_some() {
-                match apply::revert_due(&env, store::now()) {
+                match apply::revert_due_with(&env, store::now(), revert_recorder(&a, &env)) {
                     Ok(Some(_)) => break,
                     Ok(None) => {}
                     Err(e) => eprintln!("flynnos: try-watch: {e}; will retry"),
@@ -393,6 +434,12 @@ fn migrate_cmd(a: &Args) -> Res {
     match a.val("--out") {
         None => print!("{text}"),
         Some(p) => {
+            if std::path::Path::new(p).starts_with("/etc/flynnos") {
+                return Err((
+                    1,
+                    "this writes into /etc/flynnos: use `flynnos config migrate` there (it keeps the old file and is recorded in the ledger)".into(),
+                ));
+            }
             if std::path::Path::new(p).exists() && !a.flag("--force") {
                 return Err((1, format!("{p} exists; use --force to replace it")));
             }
@@ -457,12 +504,7 @@ fn change(a: &Args, target: Option<Option<u32>>) -> Res {
         ));
     }
     let mut why = a.val("--why").unwrap_or_default().to_string();
-    // a machine that runs flynnosd has a ledger to record in (RL-47)
-    let recorder = if plan.files.iter().any(|f| f.component == "flynnosd") {
-        recorder(a, &env.targets.flynnosd, &mut why)?
-    } else {
-        None
-    };
+    let recorder = recorder(a, &env, &mut why)?;
     let opts = Opts {
         why,
         approved,
@@ -470,6 +512,7 @@ fn change(a: &Args, target: Option<Option<u32>>) -> Res {
         try_secs,
         now: store::now(),
         recorder,
+        record_after: false,
     };
     let out = match target {
         None => apply::apply(&env, &opts),
@@ -486,6 +529,9 @@ fn change(a: &Args, target: Option<Option<u32>>) -> Res {
                 println!("kept a copy of what was replaced at {}", p.display());
             }
             println!("recorded generation {n}");
+            if let Some(id) = &out.record_id {
+                println!("ledger record {id}");
+            }
         }
     }
     if a.flag("--restart") {
@@ -530,6 +576,21 @@ fn config_migrate_cmd(a: &Args) -> Res {
         .unwrap_or_else(|| env.master.clone());
     let mut why = a.val("--why").unwrap_or_default().to_string();
     let undo = a.flag("--undo");
+    if a.flag("--dry-run") && undo {
+        let job = MigrateJob {
+            flynnosd: &flynnosd,
+            master: &master,
+            machine: &env.machine,
+            author: &env.author,
+            why: &why,
+            recorder: None,
+        };
+        for l in migrate::undo_plan(&job).map_err(|e| (1, e))? {
+            println!("{l}");
+        }
+        println!("dry run: nothing was changed");
+        return Ok(0);
+    }
     if a.flag("--dry-run") && !undo {
         let old = std::fs::read_to_string(&flynnosd)
             .map_err(|e| (1, format!("cannot read {}: {e}", flynnosd.display())))?;
@@ -548,7 +609,7 @@ fn config_migrate_cmd(a: &Args) -> Res {
         );
         return Ok(0);
     }
-    let rec = recorder(a, &flynnosd, &mut why)?;
+    let rec = recorder(a, &env, &mut why)?;
     let job = MigrateJob {
         flynnosd: &flynnosd,
         master: &master,
@@ -564,6 +625,9 @@ fn config_migrate_cmd(a: &Args) -> Res {
             flynnosd.display(),
             master.display(),
             migrate::undone_path(&master).display()
+        );
+        println!(
+            "flynnosd is still running its old setup: run `sudo systemctl restart flynnosd` if the file changed"
         );
     } else {
         migrate::install(&job).map_err(|e| (1, e))?;

@@ -210,6 +210,8 @@ fn change(job: &MigrateJob<'_>, kind: &str, files: Vec<FileChange>) -> Change {
         plan_hash: "-".into(),
         files,
         settings: Vec::new(),
+        rollback_of: None,
+        master_rewritten: false,
         failed: None,
     }
 }
@@ -235,22 +237,21 @@ fn record_first(job: &MigrateJob<'_>, c: &Change) -> Result<(), String> {
     Ok(())
 }
 
-/// Copy mode and owner of `like` onto `path`.
-fn like(path: &Path, like: &Path) {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if let Ok(m) = std::fs::metadata(like) {
-        let _ = std::os::unix::fs::chown(path, Some(m.uid()), Some(m.gid()));
-        let _ = std::fs::set_permissions(
-            path,
-            std::fs::Permissions::from_mode(m.permissions().mode() & 0o7777),
-        );
+/// After the first record, a failed write gets a second record saying so.
+fn or_failed<T>(job: &MigrateJob<'_>, c: &Change, r: Result<T, String>) -> Result<T, String> {
+    if let (Err(e), Some(rec)) = (&r, job.recorder) {
+        let mut f = c.clone();
+        f.failed = Some(e.clone());
+        let _ = rec.record(&f);
     }
+    r
 }
 
 /// `flynnos config migrate`: write `flynnos.toml` from the live
 /// `flynnosd.toml`. The old file stays exactly where it is and a copy is
 /// kept beside it as `flynnosd.toml.pre-migrate`; nothing else changes until
-/// the first `flynnos apply`. Returns the text written.
+/// the first `flynnos apply`. The new file is private (0600). Returns the
+/// text written.
 pub fn install(job: &MigrateJob<'_>) -> Result<String, String> {
     if job.master.exists() {
         return Err(format!(
@@ -278,6 +279,7 @@ pub fn install(job: &MigrateJob<'_>) -> Result<String, String> {
             keep.display()
         ));
     }
+    let keep_as = store::mode_owner(job.flynnosd)?;
     let c = change(
         job,
         "migrate",
@@ -287,20 +289,20 @@ pub fn install(job: &MigrateJob<'_>) -> Result<String, String> {
         ],
     );
     record_first(job, &c)?;
-    store::write_atomic(&keep, &old_bytes, 0o600)?;
-    like(&keep, job.flynnosd);
-    if let Err(e) = store::write_atomic(job.master, text.as_bytes(), 0o600) {
-        let _ = std::fs::remove_file(&keep);
-        return Err(e);
-    }
-    like(job.master, job.flynnosd);
+    let r = (|| {
+        store::write_atomic_as(&keep, &old_bytes, keep_as.0, Some(keep_as))?;
+        if let Err(e) = store::write_atomic(job.master, text.as_bytes(), 0o600) {
+            let _ = std::fs::remove_file(&keep);
+            return Err(e);
+        }
+        Ok(())
+    })();
+    or_failed(job, &c, r)?;
     Ok(text)
 }
 
-/// `flynnos config migrate --undo`: the live `flynnosd.toml` goes back to
-/// the kept pre-migration bytes (the current one is kept as `.prev`), and
-/// `flynnos.toml` is set aside as `flynnos.toml.undone`. Nothing is deleted.
-pub fn undo(job: &MigrateJob<'_>) -> Result<(), String> {
+/// What `--undo` would do, after every check it makes; nothing is changed.
+pub fn undo_plan(job: &MigrateJob<'_>) -> Result<Vec<String>, String> {
     let keep = pre_migrate_path(job.flynnosd);
     let old = std::fs::read(&keep)
         .map_err(|e| format!("cannot read {} (nothing to undo?): {e}", keep.display()))?;
@@ -318,6 +320,39 @@ pub fn undo(job: &MigrateJob<'_>) -> Result<(), String> {
         ));
     }
     let now = std::fs::read(job.flynnosd).ok();
+    let mut v = Vec::new();
+    if now.as_deref() == Some(old.as_slice()) {
+        v.push(format!("{} is already as it was", job.flynnosd.display()));
+    } else {
+        v.push(format!(
+            "{} goes back to the kept copy {}",
+            job.flynnosd.display(),
+            keep.display()
+        ));
+        if now.is_some() {
+            v.push(format!(
+                "the current one is kept as {}.prev",
+                job.flynnosd.display()
+            ));
+        }
+    }
+    v.push(format!(
+        "{} is set aside as {}",
+        job.master.display(),
+        undone.display()
+    ));
+    Ok(v)
+}
+
+/// `flynnos config migrate --undo`: the live `flynnosd.toml` goes back to
+/// the kept pre-migration bytes (the current one is kept as `.prev`), and
+/// `flynnos.toml` is set aside as `flynnos.toml.undone`. Nothing is deleted.
+pub fn undo(job: &MigrateJob<'_>) -> Result<(), String> {
+    undo_plan(job)?;
+    let keep = pre_migrate_path(job.flynnosd);
+    let old = std::fs::read(&keep).map_err(|e| format!("cannot read {}: {e}", keep.display()))?;
+    let undone = undone_path(job.master);
+    let now = std::fs::read(job.flynnosd).ok();
     let c = change(
         job,
         "migrate-undo",
@@ -331,16 +366,20 @@ pub fn undo(job: &MigrateJob<'_>) -> Result<(), String> {
         ],
     );
     record_first(job, &c)?;
-    if let Some(now) = &now
-        && *now != old
-    {
-        store::keep_prev(job.flynnosd, now)?;
-        store::write_atomic(job.flynnosd, &old, 0o600)?;
-    } else if now.is_none() {
-        store::write_atomic(job.flynnosd, &old, 0o600)?;
-        like(job.flynnosd, &keep);
-    }
-    std::fs::rename(job.master, &undone)
-        .map_err(|e| format!("cannot set {} aside: {e}", job.master.display()))?;
-    Ok(())
+    let r = (|| {
+        match &now {
+            Some(now) if *now != old => {
+                store::keep_prev(job.flynnosd, now)?;
+                store::write_atomic(job.flynnosd, &old, 0o600)?;
+            }
+            Some(_) => {}
+            None => {
+                let m = store::mode_owner(&keep)?;
+                store::write_atomic_as(job.flynnosd, &old, m.0, Some(m))?;
+            }
+        }
+        std::fs::rename(job.master, &undone)
+            .map_err(|e| format!("cannot set {} aside: {e}", job.master.display()))
+    })();
+    or_failed(job, &c, r)
 }

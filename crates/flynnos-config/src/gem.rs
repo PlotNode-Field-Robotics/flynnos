@@ -116,7 +116,7 @@ pub const FLAGS: &[(&str, &str)] = &[
     ),
     (
         "--unrecorded",
-        ": apply, rollback or config migrate without the ledger record; bootstrap only, for when flynnosd is not running yet (the reason is marked UNRECORDED)",
+        ": apply, rollback or config migrate without the ledger record; bootstrap only, for when flynnosd is not running yet; refused while the ledger service answers, and needs --yes (the reason is marked UNRECORDED)",
     ),
     (
         "--ledger-data",
@@ -124,7 +124,7 @@ pub const FLAGS: &[(&str, &str)] = &[
     ),
     (
         "--undo",
-        ": config migrate, put flynnosd.toml back as it was and set flynnos.toml aside",
+        ": config migrate, put flynnosd.toml back as it was and set flynnos.toml aside (with --dry-run: only say what it would do)",
     ),
     ("--flynnosd", "FILE: migrate, the flynnosd.toml to read"),
     ("--portal", "FILE: migrate, the PORTAL flynnos.toml to read"),
