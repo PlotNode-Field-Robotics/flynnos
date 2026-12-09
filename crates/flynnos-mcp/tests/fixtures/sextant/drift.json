@@ -1,0 +1,186 @@
+{
+ "config": {
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ]
+ },
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Wire the shed",
+       "status": "todo"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$s1": "/session"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$sb": "/session"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "apply",
+   "args": {
+    "ops": [
+     {
+      "op": "capture",
+      "subject": "idea 0"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 1"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 2"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 3"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 4"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 5"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 6"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 7"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 8"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 9"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 10"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 11"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 12"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 13"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 14"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 15"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 16"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 17"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 18"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 19"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 20"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 21"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 22"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 23"
+     },
+     {
+      "op": "capture",
+      "subject": "idea 24"
+     }
+    ],
+    "session": "$sb"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "find",
+   "args": {
+    "queries": [
+     {
+      "count_only": true
+     }
+    ],
+    "session": "$s1"
+   },
+   "golden": true
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/drift/changes",
+     "eq": 25
+    },
+    {
+     "ptr": "/drift/basis",
+     "eq": "session"
+    }
+   ]
+  }
+ ]
+}

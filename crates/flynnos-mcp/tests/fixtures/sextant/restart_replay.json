@@ -1,0 +1,197 @@
+{
+ "config": {
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ],
+  "gate": "enforce"
+ },
+ "restart_before": 6,
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Pump breaker",
+       "status": "todo",
+       "tags": [
+        "safety"
+       ]
+      }
+     },
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Paint the fence",
+       "status": "todo"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$s1": "/session"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "get",
+   "args": {
+    "ids": [
+     "FT-1"
+    ],
+    "session": "$s1"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$sb": "/session"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "update",
+      "id": "FT-1",
+      "expected_version": "$v:FT-1",
+      "set": {
+       "subject": "Pump breaker (30A)"
+      }
+     }
+    ],
+    "session": "$sb"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "golden": true,
+   "capture": {
+    "$r1": "/retractions/0/id"
+   },
+   "expect": [
+    {
+     "ptr": "/retractions/0/class",
+     "eq": "safety"
+    },
+    {
+     "ptr": "/health/safe",
+     "eq": "no"
+    },
+    {
+     "ptr": "/health/why",
+     "contains": "ack_safety"
+    }
+   ]
+  },
+  {
+   "as": "desk-a",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "update",
+      "id": "FT-1",
+      "expected_version": "$v:FT-1",
+      "set": {
+       "subject": "Pump breaker (40A)"
+      }
+     }
+    ],
+    "session": "$s1"
+   },
+   "golden": true,
+   "error": true,
+   "expect": [
+    {
+     "ptr": "/error/code",
+     "eq": "orient_required"
+    },
+    {
+     "ptr": "/error/reasons",
+     "eq": [
+      "ack_safety"
+     ]
+    }
+   ]
+  },
+  {
+   "as": "desk-a",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "update",
+      "id": "FT-2",
+      "expected_version": "$v:FT-2",
+      "set": {
+       "subject": "Paint the gate"
+      }
+     }
+    ],
+    "session": "$s1"
+   },
+   "golden": true
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1",
+    "reconcile": {
+     "ack": [
+      "$r1"
+     ]
+    }
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/reconcile/acked",
+     "contains": "$r1"
+    }
+   ]
+  },
+  {
+   "as": "desk-a",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "update",
+      "id": "FT-1",
+      "expected_version": "$v:FT-1",
+      "set": {
+       "subject": "Pump breaker (40A)"
+      }
+     }
+    ],
+    "session": "$s1"
+   },
+   "golden": true
+  }
+ ]
+}

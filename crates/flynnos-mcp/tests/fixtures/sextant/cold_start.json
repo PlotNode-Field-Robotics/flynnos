@@ -1,0 +1,109 @@
+{
+ "config": {
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ],
+  "goal": "Keep the shed solar running."
+ },
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Wire the shed",
+       "status": "todo"
+      }
+     },
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Paint the fence",
+       "status": "todo"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "golden": true,
+   "order": [
+    "\"v\":",
+    "\"home_zone\":",
+    "\"model_v\":",
+    "\"model\":",
+    "\"rules_v\":",
+    "\"rules\":",
+    "\"goal\":",
+    "\"marker\":",
+    "\"session\":",
+    "\"actor\":",
+    "\"now_local\":",
+    "\"today\":",
+    "\"health\":",
+    "\"retractions\":",
+    "\"retractions_total\":",
+    "\"you\":",
+    "\"others\":",
+    "\"needs_flynn_total\":",
+    "\"needs_flynn\":",
+    "\"projects\":",
+    "\"decisions_since\":",
+    "\"changes\":",
+    "\"next\":",
+    "\"counts\":",
+    "\"in_progress\":",
+    "\"blocked\":",
+    "\"dangling_total\":",
+    "\"card\":",
+    "\"cut\":"
+   ],
+   "expect": [
+    {
+     "ptr": "/session",
+     "starts": "s-1-"
+    },
+    {
+     "ptr": "/rules",
+     "eq": []
+    },
+    {
+     "ptr": "/rules_v",
+     "eq": "r-4f53cda1"
+    },
+    {
+     "ptr": "/health/card",
+     "eq": "signed"
+    },
+    {
+     "ptr": "/card/sig",
+     "exists": true
+    },
+    {
+     "ptr": "/cut",
+     "eq": []
+    },
+    {
+     "ptr": "/actor/known",
+     "eq": true
+    }
+   ],
+   "capture": {
+    "$s1": "/session"
+   }
+  }
+ ]
+}

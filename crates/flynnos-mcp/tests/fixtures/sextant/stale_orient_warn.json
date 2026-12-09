@@ -1,0 +1,38 @@
+{
+ "config": {
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ],
+  "gate": "warn"
+ },
+ "steps": [
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$s1": "/session"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "apply",
+   "args": {
+    "ops": [
+     {
+      "op": "capture",
+      "subject": "Shed light"
+     }
+    ],
+    "session": "$s1"
+   },
+   "advance_ms": 18000000,
+   "golden": true
+  }
+ ]
+}

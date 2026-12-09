@@ -1,0 +1,113 @@
+{
+ "config": {
+  "principals": [
+   "desk-a",
+   "desk-b",
+   "setup"
+  ],
+  "exempt_agents": [
+   "setup"
+  ]
+ },
+ "steps": [
+  {
+   "as": "setup",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Wire the shed",
+       "status": "todo"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "golden": true,
+   "capture": {
+    "$s1": "/session",
+    "$m1": "/marker"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "brief",
+   "args": {},
+   "capture": {
+    "$sb": "/session"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Add a battery",
+       "status": "todo"
+      }
+     }
+    ],
+    "session": "$sb"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {},
+   "golden": true,
+   "capture": {
+    "$s2": "/session"
+   }
+  },
+  {
+   "as": "desk-b",
+   "call": "plan_apply",
+   "args": {
+    "ops": [
+     {
+      "op": "create",
+      "kind": "task",
+      "fields": {
+       "subject": "Add a charger",
+       "status": "todo"
+      }
+     }
+    ],
+    "session": "$sb"
+   }
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s1"
+   },
+   "golden": true,
+   "expect": [
+    {
+     "ptr": "/changes/since",
+     "eq": "$m1"
+    }
+   ]
+  },
+  {
+   "as": "desk-a",
+   "call": "brief",
+   "args": {
+    "session": "$s2"
+   },
+   "golden": true
+  }
+ ]
+}

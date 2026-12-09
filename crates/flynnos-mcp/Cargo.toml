@@ -82,3 +82,6 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 flynnos-tron = { path = "../flynnos-tron", features = ["conformance"] }
 # The remote router tests: a cheap PIN cost.
 flynnos-auth = { path = "../flynnos-auth", features = ["test-util"] }
+# The golden fixtures (tests/sextant_golden.rs) need one owner-confirmed rule
+# to prove item text cannot reach `rules`; only tests turn this feature on.
+flynnos-sextant = { path = "../flynnos-sextant", features = ["owner-mint"] }
