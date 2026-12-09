@@ -2,7 +2,7 @@
 id: flynnos-periscope run
 kind: cli
 summary: flynnos-periscope run --config FILE
-spec_hash: 2de7893553dc89a0
+spec_hash: f114dfe3ae8349ec
 ---
 
 # flynnos-periscope run
@@ -29,11 +29,27 @@ token_file = "/etc/flynnos/secrets/github-example-user"
 "example-org/app" = "core"                             # owner/name = team; 1 to 20 repositories
 "example-org/site" = "core"
 "example-user/tool" = "lab"
+
+[ledger]                                               # optional: write links and comments
+door = ["/usr/bin/ssh", "-F", "/var/lib/flynnos-periscope/door/config", "flynnos-periscope-door"]
+events_ticket = "FT-1"                                 # optional: one comment per meaningful event
 ```
 
 A fine-grained GitHub token reads one owner's repositories only, so each `[[tokens]]` entry names its owner (a user or an organisation; upper and lower case are the same) and each repository is read with its owner's token. An owner may be listed once. A top-level `token_file = "..."` is the default token: it reads every repository whose owner has no `[[tokens]]` entry, so an older config with just `token_file` and no `[[tokens]]` still works unchanged. The config is refused when a repository has no token (the error names the repository), when a `[[tokens]]` owner has no repository, or when a top-level `token_file` would read no repository.
 
 Each poll rewrites `state_dir/state.json` and adds one JSON line per new event to `state_dir/events.jsonl`. Both files are mode 0640 and `state_dir` is mode 0750, so the MCP hub's user can read them only if it is in the periscope user's group (add it, for example with `usermod -aG`); nobody else can. The service refuses a config that would send more than 4000 requests an hour in all (every repository x 5 lists x polls an hour, all tokens together, because GitHub's limit of 5000 an hour belongs to the account that made the tokens and they share it): with 20 repositories use `interval_s` of 90 or more, however many tokens they are split over.
+
+Besides pull requests and runs, `state.json` keeps the jobs of the newest unfinished runs (job, workflow, branch, status, runner, runner labels, start): what each runner is building now. Job lists are read only with the requests the cap leaves over (at most 10 a poll), so they never push a config over 4000 an hour; with 20 repositories every 90 seconds there is no room and no jobs are read. The file says it is outside data (`provenance`), and none of it is authority or goes into the ledger.
+
+With `[ledger]`, PERISCOPE also writes into the ledger, as its own agent `periscope`, through the normal tools:
+
+- **Auto-link**: a pull request (open, or merged) whose title, branch or body names `FT-12` gets the link `FT-12 references gh:owner/repo#N`. It reads the ticket first and links only when that link is not there yet.
+- **Merge comment**: when a pull request that names `FT-12` merges, it comments "PR owner/repo#N merged" with the title (outside text) on FT-12.
+- **Event lines**: with `events_ticket`, each meaningful event (a merge, main going red, main green again, a release) is also one comment on that ticket.
+
+It never closes, edits or moves a ticket: it only sends `get`, `comment`, and a plan whose only op is `link`. Each write has a stable key (and an idempotency key made from it), so nothing is written twice; the writes still to send wait in `state_dir/outbox.json` (at most 200, 20 sent a turn) and are retried while the ledger cannot be reached. A write the ledger refuses five times, or one for a ticket that does not exist, is dropped and logged.
+
+The door is a program run with its arguments (no shell), normally `ssh` to this machine's own sshd, so no new listener opens. On ARCADE: make a key for the service (`sudo -u flynnos-periscope ssh-keygen -q -t ed25519 -N '' -C 'flynnos-periscope door' -f /var/lib/flynnos-periscope/door/key`), add its public half to the `flynnos` account's `authorized_keys` locked to one command, `restrict,from="127.0.0.1",command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent periscope --read-only false" <key.pub>`, and write `/var/lib/flynnos-periscope/door/config` with a `Host flynnos-periscope-door` block (`HostName 127.0.0.1`, `User flynnos`, `IdentityFile` the key, `IdentitiesOnly yes`, `UserKnownHostsFile` a file in the same folder holding this machine's host key, `StrictHostKeyChecking yes`, `BatchMode yes`). `periscope` must not be listed as an import agent. To take the access away, remove that `authorized_keys` line.
 
 Each line of `events.jsonl` carries the event's dedupe `key`. Delivery is at least once: if the service stops between appending a line and saving `state.json`, the same event can be appended again after the restart, so a reader that acts on events should skip a `key` it has already seen.
 

@@ -12,6 +12,9 @@
 //! [repos]
 //! "example-org/app" = "core"                        # owner/name = team; 1..=20
 //! "example-user/tool" = "lab"
+//! [ledger]                                          # optional: write into the ledger
+//! door = ["/usr/bin/ssh", "-F", "/var/lib/flynnos-periscope/door/config", "flynnos-periscope-door"]
+//! events_ticket = "FT-1"                            # optional: one comment per meaningful event
 //! ```
 //!
 //! A fine-grained GitHub token covers one owner, so each `[[tokens]]` entry
@@ -42,6 +45,9 @@ pub const MAX_TOKEN_FILE: u64 = 4096;
 /// draws on that one pool. So the cap is for all tokens together; stay well
 /// inside it.
 pub const MAX_REQUESTS_PER_HOUR: u64 = 4000;
+
+/// The most job lists one poll reads, whatever the headroom.
+pub const MAX_JOB_READS: usize = 10;
 
 /// Requests an hour for `repos` repositories polled every `interval_s`
 /// seconds: five lists per repository per poll, rounded up.
@@ -77,6 +83,59 @@ pub struct OwnerToken {
     pub token_file: PathBuf,
 }
 
+/// `[ledger]`: how PERISCOPE reaches the ledger. The door is a program and
+/// its arguments (no shell), normally `ssh` to this machine's own sshd with
+/// a key whose forced command is `flynnos-mcp --agent periscope`: no new
+/// listener (RL-57), and every write is stamped `periscope`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LedgerCfg {
+    pub door: Vec<String>,
+    /// Where each meaningful event is also commented, if anywhere.
+    pub events_ticket: Option<String>,
+}
+
+/// The most arguments a door command may have.
+pub const MAX_DOOR_ARGS: usize = 16;
+
+fn parse_ledger(v: Option<toml::Value>) -> Result<Option<LedgerCfg>, String> {
+    let mut t = match v {
+        None => return Ok(None),
+        Some(toml::Value::Table(t)) => t,
+        Some(_) => return Err("`[ledger]` must be a table".into()),
+    };
+    let door: Vec<String> = match t.remove("door") {
+        Some(toml::Value::Array(a)) => a
+            .into_iter()
+            .map(|x| match x {
+                toml::Value::String(s) if !s.is_empty() && !s.contains('\0') => Ok(s),
+                _ => Err("ledger: `door` must be a list of non-empty strings".to_string()),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err("ledger: `door` must be a list of strings".into()),
+        None => return Err("ledger: `door` is required".into()),
+    };
+    if door.is_empty() || door.len() > MAX_DOOR_ARGS {
+        return Err(format!(
+            "ledger: `door` must have 1 to {MAX_DOOR_ARGS} parts"
+        ));
+    }
+    if !Path::new(&door[0]).is_absolute() {
+        return Err("ledger: the door's program must be an absolute path".into());
+    }
+    let events_ticket = match t.remove("events_ticket") {
+        None => None,
+        Some(toml::Value::String(s)) if crate::ledger::valid_ticket(&s) => Some(s),
+        Some(_) => return Err("ledger: `events_ticket` must be a ticket id like \"FT-12\"".into()),
+    };
+    if let Some(k) = t.keys().next() {
+        return Err(format!("ledger: unknown key `{}`", crate::clean(k)));
+    }
+    Ok(Some(LedgerCfg {
+        door,
+        events_ticket,
+    }))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub interval_s: u64,
@@ -86,6 +145,8 @@ pub struct Config {
     pub token_file: Option<PathBuf>,
     pub tokens: Vec<OwnerToken>,
     pub repos: Vec<RepoCfg>,
+    /// `[ledger]`, when PERISCOPE writes links and comments.
+    pub ledger: Option<LedgerCfg>,
 }
 
 fn abs_path(t: &mut toml::Table, key: &str) -> Result<Option<PathBuf>, String> {
@@ -162,6 +223,7 @@ impl Config {
         let state_dir = required(abs_path(&mut t, "state_dir")?, "state_dir")?;
         let token_file = abs_path(&mut t, "token_file")?;
         let tokens = parse_tokens(t.remove("tokens"))?;
+        let ledger = parse_ledger(t.remove("ledger"))?;
         let repos = match t.remove("repos") {
             Some(toml::Value::Table(r)) => r,
             Some(_) => return Err("`[repos]` must be a table of \"owner/name\" = \"team\"".into()),
@@ -201,6 +263,7 @@ impl Config {
             token_file,
             tokens,
             repos: out,
+            ledger,
         };
         cfg.check_tokens()?;
         cfg.check_rate()?;
@@ -318,6 +381,23 @@ impl Config {
 
     pub fn events_file(&self) -> PathBuf {
         self.state_dir.join("events.jsonl")
+    }
+
+    /// The ledger outbox: writes still to send, and the keys done.
+    pub fn outbox_file(&self) -> PathBuf {
+        self.state_dir.join("outbox.json")
+    }
+
+    /// Job lists one poll may read in all: what the rate cap leaves after
+    /// the five lists per repository, at most [`MAX_JOB_READS`]. So adding
+    /// jobs never makes a config the cap accepted send more than the cap.
+    pub fn job_budget(&self) -> usize {
+        let used = requests_per_hour(self.repos.len(), self.interval_s);
+        let spare_per_hour = MAX_REQUESTS_PER_HOUR.saturating_sub(used);
+        let per_poll = spare_per_hour * self.interval_s / 3600;
+        usize::try_from(per_poll)
+            .unwrap_or(usize::MAX)
+            .min(MAX_JOB_READS)
     }
 }
 
@@ -943,5 +1023,66 @@ token_file = "/etc/flynnos/secrets/github-example-user"
         assert_eq!(read(5), Some(b"12345".to_vec()));
         assert_eq!(read(4), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_ledger_section_is_checked() {
+        assert_eq!(Config::parse(OK).unwrap().ledger, None);
+        let with = |l: &str| Config::parse(&format!("{OK}[ledger]\n{l}\n"));
+        let c = with(
+            "door = [\"/usr/bin/ssh\", \"-F\", \"/var/lib/flynnos-periscope/door/config\", \"door\"]\nevents_ticket = \"FT-12\"",
+        )
+        .unwrap();
+        let l = c.ledger.unwrap();
+        assert_eq!(l.door.len(), 4);
+        assert_eq!(l.events_ticket.as_deref(), Some("FT-12"));
+        assert!(with("door = [\"/usr/bin/ssh\"]").unwrap().ledger.is_some());
+        for (bad, says) in [
+            ("", "`door` is required"),
+            ("door = []", "1 to 16"),
+            ("door = \"/usr/bin/ssh door\"", "list of strings"),
+            ("door = [\"ssh\", \"door\"]", "absolute path"),
+            ("door = [\"/usr/bin/ssh\", \"\"]", "non-empty"),
+            (
+                "door = [\"/usr/bin/ssh\"]\nevents_ticket = \"FT-01\"",
+                "ticket id",
+            ),
+            (
+                "door = [\"/usr/bin/ssh\"]\nclose = true",
+                "unknown key `close`",
+            ),
+        ] {
+            let e = with(bad).unwrap_err();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn job_reads_only_use_the_headroom_under_the_cap() {
+        let mut c = Config::parse(OK).unwrap();
+        // 2 repositories every 120 s: 300 an hour of 4000; plenty left
+        assert_eq!(c.job_budget(), MAX_JOB_READS);
+        // 20 repositories every 90 s: exactly the cap, nothing left
+        c.repos = (0..20)
+            .map(|i| RepoCfg::new(&format!("example-org/r{i}"), "core"))
+            .collect();
+        c.interval_s = 90;
+        assert_eq!(requests_per_hour(20, 90), MAX_REQUESTS_PER_HOUR);
+        assert_eq!(c.job_budget(), 0);
+        // whatever the budget, lists plus job reads stay within the cap
+        for n in 1..=MAX_REPOS {
+            for interval in [30, 60, 90, 120, 300, 3600] {
+                c.repos = (0..n)
+                    .map(|i| RepoCfg::new(&format!("example-org/r{i}"), "core"))
+                    .collect();
+                c.interval_s = interval;
+                if c.check_rate().is_err() {
+                    continue;
+                }
+                let per_hour = requests_per_hour(n, interval)
+                    + (c.job_budget() as u64 * 3600).div_ceil(interval);
+                assert!(per_hour <= MAX_REQUESTS_PER_HOUR, "{n} {interval}");
+            }
+        }
     }
 }

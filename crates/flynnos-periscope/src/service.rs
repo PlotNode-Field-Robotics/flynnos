@@ -270,6 +270,8 @@ pub fn poll_once(
     if let Err(e) = save_state(cfg, p) {
         eprintln!("periscope: cannot save state.json ({:?})", e.kind());
     }
+    // after the state is saved: the writes this poll calls for
+    crate::deliver::queue(cfg, p, &events);
     trouble
 }
 
@@ -395,13 +397,16 @@ pub fn run(cfg: &Config) -> Result<(), String> {
         .map_err(|e| format!("cannot make the state directory ({:?})", e.kind()))?;
     let mut http = https(read_tokens(cfg)?);
     let mut p = load_state(cfg);
+    p.set_job_budget(cfg.job_budget());
     let mut slots = slots(cfg);
     println!(
-        "periscope: start repos={} tokens={} interval_s={} saved_events={}",
+        "periscope: start repos={} tokens={} interval_s={} saved_events={} job_reads={} ledger={}",
         cfg.repos.len(),
         slots.len(),
         cfg.interval_s,
-        p.events().count()
+        p.events().count(),
+        cfg.job_budget(),
+        if cfg.ledger.is_some() { "on" } else { "off" }
     );
     let mut reload = |id: &TokenId| match cfg.token_path(id) {
         Some(path) => read_token(path),
@@ -419,6 +424,8 @@ pub fn run(cfg: &Config) -> Result<(), String> {
             now_ms(),
             &mut reload,
         );
+        // the ledger writes waiting (none unless `[ledger]` is set)
+        crate::deliver::turn(cfg);
         sleep_s(next.saturating_sub(start.elapsed().as_secs()));
     }
 }
@@ -469,6 +476,7 @@ mod tests {
             token_file: Some(dir.join("token")),
             tokens: vec![],
             repos: vec![RepoCfg::new("example/app", "core")],
+            ledger: None,
         }
     }
 
