@@ -340,11 +340,20 @@ fn noexec(_: &std::path::Path) -> bool {
 
 fn script(d: &TempDir, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let p = d.path().join("fake-worker.sh");
-    let mut f = std::fs::File::create(&p).unwrap();
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let p = d.path().join(format!("fake-worker-{n}.sh"));
+    // Write under a temp name, set the mode, close, then rename into place, so
+    // no write handle to the final path exists when anything execs it.
+    let tmp = d.path().join(format!(".fake-worker-{n}.tmp"));
+    let mut f = std::fs::File::create(&tmp).unwrap();
     writeln!(f, "#!/bin/sh\n{body}").unwrap();
+    f.set_permissions(std::fs::Permissions::from_mode(0o755))
+        .unwrap();
+    f.sync_all().unwrap();
     drop(f);
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, &p).unwrap();
     p
 }
 
@@ -554,6 +563,59 @@ fn a_job_waits_for_a_slot_no_longer_than_its_timeout() {
         "{out:?}"
     );
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+}
+
+/// R7 (FT-390): spawning a freshly written script from many threads never lets
+/// ETXTBSY reach the caller, even while another thread keeps writing files.
+#[cfg(target_os = "linux")]
+#[test]
+fn spawning_a_fresh_script_from_many_threads_never_fails_text_busy() {
+    let d = TempDir::new();
+    if !exec_ok(&d) {
+        return;
+    }
+    let w = fake(
+        script(&d, "echo '{}'"),
+        Limits {
+            max_concurrent: 8,
+            ..Limits::default()
+        },
+    );
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let noise = {
+        let (stop, dir) = (stop.clone(), d.path().to_path_buf());
+        std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut f = std::fs::File::create(dir.join(format!("noise{}", i % 8))).unwrap();
+                let _ = f.write_all(b"x");
+                i += 1;
+            }
+        })
+    };
+    let hs: Vec<_> = (0..4)
+        .map(|t| {
+            let (w, dir) = (w.clone(), d.path().to_path_buf());
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                for i in 0..13 {
+                    let p = dir.join(format!("in{t}-{i}"));
+                    std::fs::write(&p, b"x").unwrap();
+                    out.push(w.run(std::fs::File::open(p).unwrap(), "image/png"));
+                }
+                out
+            })
+        })
+        .collect();
+    let all: Vec<Outcome> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    noise.join().unwrap();
+    assert_eq!(all.len(), 52);
+    for o in &all {
+        if let Outcome::Failed { reason } = o {
+            assert!(!reason.contains("os error 26"), "{reason}");
+        }
+    }
 }
 
 /// A one-page PDF with the text "Hello FlynnOS", xref offsets exact.

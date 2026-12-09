@@ -248,6 +248,40 @@ impl Outcome {
     }
 }
 
+/// How many times a spawn is tried when the executable is momentarily busy.
+const SPAWN_TRIES: u32 = 5;
+/// The pause between those tries.
+const SPAWN_BACKOFF: Duration = Duration::from_millis(20);
+
+/// Start the worker. ETXTBSY ("text file busy", errno 26) is transient: some
+/// thread still holds a write handle to the executable (a concurrent fork
+/// inherited it, or a deploy is replacing the binary). Retry a few times with
+/// a short pause; any other error, or the last one, goes to the caller.
+fn spawn_retrying(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut tries = 1;
+    loop {
+        match cmd.spawn() {
+            Err(e) if is_text_busy(&e) && tries < SPAWN_TRIES => {
+                tries += 1;
+                std::thread::sleep(SPAWN_BACKOFF);
+            }
+            r => return r,
+        }
+    }
+}
+
+fn is_text_busy(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(26)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 fn failed(reason: impl Into<String>) -> Outcome {
     Outcome::Failed {
         reason: reason.into(),
@@ -332,8 +366,7 @@ impl Worker {
         if self.test_no_landlock {
             cmd.arg("--test-no-landlock");
         }
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn_retrying(&mut cmd)
             .map_err(|e| failed(format!("cannot start the worker: {e}")))?;
         let deadline = Instant::now() + self.limits.timeout;
         let max = match job {
