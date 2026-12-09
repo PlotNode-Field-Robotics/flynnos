@@ -1086,6 +1086,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-sextant"
+version = "0.1.0"
+dependencies = [
+ "flynnos-items",
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-tickets"
 version = "0.1.0"
 dependencies = [
