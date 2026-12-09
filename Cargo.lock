@@ -3351,6 +3351,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "small-model-canary"
+version = "0.1.0"
+dependencies = [
+ "disc-sha256",
+ "flynnos-mcp",
+ "serde_json",
+]
+
+[[package]]
 name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

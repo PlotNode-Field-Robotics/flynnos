@@ -1,0 +1,219 @@
+# Small-model canary (FT-194, design R11). NOT a required check and never blocks
+# a pull request: it runs on a schedule and on dispatch.
+#
+# A small model (llama.cpp on a free runner, the Smoke Runner approach from
+# rafe-walker/gguf-runner-smoke) reads the MCP tool descriptions and a synthetic
+# sample brief and answers ten fixed questions. If small models start failing,
+# the MCP surface got too complicated. The questions, their exact answers and the
+# scorer are plain Rust in tools/small-model-canary; the model's text counts only
+# after those deterministic checks.
+#
+#   canary   build the pack, run the model, score, write the job summary, upload
+#            the result JSON. contents: read only.
+#   report   the only job with issues: write. Opens or updates the issue
+#            "nightly: small-model canary" (label `nightly`) when the score is
+#            below the threshold, fell against the last successful run, or the
+#            canary did not run; closes it again when the score is back.
+name: small-model-canary
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: small-model-canary
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  # llama.cpp, pinned like gguf-runner-smoke's pins.json (release b12904, x86_64).
+  LLAMA_URL: https://github.com/ggml-org/llama.cpp/releases/download/b12904/llama-b12904-bin-ubuntu-x64.tar.gz
+  LLAMA_SHA256: dfd0b9b20996157d7a783b2bbe54462fdeb6544de0136769f931f05cd1cbfa65
+  # The model: Qwen3.5 4B, Q4_K_M, Apache-2.0, pinned to one revision and one sha256
+  # (the values in gguf-runner-smoke's v3/models.json for `qwen35-4b`).
+  MODEL_ID: qwen35-4b
+  MODEL_URL: https://huggingface.co/bartowski/Qwen_Qwen3.5-4B-GGUF/resolve/4168f45a16a1290d65a4ec0fa312ae917a4c15d6/Qwen_Qwen3.5-4B-Q4_K_M.gguf
+  MODEL_SHA256: 13c16f426047e2de38cd075bdade4a7bcbc8c774384876f677740cda65f8a983
+
+jobs:
+  canary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build the pack (tool descriptions and the sample brief)
+        run: |
+          mkdir -p "$RUNNER_TEMP/canary/answers"
+          cargo run --locked -q -p small-model-canary -- pack --out "$RUNNER_TEMP/canary/pack"
+
+      - name: Fetch llama.cpp and the model (both checked against their sha256)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fL --retry 5 --retry-delay 2 -o llama.tgz "$LLAMA_URL"
+          echo "$LLAMA_SHA256  llama.tgz" | sha256sum -c -
+          mkdir llama && tar --no-same-owner -xzf llama.tgz -C llama
+          curl -fL --retry 5 --retry-delay 5 -o model.gguf "$MODEL_URL"
+          echo "$MODEL_SHA256  model.gguf" | sha256sum -c -
+          ls -lh model.gguf
+
+      - name: Start the model server (CPU, one slot, thinking off)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          bin=$(find llama -name llama-server -type f | head -n 1)
+          test -n "$bin"
+          chmod +x "$(dirname "$bin")"/llama-*
+          libdir="$PWD/$(dirname "$bin")"
+          export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          nohup "$PWD/$bin" -m model.gguf --host 127.0.0.1 --port 8080 -ngl 0 -t "$(nproc)" \
+            -c 8192 -np 1 --reasoning off --reasoning-budget 0 --no-webui \
+            > "$RUNNER_TEMP/canary/server.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/server.pid"
+          for _ in $(seq 1 120); do
+            if curl -sf http://127.0.0.1:8080/health > /dev/null; then echo "server up"; exit 0; fi
+            sleep 5
+          done
+          echo "::error::the model server did not come up"
+          tail -n 40 "$RUNNER_TEMP/canary/server.log"
+          exit 1
+
+      - name: Ask the questions
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/canary"
+          while IFS= read -r line; do
+            id=$(jq -r .id <<< "$line")
+            echo "ask $id"
+            # A failed request leaves no answer file: the scorer counts it as a fail.
+            jq -c .body <<< "$line" | curl -sS --max-time 600 -o "answers/$id.json" \
+              -H 'Content-Type: application/json' -d @- http://127.0.0.1:8080/v1/chat/completions || true
+          done < pack/requests.jsonl
+
+      - name: Score (deterministic; always exits 0 for a low score)
+        run: |
+          cargo run --locked -q -p small-model-canary -- score \
+            --answers "$RUNNER_TEMP/canary/answers" --model "$MODEL_ID" \
+            --out "$RUNNER_TEMP/canary/result.json" --summary "$RUNNER_TEMP/canary/summary.md"
+          cat "$RUNNER_TEMP/canary/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop the server
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/server.pid" ]; then kill "$(cat "$RUNNER_TEMP/server.pid")" || true; fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: canary-result
+          path: |
+            ${{ runner.temp }}/canary/result.json
+            ${{ runner.temp }}/canary/summary.md
+            ${{ runner.temp }}/canary/answers
+            ${{ runner.temp }}/canary/pack/questions.json
+            ${{ runner.temp }}/canary/server.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  report:
+    needs: [canary]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read # find and download the last successful run's result
+      issues: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: canary-result
+          path: ${{ runner.temp }}/now
+        continue-on-error: true
+
+      - name: Compare with the last run and file the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANARY_RESULT: ${{ needs.canary.result }}
+        run: |
+          set -uo pipefail
+          repo="$GITHUB_REPOSITORY"
+          run_url="$GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID"
+          title="nightly: small-model canary"
+          now="$RUNNER_TEMP/now/result.json"
+          prev="$RUNNER_TEMP/prev/result.json"
+
+          # The last successful run's result (this run is still in progress).
+          prev_id=$(gh run list --repo "$repo" --workflow small-model-canary.yml --status success \
+            --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)
+          if [ -n "$prev_id" ]; then
+            gh run download "$prev_id" --repo "$repo" -n canary-result -D "$RUNNER_TEMP/prev" 2>/dev/null || true
+            # the artifact keeps its folder layout: find the file
+            found=$(find "$RUNNER_TEMP/prev" -name result.json 2>/dev/null | head -n 1)
+            if [ -n "$found" ] && [ "$found" != "$prev" ]; then mkdir -p "$(dirname "$prev")"; cp "$found" "$prev"; fi
+          fi
+          found=$(find "$RUNNER_TEMP/now" -name result.json 2>/dev/null | head -n 1)
+          if [ -n "$found" ] && [ "$found" != "$now" ]; then cp "$found" "$now"; fi
+
+          reason=""
+          if [ ! -s "$now" ]; then
+            reason="The canary did not produce a result (the canary job ended as: ${CANARY_RESULT:-unknown})."
+          else
+            correct=$(jq -r .correct "$now"); total=$(jq -r .total "$now")
+            if [ "$(jq -r .below_threshold "$now")" = "true" ]; then
+              reason="Score $correct/$total is below the threshold of $(jq -r '.threshold * 100 | floor' "$now")%."
+            fi
+            if [ -s "$prev" ] \
+              && [ "$(jq -r .pack_hash "$now")" = "$(jq -r .pack_hash "$prev")" ] \
+              && [ "$(jq -r .model "$now")" = "$(jq -r .model "$prev")" ] \
+              && [ "$correct" -lt "$(jq -r .correct "$prev")" ]; then
+              reason="$reason Score fell from $(jq -r .correct "$prev") to $correct (same pack, same model)."
+            fi
+          fi
+          echo "reason: ${reason:-none}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          gh label create nightly --repo "$repo" --color D93F0B --description "Findings from non-blocking nightly jobs" 2>/dev/null || true
+          num=$(TITLE="$title" gh issue list --repo "$repo" --label nightly --state open --limit 100 --json number,title \
+            --jq 'map(select(.title == env.TITLE))[0].number // empty')
+
+          if [ -n "$reason" ]; then
+            {
+              echo "The small-model canary found something. Small models read the MCP tool descriptions and a sample brief and answer fixed questions; if they start failing, the MCP surface got too complicated. Run: $run_url"
+              echo
+              echo "$reason"
+              if [ -s "$now" ]; then
+                echo
+                echo "| question | expected | answer | judged |"
+                echo "|---|---|---|---|"
+                jq -r '.results[] | "| \(.id) | `\(.expected)` | `\(.answer | gsub("`"; "'"'"'") | gsub("\\|"; "/"))` | \(.how) |"' "$now"
+              fi
+              echo
+              echo "Never blocks a merge. Answers are the model's own text, judged by the deterministic scorer in tools/small-model-canary. Dispatch: gh workflow run small-model-canary.yml"
+            } > "$RUNNER_TEMP/body.md"
+            if [ -n "$num" ]; then
+              gh issue edit "$num" --repo "$repo" --body-file "$RUNNER_TEMP/body.md"
+              gh issue comment "$num" --repo "$repo" --body "Still failing or fell again. Run: $run_url"
+            else
+              gh issue create --repo "$repo" --label nightly --title "$title" --body-file "$RUNNER_TEMP/body.md"
+            fi
+          elif [ -n "$num" ]; then
+            gh issue comment "$num" --repo "$repo" --body "Score is back at or above the threshold and did not fall: $(jq -r .correct "$now")/$(jq -r .total "$now"). Closing. Run: $run_url"
+            gh issue close "$num" --repo "$repo"
+          fi
