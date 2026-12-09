@@ -35,6 +35,9 @@ pub struct Runtime {
     pub up: flynnos_devices::health::Board,
     /// The interim owner proof: local root on the owner socket.
     pub local_root: Arc<crate::owner::LocalRoot>,
+    /// Orientation: the operational store and the anchor card, if the store
+    /// opened (the service runs on without it).
+    pub sextant: Option<Arc<crate::sextant::Service>>,
 }
 
 /// How often the remote listener checks the config file for client changes.
@@ -113,6 +116,17 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         ));
     }
     handles.extend(start_log_sources(rt));
+    if let Some(svc) = &rt.sextant {
+        let reader = rt.tron.reader();
+        let head = Box::new(move || reader.read(|v, _| (v.last_seq, crate::sextant::rules_now(v))));
+        match crate::sextant::spawn(Arc::clone(svc), head, rt.shutdown.clone()) {
+            Ok(h) => handles.push(h),
+            Err(e) => logging::warn(
+                "sextant card thread did not start",
+                &[("error", &e.to_string())],
+            ),
+        }
+    }
     Ok(handles)
 }
 
@@ -152,6 +166,10 @@ fn serve_mcp_socket(
     )
     .with_logs(Arc::clone(&rt.logs))
     .with_system(system, true);
+    let core = match &rt.sextant {
+        Some(x) => core.with_sextant(Arc::clone(&x.sextant)),
+        None => core,
+    };
     // the blob store beside the ledger; base64 uploads only (no path roots
     // are configured on the service yet)
     let core = match ledger.parent() {
@@ -271,6 +289,10 @@ fn serve_remote(
     )
     .with_logs(Arc::clone(&rt.logs))
     .with_system(system, true);
+    let core = match &rt.sextant {
+        Some(x) => core.with_sextant(Arc::clone(&x.sextant)),
+        None => core,
+    };
     let core = Arc::new(match &rt.devices {
         Some(h) => core.with_devices(Arc::clone(h)).with_up(rt.up.clone()),
         None => core.with_up(rt.up.clone()),
@@ -536,7 +558,21 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         ],
     );
 
+    // Orientation: sessions' operational store and the signed card. A store
+    // that cannot open turns it off; the rest of the service runs on.
+    let sextant = match crate::sextant::Service::open(data, &ctx.config) {
+        Ok(s) => Some(Arc::new(s)),
+        Err(e) => {
+            logging::error("sextant off", &[("error", &e)]);
+            None
+        }
+    };
     let status = Status::new();
+    status.set_card(
+        sextant
+            .as_ref()
+            .map_or(crate::sextant::CardState::Off, |s| s.card_state()),
+    );
     status.set_store(opened.summary.records, opened.summary.head_seq);
     let rt = Runtime {
         tron: Arc::new(tron),
@@ -549,6 +585,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         devices,
         up: flynnos_devices::health::Board::new(),
         local_root,
+        sextant,
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);

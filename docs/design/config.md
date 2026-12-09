@@ -51,6 +51,39 @@ runs = ["flynnosd"]
 - **`flynnos migrate`** writes a first `flynnos.toml` from today's `flynnosd.toml` and PORTAL file, so nothing is retyped (the first generation is recorded as `adopt`).
 - **The `flynnos` command:** `check`, `show`, `apply`, `rollback`, `gen list | gen show`, `keep`, `revert-due`, `revert-now`, `migrate`. Each has a GEM page.
 
+### 2.1 Orientation: `[sextant]` and the six surface keys
+
+`[service.sextant]` in `flynnos.toml` becomes `[sextant]` in `flynnosd.toml`. Every key has a default, so an absent section behaves like the block below. The gate starts at `warn` and is never defaulted to `enforce`; changing it is a RESTART line, not a NEEDS-YES one.
+
+```toml
+[service.sextant]
+gate = "warn"                  # off | warn | enforce
+stale_after_min = 240          # 1..10080
+stale_after_events = 200       # 1..1000000
+drift_quiet = 20               # 1..1000000
+retention_days = 90            # 1..3650
+budget_default = 8000          # 400..100000
+goal = ""                      # owner text on the card, one line, up to 200 characters
+principals = ["desk-a", "desk-b", "code", "hook", "phone", "runner"]
+exempt_agents = []
+card_key = "sextant-card-key"  # the secret's NAME; the value never appears in a config file
+```
+
+The card key is made once on ARCADE, as the service's user, with `flynnosd sextant keygen` (`--rotate` replaces it and keeps the old public key listed). It prints only the key id and the public key; the seed stays in `<data>/secrets/` and is never exported or backed up.
+
+Each surface connects with its own key, so its name is fixed by the forced command, never by the caller. The six lines (placeholders only: a real public key and the real data path are filled in on ARCADE, never written here):
+
+```text
+restrict,command="/usr/local/bin/flynnos-mcp --data <data dir>/disc.seg --agent desk-a"  ssh-ed25519 <PUBLIC-KEY-DESK-A> desk-a
+restrict,command="/usr/local/bin/flynnos-mcp --data <data dir>/disc.seg --agent desk-b"  ssh-ed25519 <PUBLIC-KEY-DESK-B> desk-b
+restrict,command="/usr/local/bin/flynnos-mcp --data <data dir>/disc.seg --agent code"    ssh-ed25519 <PUBLIC-KEY-CODE> code
+restrict,command="/usr/local/bin/flynnos-mcp --data <data dir>/disc.seg --agent hook"    ssh-ed25519 <PUBLIC-KEY-HOOK> hook
+restrict,command="/usr/local/bin/flynnos-mcp --data <data dir>/disc.seg --agent phone"   ssh-ed25519 <PUBLIC-KEY-PHONE> phone
+restrict,command="/usr/local/bin/flynnos-mcp --data <data dir>/disc.seg --agent runner"  ssh-ed25519 <PUBLIC-KEY-RUNNER> runner
+```
+
+A name that is not in `principals` is still served, and health says `unknown_principal`. PORTAL keeps its own `--human` line (§1).
+
 ## 3. The split of who says yes: `plan::RULES` (F-036 #1)
 
 `flynnos apply` previews every changed line and marks what it needs: `LIVE` (nothing), `RELOAD` (reload the view), `RESTART` (restart the service) or `NEEDS-YES` (Flynn's yes). **Claude applies config changes itself.** Only these wait for Flynn:
