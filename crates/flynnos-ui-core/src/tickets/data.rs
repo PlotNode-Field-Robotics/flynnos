@@ -266,19 +266,6 @@ pub const KINDS: &[KindInfo] = &[
         ],
     },
     KindInfo {
-        name: "decision",
-        statuses: &[
-            ("proposed", Todo),
-            ("discussing", Active),
-            ("decided", Done),
-            ("rejected", Canceled),
-        ],
-        fields: &[
-            f("options", "options", FieldType::TextList, false),
-            f("outcome", "outcome", FieldType::Text, false),
-        ],
-    },
-    KindInfo {
         name: "epic",
         statuses: &[
             ("backlog", Backlog),

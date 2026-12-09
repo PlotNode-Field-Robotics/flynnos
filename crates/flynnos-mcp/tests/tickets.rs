@@ -138,7 +138,7 @@ fn registries_computed_fields_and_brief() {
     let g = ok(&c, "get", json!({"ids":["@kinds","@categories","@tags"]}));
     let items = g["items"].as_array().unwrap();
     assert_eq!(items.len(), 3, "{g}");
-    assert_eq!(items[0]["fields"]["kinds"].as_array().unwrap().len(), 11);
+    assert_eq!(items[0]["fields"]["kinds"].as_array().unwrap().len(), 10);
     assert_eq!(items[1]["fields"]["default"], json!("unsorted"));
     assert_eq!(items[2]["fields"]["tags"][0], json!(["solar", 1]));
     // computed fields filter, show and order

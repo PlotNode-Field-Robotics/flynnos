@@ -95,10 +95,23 @@ pub fn split_id(id: u64) -> Option<(String, u64)> {
     code_prefix(code_of(id)).map(|p| (p, n))
 }
 
-/// The display form, `FT-21`.
+/// Prefixes whose numbers show padded to a fixed width, so a decision keeps
+/// the number every doc and commit already cites (`F-058`). Only these two;
+/// every other id shows its bare number.
+pub const PADDED: &[(&str, usize)] = &[("F", 3), ("D", 3)];
+
+/// The display width of `prefix`' numbers (0 = unpadded).
+pub fn pad_width(prefix: &str) -> usize {
+    PADDED
+        .iter()
+        .find(|(p, _)| *p == prefix)
+        .map_or(0, |(_, w)| *w)
+}
+
+/// The display form, `FT-21`; `F-058` and `D-084` for the padded prefixes.
 pub fn display(id: u64) -> String {
     match split_id(id) {
-        Some((p, n)) => format!("{p}-{n}"),
+        Some((p, n)) => format!("{p}-{n:0w$}", w = pad_width(&p)),
         None => format!("?-{id}"),
     }
 }
@@ -137,6 +150,16 @@ mod tests {
                 assert!(seen.insert(prefix_code(&p).unwrap()), "collision on {p}");
             }
         }
+    }
+
+    #[test]
+    fn decisions_display_padded_and_nothing_else_does() {
+        assert_eq!(display(make_id("F", 58).unwrap()), "F-058");
+        assert_eq!(display(make_id("F", 1234).unwrap()), "F-1234");
+        assert_eq!(display(make_id("D", 7).unwrap()), "D-007");
+        assert_eq!(display(make_id("FT", 12).unwrap()), "FT-12");
+        assert_eq!(display(make_id("RL", 5).unwrap()), "RL-5");
+        assert_eq!(pad_width("AS"), 0);
     }
 
     #[test]

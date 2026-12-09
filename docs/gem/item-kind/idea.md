@@ -2,9 +2,15 @@
 id: idea
 kind: item-kind
 summary: item kind `idea`
-spec_hash: d7eed6ab4e10e612
+spec_hash: 337e6fd61a05608f
 ---
 
 # idea
 
-TODO: write: a one-line plain-words explanation, two or three examples, and the why.
+An idea (`FT-n`) is a thought saved so it is not lost. It has no children, and it is the kind a quick `capture` creates.
+
+All ticket kinds share the fields `subject`* (one line), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on` (required while waiting). `get @kinds` lists each kind's statuses and extra fields.
+
+Statuses: new, exploring, parked, promoted, dropped. Example: `{"op":"capture","subject":"Shed light on a timer"}`.
+
+Why: capturing must cost one line, so ideas get their own kind that can later be promoted to a real task.

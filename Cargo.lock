@@ -1035,6 +1035,7 @@ dependencies = [
  "flynnos-platform",
  "flynnos-preview",
  "flynnos-projects",
+ "flynnos-records",
  "flynnos-sextant",
  "flynnos-tickets",
  "flynnos-tron",
@@ -1090,6 +1091,21 @@ dependencies = [
  "disc",
  "disc-store-file",
  "flynnos-items",
+ "flynnos-tickets",
+ "flynnos-tron",
+ "serde_json",
+]
+
+[[package]]
+name = "flynnos-records"
+version = "0.1.0"
+dependencies = [
+ "disc",
+ "disc-store-file",
+ "flynnos-assets",
+ "flynnos-codex",
+ "flynnos-items",
+ "flynnos-projects",
  "flynnos-tickets",
  "flynnos-tron",
  "serde_json",
@@ -1326,6 +1342,7 @@ dependencies = [
  "flynnos-items",
  "flynnos-mcp",
  "flynnos-projects",
+ "flynnos-records",
  "flynnos-tickets",
  "flynnos-ui-core",
  "flynnosd",

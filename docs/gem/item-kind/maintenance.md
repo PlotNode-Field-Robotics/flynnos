@@ -2,19 +2,15 @@
 id: maintenance
 kind: item-kind
 summary: item kind `maintenance`
-spec_hash: 43d65fc99ed5b0a5
+spec_hash: b2ba34543f4dc85b
 ---
 
 # maintenance
 
-A maintenance ticket is work done to keep a thing working: an oil change, a filter swap, a firmware update on a charge controller.
+Maintenance (`FT-n`) is upkeep of something that is owned: service, replace, inspect.
 
-It is always `about` an asset (CLU `TK-003`, enforced): the link goes in the same op that makes it.
+All ticket kinds share the fields `subject`* (one line), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on` (required while waiting). `get @kinds` lists each kind's statuses and extra fields.
 
-- `{"op":"create","kind":"maintenance","fields":{"subject":"oil change"},"links":[{"type":"about","to":"AS-7"}]}`
-- A task becoming maintenance: `[{"op":"update","id":"FT-12","expected_version":"v:2","set":{"kind":"maintenance"}},{"op":"link","from":"FT-12","type":"about","to":"AS-7"}]`
-- No asset yet? Find it (`find {"kinds":["asset"],"text":"truck"}`), create it, or use a `task` or `chore` instead.
+Extra fields: `parts` (a list) and `cost`. Statuses: todo, scheduled, doing, waiting_parts, done, skipped. Example: `{"op":"create","kind":"maintenance","fields":{"subject":"Change the oil","parts":["filter"]}}`.
 
-Statuses: todo, scheduled, doing, waiting_parts, done, skipped. Extra fields: `parts` and `cost`.
-
-Why: "everything done to the truck" is the asset's `log`, and meter-based series (every 5,000 miles) need the asset; a maintenance ticket with no asset falls out of both.
+Why: upkeep waits for parts and dates, so it has statuses for that.

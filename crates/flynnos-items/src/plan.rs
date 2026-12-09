@@ -408,6 +408,13 @@ pub fn parse_id(schema: &dyn Schema, s: &str) -> Result<u64, String> {
             example_id(schema)
         ));
     };
+    // `F-58` and `F-058` are one id; leading zeros are refused everywhere
+    // else (`FT-012` is not an id)
+    let n = match crate::ids::pad_width(&prefix) {
+        0 => n,
+        w if n.len() == w && n.starts_with('0') => n.trim_start_matches('0'),
+        _ => n,
+    };
     if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || n.len() > 15 || n.starts_with('0')
     {
         return Err(format!(

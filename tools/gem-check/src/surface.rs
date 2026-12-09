@@ -89,6 +89,7 @@ pub fn collect() -> Vec<Item> {
                 flynnos_projects::ProjectSchema::default(),
             ))
         })
+        .and_then(|r| r.with(std::sync::Arc::new(flynnos_records::RecordSchema::default())))
         .expect("the default plugins register");
     registries(&mut v, &schema);
     kinds(&mut v, &schema);

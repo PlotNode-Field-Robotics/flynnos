@@ -98,7 +98,7 @@ batch([
     {**create("$m1", "maintenance", "Replace air filter on the generator", status="todo",
               tags=["generator"]), "links": [{"type": "about", "to": "AS-1"}]},
     create("$bd", "build", "Home Assistant energy panel", status="todo", tags=["monitoring"]),
-    create("$d1", "decision", "Lithium or lead-acid for the shed bank?", status="proposed", tags=["solar"]),
+    create("$d1", "task", "Lithium or lead-acid for the shed bank?", status="backlog", tags=["solar"]),
     create("$i1", "idea", "Audible alarm when the bank drops under 20%"),
     create("$i2", "idea", "Weather-aware charge schedule"),
     {"op": "ask", "fields": {"subject": "Which breaker size for the inverter feed?",
