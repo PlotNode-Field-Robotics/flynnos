@@ -708,6 +708,7 @@ fn a_short_or_damaged_read_fails_with_the_record_class() {
     import_chain(&s, &base, None);
     let bare = seed(&base, |_| {});
     let c = cfg(&base, &bare, Mode::Verify);
+    let lock = copy::acquire(&c).unwrap();
     for (mode, want) in [
         (1u8, "results"),
         (2, "short"),
@@ -720,7 +721,6 @@ fn a_short_or_damaged_read_fails_with_the_record_class() {
             mode,
             briefs: 0,
         };
-        let lock = copy::acquire(&c).unwrap();
         let e = copy::run(&mut d, &c, &opts(), &mut new_git(&c), &lock).unwrap_err();
         match &e {
             CopyError::Read { kind, why } => {
@@ -738,7 +738,6 @@ fn a_short_or_damaged_read_fails_with_the_record_class() {
         mode: 4,
         briefs: 0,
     };
-    let lock = copy::acquire(&c).unwrap();
     let e = copy::run(&mut d, &c, &opts(), &mut new_git(&c), &lock).unwrap_err();
     assert!(matches!(e, CopyError::Snapshot), "{e}");
     // nothing was written anywhere
