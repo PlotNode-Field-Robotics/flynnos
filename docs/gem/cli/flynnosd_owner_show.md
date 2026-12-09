@@ -18,8 +18,8 @@ sudo flynnosd owner confirm PRC-3 sha256:<the digest it printed>
 Lines starting `!!!` need your eye before you confirm:
 
 - `allowed-tools` is set (the skill asks to run tools without asking);
-- hidden characters (zero-width, bidi, tag, private-use or control) are in the text: each is printed as `<U+XXXX>`. Do not confirm such a procedure;
-- a file is binary and not shown, with its size and hash;
+- hidden characters (zero-width, bidi, tag, private-use, control, or a carriage return that is not before a newline) are in the text: each is printed as `<U+XXXX>`. Do not confirm such a procedure;
+- a file cannot be shown (not UTF-8 text, over 1 MiB, or missing), with its size and hash: it is refused when served, so do not confirm;
 - the `SKILL.md` fails the check, or names another procedure;
 - the record's digest is not its own.
 

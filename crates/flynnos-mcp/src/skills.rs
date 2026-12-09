@@ -60,19 +60,27 @@ where
         Ok(bytes)
     }
 
-    /// Every text file of a version other than `SKILL.md` has no hidden
-    /// characters (checked again on every serve: the plan check is not the
-    /// only door a record comes through).
-    fn other_files_ok(&self, files: &[procedure::ManifestFile], who: &Ident) -> Result<(), String> {
+    /// Every file of a version other than `SKILL.md` is UTF-8 text of at
+    /// most 1 MiB with no hidden characters (checked again on every serve:
+    /// the plan check is not the only door a record comes through). A
+    /// version that passed is remembered by its digest.
+    fn other_files_ok(
+        &self,
+        digest: &str,
+        files: &[procedure::ManifestFile],
+        who: &Ident,
+    ) -> Result<(), String> {
+        let key = format!("files:{digest}");
+        if passed(&key) {
+            return Ok(());
+        }
         for f in files.iter().filter(|f| f.path != SKILL_FILE) {
-            if f.size > procedure::MAX_TEXT_FILE {
-                continue; // not text by its extension (files_of refuses that)
-            }
             let bytes = self
                 .blob_bytes(&f.sha256, who, procedure::MAX_TEXT_FILE)
                 .map_err(|m| format!("{}: {m}", f.path))?;
             procedure::check_file(&f.path, &bytes)?;
         }
+        pass(key);
         Ok(())
     }
 
@@ -129,7 +137,7 @@ where
             Ok(f) => f,
             Err(m) => return Some(refuse(format!("{SKILL_FILE}: {m}"))),
         };
-        if let Err(m) = self.other_files_ok(&s.files, who) {
+        if let Err(m) = self.other_files_ok(&s.digest, &s.files, who) {
             return Some(refuse(m));
         }
         let files: Vec<Value> = s
@@ -223,9 +231,14 @@ where
             } else {
                 procedure::MAX_TEXT_FILE
             };
-            let size = self.store.read(|v, _| v.blobs.get(&f.hex).map(|b| b.size));
-            if !skill && size.is_some_and(|n| n > cap) {
-                continue; // not a text file; files_of refuses a big text one
+            // a blob that passed this same check is not read again
+            let key = if skill {
+                format!("skill:{}:{}", f.name.as_deref().unwrap_or("-"), f.hex)
+            } else {
+                format!("file:{}", f.hex)
+            };
+            if passed(&key) {
+                continue;
             }
             let msg = match self.blob_bytes(&f.hex, who, cap) {
                 Err(m) if m == why(&ReadErr::NotFound) => continue,
@@ -239,12 +252,18 @@ where
                         },
                     };
                     match checked {
-                        Ok(()) => continue,
+                        Ok(()) => {
+                            pass(key);
+                            continue;
+                        }
                         Err(m) => format!("{SKILL_FILE}: {m}"),
                     }
                 }
                 Ok(bytes) => match procedure::check_file(&f.path, &bytes) {
-                    Ok(_) => continue,
+                    Ok(_) => {
+                        pass(key);
+                        continue;
+                    }
                     Err(m) => m,
                 },
             };
@@ -333,6 +352,33 @@ where
     }
 }
 
+/// The checks that passed, by what they covered: `skill:<name>:<hex>`,
+/// `file:<hex>` and `files:<digest>`. Content-addressed, so a pass holds for
+/// every store; a failure is never kept (the blob may be uploaded later).
+fn passes() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static P: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    P.get_or_init(Default::default)
+}
+
+/// The most passes kept; past it the set starts again.
+const MAX_PASSES: usize = 4096;
+
+fn passed(key: &str) -> bool {
+    passes()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(key)
+}
+
+fn pass(key: String) {
+    let mut p = passes().lock().unwrap_or_else(|p| p.into_inner());
+    if p.len() >= MAX_PASSES {
+        p.clear();
+    }
+    p.insert(key);
+}
+
 /// The most procedure files one plan may write (each is read and checked).
 const MAX_CHECKED: usize = 2 * procedure::MAX_FILES;
 
@@ -353,7 +399,8 @@ pub const SHOW_BUDGET: usize = 1024 * 1024;
 /// What the owner reads before he confirms (`sudo flynnosd owner show
 /// PRC-n [path]`): every field that the digest covers, the digest worked out
 /// again from them, every file read from the store at `blob_dir` and checked
-/// against its hash (text in full while the budget lasts, binary flagged),
+/// against its hash (text in full while the budget lasts; a file that is
+/// not UTF-8 text of at most 1 MiB is marked refused, never passed over),
 /// the front matter checked against the procedure's name, and every
 /// front-matter key, `allowed-tools` flagged. With `path`, that one file's
 /// text in full and the others listed. Shown whatever the state, so a
@@ -395,23 +442,25 @@ pub fn show_procedure(
         } else {
             procedure::MAX_TEXT_FILE
         };
+        // a file that cannot be shown is refused (it would be refused when
+        // served too), never labelled and passed over
         if x.size > cap {
-            row["kind"] = json!("binary");
+            row["kind"] = json!("refused");
+            row["problem"] = json!(format!("it is {} bytes; a file is at most {cap}", x.size));
         } else if !wanted && !skill {
             row["kind"] = json!("listed");
         } else {
             match crate::blobs::read_stored(blob_dir, &x.sha256, cap) {
                 Err(e) => {
-                    row["kind"] = json!("unreadable");
+                    row["kind"] = json!("refused");
                     row["problem"] = json!(e);
                 }
                 Ok(bytes) => {
                     let checked = procedure::check_file(&x.path, &bytes);
                     match std::str::from_utf8(&bytes) {
-                        Err(_) if checked.is_ok() => row["kind"] = json!("binary"),
                         Err(_) => {
-                            row["kind"] = json!("unreadable");
-                            row["problem"] = json!("a text file that is not UTF-8");
+                            row["kind"] = json!("refused");
+                            row["problem"] = json!("not UTF-8 text (no binary files)");
                         }
                         Ok(t) => {
                             if skill {

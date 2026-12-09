@@ -504,3 +504,44 @@ fn a_skill_md_over_the_cap_is_refused_before_it_is_read() {
         "{sc}"
     );
 }
+
+#[test]
+fn every_file_is_text_whatever_its_name() {
+    let t = t("text-only");
+    let s = t.upload(SKILL, "SKILL.md", "key-ts-00001");
+    // bytes that are not UTF-8, under a name that is not .md
+    let b64 = flynnos_mcp::blobs::base64_encode(&[0x89, b'P', b'N', b'G', 0xff, 0xfe, 0x00]);
+    let up = t.ok(
+        "upload",
+        json!({"files": [{"base64": b64, "filename": "img.png"}], "idempotency_key": "key-tb-00001"}),
+    );
+    let png = up["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned();
+    let (sc, err) = t.call(
+        "plan",
+        json!({"ops": [{"op":"propose","name":"work-ticket","files":[
+            {"path":"SKILL.md","sha256":s},{"path":"img.png","sha256":png}]}]}),
+    );
+    assert!(err, "{sc}");
+    assert!(sc.to_string().contains("UTF-8"), "{sc}");
+    // (over 1 MiB, any name, is refused by the recorded size in files_of:
+    // its unit test; an upload that size is over the inline limit)
+    // a lone carriage return in a reference file
+    let cr = t.upload("safe\rrm -rf /\n", "notes.md", "key-tc-00001");
+    let (sc, err) = t.call(
+        "plan",
+        json!({"ops": [{"op":"propose","name":"work-ticket","files":[
+            {"path":"SKILL.md","sha256":s},{"path":"references/notes.md","sha256":cr}]}]}),
+    );
+    assert!(err, "{sc}");
+    assert!(sc.to_string().contains("<U+000D>"), "{sc}");
+    // the same plan twice reads nothing new and still answers the same
+    let ok = t.upload("plain notes", "notes.md", "key-tp-00001");
+    for _ in 0..2 {
+        let (sc, err) = t.call(
+            "plan",
+            json!({"ops": [{"op":"propose","name":"work-ticket","files":[
+                {"path":"SKILL.md","sha256":s},{"path":"references/notes.md","sha256":ok}]}]}),
+        );
+        assert!(!err, "{sc}");
+    }
+}

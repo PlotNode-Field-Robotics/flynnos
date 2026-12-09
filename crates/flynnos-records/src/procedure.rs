@@ -55,43 +55,36 @@ pub const MAX_FRONT_BYTES: usize = 64 * 1024;
 pub const MAX_FRONT_LINES: usize = 200;
 /// The highest version number.
 pub const MAX_VERSION: i64 = 1_000_000;
-/// The largest text file (by its extension) a procedure carries; every text
-/// file is read and checked for hidden characters before it is proposed.
+/// The largest file a procedure carries. Every file, whatever its name, is
+/// UTF-8 text of at most this size, read and checked for hidden characters
+/// before it is proposed and again when it is served. (No binary files: an
+/// agent can read any blob as text, so nothing goes unchecked.)
 pub const MAX_TEXT_FILE: u64 = 1024 * 1024;
-/// Extensions whose files are text: they must be UTF-8 with no hidden
-/// characters. A file with another extension is checked the same way when it
-/// is UTF-8, and shown to the owner as binary when it is not.
-pub const TEXT_EXTENSIONS: &[&str] = &[
-    "md", "txt", "sh", "bash", "py", "js", "ts", "json", "yaml", "yml", "toml", "rs", "csv",
-    "html", "css", "xml", "ini", "cfg", "conf",
-];
 
-/// Whether `path` names a text file by its extension (no extension is text).
-pub fn is_text_path(path: &str) -> bool {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    match base.rsplit_once('.') {
-        None => true,
-        Some((_, ext)) => TEXT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()),
-    }
-}
-
-/// A character a reader cannot see that changes what a model reads: format
-/// characters (Unicode category Cf: zero-width, bidi controls, tag
-/// characters, the byte-order mark), variation selectors, private-use
-/// characters, and controls other than tab, newline and carriage return.
+/// A character a reader cannot see that changes what a model reads: every
+/// Default_Ignorable_Code_Point (zero-width, bidi controls, tag characters,
+/// the byte-order mark, variation selectors, Hangul fillers, ...), the rest
+/// of category Cf, the line and paragraph separators, private-use
+/// characters, noncharacters, and controls other than tab, newline and
+/// carriage return (a carriage return is allowed only before a newline: see
+/// [`text_ok`]). Unassigned code points are not refused: that needs the
+/// Unicode tables, which this crate does not carry.
 pub fn hidden_char(c: char) -> bool {
     let u = c as u32;
     if c.is_control() {
         return !matches!(c, '\t' | '\n' | '\r');
     }
     matches!(u,
-        // Cf, the format characters (Unicode 16)
-        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2
-        | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
-        | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
-        | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F
-        // the rest of the tag block, variation selectors
-        | 0xE0000..=0xE007F | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF
+        // Default_Ignorable_Code_Point (Unicode 16)
+        0x00AD | 0x034F | 0x061C | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x180B..=0x180F
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F
+        | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFF8 | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A
+        | 0xE0000..=0xE0FFF
+        // the rest of Cf, the format characters
+        | 0x0600..=0x0605 | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0xFFF9..=0xFFFB
+        | 0x110BD | 0x110CD | 0x13430..=0x1343F
+        // line and paragraph separators
+        | 0x2028..=0x2029
         // private use
         | 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
         // noncharacters
@@ -99,42 +92,54 @@ pub fn hidden_char(c: char) -> bool {
         || (u & 0xFFFE) == 0xFFFE
 }
 
-/// `text` has no hidden characters ([`hidden_char`]); the error names the
-/// first one as `<U+XXXX>` with its line.
+/// The first hidden character in `text` and its line: a [`hidden_char`], or
+/// a carriage return not followed by a newline (a lone one makes a terminal
+/// write over the text before it).
+fn first_hidden(text: &str) -> Option<(usize, char)> {
+    let mut line = 1;
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\n' {
+            line += 1;
+        } else if (c == '\r' && it.peek() != Some(&'\n')) || hidden_char(c) {
+            return Some((line, c));
+        }
+    }
+    None
+}
+
+/// `text` has no hidden characters; the error names the first one as
+/// `<U+XXXX>` with its line.
 pub fn text_ok(text: &str) -> Result<(), String> {
-    for (n, line) in text.split('\n').enumerate() {
-        if let Some(c) = line.chars().find(|c| hidden_char(*c)) {
-            return Err(format!(
-                "line {} has a hidden character <U+{:04X}> (zero-width, bidi, tag, private-use or control characters are refused)",
-                n + 1,
-                c as u32
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Check one procedure file's bytes: a text file must be UTF-8 with no
-/// hidden characters; a file that is not text by its extension passes when
-/// it is not UTF-8 (it is binary). `Ok(Some(text))` for text.
-pub fn check_file(path: &str, bytes: &[u8]) -> Result<Option<String>, String> {
-    match std::str::from_utf8(bytes) {
-        Ok(t) => {
-            text_ok(t).map_err(|e| format!("{path}: {e}"))?;
-            Ok(Some(t.to_owned()))
-        }
-        Err(_) if is_text_path(path) => Err(format!("{path}: a text file is UTF-8")),
-        Err(_) => Ok(None),
+    match first_hidden(text) {
+        None => Ok(()),
+        Some((n, c)) => Err(format!(
+            "line {n} has a hidden character <U+{:04X}> (zero-width, bidi, tag, private-use, control characters and a carriage return not before a newline are refused)",
+            c as u32
+        )),
     }
 }
 
-/// `text` with every hidden character written as `<U+XXXX>`, and whether
-/// there was one (for the owner's `show`).
+/// Check one procedure file's bytes: UTF-8 text of at most
+/// [`MAX_TEXT_FILE`] with no hidden characters, whatever its name.
+pub fn check_file(path: &str, bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() as u64 > MAX_TEXT_FILE {
+        return Err(format!("{path}: a file is at most {MAX_TEXT_FILE} bytes"));
+    }
+    let t = std::str::from_utf8(bytes)
+        .map_err(|_| format!("{path}: every file is UTF-8 text (no binary files)"))?;
+    text_ok(t).map_err(|e| format!("{path}: {e}"))?;
+    Ok(t.to_owned())
+}
+
+/// `text` with every hidden character (a lone carriage return too) written
+/// as `<U+XXXX>`, and whether there was one (for the owner's `show`).
 pub fn visible(text: &str) -> (String, bool) {
     let mut out = String::with_capacity(text.len());
     let mut any = false;
-    for c in text.chars() {
-        if hidden_char(c) && c != '\r' {
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        if (c == '\r' && it.peek() != Some(&'\n')) || hidden_char(c) {
             any = true;
             out.push_str(&format!("<U+{:04X}>", c as u32));
         } else {
@@ -243,9 +248,9 @@ pub fn files_of(v: &Value) -> Result<Vec<ManifestFile>, String> {
             .and_then(Value::as_i64)
             .filter(|n| (0..=MAX_FILE_SIZE).contains(n))
             .ok_or_else(|| format!("{path}: size is a byte count"))?;
-        if is_text_path(path) && size as u64 > MAX_TEXT_FILE {
+        if size as u64 > MAX_TEXT_FILE {
             return Err(format!(
-                "{path}: a text file is at most {MAX_TEXT_FILE} bytes"
+                "{path}: a file is at most {MAX_TEXT_FILE} bytes (every file is text)"
             ));
         }
         out.push(ManifestFile {
@@ -940,6 +945,28 @@ mod tests {
             '\u{0007}',
             '\u{009B}',
             '\u{1D173}',
+            // the rest of Default_Ignorable_Code_Point, and the separators
+            '\u{034F}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{FFA0}',
+            '\u{17B4}',
+            '\u{17B5}',
+            '\u{180B}',
+            '\u{180D}',
+            '\u{180F}',
+            '\u{2065}',
+            '\u{FFF0}',
+            '\u{FFF8}',
+            '\u{E0080}',
+            '\u{E00FF}',
+            '\u{E01F0}',
+            '\u{E0FFF}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{FFFF}',
+            '\u{FDD0}',
         ] {
             let t = format!("---\nname: orient\ndescription: d\n---\nrun {c}this\n");
             let e = parse_skill_md(&t).unwrap_err();
@@ -950,17 +977,39 @@ mod tests {
             assert!(check_file("references/a.md", t.as_bytes()).is_err());
             assert!(check_file("img.png", t.as_bytes()).is_err());
         }
+        // ordinary letters near those ranges pass
+        for c in [
+            '\u{1161}', '\u{3165}', '\u{FFA1}', '\u{2027}', '\u{FFFD}', '\u{E0}',
+        ] {
+            assert!(!hidden_char(c), "{c:?}");
+        }
         // plain text, tabs, CRLF and other scripts pass
         let fine = "---\r\nname: orient\r\ndescription: d \u{00E9}\u{4E2D}\t\r\n---\r\nok\n";
         assert!(parse_skill_md(fine).is_ok());
         assert_eq!(visible(fine), (fine.to_owned(), false));
-        // binary only where the extension is not text
-        assert_eq!(check_file("img.png", &[0xff, 0xfe, 0x00]), Ok(None));
-        assert!(check_file("notes.md", &[0xff, 0xfe, 0x00]).is_err());
-        assert!(check_file("Makefile", &[0xff]).is_err());
+        // a carriage return only before a newline
+        for lone in ["a\rb\n", "a\r", "\r\r\n"] {
+            let e = text_ok(lone).unwrap_err();
+            assert!(e.contains("<U+000D>"), "{e}");
+            let (v, any) = visible(lone);
+            assert!(any && v.contains("<U+000D>"), "{v}");
+        }
+        let t = "---\nname: orient\ndescription: d\n---\nsafe\rrm -rf\n";
+        assert!(parse_skill_md(t).unwrap_err().contains("<U+000D>"));
+        // every file is UTF-8 text of at most 1 MiB, whatever its name
+        for p in ["img.png", "notes.md", "Makefile"] {
+            assert!(
+                check_file(p, &[0xff, 0xfe, 0x00])
+                    .unwrap_err()
+                    .contains("UTF-8")
+            );
+        }
+        assert_eq!(check_file("img.png", b"plain").unwrap(), "plain");
+        let over = vec![b'a'; MAX_TEXT_FILE as usize + 1];
+        assert!(check_file("x.bin", &over).unwrap_err().contains("at most"));
         let big = json!([{"path":"SKILL.md","sha256":format!("{:064x}", 1),"size":3},
-            {"path":"ref/a.txt","sha256":format!("{:064x}", 2),"size":MAX_TEXT_FILE + 1}]);
-        assert!(files_of(&big).unwrap_err().contains("text file"));
+            {"path":"ref/a.bin","sha256":format!("{:064x}", 2),"size":MAX_TEXT_FILE + 1}]);
+        assert!(files_of(&big).unwrap_err().contains("at most"));
     }
 
     #[test]

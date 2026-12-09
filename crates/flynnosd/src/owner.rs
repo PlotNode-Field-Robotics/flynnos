@@ -491,7 +491,9 @@ pub fn show_text(s: &Value) -> String {
     let mut body = String::new();
     for f in &files {
         let path = t(&f["path"]);
-        if let Some(p) = f["problem"].as_str() {
+        if let Some(p) = f["problem"].as_str()
+            && f["kind"] != json!("refused")
+        {
             warn.push(format!("{path}: {}", t(&json!(p))));
         }
         match f["kind"].as_str().unwrap_or("") {
@@ -507,9 +509,10 @@ pub fn show_text(s: &Value) -> String {
                 }
                 body.push_str(&format!("----- end of {path} -----\n"));
             }
-            "binary" => {
+            "refused" => {
                 warn.push(format!(
-                    "{path}: binary, not shown ({} bytes, sha256 {})",
+                    "{path} cannot be shown ({}; {} bytes, sha256 {}): it is refused when served, do not confirm",
+                    t(&f["problem"]),
                     t(&f["size"]),
                     t(&f["sha256"])
                 ));
@@ -609,27 +612,24 @@ mod tests {
             "files":[
                 {"path":"SKILL.md","sha256":"aa","size":3,"kind":"text","text":"one"},
                 {"path":"references/notes.md","sha256":"bb","size":4,"kind":"text","text":"two\u{202E}"},
-                {"path":"img.png","sha256":"cc","size":9,"kind":"binary"},
+                {"path":"img.png","sha256":"cc","size":9,"kind":"refused","problem":"not UTF-8 text (no binary files)"},
                 {"path":"big.md","sha256":"dd","size":9,"kind":"not_shown"},
-                {"path":"gone.md","sha256":"ff","size":9,"kind":"unreadable","problem":"the stored bytes are missing"}]});
+                {"path":"lone.md","sha256":"ab","size":9,"kind":"text","text":"safe\rrm -rf\n"}]});
         let o = show_text(&s);
         assert!(
             o.contains("----- references/notes.md -----\ntwo<U+202E>"),
             "{o}"
         );
         assert!(
-            o.contains("!!! img.png: binary, not shown (9 bytes, sha256 cc) !!!"),
+            o.contains("!!! img.png cannot be shown (not UTF-8 text (no binary files); 9 bytes, sha256 cc): it is refused when served, do not confirm !!!"),
             "{o}"
         );
         assert!(
             o.contains("NOT SHOWN: big.md: read with `sudo flynnosd owner show PRC-5 big.md` before confirming"),
             "{o}"
         );
-        assert!(o.contains("NOT SHOWN: gone.md"), "{o}");
-        assert!(
-            o.contains("!!! gone.md: the stored bytes are missing !!!"),
-            "{o}"
-        );
+        // a lone carriage return would let the terminal write over the text
+        assert!(o.contains("safe<U+000D>rm -rf"), "{o}");
         assert!(o.contains("!!! hidden characters"), "{o}");
     }
 
