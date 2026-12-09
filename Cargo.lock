@@ -1103,6 +1103,7 @@ dependencies = [
 name = "flynnos-periscope"
 version = "0.1.0"
 dependencies = [
+ "flynnos-copy",
  "libc",
  "rustls",
  "serde_json",
