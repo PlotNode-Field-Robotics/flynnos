@@ -23,10 +23,10 @@ What is served is checked on every read: the record is live (retired too, for a 
 
 Every load is recorded: the session's read log keeps the record and version it loaded, the log feed gets one `procedure loaded` line (name, digest, agent, session), and the procedure-load record beside the ledger (`procedure-loads.jsonl` in the sextant folder, format `procedure-loads/1`) keeps which agent and connection loaded which digest, first and last. It survives a restart. The `@skill` list shows each current version's `loads` (distinct agent and connection pairs, agents, first and last load).
 
-A changed procedure is a retraction. A session that loaded the version that was current is told in its next `brief`, once per change, when another version becomes current or none is live any more: the row names the record it loaded, `changed` is `current`, and `is` names the version to load now. Ack it like any other retraction. A session that asked for an older version by its pin is not told.
+A changed procedure is a retraction. A session that loaded the version that was current is told in its next `brief`, once per change, when another version becomes current or none is live any more: the row names the record it loaded, `changed` is `current`, and `is` names the version to load now. Ack it like any other retraction. A session that asked for an older version by its pin, or that has loaded the current version too, is not told. The load record is compacted when it passes 16 MiB, keeping totals and 30 days of sessions.
 
 `brief` with a `focus` names the procedures whose `focus_on` matches the focus item's kind or one of its tags, as `focus.procedures` (name, version, digest and the `get` id).
 
-Workers (`claude -p`, the Agent SDK, CI) get no skills from a server: `flynnos-copy pin` writes the current versions into a clone's `.claude/skills` and `flynnos-copy pin-verify` checks them before the worker starts.
+Workers (`claude -p`, the Agent SDK, CI) get no skills from a server: `flynnos-copy pin` writes the current versions into a clone's `.claude/skills` and `flynnos-copy pin-verify` checks them before the worker starts, against the launcher's expected digests or the server.
 
 Why: every Claude follows the same current procedure wherever it runs (F-061.1).

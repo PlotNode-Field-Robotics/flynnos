@@ -34,7 +34,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: flynnos-copy check-config|copy|verify|import|pin|pin-verify ...\n\
          usage: flynnos-copy pin DIR [--name NAME]... [--timeout-s N] -- <door command...>\n\
-         usage: flynnos-copy pin-verify DIR\n\
+         usage: flynnos-copy pin-verify DIR [--expect NAME=DIGEST]... [--timeout-s N] [-- <door command...>]\n\
          usage: flynnos-copy import --design DIR [--path OWNED_PATH] [--config FILE] [--machine NAME] [--public DIR] [--dry-run] [--state FILE] \
          [--report-dir DIR] [--date YYYY-MM-DD] [--zone-offset -07:00] [--zone-name NAME] \
          [--timeout-s N] -- <door command...>"
@@ -101,11 +101,11 @@ fn pin_main(args: &[String]) -> ExitCode {
         }
     };
     let now = format!("{}", now_secs());
-    if let Err(e) = flynnos_copy::pin::write(&dir, &pins, &now) {
+    if let Err(e) = flynnos_copy::pin::write(&dir, &pins, &now, names.is_empty()) {
         eprintln!("flynnos-copy pin: {e}");
         return ExitCode::from(1);
     }
-    if let Err(errs) = flynnos_copy::pin::verify(&dir) {
+    if let Err(errs) = flynnos_copy::pin::verify(&dir, None, Some(&mut rpc)) {
         for e in errs {
             eprintln!("flynnos-copy pin: written but does not verify: {e}");
         }
@@ -119,13 +119,71 @@ fn pin_main(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `pin-verify DIR`: exit 0 when the pinned copy is whole, 1 with every
-/// problem on stderr, 2 usage.
+/// `pin-verify DIR [--expect NAME=DIGEST]... [--timeout-s N] [-- <door...>]`:
+/// exit 0 when the pinned copy is whole and matches what is expected
+/// (`--expect`, else `FLYNNOS_PIN_EXPECT`) and/or what the server confirmed
+/// (the door); 1 with every problem on stderr; 2 usage.
 fn pin_verify_main(args: &[String]) -> ExitCode {
-    let [_, dir] = args else {
+    let (mut dir, mut expect, mut timeout, mut door) = (None, Vec::new(), 120u64, Vec::new());
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--expect" if i + 1 < args.len() => {
+                expect.push(args[i + 1].clone());
+                i += 1;
+            }
+            "--timeout-s" if i + 1 < args.len() => match args[i + 1].parse() {
+                Ok(n) => {
+                    timeout = n;
+                    i += 1;
+                }
+                Err(_) => return usage(),
+            },
+            "--" => {
+                door = args[i + 1..].to_vec();
+                break;
+            }
+            a if dir.is_none() && !a.starts_with('-') => dir = Some(PathBuf::from(a)),
+            _ => return usage(),
+        }
+        i += 1;
+    }
+    let Some(dir) = dir else {
         return usage();
     };
-    match flynnos_copy::pin::verify(std::path::Path::new(dir)) {
+    if expect.is_empty()
+        && let Ok(e) = std::env::var(flynnos_copy::pin::EXPECT_ENV)
+    {
+        expect.push(e);
+    }
+    let expect = if expect.is_empty() {
+        None
+    } else {
+        match flynnos_copy::pin::parse_expect(&expect) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                eprintln!("flynnos-copy pin-verify: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let mut rpc = if door.is_empty() {
+        None
+    } else {
+        match LineRpc::spawn(&door, Duration::from_secs(timeout)) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("flynnos-copy pin-verify: the door does not open: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+    let r = flynnos_copy::pin::verify(
+        &dir,
+        expect.as_deref(),
+        rpc.as_mut().map(|d| d as &mut dyn flynnos_copy::door::Door),
+    );
+    match r {
         Ok(pins) => {
             let list: Vec<serde_json::Value> = pins
                 .iter()

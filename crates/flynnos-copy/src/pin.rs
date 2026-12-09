@@ -13,14 +13,16 @@
 //! - `<dir>/.claude/skills/flynnos-pin.json` (format [`FORMAT`]): each
 //!   procedure's name, version, record, digest, focus and manifest.
 //!
-//! `flynnos-copy pin-verify <dir>` checks a pinned copy offline: every file
-//! is there with its hash and size and passes the file checks, no file is
-//! there that the manifest does not name, and each digest is what its
-//! manifest gives. A worker runs it before it starts (exit 0 only when every
-//! check passes).
+//! `flynnos-copy pin-verify <dir>` checks a pinned copy before a worker
+//! starts: every file is there with its hash and size and passes the file
+//! checks, no file or skill folder is there that the pin did not write, each
+//! digest is what its manifest gives, and (since a clone agreeing with
+//! itself proves nothing) the digests match what the launcher expects
+//! (`--expect name=digest`, or `FLYNNOS_PIN_EXPECT`) and/or what the server
+//! confirmed (through a door). Exit 0 only when every check passes.
 //!
-//! Only folders this pin wrote are replaced: other skills in the clone are
-//! left alone.
+//! A pin replaces only folders the last pin wrote and that still hold
+//! exactly what it wrote; anything else of the same name is refused.
 
 use crate::door::Door;
 use flynnos_records::procedure::{self, Manifest, ManifestFile, SKILL_FILE};
@@ -45,8 +47,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "flynnos-copy pin-verify",
-        "flynnos-copy pin-verify DIR",
-        "check a worker clone's pinned procedures offline: hashes, sizes, file checks, digests, no extra files",
+        "flynnos-copy pin-verify DIR [--expect NAME=DIGEST]... [-- DOOR...]",
+        "check a worker clone's pinned procedures against the launcher's expected digests and/or the server: hashes, sizes, file checks, digests, no extra files or skills",
     ),
 ];
 
@@ -205,65 +207,157 @@ fn skills_dir(dir: &Path) -> PathBuf {
     dir.join(SKILLS_DIR)
 }
 
-/// The procedures named in the pin file at `dir`, if any.
-fn pinned_names(dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(skills_dir(dir).join(PIN_FILE))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .map(|v| {
-            v["procedures"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p["name"].as_str().map(str::to_owned))
-                .filter(|n| procedure::name_ok(n).is_ok())
-                .collect()
-        })
-        .unwrap_or_default()
+fn is_link(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-/// Write `pins` into the clone at `dir`: each procedure's folder replaced
-/// (and any folder the last pin wrote that is not pinned now removed), the
-/// pin file last. `now` is the time recorded in the pin file.
-pub fn write(dir: &Path, pins: &[(Pinned, Vec<String>)], now: &str) -> Result<(), String> {
+/// `.claude`, the skills folder and the pin file are real files and folders,
+/// never links (a link would send the write, or the check, somewhere else).
+fn no_links(dir: &Path) -> Result<(), String> {
     let root = skills_dir(dir);
-    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    for p in [dir.join(".claude"), root.clone(), root.join(PIN_FILE)] {
+        if is_link(&p) {
+            return Err(format!(
+                "{} is a link; a pinned copy never goes through one",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The procedures of the pin file at `dir`: `Ok(None)` when there is none.
+fn read_pin(dir: &Path) -> Result<Option<Vec<Pinned>>, String> {
+    let pin_path = skills_dir(dir).join(PIN_FILE);
+    let text = match std::fs::read_to_string(&pin_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", pin_path.display())),
+    };
+    let v: Value = serde_json::from_str(&text).map_err(|_| format!("{PIN_FILE} is not JSON"))?;
+    if v["format"] != json!(FORMAT) {
+        return Err(format!("{PIN_FILE} is not {FORMAT}"));
+    }
+    let mut out = Vec::new();
+    for p in v["procedures"].as_array().into_iter().flatten() {
+        out.push(Pinned::from_json(p)?);
+    }
+    Ok(Some(out))
+}
+
+/// Write `pins` into the clone at `dir`, the pin file last (it is removed
+/// first, so a half-written copy never verifies). `now` is recorded in it.
+///
+/// With `all`, the pin is the whole set: a folder the last pin wrote that is
+/// not pinned now is removed. Without it (`--name`), the other pinned
+/// procedures are kept as they were. A folder is replaced or removed only
+/// when the last pin wrote it and it still holds exactly what that pin
+/// wrote; any other folder of the same name is refused, never overwritten.
+pub fn write(
+    dir: &Path,
+    pins: &[(Pinned, Vec<String>)],
+    now: &str,
+    all: bool,
+) -> Result<(), String> {
     let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    let old_names = pinned_names(dir);
-    // the pin file goes first, so a half-written copy never verifies
+    no_links(dir)?;
+    let root = skills_dir(dir);
+    std::fs::create_dir_all(&root).map_err(|e| io(&root, e))?;
+    no_links(dir)?;
+    let old = read_pin(dir)?.unwrap_or_default();
+    let new_names: Vec<&str> = pins.iter().map(|(p, _)| p.name.as_str()).collect();
+    // every folder touched is checked before anything changes
+    let mut remove = Vec::new();
+    for (p, _) in pins {
+        let d = root.join(&p.name);
+        if std::fs::symlink_metadata(&d).is_err() {
+            continue;
+        }
+        let Some(o) = old.iter().find(|o| o.name == p.name) else {
+            return Err(format!(
+                "{} is there and the last pin did not write it; move it away first",
+                d.display()
+            ));
+        };
+        let mut errs = Vec::new();
+        check_folder(&root, o, &mut errs);
+        if !errs.is_empty() {
+            return Err(format!(
+                "{} changed since it was pinned ({}); move it away first",
+                d.display(),
+                errs.join("; ")
+            ));
+        }
+        remove.push(d);
+    }
+    let mut keep: Vec<Pinned> = Vec::new();
+    for o in &old {
+        if new_names.contains(&o.name.as_str()) {
+            continue;
+        }
+        if !all {
+            keep.push(o.clone());
+            continue;
+        }
+        let d = root.join(&o.name);
+        if std::fs::symlink_metadata(&d).is_err() {
+            continue;
+        }
+        let mut errs = Vec::new();
+        check_folder(&root, o, &mut errs);
+        if !errs.is_empty() {
+            return Err(format!(
+                "{} is no longer pinned but changed since it was ({}); move it away first",
+                d.display(),
+                errs.join("; ")
+            ));
+        }
+        remove.push(d);
+    }
     let pin_path = root.join(PIN_FILE);
     match std::fs::remove_file(&pin_path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io(&pin_path, e)),
     }
-    let now_names: Vec<&str> = pins.iter().map(|(p, _)| p.name.as_str()).collect();
-    for old in old_names {
-        if !now_names.contains(&old.as_str()) {
-            let d = root.join(&old);
-            if d.exists() {
-                std::fs::remove_dir_all(&d).map_err(|e| io(&d, e))?;
-            }
-        }
+    for d in remove {
+        std::fs::remove_dir_all(&d).map_err(|e| io(&d, e))?;
     }
     for (p, texts) in pins {
         let d = root.join(&p.name);
-        if d.exists() {
-            std::fs::remove_dir_all(&d).map_err(|e| io(&d, e))?;
-        }
+        std::fs::create_dir(&d).map_err(|e| io(&d, e))?;
         for (f, t) in p.files.iter().zip(texts) {
             let path = d.join(&f.path);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
             }
-            std::fs::write(&path, t).map_err(|e| io(&path, e))?;
+            create_new(&path, t.as_bytes())?;
         }
     }
+    let mut all_pins = keep;
+    all_pins.extend(pins.iter().map(|(p, _)| p.clone()));
+    all_pins.sort_by(|a, b| a.name.cmp(&b.name));
     let file = json!({"format": FORMAT, "written": now,
-        "procedures": pins.iter().map(|(p, _)| p.to_json()).collect::<Vec<_>>()});
+        "procedures": all_pins.iter().map(Pinned::to_json).collect::<Vec<_>>()});
     let tmp = root.join(format!("{PIN_FILE}.tmp"));
-    std::fs::write(&tmp, format!("{file:#}\n")).map_err(|e| io(&tmp, e))?;
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(&tmp, e)),
+    }
+    create_new(&tmp, format!("{file:#}\n").as_bytes())?;
     std::fs::rename(&tmp, &pin_path).map_err(|e| io(&pin_path, e))
+}
+
+/// Write a file that must not exist yet (never through a link).
+fn create_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Every file under `d`, as paths relative to it with `/`.
@@ -287,62 +381,151 @@ fn walk(d: &Path, base: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Check the pinned copy at `dir`: every procedure the pin file names, every
-/// file. `Ok` lists what is pinned; `Err` lists every problem found.
-pub fn verify(dir: &Path) -> Result<Vec<Pinned>, Vec<String>> {
-    let root = skills_dir(dir);
-    let pin_path = root.join(PIN_FILE);
-    let text = std::fs::read_to_string(&pin_path)
-        .map_err(|e| vec![format!("{}: {e}", pin_path.display())])?;
-    let v: Value =
-        serde_json::from_str(&text).map_err(|_| vec![format!("{PIN_FILE} is not JSON")])?;
-    if v["format"] != json!(FORMAT) {
-        return Err(vec![format!("{PIN_FILE} is not {FORMAT}")]);
+/// One pinned procedure's folder against its manifest: every file there,
+/// not a link, at its hash and size, passing the file checks, and nothing
+/// else; and the manifest gives the digest.
+fn check_folder(root: &Path, p: &Pinned, errs: &mut Vec<String>) {
+    if let Err(e) = digest_ok(p) {
+        errs.push(e);
     }
-    let mut pins = Vec::new();
-    let mut errs = Vec::new();
-    for p in v["procedures"].as_array().into_iter().flatten() {
-        match Pinned::from_json(p) {
-            Ok(p) => pins.push(p),
-            Err(e) => errs.push(e),
-        }
+    let d = root.join(&p.name);
+    if is_link(&d) {
+        errs.push(format!("{} is a link", p.name));
+        return;
     }
-    for p in &pins {
-        if let Err(e) = digest_ok(p) {
-            errs.push(e);
-        }
-        let d = root.join(&p.name);
-        if std::fs::symlink_metadata(&d).is_ok_and(|m| m.file_type().is_symlink()) {
-            errs.push(format!("{} is a link", p.name));
+    for f in &p.files {
+        let path = d.join(&f.path);
+        if is_link(&path) {
+            errs.push(format!("{}/{} is a link", p.name, f.path));
             continue;
         }
-        for f in &p.files {
-            let path = d.join(&f.path);
-            match std::fs::symlink_metadata(&path) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    errs.push(format!("{}/{} is a link", p.name, f.path));
-                    continue;
+        match std::fs::read(&path) {
+            Ok(b) => {
+                if let Err(e) = check_bytes(p, f, &b) {
+                    errs.push(e);
                 }
-                _ => {}
             }
-            match std::fs::read(&path) {
-                Ok(b) => {
-                    if let Err(e) = check_bytes(p, f, &b) {
-                        errs.push(e);
+            Err(e) => errs.push(format!("{}/{}: {e}", p.name, f.path)),
+        }
+    }
+    let mut found = Vec::new();
+    if let Err(e) = walk(&d, &d, &mut found) {
+        errs.push(format!("{}: {e}", p.name));
+    }
+    for extra in found
+        .iter()
+        .filter(|x| !p.files.iter().any(|f| &&f.path == x))
+    {
+        errs.push(format!("{}/{extra} is not in the manifest", p.name));
+    }
+}
+
+/// What the launcher says must be pinned: `name=sha256:<hex>` pairs, from
+/// `--expect` or [`EXPECT_ENV`] (comma or space separated).
+pub fn parse_expect(items: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for it in items
+        .iter()
+        .flat_map(|s| s.split([',', ' ']))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (n, d) = it
+            .split_once('=')
+            .ok_or_else(|| format!("{it:?} is not name=sha256:<hex>"))?;
+        procedure::name_ok(n)?;
+        if !procedure::digest_ok(d) {
+            return Err(format!(
+                "{it:?}: the digest is sha256: and 64 lowercase hex digits"
+            ));
+        }
+        if out.iter().any(|(x, _): &(String, String)| x == n) {
+            return Err(format!("{n} is expected twice"));
+        }
+        out.push((n.to_owned(), d.to_owned()));
+    }
+    Ok(out)
+}
+
+/// The environment variable a launcher sets with the expected pins.
+pub const EXPECT_ENV: &str = "FLYNNOS_PIN_EXPECT";
+
+/// Check the pinned copy at `dir`. The copy agreeing with itself is not
+/// enough, so the digests are also checked against something outside the
+/// clone: `expect` (exactly these names at these digests) and/or `door`
+/// (each pinned digest is one the owner confirmed: `get @skill/<n>@<d>`).
+/// At least one must be given. Also refused: an empty pin, and a skill
+/// folder the pin did not write (a worker loads every skill there). `Ok`
+/// lists what is pinned; `Err` lists every problem found.
+pub fn verify(
+    dir: &Path,
+    expect: Option<&[(String, String)]>,
+    door: Option<&mut dyn Door>,
+) -> Result<Vec<Pinned>, Vec<String>> {
+    if expect.is_none() && door.is_none() {
+        return Err(vec![format!(
+            "nothing outside the clone to check against: give --expect (or {EXPECT_ENV}) or a door"
+        )]);
+    }
+    no_links(dir).map_err(|e| vec![e])?;
+    let root = skills_dir(dir);
+    let pins = match read_pin(dir) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Err(vec![format!("{} has no {PIN_FILE}", root.display())]),
+        Err(e) => return Err(vec![e]),
+    };
+    let mut errs = Vec::new();
+    if pins.is_empty() {
+        errs.push(format!("{PIN_FILE} pins no procedure"));
+    }
+    for p in &pins {
+        check_folder(&root, p, &mut errs);
+    }
+    // a skill the pin did not write
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n == PIN_FILE {
+                continue;
+            }
+            if !pins.iter().any(|p| p.name == n) {
+                errs.push(format!("{n} is in {SKILLS_DIR} but not in the pin"));
+            }
+        }
+    }
+    if let Some(want) = expect {
+        for (n, d) in want {
+            match pins.iter().find(|p| &p.name == n) {
+                None => errs.push(format!("{n} is expected and not pinned")),
+                Some(p) if &p.digest != d => {
+                    errs.push(format!("{n} is pinned at {}, expected {d}", p.digest))
+                }
+                Some(_) => {}
+            }
+        }
+        for p in &pins {
+            if !want.iter().any(|(n, _)| n == &p.name) {
+                errs.push(format!("{} is pinned and not expected", p.name));
+            }
+        }
+    }
+    if let Some(door) = door {
+        for p in &pins {
+            let id = format!("@skill/{}@{}", p.name, p.digest);
+            match door.call("get", json!({"ids": [id], "max_bytes": MAX_BYTES})) {
+                Err(e) => errs.push(format!("get {id}: {e}")),
+                Ok(r) => {
+                    let f = &r.body["items"][0]["fields"];
+                    if r.is_error || f["served"] != json!(true) || f["digest"] != json!(p.digest) {
+                        errs.push(format!(
+                            "{}: the server does not serve {} ({})",
+                            p.name,
+                            p.digest,
+                            f["reason"].as_str().unwrap_or("not confirmed")
+                        ));
                     }
                 }
-                Err(e) => errs.push(format!("{}/{}: {e}", p.name, f.path)),
             }
-        }
-        let mut found = Vec::new();
-        if let Err(e) = walk(&d, &d, &mut found) {
-            errs.push(format!("{}: {e}", p.name));
-        }
-        for extra in found
-            .iter()
-            .filter(|x| !p.files.iter().any(|f| &&f.path == x))
-        {
-            errs.push(format!("{}/{extra} is not in the manifest", p.name));
         }
     }
     if errs.is_empty() { Ok(pins) } else { Err(errs) }
@@ -390,8 +573,13 @@ mod tests {
     impl Door for Fake {
         fn call(&mut self, tool: &str, args: Value) -> Result<Reply, DoorError> {
             assert_eq!(tool, "get");
-            let body = if args["ids"][0] == json!("@skill") {
+            let id = args["ids"][0].as_str().unwrap_or("").to_owned();
+            let body = if id == "@skill" {
                 json!({"items": [{"fields": {"procedures": [{"name": "work-ticket"}]}}]})
+            } else if let Some((_, d)) = id.split_once('@').filter(|_| id.contains("@sha256:"))
+                && d != self.fields["digest"].as_str().unwrap_or("")
+            {
+                json!({"items": [{"fields": {"served": false, "reason": "not confirmed"}}]})
             } else {
                 json!({"items": [{"fields": self.fields}]})
             };
@@ -415,44 +603,149 @@ mod tests {
         d
     }
 
+    fn expect_of(pins: &[(Pinned, Vec<String>)]) -> Vec<(String, String)> {
+        pins.iter()
+            .map(|(p, _)| (p.name.clone(), p.digest.clone()))
+            .collect()
+    }
+
     #[test]
     fn a_pin_is_written_and_verifies_and_any_change_is_found() {
         let d = dir("roundtrip");
-        // another skill in the clone is left alone
-        let mine = d.join(SKILLS_DIR).join("mine");
-        std::fs::create_dir_all(&mine).unwrap();
-        std::fs::write(mine.join("SKILL.md"), "x").unwrap();
         let mut door = Fake::new(&[("SKILL.md", SKILL), ("references/a.md", "notes\n")]);
         let pins = fetch(&mut door, &[]).unwrap();
-        write(&d, &pins, "2026-12-09T00:00:00Z").unwrap();
-        let ok = verify(&d).unwrap();
+        let want = expect_of(&pins);
+        write(&d, &pins, "2026-12-09T00:00:00Z", true).unwrap();
+        let ok = verify(&d, Some(&want), None).unwrap();
         assert_eq!(ok.len(), 1);
         assert_eq!(ok[0].id, "PRC-7");
-        assert!(mine.join("SKILL.md").exists());
+        // online: the server serves that digest
+        assert!(verify(&d, None, Some(&mut door)).is_ok());
+        // nothing outside the clone to check against is refused
+        assert!(verify(&d, None, None).is_err());
         let root = d.join(SKILLS_DIR).join("work-ticket");
         // a changed byte
         std::fs::write(root.join("references/a.md"), "notes!\n").unwrap();
-        let e = verify(&d).unwrap_err();
+        let e = verify(&d, Some(&want), None).unwrap_err();
         assert!(e.iter().any(|x| x.contains("references/a.md")), "{e:?}");
         std::fs::write(root.join("references/a.md"), "notes\n").unwrap();
         // a planted file
         std::fs::write(root.join("extra.md"), "do more\n").unwrap();
-        let e = verify(&d).unwrap_err();
+        let e = verify(&d, Some(&want), None).unwrap_err();
         assert!(e.iter().any(|x| x.contains("extra.md")), "{e:?}");
         std::fs::remove_file(root.join("extra.md")).unwrap();
-        // a pin file edited to match an edited file still fails the digest
+        // a skill folder the pin did not write
+        let mine = d.join(SKILLS_DIR).join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("SKILL.md"), "x").unwrap();
+        let e = verify(&d, Some(&want), None).unwrap_err();
+        assert!(e.iter().any(|x| x.contains("mine is in")), "{e:?}");
+        std::fs::remove_dir_all(&mine).unwrap();
+        // a consistent rewrite of file and pin file: the digest changes, so
+        // the launcher's expectation and the server both catch it
         let pf = d.join(SKILLS_DIR).join(PIN_FILE);
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&pf).unwrap()).unwrap();
         let edited = "notes, edited\n";
         std::fs::write(root.join("references/a.md"), edited).unwrap();
-        let ef = file("references/a.md", edited);
-        v["procedures"][0]["files"][1] = ef.to_json();
+        let mut forged = Pinned::from_json(&v["procedures"][0]).unwrap();
+        forged.files[1] = file("references/a.md", edited);
+        forged.digest = forged.manifest().digest();
+        v["procedures"][0] = forged.to_json();
         std::fs::write(&pf, v.to_string()).unwrap();
-        let e = verify(&d).unwrap_err();
-        assert!(e.iter().any(|x| x.contains("manifest gives")), "{e:?}");
-        // a pin again puts it right
-        write(&d, &pins, "2026-12-09T00:00:01Z").unwrap();
-        assert!(verify(&d).is_ok());
+        let e = verify(&d, Some(&want), None).unwrap_err();
+        assert!(e.iter().any(|x| x.contains("expected")), "{e:?}");
+        let e = verify(&d, None, Some(&mut door)).unwrap_err();
+        assert!(e.iter().any(|x| x.contains("does not serve")), "{e:?}");
+        // a new pin puts it right (the folder matches the pin file it has)
+        write(&d, &pins, "2026-12-09T00:00:01Z", true).unwrap();
+        assert!(verify(&d, Some(&want), None).is_ok());
+        // a folder changed since it was pinned is not overwritten
+        std::fs::write(root.join("references/a.md"), "local edit\n").unwrap();
+        let e = write(&d, &pins, "2026-12-09T00:00:02Z", true).unwrap_err();
+        assert!(e.contains("changed since"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("references/a.md")).unwrap(),
+            "local edit\n"
+        );
+        std::fs::write(root.join("references/a.md"), "notes\n").unwrap();
+        // an empty pin is refused
+        std::fs::write(&pf, json!({"format": FORMAT, "procedures": []}).to_string()).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(verify(&d, Some(&[]), None).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_pin_never_replaces_what_it_did_not_write_or_goes_through_a_link() {
+        let d = dir("foreign");
+        let mut door = Fake::new(&[("SKILL.md", SKILL)]);
+        let pins = fetch(&mut door, &[]).unwrap();
+        // a folder of the same name the pin did not write
+        let theirs = d.join(SKILLS_DIR).join("work-ticket");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("SKILL.md"), "mine").unwrap();
+        let e = write(&d, &pins, "t", true).unwrap_err();
+        assert!(e.contains("did not write"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(theirs.join("SKILL.md")).unwrap(),
+            "mine"
+        );
+        std::fs::remove_dir_all(d.join(".claude")).unwrap();
+        // links on the way are refused
+        #[cfg(unix)]
+        {
+            let elsewhere = dir("foreign-target");
+            std::os::unix::fs::symlink(&elsewhere, d.join(".claude")).unwrap();
+            assert!(
+                write(&d, &pins, "t", true)
+                    .unwrap_err()
+                    .contains("is a link")
+            );
+            assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+            std::fs::remove_file(d.join(".claude")).unwrap();
+            let root = d.join(SKILLS_DIR);
+            std::fs::create_dir_all(&root).unwrap();
+            std::os::unix::fs::symlink(elsewhere.join("x.json"), root.join(PIN_FILE)).unwrap();
+            assert!(
+                write(&d, &pins, "t", true)
+                    .unwrap_err()
+                    .contains("is a link")
+            );
+            std::fs::remove_file(root.join(PIN_FILE)).unwrap();
+            let _ = std::fs::remove_dir_all(&elsewhere);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pinning_one_name_keeps_the_other_pins() {
+        let d = dir("partial");
+        let mut a = Fake::new(&[("SKILL.md", SKILL)]);
+        let pa = fetch(&mut a, &[]).unwrap();
+        write(&d, &pa, "t", true).unwrap();
+        // a second procedure, pinned by --name
+        let other = "---\nname: fix-ci\ndescription: Fix CI.\n---\n# Fix\n";
+        let mf = vec![file("SKILL.md", other)];
+        let pb = vec![(
+            Pinned {
+                name: "fix-ci".into(),
+                version: 1,
+                id: "PRC-9".into(),
+                digest: Manifest::new("fix-ci", 1, &[], &mf).digest(),
+                focus_on: Vec::new(),
+                files: mf,
+            },
+            vec![other.to_owned()],
+        )];
+        write(&d, &pb, "t", false).unwrap();
+        let mut want = expect_of(&pa);
+        want.extend(expect_of(&pb));
+        let ok = verify(&d, Some(&want), None).unwrap();
+        assert_eq!(ok.len(), 2);
+        // a full pin of only the first removes the second (it is unchanged)
+        write(&d, &pa, "t", true).unwrap();
+        assert!(!d.join(SKILLS_DIR).join("fix-ci").exists());
+        assert!(verify(&d, Some(&expect_of(&pa)), None).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -487,7 +780,7 @@ mod tests {
         door.fields["served"] = json!(false);
         assert!(fetch(&mut door, &[]).is_err());
         assert!(!d.join(SKILLS_DIR).join(PIN_FILE).exists());
-        assert!(verify(&d).is_err());
+        assert!(verify(&d, Some(&[]), None).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

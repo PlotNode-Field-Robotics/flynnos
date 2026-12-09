@@ -394,25 +394,28 @@ where
     }
 }
 
-/// The `fields` of every served procedure in a read's result.
+/// The `fields` of every served procedure in a `get` result: only the
+/// top-level `items` whose id is `@skill/...` (never a row nested inside
+/// some other item's text or fields).
 fn served_rows<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
-    match v {
-        Value::Object(m) => {
-            if m.get("kind").and_then(Value::as_str) == Some("registry")
-                && let Some(f) = m.get("fields")
-                && f.get("served") == Some(&Value::Bool(true))
-                && f.get("pin").is_some_and(Value::is_string)
-                && f.get("digest").is_some_and(Value::is_string)
-            {
-                out.push(f);
-                return;
-            }
-            for x in m.values() {
-                served_rows(x, out);
-            }
+    for it in v
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if it.get("kind").and_then(Value::as_str) == Some("registry")
+            && it
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|i| i.starts_with("@skill/"))
+            && let Some(f) = it.get("fields")
+            && f.get("served") == Some(&Value::Bool(true))
+            && f.get("pin").is_some_and(Value::is_string)
+            && f.get("digest").is_some_and(Value::is_string)
+        {
+            out.push(f);
         }
-        Value::Array(a) => a.iter().for_each(|x| served_rows(x, out)),
-        _ => {}
     }
 }
 
@@ -606,13 +609,21 @@ where
     ) -> Vec<(String, Option<String>)> {
         let schema = self.store.schema();
         let mut told = Vec::new();
-        for l in self.procedure_loads.of_session(sid) {
+        let loaded = self.procedure_loads.of_session(sid);
+        for l in &loaded {
             if !l.was_current {
                 continue; // a pin of an older version was asked for
             }
             let cur = procedure::current(v, &l.name);
             let now = cur.as_ref().map(|c| c.digest.clone());
             if now.as_deref() == Some(l.digest.as_str()) || l.told.as_ref() == Some(&now) {
+                continue;
+            }
+            // the session already loaded the version that is current now
+            if now
+                .as_deref()
+                .is_some_and(|d| loaded.iter().any(|x| x.digest == d))
+            {
                 continue;
             }
             let Some(old) = flynnos_items::plan::parse_id(&**schema, &l.id)

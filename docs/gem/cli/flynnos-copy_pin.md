@@ -15,9 +15,9 @@ spec_hash: 37273ceeca0d3b5b
 ```sh
 flynnos-copy pin ~/work/clone -- ssh arcade-runner                      # every current procedure
 flynnos-copy pin ~/work/clone --name work-ticket -- ssh arcade-runner   # just one
-flynnos-copy pin-verify ~/work/clone                                    # check before the worker starts
+flynnos-copy pin-verify ~/work/clone -- ssh arcade-runner               # check before the worker starts
 ```
 
-It prints `{"pinned":[{name,version,digest}]}`. Exit 0 done, 1 refused (a file failed a check, a procedure is not served, or the door failed: nothing new is written), 2 usage. Only folders a pin wrote are replaced; other skills in the clone are left alone.
+It prints `{"pinned":[{name,version,digest}]}`. Exit 0 done, 1 refused (a file failed a check, a procedure is not served, or the door failed: nothing new is written), 2 usage. A folder is replaced only when the last pin wrote it and it still holds exactly what that pin wrote; any other folder of the same name is refused, never overwritten, and no link is followed. Without `--name` the pin is the whole set (a folder the last pin wrote that is not pinned now is removed); with `--name` the other pinned procedures are kept. After writing it checks the copy against the server through the same door.
 
 Why: every Claude follows the same current procedure wherever it runs (F-061.1), and a worker loads it from disk at a known digest (orientation Stage 4).

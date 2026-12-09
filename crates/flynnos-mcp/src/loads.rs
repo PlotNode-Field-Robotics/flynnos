@@ -17,9 +17,11 @@
 //!   the digest that is, or null).
 //! - `sum`: totals per digest, written when the file is compacted.
 //!
-//! An unknown format or a line that does not parse is skipped. Past
-//! [`MAX_FILE`] the file is compacted at open: the totals become `sum`
-//! lines, `seen` and `told` lines older than [`KEEP_MS`] are dropped, and the
+//! An unknown format or a line that does not parse (not JSON, not UTF-8) is
+//! skipped and the rest is read. Past [`MAX_FILE`] the file is compacted, at
+//! open and when an append takes it past: the totals become `sum` lines
+//! (with the agent and connection pairs, so a pair is still counted once),
+//! sessions older than [`KEEP_MS`] are dropped from memory and file, and the
 //! old file is kept once as `.1`.
 
 use serde_json::{Value, json};
@@ -38,6 +40,8 @@ pub const MAX_FILE: u64 = 16 * 1024 * 1024;
 pub const KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 /// The most distinct agents kept per digest in memory.
 const MAX_AGENTS: usize = 200;
+/// The most agent and connection pairs a `sum` line keeps per digest.
+const MAX_PAIRS: usize = 4096;
 
 /// Totals for one digest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -74,6 +78,8 @@ struct State {
     written: BTreeSet<(String, String, String)>,
     /// session handle -> digest -> load
     sessions: BTreeMap<String, BTreeMap<String, SessionLoad>>,
+    /// Bytes in the file (as far as this process knows).
+    size: u64,
 }
 
 /// The load record. Without a file it keeps everything in memory.
@@ -109,9 +115,11 @@ impl Loads {
         match std::fs::File::open(path) {
             Ok(f) => {
                 size = f.metadata()?.len();
-                for line in std::io::BufReader::new(f).lines() {
-                    let Ok(line) = line else { break };
-                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                // bytes per line: a damaged line (bad UTF-8 too) is skipped
+                // and the lines after it are still read
+                for line in std::io::BufReader::new(f).split(b'\n') {
+                    let line = line?;
+                    if let Ok(v) = serde_json::from_slice::<Value>(&line) {
                         replay(&mut st, &v);
                     }
                 }
@@ -119,6 +127,7 @@ impl Loads {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        st.size = size;
         let me = Loads {
             path: Some(path.to_owned()),
             st: Mutex::new(st),
@@ -133,44 +142,73 @@ impl Loads {
         self.st.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn append(&self, line: &Value) {
+    /// Append one line; past [`MAX_FILE`] compact (`t` is the age cut's now).
+    fn append(&self, line: &Value, t: i64) {
         let Some(p) = &self.path else { return };
+        let text = format!("{line}\n");
         let r = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(p)
-            .and_then(|mut f| writeln!(f, "{line}"));
+            .and_then(|mut f| f.write_all(text.as_bytes()));
         // the record is evidence, not a gate: a full disk never fails a read
-        let _ = r;
+        if r.is_ok() {
+            let big = {
+                let mut st = self.lock();
+                st.size += text.len() as u64;
+                st.size > MAX_FILE
+            };
+            if big {
+                let _ = self.compact(t);
+            }
+        }
     }
 
     fn compact(&self, now: i64) -> std::io::Result<()> {
         let Some(p) = &self.path else { return Ok(()) };
-        let st = self.lock();
+        let mut st = self.lock();
+        // old sessions go from memory too, so it does not grow without end
+        for m in st.sessions.values_mut() {
+            m.retain(|_, l| now - l.t <= KEEP_MS);
+        }
+        st.sessions.retain(|_, m| !m.is_empty());
+        let mut pairs: BTreeMap<&str, Vec<[&str; 2]>> = BTreeMap::new();
+        for (a, c, d) in &st.written {
+            let v = pairs.entry(d.as_str()).or_default();
+            if v.len() < MAX_PAIRS {
+                v.push([a.as_str(), c.as_str()]);
+            }
+        }
         let tmp = p.with_extension("jsonl.tmp");
+        let mut size = 0u64;
         {
             let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            let mut put = |v: Value| -> std::io::Result<()> {
+                let t = format!("{v}\n");
+                size += t.len() as u64;
+                f.write_all(t.as_bytes())
+            };
             for (d, x) in &st.digests {
-                writeln!(
-                    f,
-                    "{}",
+                put(
                     json!({"f": FORMAT, "k": "sum", "digest": d, "name": x.name, "id": x.id,
-                        "loads": x.loads, "first": x.first_ms, "last": x.last_ms,
-                        "agents": x.agents})
+                    "loads": x.loads, "first": x.first_ms, "last": x.last_ms,
+                    "agents": x.agents, "pairs": pairs.get(d.as_str())}),
                 )?;
             }
             for (h, m) in &st.sessions {
-                for l in m.values().filter(|l| now - l.t <= KEEP_MS) {
-                    writeln!(f, "{}", seen_line(h, l))?;
+                for l in m.values() {
+                    put(seen_line(h, l))?;
                     if let Some(now_d) = &l.told {
-                        writeln!(f, "{}", told_line(l.t, h, &l.digest, now_d.as_deref()))?;
+                        put(told_line(l.t, h, &l.digest, now_d.as_deref()))?;
                     }
                 }
             }
             f.flush()?;
         }
         let _ = std::fs::rename(p, p.with_extension("jsonl.1"));
-        std::fs::rename(&tmp, p)
+        std::fs::rename(&tmp, p)?;
+        st.size = size;
+        Ok(())
     }
 
     /// A load by `agent` on connection `conn` (FT-177 evidence).
@@ -186,7 +224,7 @@ impl Loads {
         }
         replay(&mut st, &line);
         drop(st);
-        self.append(&line);
+        self.append(&line, t);
     }
 
     /// Session `handle` read `digest` (first time only).
@@ -207,7 +245,7 @@ impl Loads {
         }
         m.insert(digest.to_owned(), l);
         drop(st);
-        self.append(&line);
+        self.append(&line, t);
     }
 
     /// Session `handle` was told `digest` is no longer current; `now` is the
@@ -219,7 +257,7 @@ impl Loads {
         };
         l.told = Some(now.map(str::to_owned));
         drop(st);
-        self.append(&told_line(t, handle, digest, now));
+        self.append(&told_line(t, handle, digest, now), t);
     }
 
     /// What session `handle` loaded.
@@ -270,7 +308,18 @@ fn replay(st: &mut State, v: &Value) {
             }
         }
         Some("sum") => {
-            let e = st.digests.entry(s(v, "digest")).or_default();
+            let d = s(v, "digest");
+            for p in v
+                .get("pairs")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let (Some(a), Some(c)) = (p[0].as_str(), p[1].as_str()) {
+                    st.written.insert((a.to_owned(), c.to_owned(), d.clone()));
+                }
+            }
+            let e = st.digests.entry(d).or_default();
             e.name = s(v, "name");
             e.id = s(v, "id");
             e.loads += v.get("loads").and_then(Value::as_u64).unwrap_or(0);
@@ -386,6 +435,53 @@ mod tests {
         assert!(l.of_session("old").is_empty());
         assert_eq!(l.of_session("new").len(), 1);
         assert!(p.with_extension("jsonl.1").exists());
+        // the pair is kept in the sum line: the same load is still not new
+        l.loaded(
+            "orient",
+            "PRC-1",
+            "sha256:aa",
+            "desk-a",
+            "c1",
+            KEEP_MS + 300,
+        );
+        assert_eq!(l.of_digest("sha256:aa").unwrap().loads, 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_damaged_line_is_skipped_and_the_rest_is_read() {
+        let d = dir("damaged");
+        let p = d.join(FILE);
+        let mut bytes = b"\xff\xfe not utf-8\n".to_vec();
+        bytes.extend_from_slice(
+            format!(
+                "{}\n",
+                json!({"f": FORMAT, "k": "load", "t": 1, "name": "orient", "id": "PRC-1",
+                    "digest": "sha256:aa", "agent": "a", "conn": "c"})
+            )
+            .as_bytes(),
+        );
+        std::fs::write(&p, bytes).unwrap();
+        let l = Loads::open(&p, 0).unwrap();
+        assert_eq!(l.of_digest("sha256:aa").unwrap().loads, 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_append_past_the_cap_compacts() {
+        let d = dir("cap");
+        let p = d.join(FILE);
+        // a file just under the cap: one more line takes it past
+        let pad = format!("{}\n", "x".repeat(1023));
+        let mut f = std::fs::File::create(&p).unwrap();
+        for _ in 0..(MAX_FILE / 1024) {
+            f.write_all(pad.as_bytes()).unwrap();
+        }
+        drop(f);
+        let l = Loads::open(&p, 0).unwrap();
+        l.seen("s", "orient", "PRC-1", "sha256:aa", true, 1);
+        assert!(std::fs::metadata(&p).unwrap().len() < 4096);
+        assert_eq!(l.of_session("s").len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 
