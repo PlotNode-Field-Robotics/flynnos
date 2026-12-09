@@ -1,0 +1,27 @@
+{
+  "card": {
+    "actor": "desk-a",
+    "card": "flynnos-card/1",
+    "goal": "Keep the shed solar running.",
+    "marker": "m:41",
+    "rules_top": ["RL-1 Never switch off the pump breaker unasked."],
+    "safe": "no",
+    "session": "s-4-9f3a"
+  },
+  "health": {"safe": "no", "why": ["retraction r:3:FT-12 is open"]},
+  "retractions": [{"id": "r:3:FT-12", "title": "Wire the shed: the earlier note was wrong"}],
+  "needs_flynn": [
+    {"id": "FT-31", "kind": "question", "title": "Pick the breaker size for the shed panel"}
+  ],
+  "blocked": [
+    {"id": "FT-23", "title": "Mount the inverter", "blocked_by": ["FT-19"]}
+  ],
+  "in_progress": [
+    {"id": "FT-19", "title": "Order the panel rack", "holder": "desk-b"}
+  ],
+  "next": [
+    {"id": "FT-41", "title": "Label the shed fuses", "urgency": 6.5},
+    {"id": "FT-44", "title": "Photograph the battery shelf", "urgency": 3.1}
+  ],
+  "today": "2026-12-09"
+}

@@ -1,0 +1,17 @@
+[package]
+name = "small-model-canary"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Small-model canary (FT-194): builds the input pack (MCP tool descriptions plus a synthetic sample brief) and a fixed question set, then scores a small model's answers with deterministic checks. Never blocking; run by .github/workflows/small-model-canary.yml."
+license.workspace = true
+
+[dependencies]
+disc-sha256 = { path = "../../crates/disc-sha256" }
+flynnos-mcp = { path = "../../crates/flynnos-mcp" }
+serde_json = "1"
+
+[[bin]]
+name = "small-model-canary"
+path = "src/main.rs"
