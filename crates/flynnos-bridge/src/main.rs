@@ -112,6 +112,17 @@ fn stop(r: Option<Running>) {
     }
 }
 
+/// Give a child up: kill it and say so at once, without waiting for its
+/// stdout to end (a grandchild may hold the pipe open). A second `Gone` for
+/// the same generation is ignored by the state machine.
+fn give_up(r: Option<Running>, tx: &Sender<Msg>) {
+    if let Some(r) = r {
+        let g = r.g;
+        stop(Some(r));
+        let _ = tx.send(Msg::Ev(Event::Gone(g)));
+    }
+}
+
 fn main() {
     use std::sync::atomic::Ordering;
     let mut cmd: Vec<String> = std::env::args().skip(1).collect();
@@ -151,7 +162,7 @@ fn main() {
                 Ok(Msg::Stuck(g)) => {
                     if child.as_ref().is_some_and(|r| r.g == g) {
                         eprintln!("flynnos-bridge: ssh stopped taking input; restarting");
-                        stop(child.take());
+                        give_up(child.take(), &tx);
                     }
                     continue;
                 }
@@ -175,13 +186,12 @@ fn main() {
                     let Some(r) = child.as_ref() else { continue };
                     if r.backlog.load(Ordering::SeqCst) >= MAX_BACKLOG {
                         eprintln!("flynnos-bridge: ssh is not reading; restarting");
-                        // killing it ends its reader, which reports Gone
-                        stop(child.take());
+                        give_up(child.take(), &tx);
                         continue;
                     }
                     r.backlog.fetch_add(1, Ordering::SeqCst);
                     if r.tx.send(l).is_err() {
-                        stop(child.take());
+                        give_up(child.take(), &tx);
                     }
                 }
                 Action::Spawn(g) => {
@@ -193,7 +203,7 @@ fn main() {
                 }
                 Action::Kill(g) => {
                     if child.as_ref().is_some_and(|r| r.g == g) {
-                        stop(child.take());
+                        give_up(child.take(), &tx);
                     }
                 }
                 Action::Log(l) => eprintln!("{l}"),

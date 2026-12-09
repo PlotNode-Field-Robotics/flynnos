@@ -20,6 +20,6 @@ In the app's config (`command` and `args`):
                      "-i", "~/.ssh/<surface key>", "-o", "ServerAliveInterval=15", "flynnos@<host>"]}
 ```
 
-`flynnos bridge doctor` checks the ssh part of the line.
+`flynnos bridge doctor` checks the ssh part of the line. A connection that stays open but stops answering is left to ssh's `ServerAliveInterval` (keep it in the line).
 
 Why: the apps used to lose FlynnOS after the Mac slept, and only a restart brought it back (orientation Stage 6).
