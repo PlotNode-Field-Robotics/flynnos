@@ -12,6 +12,11 @@ pub const ALWAYS_WARN: u64 = 5_000;
 pub const ALWAYS_FAIL: u64 = 10_000;
 /// One tool, rendered as Claude sees it.
 pub const TOOL_MAX: u64 = 600;
+/// One tool, when the count is the offline estimate. The estimate undercounted
+/// find by about 7% against the exact count (596 estimated, 639 counted), so an
+/// estimate above this margin fails: a passing estimate cannot fail the exact
+/// count of the refresh workflow.
+pub const TOOL_MAX_ESTIMATED: u64 = 570;
 /// The whole catalogue.
 pub const CATALOGUE_WARN: u64 = 15_000;
 pub const CATALOGUE_FAIL: u64 = 25_000;
@@ -201,7 +206,14 @@ pub fn check(catalog: &[ToolDef], instructions: &str, snap: &Snapshot) -> Report
         if d.always_load {
             r.always_loaded += t;
         }
-        if t > TOOL_MAX {
+        if snap.estimated {
+            if t > TOOL_MAX_ESTIMATED {
+                r.errors.push(format!(
+                    "tool {} is {t} estimated tokens (max {TOOL_MAX_ESTIMATED} for an estimate, a margin under the exact cap {TOOL_MAX})",
+                    d.name
+                ));
+            }
+        } else if t > TOOL_MAX {
             r.errors
                 .push(format!("tool {} is {t} tokens (max {TOOL_MAX})", d.name));
         }
