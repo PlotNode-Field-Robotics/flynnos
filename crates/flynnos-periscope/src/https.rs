@@ -50,6 +50,15 @@ pub fn headers(token: &Secret, etag: Option<&str>) -> Vec<(&'static str, String)
     h
 }
 
+/// A `Retry-After` header as whole seconds. The HTTP-date form is not read
+/// (GitHub sends seconds); anything else is `None`.
+pub fn retry_after_seconds(v: &str) -> Option<u64> {
+    let v = v.trim();
+    (!v.is_empty() && v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| v.parse().ok())
+        .flatten()
+}
+
 /// The reason text for a ureq error: the kind only, never the URL, a header
 /// or a body.
 pub fn why(e: &ureq::Error) -> String {
@@ -90,6 +99,9 @@ impl Https {
             // never follow a redirect: the token goes to api.github.com only
             .max_redirects(0)
             .https_only(true)
+            // ignore HTTP(S)_PROXY and ALL_PROXY: the token goes straight to
+            // api.github.com, never through a proxy picked up from the env
+            .proxy(None)
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .provider(ureq::tls::TlsProvider::Rustls)
@@ -128,6 +140,11 @@ impl Http for Https {
             .and_then(|v| v.to_str().ok())
             .filter(|e| etag_ok(e))
             .map(str::to_string);
+        let retry_after_s = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(retry_after_seconds);
         let body = if status == 200 {
             resp.body_mut()
                 .with_config()
@@ -138,13 +155,45 @@ impl Http for Https {
             // a non-200 body is never read: the core needs the status only
             String::new()
         };
-        Ok(Resp { status, etag, body })
+        Ok(Resp {
+            status,
+            etag,
+            body,
+            retry_after_s,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_reads_seconds_only() {
+        assert_eq!(retry_after_seconds("120"), Some(120));
+        assert_eq!(retry_after_seconds(" 7 "), Some(7));
+        for bad in [
+            "",
+            "-1",
+            "1.5",
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+            "99999999999",
+        ] {
+            assert_eq!(retry_after_seconds(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn environment_proxies_are_ignored() {
+        // ureq's default config reads the proxy from the environment; ours
+        // must not, so the token never travels through one
+        // SAFETY: this is the only test in the crate that touches the
+        // environment, and it restores it.
+        unsafe { std::env::set_var("HTTPS_PROXY", "http://proxy.invalid:3128") };
+        let https = Https::new(Secret::new("tok-SYNTHETIC"));
+        unsafe { std::env::remove_var("HTTPS_PROXY") };
+        assert!(https.agent.config().proxy().is_none());
+    }
 
     #[test]
     fn the_headers_github_wants_and_one_place_for_the_token() {

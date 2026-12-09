@@ -14,4 +14,4 @@ spec_hash: e5f1eef5c6be2392
 periscope_state = "/var/lib/flynnos/periscope/state.json"
 ```
 
-The file is written by `flynnos-periscope run`, so agents read GitHub through `brief` and never call GitHub themselves.
+The file is written by `flynnos-periscope run` (mode 0640, in a mode 0750 directory), so the user running the MCP hub must be in the periscope user's group to read it. `brief` opens it without following a symlink, reads a regular file of at most 16 MiB, and shows only validated repository names and cleaned text. Agents read GitHub through `brief` and never call GitHub themselves.
