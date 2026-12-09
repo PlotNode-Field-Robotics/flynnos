@@ -1,0 +1,179 @@
+# Caddy is the only door into ARCADE (Portal Stage 1, M1). This is a TEMPLATE:
+# the host names come from the environment, so no real domain lives in this
+# repository. Set them in a systemd drop-in for caddy.service, with the DNS
+# token the same way (an EnvironmentFile that only root can read):
+#
+#   PORTAL_HOST=portal.example.invalid     the Portal (static files and the API)
+#   FILES_HOST=files.example.invalid       uploaded files, a different origin
+#   VAULT_HOST=vault.example.invalid       Vaultwarden, a different origin
+#   VAULT_UPSTREAM=127.0.0.1:PORT          where Vaultwarden listens
+#   PORTAL_UPSTREAM=127.0.0.1:PORT         the flynnosd `[portal] listen` address
+#   CF_API_TOKEN=...                       DNS token for the one zone (never here)
+#
+# Three host names, because cookies are not separated by port: the Portal, the
+# files host (Stage 8) and the vault each get their own origin (S-should-7).
+#
+# Needs a Caddy built with the one DNS module (deploy/caddy/README.md).
+# Check a change with:  caddy validate --config Caddyfile --adapter caddyfile
+# (with the variables above set to any values).
+
+{
+	# certificates only through the DNS challenge; no router port-forward, no
+	# Funnel; the redirect listener stays off, as on ARCADE today
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+}
+
+# The DNS challenge: one token scoped to one zone.
+(tls_dns) {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+}
+
+# Headers every site sends. HTTPS only, with HSTS. The `>` prefix sets a
+# header after the upstream has answered, replacing its copy, so a proxied
+# response never carries one of these twice.
+(common_headers) {
+	header {
+		>Strict-Transport-Security "max-age=31536000"
+		>X-Content-Type-Options "nosniff"
+		>Referrer-Policy "no-referrer"
+		>Cross-Origin-Opener-Policy "same-origin"
+		>Cross-Origin-Resource-Policy "same-origin"
+		>Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		-Server
+	}
+}
+
+# The page rules (M3). The web CI serves dist/ with exactly this value
+# (web/scripts/serve-dist.mjs reads the first such line in this file) and
+# fails on any securitypolicyviolation, so the policy is tested as shipped.
+# No `data:` images: the app has none.
+(portal_csp) {
+	header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
+
+{$PORTAL_HOST} {
+	import tls_dns
+	import common_headers
+
+	# Host: reverse_proxy passes the browser's Host header through unchanged,
+	# so flynnosd sees the Portal's public name and checks it against
+	# `[portal] hosts` (421 for any other). Never add `header_up Host`, and
+	# flynnosd ignores X-Forwarded-Host. Writes must also come from this
+	# origin (Sec-Fetch-Site / Origin), which a browser sets by itself.
+	#
+	# keepalive 5s: Caddy closes an idle upstream connection before the
+	# daemon's 10 s header-read timeout can, so a reused connection is never
+	# one the daemon has already dropped.
+
+	# the API: JSON, never cached (the daemon sends no-store itself; this only
+	# makes sure of it, without a second copy)
+	@api path /api/v1 /api/v1/*
+	handle @api {
+		import portal_csp
+		header >Cache-Control "no-store"
+		reverse_proxy {$PORTAL_UPSTREAM} {
+			transport http {
+				keepalive 5s
+			}
+		}
+	}
+
+	# the change stream: Server-Sent Events. flush_interval -1 turns response
+	# buffering off, so each notice and each heartbeat leaves at once.
+	@events path /events
+	handle @events {
+		import portal_csp
+		header >Cache-Control "no-store"
+		header >X-Accel-Buffering "no"
+		reverse_proxy {$PORTAL_UPSTREAM} {
+			flush_interval -1
+			transport http {
+				versions 1.1
+				keepalive 5s
+			}
+		}
+	}
+
+	# TEMPORARY (FT-453): the Svelte trial lives at /trial/ on this host until
+	# sign-in ships, then this block is removed. Its own folder, its own page
+	# rules (blob: for workers and images the trial needs), and nothing of the
+	# app's service worker touches it. It must never be served from the app's
+	# `current` folder.
+	redir /trial /trial/ 308
+	handle_path /trial/* {
+		root * /srv/flynnos-portal/trial
+		header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		header >Cache-Control "no-cache"
+		@spa {
+			not file
+			not path_regexp \.[A-Za-z0-9]+$
+		}
+		rewrite @spa /index.html
+		file_server {
+			precompressed br gzip
+		}
+	}
+
+	# Error pages (a 404, a bad gateway) are made by Caddy, not by a handler
+	# above, so they carry the security headers here too.
+	handle_errors {
+		import common_headers
+		import portal_csp
+		header >Cache-Control "no-store"
+		respond "{err.status_code} {err.status_text}" {err.status_code}
+	}
+
+	# the build's hashed files (/_app/*): immutable, and a missing one is a
+	# plain 404, never the app's index.html (which would be cached as a script)
+	handle /_app/* {
+		import portal_csp
+		root * /srv/flynnos-portal/current
+		header >Cache-Control "public, max-age=31536000, immutable"
+		file_server {
+			precompressed br gzip
+		}
+	}
+
+	# the app: static files, built on GitHub and installed by the updater
+	# (scripts/arcade-update.sh); `current` is a symlink to the build in use.
+	# The shell, the worker and the build id are always revalidated so an
+	# update shows at once.
+	handle {
+		import portal_csp
+		root * /srv/flynnos-portal/current
+		header >Cache-Control "no-cache"
+
+		# a path with no file extension and no file is a client-side route and
+		# is the app; a missing file (with an extension) is a 404
+		@spa {
+			not file
+			not path_regexp \.[A-Za-z0-9]+$
+		}
+		rewrite @spa /index.html
+		file_server {
+			precompressed br gzip
+		}
+	}
+}
+
+# Uploaded files (Stage 8): a different origin from the Portal, sandboxed so a
+# file can never run as a page. Nothing is served here until that stage.
+{$FILES_HOST} {
+	import tls_dns
+	import common_headers
+	header >Content-Security-Policy "default-src 'none'; sandbox"
+	respond "not in use yet" 404
+}
+
+# Vaultwarden: its own origin and its own page rules (the web vault needs its
+# own scripts, so the Portal's strict CSP is not applied here).
+{$VAULT_HOST} {
+	import tls_dns
+	import common_headers
+	reverse_proxy {$VAULT_UPSTREAM}
+}

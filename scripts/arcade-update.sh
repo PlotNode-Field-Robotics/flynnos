@@ -21,6 +21,17 @@
 #      on any failure puts the .prev binaries back, restarts, and exits 1
 #   6. prints the version now running
 #
+# The Portal web app (web/ in the tarball) is part of the same release, so the
+# UI and the API switch together:
+#   - it is installed to WEB_ROOT/<build id>/ (root-owned, 0755/0644, so the
+#     caddy user can read it), never over a build that is in use;
+#   - the `current` link flips to it atomically (rename of a new link), just
+#     before flynnosd restarts; `previous` keeps the build it replaced;
+#   - if the update does not come up, `current` flips back to the old build
+#     together with the .prev binaries;
+#   - the newest WEB_KEEP builds are kept (and whatever `current` and
+#     `previous` name); older folders are removed.
+#
 # Trust: the checksum file comes from the same release as the tarball, so on its
 # own it catches a bad download but NOT a tampered release. The attestation is the
 # real check, so it is required: without `gh` the script refuses to install.
@@ -37,6 +48,7 @@
 #   STATE_DIR=/usr/local/share/flynnos      (remembers the installed build time)
 #   REQUIRE_ATTESTATION=1   FORCE=0 (allow a downgrade or a reinstall)
 #   STATUS_TRIES=10   (one try per 2 seconds; the daemon needs a moment to come up)
+#   WEB=1 (0 skips the web app)   WEB_ROOT=/srv/flynnos-portal   WEB_KEEP=4
 set -euo pipefail
 
 REPO=${REPO:-PlotNode-Field-Robotics/flynnos}
@@ -48,6 +60,9 @@ STATE_DIR=${STATE_DIR:-/usr/local/share/flynnos}
 REQUIRE_ATTESTATION=${REQUIRE_ATTESTATION:-1}
 FORCE=${FORCE:-0}
 STATUS_TRIES=${STATUS_TRIES:-10}
+WEB=${WEB:-1}
+WEB_ROOT=${WEB_ROOT:-/srv/flynnos-portal}
+WEB_KEEP=${WEB_KEEP:-4}
 BINS="flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-copy flynnos-periscope"
 # The one libpdfium build ARCADE runs: bblanchon/pdfium-binaries chromium/8193
 # (linux-arm64) lib/libpdfium.so. Same pin as arcade-build.yml and
@@ -69,6 +84,11 @@ cleanup() {
   rm -rf "$work"
   for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new" 2> /dev/null || true; done
   sudo rm -f "$LIB_DIR/.libpdfium.so.new" 2> /dev/null || true
+  # a half-installed web build or link from an interrupted run
+  if [ "$WEB" = 1 ]; then
+    sudo rm -rf "$WEB_ROOT"/.new-* 2> /dev/null || true
+    sudo rm -f "$WEB_ROOT/.current.new" "$WEB_ROOT/.previous.new" 2> /dev/null || true
+  fi
 }
 trap cleanup EXIT
 cleanup_leftovers() { for b in $BINS; do sudo rm -f "$BIN_DIR/.$b.new"; done; }
@@ -121,6 +141,29 @@ for b in $BINS VERSION libpdfium.so PDFIUM.sha256; do
   [ -f "$src/$b" ] && [ ! -L "$src/$b" ] || die "$b is missing or not a regular file in the tarball"
 done
 for b in $BINS; do chmod 0755 "$src/$b"; done
+# the Portal web app: a plain tree of regular files with a build id
+web_id=""
+if [ "$WEB" = 1 ]; then
+  [ -d "$src/web" ] && [ ! -L "$src/web" ] || die "web/ is missing from the tarball (WEB=0 skips the web app)"
+  for f in index.html build.json; do
+    [ -f "$src/web/$f" ] && [ ! -L "$src/web/$f" ] || die "web/$f is missing or not a regular file in the tarball"
+  done
+  # a build id is exactly the 12-hex commit prefix CI names the build with;
+  # nothing else (`current`, `previous`, `trial`, `placeholder`...) can be one
+  web_id=$(sed -n 's/.*"build_id"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{12\}\)".*/\1/p' "$src/web/build.json")
+  [ -n "$web_id" ] || die "web/build.json has no usable build_id (12 hex digits)"
+  [ "$WEB_KEEP" -ge 2 ] 2> /dev/null || die "WEB_KEEP must be a number, 2 or more"
+  [ -d "$WEB_ROOT" ] && [ ! -L "$WEB_ROOT" ] || die "$WEB_ROOT does not exist or is a link (create it, or WEB=0)"
+  # Caddy serves from here as root's files: only root may be able to put
+  # something in it, so a build cannot be swapped under the updater.
+  web_owner=$(stat -c '%u' "$WEB_ROOT") || die "cannot read $WEB_ROOT"
+  web_mode=$(stat -c '%a' "$WEB_ROOT") || die "cannot read $WEB_ROOT"
+  [ "$web_owner" = 0 ] || die "$WEB_ROOT must be owned by root (it is uid $web_owner)"
+  [ $((0$web_mode & 0022)) -eq 0 ] || die "$WEB_ROOT must not be writable by group or others (mode $web_mode)"
+  # the real path, to compare what `current` names against
+  web_root_real=$(readlink -e "$WEB_ROOT") || die "cannot resolve $WEB_ROOT"
+fi
+
 # libpdfium: the pinned build only, whatever the tarball's own file says
 [ "$(sha256sum "$src/libpdfium.so" | cut -d' ' -f1)" = "$PDFIUM_SO_SHA256" ] \
   || die "libpdfium.so in the tarball is not the pinned build"
@@ -167,6 +210,37 @@ wait_for() { # $1 = a command that succeeds when the service is right
 }
 plain_ok() { sudo systemctl is-active --quiet "$SERVICE" && "$BIN_DIR/flynnosd" status > /dev/null 2>&1; }
 
+# The web build: copy it to its own folder first (nothing uses it yet). A build
+# id is a commit, so a folder that is already there holds the same files.
+old_web=""
+if [ "$WEB" = 1 ]; then
+  # the folder `current` names now, to go back to if the update fails. On a
+  # first install there is none (or a dangling link): then there is nothing to
+  # go back to, and never `current` or `previous` themselves (a link to a link
+  # would loop).
+  old_web=""
+  if [ -L "$WEB_ROOT/current" ]; then
+    old_web=$(readlink -e "$WEB_ROOT/current" 2> /dev/null || true)
+  fi
+  case "$old_web" in
+    "$web_root_real/current" | "$web_root_real/current"/* | "$web_root_real/previous" | "$web_root_real/previous"/*) old_web="" ;;
+  esac
+  case "$old_web" in "$web_root_real"/*) ;; *) old_web="" ;; esac
+  if [ -d "$WEB_ROOT/$web_id" ]; then
+    say "Web build $web_id is already installed"
+  else
+    tmp="$WEB_ROOT/.new-$web_id"
+    sudo rm -rf "$tmp"
+    sudo mkdir "$tmp"
+    sudo cp -R "$src/web/." "$tmp/"
+    sudo chown -R root:root "$tmp"
+    sudo find "$tmp" -type d -exec chmod 0755 {} +
+    sudo find "$tmp" -type f -exec chmod 0644 {} +
+    sudo mv -T "$tmp" "$WEB_ROOT/$web_id"
+    say "Installed web build $web_id to $WEB_ROOT/$web_id"
+  fi
+fi
+
 # Keep .prev only from an install that works right now (flynnosd and
 # flynnos-mcp together; the preview binaries too when they are there).
 CORE="flynnosd flynnos-mcp"
@@ -188,6 +262,19 @@ for b in $BINS; do sudo mv -f "$BIN_DIR/.$b.new" "$BIN_DIR/$b"; done
 sudo install -d -m 0755 -o root -g root "$LIB_DIR"
 sudo install -m 0644 -o root -g root "$src/libpdfium.so" "$LIB_DIR/.libpdfium.so.new"
 sudo mv -f "$LIB_DIR/.libpdfium.so.new" "$LIB_DIR/libpdfium.so"
+# The web build goes live with the new binaries: the `current` link flips by
+# renaming a new link over it, so Caddy never sees a missing or half link.
+flip_web() { # $1 = the folder `current` should name
+  sudo ln -sfn "$1" "$WEB_ROOT/.current.new"
+  sudo mv -T "$WEB_ROOT/.current.new" "$WEB_ROOT/current"
+}
+if [ "$WEB" = 1 ]; then
+  flip_web "$WEB_ROOT/$web_id"
+  if [ -n "$old_web" ] && [ "$old_web" != "$WEB_ROOT/$web_id" ] && [ -d "$old_web" ]; then
+    sudo ln -sfn "$old_web" "$WEB_ROOT/.previous.new"
+    sudo mv -T "$WEB_ROOT/.previous.new" "$WEB_ROOT/previous"
+  fi
+fi
 # PERISCOPE (its own unit, installed by hand) runs the new binary from now
 if systemctl cat flynnos-periscope.service > /dev/null 2>&1; then
   sudo systemctl try-restart flynnos-periscope.service || err "note: flynnos-periscope.service did not restart"
@@ -201,11 +288,17 @@ else
 fi
 
 say "Restarting $SERVICE"
-if sudo systemctl restart "$SERVICE" && wait_for check_up; then
+web_ok() { [ "$WEB" != 1 ] || [ -f "$WEB_ROOT/current/index.html" ]; }
+if sudo systemctl restart "$SERVICE" && wait_for check_up && web_ok; then
   say "OK: $SERVICE is up and running the new binary"
 else
   err "the update did not come up cleanly"
   rollback_ok=0
+  # the web app goes back with the daemon, so the two never drift apart
+  if [ "$WEB" = 1 ] && [ -n "$old_web" ] && [ -d "$old_web" ]; then
+    err "Putting the previous web build back"
+    flip_web "$old_web"
+  fi
   if [ -f "$BIN_DIR/flynnosd.prev" ] && [ -f "$BIN_DIR/flynnos-mcp.prev" ]; then
     err "Rolling back to the previous binaries"
     for b in $BINS; do
@@ -230,7 +323,28 @@ else
   exit 1
 fi
 
+# keep the newest WEB_KEEP builds, plus whatever `current` and `previous` name
+if [ "$WEB" = 1 ]; then
+  keep_a=$(readlink -e "$WEB_ROOT/current" 2> /dev/null || true)
+  keep_b=$(readlink -e "$WEB_ROOT/previous" 2> /dev/null || true)
+  n=0
+  for d in $(cd "$WEB_ROOT" && ls -1t); do
+    # only folders named exactly like a build id (12 hex digits); never
+    # `trial`, `placeholder`, links, dot files or anything else
+    [ "${#d}" -eq 12 ] || continue
+    case "$d" in *[!0-9a-f]*) continue ;; esac
+    [ -d "$WEB_ROOT/$d" ] && [ ! -L "$WEB_ROOT/$d" ] || continue
+    n=$((n + 1))
+    [ "$n" -gt "$WEB_KEEP" ] || continue
+    full=$(readlink -e "$WEB_ROOT/$d")
+    [ "$full" != "$keep_a" ] && [ "$full" != "$keep_b" ] || continue
+    sudo rm -rf "$WEB_ROOT/$d"
+    say "Removed old web build $d"
+  done
+fi
+
 sudo mkdir -p "$STATE_DIR"
 printf '%s %s\n' "$new_sha" "$new_epoch" | sudo tee "$STATE_DIR/arcade-build" > /dev/null
+[ "$WEB" != 1 ] || say "Portal web build now served: $web_id (previous kept for rollback)"
 say "Running now: $("$BIN_DIR/flynnosd" version) (build $new_sha). flynnos-mcp sessions already open keep the old binary until restarted."
 say "Previews: after a first install of the preview units (sudo $BIN_DIR/flynnosd install), check them with scripts/arcade-preview-smoke.sh --unit"

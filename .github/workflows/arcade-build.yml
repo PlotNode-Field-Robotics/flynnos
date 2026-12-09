@@ -9,6 +9,11 @@
 # - Pull requests, and manual runs on any other branch: build and check only; the
 #   tarball is kept as a workflow artifact and nothing is published.
 #
+# The Portal web app (web/) is built here too and goes into the same tarball,
+# under web/, so the UI and the API are one signed release and switch together
+# (Portal Stage 1). scripts/arcade-update.sh installs it to a versioned folder
+# and flips a `current` link.
+#
 # The build runs inside Debian 12, so the binaries need only glibc 2.36 and run on
 # Raspberry Pi OS trixie (glibc 2.41). The `trixie-check` job runs them in a trixie
 # container on the arm runner to prove it.
@@ -32,6 +37,7 @@ on:
       - "scripts/flynnos-copy*"
       - "scripts/tests/flynnos-copy*"
       - "scripts/flynnos-periscope*"
+      - "web/**"
   workflow_dispatch:
 
 permissions:
@@ -178,6 +184,31 @@ jobs:
             exit 1
           fi
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build the Portal web app (lockfile, install scripts off)
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+          npm run build
+          npm run --silent privacy
+          # the build id is the commit, and the updater's folder name
+          id=$(node -p "require('./dist/build.json').build_id")
+          echo "web build id: $id"
+          test "$id" = "${GITHUB_SHA::12}"
+          test -f dist/index.html
+
+      - name: Shell tests on the build that ships (a CSP violation stops the release)
+        working-directory: web
+        run: |
+          npx playwright install --with-deps chromium webkit
+          npx playwright test
+
       - name: Package
         env:
           SHORT: ${{ steps.meta.outputs.shortsha }}
@@ -191,6 +222,8 @@ jobs:
           cp pdfium/LICENSE "stage/$name/pdfium-licenses/LICENSE"
           cp pdfium/licenses/* "stage/$name/pdfium-licenses/"
           echo "$PDFIUM_SO_SHA256  libpdfium.so" > "stage/$name/PDFIUM.sha256"
+          # the Portal web app: the whole dist/, precompressed files included
+          cp -R web/dist "stage/$name/web"
           # "<shortsha> <commit time>": the updater refuses to go back in time.
           echo "$SHORT $(git log -1 --format=%ct)" > "stage/$name/VERSION"
           tar -C stage -czf "dist/$name.tar.gz" "$name"
@@ -231,6 +264,8 @@ jobs:
             ldd --version | head -1
             d=$(echo /x/flynnos-aarch64-linux-*)
             "$d/flynnosd" version
+            # the Portal web app rides in the same tarball
+            test -f "$d/web/index.html" && test -f "$d/web/build.json"
             "$d/flynnos-mcp" --help | head -3
             printf "[copy]\nmode = \"verify\"\n" > /tmp/copy.toml
             "$d/flynnos-copy" check-config --parse-only --config /tmp/copy.toml
