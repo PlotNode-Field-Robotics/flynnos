@@ -827,6 +827,9 @@ where
                 let mut j = json!({"lk": r.display(), "type": r.ty, "to": r.to.to_string()});
                 if let Some(rule) = table.get(&r.ty) {
                     j["says"] = json!(rule.phrase(false));
+                    if rule.symmetric {
+                        j["symmetric"] = json!(true);
+                    }
                 }
                 if let Some(n) = &r.note {
                     j["note"] = json!(n);
@@ -855,6 +858,10 @@ where
                 let mut j = json!({"lk": r.display(), "type": r.ty, "from": r.from.to_string()});
                 if let Some(rule) = table.get(&r.ty) {
                     j["says"] = json!(rule.phrase(true));
+                    if rule.symmetric {
+                        // FT-361: stored once, lower id first; read from either end
+                        j["symmetric"] = json!(true);
+                    }
                 }
                 if let Some(n) = &r.note {
                     j["note"] = json!(n);

@@ -243,7 +243,7 @@ where
         // what the answer costs besides its rows (at its biggest)
         let skeleton = size_of(&json!({
             "view": VIEW, "feed": iotower::NAME, "entries": [], "cursor": u64::MAX,
-            "more": true, "floor": "debug", "truncated": true,
+            "more": true, "next_since": u64::MAX, "floor": "debug", "truncated": true,
             "narrow": {"argument": "filter", "hint": NARROW_HINT},
         }));
         let room = max_bytes.saturating_sub(skeleton + 16);
@@ -290,14 +290,20 @@ where
         if truncated && since.is_some() && !rows.is_empty() {
             cursor = t.entries[rows.len() - 1].touched;
         }
+        let more = t.more || (truncated && since.is_some());
         let mut out = json!({
             "view": VIEW,
             "feed": iotower::NAME,
             "entries": rows,
             "cursor": cursor,
-            "more": t.more || (truncated && since.is_some()),
+            "more": more,
             "floor": self.logs.floor().as_str(),
         });
+        if more && since.is_some() {
+            // FT-360: the value to send as filter.since for the next page
+            // (a plain tail's `more` means older rows, which `since` cannot reach)
+            out["next_since"] = json!(cursor);
+        }
         if truncated {
             out["truncated"] = json!(true);
             out["narrow"] = json!({"argument": "filter", "hint": NARROW_HINT});

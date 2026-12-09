@@ -21,6 +21,8 @@ An `apply` with ops that are not merge-safe (for example a `create`) is refused 
 
 Integer arguments sent as a string of plain digits (`"1500"`) are read as numbers, on every tool; anything else is refused naming the argument and saying "a number".
 
+If an id the plan showed in a create row's `would_assign` was taken by another writer first, the result lists it in `data.would_assign_moved` as `{was, now}`; use `now` and `created_ids`, not the preview id.
+
 `session` (optional, every tool): pass the session handle a `brief` gave you on every call. Write calls made with a good handle are stamped with it in the item history; a handle that is not yours, or unknown, is ignored. A caller that sends none is served exactly as before. `get {"ids":["@sessions"]}` lists the live sessions.
 
 Freshness gate: `apply` is gated, on the plan's items (or the ids named in inline ops). An `apply` of only `mark_seen` or read-only device ops is not a write to items and is never gated. Where the server runs the gate in `enforce`, a call without a good `session`, with a session that has not briefed for `stale_after_min` minutes or is `stale_after_events` events behind, or that touches an item with an unacknowledged safety retraction, is refused with `orient_required` and nothing is written (the message starts "Call brief first (session missing or stale); the briefing is embedded below."); the refusal carries a briefing that counts as your orient, so retry once with the `session` it names (a safety retraction needs `brief` with `reconcile.ack` first). In `warn` (the default) the write goes through and the footer says `gate:warn(<reasons>)`; in `off` nothing is checked. Humans, read-only connections and `exempt_agents` are never gated.
