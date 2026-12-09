@@ -156,7 +156,8 @@ pub fn catalog() -> Vec<ToolDef> {
             description: "Preview (dry run) up to 200 ops; nothing is written, all or nothing. ops: create, capture, update (set kind changes kind), move, link, unlink, close, reopen, void, tag, untag, for_each, undo, device ({\"op\":\"device\",\"device\",\"action\",\"args\",\"why\"}; alone, see @devices). Examples: {\"op\":\"create\",\"kind\":\"task\",\"fields\":{...},\"as\":\"$e1\"}; {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"link\",\"from\":\"FT-5\",\"type\":\"blocks\",\"to\":\"FT-6\"}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where selects items instead of id). Returns plan_id (single use, expires) and the exact apply call. Updates, moves, closes, unlinks need expected_version from a read; tag, untag, link do not.".into(),
             schema: obj(json!({
                 "ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},
-                "claim":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}},"description":"Claim you hold, if the items are claimed."}
+                "claim":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}},"description":"Claim you hold, if the items are claimed."},
+                "preview":{"enum":["full"]}
             }), vec!["ops"]),
             read_only: true, destructive: false, idempotent: false, write: false, always_load: true,
         },
