@@ -74,6 +74,44 @@ pub fn clean(text: &str) -> String {
     cut
 }
 
+/// `owner/name` as GitHub allows it: an owner of letters, digits and inner
+/// hyphens (up to 39), a name of letters, digits, `.`, `_`, `-` (up to 100,
+/// not `.`, and no `..` anywhere). Used for the config and for every saved
+/// file read back, so a repository name is always safe in a request path.
+pub fn valid_repo(s: &str) -> bool {
+    if s.contains("..") {
+        return false;
+    }
+    let Some((owner, name)) = s.split_once('/') else {
+        return false;
+    };
+    let owner_ok = !owner.is_empty()
+        && owner.len() <= 39
+        && !owner.starts_with('-')
+        && !owner.ends_with('-')
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let name_ok = !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    owner_ok && name_ok
+}
+
+/// A team name: letters, digits, `.`, `_`, `-`, up to 32.
+pub fn valid_team(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The most repositories a saved file may name (the config allows 20).
+pub const MAX_SAVED_REPOS: usize = 100;
+
 /// One repository to watch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RepoCfg {
@@ -121,6 +159,8 @@ pub struct Resp {
     pub status: u16,
     pub etag: Option<String>,
     pub body: String,
+    /// The `Retry-After` header in whole seconds, when the reply had one.
+    pub retry_after_s: Option<u64>,
 }
 
 /// The caller's HTTP: GET `path` (from `/repos/…`) on the GitHub API with
@@ -220,12 +260,12 @@ pub struct Event {
 impl Event {
     /// The plain line `brief` shows (titles cleaned).
     pub fn line(&self) -> String {
-        let name = self.repo.rsplit('/').next().unwrap_or(&self.repo);
+        let name = clean(self.repo.rsplit('/').next().unwrap_or(&self.repo));
         match &self.kind {
             EventKind::Merged { pr, title, .. } => {
                 format!(
                     "PR #{pr} merged in {name} ({}): {}",
-                    self.team,
+                    clean(&self.team),
                     clean(title)
                 )
             }
@@ -255,7 +295,7 @@ impl Event {
 
     pub fn to_json(&self) -> Value {
         let mut v = json!({"repo": self.repo, "team": self.team, "at": self.at_ms,
-                           "seen": self.seen_ms, "line": self.line()});
+                           "seen": self.seen_ms, "line": self.line(), "key": self.key()});
         match &self.kind {
             EventKind::Merged { pr, title, refs } => {
                 v["kind"] = json!("merged");
@@ -307,6 +347,14 @@ impl Event {
             kind,
         })
     }
+}
+
+/// A branch name fit to keep from a saved file: visible ASCII, short.
+fn valid_branch(m: &str) -> bool {
+    !m.is_empty()
+        && m.len() <= 100
+        && m.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
 }
 
 fn strings(v: &Value) -> Vec<String> {
@@ -751,7 +799,7 @@ impl Periscope {
                 continue;
             };
             if let Some(e) = &st.error {
-                errors.push(json!({"repo": cfg.name(), "error": e}));
+                errors.push(json!({"repo": clean(cfg.name()), "error": clean(e)}));
             }
             if let Some(t) = st.polled_ms {
                 oldest_poll = Some(oldest_poll.map_or(t, |o: i64| o.min(t)));
@@ -761,7 +809,7 @@ impl Periscope {
                 if let Some(wf) = k.strip_prefix(&prefix)
                     && c.red
                 {
-                    red_now.push(json!({"repo": cfg.name(), "workflow": clean(wf)}));
+                    red_now.push(json!({"repo": clean(cfg.name()), "workflow": clean(wf)}));
                 }
             }
             for run in &st.runs {
@@ -775,8 +823,10 @@ impl Periscope {
                 continue;
             }
             for p in &st.open {
-                open.push(json!({"repo": cfg.name(), "team": cfg.team, "pr": p.number,
-                                 "title": clean(&p.title), "draft": p.draft}));
+                open.push(
+                    json!({"repo": clean(cfg.name()), "team": clean(&cfg.team), "pr": p.number,
+                                 "title": clean(&p.title), "draft": p.draft}),
+                );
             }
         }
         let open_total = open.len();
@@ -807,9 +857,8 @@ impl Periscope {
                         "polled": s.polled_ms,
                         "error": s.error,
                         "open_prs": s.open.iter().map(|p| json!({
-                            "pr": p.number, "title": p.title, "author": p.author,
-                            "branch": p.branch, "draft": p.draft, "updated": p.updated_ms,
-                            "refs": p.refs,
+                            "pr": p.number, "title": p.title, "draft": p.draft,
+                            "updated": p.updated_ms, "refs": p.refs,
                         })).collect::<Vec<_>>(),
                         // only unfinished runs: what the queue counts
                         "runs": s.runs.iter().filter(|r| r.status != "completed").map(|r| json!({
@@ -883,8 +932,8 @@ impl Periscope {
                     Some(Pr {
                         number: x["pr"].as_u64()?,
                         title: str_of(x, "title"),
-                        author: str_of(x, "author"),
-                        branch: str_of(x, "branch"),
+                        author: String::new(),
+                        branch: String::new(),
                         draft: x["draft"].as_bool().unwrap_or(false),
                         state: "open",
                         updated_ms: x["updated"].as_i64().unwrap_or(0),
@@ -918,7 +967,7 @@ impl Periscope {
                     open,
                     runs,
                     polled_ms: s["polled"].as_i64(),
-                    error: s["error"].as_str().map(str::to_string),
+                    error: s["error"].as_str().map(clean),
                     ..RepoState::default()
                 },
             );
@@ -938,15 +987,24 @@ impl Periscope {
             .into_iter()
             .flatten()
             .filter_map(|c| {
-                let mut cfg = RepoCfg::new(c["repo"].as_str()?, c["team"].as_str().unwrap_or(""));
-                if let Some(m) = c["main"].as_str().filter(|m| !m.is_empty()) {
+                let repo = c["repo"].as_str().filter(|r| valid_repo(r))?;
+                let mut cfg = RepoCfg::new(repo, &clean(c["team"].as_str().unwrap_or("")));
+                if let Some(m) = c["main"].as_str().filter(|m| valid_branch(m)) {
                     cfg.main = m.to_string();
                 }
                 Some(cfg)
             })
+            .take(MAX_SAVED_REPOS)
             .collect();
         if repos.is_empty() {
-            for r in v["state"].as_object().into_iter().flatten().map(|(r, _)| r) {
+            for r in v["state"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(r, _)| r)
+                .filter(|r| valid_repo(r))
+                .take(MAX_SAVED_REPOS)
+            {
                 let team = v["events"]
                     .as_array()
                     .into_iter()
@@ -954,7 +1012,7 @@ impl Periscope {
                     .find(|e| e["repo"].as_str() == Some(r))
                     .and_then(|e| e["team"].as_str())
                     .unwrap_or("");
-                repos.push(RepoCfg::new(r, team));
+                repos.push(RepoCfg::new(r, &clean(team)));
             }
         }
         Periscope::from_json(repos, v)

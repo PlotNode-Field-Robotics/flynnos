@@ -123,15 +123,39 @@ impl Default for BriefCfg {
 /// PERISCOPE's saved state is small; a file larger than this is not read.
 pub const MAX_PERISCOPE_STATE: u64 = 16 * 1024 * 1024;
 
-/// The `github` block from PERISCOPE's saved `state.json`: what it noticed
-/// since `since_ms`, main's red workflows, the run queue and the open pull
-/// requests. `None` when the file is missing, too large or not a PERISCOPE
-/// state (brief then simply has no `github` block).
-pub fn github_block(state: &std::path::Path, since_ms: i64, now_ms: i64) -> Option<Value> {
-    if std::fs::metadata(state).ok()?.len() > MAX_PERISCOPE_STATE {
+/// PERISCOPE's saved state as text: the file is opened once without
+/// following a symlink (and without blocking on a FIFO), must be a regular
+/// file by its own metadata, and is read through a limit of
+/// [`MAX_PERISCOPE_STATE`] bytes. `None` for anything else.
+pub fn read_periscope_state(state: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(state)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(state).ok()?).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_PERISCOPE_STATE + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_PERISCOPE_STATE {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// The `github` block from PERISCOPE's saved `state.json`: what it noticed
+/// since `since_ms`, main's red workflows, the run queue and the open pull
+/// requests. `None` when the file is missing, a symlink, not a regular file,
+/// too large or not a PERISCOPE state (brief then simply has no `github`
+/// block). Repository names are validated and every string cleaned before
+/// it is shown.
+pub fn github_block(state: &std::path::Path, since_ms: i64, now_ms: i64) -> Option<Value> {
+    let v: Value = serde_json::from_str(&read_periscope_state(state)?).ok()?;
     let p = flynnos_periscope::Periscope::from_saved(&v);
     if p.repos().is_empty() {
         return None;

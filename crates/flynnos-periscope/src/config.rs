@@ -13,6 +13,7 @@
 //! prints.
 
 use crate::RepoCfg;
+pub use crate::{valid_repo, valid_team};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +22,14 @@ pub const INTERVAL_MAX: u64 = 3600;
 pub const MAX_REPOS: usize = 20;
 /// The token file is one line; anything larger is not a token.
 pub const MAX_TOKEN_FILE: u64 = 4096;
+/// GitHub allows 5000 authenticated requests an hour; stay well inside it.
+pub const MAX_REQUESTS_PER_HOUR: u64 = 4000;
+
+/// Requests an hour for `repos` repositories polled every `interval_s`
+/// seconds: five lists per repository per poll, rounded up.
+pub fn requests_per_hour(repos: usize, interval_s: u64) -> u64 {
+    (repos as u64 * 5 * 3600).div_ceil(interval_s.max(1))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -28,38 +37,6 @@ pub struct Config {
     pub state_dir: PathBuf,
     pub token_file: PathBuf,
     pub repos: Vec<RepoCfg>,
-}
-
-/// `owner/name` as GitHub allows it: an owner of letters, digits and inner
-/// hyphens (up to 39), a name of letters, digits, `.`, `_`, `-` (up to 100,
-/// not `.` or `..`).
-pub fn valid_repo(s: &str) -> bool {
-    let Some((owner, name)) = s.split_once('/') else {
-        return false;
-    };
-    let owner_ok = !owner.is_empty()
-        && owner.len() <= 39
-        && !owner.starts_with('-')
-        && !owner.ends_with('-')
-        && owner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    let name_ok = !name.is_empty()
-        && name.len() <= 100
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    owner_ok && name_ok
-}
-
-/// A team name: letters, digits, `.`, `_`, `-`, up to 32.
-pub fn valid_team(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn abs_path(t: &mut toml::Table, key: &str) -> Result<PathBuf, String> {
@@ -121,6 +98,15 @@ impl Config {
         }
         if let Some(k) = t.keys().next() {
             return Err(format!("unknown key `{}`", crate::clean(k)));
+        }
+        let rate = requests_per_hour(out.len(), interval_s);
+        if rate > MAX_REQUESTS_PER_HOUR {
+            let min_interval = (out.len() as u64 * 5 * 3600).div_ceil(MAX_REQUESTS_PER_HOUR);
+            return Err(format!(
+                "{} repositories every {interval_s}s is {rate} requests an hour (5 lists each), \
+                 over the limit of {MAX_REQUESTS_PER_HOUR}; use `interval_s` of {min_interval} or more, or fewer repositories",
+                out.len()
+            ));
         }
         Ok(Config {
             interval_s,
@@ -195,10 +181,33 @@ pub fn token_from_text(text: &str) -> Result<Secret, String> {
     Ok(Secret::new(t))
 }
 
-/// Read the token file after checking its owner and mode.
+/// Open `path` for reading without following a symlink at the last
+/// component (and without blocking on a FIFO). The caller checks the opened
+/// file's own metadata, so nothing can change between the check and the read.
+pub fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Read at most `max` bytes from `file`; `None` when it holds more.
+pub fn read_limited(file: std::fs::File, max: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    file.take(max + 1).read_to_end(&mut buf)?;
+    Ok((buf.len() as u64 <= max).then_some(buf))
+}
+
+/// Read the token file: one open (no symlink), then the owner, mode, type
+/// and size are checked on that open file, then it is read through a limit.
 pub fn read_token(path: &Path) -> Result<Secret, String> {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path)
+    let file =
+        open_nofollow(path).map_err(|e| format!("cannot read the token file ({:?})", e.kind()))?;
+    let m = file
+        .metadata()
         .map_err(|e| format!("cannot read the token file ({:?})", e.kind()))?;
     if !m.is_file() {
         return Err("the token file is not a regular file".into());
@@ -209,8 +218,10 @@ pub fn read_token(path: &Path) -> Result<Secret, String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
     token_file_ok(m.mode(), m.uid(), me)?;
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read the token file ({:?})", e.kind()))?;
+    let bytes = read_limited(file, MAX_TOKEN_FILE)
+        .map_err(|e| format!("cannot read the token file ({:?})", e.kind()))?
+        .ok_or("the token file is too large")?;
+    let text = String::from_utf8(bytes).map_err(|_| "the token file is not text".to_string())?;
     token_from_text(&text)
 }
 
@@ -262,6 +273,8 @@ token_file = "/etc/flynnos/secrets/github-readonly"
             OK.replace("\"example-org/app\"", "\"-bad/app\""),
             OK.replace("\"example-org/app\"", "\"a/b/c\""),
             OK.replace("\"example-org/app\"", "\"example-org/..\""),
+            OK.replace("\"example-org/app\"", "\"example-org/a..b\""),
+            OK.replace("\"example-org/app\"", "\"example-org/..a\""),
             OK.replace("\"core\"", "\"has space\""),
             OK.replace("\"core\"", "3"),
             OK.replace("\"example-org/lab.site\"", "\"Example-Org/App\""),
@@ -278,11 +291,28 @@ token_file = "/etc/flynnos/secrets/github-readonly"
     }
 
     #[test]
+    fn too_many_requests_an_hour_is_refused_with_a_clear_message() {
+        // 20 repos x 5 lists x 60 polls an hour = 6000: over the limit
+        let many: String = (0..20).map(|i| format!("\"o/r{i}\" = \"t\"\n")).collect();
+        let head = "state_dir = \"/x\"\ntoken_file = \"/y\"\n";
+        let at = |interval: u64| format!("interval_s = {interval}\n{head}[repos]\n{many}");
+        let e = Config::parse(&at(60)).unwrap_err();
+        assert!(e.contains("6000 requests an hour"), "{e}");
+        assert!(e.contains("`interval_s` of 90 or more"), "{e}");
+        // exactly at the limit is fine: 20 x 5 x 3600 / 90 = 4000
+        assert!(Config::parse(&at(90)).is_ok());
+        assert!(Config::parse(&at(89)).is_err());
+        assert_eq!(requests_per_hour(1, 30), 600);
+        assert_eq!(requests_per_hour(2, 60), 600);
+    }
+
+    #[test]
     fn repo_and_team_names() {
         assert!(valid_repo("example/app"));
         assert!(valid_repo("a-b/c_d.e"));
         for r in [
-            "", "/", "a/", "/b", "a-/b", "a/b c", "a/b?x=1", "a/b#c", "a/.",
+            "", "/", "a/", "/b", "a-/b", "a/b c", "a/b?x=1", "a/b#c", "a/.", "a/..", "a/b..c",
+            "a/..b", "a/b..", "../b", "a../b",
         ] {
             assert!(!valid_repo(r), "{r}");
         }
@@ -328,6 +358,31 @@ token_file = "/etc/flynnos/secrets/github-readonly"
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_token(&f).unwrap().expose(), "tok-SYNTHETIC");
         assert!(read_token(&dir.join("missing")).is_err());
+        // a symlink is refused even when it points at a good file
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        assert!(read_token(&link).is_err());
+        // a directory is not a token file
+        assert!(read_token(&dir).is_err());
+        // an oversize file is refused
+        let big = dir.join("big");
+        std::fs::write(&big, "x".repeat(MAX_TOKEN_FILE as usize + 1)).unwrap();
+        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let e = read_token(&big).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_are_limited() {
+        let dir = std::env::temp_dir().join(format!("periscope-lim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("f");
+        std::fs::write(&f, "12345").unwrap();
+        let read = |max| read_limited(open_nofollow(&f).unwrap(), max).unwrap();
+        assert_eq!(read(5), Some(b"12345".to_vec()));
+        assert_eq!(read(4), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

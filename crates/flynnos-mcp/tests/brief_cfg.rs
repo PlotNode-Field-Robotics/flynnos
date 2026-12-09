@@ -469,6 +469,52 @@ fn brief_shows_github_from_periscope_state_and_omits_it_when_unset() {
 }
 
 #[test]
+fn brief_will_not_read_a_symlinked_oversize_or_non_file_state() {
+    use flynnos_mcp::brief::{MAX_PERISCOPE_STATE, github_block, read_periscope_state};
+    let data = tmp("periscope-safe");
+    let real = data.join("real.json");
+    std::fs::write(&real, periscope_state().to_string()).unwrap();
+    assert!(github_block(&real, 0, 10_000_000).is_some());
+    // a symlink to a good file is refused
+    let link = data.join("state.json");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(github_block(&link, 0, 10_000_000).is_none());
+    // a directory is not a state file
+    assert!(read_periscope_state(&data).is_none());
+    // an oversize file is refused without being read whole
+    let big = data.join("big.json");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(MAX_PERISCOPE_STATE + 1).unwrap();
+    assert!(read_periscope_state(&big).is_none());
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn brief_shows_only_cleaned_text_from_a_hostile_state() {
+    use flynnos_mcp::brief::github_block;
+    let data = tmp("periscope-evil");
+    let state = data.join("state.json");
+    let evil = "x\u{202e}\u{1b}[31m";
+    let mut s = periscope_state();
+    s["repos"] = json!([
+        {"repo": "example/app", "team": evil, "main": "main"},
+        {"repo": "../../etc/passwd", "team": "core"},
+    ]);
+    s["state"]["example/app"]["error"] = json!(evil);
+    s["state"]["example/app"]["open_prs"][0]["title"] = json!(evil);
+    s["events"][0]["title"] = json!(evil);
+    std::fs::write(&state, s.to_string()).unwrap();
+    let v = github_block(&state, 0, 10_000_000).unwrap();
+    let text = v.to_string();
+    assert!(
+        !text.contains('\u{202e}') && !text.contains("\\u001b"),
+        "{text}"
+    );
+    assert!(!text.contains("passwd"), "{text}");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
 fn a_small_budget_trims_the_github_lists() {
     let data = tmp("periscope-cut");
     let state = data.join("state.json");
