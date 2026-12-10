@@ -2,7 +2,8 @@
 id: apply
 kind: mcp-tool
 summary: Apply a plan (all or nothing)
-spec_hash: 4e81cd3ef58b246d
+spec_hash: 8feef9725aa623da
+text_unchanged: description punctuation fix only; apply.md already documents the one-call update
 ---
 
 # apply
