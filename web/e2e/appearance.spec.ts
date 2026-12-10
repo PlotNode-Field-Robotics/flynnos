@@ -134,6 +134,27 @@ test('the saved look is on the page before the app starts (no flash)', async ({ 
   expect(await bodyBg(page)).toBe(THEME_BG['amber-bbs']);
 });
 
+test.describe('a bad stored value falls back to the default, whatever the device says', () => {
+  test.use({ colorScheme: 'light' });
+
+  test('unknown theme, size or motion become Field Kit, default and full', async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem('flynnos.appearance', JSON.stringify({ v: 1, theme: 'no-such-theme', size: 'huge', motion: 'sideways' }));
+    });
+    await openShell(page, '/more');
+    expect(await attr(page, 'data-theme')).toBe('field-kit');
+    expect(await attr(page, 'data-size')).toBe('default');
+    expect(await bodyBg(page)).toBe(THEME_BG['field-kit']);
+    await expect(page.getByRole('button', { name: /Field Kit/ })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test('unreadable storage text is Field Kit too', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('flynnos.appearance', '{not json'));
+    await openShell(page, '/more');
+    expect(await attr(page, 'data-theme')).toBe('field-kit');
+  });
+});
+
 test.describe('first visit follows the device, once', () => {
   test.use({ colorScheme: 'light', reducedMotion: 'reduce' });
 
