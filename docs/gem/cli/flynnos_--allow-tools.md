@@ -13,4 +13,6 @@ For `flynnos bridge keyline`: make a narrow door. The list is passed on as `--al
 flynnos bridge keyline copy-notify ./notify.pub --read-only false --allow-tools brief,comment
 ```
 
+It may hold only letters, digits and `. _ , / : -` (sshd runs the command through a shell).
+
 Why: a leaked key of a narrow door can do only what its list allows.

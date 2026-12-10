@@ -11,7 +11,7 @@ For `flynnos bridge keyline`: the addresses the key may be used from, comma sepa
 
 ```sh
 flynnos bridge keyline desk-a ./desk-a.pub --from 192.0.2.0/24
-flynnos bridge keyline desk-a ./desk-a.pub --from 192.0.2.10,100.64.0.0/10
+flynnos bridge keyline desk-a ./desk-a.pub --from 192.0.2.10,203.0.113.0/24
 ```
 
 Why: a stolen key should work only from the home networks (FT-191). OpenSSH enforces `from=` itself (sshd(8), AUTHORIZED_KEYS FILE FORMAT).

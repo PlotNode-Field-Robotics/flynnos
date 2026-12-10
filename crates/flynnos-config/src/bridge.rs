@@ -801,12 +801,12 @@ pub fn doctor(home: &Path, run_live: bool) -> (String, u8) {
     doctor_with(home, run_live, None)
 }
 
-/// `doctor`, plus the key limits (`from=`, expiry) when the service config
-/// could be read (FT-191).
+/// `doctor`, plus the key limits (`from=`, expiry; FT-191). `Some(Err)` is
+/// the reason the service config could not be read: it becomes one warning.
 pub fn doctor_with(
     home: &Path,
     run_live: bool,
-    limits: Option<&crate::keys::Policy>,
+    limits: Option<&Result<crate::keys::Policy, String>>,
 ) -> (String, u8) {
     let mut entries = Vec::new();
     let mut bad = Vec::new();
@@ -832,12 +832,19 @@ pub fn doctor_with(
     // on the service side: narrow doors without `restrict` (a warning only)
     if let Ok(text) = std::fs::read_to_string(home.join(".ssh/authorized_keys")) {
         f.extend(authorized_keys_findings(&text));
-        if let Some(p) = limits {
-            f.extend(crate::keys::policy_findings(
+        match limits {
+            Some(Ok(p)) => f.extend(crate::keys::policy_findings(
                 &text,
                 p,
-                crate::keys::today_days(),
-            ));
+                &crate::keys::Clock::system(),
+            )),
+            Some(Err(why)) => f.push(Finding {
+                level: Level::Warn,
+                surface: "authorized_keys".into(),
+                check: "key limits",
+                detail: format!("from= and expiry limits were NOT checked: {why}"),
+            }),
+            None => {}
         }
     }
     if run_live {

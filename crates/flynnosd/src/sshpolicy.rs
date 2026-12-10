@@ -16,10 +16,16 @@ use std::net::IpAddr;
 /// The longest list entry read.
 const MAX_PATTERN: usize = 64;
 
-/// A parsed address or CIDR block: the address and the prefix length.
+/// A parsed address or CIDR block: the address and the prefix length. The
+/// mask is ASCII digits only (`"+24"` and the like are refused).
 fn cidr(s: &str) -> Option<(IpAddr, u8)> {
     let (addr, len) = match s.split_once('/') {
-        Some((a, l)) => (a, Some(l.parse::<u8>().ok()?)),
+        Some((a, l)) => {
+            if l.is_empty() || l.len() > 3 || !l.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            (a, Some(l.parse::<u8>().ok()?))
+        }
         None => (s, None),
     };
     let ip: IpAddr = addr.parse().ok()?;
@@ -48,16 +54,38 @@ fn holds(outer: (IpAddr, u8), inner: (IpAddr, u8)) -> bool {
     (bits(outer.0) >> shift) == (bits(inner.0) >> shift)
 }
 
-/// `*` and `?` glob match, ASCII case-insensitive.
-fn glob(pat: &[u8], s: &[u8]) -> bool {
-    match pat.split_first() {
-        None => s.is_empty(),
-        Some((b'*', rest)) => (0..=s.len()).any(|i| glob(rest, &s[i..])),
-        Some((b'?', rest)) => !s.is_empty() && glob(rest, &s[1..]),
-        Some((c, rest)) => s
-            .first()
-            .is_some_and(|d| d.eq_ignore_ascii_case(c) && glob(rest, &s[1..])),
+/// Whether every host name the pattern `from` can match is also matched by
+/// the pattern `allowed`. The characters of `from` are tokens: a literal is
+/// matched by the same literal (any case), `?` or `*` in `allowed`; a `?` in
+/// `from` only by `?` or `*`; a `*` in `from` only by `*`. Iterative
+/// two-pointer match with one backtrack point: linear in the product of the
+/// lengths at worst, never exponential.
+fn pattern_contains(allowed: &[u8], from: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < from.len() {
+        let ok = match allowed.get(p) {
+            Some(b'*') => {
+                star = Some((p, t));
+                p += 1;
+                continue;
+            }
+            Some(b'?') => from[t] != b'*',
+            Some(c) => !matches!(from[t], b'*' | b'?') && c.eq_ignore_ascii_case(&from[t]),
+            None => false,
+        };
+        if ok {
+            p += 1;
+            t += 1;
+        } else if let Some((sp, st)) = star {
+            p = sp + 1;
+            t = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
     }
+    allowed[p..].iter().all(|c| *c == b'*')
 }
 
 /// A valid `allowed_from` entry: an address, a CIDR block, or a host-name
@@ -92,7 +120,7 @@ pub fn pattern_within(pattern: &str, allowed: &[String]) -> bool {
         None => allowed
             .iter()
             .filter(|a| cidr(a).is_none())
-            .any(|a| glob(a.as_bytes(), pattern.as_bytes())),
+            .any(|a| pattern_contains(a.as_bytes(), pattern.as_bytes())),
     }
 }
 
@@ -139,16 +167,62 @@ pub fn expiry_value(date: &str) -> Option<String> {
     parse_date(date).map(|_| date.replace('-', ""))
 }
 
-/// Days since the epoch of an `expiry-time` value (`YYYYMMDD` first; a time
-/// part and a `Z` are ignored), or `None` when it is not a date.
-pub fn expiry_days(value: &str) -> Option<i64> {
-    let v = value.get(..8)?;
+/// An sshd `expiry-time` read strictly: `YYYYMMDD`, `YYYYMMDDHHMM` or
+/// `YYYYMMDDHHMMSS`, each with an optional trailing `Z` (UTC; otherwise the
+/// system time zone). Returns the time padded to 14 digits and whether it is
+/// UTC. Anything else (signs, spaces, other lengths, impossible dates or
+/// times) is `None`.
+pub fn parse_expiry(v: &str) -> Option<(String, bool)> {
+    let (digits, utc) = match v.strip_suffix('Z') {
+        Some(d) => (d, true),
+        None => (v, false),
+    };
+    if !matches!(digits.len(), 8 | 12 | 14) || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    parse_date(&format!(
+        "{}-{}-{}",
+        &digits[..4],
+        &digits[4..6],
+        &digits[6..8]
+    ))?;
+    let part = |r: std::ops::Range<usize>| digits.get(r).map_or(Some(0), |t| t.parse::<u32>().ok());
+    if part(8..10)? > 23 || part(10..12)? > 59 || part(12..14)? > 59 {
+        return None;
+    }
+    Some((format!("{digits:0<14}"), utc))
+}
+
+/// Days since the epoch of the date part of a 14-digit time.
+pub fn norm_days(t: &str) -> Option<i64> {
     date_days(&format!(
         "{}-{}-{}",
-        v.get(..4)?,
-        v.get(4..6)?,
-        v.get(6..8)?
+        t.get(..4)?,
+        t.get(4..6)?,
+        t.get(6..8)?
     ))
+}
+
+/// A Unix time as a 14-digit `YYYYMMDDHHMMSS` (UTC).
+pub fn stamp_of_unix(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // civil_from_days (Howard Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}{m:02}{d:02}{:02}{:02}{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 /// Days since the epoch for a `YYYY-MM-DD` date.
@@ -170,7 +244,7 @@ mod tests {
             "192.0.2.0/24",
             "198.51.100.7",
             "2001:db8::/32",
-            "100.64.0.0/10",
+            "203.0.113.0/24",
             "*.lan.example",
             "box.example",
         ] {
@@ -180,6 +254,9 @@ mod tests {
             "",
             "!192.0.2.0/24",
             "192.0.2.0/33",
+            "192.0.2.0/+24",
+            "192.0.2.0/",
+            "192.0.2.0/ 24",
             "2001:db8::/129",
             "300.1.1.1",
             "a b",
@@ -195,13 +272,13 @@ mod tests {
     fn containment() {
         let a = l(&[
             "192.0.2.0/24",
-            "100.64.0.0/10",
+            "203.0.113.0/24",
             "2001:db8::/32",
             "*.lan.example",
         ]);
         assert!(pattern_within("192.0.2.9", &a));
         assert!(pattern_within("192.0.2.128/25", &a));
-        assert!(pattern_within("100.100.5.1", &a));
+        assert!(pattern_within("203.0.113.5", &a));
         assert!(pattern_within("2001:db8:1::5", &a));
         assert!(pattern_within("desk.lan.example", &a));
         assert!(!pattern_within("192.0.3.1", &a));
@@ -213,6 +290,20 @@ mod tests {
         assert!(!pattern_within("192.0.2.1", &l(&["*.lan.example"])));
         assert!(!pattern_within("box.example", &l(&["192.0.2.0/24"])));
         assert!(!pattern_within("192.0.2.1", &[]));
+        // wildcards: `*` only by `*`, `?` only by `?` or `*`
+        assert!(pattern_within("desk?.x", &l(&["desk*.x"])));
+        assert!(!pattern_within("desk*.x", &l(&["desk?.x"])));
+        assert!(pattern_within("desk?.x", &l(&["desk?.x"])));
+        assert!(!pattern_within("desk*.x", &l(&["desk??.x"])));
+        assert!(pattern_within("desk*.x", &l(&["desk*.x"])));
+        assert!(pattern_within("a*b.x", &l(&["*.x"])));
+        assert!(!pattern_within("*.x", &l(&["a*.x"])));
+        assert!(!pattern_within("*.x", &l(&["?.x"])));
+        assert!(pattern_within("*.x", &l(&["*"])));
+        // no blow-up on adversarial input
+        let evil = "a*".repeat(200) + "b";
+        let allowed = l(&[&("*a".repeat(200) + "c")]);
+        assert!(!pattern_within(&evil, &allowed));
         assert_eq!(
             from_patterns("192.0.2.0/24,!192.0.2.9, 198.51.100.1"),
             ["192.0.2.0/24", "198.51.100.1"]
@@ -230,8 +321,38 @@ mod tests {
         assert_eq!(date_days("2000-03-01"), Some(11_017));
         assert_eq!(expiry_value("2027-01-31").as_deref(), Some("20270131"));
         assert_eq!(expiry_value("2027-02-30"), None);
-        assert_eq!(expiry_days("20270131"), date_days("2027-01-31"));
-        assert_eq!(expiry_days("202701311200Z"), date_days("2027-01-31"));
-        assert_eq!(expiry_days("soon"), None);
+        assert_eq!(
+            parse_expiry("20270131"),
+            Some(("20270131000000".into(), false))
+        );
+        assert_eq!(
+            parse_expiry("202701311230Z"),
+            Some(("20270131123000".into(), true))
+        );
+        assert_eq!(
+            parse_expiry("20270131235959"),
+            Some(("20270131235959".into(), false))
+        );
+        for bad in [
+            "soon",
+            "",
+            "2027013",
+            "202701311",
+            "+2027013",
+            "20270131 ",
+            "2027-01-31",
+            "20270230",
+            "202701312460",
+            "202701311260",
+            "20270131235960",
+            "20270131z",
+            "20270131ZZ",
+            "\u{0661}\u{0662}\u{0662}\u{0667}0131",
+        ] {
+            assert_eq!(parse_expiry(bad), None, "{bad:?}");
+        }
+        assert_eq!(norm_days("20270131000000"), date_days("2027-01-31"));
+        assert_eq!(stamp_of_unix(0), "19700101000000");
+        assert_eq!(stamp_of_unix(1_800_000_000), "20270115080000");
     }
 }

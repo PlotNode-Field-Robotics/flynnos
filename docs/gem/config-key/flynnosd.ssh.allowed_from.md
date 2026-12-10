@@ -11,9 +11,9 @@ spec_hash: 6e0551d9b8c73edd
 
 ```toml
 [ssh]
-allowed_from = ["192.0.2.0/24", "100.64.0.0/10", "*.lan.example"]
+allowed_from = ["192.0.2.0/24", "203.0.113.0/24", "*.lan.example"]
 ```
 
-Use only your own home ranges (the example uses documentation ranges). OpenSSH enforces `from=` itself (sshd(8), AUTHORIZED_KEYS FILE FORMAT); this list is what the doctor and the generator check against. Up to 32 entries.
+A host-name pattern entry only contains a `from=` pattern that it matches as a pattern: `*` in a `from=` is covered only by `*` here, and `?` only by `?` or `*` (so `desk?.x` is inside `desk*.x`, not the other way round). Use only your own home ranges (the example uses documentation ranges). OpenSSH enforces `from=` itself (sshd(8), AUTHORIZED_KEYS FILE FORMAT); this list is what the doctor and the generator check against. Up to 32 entries.
 
 Why: a stolen key should work only from the home networks (FT-191). Honest limit: hygiene and attribution, not containment, while an admin can edit `authorized_keys`.

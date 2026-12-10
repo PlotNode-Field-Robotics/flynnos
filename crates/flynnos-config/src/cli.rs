@@ -21,7 +21,7 @@ flynnos: the one environment file (flynnos.toml)
   flynnos gen list | gen show N
   flynnos keep | revert-due | revert-now
   flynnos bridge doctor [--live]
-  flynnos bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker]
+  flynnos bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--no-limits]
                          [--read-only true|false] [--allow-tools LIST] [--allow-ops LIST]
                          [--exe PATH] [--data FILE]
   flynnos migrate [--flynnosd FILE] [--portal FILE] [--out FILE] [--force]
@@ -63,6 +63,7 @@ const BOOL_FLAGS: &[&str] = &[
     "--unrecorded",
     "--undo",
     "--worker",
+    "--no-limits",
 ];
 
 #[derive(Debug, Default)]
@@ -287,16 +288,21 @@ fn load(env: &Env) -> Result<Config, String> {
 
 /// The key limits from the generated flynnosd.toml (`--flynnosd-target`, else
 /// the default place), or `None` when it cannot be read or does not parse.
-fn key_limits(a: &Args) -> Option<crate::keys::Policy> {
-    let file = a.val("--flynnosd-target").map(PathBuf::from).or_else(|| {
-        flynnos_platform::paths::current(&flynnos_platform::paths::Overrides::default())
-            .ok()
-            .map(|d| flynnos_platform::paths::config_file(&d.config))
-    })?;
-    let text = std::fs::read_to_string(file).ok()?;
+fn key_limits(a: &Args) -> Result<crate::keys::Policy, String> {
+    let file = a
+        .val("--flynnosd-target")
+        .map(PathBuf::from)
+        .or_else(|| {
+            flynnos_platform::paths::current(&flynnos_platform::paths::Overrides::default())
+                .ok()
+                .map(|d| flynnos_platform::paths::config_file(&d.config))
+        })
+        .ok_or("cannot find flynnosd.toml: give --flynnosd-target FILE")?;
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     flynnosd::config::Config::parse(&text)
-        .ok()
         .map(|c| crate::keys::Policy::from_config(&c))
+        .map_err(|e| format!("{} does not parse: {e}", file.display()))
 }
 
 pub fn main(args: &[String]) -> ExitCode {
@@ -347,7 +353,7 @@ fn run(args: &[String]) -> Res {
             let (text, code) = crate::bridge::doctor_with(
                 std::path::Path::new(&home),
                 a.flag("--live"),
-                limits.as_ref(),
+                Some(&limits),
             );
             print!("{text}");
             Ok(code)
@@ -355,7 +361,19 @@ fn run(args: &[String]) -> Res {
         ["bridge", "keyline", door, file] => {
             let pubkey = std::fs::read_to_string(file)
                 .map_err(|e| (2, format!("cannot read {file}: {e}")))?;
-            let limits = key_limits(&a).unwrap_or_default();
+            // no silent default policy: either the real limits, or --no-limits
+            let limits = if a.flag("--no-limits") {
+                crate::keys::Policy::default()
+            } else {
+                key_limits(&a).map_err(|e| {
+                    (
+                        1,
+                        format!(
+                            "the key limits could not be read ({e}); fix that, or give --no-limits and --from (and --expires for a worker key) yourself"
+                        ),
+                    )
+                })?
+            };
             let door = crate::keys::Door {
                 name: (*door).to_string(),
                 read_only: match a.val("--read-only") {

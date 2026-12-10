@@ -1551,7 +1551,7 @@ enabled = false
     fn ssh_limits_parse_and_refuse() {
         let fp_a = "SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0";
         let c = Config::parse(&format!(
-            "[ssh]\nallowed_from = [\"192.0.2.0/24\", \"100.64.0.0/10\", \"*.lan.example\"]\n[sextant.ssh_keys]\nrunner = \"{fp_a}\"\n[sextant.ssh_expires]\nrunner = \"2027-01-31\"\n"
+            "[ssh]\nallowed_from = [\"192.0.2.0/24\", \"203.0.113.0/24\", \"*.lan.example\"]\n[sextant.ssh_keys]\nrunner = \"{fp_a}\"\n[sextant.ssh_expires]\nrunner = \"2027-01-31\"\n"
         ))
         .unwrap();
         assert_eq!(c.ssh.allowed_from.len(), 3);

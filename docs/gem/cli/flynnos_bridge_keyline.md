@@ -2,7 +2,7 @@
 id: flynnos bridge keyline
 kind: cli
 summary: flynnos bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--read-only true|false] [--allow-tools LIST] [--allow-ops LIST] [--exe PATH] [--data FILE]
-spec_hash: c10cdbf64df2e1af
+spec_hash: 38954f7f39fa210b
 ---
 
 # flynnos bridge keyline
@@ -16,7 +16,9 @@ The line is `restrict,from="...",[expiry-time="YYYYMMDD",]command="flynnos-mcp -
 - `expiry-time` is added when the door has a date (`--expires`, or `[sextant.ssh_expires]`); `--worker` refuses to print a line without one;
 - the forced command names the agent (DOOR is an agent name; `flynn` makes the `--human flynn` door), plus `--read-only`, `--allow-tools`, `--allow-ops` when given.
 
-The line goes to stdout; notes go to stderr, starting with `#`: the key's fingerprint to list in `[sextant.ssh_keys]`, and a warning when `[sextant.ssh_keys]` pins a different key for that door. The limits are read from the generated flynnosd.toml (`--flynnosd-target`, else the default place).
+The line goes to stdout; notes go to stderr, starting with `#`: the key's fingerprint to list in `[sextant.ssh_keys]`, and a warning when `[sextant.ssh_keys]` pins a different key for that door. The limits are read from the generated flynnosd.toml (`--flynnosd-target`, else the default place). If that cannot be read or parsed the command refuses; there is no silent default policy. `--no-limits` skips the config on purpose (then `--from` is required, and `--expires` for a worker key).
+
+Safety: sshd runs `command=` through a shell, so `--exe`, `--data`, `--allow-tools` and `--allow-ops` may hold only letters, digits and `. _ , / : -`. The key file must have exactly one key line (comments and blank lines are ignored) whose type matches the key inside it.
 
 ```sh
 flynnos bridge keyline desk-a ~/.ssh/desk-a.pub

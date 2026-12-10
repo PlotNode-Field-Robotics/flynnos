@@ -43,6 +43,7 @@ pub static PAGES: &[(&str, &str, &str)] = &[
     ("cli", "flynnos_--ledger-data", include_str!("../../../docs/gem/cli/flynnos_--ledger-data.md")),
     ("cli", "flynnos_--live", include_str!("../../../docs/gem/cli/flynnos_--live.md")),
     ("cli", "flynnos_--machine", include_str!("../../../docs/gem/cli/flynnos_--machine.md")),
+    ("cli", "flynnos_--no-limits", include_str!("../../../docs/gem/cli/flynnos_--no-limits.md")),
     ("cli", "flynnos_--out", include_str!("../../../docs/gem/cli/flynnos_--out.md")),
     ("cli", "flynnos_--portal", include_str!("../../../docs/gem/cli/flynnos_--portal.md")),
     ("cli", "flynnos_--portal-target", include_str!("../../../docs/gem/cli/flynnos_--portal-target.md")),

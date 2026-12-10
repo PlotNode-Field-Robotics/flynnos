@@ -57,12 +57,51 @@ impl Policy {
     }
 }
 
-/// Today as days since the epoch (UTC).
-pub fn today_days() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(0)
+/// Now, as 14-digit `YYYYMMDDHHMMSS` in the system time zone (what sshd
+/// compares a plain `expiry-time` with) and in UTC (for a `Z` one).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clock {
+    pub local: String,
+    pub utc: String,
+}
+
+impl Clock {
+    /// The system clock. The local time comes from `date` (this crate has
+    /// no unsafe code to ask libc); if that fails, local is taken as UTC.
+    pub fn system() -> Clock {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let utc = sp::stamp_of_unix(secs);
+        let local = std::process::Command::new("date")
+            .arg("+%Y%m%d%H%M%S")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|t| t.trim().to_string())
+            .filter(|t| t.len() == 14 && t.bytes().all(|c| c.is_ascii_digit()))
+            .unwrap_or_else(|| utc.clone());
+        Clock { local, utc }
+    }
+}
+
+/// Text from a file as it is echoed in a finding: control characters are
+/// written as escapes and long text is cut, so a crafted line cannot move
+/// the cursor or fake another line of output.
+fn show(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars().take(80) {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    if s.chars().count() > 80 {
+        out.push_str("...");
+    }
+    out
 }
 
 fn warn(check: &'static str, detail: String) -> Finding {
@@ -87,7 +126,7 @@ fn opt<'a>(opts: &'a [(String, String)], name: &str) -> Option<&'a str> {
 /// `from=` pattern outside `allowed_from`, and on a worker key past or near
 /// its end date (and one whose line lacks the `expiry-time` the config
 /// asks for). Never prints a key: only the line number and the agent name.
-pub fn policy_findings(text: &str, p: &Policy, today: i64) -> Vec<Finding> {
+pub fn policy_findings(text: &str, p: &Policy, now: &Clock) -> Vec<Finding> {
     let mut f = Vec::new();
     let mut managed = 0;
     for (n, line) in text.lines().enumerate() {
@@ -125,7 +164,8 @@ pub fn policy_findings(text: &str, p: &Policy, today: i64) -> Vec<Finding> {
                         f.push(warn(
                             "from limit",
                             format!(
-                                "line {at}{who}: from= has `{pat}`, which is not inside [ssh] allowed_from"
+                                "line {at}{who}: from= has `{}`, which is not inside [ssh] allowed_from",
+                                show(pat)
                             ),
                         ));
                     }
@@ -145,39 +185,54 @@ pub fn policy_findings(text: &str, p: &Policy, today: i64) -> Vec<Finding> {
                 ),
             ));
         }
-        let days = line_exp
-            .and_then(sp::expiry_days)
-            .or_else(|| cfg_exp.and_then(sp::date_days));
-        if let (Some(v), Some(d)) = (line_exp, cfg_exp)
-            && sp::expiry_value(d).as_deref() != v.get(..8)
-        {
-            f.push(warn(
-                "expiry",
-                format!(
-                    "line {at}{who}: expiry-time=\"{v}\" differs from [sextant.ssh_expires] ({d})"
-                ),
-            ));
+        let mut end: Option<(String, bool)> = None;
+        if let Some(v) = line_exp {
+            match sp::parse_expiry(v) {
+                Some(t) => end = Some(t),
+                None => f.push(warn(
+                    "expiry",
+                    format!(
+                        "line {at}{who}: expiry-time=\"{}\" is not YYYYMMDD, YYYYMMDDHHMM or YYYYMMDDHHMMSS (with an optional Z)",
+                        show(v)
+                    ),
+                )),
+            }
+            if let Some(d) = cfg_exp
+                && sp::expiry_value(d).as_deref() != Some(v)
+            {
+                f.push(warn(
+                    "expiry",
+                    format!(
+                        "line {at}{who}: expiry-time=\"{}\" differs from [sextant.ssh_expires] ({d}, written {})",
+                        show(v),
+                        d.replace('-', "")
+                    ),
+                ));
+            }
         }
-        if line_exp.is_some() && days.is_none() {
-            f.push(warn(
-                "expiry",
-                format!("line {at}{who}: expiry-time is not a YYYYMMDD date or time sshd reads"),
-            ));
-        }
-        if let Some(d) = days {
-            if d <= today {
+        // the line decides when sshd stops; if it is unreadable, the config's day
+        let end = end.or_else(|| {
+            cfg_exp
+                .and_then(sp::expiry_value)
+                .and_then(|v| sp::parse_expiry(&v))
+        });
+        if let Some((t, utc)) = end {
+            let clock = if utc { &now.utc } else { &now.local };
+            let left = sp::norm_days(&t)
+                .zip(sp::norm_days(clock))
+                .map(|(a, b)| a - b);
+            if *clock >= t {
                 f.push(warn(
                     "expiry",
                     format!(
                         "line {at}{who}: the key is past its end date (sshd already refuses it); remove the line or give it a new date"
                     ),
                 ));
-            } else if d - today <= NEAR_DAYS {
+            } else if let Some(n) = left.filter(|n| *n <= NEAR_DAYS) {
                 f.push(warn(
                     "expiry",
                     format!(
-                        "line {at}{who}: the key stops working in {} day(s); renew or retire it",
-                        d - today
+                        "line {at}{who}: the key stops working in {n} day(s); renew or retire it"
                     ),
                 ));
             }
@@ -211,13 +266,16 @@ pub struct Door {
     pub worker: bool,
 }
 
+/// sshd runs `command=` through the user's shell, so only a short allowlist
+/// of characters may reach it from a flag: letters, digits and `. _ , / : -`.
 fn plain(what: &str, s: &str) -> Result<(), String> {
     if s.is_empty()
-        || s.chars()
-            .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ',' | '/' | ':' | '-'))
     {
         return Err(format!(
-            "{what} must not be empty or hold spaces, quotes or backslashes"
+            "{what} may hold only letters, digits and . _ , / : - (it ends up in a shell command)"
         ));
     }
     Ok(())
@@ -237,8 +295,14 @@ pub fn keyline(d: &Door, pubkey: &str, p: &Policy) -> Result<(String, Vec<String
     if pubkey.contains("PRIVATE KEY") {
         return Err("that is a private key; give the .pub file".into());
     }
-    let first = pubkey.lines().map(str::trim).find(|l| !l.is_empty());
-    let first = first.ok_or("the key file is empty")?;
+    let mut body = pubkey
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let first = body.next().ok_or("the key file is empty")?;
+    if body.next().is_some() {
+        return Err("the key file has more than one key line; give a file with exactly one".into());
+    }
     let mut parts = first.split_ascii_whitespace();
     let ktype = parts.next().unwrap_or("");
     let blob = parts.next().unwrap_or("");
@@ -248,6 +312,9 @@ pub fn keyline(d: &Door, pubkey: &str, p: &Policy) -> Result<(String, Vec<String
         .then(|| flynnos_mcp::keyid::fingerprint_of_blob(blob))
         .flatten()
         .ok_or("that is not a public key file (expected `ssh-ed25519 AAAA...`)")?;
+    if flynnos_mcp::keyid::blob_key_type(blob).as_deref() != Some(ktype) {
+        return Err("the key type on the line does not match the key inside it".into());
+    }
 
     let from: Vec<String> = if d.from.is_empty() {
         p.allowed_from.clone()
@@ -366,7 +433,7 @@ mod tests {
 
     fn policy() -> Policy {
         Policy {
-            allowed_from: ["192.0.2.0/24", "100.64.0.0/10"]
+            allowed_from: ["192.0.2.0/24", "203.0.113.0/24"]
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
@@ -375,9 +442,17 @@ mod tests {
         }
     }
 
+    // a clock whose local and UTC readings are the same 14 digits
+    fn at(t: &str) -> Clock {
+        Clock {
+            local: t.into(),
+            utc: t.into(),
+        }
+    }
+
     // 2027-01-01
-    fn today() -> i64 {
-        sp::date_days("2027-01-01").unwrap()
+    fn today() -> Clock {
+        at("20270101000000")
     }
 
     fn details(f: &[Finding]) -> Vec<String> {
@@ -388,7 +463,7 @@ mod tests {
     fn a_missing_or_stray_from_is_a_warning() {
         let text = format!(
             "# comment\n\
-             restrict,from=\"192.0.2.0/25,100.64.1.1\",command=\"/usr/local/bin/flynnos-mcp --agent a\" ssh-ed25519 {b1} fine\n\
+             restrict,from=\"192.0.2.0/25,203.0.113.1\",command=\"/usr/local/bin/flynnos-mcp --agent a\" ssh-ed25519 {b1} fine\n\
              restrict,command=\"/usr/local/bin/flynnos-mcp --agent b\" ssh-ed25519 {b9} no from\n\
              restrict,from=\"198.51.100.0/24,!192.0.2.9\",command=\"/usr/local/bin/flynnos-mcp --agent c\" ssh-ed25519 {b9} outside\n\
              ssh-ed25519 {b1} bare listed key\n\
@@ -396,7 +471,7 @@ mod tests {
             b1 = blob(1),
             b9 = blob(9)
         );
-        let f = policy_findings(&text, &policy(), today());
+        let f = policy_findings(&text, &policy(), &today());
         let d = details(&f);
         assert_eq!(d.len(), 3, "{d:?}");
         assert!(
@@ -428,10 +503,10 @@ mod tests {
         );
         let mut p = policy();
         p.allowed_from.clear();
-        let d = details(&policy_findings(&text, &p, today()));
+        let d = details(&policy_findings(&text, &p, &today()));
         assert_eq!(d.len(), 1, "{d:?}");
         assert!(d[0].contains("allowed_from is empty"));
-        assert!(policy_findings("", &p, today()).is_empty());
+        assert!(policy_findings("", &p, &today()).is_empty());
     }
 
     #[test]
@@ -445,27 +520,19 @@ mod tests {
         let p = policy();
         // far from the end: quiet
         let ok = line(",expiry-time=\"20270131\"");
-        assert!(policy_findings(&ok, &p, today()).is_empty());
+        assert!(policy_findings(&ok, &p, &today()).is_empty());
         // within 14 days
-        let near = details(&policy_findings(
-            &ok,
-            &p,
-            sp::date_days("2027-01-20").unwrap(),
-        ));
+        let near = details(&policy_findings(&ok, &p, &at("20270120000000")));
         assert_eq!(near.len(), 1);
         assert!(
             near[0].contains("11 day(s)") && near[0].contains("(runner)"),
             "{near:?}"
         );
         // the day itself and after: sshd already refuses
-        let past = details(&policy_findings(
-            &ok,
-            &p,
-            sp::date_days("2027-01-31").unwrap(),
-        ));
+        let past = details(&policy_findings(&ok, &p, &at("20270131000000")));
         assert!(past[0].contains("past its end date"), "{past:?}");
         // the config wants an end date the line lacks
-        let missing = details(&policy_findings(&line(""), &p, today()));
+        let missing = details(&policy_findings(&line(""), &p, &today()));
         assert_eq!(missing.len(), 1);
         assert!(
             missing[0].contains("expiry-time=\"20270131\""),
@@ -475,22 +542,85 @@ mod tests {
         let other = details(&policy_findings(
             &line(",expiry-time=\"20270228\""),
             &p,
-            today(),
+            &today(),
         ));
         assert_eq!(other.len(), 1);
         assert!(other[0].contains("differs"), "{other:?}");
-        // a time part is read as its date; junk is reported
+        // whole values are compared: a timed line is not the config's day
         let timed = line(",expiry-time=\"202701311200Z\"");
-        assert!(policy_findings(&timed, &p, today()).is_empty());
-        let junk = details(&policy_findings(
-            &line(",expiry-time=\"soon\""),
-            &p,
-            today(),
+        let d = details(&policy_findings(&timed, &p, &today()));
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].contains("differs"), "{d:?}");
+        // with no day in the config a timed line is judged by its own clock:
+        // a Z time by UTC, a plain one by local time
+        let mut free = p.clone();
+        free.expires.clear();
+        assert!(policy_findings(&timed, &free, &today()).is_empty());
+        let clock = Clock {
+            local: "20270131110000".into(),
+            utc: "20270131130000".into(),
+        };
+        let d = details(&policy_findings(&timed, &free, &clock));
+        assert!(d[0].contains("past its end date"), "{d:?}");
+        let plain_t = line(",expiry-time=\"202701311200\"");
+        let d = details(&policy_findings(&plain_t, &free, &clock));
+        assert!(d.len() == 1 && d[0].contains("0 day(s)"), "{d:?}");
+        // junk is reported, with control characters escaped
+        for junk in ["soon", "2027-01-31", "20270230", "+2027013", "20270131 "] {
+            let d = details(&policy_findings(
+                &line(&format!(",expiry-time=\"{junk}\"")),
+                &free,
+                &today(),
+            ));
+            assert!(
+                d.iter().any(|x| x.contains("is not YYYYMMDD")),
+                "{junk}: {d:?}"
+            );
+        }
+        let d = details(&policy_findings(
+            &line(",expiry-time=\"2027\u{1b}[2J\""),
+            &free,
+            &today(),
         ));
-        assert!(
-            junk.iter().any(|x| x.contains("not a YYYYMMDD")),
-            "{junk:?}"
+        assert!(d.iter().all(|x| !x.contains('\u{1b}')), "{d:?}");
+        assert!(d.iter().any(|x| x.contains("\\u{1b}")), "{d:?}");
+    }
+
+    #[test]
+    fn echoed_from_text_has_no_control_characters() {
+        let text = format!(
+            "restrict,from=\"198.51.100.1\u{1b}[31m\u{7}\",command=\"/usr/local/bin/flynnos-mcp --agent a\" ssh-ed25519 {} x\n",
+            blob(9)
         );
+        let d = details(&policy_findings(&text, &policy(), &today()));
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].chars().all(|c| !c.is_control()), "{d:?}");
+        assert!(d[0].contains("u{1b}"), "{d:?}");
+        // and long text is cut
+        let long = "x".repeat(500);
+        let text = format!(
+            "restrict,from=\"{long}\",command=\"/usr/local/bin/flynnos-mcp --agent a\" ssh-ed25519 {} x\n",
+            blob(9)
+        );
+        let d = details(&policy_findings(&text, &policy(), &today()));
+        assert!(d[0].len() < 300, "{}", d[0].len());
+    }
+
+    #[test]
+    fn wildcards_are_checked_pattern_against_pattern() {
+        let mut p = policy();
+        p.allowed_from = vec!["desk*.x".into()];
+        let text = |from: &str| {
+            format!(
+                "restrict,from=\"{from}\",command=\"/usr/local/bin/flynnos-mcp --agent a\" ssh-ed25519 {} x\n",
+                blob(9)
+            )
+        };
+        assert!(policy_findings(&text("desk?.x"), &p, &today()).is_empty());
+        assert!(policy_findings(&text("desk*.x"), &p, &today()).is_empty());
+        p.allowed_from = vec!["desk?.x".into()];
+        assert!(policy_findings(&text("desk?.x"), &p, &today()).is_empty());
+        assert_eq!(policy_findings(&text("desk*.x"), &p, &today()).len(), 1);
     }
 
     #[test]
@@ -501,17 +631,21 @@ mod tests {
             ..Door::default()
         };
         let (line, notes) = keyline(&d, &pubkey(1), &p).unwrap();
+        assert!(
+            line.contains("from=\"192.0.2.0/24,203.0.113.0/24\""),
+            "{line}"
+        );
         assert_eq!(
             line,
             format!(
-                "restrict,from=\"192.0.2.0/24,100.64.0.0/10\",command=\"/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent desk-a\" ssh-ed25519 {} flynnos-desk-a",
+                "restrict,from=\"192.0.2.0/24,203.0.113.0/24\",command=\"/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent desk-a\" ssh-ed25519 {} flynnos-desk-a",
                 blob(1)
             )
         );
         assert!(notes[0].contains(&fp(1)));
         assert!(notes.iter().all(|n| !n.contains(&blob(1))));
         // the line passes the doctor's own checks
-        assert!(policy_findings(&line, &p, today()).is_empty());
+        assert!(policy_findings(&line, &p, &today()).is_empty());
         assert!(bridge::authorized_keys_findings(&line).is_empty());
 
         // a narrow worker door with an end date from the config
@@ -527,7 +661,7 @@ mod tests {
         assert!(line.starts_with(
             "restrict,from=\"192.0.2.64/26\",expiry-time=\"20270131\",command=\"/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent runner --read-only false --allow-tools brief,comment\" ssh-ed25519 "
         ), "{line}");
-        assert!(policy_findings(&line, &p, today()).is_empty());
+        assert!(policy_findings(&line, &p, &today()).is_empty());
         assert!(bridge::authorized_keys_findings(&line).is_empty());
         assert!(notes.iter().any(|n| n.contains("never edits")));
 
@@ -577,10 +711,40 @@ mod tests {
         assert!(err(&door("desk-a"), "hello world\n", &p).contains("not a public key"));
         assert!(err(&door("desk-a"), "", &p).contains("empty"));
         assert!(err(&door("a b"), &pubkey(1), &p).contains("not a door name"));
-        // quoting cannot be broken out of
+        // sshd runs command= through a shell: only [A-Za-z0-9._,/:-] gets in
+        for bad in [
+            "a;id", "a$(id)", "a`id`", "a|b", "a&b", "a>b", "a<b", "a#b", "a\nb", "a b", "a\"b",
+            "a'b", "a\\b", "a*b", "a$b", "a(b", "a{b", "a!b", "a~b", "",
+        ] {
+            for field in 0..4 {
+                let mut q = door("desk-a");
+                match field {
+                    0 => q.exe = Some(bad.into()),
+                    1 => q.data = Some(bad.into()),
+                    2 => q.allow_tools = Some(bad.into()),
+                    _ => {
+                        q.allow_tools = Some("get".into());
+                        q.allow_ops = Some(bad.into());
+                    }
+                }
+                let e = err(&q, &pubkey(1), &p);
+                assert!(e.contains("only letters"), "{bad:?} field {field}: {e}");
+            }
+        }
         let mut q = door("desk-a");
-        q.exe = Some("/bin/x\" --evil".into());
-        assert!(err(&q, &pubkey(1), &p).contains("--exe"));
+        q.exe = Some("/opt/f-1/flynnos-mcp".into());
+        q.data = Some("/var/lib/f_1/disc.seg".into());
+        q.allow_tools = Some("brief,comment".into());
+        assert!(keyline(&q, &pubkey(1), &p).is_ok());
+        // exactly one key line, and the type must match the blob
+        let two = format!("{}{}", pubkey(1), pubkey(2));
+        assert!(err(&door("desk-a"), &two, &p).contains("more than one"));
+        let with_comments = format!("# mine\n\n{}\n# end\n", pubkey(1).trim());
+        assert!(keyline(&door("desk-a"), &with_comments, &p).is_ok());
+        let wrong = format!("ssh-rsa {} x\n", blob(1));
+        assert!(err(&door("desk-a"), &wrong, &p).contains("does not match"));
+        let wrong = format!("sk-ssh-ed25519@openssh.com {} x\n", blob(1));
+        assert!(err(&door("desk-a"), &wrong, &p).contains("does not match"));
         let mut o = door("desk-a");
         o.allow_ops = Some("link".into());
         assert!(err(&o, &pubkey(1), &p).contains("needs --allow-tools"));

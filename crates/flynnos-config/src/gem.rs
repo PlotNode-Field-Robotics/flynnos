@@ -56,7 +56,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "bridge keyline",
-        "bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--read-only true|false] [--allow-tools LIST] [--allow-ops LIST] [--exe PATH] [--data FILE]",
+        "bridge keyline DOOR PUBKEY-FILE [--from LIST] [--expires YYYY-MM-DD] [--worker] [--no-limits] [--read-only true|false] [--allow-tools LIST] [--allow-ops LIST] [--exe PATH] [--data FILE]",
         "print the full recommended authorized_keys line for a door and a public key (restrict, from=, the forced command, expiry-time for a worker key); never edits authorized_keys",
     ),
     (
@@ -149,6 +149,10 @@ pub const FLAGS: &[(&str, &str)] = &[
     (
         "--worker",
         ": bridge keyline, a worker key: refused unless it has an end date",
+    ),
+    (
+        "--no-limits",
+        ": bridge keyline, do not read the service config: --from is then required (and --expires for a worker key); without it, an unreadable flynnosd.toml makes the command refuse",
     ),
     (
         "--read-only",
