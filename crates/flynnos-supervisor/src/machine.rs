@@ -23,16 +23,28 @@
 //!   while attempts remain. With none left they end in `abandoned` and
 //!   `failed`.
 //! * A report that asks for the owner goes to `waiting_owner` whatever the
-//!   evidence says, and does not spend an attempt.
+//!   evidence says, and does not spend an attempt. That refund is capped: after
+//!   [`MAX_OWNER_WAITS`] owner waits the next one fails the job, so a worker
+//!   cannot ask for the owner forever to get free retries.
+//! * A reported job must be judged within [`JUDGE_WINDOW_MS`]. [`tick`] makes
+//!   [`Event::JudgeExpired`] after that, which requeues (attempts left) or
+//!   fails the job. A judgement at or after the deadline is refused.
 //! * Judging runs the evidence checker itself on the facts in the event, so a
 //!   record cannot say `verified` without evidence.
 //! * `verified`, `failed` and `abandoned` are final.
 
-use crate::evidence::{Facts, Verdict, check};
+use crate::evidence::{Facts, Reason, Verdict, check};
 use std::fmt;
 
 /// Milliseconds on the caller's clock.
 pub type Millis = u64;
+
+/// How many times a job may go to `waiting_owner` (each wait refunds its
+/// attempt). The wait after this many fails the job.
+pub const MAX_OWNER_WAITS: u32 = 2;
+
+/// How long after a report the supervisor has to judge it.
+pub const JUDGE_WINDOW_MS: Millis = 10 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum State {
@@ -107,6 +119,8 @@ pub enum Event {
     Judged { at: Millis, facts: Facts },
     /// The lease ran out (made by [`tick`]).
     LeaseExpired { at: Millis },
+    /// A report was not judged in time (made by [`tick`]).
+    JudgeExpired { at: Millis },
     /// Flynn dealt with what the worker needed.
     OwnerResolved { at: Millis },
     /// Given up on from outside (Flynn or the supervisor).
@@ -123,6 +137,7 @@ impl Event {
             | Event::Reported { at, .. }
             | Event::Judged { at, .. }
             | Event::LeaseExpired { at }
+            | Event::JudgeExpired { at }
             | Event::OwnerResolved { at }
             | Event::Abandoned { at, .. } => *at,
         }
@@ -137,6 +152,7 @@ impl Event {
             Event::Reported { .. } => "reported",
             Event::Judged { .. } => "judged",
             Event::LeaseExpired { .. } => "lease_expired",
+            Event::JudgeExpired { .. } => "judge_expired",
             Event::OwnerResolved { .. } => "owner_resolved",
             Event::Abandoned { .. } => "abandoned",
         }
@@ -156,6 +172,10 @@ pub struct Job {
     pub breadcrumb: Option<String>,
     /// Set while a lease is held.
     pub lease_until: Option<Millis>,
+    /// Set while a report waits to be judged.
+    pub judge_until: Option<Millis>,
+    /// Times the job has gone to `waiting_owner` (capped by [`MAX_OWNER_WAITS`]).
+    pub owner_waits: u32,
     /// The worker's latest report (a claim, until judged).
     pub report: Option<Report>,
     /// The latest judgement.
@@ -192,6 +212,16 @@ pub enum TransitionError {
         until: Millis,
         at: Millis,
     },
+    /// `Judged` at or after the judge deadline.
+    JudgeDeadlinePassed {
+        until: Millis,
+        at: Millis,
+    },
+    /// `JudgeExpired` before the deadline.
+    JudgeNotExpired {
+        until: Millis,
+        at: Millis,
+    },
     MissingBreadcrumb,
     EmptyRunner,
     ZeroLease,
@@ -216,6 +246,12 @@ impl fmt::Display for TransitionError {
             }
             TransitionError::LeaseNotExpired { until, at } => {
                 write!(f, "the lease runs until {until}; {at} is too early")
+            }
+            TransitionError::JudgeDeadlinePassed { until, at } => {
+                write!(f, "the judge deadline was {until}; {at} is too late")
+            }
+            TransitionError::JudgeNotExpired { until, at } => {
+                write!(f, "the judge deadline is {until}; {at} is too early")
             }
             TransitionError::MissingBreadcrumb => write!(f, "a claim needs a breadcrumb"),
             TransitionError::EmptyRunner => write!(f, "a claim needs a runner id"),
@@ -255,6 +291,8 @@ impl Job {
             runner: None,
             breadcrumb: None,
             lease_until: None,
+            judge_until: None,
+            owner_waits: 0,
             report: None,
             verdict: None,
             abandon_reason: None,
@@ -334,22 +372,37 @@ pub fn apply(job: &Job, ev: &Event) -> Result<Job, TransitionError> {
             if *lease_ms == 0 {
                 return Err(TransitionError::ZeroLease);
             }
-            j.lease_until = Some(at.saturating_add(*lease_ms));
+            // A heartbeat can extend the lease, never shorten it.
+            let renewed = at.saturating_add(*lease_ms);
+            j.lease_until = Some(job.lease_until.map_or(renewed, |old| old.max(renewed)));
         }
         (State::Running, Event::Reported { report, .. }) => {
             job.check_lease(at)?;
             j.report = Some(report.clone());
             j.lease_until = None;
+            j.judge_until = Some(at.saturating_add(JUDGE_WINDOW_MS));
             j.state = State::Reporting;
         }
         (State::Reporting, Event::Judged { facts, .. }) => {
+            if let Some(until) = job.judge_until
+                && at >= until
+            {
+                return Err(TransitionError::JudgeDeadlinePassed { until, at });
+            }
             let report = job.report.as_ref().ok_or_else(illegal)?;
-            let worker = job.runner.as_deref().unwrap_or("");
-            let verdict = check(report, worker, facts);
+            let mut verdict = check(report, facts);
+            j.judge_until = None;
             if report.operator_required {
-                // Needs Flynn: not the worker's failure, so no attempt is lost.
-                j.attempts = j.attempts.saturating_sub(1);
-                j.state = State::WaitingOwner;
+                if job.owner_waits >= MAX_OWNER_WAITS {
+                    // Asked for the owner too many times: not a free retry.
+                    verdict = Verdict::NotVerified(vec![Reason::OwnerWaitsExhausted]);
+                    j.state = State::Failed;
+                } else {
+                    // Needs Flynn: not the worker's failure, so no attempt is lost.
+                    j.owner_waits += 1;
+                    j.attempts = j.attempts.saturating_sub(1);
+                    j.state = State::WaitingOwner;
+                }
             } else if verdict.is_verified() {
                 j.state = State::Verified;
             } else if job.attempts_left() {
@@ -358,6 +411,20 @@ pub fn apply(job: &Job, ev: &Event) -> Result<Job, TransitionError> {
                 j.state = State::Failed;
             }
             j.verdict = Some(verdict);
+        }
+        (State::Reporting, Event::JudgeExpired { .. }) => {
+            if let Some(until) = job.judge_until
+                && at < until
+            {
+                return Err(TransitionError::JudgeNotExpired { until, at });
+            }
+            j.judge_until = None;
+            j.verdict = Some(Verdict::NotVerified(vec![Reason::JudgeTimedOut]));
+            j.state = if job.attempts_left() {
+                State::Queued
+            } else {
+                State::Failed
+            };
         }
         (State::Claimed | State::Running, Event::LeaseExpired { .. }) => {
             if let Some(until) = job.lease_until
@@ -390,15 +457,24 @@ pub fn apply(job: &Job, ev: &Event) -> Result<Job, TransitionError> {
     Ok(j)
 }
 
-/// What the supervisor should record at `now`, if anything: the lease expiry.
-/// Pure; the caller supplies the time.
+/// What the supervisor should record at `now`, if anything: a lease expiry
+/// (claimed or running) or a judge expiry (reporting). Pure; the caller
+/// supplies the time.
 pub fn tick(job: &Job, now: Millis) -> Option<Event> {
+    if now < job.last_at {
+        return None;
+    }
     if job.state.holds_lease()
-        && now >= job.last_at
         && let Some(until) = job.lease_until
         && now >= until
     {
         return Some(Event::LeaseExpired { at: now });
+    }
+    if job.state == State::Reporting
+        && let Some(until) = job.judge_until
+        && now >= until
+    {
+        return Some(Event::JudgeExpired { at: now });
     }
     None
 }
@@ -484,6 +560,7 @@ mod tests {
                 state: TicketState::Doing,
                 linked_pr: Some(pr),
             }),
+            worker_logins: Vec::new(),
         }
     }
 
@@ -737,8 +814,18 @@ mod tests {
     fn tick_ignores_jobs_without_a_lease() {
         let queued = replay(&[enq()]).unwrap();
         assert!(tick(&queued, 1_000_000).is_none());
+        // A reporting job holds no lease; only its judge deadline can expire.
         let reporting = replay(&up_to_reporting(Some(1), false)).unwrap();
-        assert!(tick(&reporting, 1_000_000).is_none());
+        assert!(tick(&reporting, 100).is_none());
+        let verified = replay(&with(
+            up_to_reporting(Some(5), false),
+            Event::Judged {
+                at: 40,
+                facts: good_facts(5),
+            },
+        ))
+        .unwrap();
+        assert!(tick(&verified, 10_000_000).is_none());
     }
 
     #[test]
@@ -796,6 +883,7 @@ mod tests {
                         state: TicketState::Doing,
                         linked_pr: Some(99),
                     }),
+                    worker_logins: Vec::new(),
                 },
             },
         );
@@ -863,6 +951,7 @@ mod tests {
         let pr = facts.pr.as_mut().unwrap();
         pr.state = PrState::Merged;
         pr.merged_by = Some("runner-1".into());
+        facts.worker_logins = vec!["runner-1".into()];
         facts.ticket.as_mut().unwrap().state = TicketState::Closed;
         let evs = with(
             up_to_reporting(Some(5), false),
@@ -935,6 +1024,147 @@ mod tests {
         let e = replay(&evs).unwrap_err();
         assert_eq!(e.index, 2);
         assert!(e.to_string().starts_with("event 2:"));
+    }
+
+    #[test]
+    fn heartbeat_never_shortens_the_lease() {
+        let j = replay(&[enq(), claim(10), Event::Started { at: 20 }]).unwrap();
+        assert_eq!(j.lease_until, Some(1_010));
+        // 20 + 5 = 25 is earlier than 1010: the lease stays.
+        let j = apply(
+            &j,
+            &Event::Heartbeat {
+                at: 20,
+                lease_ms: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(j.lease_until, Some(1_010));
+        // A longer one extends it.
+        let j = apply(
+            &j,
+            &Event::Heartbeat {
+                at: 30,
+                lease_ms: 5_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(j.lease_until, Some(5_030));
+        // And a short one afterwards still keeps the longer deadline.
+        let j = apply(
+            &j,
+            &Event::Heartbeat {
+                at: 40,
+                lease_ms: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(j.lease_until, Some(5_030));
+    }
+
+    #[test]
+    fn owner_waits_are_capped() {
+        let mut evs = vec![enq()]; // two attempts
+        for round in 1..=3u32 {
+            let t = 10 + 100 * u64::from(round);
+            evs.push(claim(t));
+            evs.push(Event::Started { at: t + 1 });
+            evs.push(Event::Reported {
+                at: t + 2,
+                report: report(None, true),
+            });
+            evs.push(Event::Judged {
+                at: t + 3,
+                facts: Facts::default(),
+            });
+            let job = replay(&evs).unwrap();
+            if round <= MAX_OWNER_WAITS {
+                assert_eq!(job.state, State::WaitingOwner, "round {round}");
+                assert_eq!(job.owner_waits, round);
+                assert_eq!(job.attempts, 0, "the attempt is refunded");
+                evs.push(Event::OwnerResolved { at: t + 4 });
+            } else {
+                assert_eq!(job.state, State::Failed, "round {round}");
+                assert_eq!(job.owner_waits, MAX_OWNER_WAITS);
+                assert_eq!(
+                    job.verdict.unwrap().reasons(),
+                    &[Reason::OwnerWaitsExhausted]
+                );
+            }
+        }
+        assert_eq!(MAX_OWNER_WAITS, 2);
+    }
+
+    #[test]
+    fn a_report_is_judged_before_its_deadline_or_not_at_all() {
+        let j = replay(&up_to_reporting(Some(5), false)).unwrap();
+        let deadline = 30 + JUDGE_WINDOW_MS;
+        assert_eq!(j.judge_until, Some(deadline));
+        assert_eq!(j.lease_until, None);
+        assert!(tick(&j, deadline - 1).is_none());
+        // Too early to expire.
+        assert_eq!(
+            apply(&j, &Event::JudgeExpired { at: deadline - 1 }).unwrap_err(),
+            TransitionError::JudgeNotExpired {
+                until: deadline,
+                at: deadline - 1
+            }
+        );
+        // Too late to judge.
+        assert_eq!(
+            apply(
+                &j,
+                &Event::Judged {
+                    at: deadline,
+                    facts: good_facts(5)
+                }
+            )
+            .unwrap_err(),
+            TransitionError::JudgeDeadlinePassed {
+                until: deadline,
+                at: deadline
+            }
+        );
+        // Judging just in time works and clears the deadline.
+        let ok = apply(
+            &j,
+            &Event::Judged {
+                at: deadline - 1,
+                facts: good_facts(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.state, State::Verified);
+        assert_eq!(ok.judge_until, None);
+        // Expiry requeues while attempts remain.
+        let ev = tick(&j, deadline).expect("judge deadline reached");
+        assert_eq!(ev, Event::JudgeExpired { at: deadline });
+        let q = apply(&j, &ev).unwrap();
+        assert_eq!(q.state, State::Queued);
+        assert_eq!(q.judge_until, None);
+        assert_eq!(
+            q.verdict.as_ref().unwrap().reasons(),
+            &[Reason::JudgeTimedOut]
+        );
+    }
+
+    #[test]
+    fn judge_expiry_on_the_last_attempt_fails_the_job() {
+        let mut evs = up_to_reporting(Some(5), false);
+        let first = 30 + JUDGE_WINDOW_MS;
+        evs.push(Event::JudgeExpired { at: first }); // attempt 1 of 2 lost
+        evs.push(claim(first + 10));
+        evs.push(Event::Started { at: first + 20 });
+        evs.push(Event::Reported {
+            at: first + 30,
+            report: report(Some(5), false),
+        });
+        let j = replay(&evs).unwrap();
+        let ev = tick(&j, first + 30 + JUDGE_WINDOW_MS).unwrap();
+        let j = apply(&j, &ev).unwrap();
+        assert_eq!(j.state, State::Failed);
+        assert_eq!(j.attempts, 2);
+        assert!(apply(&j, &claim(first + 30 + JUDGE_WINDOW_MS + 1)).is_err());
     }
 
     #[test]

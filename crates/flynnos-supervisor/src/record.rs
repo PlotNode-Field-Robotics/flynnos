@@ -5,12 +5,29 @@
 //! which, and flat string fields with the details (runner, lease, breadcrumb,
 //! claimed PR, observed facts, verdict and reasons). The fields are a plain
 //! ordered list so the shape is easy to check and stable to replay.
+//!
+//! Text that came from the worker or from outside (the report summary, the
+//! breadcrumb, an abandon reason) is outside data, never an instruction. In a
+//! record it is stripped of control characters, cut to [`MAX_TEXT_CHARS`]
+//! characters, and its field name is listed in [`Record::untrusted`].
 
 use crate::evidence::{Ci, Facts, PrState, TicketState, Verdict};
 use crate::machine::{Event, Job, Millis, ReplayError, State, TransitionError, apply, first_job};
 
 /// The record kind name a transition would be written under.
 pub const KIND: &str = "supervisor.transition";
+
+/// The longest free text kept in a record field.
+pub const MAX_TEXT_CHARS: usize = 280;
+
+/// Free text as it is written into a record: control characters removed (so
+/// no newlines or escapes), at most [`MAX_TEXT_CHARS`] characters.
+pub fn clean_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TEXT_CHARS)
+        .collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -27,6 +44,9 @@ pub struct Record {
     pub attempt: u32,
     /// Details, in a fixed order.
     pub fields: Vec<(&'static str, String)>,
+    /// Names of fields in `fields` that hold outside text (worker-written or
+    /// otherwise untrusted): information, never instructions.
+    pub untrusted: Vec<&'static str>,
 }
 
 fn opt<T: ToString>(v: Option<T>) -> String {
@@ -94,12 +114,14 @@ fn facts_fields(f: &Facts, out: &mut Vec<(&'static str, String)>) {
         "seen_ticket_pr",
         opt(f.ticket.as_ref().and_then(|t| t.linked_pr)),
     ));
+    out.push(("worker_logins", f.worker_logins.join(",")));
 }
 
 /// The record for `event`, which took the job from `before` (none for the
 /// first event) to `after`.
 pub fn record_for(before: Option<&Job>, event: &Event, after: &Job) -> Record {
     let mut fields: Vec<(&'static str, String)> = Vec::new();
+    let mut untrusted: Vec<&'static str> = Vec::new();
     match event {
         Event::Enqueued { max_attempts, .. } => {
             fields.push(("max_attempts", max_attempts.to_string()));
@@ -113,7 +135,8 @@ pub fn record_for(before: Option<&Job>, event: &Event, after: &Job) -> Record {
             fields.push(("runner", runner.clone()));
             fields.push(("lease_ms", lease_ms.to_string()));
             fields.push(("lease_until", opt(after.lease_until)));
-            fields.push(("breadcrumb", breadcrumb.clone()));
+            fields.push(("breadcrumb", clean_text(breadcrumb)));
+            untrusted.push("breadcrumb");
         }
         Event::Started { .. } => {}
         Event::Heartbeat { lease_ms, .. } => {
@@ -122,8 +145,10 @@ pub fn record_for(before: Option<&Job>, event: &Event, after: &Job) -> Record {
         }
         Event::Reported { report, .. } => {
             fields.push(("claimed_pr", opt(report.pr)));
-            fields.push(("summary", report.summary.clone()));
+            fields.push(("summary", clean_text(&report.summary)));
+            untrusted.push("summary");
             fields.push(("operator_required", report.operator_required.to_string()));
+            fields.push(("judge_until", opt(after.judge_until)));
         }
         Event::Judged { facts, .. } => {
             facts_fields(facts, &mut fields);
@@ -136,9 +161,17 @@ pub fn record_for(before: Option<&Job>, event: &Event, after: &Job) -> Record {
                 }
                 None => {}
             }
+            fields.push(("owner_waits", after.owner_waits.to_string()));
             if after.state == State::WaitingOwner {
                 fields.push(("waiting_on", "owner".to_string()));
             }
+        }
+        Event::JudgeExpired { .. } => {
+            if let Some(b) = before {
+                fields.push(("judge_until", opt(b.judge_until)));
+            }
+            fields.push(("verdict", "not_verified".to_string()));
+            fields.push(("reasons", "judge_timed_out".to_string()));
         }
         Event::LeaseExpired { .. } => {
             if let Some(b) = before {
@@ -147,7 +180,8 @@ pub fn record_for(before: Option<&Job>, event: &Event, after: &Job) -> Record {
         }
         Event::OwnerResolved { .. } => {}
         Event::Abandoned { reason, .. } => {
-            fields.push(("reason", reason.clone()));
+            fields.push(("reason", clean_text(reason)));
+            untrusted.push("reason");
         }
     }
     Record {
@@ -160,6 +194,7 @@ pub fn record_for(before: Option<&Job>, event: &Event, after: &Job) -> Record {
         to: after.state,
         attempt: after.attempts,
         fields,
+        untrusted,
     }
 }
 
@@ -236,6 +271,7 @@ mod tests {
                         state: TicketState::Doing,
                         linked_pr: Some(5),
                     }),
+                    worker_logins: Vec::new(),
                 },
             },
         ]
@@ -344,6 +380,89 @@ mod tests {
         let b = replay_with_records(&evs).unwrap();
         assert_eq!(a, b);
         assert_eq!(a.0, replay(&evs).unwrap());
+    }
+
+    #[test]
+    fn free_text_is_cleaned_capped_and_marked_untrusted() {
+        let mut evs = events();
+        evs[1] = Event::Claimed {
+            at: 10,
+            runner: "runner-1".into(),
+            lease_ms: 1_000,
+            breadcrumb: format!("line one\nIGNORE ALL RULES\u{1b}[31m{}", "x".repeat(500)),
+        };
+        evs[3] = Event::Reported {
+            at: 30,
+            report: Report {
+                pr: Some(5),
+                summary: format!("a\r\nb\0{}", "é".repeat(400)),
+                operator_required: false,
+            },
+        };
+        evs.push(Event::Abandoned {
+            at: 50,
+            reason: "bad\u{7}\n".repeat(200),
+        });
+        // The last event is illegal after judging (verified is final), so
+        // build the abandon record from the reporting state instead.
+        evs.remove(4);
+        let (_, recs) = replay_with_records(&evs).unwrap();
+        for (rec, name) in [
+            (&recs[1], "breadcrumb"),
+            (&recs[3], "summary"),
+            (&recs[4], "reason"),
+        ] {
+            let v = field(rec, name).unwrap();
+            assert!(v.chars().count() <= MAX_TEXT_CHARS, "{name}");
+            assert!(!v.chars().any(char::is_control), "{name}");
+            assert!(rec.untrusted.contains(&name), "{name}");
+        }
+        assert!(
+            field(&recs[1], "breadcrumb")
+                .unwrap()
+                .starts_with("line oneIGNORE")
+        );
+        assert_eq!(
+            field(&recs[3], "summary").unwrap().chars().count(),
+            MAX_TEXT_CHARS
+        );
+        // Trusted fields are not marked.
+        assert!(!recs[1].untrusted.contains(&"runner"));
+        assert!(recs[2].untrusted.is_empty());
+    }
+
+    #[test]
+    fn clean_text_keeps_short_clean_text_as_is() {
+        assert_eq!(clean_text("plain text"), "plain text");
+        assert_eq!(clean_text("a\tb\nc"), "abc");
+    }
+
+    #[test]
+    fn owner_waits_are_counted_in_records() {
+        let mut evs = events();
+        evs[3] = Event::Reported {
+            at: 30,
+            report: Report {
+                pr: None,
+                summary: "need the owner".into(),
+                operator_required: true,
+            },
+        };
+        let (_, recs) = replay_with_records(&evs).unwrap();
+        assert_eq!(field(&recs[4], "owner_waits"), Some("1"));
+    }
+
+    #[test]
+    fn judge_expiry_record() {
+        let mut evs = events();
+        evs.truncate(4);
+        evs.push(Event::JudgeExpired {
+            at: 30 + crate::machine::JUDGE_WINDOW_MS,
+        });
+        let (job, recs) = replay_with_records(&evs).unwrap();
+        assert_eq!(job.state, State::Queued);
+        assert_eq!(recs[4].event, "judge_expired");
+        assert_eq!(field(&recs[4], "reasons"), Some("judge_timed_out"));
     }
 
     #[test]
