@@ -268,7 +268,9 @@ fn the_resource_is_listed_and_read_with_the_app_mime_and_a_tight_csp() {
         "resources/read",
         json!({"uri": "ui://flynnos/other", "_meta": meta(apps_caps())}),
     );
-    assert_eq!(nf["error"]["code"], json!(-32002), "{nf}");
+    // these requests carry the 2026-07-28 `_meta`, where "not found" is folded
+    // into invalid params (SEP-2164); -32002 is the older handshake's code
+    assert_eq!(nf["error"]["code"], json!(-32602), "{nf}");
 }
 
 #[test]
