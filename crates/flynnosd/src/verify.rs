@@ -22,7 +22,7 @@ use crate::commands::Ctx;
 use crate::store::{STORE_FILE, store_path};
 use disc::{State, StoreFault};
 use disc_sha256::{Sha256, Sha256Digest};
-use disc_store_file::{FileStore, Recovery, SyncPolicy};
+use disc_store_file::{FileStore, StoreError};
 use flynnos_blobs::{BlobId, BlobStore};
 use flynnos_items::model::{Event, Payload, kinds};
 use std::collections::BTreeMap;
@@ -30,6 +30,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::time::Duration;
 
 /// The newest head a witness holds: the record number and its chain hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,21 +164,44 @@ pub fn verify(data_dir: &Path, witnesses: &[Box<dyn Witness>]) -> Report {
     r
 }
 
-/// Open the store (never created here; a torn tail is refused, not cut) and
-/// replay the whole chain.
+/// Tries at reading the store when its end looks torn: the service may be
+/// in the middle of appending a batch. Each try rescans from the start.
+const SCAN_TRIES: u32 = 3;
+const SCAN_PAUSE: Duration = Duration::from_millis(500);
+
+/// Open the store read-only (never created, written, cut or synced: the
+/// nightly unit has nothing writable) and replay the whole chain. A torn end
+/// is retried a couple of times, since a live writer mid-append looks the
+/// same; only a tail that stays torn is reported.
 fn replay(data_dir: &Path, r: &mut Report) -> Option<State> {
+    replay_with(data_dir, r, SCAN_PAUSE)
+}
+
+fn replay_with(data_dir: &Path, r: &mut Report, pause: Duration) -> Option<State> {
     let path = store_path(data_dir);
     if !path.is_file() {
         r.problems
             .push(format!("chain: no {STORE_FILE} in {}", data_dir.display()));
         return None;
     }
-    let store = match FileStore::open(&path, SyncPolicy::Manual, Recovery::Refuse) {
-        Ok(s) => s,
-        Err(e) => {
-            r.problems
-                .push(format!("chain: cannot read the store: {e}"));
-            return None;
+    let mut tries = 1;
+    let store = loop {
+        match FileStore::open_read_only(&path) {
+            Ok(s) => break s,
+            Err(StoreError::TornTail { .. }) if tries < SCAN_TRIES => {
+                tries += 1;
+                std::thread::sleep(pause);
+            }
+            Err(e) => {
+                let again = if tries > 1 {
+                    format!(" (still so after {tries} tries)")
+                } else {
+                    String::new()
+                };
+                r.problems
+                    .push(format!("chain: cannot read the store: {e}{again}"));
+                return None;
+            }
         }
     };
     match disc::load(&store, &Sha256Digest) {
@@ -250,6 +274,13 @@ fn check_one_blob(root: &Path, hash: &str, size: u64) -> Result<(), String> {
         return Err(format!("has {} bytes, the record says {size}", meta.len()));
     }
     let mut f = fs::File::open(&path).map_err(|e| format!("cannot be read: {e}"))?;
+    // The file we hash must be the plain file we just looked at, not
+    // something swapped in between (a link, another file): same device and
+    // inode on the open descriptor, and still a regular file of that size.
+    let fm = f.metadata().map_err(|e| format!("cannot be read: {e}"))?;
+    if !fm.is_file() || fm.len() != size || !same_file(&meta, &fm) {
+        return Err("changed while being checked".into());
+    }
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -266,6 +297,17 @@ fn check_one_blob(root: &Path, hash: &str, size: u64) -> Result<(), String> {
     } else {
         Err("bytes do not match the hash".into())
     }
+}
+
+#[cfg(unix)]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    true
 }
 
 fn check_witnesses(state: &State, witnesses: &[Box<dyn Witness>], r: &mut Report) {
@@ -335,8 +377,12 @@ mod tests {
     }
 
     fn record_blob(dir: &Path, hash: &str, size: u64) {
-        let mut store =
-            FileStore::open(&store_path(dir), SyncPolicy::Always, Recovery::Refuse).unwrap();
+        let mut store = FileStore::open(
+            &store_path(dir),
+            disc_store_file::SyncPolicy::Always,
+            disc_store_file::Recovery::Refuse,
+        )
+        .unwrap();
         let state = disc::load(&store, &Sha256Digest).unwrap();
         let draft = Draft {
             kind: kinds::BLOB_RECORDED,
@@ -520,7 +566,7 @@ mod tests {
         // a witness holding an older head is fine
         let old_seq = head.seq - 2;
         let state = disc::load(
-            &FileStore::open(&store_path(&dir), SyncPolicy::Manual, Recovery::Refuse).unwrap(),
+            &FileStore::open_read_only(&store_path(&dir)).unwrap(),
             &Sha256Digest,
         )
         .unwrap();
@@ -553,6 +599,63 @@ mod tests {
 
         // unreadable witness
         assert_eq!(verify(&dir, &w(Err("offline".into()))).exit_code(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_store_file_verifies_and_is_left_exactly_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("verify-0444");
+        fill(&dir, 3);
+        let path = store_path(&dir);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let before = fs::read(&path).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let r = verify(&dir, &[]);
+        assert!(r.ok(), "{}", r.render());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), meta.len());
+        assert_eq!(after.modified().unwrap(), meta.modified().unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_zero_length_store_is_a_failure_and_stays_zero_length() {
+        let dir = tmpdir("verify-zero");
+        let path = store_path(&dir);
+        fs::write(&path, b"").unwrap();
+        let mut r = Report::default();
+        assert!(replay_with(&dir, &mut r, Duration::from_millis(1)).is_none());
+        assert_eq!(verify(&dir, &[]).exit_code(), 1);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_tail_that_is_whole_by_the_second_try_passes() {
+        use std::io::Write;
+        let dir = tmpdir("verify-retry");
+        fill(&dir, 2);
+        let path = store_path(&dir);
+        let good = fs::read(&path).unwrap();
+        // a torn tail now, completed (here: removed) while verify waits
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&[0, 0, 0, 1, 0, 0]).unwrap();
+        drop(f);
+        let fixer = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                fs::write(&path, good).unwrap();
+            })
+        };
+        let mut r = Report::default();
+        let state = replay_with(&dir, &mut r, Duration::from_millis(300));
+        fixer.join().unwrap();
+        assert!(state.is_some(), "{:?}", r.problems);
+        assert!(r.ok());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

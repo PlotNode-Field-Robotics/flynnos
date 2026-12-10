@@ -359,7 +359,10 @@ RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
-MemoryMax=512M
+# The whole chain is replayed in memory, as at service start-up: give it the
+# room the service has (768M), no more.
+MemoryHigh=640M
+MemoryMax=768M
 TasksMax=16
 "
     )
