@@ -361,7 +361,7 @@ Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-0
 3. **Later:** an encrypted copy goes to Flynn's Cloudflare account (the one that serves the external MCP).
 4. **Later:** the Knowledge Store goes onto two USB sticks, one that stays plugged into ARCADE and one that is swapped in for each backup and kept disconnected in a drawer.
 5. **Never in a backup:** the `auth/` folder (remote grants and PIN hash, #162) and the secrets store (`<data>/secrets/`).
-6. Design and restore steps: `docs/design/backups.md`, `docs/runbooks/restore-sea.md`.
+6. Design and restore steps: `docs/design/backups.md`, `docs/runbooks/restore-sea/SKILL.md`.
 
 ## F-040 (2026-12-06): the UI checks gate
 Flynn's words: everything-app `docs/source/2026-12-05-bootstrap-1.md` (2026-12-06 17:49, 17:51).

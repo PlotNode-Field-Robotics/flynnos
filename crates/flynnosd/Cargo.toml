@@ -66,5 +66,5 @@ flynnosd = { path = ".", features = ["test-owner-uid"] }
 flynnos-auth = { path = "../flynnos-auth", features = ["test-util"] }
 # The integration tests fill a ledger with item records before the daemon starts.
 flynnos-items = { path = "../flynnos-items", features = ["test-writer"] }
-# The decision register tests build link records by hand (workspace crate, no new outside code).
+# The decision register and item page tests build link records by hand (a workspace crate, no new dependency).
 flynnos-links = { path = "../flynnos-links" }

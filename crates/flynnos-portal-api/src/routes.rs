@@ -143,6 +143,8 @@ pub struct ApiState {
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     /// The decision register behind `GET /api/v1/decisions` (`None`: 501 after the gate).
     pub(crate) decisions: Option<Arc<dyn crate::decisions::DecisionSource>>,
+    /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
+    pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -170,6 +172,7 @@ impl ApiState {
             tiles: None,
             home: None,
             decisions: None,
+            items: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -222,6 +225,12 @@ impl ApiState {
         decisions: Arc<dyn crate::decisions::DecisionSource>,
     ) -> ApiState {
         self.decisions = Some(decisions);
+        self
+    }
+
+    /// Where `GET /api/v1/items/{id}` reads one item from.
+    pub fn with_items(mut self, items: Arc<dyn crate::item::ItemSource>) -> ApiState {
+        self.items = Some(items);
         self
     }
 
@@ -279,6 +288,8 @@ pub fn router(state: ApiState) -> Router {
         // the decision register (stage 6): read only
         .route("/api/v1/decisions", any(crate::decisions::list))
         .route("/api/v1/decisions/{id}", any(crate::decisions::detail))
+        // the item page (stage 5): one item, same gate, read only
+        .route("/api/v1/items/{id}", any(crate::item::item))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))

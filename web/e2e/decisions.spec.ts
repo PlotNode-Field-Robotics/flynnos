@@ -192,9 +192,9 @@ test('his exact words and the reading are two separate blocks, each with its lab
   // the question, options and the link out
   await expect(page.getByRole('main')).toContainText('Which synthetic thing do we use?');
   await expect(page.getByRole('main')).toContainText('new thing');
-  // other items have no page yet: shown as plain text, not as a link
-  await expect(page.getByRole('main').getByText('FT-1 Synthetic follow-up task')).toBeVisible();
-  await expect(page.getByRole('link', { name: /FT-1/ })).toHaveCount(0);
+  // another item opens on its own page (/i/<id>); decision links stay as they are
+  const item = page.getByRole('main').getByRole('link', { name: /FT-1 Synthetic follow-up task/ });
+  await expect(item).toHaveAttribute('href', '/i/FT-1');
 });
 
 test('relayed words say they are relayed and not confirmed; a superseded detail links to what replaced it', async ({ page }) => {

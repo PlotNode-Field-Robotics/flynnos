@@ -9,7 +9,7 @@
   //    replaced it.
   // All text is shown as text. Nothing here is rendered as HTML.
   import { onMount } from 'svelte';
-  import { hrefFor, linkClick, navigate, route } from '../lib/router.svelte';
+  import { hrefFor, itemHref, linkClick, navigate, openItem, route } from '../lib/router.svelte';
   import {
     STATUS_FILTERS,
     getDecision,
@@ -300,8 +300,12 @@
                     <a class="chip" href={hrefFor('decisions', null, l.id)} onclick={(e) => open(e, l.id ?? '')}>
                       {l.id}{l.title ? ` ${l.title}` : ''}
                     </a>
+                  {:else if /^[A-Z]{1,3}-\d{1,12}$/.test(l.id)}
+                    <!-- any other item opens on its own page -->
+                    <a class="chip" href={itemHref(l.id)} onclick={(e) => openItem(e, l.id ?? '')}>
+                      {l.id}{l.title ? ` ${l.title}` : ''}
+                    </a>
                   {:else}
-                    <!-- other items have no page of their own yet: plain text, not a link -->
                     <span class="chip plainchip">{l.id}{l.title ? ` ${l.title}` : ''}</span>
                   {/if}
                 {:else if l.ref}

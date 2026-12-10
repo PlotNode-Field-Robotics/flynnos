@@ -10,7 +10,7 @@ export type NavView = (typeof NAV_VIEWS)[number];
 /** Screens reachable without a session: nothing else is. */
 export const OPEN_VIEWS = ['signin', 'enrol'] as const;
 
-export const VIEWS = [...NAV_VIEWS, ...OPEN_VIEWS, 'security', 'decisions'] as const;
+export const VIEWS = [...NAV_VIEWS, ...OPEN_VIEWS, 'security', 'decisions', 'item'] as const;
 export type ViewId = (typeof VIEWS)[number];
 
 const PATHS: Record<ViewId, string> = {
@@ -23,13 +23,23 @@ const PATHS: Record<ViewId, string> = {
   enrol: '/enrol',
   security: '/security',
   decisions: '/decisions',
+  item: '/i/<id>',
 };
 
 export function isOpenView(v: ViewId | null): boolean {
   return v === 'signin' || v === 'enrol';
 }
 
+/** The one shape of a stable item address: /i/FT-21 (the id as the server shows it). */
+const ITEM_PATH = /^\/i\/([A-Z]{1,3}-[0-9]{1,12})$/;
+
+/** The id in an item path, or null (any other path, or a malformed id). */
+export function itemIdOf(pathname: string): string | null {
+  return ITEM_PATH.exec(pathname)?.[1] ?? null;
+}
+
 function viewOf(pathname: string): ViewId | null {
+  if (pathname.startsWith('/i/')) return 'item';
   for (const v of VIEWS) if (PATHS[v] === pathname) return v;
   return null;
 }
@@ -37,12 +47,19 @@ function viewOf(pathname: string): ViewId | null {
 function read() {
   const q = new URLSearchParams(location.search);
   const sheet = q.get('sheet');
-  const id = q.get('id');
+  const qid = q.get('id');
+  const view = viewOf(location.pathname);
   return {
-    view: viewOf(location.pathname),
+    view,
+    // an item page: the id in the path (null: not a valid id, the page says not found).
+    // the decision register: F-58, D-90 in the query
+    id:
+      view === 'item'
+        ? itemIdOf(location.pathname)
+        : qid && /^[FD]-\d{1,6}$/.test(qid)
+          ? qid
+          : null,
     sheet: sheet && /^[a-z-]{1,24}$/.test(sheet) ? sheet : null,
-    // a record on a screen that opens one (the decision register): F-58, D-90
-    id: id && /^[FD]-\d{1,6}$/.test(id) ? id : null,
   };
 }
 
@@ -51,12 +68,25 @@ export const route = $state(read());
 function sync() {
   const r = read();
   route.view = r.view;
-  route.sheet = r.sheet;
   route.id = r.id;
+  route.sheet = r.sheet;
 }
 
 export function hrefFor(view: ViewId, sheet: string | null = null, id: string | null = null): string {
   return PATHS[view] + (sheet ? `?sheet=${sheet}` : id ? `?id=${id}` : '');
+}
+
+/** The permanent address of an item. */
+export function itemHref(id: string): string {
+  return `/i/${id}`;
+}
+
+/** For <a href={itemHref(id)}> links: plain left-clicks open the item in place. */
+export function openItem(e: MouseEvent, id: string) {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  history.pushState(null, '', itemHref(id));
+  sync();
 }
 
 export function navigate(view: ViewId, sheet: string | null = null, id: string | null = null) {
