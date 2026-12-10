@@ -15,7 +15,7 @@ portal-drift --strict         # a check with nothing to read yet also fails
 portal-drift --root /path/to/checkout
 ```
 
-It prints `ok`, `SKIP` or `FAIL` per check and exits 1 on any `FAIL`, 2 on a usage error. CI runs it as a test (`tools/portal-drift/tests/repo.rs`) inside the `test` job of `ci`, so it needs no job of its own.
+It prints `ok`, `SKIP` or `FAIL` per check and exits 1 on any `FAIL`, 2 on a usage error (or when a file cannot be written, see `portal-drift schema`). CI runs it as a test (`tools/portal-drift/tests/repo.rs`) inside the `test` job of `ci`, so it needs no job of its own.
 
 What it checks:
 
@@ -23,7 +23,8 @@ What it checks:
 - **Views name real columns.** Every column a view shows exists, a sort is on a column that allows sorting, a filter on a column that allows filtering, a view's layout is one the data lists, a kind's `default_view` is one of its views, and `item_path` holds `{id}`.
 - **The page and the daemon draw the same layouts.** `DRAWN_LAYOUTS` in `web/src/lib/registry.ts` equals the daemon's `LAYOUTS`, and the data lists none the page cannot draw.
 - **The page shows every column.** Each column in the data has a `case` in the page's `cellText`; otherwise its cells would be blank.
-- **Design tokens are defined.** Each accent the daemon allows (other than `plain`) has a token of that name; a theme block defines exactly the properties the default block does; and every `var(--x)` without a fallback in `web/src` names a property that some token file, style or script declares.
+- **Design tokens are defined.** Each accent the daemon allows (other than `plain`) has a token of that name, and every `var(--x)` without a fallback in `web/src` names a property that some token file, style or script declares.
+- **Theme blocks define the same tokens, when themes exist.** Each `[data-theme]` block must define exactly the properties the default `:root` block does, and the check counts the blocks it compared. With no theme block to compare (a tree with one token file) it reports `SKIP`, and `--strict` fails on that, so a theme check that compared nothing is never shown as a pass.
 - **Every field type has a cell, a display and an editor renderer**, and **every override is registered.** Both read `web/src/lib/renderers.json` (field types to three files under `web/src`; overrides with a seam of `field`, `template` or `layout`, the keys that seam needs, and an existing file; every file under `web/src/overrides/` must be listed). Until that manifest exists these two report `SKIP` with the reason; they never report a pass for something that is not there.
 
 It reads files only. It never starts the app and uses no sample data.

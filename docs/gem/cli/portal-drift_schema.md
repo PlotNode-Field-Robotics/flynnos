@@ -14,6 +14,8 @@ portal-drift schema            # print
 portal-drift schema --write    # refresh the committed copy
 ```
 
+If `--write` cannot save the file (for example `--root` is not a checkout), it prints the reason and exits 2; a usage error also exits 2.
+
 The schema is generated from code, never hand-edited: the lists of layouts and accents in it are the daemon's own constants, and the other lists (column types) are the ones the page can show. `portal-drift` fails when the committed copy is stale, so adding a layout or an accent in the daemon means running this once and committing the result.
 
 Why: the data file is the one place a new kind, view or look is added (RL-30), so it needs a written-down shape that CI holds it to (FT-277).

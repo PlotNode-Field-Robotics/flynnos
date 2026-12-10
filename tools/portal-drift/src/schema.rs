@@ -108,6 +108,50 @@ fn kind_of(v: &Value) -> &'static str {
     }
 }
 
+const SUPPORTED: [&str; 9] = [
+    "type",
+    "enum",
+    "const",
+    "required",
+    "properties",
+    "additionalProperties",
+    "items",
+    "minItems",
+    "minLength",
+];
+
+/// Walk the schema tree (properties, additionalProperties, items) and report
+/// every keyword the validator does not run.
+pub fn unsupported_keywords(schema: &Value, path: &str, out: &mut Vec<String>) {
+    let Some(s) = schema.as_object() else {
+        return;
+    };
+    let at = if path.is_empty() { "(top)" } else { path };
+    for key in s.keys() {
+        if !SUPPORTED.contains(&key.as_str()) && !ANNOTATIONS.contains(&key.as_str()) {
+            out.push(format!(
+                "{at}: schema keyword {key} is not supported by the validator"
+            ));
+        }
+    }
+    if let Some(Value::Object(props)) = s.get("properties") {
+        for (k, v) in props {
+            let here = if path.is_empty() {
+                k.clone()
+            } else {
+                format!("{path}.{k}")
+            };
+            unsupported_keywords(v, &here, out);
+        }
+    }
+    if let Some(extra) = s.get("additionalProperties") {
+        unsupported_keywords(extra, &format!("{path}.*"), out);
+    }
+    if let Some(items) = s.get("items") {
+        unsupported_keywords(items, &format!("{path}.items"), out);
+    }
+}
+
 /// Validate `value` against `schema` (the subset above: type, enum, const,
 /// required, properties, additionalProperties, items, minItems, minLength).
 /// A keyword outside the subset is reported, never ignored, so the schema
@@ -279,11 +323,27 @@ mod tests {
 
     #[test]
     fn the_schema_uses_only_what_the_validator_runs() {
-        // Good data reaches every subschema (kinds, columns, views, sort).
-        let mut v = good();
-        v["default_views"][0]["sort"] = json!({"column": "id", "dir": "asc"});
+        // Walks the schema tree itself, so no subschema is missed because
+        // some data happens not to reach it.
         let mut out = Vec::new();
-        validate(&registry_schema(), &v, "", &mut out);
-        assert!(out.iter().all(|m| !m.contains("not supported")), "{out:?}");
+        unsupported_keywords(&registry_schema(), "", &mut out);
+        assert_eq!(out, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_walk_finds_a_bad_keyword_in_any_nested_place() {
+        let bad = json!({
+            "type": "object",
+            "properties": {"a": {"type": "array", "items": {"pattern": "x"}}},
+            "additionalProperties": {"properties": {"b": {"format": "uri"}}}
+        });
+        let mut out = Vec::new();
+        unsupported_keywords(&bad, "", &mut out);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(
+            out[0].contains("a.items") && out[0].contains("pattern"),
+            "{out:?}"
+        );
+        assert!(out[1].contains("format"), "{out:?}");
     }
 }

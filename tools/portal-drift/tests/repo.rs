@@ -42,7 +42,8 @@ fn the_checks_that_must_run_did_run() {
         assert!(
             [
                 "every field type has cell, display and editor",
-                "every override is registered"
+                "every override is registered",
+                "theme blocks define the same tokens"
             ]
             .contains(&name.as_str()),
             "unexpected skip: {name}"

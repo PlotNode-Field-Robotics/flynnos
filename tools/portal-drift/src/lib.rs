@@ -166,7 +166,20 @@ pub fn check_repo(root: &Path) -> Report {
         layout_findings(root, &reg),
     );
     r.run("web page shows every column", column_findings(root, &reg));
-    r.run("design tokens are defined", token_findings(root));
+    let (tokens, themes, compared) = token_scan(root);
+    r.run("design tokens are defined", tokens);
+    let theme_check = "theme blocks define the same tokens";
+    if !themes.is_empty() {
+        r.run(theme_check, themes);
+    } else if compared == 0 {
+        r.skip(
+            theme_check,
+            "no theme blocks (a [data-theme] selector next to a default :root block) exist yet, so nothing was compared",
+        );
+    } else {
+        r.passed
+            .push(format!("{theme_check} ({compared} compared)"));
+    }
     match renderer_findings(root, &reg) {
         Some(f) => r.run("every field type has cell, display and editor", f),
         None => r.skip(
@@ -189,6 +202,7 @@ pub fn check_repo(root: &Path) -> Report {
 /// The registry data against the generated schema.
 pub fn schema_findings(reg: &Value) -> Vec<String> {
     let mut out = Vec::new();
+    schema::unsupported_keywords(&schema::registry_schema(), "", &mut out);
     schema::validate(&schema::registry_schema(), reg, "", &mut out);
     out
 }
@@ -303,9 +317,22 @@ pub fn view_findings(reg: &Value) -> Vec<String> {
 }
 
 /// The quoted words inside the first `[ ... ]` after `marker`.
+/// `marker` counts only where it is declared: followed by `=` or `:`, not
+/// where it is merely used (`typeof X`, `X as ...`). After it the list starts
+/// at the first `[` after the next `=`, so `X: readonly string[] = [...]` works.
 fn quoted_list(text: &str, marker: &str) -> Option<Vec<String>> {
-    let at = text.find(marker)?;
-    let rest = &text[at + marker.len()..];
+    let mut from = 0;
+    let rest = loop {
+        let at = from + text[from..].find(marker)?;
+        let after = &text[at + marker.len()..];
+        let before_ok = !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        let t = after.trim_start();
+        if before_ok && (t.starts_with('=') || t.starts_with(':')) {
+            let eq = t.find('=')?;
+            break &t[eq + 1..];
+        }
+        from = at + marker.len();
+    };
     let open = rest.find('[')?;
     let close = rest[open..].find(']')? + open;
     let mut out = Vec::new();
@@ -357,6 +384,88 @@ pub fn layout_findings(root: &Path, reg: &Value) -> Vec<String> {
     out
 }
 
+/// The names in the top-level `switch` of the `cellText` function: every
+/// `case 'x'`, `case "x"` or `` case `x` `` at the switch's own depth (so
+/// `case 'x': {`, `case 'x': return y;` and `case 'a': case 'b':` all count),
+/// not those of a nested switch, a string or a comment, and not after the
+/// function ends. `None` when there is no such function.
+pub fn cell_text_cases(ts: &str) -> Option<BTreeSet<String>> {
+    let start = ts.find("function cellText")?;
+    let c: Vec<char> = ts[start..].chars().collect();
+    let mut cases = BTreeSet::new();
+    let (mut i, mut depth) = (0usize, 0usize);
+    let mut entered = false;
+    let mut switch_seen = false;
+    let mut pending_switch = false;
+    let mut switch_depth: Option<usize> = None;
+    let lit = |i: usize| -> (String, usize) {
+        let q = c[i];
+        let mut j = i + 1;
+        let mut s = String::new();
+        while j < c.len() && c[j] != q {
+            if c[j] == '\\' && j + 1 < c.len() {
+                j += 1;
+            }
+            s.push(c[j]);
+            j += 1;
+        }
+        (s, j + 1)
+    };
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '/' && c.get(i + 1) == Some(&'/') {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if ch == '/' && c.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < c.len() && !(c[i] == '*' && c[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else if matches!(ch, '\'' | '"' | '`') {
+            i = lit(i).1;
+        } else if ch == '{' {
+            depth += 1;
+            entered = true;
+            if pending_switch {
+                pending_switch = false;
+                switch_depth = Some(depth);
+            }
+            i += 1;
+        } else if ch == '}' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            if entered && depth == 0 {
+                break;
+            }
+        } else if ch.is_alphabetic() || ch == '_' || ch == '$' {
+            let w0 = i;
+            while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_' || c[i] == '$') {
+                i += 1;
+            }
+            let word: String = c[w0..i].iter().collect();
+            if word == "switch" && entered && !switch_seen {
+                switch_seen = true;
+                pending_switch = true;
+            } else if word == "case" && switch_depth == Some(depth) {
+                let mut j = i;
+                while j < c.len() && c[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < c.len() && matches!(c[j], '\'' | '"' | '`') {
+                    let (name, end) = lit(j);
+                    cases.insert(name);
+                    i = end;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Some(cases)
+}
+
 /// Every column the data names is one `cellText` in the page can show;
 /// otherwise the cell would be blank.
 pub fn column_findings(root: &Path, reg: &Value) -> Vec<String> {
@@ -364,19 +473,9 @@ pub fn column_findings(root: &Path, reg: &Value) -> Vec<String> {
         Ok(t) => t,
         Err(e) => return vec![e],
     };
-    let Some(start) = ts.find("function cellText") else {
+    let Some(cases) = cell_text_cases(&ts) else {
         return vec![format!("{WEB_REGISTRY_TS} has no cellText function")];
     };
-    let body = &ts[start..];
-    let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
-    let mut cases = BTreeSet::new();
-    for line in body.lines() {
-        if let Some(rest) = line.trim().strip_prefix("case ")
-            && let Some(name) = rest.trim_end_matches(':').trim().strip_prefix(['\'', '"'])
-        {
-            cases.insert(name.trim_end_matches(['\'', '"']).to_string());
-        }
-    }
     let mut out = Vec::new();
     if let Some(cols) = reg.get("columns").and_then(Value::as_array) {
         for c in cols {
@@ -402,11 +501,28 @@ fn is_token_file(rel: &str) -> bool {
 /// default block does, and no `var(--x)` (without a fallback) names a
 /// property that nothing declares.
 pub fn token_findings(root: &Path) -> Vec<String> {
+    token_scan(root).0
+}
+
+/// What the theme parity check found and how many theme blocks it compared.
+pub fn theme_findings(root: &Path) -> (Vec<String>, usize) {
+    let s = token_scan(root);
+    (s.1, s.2)
+}
+
+/// (token findings, theme findings, theme blocks compared)
+fn token_scan(root: &Path) -> (Vec<String>, Vec<String>, usize) {
     let mut out = Vec::new();
+    let mut themes_out = Vec::new();
+    let mut compared = 0usize;
     let css_files = files_under(root, STYLES, &["css"]);
     let token_files: Vec<&String> = css_files.iter().filter(|f| is_token_file(f)).collect();
     if token_files.is_empty() {
-        return vec![format!("no tokens*.css or themes*.css under {STYLES}")];
+        return (
+            vec![format!("no tokens*.css or themes*.css under {STYLES}")],
+            vec![],
+            0,
+        );
     }
     let mut token_defs = BTreeSet::new();
     for f in &token_files {
@@ -433,14 +549,15 @@ pub fn token_findings(root: &Path) -> Vec<String> {
             let base_set: BTreeSet<&String> = base.props.iter().collect();
             for t in themed.iter().filter(|t| !std::ptr::eq(**t, base)) {
                 let have: BTreeSet<&String> = t.props.iter().collect();
+                compared += 1;
                 for m in base_set.difference(&have) {
-                    out.push(format!(
+                    themes_out.push(format!(
                         "{f}: theme block `{}` does not define {m}",
                         t.selector
                     ));
                 }
                 for x in have.difference(&base_set) {
-                    out.push(format!(
+                    themes_out.push(format!(
                         "{f}: theme block `{}` defines {x}, which the default block does not",
                         t.selector
                     ));
@@ -477,7 +594,7 @@ pub fn token_findings(root: &Path) -> Vec<String> {
             }
         }
     }
-    out
+    (out, themes_out, compared)
 }
 
 /// Field renderers: `None` when the manifest does not exist yet.

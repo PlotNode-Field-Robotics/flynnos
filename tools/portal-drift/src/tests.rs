@@ -88,7 +88,7 @@ fn a_consistent_tree_passes_and_skips_only_what_is_not_built() {
     let r = check_repo(t.root());
     assert!(r.failed.is_empty(), "{:?}", r.failed);
     assert_eq!(r.passed.len(), 6, "{:?}", r.passed);
-    assert_eq!(r.skipped.len(), 2);
+    assert_eq!(r.skipped.len(), 3, "{:?}", r.skipped);
     assert!(r.ok(false));
     assert!(!r.ok(true), "--strict must fail on a skip");
 }
@@ -319,4 +319,218 @@ fn overrides_must_be_registered_and_well_formed() {
     assert!(f.contains("is not a file under web/src"), "{f}");
     assert!(f.contains("seam \"popup\""), "{f}");
     assert!(!f.contains("is not registered"), "{f}");
+}
+
+#[test]
+fn cell_text_cases_reads_every_case_format() {
+    let ts = "function cellText(item: I, column: string): string {\n\
+  switch (column) {\n\
+    case 'a': {\n      const x = '}';\n      return x;\n    }\n\
+    case 'b': return 'one';\n\
+    case 'c': case \"d\":\n      return 'two';\n\
+    case `e`:\n      switch (item.kind) {\n        case 'inner':\n          return '';\n      }\n      return 'three';\n\
+    // case 'commented':\n\
+    default:\n      return 'x /* case 1 */';\n  }\n}\n\
+function other() { switch (1) { case 'later': return 1; } }\n";
+    let got: Vec<String> = cell_text_cases(ts).unwrap().into_iter().collect();
+    assert_eq!(got, ["a", "b", "c", "d", "e"]);
+    assert!(cell_text_cases("export const x = 1;").is_none());
+}
+
+#[test]
+fn cell_text_case_formats_count_for_the_column_check() {
+    let t = Tree::new();
+    t.put(
+        WEB_REGISTRY_TS,
+        "export const DRAWN_LAYOUTS = ['list', 'table'] as const;\n\
+         export function cellText(i: I, c: string): string {\n  switch (c) {\n\
+         \x20   case 'id': {\n      return '';\n    }\n    case \"title\": return '';\n  }\n}\n",
+    );
+    assert_eq!(t.fails(), "");
+}
+
+#[test]
+fn drawn_layouts_must_be_declared_not_merely_mentioned() {
+    let t = Tree::new();
+    let cell = "export function cellText(i: I, c: string): string {\n  switch (c) {\n    case 'id':\n    case 'title':\n      return '';\n  }\n}\n";
+    t.put(WEB_REGISTRY_TS, cell);
+    assert!(
+        t.fails().contains("has no DRAWN_LAYOUTS list"),
+        "{}",
+        t.fails()
+    );
+    t.put(
+        WEB_REGISTRY_TS,
+        &format!("export type L = (typeof DRAWN_LAYOUTS)[number];\nconst z = DRAWN_LAYOUTS as readonly string[];\n{cell}"),
+    );
+    assert!(
+        t.fails().contains("has no DRAWN_LAYOUTS list"),
+        "{}",
+        t.fails()
+    );
+    t.put(
+        WEB_REGISTRY_TS,
+        &format!("export const DRAWN_LAYOUTS: readonly string[] = ['list', 'table'];\n{cell}"),
+    );
+    assert_eq!(t.fails(), "");
+    t.put(
+        WEB_REGISTRY_TS,
+        &format!("export const MY_DRAWN_LAYOUTS = ['list'];\n{cell}"),
+    );
+    assert!(
+        t.fails().contains("has no DRAWN_LAYOUTS list"),
+        "{}",
+        t.fails()
+    );
+}
+
+#[test]
+fn a_missing_cell_text_function_is_found() {
+    let t = Tree::new();
+    t.put(
+        WEB_REGISTRY_TS,
+        "export const DRAWN_LAYOUTS = ['list', 'table'] as const;\n",
+    );
+    assert!(
+        t.fails().contains("has no cellText function"),
+        "{}",
+        t.fails()
+    );
+}
+
+#[test]
+fn a_view_layout_the_data_does_not_list_is_found() {
+    let t = Tree::new();
+    let mut r = good_registry();
+    r["layouts"] = json!(["table"]);
+    t.put(REGISTRY, &r.to_string());
+    assert!(
+        t.fails()
+            .contains("uses layout list, which \"layouts\" does not list"),
+        "{}",
+        t.fails()
+    );
+}
+
+#[test]
+fn duplicate_column_names_and_view_ids_are_found() {
+    let t = Tree::new();
+    let mut r = good_registry();
+    let col = r["columns"][0].clone();
+    r["columns"].as_array_mut().unwrap().push(col);
+    let view = r["default_views"][0].clone();
+    r["default_views"]
+        .as_array_mut()
+        .unwrap()
+        .push(view.clone());
+    r["kinds"]["task"]["views"] = json!([view.clone(), view]);
+    t.put(REGISTRY, &r.to_string());
+    let f = t.fails();
+    assert!(f.contains("column id is listed twice"), "{f}");
+    assert!(
+        f.contains("the default views has two views called list"),
+        "{f}"
+    );
+    assert!(f.contains("kind task has two views called list"), "{f}");
+}
+
+#[test]
+fn a_bad_item_path_is_found() {
+    for bad in ["i/{id}", "/i/item"] {
+        let t = Tree::new();
+        let mut r = good_registry();
+        r["item_path"] = json!(bad);
+        t.put(REGISTRY, &r.to_string());
+        assert!(
+            t.fails().contains("item_path must be a path with {id}"),
+            "{bad}: {}",
+            t.fails()
+        );
+    }
+}
+
+#[test]
+fn a_malformed_renderer_manifest_fails_both_checks() {
+    let t = Tree::new();
+    t.put(RENDERERS, "{ not json");
+    let r = check_repo(t.root());
+    assert!(
+        r.skipped.iter().all(|(n, _)| n.starts_with("theme")),
+        "{:?}",
+        r.skipped
+    );
+    let f = r.failed.join("\n");
+    assert!(
+        f.contains(
+            "every field type has cell, display and editor: web/src/lib/renderers.json is not JSON"
+        ),
+        "{f}"
+    );
+    assert!(
+        f.contains("every override is registered: web/src/lib/renderers.json is not JSON"),
+        "{f}"
+    );
+}
+
+const ACCENT_BLOCK: &str = "--live: #0ff; --needs: #fa0; --up: #0f0; --down: #f00;";
+
+#[test]
+fn a_tree_with_only_a_themes_file_compares_its_theme_blocks() {
+    let t = Tree::new();
+    fs::remove_file(t.root().join(STYLES).join("tokens.css")).unwrap();
+    t.put(
+        &format!("{STYLES}/themes.css"),
+        &format!(
+            ":root, :root[data-theme='a'] {{ {ACCENT_BLOCK} --sp-1: 4px; }}\n\
+             :root[data-theme='b'] {{ {ACCENT_BLOCK} --sp-1: 5px; }}\n"
+        ),
+    );
+    let r = check_repo(t.root());
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    assert!(
+        r.passed
+            .iter()
+            .any(|p| p == "theme blocks define the same tokens (1 compared)"),
+        "{:?}",
+        r.passed
+    );
+    assert!(!r.skipped.iter().any(|(n, _)| n.starts_with("theme")));
+}
+
+#[test]
+fn no_theme_blocks_is_a_skip_that_strict_refuses() {
+    let t = Tree::new();
+    let r = check_repo(t.root());
+    assert!(
+        r.skipped
+            .iter()
+            .any(|(n, _)| n == "theme blocks define the same tokens")
+    );
+    assert!(!r.ok(true));
+    // A themes file with only the default block compares nothing either.
+    t.put(
+        &format!("{STYLES}/themes.css"),
+        &format!(":root {{ {ACCENT_BLOCK} }}\n"),
+    );
+    let r = check_repo(t.root());
+    assert!(
+        r.skipped
+            .iter()
+            .any(|(n, _)| n == "theme blocks define the same tokens")
+    );
+    assert_eq!(theme_findings(t.root()).1, 0);
+}
+
+#[test]
+fn a_theme_block_missing_a_token_fails_the_theme_check_by_name() {
+    let t = Tree::new();
+    t.put(
+        &format!("{STYLES}/themes.css"),
+        &format!(
+            ":root, :root[data-theme='a'] {{ {ACCENT_BLOCK} }}\n:root[data-theme='b'] {{ --live: #111; }}\n"
+        ),
+    );
+    let f = t.fails();
+    assert!(f.contains("theme blocks define the same tokens: "), "{f}");
+    assert!(f.contains("does not define --needs"), "{f}");
 }
