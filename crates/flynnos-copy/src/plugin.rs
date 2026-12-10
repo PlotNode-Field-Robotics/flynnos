@@ -34,9 +34,9 @@
 //! matching it (no file added, changed or missing). Anything else is refused
 //! and nothing is deleted.
 //!
-//! A procedure whose `SKILL.md` sets `allowed-tools` is rendered as it is
-//! (that is the format) but listed, with its value, in the render manifest
-//! and in the command's output, so the owner sees what is pre-allowed.
+//! A procedure whose `SKILL.md` sets `allowed-tools` (tools pre-approved for
+//! Claude) is refused: the render fails, naming each such procedure, before
+//! anything is deleted or written.
 //!
 //! This is the render only. Pushing the folder to the private repo needs a
 //! GitHub write token that Flynn creates (FT-215); that step is not here.
@@ -216,46 +216,31 @@ pub struct Tree {
     pub digest: String,
     /// The plugin version written to `plugin.json`.
     pub version: String,
-    /// `(procedure, allowed-tools value)` for each skill that sets it.
-    pub pre_allows: Vec<(String, String)>,
 }
 
-/// The `allowed-tools` value of a `SKILL.md`'s front matter (a top-level key;
-/// a list's continuation lines are joined), or `None` when it is not set.
-pub fn allowed_tools(text: &str) -> Option<String> {
+/// Whether a `SKILL.md`'s front matter sets `allowed-tools` (a top-level
+/// key, plain or quoted).
+pub fn sets_allowed_tools(text: &str) -> bool {
     let mut lines = text.strip_prefix('\u{feff}').unwrap_or(text).lines();
-    if lines.next()?.trim_end() != "---" {
-        return None;
+    if lines.next().is_none_or(|l| l.trim_end() != "---") {
+        return false;
     }
-    let mut value: Option<String> = None;
     for l in lines {
         if l.trim_end() == "---" {
-            break;
+            return false;
         }
-        match value.as_mut() {
-            None => {
-                if let Some(v) = l.strip_prefix("allowed-tools:") {
-                    value = Some(v.trim().to_owned());
-                }
-            }
-            Some(acc) => {
-                if l.starts_with([' ', '\t']) || l.trim_start().starts_with("- ") {
-                    acc.push(' ');
-                    acc.push_str(l.trim());
-                } else {
-                    break;
-                }
-            }
+        let k = l.trim_end();
+        if ["allowed-tools", "\"allowed-tools\"", "'allowed-tools'"]
+            .iter()
+            .any(|key| {
+                k.strip_prefix(key)
+                    .is_some_and(|r| r.trim_start().starts_with(':'))
+            })
+        {
+            return true;
         }
     }
-    let v = value?;
-    let v = v.split_whitespace().collect::<Vec<_>>().join(" ");
-    let v: String = v.chars().take(300).collect();
-    Some(if v.is_empty() {
-        "(set, value not read)".into()
-    } else {
-        v
-    })
+    false
 }
 
 fn json_bytes(v: &Value) -> Vec<u8> {
@@ -302,6 +287,24 @@ pub fn render(procs: &[(Pinned, Vec<String>)], connector_url: &str) -> Result<Tr
     }
     let mut sorted: Vec<&(Pinned, Vec<String>)> = procs.iter().collect();
     sorted.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    // a skill that pre-approves tools for Claude is refused, whole render
+    let pre: Vec<&str> = sorted
+        .iter()
+        .filter(|(p, texts)| {
+            p.files
+                .iter()
+                .zip(texts.iter())
+                .any(|(f, t)| f.path == SKILL_FILE && sets_allowed_tools(t))
+        })
+        .map(|(p, _)| p.name.as_str())
+        .collect();
+    if !pre.is_empty() {
+        return Err(format!(
+            "refused: {} set allowed-tools in SKILL.md, which pre-approves tools for Claude; the plugin never renders such a procedure (remove the field and confirm a new version): {}",
+            pre.len(),
+            pre.join(", ")
+        ));
+    }
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (p, texts) in &sorted {
         procedure::name_ok(&p.name)?;
@@ -347,21 +350,9 @@ pub fn render(procs: &[(Pinned, Vec<String>)], connector_url: &str) -> Result<Tr
         ".claude-plugin/plugin.json".into(),
         json_bytes(&plugin),
     )?;
-    let mut pre_allows = Vec::new();
     let mut procedures = Vec::new();
-    for (p, texts) in &sorted {
-        let mut j = p.to_json();
-        let skill = p
-            .files
-            .iter()
-            .zip(texts.iter())
-            .find(|(f, _)| f.path == SKILL_FILE)
-            .map(|(_, t)| t);
-        if let Some(v) = skill.and_then(|t| allowed_tools(t)) {
-            j["allowed_tools"] = json!(v);
-            pre_allows.push((p.name.clone(), v));
-        }
-        procedures.push(j);
+    for (p, _) in &sorted {
+        procedures.push(p.to_json());
     }
     // every file but this one, so the next render can tell a hand edit
     let listed: Vec<Value> = files
@@ -380,7 +371,6 @@ pub fn render(procs: &[(Pinned, Vec<String>)], connector_url: &str) -> Result<Tr
         files,
         digest,
         version,
-        pre_allows,
     })
 }
 
@@ -930,43 +920,37 @@ mod tests {
     }
 
     #[test]
-    fn allowed_tools_is_rendered_but_listed() {
+    fn allowed_tools_is_refused_and_nothing_is_written() {
         let mut door = Fake::default();
         let with = "---\nname: tool-one\ndescription: d\nallowed-tools: Bash(git status) Read\nmetadata:\n  flynnos-catalogue: desk\n---\n# t\n";
         door.add_files("tool-one", &[(SKILL_FILE.to_owned(), with.to_owned())]);
         door.add("plain-one", &[]);
         let got = fetch(&mut door, &[]).unwrap();
+        let e = render(&got.procs, URL).unwrap_err();
+        assert!(e.contains("tool-one") && e.contains("allowed-tools"), "{e}");
+        assert!(!e.contains("plain-one"), "{e}");
+        // render is the step before any delete or write, and it failed whole
+        // a list form and a quoted key are refused too; a body line is not a key
+        for text in [
+            "---\nname: a\nallowed-tools:\n  - Read\nlicense: x\n---\n",
+            "---\nname: a\n\"allowed-tools\": Bash\n---\n",
+        ] {
+            assert!(sets_allowed_tools(text), "{text}");
+        }
+        assert!(!sets_allowed_tools(
+            "---\nname: a\n---\nallowed-tools: Bash\n"
+        ));
+    }
+
+    #[test]
+    fn a_procedure_without_allowed_tools_still_renders() {
+        let mut door = Fake::default();
+        door.add("plain-one", &[]);
+        let got = fetch(&mut door, &[]).unwrap();
         let t = render(&got.procs, URL).unwrap();
-        // not refused, and the text is the record's
-        assert_eq!(t.files["skills/tool-one/SKILL.md"], with.as_bytes());
-        assert_eq!(
-            t.pre_allows,
-            vec![("tool-one".to_owned(), "Bash(git status) Read".to_owned())]
-        );
+        assert!(t.files.contains_key("skills/plain-one/SKILL.md"));
         let m: Value = serde_json::from_slice(&t.files[RENDER_FILE]).unwrap();
-        let by = |n: &str| {
-            m["procedures"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|p| p["name"] == n)
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(
-            by("tool-one")["allowed_tools"],
-            json!("Bash(git status) Read")
-        );
-        assert!(by("plain-one").get("allowed_tools").is_none());
-        // a list form is joined; unset is None
-        assert_eq!(
-            allowed_tools("---\nname: a\nallowed-tools:\n  - Read\n  - Bash\nlicense: x\n---\n"),
-            Some("- Read - Bash".to_owned())
-        );
-        assert_eq!(
-            allowed_tools("---\nname: a\n---\nallowed-tools: Bash\n"),
-            None
-        );
+        assert!(m["procedures"][0].get("allowed_tools").is_none());
     }
 
     #[test]

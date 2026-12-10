@@ -24,7 +24,7 @@ What is rendered: every procedure `get @skill` lists that is in the `desk` catal
 
 Paths come from records, so they are checked twice: relative, letters, digits and `. _ -`, no `.` or `..` part, no part starting `.git`. Nothing is written outside `DIR`, and no link is followed. `DIR` must be empty (a `.git` is left alone) or hold exactly what the last render wrote: `flynnos-render.json` (format `plugin-render/1`) lists every file with its sha256, and the files under `.claude-plugin`, `.mcp.json`, `README.md` and `skills` must be those, with none added, changed or missing. Anything else (a folder with only a `README.md`, a hand-added file under `skills/`, a render interrupted half way) is refused with nothing deleted: move it away or empty the folder. The same input gives the same folder, byte for byte, sorted, with no date in it.
 
-A skill whose `SKILL.md` sets `allowed-tools` (it asks to run those tools without asking) is rendered as it is, since that is the format, but it is listed with its value, per procedure, in `flynnos-render.json` and in the output (`procedure X pre-allows tools: ...` on stderr, `pre_allows_tools` in the JSON), so the owner sees it.
+A procedure whose `SKILL.md` sets `allowed-tools` (it pre-approves tools for Claude) is refused: the command exits 1 with an error naming each such procedure and why, before anything is deleted or written, so no partial folder is left. Remove the field and confirm a new version of the procedure to render it.
 
 It prints `{"rendered":[{name,version,digest}],"skipped":[{name,reason}],"pre_allows_tools":[{name,allowed_tools}],"tree_digest":...,"version":...}`. Exit 0 done, 1 refused, 2 usage.
 

@@ -210,17 +210,9 @@ fn plugin_render_main(args: &[String]) -> ExitCode {
         .iter()
         .map(|(n, why)| serde_json::json!({"name": n, "reason": why}))
         .collect();
-    let pre: Vec<serde_json::Value> = tree
-        .pre_allows
-        .iter()
-        .map(|(n, v)| serde_json::json!({"name": n, "allowed_tools": v}))
-        .collect();
-    for (n, v) in &tree.pre_allows {
-        eprintln!("flynnos-copy plugin-render: procedure {n} pre-allows tools: {v}");
-    }
     println!(
         "{}",
-        serde_json::json!({"rendered": rendered, "skipped": skipped, "pre_allows_tools": pre,
+        serde_json::json!({"rendered": rendered, "skipped": skipped,
             "tree_digest": tree.digest, "version": tree.version})
     );
     ExitCode::SUCCESS
