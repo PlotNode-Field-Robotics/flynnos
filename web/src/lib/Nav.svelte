@@ -113,6 +113,8 @@
 
   .sidebar a {
     gap: var(--sp-3);
+    /* a touch target is 44px on the desktop sidebar too (touchscreen laptops) */
+    min-height: 44px;
     padding: 10px var(--sp-3);
     border-radius: var(--radius-s);
   }

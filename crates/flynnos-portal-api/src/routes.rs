@@ -222,6 +222,9 @@ impl ApiState {
     /// Where `GET /api/v1/items/{id}` reads one item from.
     pub fn with_items(mut self, items: Arc<dyn crate::item::ItemSource>) -> ApiState {
         self.items = Some(items);
+        self
+    }
+
     /// Where `GET /api/v1/review` reads the Review stack from. The decisions
     /// themselves run through the command runner ([`Self::with_commands`]).
     pub fn with_review(mut self, review: Arc<dyn crate::review::ReviewSource>) -> ApiState {
