@@ -562,10 +562,10 @@ mod tests {
             json!({"title": "Synthetic follow-up task"}),
             false,
         );
-        link(&mut v, 1, "F-2", SUPERSEDES, "F-1");
-        link(&mut v, 2, "F-2", "sparked", "FT-1");
-        link(&mut v, 3, "PE-1", "about", "F-2");
-        link(&mut v, 4, "F-2", "about", "PE-1");
+        link(&mut v, 1, "F-002", SUPERSEDES, "F-001");
+        link(&mut v, 2, "F-002", "sparked", "FT-1");
+        link(&mut v, 3, "PE-1", "about", "F-002");
+        link(&mut v, 4, "F-002", "about", "PE-1");
         v
     }
 
@@ -586,7 +586,7 @@ mod tests {
     fn the_list_has_decisions_only_newest_first_and_never_a_person_or_a_void() {
         let v = fixture();
         let l = list_from(&v, &schema(false), &all());
-        assert_eq!(ids(&l), ["F-2", "F-1", "D-001", "F-3"]);
+        assert_eq!(ids(&l), ["F-002", "F-001", "D-001", "F-003"]);
         assert_eq!(l["total"], 4);
         assert_eq!(l["truncated"], false);
         let text = l.to_string();
@@ -599,13 +599,13 @@ mod tests {
         let v = fixture();
         let l = list_from(&v, &schema(false), &all());
         let rows = l["rows"].as_array().unwrap();
-        let old = rows.iter().find(|r| r["id"] == "F-1").unwrap();
+        let old = rows.iter().find(|r| r["id"] == "F-001").unwrap();
         assert_eq!(old["superseded"], true);
-        assert_eq!(old["superseded_by"][0]["id"], "F-2");
+        assert_eq!(old["superseded_by"][0]["id"], "F-002");
         assert_eq!(old["superseded_by"][0]["title"], "Synthetic new choice");
-        let new = rows.iter().find(|r| r["id"] == "F-2").unwrap();
+        let new = rows.iter().find(|r| r["id"] == "F-002").unwrap();
         assert_eq!(new["superseded"], false);
-        assert_eq!(new["supersedes"][0]["id"], "F-1");
+        assert_eq!(new["supersedes"][0]["id"], "F-001");
         // the filter finds it, and the other statuses do not leave it out
         let sup = list_from(
             &v,
@@ -615,7 +615,7 @@ mod tests {
                 ..all()
             },
         );
-        assert_eq!(ids(&sup), ["F-1"]);
+        assert_eq!(ids(&sup), ["F-001"]);
         // a removed link is no supersession
         let mut v2 = fixture();
         let rec = v2.links.get(1).cloned().unwrap();
@@ -645,7 +645,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|r| r["id"] == "F-3")
+            .find(|r| r["id"] == "F-003")
             .unwrap();
         assert_eq!(s["status"], "proposed");
         let dec = list_from(
@@ -656,7 +656,7 @@ mod tests {
                 ..all()
             },
         );
-        assert!(!ids(&dec).contains(&"F-3".to_string()));
+        assert!(!ids(&dec).contains(&"F-003".to_string()));
         let legacy = list_from(
             &v,
             &schema(false),
@@ -677,13 +677,13 @@ mod tests {
         };
         assert_eq!(
             ids(&list_from(&v, &schema(false), &q("EXACT typed"))),
-            ["F-1"]
+            ["F-001"]
         );
         assert_eq!(
             ids(&list_from(&v, &schema(false), &q("legacy verbatim"))),
             ["D-001"]
         );
-        assert_eq!(ids(&list_from(&v, &schema(false), &q("f-3"))), ["F-3"]);
+        assert_eq!(ids(&list_from(&v, &schema(false), &q("f-003"))), ["F-003"]);
         assert!(ids(&list_from(&v, &schema(false), &q("exact nothing"))).is_empty());
         // a person's name is not searchable through a decision
         assert!(ids(&list_from(&v, &schema(false), &q("Person"))).is_empty());
@@ -692,7 +692,7 @@ mod tests {
     #[test]
     fn the_detail_keeps_his_words_apart_from_the_reading_and_labels_them() {
         let v = fixture();
-        let d = detail_from(&v, &schema(false), "F-1").unwrap();
+        let d = detail_from(&v, &schema(false), "F-001").unwrap();
         // exact: not trimmed, not collapsed
         assert_eq!(d["words"]["text"], "  exact  words, kept as typed  ");
         assert_eq!(d["words"]["label"], "owner");
@@ -700,14 +700,14 @@ mod tests {
         assert_eq!(d["reading"], "Claude reads this as old");
         assert_eq!(d["options"], json!(["alpha", "beta"]));
         assert_eq!(d["superseded"], true);
-        assert_eq!(d["superseded_by"][0]["id"], "F-2");
+        assert_eq!(d["superseded_by"][0]["id"], "F-002");
         // relayed words are not confirmed
-        let d = detail_from(&v, &schema(false), "F-2").unwrap();
+        let d = detail_from(&v, &schema(false), "F-002").unwrap();
         assert_eq!(d["words"]["label"], "relayed");
         assert_eq!(d["words"]["confirmed"], false);
-        assert_eq!(d["supersedes"][0]["id"], "F-1");
+        assert_eq!(d["supersedes"][0]["id"], "F-001");
         // no words: no words object, and the reading is still its own field
-        let d = detail_from(&v, &schema(false), "F-3").unwrap();
+        let d = detail_from(&v, &schema(false), "F-003").unwrap();
         assert!(d["words"].is_null());
         assert_eq!(d["reading"], "maybe");
         assert_eq!(d["status"], "proposed");
@@ -762,7 +762,7 @@ mod tests {
     #[test]
     fn a_sensitive_field_is_dropped_everywhere() {
         let v = fixture();
-        let d = detail_from(&v, &schema(true), "F-2").unwrap();
+        let d = detail_from(&v, &schema(true), "F-002").unwrap();
         assert!(d["reading"].is_null());
         assert!(!d.to_string().contains("A reading, apart"));
         let l = list_from(&v, &schema(true), &all());
@@ -783,7 +783,7 @@ mod tests {
     #[test]
     fn person_records_are_never_named_in_a_decisions_links() {
         let v = fixture();
-        let d = detail_from(&v, &schema(false), "F-2").unwrap();
+        let d = detail_from(&v, &schema(false), "F-002").unwrap();
         let links = d["links"].as_array().unwrap();
         // the task is named; the person (out and in) is not
         assert_eq!(links.len(), 1);
@@ -800,7 +800,7 @@ mod tests {
     #[test]
     fn a_voided_or_missing_decision_has_no_detail() {
         let v = fixture();
-        assert!(detail_from(&v, &schema(false), "F-4").is_none());
+        assert!(detail_from(&v, &schema(false), "F-004").is_none());
         assert!(detail_from(&v, &schema(false), "F-99").is_none());
         assert!(detail_from(&v, &schema(false), "nonsense").is_none());
         assert!(detail_from(&v, &schema(false), "F-0").is_none());

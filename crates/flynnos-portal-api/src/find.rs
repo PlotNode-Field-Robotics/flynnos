@@ -10,6 +10,9 @@
 //!   `capture` op the MCP `apply` tool takes, run through the same runner
 //!   ([`Commands`]) with the writer made from the session alone.
 //!
+//! * `POST /api/v1/handoff`: Hand to Claude (stage 7). The same `capture` op,
+//!   run the same way, with the item named in `about`: see "Hand-off" below.
+//!
 //! # The index
 //!
 //! Query (all optional, decimal digits only):
@@ -61,6 +64,17 @@
 //! day. A stale `expected_version` (a queued write that carries one) answers
 //! 409 `conflict` with the problems and the current state, from the command
 //! route's runner; the page shows it as "conflict" and does not retry.
+//!
+//! # Hand-off
+//!
+//! Body: `{"about": "FT-21", "note": "...", "idempotency_key": "..."}`; nothing
+//! else. It runs one `capture` op, so it has exactly the rights of a capture
+//! and the same replay rule: an idea whose subject is the note's first line,
+//! whose body is the note, `parent` the item and tag `handoff`. The item is
+//! not written to (a claimed item can be handed off). The brief lists open
+//! ideas with that tag as `handed`; an agent clears one by taking the tag off
+//! (or closing it). An item that cannot have children (an idea, say) is
+//! refused by the runner, and the answer says so.
 
 use crate::commands::{CommandReply, Commands};
 use crate::envelope::{CommandEnvelope, EnvelopeError, Mode};
@@ -436,11 +450,106 @@ fn capture_envelope(c: CaptureBody) -> Result<CommandEnvelope, Response> {
 
 /// `POST /api/v1/capture`.
 pub(crate) async fn capture(State(s): State<ApiState>, req: Request) -> Response {
+    capture_like(s, req, |body| {
+        match serde_json::from_slice::<CaptureBody>(body) {
+            Err(e) => Err(bad(format!("not a capture: {e}"), "json")),
+            Ok(c) => capture_envelope(c),
+        }
+    })
+    .await
+}
+
+/// `POST /api/v1/handoff` body (Hand to Claude, the drop box).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandoffBody {
+    about: String,
+    note: String,
+    idempotency_key: String,
+}
+
+/// The longest hand-off note, in bytes: an idea's body holds 4 KiB, and bytes
+/// are what that limit counts, so a long note in a wide script is a clean 400
+/// here rather than a refusal from the runner.
+pub const MAX_HANDOFF_NOTE_BYTES: usize = 3_000;
+/// The idea's subject is the note's first line, cut to this many characters.
+pub const MAX_HANDOFF_SUBJECT_CHARS: usize = 120;
+
+/// An item id as the page shows it (`FT-21`): two to four capital letters, a
+/// dash, then digits. Anything else is refused before it reaches the runner.
+fn item_id_shape(id: &str) -> bool {
+    let Some((p, n)) = id.split_once('-') else {
+        return false;
+    };
+    (2..=4).contains(&p.len())
+        && p.bytes().all(|b| b.is_ascii_uppercase())
+        && (1..=9).contains(&n.len())
+        && n.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The envelope a hand-off runs as: one inline `capture` op, the same op a
+/// capture is, so it has the same rights. The note becomes an idea under the
+/// item (`parent`), tagged [`HANDOFF_TAG`]; nothing else is written and the
+/// item itself is not touched, so a claimed item can be handed off.
+fn handoff_envelope(h: HandoffBody) -> Result<CommandEnvelope, Response> {
+    if !item_id_shape(&h.about) {
+        return Err(bad("about is an item id like FT-21", "about"));
+    }
+    let note = h.note.trim();
+    if note.is_empty() || note.len() > MAX_HANDOFF_NOTE_BYTES {
+        return Err(bad(
+            format!("note is 1 to {MAX_HANDOFF_NOTE_BYTES} bytes"),
+            "note",
+        ));
+    }
+    let first = note.lines().map(str::trim).find(|l| !l.is_empty());
+    let subject: String = first
+        .unwrap_or(note)
+        .chars()
+        .take(MAX_HANDOFF_SUBJECT_CHARS)
+        .collect();
+    let mut op = json!({"op": "capture", "subject": subject,
+        "parent": h.about, "tags": [flynnos_items::HANDOFF_TAG]});
+    if note != subject {
+        op["body"] = json!(note);
+    }
+    let env = json!({
+        "v": crate::envelope::VERSION,
+        "mode": "apply",
+        "ops": [op],
+        "idempotency_key": h.idempotency_key,
+    });
+    CommandEnvelope::parse(env.to_string().as_bytes()).map_err(|e| {
+        let kind = match e {
+            EnvelopeError::Key => "idempotency_key",
+            _ => "envelope",
+        };
+        bad(e.to_string(), kind)
+    })
+}
+
+/// `POST /api/v1/handoff`.
+pub(crate) async fn handoff(State(s): State<ApiState>, req: Request) -> Response {
+    capture_like(s, req, |body| {
+        match serde_json::from_slice::<HandoffBody>(body) {
+            Err(e) => Err(bad(format!("not a hand-off: {e}"), "json")),
+            Ok(h) => handoff_envelope(h),
+        }
+    })
+    .await
+}
+
+/// The shared body of the capture-scoped routes: the page rules ran in the
+/// guard layer, the gate runs before any of the body is read, and the writer
+/// is made from the session alone.
+async fn capture_like(
+    s: ApiState,
+    req: Request,
+    parse: fn(&[u8]) -> Result<CommandEnvelope, Response>,
+) -> Response {
     if req.method() != Method::POST {
         return crate::routes::gated_unknown(State(s), req).await;
     }
-    // the page rules (origin check) ran in the guard layer; the gate is next,
-    // before any of the body is read
     let access = match admit(&s, req.headers()).await {
         Ok(a) => a,
         Err(r) => return r,
@@ -457,29 +566,24 @@ pub(crate) async fn capture(State(s): State<ApiState>, req: Request) -> Response
             );
         }
     };
-    let r = match serde_json::from_slice::<CaptureBody>(&body) {
-        Err(e) => bad(format!("not a capture: {e}"), "json"),
-        Ok(c) => match capture_envelope(c) {
-            Err(r) => r,
-            Ok(env) => {
-                debug_assert_eq!(env.mode, Mode::Apply);
-                // The writer comes from the session alone (M5, FT-254): the
-                // body has no field that could name one.
-                let stamp = Stamp::new(Principal::Portal(access.principal.clone()), None);
-                let commands: Arc<dyn Commands> = Arc::clone(&s.commands);
-                match tokio::task::spawn_blocking(move || -> CommandReply {
-                    commands.run(&stamp, env)
-                })
+    let r = match parse(&body) {
+        Err(r) => r,
+        Ok(env) => {
+            debug_assert_eq!(env.mode, Mode::Apply);
+            // The writer comes from the session alone (M5, FT-254): the
+            // body has no field that could name one.
+            let stamp = Stamp::new(Principal::Portal(access.principal.clone()), None);
+            let commands: Arc<dyn Commands> = Arc::clone(&s.commands);
+            match tokio::task::spawn_blocking(move || -> CommandReply { commands.run(&stamp, env) })
                 .await
-                {
-                    Ok(done) => reply(done.status, done.body),
-                    Err(_) => reply(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": "internal"}),
-                    ),
-                }
+            {
+                Ok(done) => reply(done.status, done.body),
+                Err(_) => reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "internal"}),
+                ),
             }
-        },
+        }
     };
     crate::gate::with_cookie(r, &access)
 }

@@ -139,6 +139,8 @@ pub struct ApiState {
     pub(crate) index: Option<Arc<dyn crate::find::ItemIndex>>,
     /// The Home tiles behind `GET /api/v1/tiles` (`None`: 501 after the gate).
     pub(crate) tiles: Option<Arc<dyn crate::tiles::TileSource>>,
+    /// The registry behind `GET /api/v1/registry` (`None`: 501 after the gate).
+    pub(crate) registry: Option<Arc<dyn crate::registry::RegistrySource>>,
     /// Where Home's digest and health strip come from (`None`: 501 after the gate).
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     /// The decision register behind `GET /api/v1/decisions` (`None`: 501 after the gate).
@@ -172,6 +174,7 @@ impl ApiState {
             commands: Arc::new(NoCommands),
             index: None,
             tiles: None,
+            registry: None,
             home: None,
             decisions: None,
             github: None,
@@ -213,6 +216,12 @@ impl ApiState {
     /// Where `GET /api/v1/tiles` reads the Home tiles from.
     pub fn with_tiles(mut self, tiles: Arc<dyn crate::tiles::TileSource>) -> ApiState {
         self.tiles = Some(tiles);
+        self
+    }
+
+    /// Where `GET /api/v1/registry` reads the registry from.
+    pub fn with_registry(mut self, registry: Arc<dyn crate::registry::RegistrySource>) -> ApiState {
+        self.registry = Some(registry);
         self
     }
 
@@ -288,8 +297,12 @@ pub fn router(state: ApiState) -> Router {
         // find and capture (stage 4): same gate, same page rules
         .route("/api/v1/index", any(crate::find::index))
         .route("/api/v1/capture", any(crate::find::capture))
+        // Hand to Claude (stage 7): a capture about an item, same rights
+        .route("/api/v1/handoff", any(crate::find::handoff))
         // the Home tiles (stage 3): same gate, read only
         .route("/api/v1/tiles", any(crate::tiles::tiles))
+        // the registry (stage 5): kinds, fields and views as data
+        .route("/api/v1/registry", any(crate::registry::registry))
         // Home (stage 3): digest, caught-up mark, health strip
         .route("/api/v1/home/digest", any(crate::home::digest))
         .route("/api/v1/home/caught-up", any(crate::home::caught_up))
