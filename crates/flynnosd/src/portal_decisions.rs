@@ -77,9 +77,17 @@ fn is_decision(it: &ItemState) -> bool {
     !it.voided && (it.kind == DECISION || it.kind == LEGACY)
 }
 
-/// A non-empty text field the kind does not mark sensitive.
+/// A text field the kind has and does not mark sensitive, as stored (an empty
+/// string is no text; whitespace is kept).
+fn raw_text<'a>(spec: Option<&KindSpec>, it: &'a ItemState, name: &str) -> Option<&'a str> {
+    let spec = spec?;
+    spec.field(name)?;
+    plain_str(spec, it, name).filter(|t| !t.is_empty())
+}
+
+/// [`raw_text`] that also drops text with nothing but whitespace in it.
 fn text<'a>(spec: Option<&KindSpec>, it: &'a ItemState, name: &str) -> Option<&'a str> {
-    plain_str(spec?, it, name).filter(|t| !t.trim().is_empty())
+    raw_text(spec, it, name).filter(|t| !t.trim().is_empty())
 }
 
 /// A list of texts the kind does not mark sensitive.
@@ -286,7 +294,7 @@ pub fn detail_from(v: &View, schema: &dyn Schema, id: &str) -> Option<Value> {
     let legacy = it.kind == LEGACY;
     let superseded_by = supersede_ends(v, schema, n, false);
     let words = (!legacy)
-        .then(|| text(spec, it, "words"))
+        .then(|| raw_text(spec, it, "words"))
         .flatten()
         .map(|w| {
             let label = text(spec, it, "words_label").map(|l| clip(l, 40));
@@ -719,6 +727,25 @@ mod tests {
         let d = detail_from(&v, &schema(false), "F-9").unwrap();
         assert!(d["words"]["label"].is_null());
         assert_eq!(d["words"]["confirmed"], false);
+    }
+
+    #[test]
+    fn whitespace_only_words_are_kept_as_stored_and_undeclared_fields_are_not_read() {
+        let mut v = View::default();
+        put(
+            &mut v,
+            "F",
+            8,
+            DECISION,
+            json!({"title": "Synthetic", "words": "  \n ", "words_label": "owner",
+                   "not_in_schema": "hidden"}),
+            false,
+        );
+        let d = detail_from(&v, &schema(false), "F-8").unwrap();
+        assert_eq!(d["words"]["text"], "  \n ");
+        let it = v.items.get(&make_id("F", 8).unwrap()).unwrap();
+        let s = schema(false);
+        assert!(text(s.kind(DECISION), it, "not_in_schema").is_none());
     }
 
     #[test]

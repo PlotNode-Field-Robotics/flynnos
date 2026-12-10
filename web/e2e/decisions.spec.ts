@@ -176,6 +176,7 @@ test('his exact words and the reading are two separate blocks, each with its lab
   await expect(words.getByRole('heading', { name: "Flynn's exact words" })).toBeVisible();
   await expect(reading.getByRole('heading', { name: "Claude's reading" })).toBeVisible();
   await expect(words).toContainText("Flynn's exact words, as he typed them");
+  await expect(words.getByRole('heading', { name: 'Words as relayed' })).toHaveCount(0);
   // the words are in the words block only, the reading in the reading block only
   await expect(words).toContainText('Use the old thing.');
   await expect(words).not.toContainText('Claude reads this');
@@ -191,11 +192,17 @@ test('his exact words and the reading are two separate blocks, each with its lab
   // the question, options and the link out
   await expect(page.getByRole('main')).toContainText('Which synthetic thing do we use?');
   await expect(page.getByRole('main')).toContainText('new thing');
-  await expect(page.getByRole('link', { name: /FT-1 Synthetic follow-up task/ })).toHaveAttribute('href', '/i/FT-1');
+  // other items have no page yet: shown as plain text, not as a link
+  await expect(page.getByRole('main').getByText('FT-1 Synthetic follow-up task')).toBeVisible();
+  await expect(page.getByRole('link', { name: /FT-1/ })).toHaveCount(0);
 });
 
 test('relayed words say they are relayed and not confirmed; a superseded detail links to what replaced it', async ({ page }) => {
   await open(page, '/decisions?id=F-2');
+  const relayed = page.getByTestId('words');
+  // not confirmed: the heading must not claim they are his exact words
+  await expect(relayed.getByRole('heading', { name: 'Words as relayed (not confirmed by Flynn)' })).toBeVisible();
+  await expect(relayed.getByRole('heading', { name: "Flynn's exact words" })).toHaveCount(0);
   await expect(page.getByTestId('words')).toContainText('Said in chat, relayed by Claude');
   await expect(page.getByTestId('words')).toContainText('has not confirmed');
   await expect(page.getByTestId('superseded')).toHaveCount(0);
@@ -205,6 +212,21 @@ test('relayed words say they are relayed and not confirmed; a superseded detail 
   await expect(sup).toContainText('Superseded');
   await sup.getByRole('link', { name: /F-2/ }).click();
   await expect(page).toHaveURL(/id=F-2$/);
+});
+
+test('confirmed words (owner_confirmed) keep the exact-words heading; unlabelled words do not', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  await mockApi(page, state);
+  await mockDecisions(page, state);
+  DETAILS['F-5'] = { ...ROWS[0], ...BASE, id: 'F-5', words: { text: 'Confirmed later.', label: 'owner_confirmed', confirmed: true }, reading: null };
+  DETAILS['F-6'] = { ...ROWS[0], ...BASE, id: 'F-6', words: { text: 'No label here.', label: null, confirmed: false }, reading: null };
+  await page.goto('/decisions?id=F-5');
+  const w = page.getByTestId('words');
+  await expect(w.getByRole('heading', { name: "Flynn's exact words" })).toBeVisible();
+  await expect(w).toContainText('confirmed by Flynn');
+  await page.goto('/decisions?id=F-6');
+  await expect(page.getByTestId('words').getByRole('heading', { name: 'Words as relayed (not confirmed by Flynn)' })).toBeVisible();
+  await expect(page.getByTestId('words')).toContainText('No label is recorded');
 });
 
 test('an unknown decision says not found', async ({ page }) => {

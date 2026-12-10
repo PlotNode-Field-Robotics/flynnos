@@ -33,7 +33,6 @@
 
   /** An id of a decision stays in the register; anything else opens its own page. */
   const isDecisionId = (id: string) => /^[FD]-\d+$/.test(id);
-  const itemHref = (id: string) => `/i/${encodeURIComponent(id)}`;
 
   // the list: asked again a moment after the last keystroke; the newest answer
   // wins, and a request that is no longer wanted is cancelled
@@ -198,10 +197,11 @@
       {/if}
 
       {#if one.kind === 'decision'}
-        <section class="words" data-testid="words" aria-labelledby="w-h">
-          <h2 id="w-h">Flynn's exact words</h2>
+        <section class="words" class:unconfirmed={one.words !== null && !one.words.confirmed} data-testid="words" aria-labelledby="w-h">
+          <!-- "Flynn's exact words" only when the label says he stands behind them (RL-18) -->
+          <h2 id="w-h">{one.words && !one.words.confirmed ? 'Words as relayed (not confirmed by Flynn)' : "Flynn's exact words"}</h2>
           {#if one.words}
-            <p class="label" class:warn={!one.words.confirmed}>{wordsLabel(one.words)}</p>
+            <p class="label" class:warn={!one.words.confirmed} role={one.words.confirmed ? undefined : 'note'}>{wordsLabel(one.words)}</p>
             <blockquote class="verbatim">{one.words.text}</blockquote>
           {:else}
             <p class="dim">No exact words are recorded for this decision.</p>
@@ -301,7 +301,8 @@
                       {l.id}{l.title ? ` ${l.title}` : ''}
                     </a>
                   {:else}
-                    <a class="chip" href={itemHref(l.id)}>{l.id}{l.title ? ` ${l.title}` : ''}</a>
+                    <!-- other items have no page of their own yet: plain text, not a link -->
+                    <span class="chip plainchip">{l.id}{l.title ? ` ${l.title}` : ''}</span>
                   {/if}
                 {:else if l.ref}
                   <span class="chip plainchip">{l.ref}</span>
@@ -510,6 +511,13 @@
 
   .label.warn {
     color: var(--needs);
+    font-size: var(--fs-m);
+    font-weight: 650;
+  }
+
+  .words.unconfirmed {
+    border: 2px solid var(--needs);
+    background: var(--needs-soft);
   }
 
   .note.sup {
