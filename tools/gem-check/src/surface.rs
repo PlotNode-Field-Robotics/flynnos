@@ -345,6 +345,14 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-copy command: {synopsis} | {help}"),
         ));
     }
+    for (name, synopsis, help) in portal_drift::COMMANDS {
+        v.push(Item::new(
+            "cli",
+            (*name).to_string(),
+            (*synopsis).to_string(),
+            format!("portal-drift command: {synopsis} | {help}"),
+        ));
+    }
     for (f, value, help) in flynnos_mcp::cli::FLAGS {
         v.push(Item::new(
             "cli",
