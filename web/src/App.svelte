@@ -103,7 +103,9 @@
   $effect(() => {
     const seq = status.lastSeq;
     if (!signedIn || seq === null) return;
-    const t = setTimeout(() => void refreshLight(), 800);
+    const t = setTimeout(() => {
+      if (document.visibilityState === 'visible') void refreshLight();
+    }, 800);
     return () => clearTimeout(t);
   });
 

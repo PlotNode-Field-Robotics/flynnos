@@ -10,6 +10,8 @@ import { CHROME, deriveLight, tabTitle, type Light } from './lightState';
 import type { DigestResponse, HealthStrip } from './types';
 
 export const POLL_MS = 60_000;
+/** At most one ask this often, however many cues arrive. */
+export const MIN_GAP_MS = 10_000;
 
 export const light = $state({
   health: null as HealthStrip | null,
@@ -36,8 +38,25 @@ function settle() {
 }
 
 let inflight: AbortController | undefined;
+let lastAsk = 0;
+let trailing: ReturnType<typeof setTimeout> | undefined;
 
-export async function refreshLight(): Promise<void> {
+/** Ask, but only while the tab is visible and at most once per MIN_GAP_MS (a too-early cue is kept as one later ask). */
+export function refreshLight(): Promise<void> {
+  if (document.visibilityState !== 'visible') return Promise.resolve();
+  const wait = lastAsk + MIN_GAP_MS - Date.now();
+  if (wait > 0) {
+    trailing ??= setTimeout(() => {
+      trailing = undefined;
+      void refreshLight();
+    }, wait);
+    return Promise.resolve();
+  }
+  return ask();
+}
+
+async function ask(): Promise<void> {
+  lastAsk = Date.now();
   inflight?.abort();
   const ac = new AbortController();
   inflight = ac;
@@ -67,6 +86,9 @@ export function startLight(): () => void {
     document.removeEventListener('visibilitychange', onVisible);
     removeEventListener('online', onVisible);
     inflight?.abort();
+    clearTimeout(trailing);
+    trailing = undefined;
+    lastAsk = 0;
     lastKey = null;
     light.health = null;
     light.digest = null;

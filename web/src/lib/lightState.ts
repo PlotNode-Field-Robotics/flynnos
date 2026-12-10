@@ -30,6 +30,8 @@ export interface Light {
   devicesDown: number;
   /** ARCADE itself says it needs a look. */
   arcadeNeeds: boolean;
+  /** The answers are not fresh: the last ask failed, or the last good one is over OLD_MS old. */
+  old: boolean;
 }
 
 const DEVICE_DOWN = new Set(['down', 'key_failed']);
@@ -41,11 +43,13 @@ export function deriveLight(i: LightInput): Light {
   const devices = i.health?.devices.targets ?? [];
   const devicesDown = devices.filter((d) => DEVICE_DOWN.has(d.state)).length;
   const count = waiting + (arcadeNeeds ? 1 : 0) + devicesDown;
-  const base = { count, waiting, devicesDown, arcadeNeeds };
+  const old = i.failed || (i.okAt !== null && i.now - i.okAt > OLD_MS);
+  const base = { count, waiting, devicesDown, arcadeNeeds, old };
 
   if (!i.health && !i.digest) return { ...base, state: 'unknown', count: 0 };
+  // a real thing that needs a look outranks "old": it stays amber, and the
+  // words say the reading is old where they can (the Line does)
   if (count > 0) return { ...base, state: 'needs' };
-  const old = i.failed || (i.okAt !== null && i.now - i.okAt > OLD_MS);
   const readingOld = i.health?.arcade.state === 'stale' || devices.some((d) => DEVICE_OLD.has(d.state));
   if (old || readingOld) return { ...base, state: 'stale' };
   // "all quiet" needs both answers and a machine that really reports up

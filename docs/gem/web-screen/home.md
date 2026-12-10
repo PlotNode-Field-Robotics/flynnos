@@ -21,24 +21,26 @@ One sentence under the greeting, put together from fixed templates and real valu
 
 - How things are: "All quiet.", "Something needs a look.", "Readings are old." or "No readings yet." (the same four states as the light, below).
 - ARCADE needs a look, and how many devices are down, when the health strip says so.
-- The battery, only while Home Assistant is alive, the tile is fresh and the ask worked (for example "Battery 84%."); when Home Assistant is not answering it says that instead, and a stale number is never put in the sentence.
-- "One waiting on you." or "Nothing waits on you.", from the digest.
+- The battery, only while Home Assistant is alive, the tile is fresh and the ask worked, and only when exactly one fresh entity is clearly a battery percentage (unit "%" and the whole word "battery" in its label), for example "Battery 84%."; two candidates or none means no phrase. When Home Assistant is not answering it says that instead, and a stale number is never put in the sentence.
+- "One waiting on you.", "3 waiting on you." or "Nothing waits on you.", from the digest.
 - "4 changes since you looked." or "Nothing new since you looked.", only when a catch-up mark is set.
 
-With no answer from the server there is no digest, so it claims nothing about what waits or what changed.
+"Nothing" is a claim only a fresh answer can make. When the last ask failed, or the last good answer is over five minutes old, "Nothing waits on you." and "Nothing new since you looked." are left out, and a count that is kept is marked, for example "4 changes since you looked (old reading)." With no answer from the server there is no digest, so it claims nothing about what waits or what changed.
+
+A phrase whose part of the page is missing goes to the top of Home instead of doing nothing.
 
 ## Light as status
 
 The same real answers (the health strip and the digest's "needs you" list) drive a small light that is on every screen, not only Home, so a day spent in other tabs still shows it:
 
 - **ok** (all quiet): both answers are in and ARCADE reports up. Tab icon as usual, title "FlynnOS".
-- **needs a look**: questions waiting on Flynn, plus ARCADE saying it needs a look, plus devices that are down. Amber tab icon with a mark, title "(2) FlynnOS" with the count.
+- **needs a look**: questions waiting on Flynn, plus ARCADE saying it needs a look, plus devices that are down. Amber tab icon with a mark, title "(2) FlynnOS" with the count. Needs outranks stale: if something needs a look it stays amber and keeps its count even when the last ask failed or is old (the Line then marks the count as an old reading).
 - **stale**: nothing needs a look, but a reading is old, a device reading is old, or the last ask failed or is over five minutes old. Dashed grey icon, title "FlynnOS (old readings)". The last values stay on screen.
 - **unknown**: no answer yet, or ARCADE has no readings. Plain grey ring. It never says "all quiet" without evidence.
 
 Where it shows: the tab icon and title, the iPhone status-bar tint (the theme colour), a thin edge on the sidebar (left) and bottom bar (top), the words "All quiet / 2 need a look / Readings are old / No readings yet" in the sidebar (a 44 px link to Home), and a count on the Home item. Colour is never the only signal: the words, the count, the dashed pattern and the icon shape say the same.
 
-Movement: the edge flashes once, softly, when the state or the count really changed, and never otherwise. With reduced motion it does not move at all. It asks the server every minute while the tab is visible, when the change stream speaks, and when the tab comes back.
+Movement: the edge flashes once, softly, when the state or the count really changed, and never otherwise. With reduced motion it does not move at all. It asks the server every minute while the tab is visible, when the change stream speaks, and when the tab comes back, never while the tab is hidden and at most once every ten seconds (an early cue becomes one later ask).
 
 Not here yet: a trend ("climbing"), and a "things today" count (no route gives due work for today).
 

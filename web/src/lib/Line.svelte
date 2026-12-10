@@ -30,49 +30,58 @@
       add('devices', l.devicesDown === 1 ? '1 device is down.' : `${l.devicesDown} devices are down.`, 'h-health');
     }
 
-    // power, from the Home Assistant tile named for the battery (a value only
-    // while the link is alive and the ask worked)
+    // power: exactly one fresh Home Assistant entity that is clearly a battery
+    // percentage (unit "%" and the whole word "battery" in its label). Two
+    // candidates, or none, and the Line says nothing about it.
     const t = tiles.data;
     if (t?.configured && !tiles.failed) {
       if (t.link === 'up') {
-        for (const row of t.tiles) {
-          const e = row.entities.find((x) => /battery/i.test(x.label) && x.status === 'ok' && x.state !== null);
-          if (e && row.state === 'fresh') {
-            add('battery', `${e.label} ${showValue(e.state ?? '')}${e.unit ?? ''}.`, 'h-tiles');
-            break;
-          }
-        }
+        const found = t.tiles
+          .filter((row) => row.state === 'fresh')
+          .flatMap((row) => row.entities)
+          .filter(
+            (x) =>
+              x.status === 'ok' &&
+              x.unit === '%' &&
+              /\bbattery\b/i.test(x.label) &&
+              x.state !== null &&
+              /^-?\d+(\.\d+)?$/.test(x.state),
+          );
+        const only = found.length === 1 ? found[0] : undefined;
+        if (only) add('battery', `${only.label} ${showValue(only.state ?? '')}%.`, 'h-tiles');
       } else if (t.link !== 'connecting') {
         add('ha', 'Home Assistant is not answering.', 'h-tiles');
       }
     }
 
-    // what waits on Flynn, and what changed
+    // what waits on Flynn, and what changed. "Nothing" is a claim only a fresh
+    // answer can make: from an old or failed one the Line says nothing of the
+    // kind, and a count that is kept is marked old.
     if (light.digest) {
+      const tag = l.old ? ' (old reading)' : '';
       const n = l.waiting;
-      add(
-        'waiting',
-        n === 0 ? 'Nothing waits on you.' : n === 1 ? 'One waiting on you.' : `${n} waiting on you.`,
-        'h-needs',
-      );
+      if (n > 0) add('waiting', `${n === 1 ? 'One waiting' : `${n} waiting`} on you${tag}.`, 'h-needs');
+      else if (!l.old) add('waiting', 'Nothing waits on you.', 'h-needs');
       const d = light.digest;
       if (d.mode === 'mark') {
-        add(
-          'changes',
-          d.changed_total === 0
-            ? 'Nothing new since you looked.'
-            : `${d.changed_total} change${d.changed_total === 1 ? '' : 's'} since you looked.`,
-          'h-digest',
-        );
+        if (d.changed_total > 0) {
+          add('changes', `${d.changed_total} change${d.changed_total === 1 ? '' : 's'} since you looked${tag}.`, 'h-digest');
+        } else if (!l.old) {
+          add('changes', 'Nothing new since you looked.', 'h-digest');
+        }
       }
     }
     return out;
   });
 
   function jump(e: MouseEvent, id: string) {
-    const el = document.getElementById(id);
-    if (!el) return; // the part is not on the page yet: let the click do nothing
     e.preventDefault();
+    const el = document.getElementById(id);
+    if (!el) {
+      // the part is not on the page (yet): go to the top of Home
+      window.scrollTo({ top: 0 });
+      return;
+    }
     el.setAttribute('tabindex', '-1');
     el.scrollIntoView({ block: 'start' });
     el.focus({ preventScroll: true });

@@ -32,6 +32,9 @@ function setLook(state: MockState, look: 'ok' | 'needs' | 'stale' | 'unknown') {
 async function open(page: Page, look: 'ok' | 'needs' | 'stale' | 'unknown', over: Partial<MockState> = {}) {
   const state = newState({ signedIn: true, ...over });
   setLook(state, look);
+  // a fake clock that still runs: lookAgain() jumps it past the light's
+  // minimum gap between asks (10 s) instead of waiting
+  await page.clock.install();
   await mockApi(page, state);
   await page.goto('/');
   await expect(page.getByTestId('the-line')).toBeVisible();
@@ -42,6 +45,7 @@ const healthAsks = (s: MockState) => s.urls.filter((u) => u.includes('/api/v1/ho
 
 /** Ask again the way a returning tab does, and wait until both askers (Home and the light) have. */
 async function lookAgain(page: Page, state: MockState) {
+  await page.clock.fastForward(11_000);
   const before = healthAsks(state);
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   await expect.poll(() => healthAsks(state)).toBeGreaterThanOrEqual(before + 2);
@@ -101,8 +105,28 @@ test('when asking fails the last answer stays and the light turns stale', async 
   await lookAgain(page, state);
   await expect(page).toHaveTitle('FlynnOS (old readings)');
   await expect(icon(page)).toHaveAttribute('href', '/favicon-stale.svg');
-  // the old values are still the ones shown
-  await expect(page.getByTestId('the-line')).toContainText('Nothing waits on you.');
+  // the old values are not turned into claims: "nothing waits" and "nothing
+  // new" need a fresh answer, and a kept count is marked old
+  const line = page.getByTestId('the-line');
+  await expect(line).not.toContainText('Nothing waits on you.');
+  await expect(line).not.toContainText('Nothing new');
+  await expect(line).toContainText('4 changes since you looked (old reading).');
+  await expect(line).toContainText('Readings are old.');
+});
+
+test('the light asks at most once per 10 seconds and only while the tab is visible', async ({ page }) => {
+  const state = await open(page, 'ok');
+  const asks = () => healthAsks(state);
+  await page.clock.fastForward(11_000);
+  const before = asks();
+  // a burst of cues inside one gap: Home asks on each (its own asker), the light once
+  await page.evaluate(() => {
+    for (let i = 0; i < 5; i++) document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect.poll(asks).toBeGreaterThanOrEqual(before + 2);
+  await page.waitForTimeout(300);
+  // Home: 5 asks, the light: 1 ask
+  expect(asks()).toBeLessThanOrEqual(before + 6);
 });
 
 test('the light follows a real change, and back', async ({ page }) => {
@@ -226,6 +250,49 @@ test('the Line has the battery only while Home Assistant is alive and the value 
   await expect(page.getByTestId('the-line')).toContainText('Home Assistant is not answering.');
   // a number that is not fresh is never put in the sentence
   await expect(page.getByTestId('the-line')).not.toContainText('84');
+});
+
+test('the battery phrase needs exactly one clear battery percentage', async ({ page }) => {
+  const mk = (entities: unknown[]) =>
+    newState({
+      signedIn: true,
+      tiles: {
+        ...tileBase,
+        configured: true,
+        link: 'up',
+        heard_ms: tileBase.now_ms,
+        tiles: [{ id: 'power', label: 'Power', state: 'fresh', age_s: null, entities }],
+      },
+    });
+  const ent = (id: string, label: string, state: string, unit: string) => ({ id, label, status: 'ok', state, unit, changed_ms: 1 });
+  const cases: [string, unknown[], string | null][] = [
+    // a temperature is not the battery level: the one percentage is used
+    ['temperature and level', [ent('a', 'Battery temperature', '31', '°C'), ent('b', 'Battery', '84', '%')], 'Battery 84%.'],
+    // two percentages that both look like batteries: say nothing
+    ['two batteries', [ent('a', 'Battery', '84', '%'), ent('b', 'Battery backup', '60', '%')], null],
+    // "batteries" is not the word battery, and a % without it is not a battery
+    ['not a battery', [ent('a', 'Solar', '84', '%'), ent('b', 'Batteries total', '5', '%')], null],
+    // temperature only: no percentage at all
+    ['no percentage', [ent('a', 'Battery temperature', '31', '°C')], null],
+  ];
+  for (const [name, entities, phrase] of cases) {
+    const state = mk(entities);
+    setLook(state, 'ok');
+    await mockApi(page, state);
+    await page.goto('/');
+    await expect(page.getByTestId('the-line'), name).toContainText('All quiet.');
+    if (phrase) await expect(page.getByTestId('the-line'), name).toContainText(phrase);
+    else await expect(page.locator('[data-phrase="battery"]'), name).toHaveCount(0);
+  }
+});
+
+test('a phrase whose part is missing from the page goes to the top of Home', async ({ page }) => {
+  await open(page, 'ok');
+  await page.evaluate(() => document.getElementById('h-needs')?.remove());
+  await page.evaluate(() => window.scrollTo({ top: 400 }));
+  await page.getByTestId('the-line').getByRole('link', { name: 'Nothing waits on you.' }).click();
+  await expect(page).toHaveURL(/\/$/);
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
 });
 
 test('each phrase is a link with a 44px target that goes to its part of the page', async ({ page }) => {
