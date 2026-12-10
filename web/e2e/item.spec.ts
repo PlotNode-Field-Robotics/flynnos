@@ -73,7 +73,9 @@ test('attached files are links to the download route: shown types open, others a
   const downloading = page.waitForEvent('download');
   await save.click();
   const dl = await downloading;
-  expect(dl.suggestedFilename()).toBe('parts list.zip');
+  // WebKit turns spaces in a suggested name into underscores; the exact name
+  // with its space is asserted on the link's download attribute above
+  expect(dl.suggestedFilename().replace(/_/g, ' ')).toBe('parts list.zip');
   const path = await dl.path();
   // a browser download never goes through page.route(), so these bytes
   // can only have come from the stand-in server's route for this hash

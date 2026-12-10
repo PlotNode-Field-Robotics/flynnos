@@ -1387,6 +1387,7 @@ mod tests {
                 "caption": "generator nameplate",
                 "size": 2048,
                 "mime": "image/jpeg",
+                "inline": true,
             }])
         );
         // the file is listed as an attachment, not as an outside link
