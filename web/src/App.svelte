@@ -30,6 +30,7 @@
   import Home from './views/Home.svelte';
   import Item from './views/Item.svelte';
   import More from './views/More.svelte';
+  import Review from './views/Review.svelte';
   import Search from './views/Search.svelte';
   import Security from './views/Security.svelte';
   import SignIn from './views/SignIn.svelte';
@@ -202,6 +203,8 @@
       <Github />
     {:else if route.view === 'item'}
       <Item />
+    {:else if route.view === 'review'}
+      <Review />
     {:else if route.view === 'views'}
       <!-- Views reads its address once: a show, or Back or Forward across one, redraws it -->
       {#key follow.moves}<Views />{/key}
@@ -236,7 +239,7 @@
   .update {
     position: fixed;
     z-index: 30;
-    top: calc(var(--safe-t) + var(--sp-3) + 56px);
+    top: calc(var(--safe-t) + var(--sp-3) + 3.5rem);
     left: 50%;
     transform: translateX(-50%);
     display: flex;

@@ -147,6 +147,8 @@ pub struct ApiState {
     pub(crate) github: Option<Arc<dyn crate::github::GithubSource>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
+    /// The Review stack behind `GET /api/v1/review` (`None`: 501 after the gate).
+    pub(crate) review: Option<Arc<dyn crate::review::ReviewSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -176,6 +178,7 @@ impl ApiState {
             home: None,
             github: None,
             items: None,
+            review: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -240,6 +243,13 @@ impl ApiState {
         self
     }
 
+    /// Where `GET /api/v1/review` reads the Review stack from. The decisions
+    /// themselves run through the command runner ([`Self::with_commands`]).
+    pub fn with_review(mut self, review: Arc<dyn crate::review::ReviewSource>) -> ApiState {
+        self.review = Some(review);
+        self
+    }
+
     /// Streams one session may hold at once (default 4).
     pub fn with_session_stream_cap(mut self, cap: usize) -> ApiState {
         self.per_session = cap;
@@ -299,6 +309,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/github", any(crate::github::github))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
+        // the Review stack (stage 5): read it, decide on a card
+        .route("/api/v1/review", any(crate::review::stack))
+        .route("/api/v1/review/act", any(crate::review::act))
+        // the owner step-up (FT-466): a fresh passkey for one planned action
+        .route("/api/v1/owner/begin", any(crate::owner::begin))
+        .route("/api/v1/owner/finish", any(crate::owner::finish))
+        // photo to fact (stage 8): mark an item's photo or PDF for Claude
+        .route("/api/v1/items/{id}/read-me", any(crate::read_me::read_me))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))

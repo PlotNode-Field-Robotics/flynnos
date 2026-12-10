@@ -47,7 +47,8 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -943,14 +944,25 @@ async fn try_connect(sock: &Path, hello: &Hello) -> Result<Attempt, String> {
                     .into(),
             );
         }
-        eprintln!(
-            "flynnos-mcp: connected to the ledger service (pid {hub_pid}, read_only={read_only})"
-        );
+        if !QUIET.load(Ordering::Relaxed) {
+            eprintln!(
+                "flynnos-mcp: connected to the ledger service (pid {hub_pid}, read_only={read_only})"
+            );
+        }
         Ok(Attempt::Ready(Connected { stream, hub_pid }))
     } else {
         let e = v.get("error").and_then(Value::as_str).unwrap_or("refused");
         Err(format!("the ledger service refused this client: {e}"))
     }
+}
+
+/// Set by an iPhone Shortcut door (FT-208), whose stderr is shown to Flynn
+/// only when something goes wrong: the "connected" line stays off.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Stop the "connected to the ledger service" line on stderr.
+pub fn quiet() {
+    QUIET.store(true, Ordering::Relaxed);
 }
 
 /// The JSON-RPC id of a request (a message with a method and an id).

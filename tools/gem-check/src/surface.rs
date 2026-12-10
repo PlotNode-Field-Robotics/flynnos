@@ -375,7 +375,10 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-exam command: {synopsis} | {help}"),
         ));
     }
-    for (name, synopsis, help) in flynnos_copy::pin::COMMANDS {
+    for (name, synopsis, help) in flynnos_copy::pin::COMMANDS
+        .iter()
+        .chain(flynnos_copy::plugin::COMMANDS)
+    {
         v.push(Item::new(
             "cli",
             (*name).to_string(),
@@ -520,7 +523,12 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: this build, install, and the way to Views, Security and GitHub",
+        "More: this build, install, the way to Review, Views, Security and GitHub, and Appearance (theme, text size, motion)",
+    ),
+    (
+        "review",
+        "/review",
+        "Review: one stack of unconfirmed guesses and proposals, swipe or tap to confirm, reject or ask",
     ),
     (
         "signin",
@@ -585,5 +593,9 @@ fn config(v: &mut Vec<Item>) {
     }
     for (k, what) in portal_live::config::TERMINAL_KEYS {
         add("flynnos", format!("portal.terminal.{k}"), what);
+    }
+    // the flynnos-periscope service's own config file (`[webhook]`, FT-181)
+    for (k, what) in flynnos_periscope::WEBHOOK_KEYS {
+        add("periscope", format!("webhook.{k}"), what);
     }
 }

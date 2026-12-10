@@ -3,7 +3,9 @@
 //! this file gives it the shutdown, the clock and the log, and hands the
 //! Portal's tiles route a snapshot ([`TileView`]). Read-only: nothing here
 //! writes to the ledger or to Home Assistant, and the token is read from its
-//! file by the reader and never passes through here.
+//! file by the reader and never passes through here. (The run-time counters
+//! of `[[ha_read.meter]]` start from here but are `ha_meters`, which is the
+//! one part that writes, readings to the ledger.)
 
 use crate::daemon::Runtime;
 use crate::logging;
@@ -49,7 +51,9 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     let host = Arc::new(DaemonHost {
         shutdown: rt.shutdown.clone(),
     });
-    let handles = flynnos_ha_read::start(cfg, Arc::clone(&rt.tiles), host)?;
+    let mut handles = flynnos_ha_read::start(cfg, Arc::clone(&rt.tiles), host)?;
+    // the run-time counters that become maintenance readings (their own thread)
+    handles.extend(crate::ha_meters::start(rt));
     logging::info(
         "home assistant read on",
         &[

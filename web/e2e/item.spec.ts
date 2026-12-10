@@ -89,3 +89,79 @@ test('Home digest rows link to the item page', async ({ page }) => {
   // the mock has no FT-11: the page says so
   await expect(page.getByRole('heading', { name: 'Not found' })).toBeVisible();
 });
+
+// Portal stage 8, photo to fact (FT-292). The mock marks the item with the
+// tag as the real route does; the route itself is tested in Rust.
+
+test('an AI-guessed field has a dotted underline and a link to Review; Flynn-written fields have none', async ({ page }) => {
+  await openShell(page, '/i/FT-7');
+  const main = page.getByRole('main');
+  const guess = main.locator('[data-field="description"] [data-testid="ai-guess"]');
+  await expect(guess).toHaveText('Rated 3000 W, model SYN-3000');
+  await expect(main.locator('[data-field="description"]')).toHaveAttribute('data-prov', 'agent');
+  expect(await guess.evaluate((el) => getComputedStyle(el).textDecorationStyle)).toBe('dotted');
+  expect(await guess.evaluate((el) => getComputedStyle(el).textDecorationLine)).toContain('underline');
+  // the status was written by Flynn: no mark; tags never carry one
+  await expect(main.locator('[data-field="status"] [data-testid="ai-guess"]')).toHaveCount(0);
+  await expect(main.locator('[data-testid="ai-guess"]')).toHaveCount(1);
+  // accepting or rejecting is the swipe stack's job: the page only points to it
+  await expect(page.getByTestId('guess-note').getByRole('link', { name: 'Review' })).toHaveAttribute('href', '/review');
+});
+
+test('a field with no label is drawn as unknown, never as Flynn\'s', async ({ page }) => {
+  await openShell(page, '/i/FT-8');
+  const main = page.getByRole('main');
+  // null and absent labels are both unknown, and both are underlined
+  await expect(main.locator('[data-field="description"] [data-testid="unknown-source"]')).toHaveText('Nobody can say who wrote this');
+  await expect(main.locator('[data-field="status"] [data-testid="unknown-source"]')).toHaveText('todo');
+  await expect(main.locator('[data-testid="ai-guess"]')).toHaveCount(0);
+  expect(await main.locator('[data-testid="unknown-source"]').first().evaluate((el) => getComputedStyle(el).textDecorationStyle)).toBe('dotted');
+  await expect(page.getByTestId('guess-note')).toBeVisible();
+});
+
+test('an item with no guesses shows no guess note and no files', async ({ page }) => {
+  await openShell(page, '/i/FT-1');
+  await expect(page.getByTestId('item-id')).toHaveText('FT-1');
+  await expect(page.getByTestId('guess-note')).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Files' })).toHaveCount(0);
+});
+
+test('Read this for me is offered on photos and PDFs only, and marks the item through the API', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-7');
+  const main = page.getByRole('main');
+  await expect(main.locator('[data-attachment="LK-1"]')).toContainText('plate.jpg');
+  await expect(main.locator('[data-attachment="LK-1"]')).toContainText('image/jpeg, 200 KB');
+  await expect(main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' })).toBeVisible();
+  // a zip is not something Claude can read
+  await expect(main.locator('[data-attachment="LK-3"]').getByRole('button')).toHaveCount(0);
+
+  await main.locator('[data-attachment="LK-1"]').getByRole('button', { name: 'Read this for me' }).click();
+  await expect(page.getByTestId('mark-note')).toContainText('Marked');
+  expect(state.readMeLog).toHaveLength(1);
+  expect(state.readMeLog[0]!.id).toBe('FT-7');
+  // the page sends the blob id in full; the answer's own shape is the bare hash
+  expect(state.readMeLog[0]!.blob).toBe(`blob:sha256:${'a'.repeat(64)}`);
+  expect(state.readMeLog[0]!.key).toMatch(/^portal-readme-/);
+  // the page re-reads the item: it now carries the tag, and the buttons are gone
+  await expect(main.locator('[data-field="tags"]')).toHaveText('generator, read-me');
+  await expect(page.getByTestId('marked')).toHaveCount(2);
+  await expect(main.getByRole('button', { name: 'Read this for me' })).toHaveCount(0);
+});
+
+test('a refused or failed mark says so and shows nothing as marked', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-7', { readMeRefuse: { status: 422, error: 'nothing_to_read' } });
+  const main = page.getByRole('main');
+  await main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' }).click();
+  await expect(page.getByTestId('mark-note')).toContainText('Only a photo or a PDF can be read.');
+  await expect(page.getByTestId('mark-note')).toHaveAttribute('data-ok', 'false');
+  await expect(page.getByTestId('marked')).toHaveCount(0);
+  await expect(main.locator('[data-field="tags"]')).toHaveText('generator');
+  // a server error: plain words, nothing written, and the button is there to try again
+  state.readMeRefuse = { status: 500, error: 'internal' };
+  await main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' }).click();
+  await expect(page.getByTestId('mark-note')).toContainText('Nothing was written');
+  await expect(main.locator('[data-attachment="LK-2"]').getByRole('button', { name: 'Read this for me' })).toBeEnabled();
+  expect(state.readMeLog).toHaveLength(2);
+  // each try has its own key
+  expect(new Set(state.readMeLog.map((l) => l.key)).size).toBe(2);
+});

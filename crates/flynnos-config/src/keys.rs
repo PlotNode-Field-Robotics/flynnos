@@ -66,14 +66,14 @@ pub struct Clock {
 }
 
 impl Clock {
-    /// The system clock. The local time comes from `date` (this crate has
+    /// The system clock. The local time comes from `/bin/date` (this crate has
     /// no unsafe code to ask libc); if that fails, local is taken as UTC.
     pub fn system() -> Clock {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let utc = sp::stamp_of_unix(secs);
-        let local = std::process::Command::new("date")
+        let local = std::process::Command::new("/bin/date")
             .arg("+%Y%m%d%H%M%S")
             .output()
             .ok()

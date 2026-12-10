@@ -566,6 +566,35 @@ mod tests {
     }
 
     #[test]
+    fn the_off_marker_is_left_and_removed_and_a_missing_one_is_no_fault() {
+        let t = t("off");
+        let marker = t.base.join(SHOW_DIR).join(flynnos_mcp::show::OFF_FILE);
+        // removing a marker that was never there is not a fault
+        mark_off(&t.base, false);
+        assert!(!marker.exists());
+        assert!(
+            !t.base.join(SHOW_DIR).exists(),
+            "no folder made for nothing"
+        );
+        // off: the marker is there, private, and the folder is too
+        mark_off(&t.base, true);
+        assert!(marker.is_file());
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&marker), 0o600);
+        assert_eq!(mode(&t.base.join(SHOW_DIR)), 0o700);
+        // leaving it twice changes nothing
+        mark_off(&t.base, true);
+        assert!(marker.is_file());
+        // on again: the marker is gone, and so is no error the second time
+        mark_off(&t.base, false);
+        assert!(!marker.exists());
+        mark_off(&t.base, false);
+        assert!(!marker.exists());
+        // the folder stays, so a watcher can still open it
+        assert!(t.base.join(SHOW_DIR).is_dir());
+    }
+
+    #[test]
     fn a_line_becomes_a_show_and_nothing_else_is_written() {
         let t = t("one");
         let mut w = t.watcher();
