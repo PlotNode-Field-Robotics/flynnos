@@ -18,6 +18,8 @@ Never acknowledge a retraction you did not read. A safety-class retraction block
 
 ## Fallback ladder
 
+DRAFT: Flynn to check this ladder. It is a suggested order, not a rule in the repo; rung 3 uses real resources but the ordering is the drafter's own.
+
 Stop at the first rung that works; say which rung you are on.
 
 1. `brief` through the local FlynnOS tools.

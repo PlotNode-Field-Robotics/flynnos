@@ -10,7 +10,7 @@ Rests on: RL-51, F-059, F-061.2, `docs/gem/cli/flynnos_bridge_doctor.md`, `crate
 
 | Check | Meaning | Usual cure (by whom) |
 |---|---|---|
-| `entries` FAIL | No Claude app on this Mac has a `flynnos` entry | Flynn adds the entry (see `onboard`) |
+| `entries` FAIL | No Claude app on this Mac has a `flynnos` entry | Flynn adds the entry |
 | `bridge` WARN | The entry is not wrapped by `flynnos-bridge`: after sleep or a network change the app needs a restart | Flynn wraps the entry; until then restart the app |
 | `command` WARN | The entry is a local door, not ssh; the ssh checks are skipped | None needed |
 | `options` FAIL | `BatchMode=yes` or `IdentitiesOnly=yes` missing: a prompt would hang the app, or ssh may offer the wrong key | Flynn edits the entry |

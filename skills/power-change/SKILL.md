@@ -52,6 +52,6 @@ What happens next is done by the system; you do not do it for it (F-062.5):
 
 ## Unattended workers
 
-A worker that has no human in the loop **stops at the pause**: set the ticket waiting on Flynn (`waiting_on`), write what is needed, write a checkpoint, release your claim, and report "waiting on Flynn" (F-062.5, see `work-ticket`). Never continue past it.
+A worker that has no human in the loop **stops at the pause**: set the ticket `waiting_on` to `owner`, write what is needed, write a checkpoint, release your claim, and report "waiting on Flynn" (F-062.5, see `work-ticket`). Never continue past it.
 
 Report the change as done only once the approved change is applied and the value read back (RL-15).

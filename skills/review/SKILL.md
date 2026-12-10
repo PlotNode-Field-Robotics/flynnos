@@ -6,7 +6,8 @@ metadata:
 ---
 # Review
 
-Rests on: RL-15, RL-49, RL-51, RL-52, RL-60, RL-66, RL-67, RL-69, RL-88, R7, P4 (independent review per change), F-054, F-062.3, F-067.4, CLAUDE.md (PR flow, rules 1-4).
+Rests on: RL-15, RL-49, RL-51, RL-52, RL-60, RL-66, RL-67, RL-69, RL-88, R7, P4 (independent review per change), F-054, F-067.4, CLAUDE.md (PR flow, rules 1-4).
+DRAFT: Flynn to check this checklist; it is assembled from CLAUDE.md and P4, not copied from one rule.
 
 One independent review per change, then merge: branch, PR, CI green, review, merge (CLAUDE.md).
 
@@ -39,7 +40,7 @@ Write it where the author and the next reader will see it: on the PR and as a co
 
 ## Evidence a merge needs
 
-All four (P4, F-062.3):
+All four (P4, CLAUDE.md PR flow; the same list a later merge tool is meant to check, F-062.3):
 
 1. the **PR is linked** to the ticket (and the Project);
 2. **CI is green** (`ci`, the one required check);

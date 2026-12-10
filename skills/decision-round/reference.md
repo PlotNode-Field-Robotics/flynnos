@@ -18,7 +18,7 @@ The names and numbers above are made up for the example.
 | `title` | short, plain |
 | `question` | the yes/no as asked |
 | `words` | his exact reply, character for character |
-| `words_label` | `owner` (he typed it to you) or `relayed` (passed on by someone else) |
+| `words_label` | `relayed` when an agent writes it; `owner` and `owner_confirmed` are only Flynn's to write (RC-012), his confirmation upgrades it |
 | `reading` | what you took it to mean, one or two lines |
 | `options` | the options and who favoured each |
 | `outcome` | what will now be done |

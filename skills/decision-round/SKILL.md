@@ -35,7 +35,7 @@ Only Flynn makes decisions (RL-19). An agent's idea is a suggestion and is label
 
 One decision record per question, through `plan` and `apply` under your own name:
 
-- `words`: his **exact words**, copied, never edited, never trimmed to fit (RL-18, RL-19). `words_label`: `owner` only if he typed them to you; `relayed` if an agent or another surface passed them on.
+- `words`: his **exact words**, copied, never edited, never trimmed to fit (RL-18, RL-19). `words_label`: always `relayed` when you write it, even if he typed the words to you. Only Flynn writes `owner` or `owner_confirmed`, and a write from anyone else is refused (RC-012); his confirmation upgrades the label (RL-18).
 - `reading`: your interpretation, kept apart from `words`.
 - `options` (what was on the table), `question`, `outcome`, the date (`decided_at`), and a `supersedes` link to any decision it replaces.
 - A decision an agent drafted from a reviewer or a relay stays `proposed` until Flynn says yes (F-064.2).

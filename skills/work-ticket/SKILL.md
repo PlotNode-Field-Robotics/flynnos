@@ -6,7 +6,7 @@ metadata:
 ---
 # Work a ticket
 
-Rests on: RL-5, RL-9, RL-15, RL-25, RL-28, RL-49, RL-51, RL-52, RL-60, RL-66, RL-67, RL-69, RL-72, RL-86, RL-88, FT-284, F-062.3, CLAUDE.md (PR flow, rules 1-3). Draft from CLAUDE.md and the MCP tool help: Flynn to check it against the bg-agent operator prompt it replaces.
+Rests on: RL-5, RL-9, RL-15, RL-25, RL-28, RL-49, RL-51, RL-52, RL-60, RL-66, RL-67, RL-69, RL-72, RL-86, RL-88, FT-284, CLAUDE.md (PR flow, rules 1-3). Draft from CLAUDE.md and the MCP tool help: Flynn to check it against the bg-agent operator prompt it replaces.
 
 One ticket, one claim, one PR. Keep the ticket current as you go (RL-88).
 
@@ -25,7 +25,7 @@ One ticket, one claim, one PR. Keep the ticket current as you go (RL-88).
 
 ## When you cannot go on
 
-- **Blocked by something a person must settle:** set the ticket waiting (`waiting_on`), comment what you need, write a checkpoint, release the claim. An unattended worker escalates by saying it is "waiting on Flynn" and stops; it does not work around the block (RL-60).
+- **Blocked by something a person must settle:** set the ticket `waiting_on` to `owner` (that is what shows it under Needs Flynn), comment what you need, write a checkpoint, release the claim. An unattended worker escalates by saying it is "waiting on Flynn" and stops; it does not work around the block (RL-60).
 - **Needs power equipment changed:** stop and follow `power-change`. No other route is allowed.
 - **A write conflicts:** `apply` writes nothing and returns the current state. Re-read, re-plan, try again; never overwrite blindly.
 - **FlynnOS is unreachable:** say so in one line, only read and think, list what you could not record (see `orient`).

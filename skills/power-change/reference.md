@@ -30,4 +30,4 @@ Limits: single use; about 2 minutes once opened; a timeout is retried later; the
 
 ## Waiting on Flynn
 
-For an unattended worker the pause is the end of the run: ticket `waiting_on` Flynn, a comment that says what he is asked to approve, a checkpoint, the claim released.
+For an unattended worker the pause is the end of the run: ticket `waiting_on` set to `owner`, a comment that says what he is asked to approve, a checkpoint, the claim released.

@@ -7,6 +7,7 @@ metadata:
 # Orient
 
 Rests on: wake-1 (CLAUDE.md), F-060.1-F-060.3, F-061.4, F-069.1, RL-1, RL-6, RL-15, RL-24, RL-52. Replaces the sextant-wake copies.
+DRAFT: the fallback ladder in `reference.md` is a suggestion for Flynn to check.
 
 Orienting is how you stop working from a stale picture. Reads are always free; a write from a session that never oriented, oriented too long ago, or has an unacknowledged safety retraction is warned about or refused (the freshness gate, F-060.1).
 
