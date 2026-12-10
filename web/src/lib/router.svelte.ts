@@ -10,7 +10,7 @@ export type NavView = (typeof NAV_VIEWS)[number];
 /** Screens reachable without a session: nothing else is. */
 export const OPEN_VIEWS = ['signin', 'enrol'] as const;
 
-export const VIEWS = [...NAV_VIEWS, ...OPEN_VIEWS, 'security', 'item'] as const;
+export const VIEWS = [...NAV_VIEWS, ...OPEN_VIEWS, 'security', 'item', 'review'] as const;
 export type ViewId = (typeof VIEWS)[number];
 
 const PATHS: Record<ViewId, string> = {
@@ -23,6 +23,7 @@ const PATHS: Record<ViewId, string> = {
   enrol: '/enrol',
   security: '/security',
   item: '/i/<id>',
+  review: '/review',
 };
 
 export function isOpenView(v: ViewId | null): boolean {

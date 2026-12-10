@@ -477,6 +477,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "More: this build, install, and the way to Security",
     ),
     (
+        "review",
+        "/review",
+        "Review: one stack of unconfirmed guesses and proposals, swipe or tap to confirm, reject or ask",
+    ),
+    (
         "signin",
         "/signin",
         "Sign in with a passkey (Face ID or Touch ID), no name typed",

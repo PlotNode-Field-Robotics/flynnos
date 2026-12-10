@@ -143,6 +143,8 @@ pub struct ApiState {
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
     pub(crate) items: Option<Arc<dyn crate::item::ItemSource>>,
+    /// The Review stack behind `GET /api/v1/review` (`None`: 501 after the gate).
+    pub(crate) review: Option<Arc<dyn crate::review::ReviewSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -170,6 +172,7 @@ impl ApiState {
             tiles: None,
             home: None,
             items: None,
+            review: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -219,6 +222,10 @@ impl ApiState {
     /// Where `GET /api/v1/items/{id}` reads one item from.
     pub fn with_items(mut self, items: Arc<dyn crate::item::ItemSource>) -> ApiState {
         self.items = Some(items);
+    /// Where `GET /api/v1/review` reads the Review stack from. The decisions
+    /// themselves run through the command runner ([`Self::with_commands`]).
+    pub fn with_review(mut self, review: Arc<dyn crate::review::ReviewSource>) -> ApiState {
+        self.review = Some(review);
         self
     }
 
@@ -275,6 +282,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/health", any(crate::home::health))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
+        // the Review stack (stage 5): read it, decide on a card
+        .route("/api/v1/review", any(crate::review::stack))
+        .route("/api/v1/review/act", any(crate::review::act))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))

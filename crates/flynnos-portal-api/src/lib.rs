@@ -40,6 +40,9 @@ mod hub;
 mod item;
 #[cfg(test)]
 mod item_tests;
+mod review;
+#[cfg(test)]
+mod review_tests;
 mod routes;
 mod serve;
 #[cfg(test)]
@@ -59,6 +62,10 @@ pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
 pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice};
 pub use item::{ItemAnswer, ItemSource};
+pub use review::{
+    ASK_PREFIX, DEFAULT_QUESTION, DEFAULT_REJECT_REASON, MAX_QUESTION_CHARS, MAX_REASON_CHARS,
+    ReviewSource,
+};
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
 pub use tiles::TileSource;
