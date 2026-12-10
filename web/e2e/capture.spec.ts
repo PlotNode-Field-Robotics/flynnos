@@ -260,5 +260,6 @@ test('being signed out by the server keeps the queue, and it goes after the next
   state.signedIn = true;
   await page.goto('/capture');
   await expect(page.getByRole('heading', { name: /Waiting to send/ })).toHaveCount(0);
-  expect(state.captured.size).toBe(1);
+  // the flush finishes after the heading goes; wait for the server to see it
+  await expect.poll(() => state.captured.size).toBe(1);
 });
