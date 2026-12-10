@@ -745,9 +745,18 @@ where
         };
         let now = self.store.read(|_, now| now);
         for s in sx.live_sessions() {
-            if s.agent == a.agent && (s.conn == a.session || s.id == a.session) {
+            if s.agent != a.agent {
+                continue;
+            }
+            if s.id == a.session {
+                // the connection is this session: its own load
                 self.procedure_loads
                     .seen(&s.id, &e.name, &e.record, &e.digest, true, now);
+            } else if s.conn == a.session {
+                // another session on the label: it gets the retraction,
+                // but this is not its own load of the version
+                self.procedure_loads
+                    .seen_inferred(&s.id, &e.name, &e.record, &e.digest, now);
             }
         }
     }
@@ -818,10 +827,11 @@ where
             if now.as_deref() == Some(l.digest.as_str()) || l.told.as_ref() == Some(&now) {
                 continue;
             }
-            // the session already loaded the version that is current now
+            // the session itself already loaded the version that is current
+            // now (a load inferred from the connection does not count)
             if now
                 .as_deref()
-                .is_some_and(|d| loaded.iter().any(|x| x.digest == d))
+                .is_some_and(|d| loaded.iter().any(|x| x.digest == d && !x.inferred))
             {
                 continue;
             }

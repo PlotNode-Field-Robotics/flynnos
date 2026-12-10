@@ -877,3 +877,31 @@ fn skills_get_and_skill_reads_over_the_wire() {
         );
     });
 }
+
+/// A `skills/get` load is recorded on the other sessions of the connection
+/// as inferred: it never counts as that session having loaded the current
+/// version itself, so it never hides its retraction for the old one.
+#[test]
+fn a_load_inferred_from_the_connection_does_not_hide_a_retraction() {
+    let t = t("inferred");
+    let v1 = propose(&t, &skill_in("desk"), 1);
+    t.confirm(&v1);
+    // two sessions on desk-a's connection; B loads v1 itself
+    let a = t.ok("brief", json!({}))["session"].clone();
+    let b = t.ok("brief", json!({}))["session"].clone();
+    assert_ne!(a, b);
+    t.ok("get", json!({"ids": ["@skill/work-ticket"], "session": b}));
+    let v2 = propose(&t, &format!("{}3. Open the PR.\n", skill_in("desk")), 2);
+    t.confirm(&v2);
+    // a skills/get of v2 on the connection (no handle)
+    t.core
+        .skills_get("work-ticket", &as_agent("desk-a"))
+        .unwrap();
+    let rows = t.ok("brief", json!({"session": b}))["retractions"].clone();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["item"], v1.as_str());
+    // A never loaded v1: nothing for it
+    let ra = t.ok("brief", json!({"session": a}))["retractions"].clone();
+    assert!(ra.as_array().unwrap().is_empty(), "{ra}");
+}
