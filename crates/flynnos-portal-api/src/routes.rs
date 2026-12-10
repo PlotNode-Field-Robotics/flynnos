@@ -267,6 +267,8 @@ pub fn router(state: ApiState) -> Router {
         // find and capture (stage 4): same gate, same page rules
         .route("/api/v1/index", any(crate::find::index))
         .route("/api/v1/capture", any(crate::find::capture))
+        // Hand to Claude (stage 7): a capture about an item, same rights
+        .route("/api/v1/handoff", any(crate::find::handoff))
         // the Home tiles (stage 3): same gate, read only
         .route("/api/v1/tiles", any(crate::tiles::tiles))
         // Home (stage 3): digest, caught-up mark, health strip

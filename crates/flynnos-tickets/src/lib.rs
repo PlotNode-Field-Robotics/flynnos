@@ -118,6 +118,61 @@ fn s(it: &ItemState, f: &str) -> Option<String> {
     it.fields.get(f).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// The tag a Portal hand-off carries (Hand to Claude, the drop box). An open
+/// idea that holds it is waiting for an agent; taking the tag off clears it.
+pub const HANDOFF_TAG: &str = "handoff";
+
+/// Most characters of the note shown in a `handed` row.
+const HANDED_NOTE_CHARS: usize = 80;
+
+/// `text` without person-id tokens (`PE-7`): a hand-off note is Flynn's own
+/// words, but the brief never carries a person's id (the strictest class).
+fn drop_person_tokens(text: &str) -> String {
+    let is_person = |w: &str| {
+        let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        w.strip_prefix("PE-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    text.split_whitespace()
+        .filter(|w| !is_person(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn has_tag(it: &ItemState, tag: &str) -> bool {
+    it.fields
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|t| t.as_str() == Some(tag)))
+}
+
+/// One `handed` row: the hand-off idea (`id`, what an agent untags), the item
+/// it is about, that item's title, the first of the note and how long it has
+/// waited.
+fn handed_row(view: &View, it: &ItemState, now: i64) -> Value {
+    let about = it
+        .parent
+        .and_then(|p| view.items.get(&p))
+        .filter(|p| !p.voided);
+    let mut r = json!({"id": display(it.id)});
+    if let Some(a) = about {
+        r["about"] = json!(display(a.id));
+        if let Some(t) = s(a, "subject") {
+            r["title"] = json!(drop_person_tokens(&t));
+        }
+    }
+    if let Some(n) = s(it, "subject") {
+        r["note"] = json!(
+            drop_person_tokens(&n)
+                .chars()
+                .take(HANDED_NOTE_CHARS)
+                .collect::<String>()
+        );
+    }
+    r["age_s"] = json!((now - it.created.t).max(0) / 1000);
+    r
+}
+
 fn row(it: &ItemState) -> Value {
     json!({"id": display(it.id), "kind": it.kind, "title": s(it, "subject")})
 }
@@ -561,6 +616,7 @@ impl Schema for TicketSchema {
         let mut overdue = Vec::new();
         let mut soon = Vec::new();
         let mut ideas: Vec<&ItemState> = Vec::new();
+        let mut handed: Vec<&ItemState> = Vec::new();
         let mut unsorted = 0usize;
         for it in Self::tickets(view).filter(|i| i.closed.is_none()) {
             let c = self.computed(view, it, now);
@@ -587,6 +643,9 @@ impl Schema for TicketSchema {
             }
             if it.kind == IDEA && computed::status_of(it) == Some("new") {
                 ideas.push(it);
+            }
+            if it.kind == IDEA && has_tag(it, HANDOFF_TAG) {
+                handed.push(it);
             }
             if s(it, "category").is_none_or(|c| c == UNSORTED) {
                 unsorted += 1;
@@ -622,6 +681,22 @@ impl Schema for TicketSchema {
             json!({"count": ideas.len(), "newest": ideas.iter().take(3.min(limit)).map(|i| row(i)).collect::<Vec<_>>()}),
         );
         m.insert("unsorted".into(), json!(unsorted));
+        // hand-offs not yet picked up, longest waiting first; left out when
+        // there are none, so an empty drop box costs the brief nothing
+        if !handed.is_empty() {
+            handed.sort_by_key(|i| (i.created.t, i.id));
+            m.insert("handed_total".into(), json!(handed.len()));
+            m.insert(
+                "handed".into(),
+                json!(
+                    handed
+                        .iter()
+                        .take(limit)
+                        .map(|i| handed_row(view, i, now))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
         if !added.is_empty() {
             m.insert("categories_added".into(), json!(added));
         }

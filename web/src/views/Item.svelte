@@ -6,6 +6,7 @@
   // send, so a field nobody set is simply not there (RL-16).
   import { ApiFailure } from '../lib/api';
   import Empty from '../lib/Empty.svelte';
+  import HandOff from '../lib/HandOff.svelte';
   import { fieldText, getItem, PROV, WHAT, type ItemResponse } from '../lib/item';
   import { hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
@@ -124,6 +125,12 @@
           {/each}
         </ul>
       </section>
+    {/if}
+
+    <!-- an idea cannot have children, a closed item takes no new ones, and only
+         tickets (FT-) are handed off: the server refuses the rest -->
+    {#if item.id.startsWith('FT-') && item.kind !== 'idea' && !item.closed}
+      <HandOff id={item.id} />
     {/if}
 
     <section aria-labelledby="h-history">

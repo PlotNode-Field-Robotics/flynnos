@@ -154,6 +154,8 @@ async fn signed_out_the_find_and_capture_routes_are_401() {
         ("POST", "/api/v1/index"),
         ("POST", "/api/v1/capture"),
         ("GET", "/api/v1/capture"),
+        ("POST", "/api/v1/handoff"),
+        ("GET", "/api/v1/handoff"),
     ] {
         let req = rq(m, p).body(Body::empty()).unwrap();
         let resp = send(&r.app, req).await;
@@ -553,7 +555,11 @@ async fn an_oversized_capture_is_413() {
 #[tokio::test]
 async fn an_agent_token_is_no_way_into_find_or_capture() {
     let r = rigged(10, five()).await;
-    for (m, p) in [("GET", "/api/v1/index"), ("POST", "/api/v1/capture")] {
+    for (m, p) in [
+        ("GET", "/api/v1/index"),
+        ("POST", "/api/v1/capture"),
+        ("POST", "/api/v1/handoff"),
+    ] {
         let req = rq(m, p)
             .header("authorization", "Bearer not-a-real-token-value")
             .body(Body::empty())
@@ -602,4 +608,123 @@ async fn the_etag_holds_the_epoch_so_a_model_change_never_answers_304() {
     let after = send(&r.app, index_req("", &r.cookie, &[("if-none-match", &tag)])).await;
     assert_eq!(after.status, StatusCode::OK);
     assert_ne!(after.headers["etag"].to_str().unwrap(), tag);
+}
+
+fn handoff(body: &Value, cookie: &str) -> Request<Body> {
+    post("/api/v1/handoff", body, Some(cookie))
+}
+
+#[tokio::test]
+async fn a_handoff_is_one_capture_under_the_item_stamped_flynn() {
+    let r = rigged(10, five()).await;
+    let resp = send(
+        &r.app,
+        handoff(
+            &json!({"about": "FT-21", "note": "  check the pump again\nafter the rain  ",
+                    "idempotency_key": "hand-0000-0001"}),
+            &r.cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+    {
+        let seen = r.rec.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let (writer, role, env) = &seen[0];
+        assert_eq!(writer, "flynn");
+        assert_eq!(*role, Role::Human);
+        assert_eq!(env.mode, crate::envelope::Mode::Apply);
+        // exactly one capture op: the rights of Capture and no more
+        assert_eq!(
+            env.ops,
+            vec![json!({"op": "capture", "subject": "check the pump again",
+                        "parent": "FT-21", "tags": ["handoff"],
+                        "body": "check the pump again\nafter the rain"})]
+        );
+    }
+    // a one-line note is the subject alone
+    let one = send(
+        &r.app,
+        handoff(
+            &json!({"about": "FT-21", "note": "look at this", "idempotency_key": "hand-0000-0002"}),
+            &r.cookie,
+        ),
+    )
+    .await;
+    assert_eq!(one.status, StatusCode::OK);
+    let seen = r.rec.seen.lock().unwrap();
+    assert!(seen[1].2.ops[0].get("body").is_none());
+}
+
+#[tokio::test]
+async fn a_handoff_refuses_anything_but_about_note_and_a_key() {
+    let r = rigged(10, five()).await;
+    let ok = |extra: Value| {
+        let mut b = json!({"about": "FT-21", "note": "x", "idempotency_key": "hand-0000-0003"});
+        b.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        b
+    };
+    for b in [
+        ok(json!({"agent": "claude"})),
+        ok(json!({"writer": "owner"})),
+        ok(json!({"kind": "decision"})),
+        ok(json!({"tags": ["other"]})),
+        ok(json!({"parent": "FT-1"})),
+        ok(json!({"about": "ft-21"})),
+        ok(json!({"about": "FT-21 or more"})),
+        ok(json!({"about": "21"})),
+        ok(json!({"about": ""})),
+        ok(json!({"note": "   "})),
+        ok(json!({"note": "n".repeat(crate::find::MAX_HANDOFF_NOTE_CHARS + 1)})),
+        ok(json!({"idempotency_key": "short"})),
+        json!({"about": "FT-21", "idempotency_key": "hand-0000-0003"}),
+        json!({"note": "x", "idempotency_key": "hand-0000-0003"}),
+    ] {
+        let resp = send(&r.app, handoff(&b, &r.cookie)).await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{b}");
+        assert!(resp.body.contains("bad_capture"), "{}", resp.body);
+    }
+    assert!(r.rec.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_handoff_long_first_line_is_cut_and_a_resend_is_a_replay() {
+    let r = rigged(10, five()).await;
+    let long = "w".repeat(crate::find::MAX_HANDOFF_SUBJECT_CHARS + 50);
+    let body = json!({"about": "FT-3", "note": long, "idempotency_key": "hand-0000-0004"});
+    let first = send(&r.app, handoff(&body, &r.cookie)).await;
+    assert_eq!(first.status, StatusCode::OK);
+    {
+        let seen = r.rec.seen.lock().unwrap();
+        let op = &seen[0].2.ops[0];
+        assert_eq!(
+            op["subject"].as_str().unwrap().chars().count(),
+            crate::find::MAX_HANDOFF_SUBJECT_CHARS
+        );
+        assert_eq!(op["body"].as_str().unwrap().chars().count(), long.len());
+    }
+    let again = send(&r.app, handoff(&body, &r.cookie)).await;
+    assert_eq!(again.json()["replayed"], true);
+}
+
+#[tokio::test]
+async fn a_cross_site_handoff_is_403() {
+    let r = rigged(10, five()).await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/handoff")
+        .header("host", HOST)
+        .header("cookie", &r.cookie)
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "cross-site")
+        .header("origin", "https://elsewhere.example")
+        .extension(PeerAddr(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+        .body(Body::from(
+            json!({"about": "FT-1", "note": "x", "idempotency_key": "hand-0000-0005"}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(send(&r.app, req).await.status, StatusCode::FORBIDDEN);
+    assert!(r.rec.seen.lock().unwrap().is_empty());
 }
