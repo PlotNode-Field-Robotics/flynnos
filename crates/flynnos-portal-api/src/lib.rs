@@ -27,6 +27,9 @@ mod auth_routes;
 #[cfg(test)]
 mod auth_tests;
 mod commands;
+mod decisions;
+#[cfg(test)]
+mod decisions_tests;
 mod envelope;
 mod find;
 #[cfg(test)]
@@ -47,6 +50,7 @@ mod tiles_tests;
 
 pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
 pub use commands::{CommandReply, Commands, NoCommands};
+pub use decisions::{DecisionQuery, DecisionSource};
 pub use envelope::{CommandEnvelope, EnvelopeError, Mode};
 pub use find::{IndexPage, IndexQuery, IndexRow, ItemIndex};
 pub use gate::{Access, Denied, DenyAll, Gate};

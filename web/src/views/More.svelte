@@ -12,6 +12,12 @@
       </button>
     </li>
     <li>
+      <button type="button" onclick={() => navigate('decisions')}>
+        <span>Decisions</span>
+        <span class="hint">What Flynn decided, in his words, and what replaced what</span>
+      </button>
+    </li>
+    <li>
       <button type="button" onclick={() => navigate('more', 'build')}>
         <span>This build</span>
         <span class="hint">Version, server and update state</span>

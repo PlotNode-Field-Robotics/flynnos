@@ -141,6 +141,8 @@ pub struct ApiState {
     pub(crate) tiles: Option<Arc<dyn crate::tiles::TileSource>>,
     /// Where Home's digest and health strip come from (`None`: 501 after the gate).
     pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
+    /// The decision register behind `GET /api/v1/decisions` (`None`: 501 after the gate).
+    pub(crate) decisions: Option<Arc<dyn crate::decisions::DecisionSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -167,6 +169,7 @@ impl ApiState {
             index: None,
             tiles: None,
             home: None,
+            decisions: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -210,6 +213,15 @@ impl ApiState {
     /// Where `GET /api/v1/home/*` reads Home's data from.
     pub fn with_home(mut self, home: Arc<dyn crate::home::HomeSource>) -> ApiState {
         self.home = Some(home);
+        self
+    }
+
+    /// Where `GET /api/v1/decisions` reads the decision register from.
+    pub fn with_decisions(
+        mut self,
+        decisions: Arc<dyn crate::decisions::DecisionSource>,
+    ) -> ApiState {
+        self.decisions = Some(decisions);
         self
     }
 
@@ -264,6 +276,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/home/digest", any(crate::home::digest))
         .route("/api/v1/home/caught-up", any(crate::home::caught_up))
         .route("/api/v1/home/health", any(crate::home::health))
+        // the decision register (stage 6): read only
+        .route("/api/v1/decisions", any(crate::decisions::list))
+        .route("/api/v1/decisions/{id}", any(crate::decisions::detail))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))

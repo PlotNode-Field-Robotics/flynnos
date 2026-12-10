@@ -7,6 +7,6 @@ spec_hash: ad88acfaf34f3b96
 
 # more
 
-The rest, at `/more`: **Security** (see `web-screen/security`), **This build** (the app's version, the server's, and whether an update is ready) and **Install on a device** (how to add FlynnOS to an iPhone Home Screen: Safari, Share, Add to Home Screen; or the install icon in Chrome).
+The rest, at `/more`: **Security** (see `web-screen/security`), **Decisions** (the read-only decision register, see `web-screen/decisions`), **This build** (the app's version, the server's, and whether an update is ready) and **Install on a device** (how to add FlynnOS to an iPhone Home Screen: Safari, Share, Add to Home Screen; or the install icon in Chrome).
 
 Why: the few things that are not a place of their own, kept one tap from anywhere in the bottom bar.

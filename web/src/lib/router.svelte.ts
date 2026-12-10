@@ -10,7 +10,7 @@ export type NavView = (typeof NAV_VIEWS)[number];
 /** Screens reachable without a session: nothing else is. */
 export const OPEN_VIEWS = ['signin', 'enrol'] as const;
 
-export const VIEWS = [...NAV_VIEWS, ...OPEN_VIEWS, 'security'] as const;
+export const VIEWS = [...NAV_VIEWS, ...OPEN_VIEWS, 'security', 'decisions'] as const;
 export type ViewId = (typeof VIEWS)[number];
 
 const PATHS: Record<ViewId, string> = {
@@ -22,6 +22,7 @@ const PATHS: Record<ViewId, string> = {
   signin: '/signin',
   enrol: '/enrol',
   security: '/security',
+  decisions: '/decisions',
 };
 
 export function isOpenView(v: ViewId | null): boolean {
@@ -34,8 +35,15 @@ function viewOf(pathname: string): ViewId | null {
 }
 
 function read() {
-  const sheet = new URLSearchParams(location.search).get('sheet');
-  return { view: viewOf(location.pathname), sheet: sheet && /^[a-z-]{1,24}$/.test(sheet) ? sheet : null };
+  const q = new URLSearchParams(location.search);
+  const sheet = q.get('sheet');
+  const id = q.get('id');
+  return {
+    view: viewOf(location.pathname),
+    sheet: sheet && /^[a-z-]{1,24}$/.test(sheet) ? sheet : null,
+    // a record on a screen that opens one (the decision register): F-58, D-90
+    id: id && /^[FD]-\d{1,6}$/.test(id) ? id : null,
+  };
 }
 
 export const route = $state(read());
@@ -44,14 +52,15 @@ function sync() {
   const r = read();
   route.view = r.view;
   route.sheet = r.sheet;
+  route.id = r.id;
 }
 
-export function hrefFor(view: ViewId, sheet: string | null = null): string {
-  return PATHS[view] + (sheet ? `?sheet=${sheet}` : '');
+export function hrefFor(view: ViewId, sheet: string | null = null, id: string | null = null): string {
+  return PATHS[view] + (sheet ? `?sheet=${sheet}` : id ? `?id=${id}` : '');
 }
 
-export function navigate(view: ViewId, sheet: string | null = null) {
-  history.pushState(null, '', hrefFor(view, sheet));
+export function navigate(view: ViewId, sheet: string | null = null, id: string | null = null) {
+  history.pushState(null, '', hrefFor(view, sheet, id));
   sync();
 }
 
@@ -83,10 +92,10 @@ export function closeSheet() {
 }
 
 /** For <a href> links: plain left-clicks navigate in place. */
-export function linkClick(e: MouseEvent, view: ViewId, sheet: string | null = null) {
+export function linkClick(e: MouseEvent, view: ViewId, sheet: string | null = null, id: string | null = null) {
   if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   e.preventDefault();
-  navigate(view, sheet);
+  navigate(view, sheet, id);
 }
 
 addEventListener('popstate', sync);

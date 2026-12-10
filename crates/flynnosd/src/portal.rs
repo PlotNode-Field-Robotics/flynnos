@@ -17,6 +17,7 @@
 
 use crate::daemon::Runtime;
 use crate::logging;
+use crate::portal_decisions::StoreDecisions;
 use crate::portal_find::{StoreIndex, refusal_reply};
 use crate::portal_home::StoreHome;
 use crate::store::AUTH_DIR;
@@ -331,6 +332,8 @@ pub fn start(
             }))
             // the compact item index for the browser (stage 4)
             .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
+            // the decision register, read only (stage 6)
+            .with_decisions(Arc::new(StoreDecisions::new(rt.tron.reader())))
             // Home: the digest, the caught-up mark and the health strip (stage 3)
             .with_home(Arc::new(StoreHome::new(
                 Arc::clone(&rt.tron),

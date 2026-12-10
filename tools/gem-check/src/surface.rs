@@ -491,6 +491,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "/security",
         "Passkeys, signed-in devices and agent tokens; revoke; sign out",
     ),
+    (
+        "decisions",
+        "/decisions",
+        "Decisions: the register, read only, with Flynn's words kept apart from Claude's reading",
+    ),
 ];
 
 fn web_screens(v: &mut Vec<Item>) {
