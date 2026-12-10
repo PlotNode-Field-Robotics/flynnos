@@ -50,9 +50,10 @@
     if (t.length > MAX_SUBJECT) return;
     busy = true;
     say = null;
+    // the box is empty from the press, so the next thought can be typed while this one goes
+    text = '';
     try {
       const r = await submit(t);
-      text = '';
       if (r.kind === 'sent') {
         say = {
           tone: 'ok',

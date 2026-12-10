@@ -88,7 +88,8 @@
     step('Signed out.', async () => {
       await signOut();
       await checkSession();
-      await clearQueue();
+      // not awaited: the page must not wait on the disk
+      void clearQueue();
     });
 
   function ask(p: Pending) {
@@ -130,11 +131,13 @@
       else if (p.kind === 'signout') {
         await signOut();
         await checkSession();
-        await clearQueue();
+        // not awaited: the page must not wait on the disk
+        void clearQueue();
       } else {
         await signOutEverywhere();
         await checkSession();
-        await clearQueue();
+        // not awaited: the page must not wait on the disk
+        void clearQueue();
       }
     });
 
