@@ -71,7 +71,7 @@ pub fn hook_output(input: &Value, stop_remind: bool) -> Option<Value> {
             Some(context("SessionStart", text))
         }
         "SubagentStart" => Some(context("SubagentStart", SUBAGENT_LINE)),
-        "Stop" | "SubagentStop" => {
+        "Stop" => {
             let again = input.get("stop_hook_active").and_then(Value::as_bool) == Some(true);
             (stop_remind && !again).then(|| json!({"systemMessage": STOP_LINE}))
         }
@@ -87,14 +87,43 @@ pub fn hook_text(stdin: &str, stop_remind: bool) -> Option<String> {
     hook_output(&input, stop_remind).map(|v| v.to_string())
 }
 
-/// True when `transcript_tail` shows a FlynnOS `brief` call after the last
-/// compaction boundary. A best-effort read of the transcript's last bytes.
+/// True when `transcript_tail` (the last bytes of a session transcript, JSONL)
+/// shows a FlynnOS `brief` call after the last compaction. Each line is parsed;
+/// only an assistant `tool_use` block whose tool name is a flynnos server's
+/// `brief` counts, and only a `system` entry with subtype `compact_boundary`
+/// resets it. The same words in plain text, a reminder, a ToolSearch query or a
+/// tool result count for nothing. A partial first line (the tail starts
+/// mid-line) is skipped, and so is anything unparseable.
 pub fn brief_seen(transcript_tail: &str) -> bool {
-    let after = match transcript_tail.rfind("compact_boundary") {
-        Some(i) => &transcript_tail[i..],
-        None => transcript_tail,
-    };
-    after.contains("flynnos__brief")
+    let mut seen = false;
+    for line in transcript_tail.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match entry.get("type").and_then(Value::as_str) {
+            Some("system")
+                if entry.get("subtype").and_then(Value::as_str) == Some("compact_boundary") =>
+            {
+                seen = false;
+            }
+            Some("assistant") => {
+                let blocks = entry.pointer("/message/content").and_then(Value::as_array);
+                if blocks.is_some_and(|b| b.iter().any(is_brief_call)) {
+                    seen = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
+fn is_brief_call(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("tool_use")
+        && block
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.contains("flynnos") && n.ends_with("__brief"))
 }
 
 /// How much of the transcript's end the status line looks at.
@@ -227,18 +256,96 @@ mod tests {
         }
     }
 
+    fn call(name: &str) -> String {
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"ok"},
+            {"type":"tool_use","id":"t1","name":name,"input":{}}]}})
+        .to_string()
+    }
+
+    fn boundary() -> String {
+        json!({"type":"system","subtype":"compact_boundary"}).to_string()
+    }
+
+    #[test]
+    fn brief_seen_counts_a_real_tool_use() {
+        assert!(!brief_seen(""));
+        assert!(brief_seen(&call("mcp__flynnos__brief")));
+        assert!(brief_seen(&call("mcp__plugin_flynnos_flynnos__brief")));
+        // another server's brief, or another flynnos tool, is not it
+        assert!(!brief_seen(&call("mcp__other__brief")));
+        assert!(!brief_seen(&call("mcp__flynnos__find")));
+    }
+
+    #[test]
+    fn brief_seen_ignores_the_name_in_other_places() {
+        let name = "mcp__flynnos__brief";
+        let lines = [
+            // plain assistant text
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":name}]}}),
+            // a user message and a system reminder
+            json!({"type":"user","message":{"role":"user","content":name}}),
+            json!({"type":"system","subtype":"info","content":format!("call {name}")}),
+            json!({"type":"user","message":{"content":[{"type":"text","text":format!("<system-reminder>{name}</system-reminder>")}]}}),
+            // a ToolSearch select query
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"ToolSearch","input":{"query":format!("select:{name}")}}]}}),
+            // a tool result that mentions it
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":name}]}}),
+            // a tool_use block outside an assistant entry
+            json!({"type":"user","message":{"content":[{"type":"tool_use","name":name}]}}),
+        ];
+        for l in &lines {
+            assert!(!brief_seen(&l.to_string()), "{l}");
+        }
+        let all: Vec<String> = lines.iter().map(Value::to_string).collect();
+        assert!(!brief_seen(&all.join(
+            "
+"
+        )));
+        // and a raw non-JSON line with the name
+        assert!(!brief_seen(name));
+    }
+
     #[test]
     fn brief_seen_counts_only_after_the_last_compaction() {
-        assert!(!brief_seen(""));
-        assert!(brief_seen(r#"{"name":"mcp__flynnos__brief"}"#));
-        assert!(brief_seen(
-            r#"{"name":"mcp__plugin_flynnos_flynnos__brief"}"#
-        ));
-        let compacted =
-            r#"{"name":"mcp__flynnos__brief"} {"subtype":"compact_boundary"} {"name":"Bash"}"#;
-        assert!(!brief_seen(compacted));
-        let again = format!("{compacted} {{\"name\":\"mcp__flynnos__brief\"}}");
-        assert!(brief_seen(&again));
+        let before = [
+            call("mcp__flynnos__brief"),
+            boundary(),
+            r#"{"type":"user"}"#.into(),
+        ];
+        assert!(!brief_seen(&before.join(
+            "
+"
+        )));
+        let after = [
+            before.join(
+                "
+",
+            ),
+            call("mcp__flynnos__brief"),
+        ]
+        .join(
+            "
+",
+        );
+        assert!(brief_seen(&after));
+        // a boundary-looking line that is not a system entry resets nothing
+        let fake = json!({"type":"user","message":{"content":"compact_boundary"}}).to_string();
+        assert!(brief_seen(&[call("mcp__flynnos__brief"), fake].join(
+            "
+"
+        )));
+    }
+
+    #[test]
+    fn brief_seen_skips_a_partial_first_line() {
+        let cut = r#"ool_use","name":"mcp__flynnos__brief"}]}}"#;
+        assert!(!brief_seen(cut));
+        assert!(brief_seen(&format!(
+            "{cut}
+{}",
+            call("mcp__flynnos__brief")
+        )));
     }
 
     #[test]
@@ -246,7 +353,7 @@ mod tests {
         let input = json!({"model": {"display_name": "Demo Model"}});
         assert_eq!(statusline(&input, None), "FlynnOS: call brief | Demo Model");
         assert_eq!(
-            statusline(&input, Some("mcp__flynnos__brief")),
+            statusline(&input, Some(&call("mcp__flynnos__brief"))),
             "FlynnOS: oriented | Demo Model"
         );
         assert_eq!(statusline(&json!({}), None), "FlynnOS: call brief");

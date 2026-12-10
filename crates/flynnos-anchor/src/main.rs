@@ -2,7 +2,7 @@
 //! Hooks fail open: whatever goes wrong, exit 0 and print nothing.
 
 use flynnos_anchor::{COMMANDS, TAIL_BYTES, hook_text, statusline};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 /// Hook input is small; never read more than this.
 const MAX_STDIN: u64 = 1 << 20;
@@ -38,7 +38,7 @@ fn main() {
         Some("hook") => {
             let remind = std::env::var("FLYNNOS_ANCHOR_STOP_REMIND").as_deref() == Ok("1");
             if let Some(out) = hook_text(&stdin_text(), remind) {
-                println!("{out}");
+                let _ = writeln!(std::io::stdout(), "{out}");
             }
         }
         Some("statusline") => {
@@ -48,10 +48,18 @@ fn main() {
                 .get("transcript_path")
                 .and_then(|p| p.as_str())
                 .and_then(tail);
-            println!("{}", statusline(&input, t.as_deref()));
+            let _ = writeln!(std::io::stdout(), "{}", statusline(&input, t.as_deref()));
         }
-        Some("version" | "--version") => println!("flynnos-anchor {}", env!("CARGO_PKG_VERSION")),
-        Some("help" | "--help" | "-h") | None => print!("{}", usage()),
+        Some("version" | "--version") => {
+            let _ = writeln!(
+                std::io::stdout(),
+                "flynnos-anchor {}",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+        Some("help" | "--help" | "-h") | None => {
+            let _ = write!(std::io::stdout(), "{}", usage());
+        }
         Some(other) => {
             eprintln!("flynnos-anchor: unknown command {other:?}\n{}", usage());
             std::process::exit(2);

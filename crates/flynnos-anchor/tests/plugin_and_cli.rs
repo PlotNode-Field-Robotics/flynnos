@@ -47,15 +47,9 @@ fn manifest_names_the_plugin() {
 }
 
 #[test]
-fn hooks_json_covers_the_five_events_with_our_command() {
+fn hooks_json_registers_the_three_events_that_speak() {
     let h = plugin_file("hooks/hooks.json");
-    for event in [
-        "SessionStart",
-        "SubagentStart",
-        "PreCompact",
-        "PreToolUse",
-        "Stop",
-    ] {
+    for event in ["SessionStart", "SubagentStart", "Stop"] {
         let entries = h["hooks"][event]
             .as_array()
             .unwrap_or_else(|| panic!("{event}"));
@@ -63,10 +57,13 @@ fn hooks_json_covers_the_five_events_with_our_command() {
         for e in entries {
             for hook in e["hooks"].as_array().unwrap() {
                 assert_eq!(hook["type"], "command");
-                assert_eq!(hook["command"], "flynnos-anchor hook");
+                assert_eq!(hook["command"], "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh");
             }
         }
     }
+    // silent events are not registered until the retraction gate exists
+    assert!(h["hooks"].get("PreCompact").is_none());
+    assert!(h["hooks"].get("PreToolUse").is_none());
     let matcher = h["hooks"]["SessionStart"][0]["matcher"].as_str().unwrap();
     for source in ["startup", "resume", "clear", "compact"] {
         assert!(matcher.split('|').any(|s| s == source), "{source}");
@@ -118,7 +115,11 @@ fn statusline_reads_only_the_named_transcript() {
     let dir = std::env::temp_dir().join(format!("flynnos-anchor-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let t = dir.join("t.jsonl");
-    std::fs::write(&t, "{\"name\":\"mcp__flynnos__brief\"}\n").unwrap();
+    std::fs::write(
+        &t,
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"mcp__flynnos__brief\"}]}}\n",
+    )
+    .unwrap();
     let input = format!(
         r#"{{"model":{{"display_name":"Demo"}},"transcript_path":{}}}"#,
         serde_json::to_string(t.to_str().unwrap()).unwrap()
@@ -134,4 +135,56 @@ fn statusline_reads_only_the_named_transcript() {
     );
     assert_eq!(run(&["statusline"], "", &[]).1, "FlynnOS: call brief\n");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_binary_is_said_out_loud_and_never_blocks() {
+    let script = format!(
+        "{}/../../plugins/flynnos-anchor/hooks/run.sh",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let out = Command::new("/bin/sh")
+        .arg(&script)
+        .env("PATH", "/nonexistent")
+        .env("CLAUDE_PLUGIN_ROOT", "/nonexistent")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("not installed")
+    );
+}
+
+#[test]
+fn run_script_hands_the_event_to_the_binary_in_the_plugin_bin_folder() {
+    let dir = std::env::temp_dir().join(format!("flynnos-anchor-root-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::copy(BIN, dir.join("bin/flynnos-anchor")).unwrap();
+    let script = format!(
+        "{}/../../plugins/flynnos-anchor/hooks/run.sh",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut child = Command::new("/bin/sh")
+        .arg(&script)
+        .env("PATH", "/nonexistent")
+        .env("CLAUDE_PLUGIN_ROOT", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"hook_event_name":"SubagentStart"}"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SubagentStart");
 }
