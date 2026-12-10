@@ -24,6 +24,7 @@ flynnos-bridge = { path = "../../crates/flynnos-bridge" }
 flynnos-periscope = { path = "../../crates/flynnos-periscope" }
 flynnos-anchor = { path = "../../crates/flynnos-anchor" }
 flynnos-exam = { path = "../../crates/flynnos-exam" }
+flynnos-channel = { path = "../../crates/flynnos-channel" }
 # the flynnos-copy pin commands
 flynnos-copy = { path = "../../crates/flynnos-copy" }
 disc-sha256 = { path = "../../crates/disc-sha256" }

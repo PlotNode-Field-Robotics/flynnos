@@ -1,0 +1,17 @@
+[package]
+name = "flynnos-channel"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "flynnos-channel: a Claude Code channel (research preview) that pushes short FlynnOS notices (CI red on main, a retraction) into a running session (orientation Stage 11, FT-210). A separate, read-only adapter: it reads through the normal MCP door and never writes."
+license.workspace = true
+
+[[bin]]
+name = "flynnos-channel"
+path = "src/main.rs"
+
+[dependencies]
+# The MCP door client (line JSON-RPC over the ssh child), shared with the copy and the exam.
+flynnos-copy = { path = "../flynnos-copy" }
+serde_json = "1"
