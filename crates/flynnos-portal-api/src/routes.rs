@@ -139,6 +139,8 @@ pub struct ApiState {
     pub(crate) index: Option<Arc<dyn crate::find::ItemIndex>>,
     /// The Home tiles behind `GET /api/v1/tiles` (`None`: 501 after the gate).
     pub(crate) tiles: Option<Arc<dyn crate::tiles::TileSource>>,
+    /// Where Home's digest and health strip come from (`None`: 501 after the gate).
+    pub(crate) home: Option<Arc<dyn crate::home::HomeSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -164,6 +166,7 @@ impl ApiState {
             commands: Arc::new(NoCommands),
             index: None,
             tiles: None,
+            home: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -201,6 +204,12 @@ impl ApiState {
     /// Where `GET /api/v1/tiles` reads the Home tiles from.
     pub fn with_tiles(mut self, tiles: Arc<dyn crate::tiles::TileSource>) -> ApiState {
         self.tiles = Some(tiles);
+        self
+    }
+
+    /// Where `GET /api/v1/home/*` reads Home's data from.
+    pub fn with_home(mut self, home: Arc<dyn crate::home::HomeSource>) -> ApiState {
+        self.home = Some(home);
         self
     }
 
@@ -251,6 +260,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/capture", any(crate::find::capture))
         // the Home tiles (stage 3): same gate, read only
         .route("/api/v1/tiles", any(crate::tiles::tiles))
+        // Home (stage 3): digest, caught-up mark, health strip
+        .route("/api/v1/home/digest", any(crate::home::digest))
+        .route("/api/v1/home/caught-up", any(crate::home::caught_up))
+        .route("/api/v1/home/health", any(crate::home::health))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))

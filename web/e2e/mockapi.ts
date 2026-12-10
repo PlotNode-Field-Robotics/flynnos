@@ -39,6 +39,8 @@ export interface MockState {
   /** The body and status GET /tiles answers with. */
   tiles: unknown;
   tilesStatus: number;
+  /** What /api/v1/home answers (synthetic data). */
+  home: HomeMock;
   /** The item index the mock serves (synthetic rows; `seq` is the ledger position of the last change). */
   epoch: string;
   head: number;
@@ -63,6 +65,90 @@ export interface MockItem {
   v: string;
   seq: number;
   gone?: boolean;
+}
+
+export interface HomeMock {
+  /** Answer every Home call with a 500. */
+  fail: boolean;
+  /** The digest a call with no look-back gets. */
+  digest: Record<string, unknown>;
+  /** The digest a call with ?hours= gets. */
+  lookBack: Record<string, unknown>;
+  health: Record<string, unknown>;
+  /** The head of every caught-up call, in order. */
+  caughtUp: number[];
+}
+
+const NEEDS = { total: 1, rows: [{ id: 'FT-900', kind: 'question', title: 'Synthetic question for the owner' }] };
+const LOOPS = { total: 1, rows: [{ id: 'OL-5', text: 'Synthetic open loop' }] };
+
+function newHome(): HomeMock {
+  return {
+    fail: false,
+    digest: {
+      mode: 'mark',
+      head: 40,
+      since: 30,
+      since_ms: 1_760_000_000_000,
+      changed_total: 4,
+      hidden_groups: 0,
+      groups: [
+        {
+          name: 'synthetic.alpha',
+          total: 3,
+          lines: [
+            { outcome: 'shipped', count: 2, items: [{ id: 'FT-11', title: 'Synthetic shipped thing' }, { id: 'FT-12', title: 'Another shipped thing' }] },
+            { outcome: 'stuck', count: 1, items: [{ id: 'FT-13', title: 'Synthetic stuck thing' }] },
+          ],
+        },
+        { name: 'synthetic.beta', total: 1, lines: [{ outcome: 'opened', count: 1, items: [{ id: 'FT-14', title: null }] }] },
+      ],
+      needs_flynn: NEEDS,
+      open_loops: LOOPS,
+    },
+    lookBack: {
+      mode: 'hours',
+      head: 40,
+      since: 2,
+      since_ms: 1_759_900_000_000,
+      changed_total: 7,
+      hidden_groups: 0,
+      groups: [
+        { name: 'synthetic.alpha', total: 7, lines: [{ outcome: 'updated', count: 7, items: [{ id: 'FT-1', title: 'Synthetic older thing' }] }] },
+      ],
+      needs_flynn: NEEDS,
+      open_loops: LOOPS,
+    },
+    health: {
+      at_ms: 1_760_000_100_000,
+      arcade: {
+        state: 'up',
+        why: [],
+        source: 'linux',
+        age_s: 4,
+        cpu_pct: 12.4,
+        memory_pct: 40.2,
+        disk_pct: 51,
+        temp_c: null,
+        uptime_s: 99_000,
+        failed_units: 0,
+        clock_synced: true,
+        updates_pending: null,
+        backup_ms: null,
+      },
+      portal: { server: 'flynnosd synthetic', web: null, ledger_head: 40 },
+      devices: {
+        worst: 'down',
+        checked: 2,
+        off: 0,
+        targets: [
+          { id: 'dev-a', name: 'Synthetic router', state: 'down', word: 'Down', important: true, why: 'does not answer', checked_s_ago: 20 },
+          { id: 'dev-b', name: 'Synthetic panel', state: 'up', word: 'Up', important: false, seen_s_ago: 5 },
+        ],
+      },
+    },
+    caughtUp: [],
+  };
 }
 
 const T0 = 1_760_000_000_000;
@@ -101,6 +187,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
       tiles: [],
     },
     tilesStatus: 200,
+    home: newHome(),
     epoch: 'e1',
     head: 10,
     items: [
@@ -341,6 +428,20 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (await deny()) return;
         state.signedIn = false;
         return json(route, 200, { ok: true, ended: state.sessions.length });
+      case 'GET /home/digest':
+      case 'GET /home/health':
+      case 'POST /home/caught-up': {
+        if (await deny()) return;
+        if (state.home.fail) return json(route, 500, { error: 'internal' });
+        if (path === '/home/health') return json(route, 200, state.home.health);
+        if (path === '/home/digest') {
+          return json(route, 200, new URL(req.url()).searchParams.has('hours') ? state.home.lookBack : state.home.digest);
+        }
+        // caught up: the mark moves to the head the page sent; nothing is newer
+        state.home.caughtUp.push(Number((body as unknown as { head: number }).head));
+        state.home.digest = { ...state.home.digest, mode: 'mark', changed_total: 0, groups: [], since: state.home.digest.head };
+        return json(route, 200, { ok: true, since: state.home.digest.head, since_ms: 1_760_000_200_000 });
+      }
       default:
         if (await deny()) return;
         return json(route, 404, { error: "not_found" });
