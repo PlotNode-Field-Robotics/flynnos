@@ -307,12 +307,17 @@ pub struct Slot {
     /// When its repositories were last polled (seconds on the loop's
     /// clock), for the webhook's gap; `None` before the first poll.
     pub last_s: Option<u64>,
+    /// The last poll met trouble (an error, or a rate limit): a webhook
+    /// does not hurry it, even when the interval is so long that its wait
+    /// did not grow past the interval.
+    pub trouble: bool,
 }
 
 impl Slot {
     /// Polled at `now_s`; the next poll waits `delay_s`.
     pub fn polled(&mut self, now_s: u64, delay_s: u64) {
         self.last_s = Some(now_s);
+        self.trouble = false;
         self.delay_s = delay_s;
         self.due_s = now_s + delay_s;
     }
@@ -327,6 +332,7 @@ pub fn slots(cfg: &Config) -> Vec<Slot> {
             delay_s: cfg.interval_s,
             due_s: 0,
             last_s: None,
+            trouble: false,
         })
         .collect()
 }
@@ -373,6 +379,7 @@ pub fn turn<T: Transport>(
         for s in slots.iter_mut().filter(|s| !due.contains(&s.id)) {
             if let Some(g) = &limited {
                 s.delay_s = delay_after(cfg.interval_s, s.delay_s, g);
+                s.trouble = true;
                 s.due_s = s.due_s.max(now_s + s.delay_s);
             }
         }
@@ -393,6 +400,7 @@ pub fn turn<T: Transport>(
                 }
             }
             s.polled(now_s, delay_after(cfg.interval_s, s.delay_s, &t));
+            s.trouble = t.any;
             if t.any {
                 println!(
                     "periscope: trouble for {who}, its repositories next in {}s",
@@ -411,7 +419,7 @@ pub fn turn<T: Transport>(
 /// A webhook delivery asked to look at the repositories of the tokens in
 /// `ids`: bring each one's next poll forward to now, but never closer than
 /// `gap_s` after its last poll, and not at all while it is backing off
-/// (its last wait was longer than the interval). Returns the earliest
+/// (its last poll met trouble, or its wait was longer than the interval). Returns the earliest
 /// `due_s`. The poll itself is unchanged, so a delivery adds no facts.
 pub fn hurry(
     slots: &mut [Slot],
@@ -421,7 +429,7 @@ pub fn hurry(
     gap_s: u64,
 ) -> u64 {
     for s in slots.iter_mut().filter(|s| ids.contains(&s.id)) {
-        if s.delay_s > interval_s {
+        if s.trouble || s.delay_s > interval_s {
             continue;
         }
         let earliest = s.last_s.map_or(now_s, |last| (last + gap_s).max(now_s));
@@ -1191,12 +1199,14 @@ mod tests {
                 delay_s: 60,
                 due_s: 160,
                 last_s: Some(100),
+                trouble: false,
             },
             Slot {
                 id: b.clone(),
                 delay_s: 60,
                 due_s: 160,
                 last_s: Some(100),
+                trouble: false,
             },
         ];
         let ids = BTreeSet::from([a.clone()]);
@@ -1210,6 +1220,7 @@ mod tests {
             delay_s: 60,
             due_s: 160,
             last_s: Some(100),
+            trouble: false,
         }];
         assert_eq!(hurry(&mut s2, &ids, 140, 60, 30), 140);
         // never later than it already was
@@ -1218,6 +1229,7 @@ mod tests {
             delay_s: 60,
             due_s: 120,
             last_s: Some(60),
+            trouble: false,
         }];
         assert_eq!(hurry(&mut s3, &ids, 61, 60, 30), 90);
         // a token backing off is not hurried
@@ -1226,6 +1238,7 @@ mod tests {
             delay_s: 240,
             due_s: 340,
             last_s: Some(100),
+            trouble: false,
         }];
         assert_eq!(hurry(&mut s4, &ids, 150, 60, 30), 340);
         // no token named: nothing moves
@@ -1238,8 +1251,28 @@ mod tests {
             delay_s: 60,
             due_s: 50,
             last_s: None,
+            trouble: false,
         }];
         assert_eq!(hurry(&mut s6, &ids, 20, 60, 30), 20);
+    }
+
+    #[test]
+    fn a_token_in_trouble_is_not_hurried_even_with_a_long_interval() {
+        let a = TokenId::Default;
+        let ids = BTreeSet::from([a.clone()]);
+        // interval 900: the backoff cap equals the interval, so the wait
+        // alone cannot tell; the flag does
+        let mut slots = vec![Slot {
+            id: a,
+            delay_s: 900,
+            due_s: 1000,
+            last_s: Some(100),
+            trouble: true,
+        }];
+        assert_eq!(hurry(&mut slots, &ids, 500, 900, 30), 1000);
+        slots[0].polled(1000, 900);
+        assert!(!slots[0].trouble);
+        assert_eq!(hurry(&mut slots, &ids, 1100, 900, 30), 1100);
     }
 
     #[test]
@@ -1251,6 +1284,7 @@ mod tests {
             delay_s: 60,
             due_s: 0,
             last_s: None,
+            trouble: false,
         }];
         let mut polls = Vec::new();
         // a delivery every second for ten minutes; poll whenever due

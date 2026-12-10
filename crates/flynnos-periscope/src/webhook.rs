@@ -408,21 +408,27 @@ pub fn serve(
         .name("periscope-webhook".into())
         .spawn(move || {
             for conn in listener.incoming() {
-                let Ok(stream) = conn else { continue };
+                let Ok(stream) = conn else {
+                    // e.g. out of file descriptors: do not spin
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                };
                 if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
                     active.fetch_sub(1, Ordering::SeqCst);
                     drop(stream);
                     continue;
                 }
-                let (hook, active, tx) = (hook.clone(), active.clone(), tx.clone());
+                let (hook, tx) = (hook.clone(), tx.clone());
+                let in_thread = active.clone();
                 let spawned = std::thread::Builder::new()
                     .name("periscope-webhook-conn".into())
                     .spawn(move || {
                         serve_one(stream, &hook, &tx);
-                        active.fetch_sub(1, Ordering::SeqCst);
+                        in_thread.fetch_sub(1, Ordering::SeqCst);
                     });
                 if spawned.is_err() {
-                    // the closure (and its count) was not run
+                    // the closure never ran, so give the count back here
+                    active.fetch_sub(1, Ordering::SeqCst);
                     eprintln!("periscope: webhook: cannot start a thread");
                 }
             }
