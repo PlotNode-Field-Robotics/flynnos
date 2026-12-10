@@ -2,7 +2,7 @@
 # (Stage 3, WP-G). One run: read the chain through the read door, render the
 # owned files, check them, commit what changed and push (never with force).
 #
-# Runbook: docs/runbooks/nightly-copy.md. The timer (flynnos-copy.timer) ships
+# Runbook: docs/runbooks/nightly-copy/SKILL.md. The timer (flynnos-copy.timer) ships
 # DISABLED; this unit has no [Install] section on purpose.
 #
 # Sandbox (spec 9.5): its own user, a read-only system, writes only to its state

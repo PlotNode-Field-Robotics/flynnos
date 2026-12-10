@@ -55,6 +55,12 @@ export interface MockState {
   handoffs: { key: string; about: string; note: string }[];
   /** How POST /handoff answers: normally, a 422 refusal, or no answer at all (a dropped connection). */
   handoffMode: 'ok' | 'refused' | 'drop';
+  /** Every capture request that reached the mock, in order (even replays and refusals). */
+  captureLog: { subject: string; key: string }[];
+  /** Subjects the mock refuses with a 422 (nothing is filed). */
+  captureRefuse: string[];
+  /** Subjects the mock answers 409 idempotency_key_reused (nothing was written). */
+  captureConflict: string[];
   /** Rows per /index page; 0 means all in one page. */
   pageSize: number;
   /** An /index request waits for this before it answers (it still answers as signed in if it arrived signed in). */
@@ -283,6 +289,9 @@ export function newState(over: Partial<MockState> = {}): MockState {
     captured: new Map(),
     handoffs: [],
     handoffMode: 'ok',
+    captureLog: [],
+    captureRefuse: [],
+    captureConflict: [],
     pageSize: 0,
     indexGate: null,
     laterPageGate: null,
@@ -510,6 +519,10 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'POST /capture': {
         if (await deny()) return;
         const key = body.idempotency_key ?? '';
+        const subject = body.subject ?? '';
+        state.captureLog.push({ subject, key });
+        if (state.captureRefuse.includes(subject)) return json(route, 422, { error: 'bad_subject' });
+        if (state.captureConflict.includes(subject)) return json(route, 409, { error: 'idempotency_key_reused' });
         const had = state.captured.get(key);
         if (had) return json(route, 200, { ok: true, replayed: true, created: [] });
         const id = `FT-${900 + state.captured.size}`;
