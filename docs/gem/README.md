@@ -11,6 +11,7 @@ GEM is FlynnOS's help system (design: `docs/design/ui.md` section 6). This folde
 | folder | one page per | read from |
 |---|---|---|
 | `mcp-tool` | MCP tool | `flynnos_mcp::tools::catalog()` |
+| `mcp-prompt`, `mcp-resource` | MCP prompt (`orient`), read-only MCP resource (the card, the current rules, the syntax guide) | `flynnos_mcp::wake::{prompts, resources}` |
 | `plan-op` | plan/apply op type | `flynnos_items::plan::OPS` (name and spec version), plugin `OpSpec`s (tickets, assets, projects) |
 | `registry` | `get @...` registry | `flynnos_mcp::core::REGISTRIES`, `flynnos_tickets::REGISTRIES`, `flynnos_assets::REGISTRIES`, `flynnos_projects::REGISTRIES` (name and spec version) |
 | `item-kind`, `status`, `link-type` | item kind, each of its statuses, link type | `Schema::kinds()`, `flynnos_tickets::kinds::KINDS`, `flynnos_projects::kinds::STAGE_STATUSES` (and `waiting`), `Schema::link_types()` |

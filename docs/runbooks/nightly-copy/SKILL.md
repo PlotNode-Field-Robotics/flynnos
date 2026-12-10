@@ -1,3 +1,9 @@
+---
+name: nightly-copy
+description: Install the flynnos-copy nightly timer on ARCADE for the first time, rotate its key, or roll it back. Use when setting up, rotating or removing the nightly copy of FlynnOS records to the private design repo.
+metadata:
+  flynnos-catalogue: runbook
+---
 # Runbook: install the nightly copy on ARCADE
 
 Use this to install `flynnos-copy` and its systemd timer on ARCADE for the first time, to rotate its key, and to roll it back. The copy writes FlynnOS's records out as files and pushes one commit a night to the private design repo (`PlotNode-Field-Robotics/everything-app`). It never writes FlynnOS itself, never force-pushes, and its only credentials are one deploy key (that one repo) and two local door keys.

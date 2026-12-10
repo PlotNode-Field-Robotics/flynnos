@@ -153,6 +153,7 @@ pub fn brief_file(
         gate: c.gate,
         principals: c.principals.clone(),
         drift_quiet: u64::from(c.drift_quiet),
+        peers_window_min: c.peers_window_min,
         card_key: c.card_key.clone(),
         stale_after_min: c.stale_after_min,
         stale_after_events: u64::from(c.stale_after_events),
@@ -725,6 +726,7 @@ mod tests {
         c.config.sextant.goal = "keep the lights on".into();
         c.config.sextant.budget_default = 4321;
         c.config.sextant.drift_quiet = 9;
+        c.config.sextant.peers_window_min = 12;
         c.config.sextant.principals = vec!["desk-a".into()];
         c.config.sextant.gate = flynnos_sextant::gate::GateMode::Off;
         c.config.sextant.stale_after_min = 33;
@@ -740,6 +742,7 @@ mod tests {
         assert_eq!(b.goal, "keep the lights on");
         assert_eq!(b.budget_default, 4321);
         assert_eq!(b.drift_quiet, 9);
+        assert_eq!(b.peers_window_min, 12);
         assert_eq!(b.principals, vec!["desk-a".to_string()]);
         assert_eq!(b.gate, flynnos_sextant::gate::GateMode::Off);
         assert!(b.card_key.is_none());
