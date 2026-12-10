@@ -327,3 +327,55 @@ export interface WorkResponse {
   due_soon: WorkGroup;
   projects: WorkProject[];
 }
+
+/** One open pull request in GET /api/v1/github. The title is outside text. */
+export interface GithubPr {
+  pr: number;
+  title: string;
+  draft: boolean;
+  updated_age_s: number | null;
+}
+
+/** A job building right now. All text is outside text. */
+export interface GithubJob {
+  workflow: string;
+  job: string;
+  branch: string;
+  runner: string;
+  started_age_s: number | null;
+}
+
+export interface GithubRepo {
+  /** owner/name, checked by the server; links are built from it and from numbers only. */
+  repo: string;
+  name: string;
+  team: string;
+  main: string;
+  /** red, green or unknown (nothing observed on main yet). */
+  main_state: 'red' | 'green' | 'unknown';
+  main_red: string[];
+  polled_age_s: number | null;
+  error: string | null;
+  runs: { running: number; queued: number };
+  jobs: GithubJob[];
+  open_prs: GithubPr[];
+  open_prs_total: number;
+}
+
+/** GET /api/v1/github: PERISCOPE's last look at GitHub. */
+export interface GithubStatus {
+  /** Is a PERISCOPE state file set up on the server at all? */
+  configured: boolean;
+  /** Has PERISCOPE reported anything? */
+  reported: boolean;
+  /** Older than stale_after_s (or never reported): shown as such, never hidden. */
+  stale: boolean;
+  stale_after_s?: number;
+  now_ms: number;
+  /** Age of the oldest repository observation, in seconds. */
+  age_s?: number | null;
+  source?: string;
+  provenance?: string;
+  repos: GithubRepo[];
+  errors: { repo: string; error: string }[];
+}

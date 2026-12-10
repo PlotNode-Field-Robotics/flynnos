@@ -520,7 +520,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "more",
         "/more",
-        "More: Work, this build, install, and the way to Security",
+        "More: Work, GitHub, this build, install, and the way to Security",
     ),
     (
         "signin",
@@ -541,6 +541,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "work",
         "/work",
         "Work: who is working on what, what waits on Flynn, blocked, next, due and overdue, per project (read only)",
+    ),
+    (
+        "github",
+        "/github",
+        "GitHub status from PERISCOPE: open pull requests, runs and red main branches, read only",
     ),
     (
         "item",
