@@ -61,7 +61,7 @@ fn options(cfg: &HaExport, conn: &Connection) -> MqttOptions {
 }
 
 /// A short, secret-free reason for a connection error.
-fn why(e: &rumqttc::ConnectionError) -> String {
+pub(crate) fn why(e: &rumqttc::ConnectionError) -> String {
     use rumqttc::ConnectionError as E;
     match e {
         E::Io(e) => format!("network error ({:?})", e.kind()),
@@ -79,10 +79,70 @@ fn next_wait(w: u32) -> u32 {
     (w * 2).min(RETRY_MAX_100MS)
 }
 
-fn now_epoch() -> i64 {
+pub(crate) fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The link thread: drives the connection (keep-alives, reconnects), raises
+/// `connected` and `announce` on every ConnAck, backs off between failed
+/// tries, and stops when `finished` is set or the client says disconnect.
+/// `label` starts its log lines. Shared by the two publishers.
+pub(crate) fn spawn_link(
+    thread_name: &str,
+    label: &'static str,
+    mut link: rumqttc::Connection,
+    connected: Arc<AtomicBool>,
+    announce: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    host: Arc<dyn Host>,
+) -> Result<JoinHandle<()>, String> {
+    std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            let mut down = false;
+            // wait before the next try: 5 s, doubling to a minute, back
+            // to 5 s once connected (a broker that is gone for days costs
+            // one connect a minute)
+            let mut wait_100ms = RETRY_FIRST_100MS;
+            while !finished.load(Ordering::SeqCst) {
+                match link.recv_timeout(Duration::from_millis(500)) {
+                    Ok(Ok(Event::Incoming(Packet::ConnAck(_)))) => {
+                        connected.store(true, Ordering::SeqCst);
+                        announce.store(true, Ordering::SeqCst);
+                        if down {
+                            host.log(Level::Info, &format!("{label}: connected"));
+                        }
+                        down = false;
+                        wait_100ms = RETRY_FIRST_100MS;
+                    }
+                    Ok(Ok(Event::Outgoing(Outgoing::Disconnect))) => break,
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        connected.store(false, Ordering::SeqCst);
+                        if !down {
+                            host.log(
+                                Level::Warn,
+                                &format!("{label}: not connected: {}; retrying", why(&e)),
+                            );
+                        }
+                        down = true;
+                        // the client retries on the next poll; wait first
+                        for _ in 0..wait_100ms {
+                            if finished.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        wait_100ms = next_wait(wait_100ms);
+                    }
+                    Err(rumqttc::RecvTimeoutError::Timeout) => {}
+                    Err(rumqttc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .map_err(|e| format!("cannot start the {thread_name} thread: {e}"))
 }
 
 /// Start the publisher. Returns the threads to join once shutdown is
@@ -95,68 +155,21 @@ pub fn start(
     host: Arc<dyn Host>,
 ) -> Result<Vec<JoinHandle<()>>, String> {
     let conn = cfg.connection()?;
-    let (client, mut link) = Client::new(options(&cfg, &conn), 512);
+    let (client, link) = Client::new(options(&cfg, &conn), 512);
     drop(conn); // the password lives on only inside the client now
     let connected = Arc::new(AtomicBool::new(false));
     let announce = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
 
-    let link_thread = {
-        let (connected, announce, finished, host) = (
-            connected.clone(),
-            announce.clone(),
-            finished.clone(),
-            host.clone(),
-        );
-        std::thread::Builder::new()
-            .name("ha-export-link".into())
-            .spawn(move || {
-                let mut down = false;
-                // wait before the next try: 5 s, doubling to a minute, back
-                // to 5 s once connected (a broker that is gone for days costs
-                // one connect a minute)
-                let mut wait_100ms = RETRY_FIRST_100MS;
-                while !finished.load(Ordering::SeqCst) {
-                    match link.recv_timeout(Duration::from_millis(500)) {
-                        Ok(Ok(Event::Incoming(Packet::ConnAck(_)))) => {
-                            connected.store(true, Ordering::SeqCst);
-                            announce.store(true, Ordering::SeqCst);
-                            if down {
-                                host.log(Level::Info, "home assistant export: connected");
-                            }
-                            down = false;
-                            wait_100ms = RETRY_FIRST_100MS;
-                        }
-                        Ok(Ok(Event::Outgoing(Outgoing::Disconnect))) => break,
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => {
-                            connected.store(false, Ordering::SeqCst);
-                            if !down {
-                                host.log(
-                                    Level::Warn,
-                                    &format!(
-                                        "home assistant export: not connected: {}; retrying",
-                                        why(&e)
-                                    ),
-                                );
-                            }
-                            down = true;
-                            // the client retries on the next poll; wait first
-                            for _ in 0..wait_100ms {
-                                if finished.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(100));
-                            }
-                            wait_100ms = next_wait(wait_100ms);
-                        }
-                        Err(rumqttc::RecvTimeoutError::Timeout) => {}
-                        Err(rumqttc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            })
-            .map_err(|e| format!("cannot start the export link thread: {e}"))?
-    };
+    let link_thread = spawn_link(
+        "ha-export-link",
+        "home assistant export",
+        link,
+        connected.clone(),
+        announce.clone(),
+        finished.clone(),
+        host.clone(),
+    )?;
 
     let publisher = std::thread::Builder::new()
         .name("ha-export".into())

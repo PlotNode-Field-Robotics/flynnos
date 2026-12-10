@@ -468,6 +468,46 @@ pub const KEYS: &[(&str, &str)] = &[
         "string, default homeassistant; Home Assistant's MQTT discovery prefix",
     ),
     (
+        "ci_mqtt.enabled",
+        "true or false, default false; publish live CI (from PERISCOPE) to Home Assistant over MQTT",
+    ),
+    (
+        "ci_mqtt.host",
+        "string, required when enabled; the MQTT broker's host name or address (plain MQTT, no TLS)",
+    ),
+    (
+        "ci_mqtt.port",
+        "integer 1 to 65535, default 1883; the broker's port",
+    ),
+    (
+        "ci_mqtt.username",
+        "string, default none; the broker login (the password comes from password_file)",
+    ),
+    (
+        "ci_mqtt.password_file",
+        "absolute path, default none; a file holding only the broker password, not readable by group or others (needs username)",
+    ),
+    (
+        "ci_mqtt.topic_prefix",
+        "string, default flynnos/ci; the state and availability topics sit under it (no wildcards, no leading or trailing /)",
+    ),
+    (
+        "ci_mqtt.discovery_prefix",
+        "string, default homeassistant; Home Assistant's MQTT discovery prefix",
+    ),
+    (
+        "ci_mqtt.interval_s",
+        "integer 15 to 3600, default 60; seconds between reads and publishes of PERISCOPE's saved state",
+    ),
+    (
+        "ci_mqtt.stale_after_s",
+        "integer 60 to 86400, default 600; PERISCOPE data older than this is shown as unavailable and no state is published",
+    ),
+    (
+        "ci_mqtt.state_file",
+        "absolute path, default [sextant].periscope_state; PERISCOPE's saved state.json",
+    ),
+    (
         "ha_read.enabled",
         "true or false, default false; read allowlisted Home Assistant entities for the Portal tiles (read-only)",
     ),

@@ -68,6 +68,11 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         Ok(h) => handles.extend(h),
         Err(e) => logging::error("home assistant export off", &[("error", &e)]),
     }
+    // Live CI to Home Assistant (FT-184): off unless `[ci_mqtt] enabled = true`.
+    match crate::ci_mqtt::start(rt) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("ci mqtt off", &[("error", &e)]),
+    }
     // Home Assistant read path for the Portal tiles: off unless `[ha_read]`
     // is enabled with entities listed. The service runs on without it.
     match crate::ha_read::start(rt) {

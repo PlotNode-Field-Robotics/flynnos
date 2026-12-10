@@ -13,6 +13,7 @@
 
 pub mod archive;
 pub mod checkpoint;
+pub mod ci_mqtt;
 pub mod cli;
 pub mod commands;
 pub mod config;
