@@ -181,20 +181,33 @@ fn the_old_handshake_links_it_too() {
     let l = s.req("tools/list", json!({}));
     assert_eq!(brief_meta(&l)["ui"]["resourceUri"], json!(URI), "{l}");
     let r = s.req("resources/list", json!({}));
-    assert_eq!(r["result"]["resources"][0]["uri"], json!(URI), "{r}");
+    assert!(card(&r).is_some(), "{r}");
+}
+
+/// The cockpit row in a `resources/list` answer (the wake resources come
+/// first, FT-178), if it is there.
+fn card(l: &Value) -> Option<&Value> {
+    l["result"]["resources"]
+        .as_array()?
+        .iter()
+        .find(|r| r["uri"] == json!(URI))
 }
 
 #[test]
 fn the_resource_is_listed_and_read_with_the_app_mime_and_a_tight_csp() {
     let mut s = start("res");
     let none = s.req("resources/list", json!({"_meta": meta(json!({}))}));
-    assert_eq!(none["result"]["resources"], json!([]), "{none}");
+    assert!(card(&none).is_none(), "{none}");
     let l = s.req("resources/list", json!({"_meta": meta(apps_caps())}));
-    let r = &l["result"]["resources"];
-    assert_eq!(r.as_array().unwrap().len(), 1, "{l}");
-    assert_eq!(r[0]["uri"], json!(URI));
-    assert_eq!(r[0]["mimeType"], json!(MIME));
-    let csp = &r[0]["_meta"]["ui"]["csp"];
+    let others = none["result"]["resources"].as_array().unwrap().len();
+    assert_eq!(
+        l["result"]["resources"].as_array().unwrap().len(),
+        others + 1,
+        "only the card is added: {l}"
+    );
+    let r = card(&l).expect("the card is listed");
+    assert_eq!(r["mimeType"], json!(MIME));
+    let csp = &r["_meta"]["ui"]["csp"];
     for k in [
         "connectDomains",
         "resourceDomains",

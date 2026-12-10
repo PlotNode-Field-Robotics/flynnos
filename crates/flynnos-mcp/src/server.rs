@@ -5,11 +5,12 @@ use flynnos_items::model::Actor;
 use rmcp::{
     ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResponse, ErrorData, GetSkillRequestParams, GetSkillResult,
-        ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, ListToolsResult,
-        MetaObject, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
-        ReadResourceResult, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
-        Skill, SkillFrontmatter, SkillResource, SkillResources,
+        CallToolRequestParams, CallToolResponse, ErrorData, GetPromptRequestParams,
+        GetPromptResponse, GetPromptResult, GetSkillRequestParams, GetSkillResult,
+        ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult,
+        ListToolsResult, MetaObject, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, ResourceContents, ResourceTemplate,
+        ServerCapabilities, ServerConfig, Skill, SkillFrontmatter, SkillResource, SkillResources,
     },
     service::{MaybeSendFuture, RequestContext, RoleServer},
 };
@@ -125,6 +126,8 @@ where
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
+                // FT-178: the orient prompt (read-only, nothing written)
+                .enable_prompts()
                 // SEP-2640 (FT-171): skills/list per key, skills/get by URI
                 .enable_skills()
                 .build(),
@@ -281,8 +284,49 @@ where
         }
     }
 
-    /// The cockpit view (FT-209), for a client that declares MCP Apps and
-    /// whose door lets `brief` through; nothing else is listed one by one.
+    /// `prompts/list` (FT-178): the one prompt, `orient`.
+    fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListPromptsResult, ErrorData>> + MaybeSendFuture + '_ {
+        std::future::ready(Ok(ListPromptsResult {
+            prompts: crate::wake::prompts(),
+            ..Default::default()
+        }))
+    }
+
+    /// `prompts/get orient`: the text that tells the model to call `brief`
+    /// and reconcile retractions. It reads nothing and writes nothing.
+    fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<GetPromptResponse, ErrorData>> + MaybeSendFuture + '_ {
+        std::future::ready(if request.name != crate::wake::ORIENT_PROMPT {
+            Err(ErrorData::invalid_params(
+                format!("no prompt named {}", request.name),
+                Some(serde_json::json!({"prompts": [crate::wake::ORIENT_PROMPT]})),
+            ))
+        } else {
+            let focus = request
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("focus"))
+                .and_then(|v| v.as_str());
+            match crate::wake::orient_prompt(focus) {
+                Some(m) => Ok(GetPromptResult::new(m)
+                    .with_description("Orient against FlynnOS")
+                    .into()),
+                None => Err(ErrorData::internal_error("no prompt text", None)),
+            }
+        })
+    }
+
+    /// `resources/list` (FT-178): the card, the current rules and the syntax
+    /// guide, plus the cockpit view (FT-209) for a client that declares MCP
+    /// Apps and whose door lets `brief` through. Stored files stay a
+    /// template, never listed one by one.
     fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -294,12 +338,12 @@ where
                 .door_allow
                 .as_ref()
                 .is_none_or(|a| a.lists(crate::apps::LINKED_TOOL));
+        let mut resources = crate::wake::resources();
+        if shown {
+            resources.push(crate::apps::resource());
+        }
         std::future::ready(Ok(ListResourcesResult {
-            resources: if shown {
-                vec![crate::apps::resource()]
-            } else {
-                Vec::new()
-            },
+            resources,
             ..Default::default()
         }))
     }
@@ -371,6 +415,14 @@ where
                 if request.uri.starts_with(crate::gate::CARD_URI) {
                     core.read_card(&request.uri, &who)
                         .map(|t| ("application/json".to_owned(), t.into_bytes()))
+                } else if request.uri == crate::wake::RULES_URI {
+                    core.read_rules(&who)
+                        .map(|t| ("application/json".to_owned(), t.into_bytes()))
+                } else if request.uri == crate::wake::GUIDE_URI {
+                    Ok((
+                        "text/plain".to_owned(),
+                        crate::wake::SYNTAX_GUIDE.as_bytes().to_vec(),
+                    ))
                 } else if request.uri.starts_with(crate::skills::SKILL_SCHEME) {
                     core.read_skill_file(&request.uri, &who)
                 } else if request.uri.starts_with("flynn://view/") {
@@ -382,7 +434,7 @@ where
             .await
             .map_err(|_| ErrorData::internal_error("the read failed inside the server", None))?;
             match r {
-                Ok((mime, bytes)) if uri.starts_with(crate::gate::CARD_URI) => {
+                Ok((mime, bytes)) if crate::wake::is_wake_uri(&uri) => {
                     let text = String::from_utf8(bytes).unwrap_or_default();
                     Ok(ReadResourceResult::new(vec![
                         ResourceContents::text(text, uri).with_mime_type(mime),
