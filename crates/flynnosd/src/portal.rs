@@ -18,6 +18,7 @@
 use crate::daemon::Runtime;
 use crate::logging;
 use crate::portal_find::{StoreIndex, refusal_reply};
+use crate::portal_home::StoreHome;
 use crate::store::AUTH_DIR;
 use disc_store_file::FileStore;
 use flynnos_auth::AuthDir;
@@ -285,7 +286,10 @@ fn guard_core(rt: &Runtime) -> Arc<Core<FileStore>> {
 }
 
 /// Start the listener and the change watcher, if `[portal]` is configured.
-pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
+pub fn start(
+    rt: &Runtime,
+    system: Arc<recognizer::SystemStatus>,
+) -> Result<Vec<JoinHandle<()>>, String> {
     let Some(cfg) = rt.config.portal.as_ref() else {
         return Ok(Vec::new());
     };
@@ -305,13 +309,14 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     let start_seq = reader.head().map_or(0, |(seq, _)| seq);
     let hub = Arc::new(Hub::new(start_seq));
     let stop = tokio_util::sync::CancellationToken::new();
+    let build = BuildInfo {
+        server: format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
+        web_dir: cfg.web_dir.clone(),
+    };
     let mut state = ApiState::new(
         Arc::new(DenyAll),
         Arc::clone(&hub),
-        BuildInfo {
-            server: format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
-            web_dir: cfg.web_dir.clone(),
-        },
+        build.clone(),
         stop.clone(),
     )
     .with_hosts(&cfg.hosts, cfg.listen.port());
@@ -323,7 +328,14 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
                 core: guard_core(rt),
             }))
             // the compact item index for the browser (stage 4)
-            .with_index(Arc::new(StoreIndex::new(rt.tron.reader())));
+            .with_index(Arc::new(StoreIndex::new(rt.tron.reader())))
+            // Home: the digest, the caught-up mark and the health strip (stage 3)
+            .with_home(Arc::new(StoreHome::new(
+                Arc::clone(&rt.tron),
+                system,
+                rt.up.clone(),
+                build,
+            )));
     }
     let app = flynnos_portal_api::router(state);
     logging::info(

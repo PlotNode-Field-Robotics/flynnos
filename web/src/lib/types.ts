@@ -128,3 +128,102 @@ export interface SecurityPage {
   sessions: SessionRow[];
   tokens: TokenRow[];
 }
+
+// ---- /api/v1/home (crates/flynnos-portal-api, home.rs; data from flynnosd's portal_home.rs) ----
+
+export type Outcome = 'shipped' | 'decided' | 'opened' | 'stuck' | 'updated';
+
+export interface DigestItem {
+  id: string;
+  /** Null when the kind has no plain title field. */
+  title: string | null;
+}
+
+/** One line of a workstream: how many items had this outcome, and a few of them. */
+export interface DigestLine {
+  outcome: Outcome;
+  count: number;
+  items: DigestItem[];
+}
+
+export interface DigestGroup {
+  /** The workstream: the item's category, else its kind. */
+  name: string;
+  total: number;
+  lines: DigestLine[];
+}
+
+export interface NeedsRow {
+  id: string;
+  kind: string;
+  title: string | null;
+}
+
+export interface LoopRow {
+  id: string;
+  text: string;
+}
+
+/** GET /api/v1/home/digest */
+export interface DigestResponse {
+  /** Where the window came from: the saved mark, a look-back, or nowhere. */
+  mode: 'mark' | 'since' | 'hours' | 'none';
+  /** The ledger position now; send it back to mark caught up. */
+  head: number;
+  /** The position the window starts at (null when mode is none). */
+  since: number | null;
+  /** When the window starts, ms since 1970 (null when the server cannot say). */
+  since_ms: number | null;
+  changed_total: number;
+  groups: DigestGroup[];
+  hidden_groups: number;
+  needs_flynn: { total: number; rows: NeedsRow[] };
+  open_loops: { total: number; rows: LoopRow[] };
+}
+
+/** POST /api/v1/home/caught-up */
+export interface CaughtUpResponse {
+  ok: boolean;
+  since: number;
+  since_ms: number;
+}
+
+export type ArcadeState = 'up' | 'needs' | 'stale' | 'unknown';
+
+/** The machine's own readings. A value nobody collected is null. */
+export interface ArcadeHealth {
+  state: ArcadeState;
+  why: string[];
+  source: string | null;
+  age_s: number | null;
+  cpu_pct: number | null;
+  memory_pct: number | null;
+  disk_pct: number | null;
+  temp_c: number | null;
+  uptime_s: number | null;
+  failed_units: number | null;
+  clock_synced: boolean | null;
+  updates_pending: number | null;
+  backup_ms: number | null;
+}
+
+export interface DeviceHealth {
+  id: string;
+  name: string;
+  /** down, key_failed, stale, updating, unknown, up or off. */
+  state: string;
+  /** The word to show: Down, Stale, Up, ... */
+  word: string;
+  important: boolean;
+  why?: string;
+  checked_s_ago?: number;
+  seen_s_ago?: number;
+}
+
+/** GET /api/v1/home/health */
+export interface HealthStrip {
+  at_ms: number;
+  arcade: ArcadeHealth;
+  portal: { server: string; web: string | null; ledger_head: number };
+  devices: { worst: string | null; checked: number; off: number; targets: DeviceHealth[] };
+}

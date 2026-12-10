@@ -81,7 +81,7 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         Err(e) => logging::warn("owner socket off", &[("error", &e)]),
     }
     // the Portal API listener: off unless `[portal]` is set; loopback only
-    match crate::portal::start(rt) {
+    match crate::portal::start(rt, Arc::clone(&system)) {
         Ok(h) => handles.extend(h),
         Err(e) => logging::error("portal api off", &[("error", &e)]),
     }
