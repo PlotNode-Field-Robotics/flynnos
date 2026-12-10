@@ -199,6 +199,12 @@ fn asset() -> KindSpec {
                 false,
                 "its meters; add with add_meter",
             ),
+            FieldSpec::new(
+                "show_in_ha",
+                FieldType::Bool,
+                false,
+                "show it as a device in Home Assistant (default off; only a confirmed asset is shown)",
+            ),
             FieldSpec::new("plate", sensitive(text(20)), false, "vehicle only"),
             FieldSpec::new("tire_size", text(40), false, "vehicle only"),
             FieldSpec::new("fuel", text(40), false, "vehicle only"),

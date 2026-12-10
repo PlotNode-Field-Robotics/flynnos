@@ -211,6 +211,11 @@ pub fn static_entities() -> Vec<EntitySpec> {
         );
     }
     v.extend([
+        EntitySpec::new(S, St, "health_problems", "Health problems")
+            .icon("mdi:heart-broken-outline")
+            .unit("targets")
+            .measurement(),
+        EntitySpec::new(B, St, "health_problem", "Something is down").class("problem"),
         EntitySpec::new(S, St, "apt_upgrades", "Apt upgrades available")
             .icon("mdi:package-up")
             .unit("packages")
@@ -396,6 +401,11 @@ pub fn status_json(s: &StatusSnapshot, now: i64) -> Value {
         m.insert(format!("{id}_result"), json!(r.result.text()));
         m.insert(format!("{id}_stale"), onoff(r.stale(now)));
     }
+    // FlynnOS health into HA for alarms (FT-306): how many Up targets are
+    // down, key-failed or stale; unknown (never 0) when none is listed
+    let problems = up_problems(&s.up);
+    m.insert("health_problems".into(), opt(problems));
+    m.insert("health_problem".into(), onoff(problems.map(|n| n > 0)));
     m.insert("apt_upgrades".into(), opt(s.apt_upgrades));
     m.insert("reboot_required".into(), onoff(s.reboot_required));
     m.insert("last_update".into(), opt(s.last_update.map(iso_utc)));
@@ -492,8 +502,8 @@ mod tests {
             );
         }
         // 1 version + 1 uptime + 5x2 services + 4 sea + 4 summary + 2x3 backups
-        // + 3 system
-        assert_eq!(static_entities().len(), 29);
+        // + 2 health + 3 system
+        assert_eq!(static_entities().len(), 31);
     }
 
     #[test]
@@ -888,5 +898,32 @@ mod tests {
         assert_eq!(j["up_eg4_inverter"], "off");
         assert_eq!(j["up_eg4_inverter_seen"], Value::Null);
         assert!(UP_STATES.contains(&"off"));
+    }
+
+    #[test]
+    fn health_goes_to_ha_for_alarms_and_unknown_is_never_zero() {
+        // the snapshot has one stale target
+        let j = status_json(&snapshot(), 0);
+        assert_eq!(j["health_problems"], 1);
+        assert_eq!(j["health_problem"], "ON");
+        let mut fine = snapshot();
+        fine.up[0].state = State::Up;
+        let j = status_json(&fine, 0);
+        assert_eq!(j["health_problems"], 0);
+        assert_eq!(j["health_problem"], "OFF");
+        let mut off = snapshot();
+        off.up[0].state = State::Off;
+        assert_eq!(status_json(&off, 0)["health_problem"], "OFF");
+        let mut none = snapshot();
+        none.up.clear();
+        let j = status_json(&none, 0);
+        assert_eq!(j["health_problems"], Value::Null);
+        assert_eq!(j["health_problem"], Value::Null);
+        let c = cfg();
+        let e = static_entities()
+            .into_iter()
+            .find(|e| e.object == "health_problem")
+            .unwrap();
+        assert_eq!(discovery_payload(&c, &e, "x")["device_class"], "problem");
     }
 }

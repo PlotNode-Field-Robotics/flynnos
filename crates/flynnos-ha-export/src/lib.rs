@@ -14,6 +14,15 @@
 //! | apt upgrades available, reboot required, FlynnOS last updated | RECOGNIZER's dry run, `/var/run/reboot-required`, the update script's stamp |
 //! | the Up list (F-046): per target, its health state (`down`, `key_failed`, `stale`, `updating`, `unknown`, `up`, `off`) and last seen | the health board, through [`collect::Inputs::up_list`]; ids are made safe by [`model::clean_up`] |
 //!
+//! Also on the FlynnOS device or linked to it (Portal stage 10):
+//!
+//! | what | source |
+//! |---|---|
+//! | health for alarms (FT-306): `health_problems` (how many Up targets are down, key failed or stale) and a problem flag | the Up list; unknown (never 0) when it is empty |
+//! | one **event entity** (FT-307), `needs_you` and `something_down`, fired when the count rises; a type and a count only, not retained | the ledger counts and the Up list ([`events`]) |
+//! | per-asset devices (FT-304) for confirmed assets with **show in HA** on: lifecycle and allowlisted meters, in the area of the place the asset is in | the ledger, cut down to an allowlist by [`assets`] |
+//! | the **Install** button (FT-310): an update entity, installed against latest build | the update script's stamp and `latest_file` ([`update`]) |
+//!
 //! A second, separate publisher, [`ci`] (`[ci_mqtt]`, FT-184), sends PERISCOPE's
 //! measured CI facts (queue depth, running jobs, main's colours) for the
 //! watched repositories, with its own login and topics.
@@ -29,23 +38,32 @@
 //! Assistant has them again after its own restart; they are also resent on
 //! every reconnect to the broker. They are not resent on Home Assistant's
 //! birth message, because that needs a subscription to `homeassistant/status`
-//! and this crate subscribes to nothing.
+//! and this crate subscribes to nothing else.
 //!
-//! Read-only by construction: the [`publish::Sink`] trait has no subscribe,
-//! the runner never subscribes, and the only commands run are
-//! `systemctl show`.
+//! No device control through HA (RL-62), and only allowlisted values leave.
+//! Publishing is read-only by construction: the [`publish::Sink`] trait has
+//! no subscribe and the only commands run are `systemctl show`. There is
+//! exactly **one** inbound MQTT command, the Install button (F-067.1): with
+//! `[ha_export] install_unit` unset (the default) the crate subscribes to
+//! nothing; with it set, it subscribes to the one topic
+//! `<topic_prefix>/update/install` and acts only on the exact payload
+//! `INSTALL` ([`update::parse_command`]); every other topic and payload is
+//! dropped. See [`update`].
 
 // One unsafe call only: `libc::geteuid` in `config` (the password file's owner).
 #![deny(unsafe_code)]
 
+pub mod assets;
 pub mod ci;
 pub mod collect;
 pub mod config;
 pub mod entities;
+pub mod events;
 pub mod model;
 pub mod mqtt;
 pub mod publish;
 pub mod time;
+pub mod update;
 
 pub use ci::CiMqtt;
 pub use collect::{Collector, Inputs};

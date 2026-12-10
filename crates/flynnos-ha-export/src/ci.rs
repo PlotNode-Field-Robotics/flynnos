@@ -1008,6 +1008,7 @@ pub fn start(
         announce.clone(),
         finished.clone(),
         host.clone(),
+        None,
     )?;
     let interval = Duration::from_secs(cfg.interval_s);
     let publisher = std::thread::Builder::new()

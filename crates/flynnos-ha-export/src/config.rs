@@ -10,6 +10,8 @@
 //! topic_prefix = "flynnos/arcade"  # state and availability topics live under it
 //! discovery_prefix = "homeassistant"  # Home Assistant's MQTT discovery prefix
 //! portal_url = "https://portal.example.test/"  # optional; the device page's link to the Portal
+//! install_unit = "flynnos-update.service"  # optional; turns on HA's Install button (FT-310)
+//! latest_file = "/var/lib/flynnos/arcade-latest"  # optional; the newest signed build, `<sha> <epoch>`
 //! ```
 //!
 //! The password is never in this file: only the path of a file that holds it.
@@ -58,6 +60,14 @@ pub const KEYS: &[(&str, &str)] = &[
         "ha_export.portal_url",
         "https URL, default none; the Portal's address, shown as the Visit link on the FlynnOS device page in Home Assistant (no query, no fragment, no login in it; none means no link)",
     ),
+    (
+        "ha_export.install_unit",
+        "systemd service name like flynnos-update.service, default none; turns on the Install button in Home Assistant, which starts this one unit (the one inbound MQTT command); none means FlynnOS subscribes to nothing",
+    ),
+    (
+        "ha_export.latest_file",
+        "absolute path, default none; a file holding `<short sha> <build epoch>` of the newest signed build, so Home Assistant can show installed against latest (needs install_unit)",
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +82,11 @@ pub struct HaExport {
     pub discovery_prefix: String,
     /// The Portal's address, for the device page's link. `None`: no link.
     pub portal_url: Option<String>,
+    /// The systemd unit the Install button starts. `None`: no button, and
+    /// no subscription at all.
+    pub install_unit: Option<String>,
+    /// Where the newest signed build's stamp is read from.
+    pub latest_file: Option<PathBuf>,
 }
 
 impl Default for HaExport {
@@ -85,6 +100,8 @@ impl Default for HaExport {
             topic_prefix: DEFAULT_TOPIC_PREFIX.into(),
             discovery_prefix: DEFAULT_DISCOVERY_PREFIX.into(),
             portal_url: None,
+            install_unit: None,
+            latest_file: None,
         }
     }
 }
@@ -176,6 +193,18 @@ pub(crate) fn valid_portal_url(s: &str) -> bool {
             .all(|c| c.is_ascii_graphic() && !matches!(c, '?' | '#' | '\\' | '"' | '<' | '>'))
 }
 
+/// A systemd service name the Install button may start: `name.service`, plain
+/// characters only, not starting with `-` (it goes on a command line).
+pub(crate) fn valid_install_unit(s: &str) -> bool {
+    s.len() <= 100
+        && s.strip_suffix(".service").is_some_and(|n| {
+            !n.is_empty()
+                && !n.starts_with(['-', '.'])
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+        })
+}
+
 /// Parse the `[ha_export]` table (already taken out of the config file).
 pub fn parse(mut t: toml::Table) -> Result<HaExport, ConfigError> {
     let mut c = HaExport::default();
@@ -241,10 +270,32 @@ pub fn parse(mut t: toml::Table) -> Result<HaExport, ConfigError> {
         }
         c.portal_url = Some(u);
     }
+    if let Some(u) = string(&mut t, "install_unit")? {
+        if !valid_install_unit(&u) {
+            return Err(invalid(
+                "install_unit",
+                "a systemd service name like flynnos-update.service (letters, digits, - _ . @)",
+            ));
+        }
+        c.install_unit = Some(u);
+    }
+    if let Some(p) = string(&mut t, "latest_file")? {
+        let p = PathBuf::from(p);
+        if !p.is_absolute() {
+            return Err(invalid("latest_file", "an absolute path"));
+        }
+        c.latest_file = Some(p);
+    }
     if let Some(k) = t.keys().next() {
         return Err(ConfigError::Unknown(format!("ha_export.{k}")));
     }
     // Checks that look at the whole section.
+    if c.latest_file.is_some() && c.install_unit.is_none() {
+        return Err(invalid(
+            "latest_file",
+            "used together with install_unit (the update entity exists only with the Install button)",
+        ));
+    }
     if c.password_file.is_some() && c.username.is_none() {
         return Err(invalid(
             "password_file",
@@ -452,6 +503,40 @@ mod tests {
     }
 
     #[test]
+    fn install_unit_and_latest_file() {
+        let c = parse(table("")).unwrap();
+        assert_eq!(
+            (c.install_unit, c.latest_file),
+            (None, None),
+            "off by default"
+        );
+        let c = parse(table(
+            "install_unit = \"flynnos-update.service\"\nlatest_file = \"/var/lib/x/latest\"",
+        ))
+        .unwrap();
+        assert_eq!(c.install_unit.as_deref(), Some("flynnos-update.service"));
+        assert_eq!(c.latest_file, Some(PathBuf::from("/var/lib/x/latest")));
+        for bad in [
+            "install_unit = \"\"",
+            "install_unit = \".service\"",
+            "install_unit = \"flynnos-update\"",
+            "install_unit = \"flynnos-update.timer\"",
+            "install_unit = \"-x.service\"",
+            "install_unit = \"a b.service\"",
+            "install_unit = \"a;b.service\"",
+            "install_unit = \"a/b.service\"",
+            "install_unit = 3",
+            "install_unit = \"a.service\"\nlatest_file = \"relative\"",
+            "latest_file = \"/var/lib/x/latest\"",
+        ] {
+            assert!(
+                matches!(parse(table(bad)).unwrap_err(), ConfigError::Invalid { .. }),
+                "`{bad}` should be refused"
+            );
+        }
+    }
+
+    #[test]
     fn portal_url_is_https_only_and_plain() {
         assert_eq!(
             parse(table("")).unwrap().portal_url,
@@ -504,7 +589,7 @@ mod tests {
             let err = parse(table(&format!("{key} = 0.5"))).unwrap_err();
             assert!(matches!(err, ConfigError::Invalid { .. }), "{k}: {err:?}");
         }
-        assert_eq!(KEYS.len(), 8);
+        assert_eq!(KEYS.len(), 10);
     }
 
     fn scratch(name: &str) -> PathBuf {

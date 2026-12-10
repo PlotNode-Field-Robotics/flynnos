@@ -22,6 +22,9 @@ flynnos-tron = { path = "../flynnos-tron" }
 iotower = { path = "../iotower" }
 # The tickets plugin, registered by default.
 flynnos-tickets = { path = "../flynnos-tickets" }
+# Per-asset Home Assistant devices ([ha_export]): the asset readings and the
+# location rule, read-only (already in the tree through flynnos-mcp).
+flynnos-assets = { path = "../flynnos-assets" }
 # RECOGNIZER, the system monitor: read-only telemetry served at /system.
 recognizer = { path = "../recognizer" }
 # The MCP tools, served to local clients on the ledger's Unix socket
