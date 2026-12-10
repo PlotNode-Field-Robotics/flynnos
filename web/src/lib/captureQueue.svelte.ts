@@ -7,13 +7,14 @@
 // oldest first, each with the idempotency key it was made with.
 //
 // An answer decides what happens to an entry:
-//   - sent, or "already captured" (a replay, or 409): done, removed;
+//   - sent, or "already captured" (a 200 with replayed): done, removed;
 //   - unreachable, 5xx, 408, 429, or 401: kept, waiting; the pass stops so
 //     later captures never overtake it. It is tried again when the browser
 //     says it is online, when the person signs in, after a short wait, or on
 //     "Send now". A 401 does not clear the queue: only the person signing out
 //     does, after a warning (Security);
-//   - any other 4xx: the server will not take it as written. Kept, marked
+//   - any other 4xx, a 409 included (key reused with other text, or the write
+//     failed: nothing was written): the server will not take it as written. Kept, marked
 //     refused, with the reason; the person edits it or discards it. A
 //     refused entry never blocks the ones after it.
 //
@@ -158,7 +159,11 @@ let again = false;
 // eslint-disable-next-line svelte/prefer-svelte-reactivity
 const answers = new Map<number, { id: string | null; replayed: boolean }>();
 
+/** True from sign-out (the stop function of startQueue) until the next start. */
+let stopped = false;
+
 function retryLater() {
+  if (stopped) return;
   clearTimeout(timer);
   timer = setTimeout(() => void flush(), RETRY_MS);
 }
@@ -177,12 +182,6 @@ async function sendOne(e: QueuedCapture): Promise<boolean> {
   } catch (err) {
     if (gone()) return true;
     if (err instanceof ApiFailure) {
-      // 409 is the server saying this key was already used: it has the capture
-      if (err.status === 409) {
-        answers.set(e.n, { id: null, replayed: true });
-        await remove(e.n);
-        return true;
-      }
       if (err.status === 401) {
         queue.trouble = 'signed_out';
         return false;
@@ -245,9 +244,11 @@ export function flush(): Promise<void> {
  */
 export function startQueue(): () => void {
   const on = () => void flush();
+  stopped = false;
   addEventListener('online', on);
   void flush();
   return () => {
+    stopped = true;
     removeEventListener('online', on);
     clearTimeout(timer);
   };

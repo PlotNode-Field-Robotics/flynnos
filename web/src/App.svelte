@@ -102,7 +102,10 @@
   // The offline capture queue runs while signed in: it sends what waited (on
   // sign-in, when the browser is back online, after a pause). It is not
   // cleared by being signed out; only signing out on purpose clears it, after
-  // a warning (views/Security.svelte).
+  // a warning (views/Security.svelte). It survives a server-side sign-out while
+  // the Find index is cleared because every Portal session is Flynn (the one
+  // FLYNN principal) and the queued text is his own; the queue is only shown
+  // or sent while signed in.
   $effect(() => {
     if (!signedIn) return;
     return startQueue();

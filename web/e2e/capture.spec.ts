@@ -135,10 +135,10 @@ test('"Send now" tries again at once', async ({ page }) => {
   expect(state.captured.size).toBe(1);
 });
 
-test('an answer of "already captured" counts as sent (replay and 409)', async ({ page }) => {
+test('a replay (200) counts as sent, but a 409 is a refusal kept to edit or discard', async ({ page }) => {
   const state = await openShell(page, '/capture', { captureConflict: ['conflicted note'] });
   // two entries left from before: the server already has the first by its key,
-  // and answers 409 to the second
+  // and answers 409 (nothing written) to the second
   state.captured.set('portal-cap-seeded-1', 'FT-700');
   await page.evaluate(async () => {
     await new Promise<void>((resolve, reject) => {
@@ -160,11 +160,18 @@ test('an answer of "already captured" counts as sent (replay and 409)', async ({
   });
   await page.reload();
   await expect(page.getByRole('heading', { name: /Waiting to send/ })).toHaveCount(0);
-  await expect(page.getByRole('heading', { name: /Refused/ })).toHaveCount(0);
+  // the replay is gone; the 409 is kept as refused, with the server's reason
+  await expect(page.getByRole('heading', { name: 'Refused (1)' })).toBeVisible();
+  await expect(page.locator('[data-capture-refused] li')).toContainText('conflicted note');
+  await expect(page.locator('[data-capture-refused] li')).toContainText('idempotency_key_reused');
   expect(state.captureLog).toEqual([
     { subject: 'replayed note', key: 'portal-cap-seeded-1' },
     { subject: 'conflicted note', key: 'portal-cap-seeded-2' },
   ]);
+  expect((await held(page)).map((h) => [h.text, h.state])).toEqual([['conflicted note', 'refused']]);
+  // edit: it comes back to the box; sent again it gets a new key
+  await page.getByRole('button', { name: 'Edit: conflicted note' }).click();
+  await expect(page.getByRole('textbox', { name: 'Capture a thought' })).toHaveValue('conflicted note');
   expect(await held(page)).toEqual([]);
 });
 

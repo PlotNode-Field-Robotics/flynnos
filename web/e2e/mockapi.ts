@@ -51,7 +51,7 @@ export interface MockState {
   captureLog: { subject: string; key: string }[];
   /** Subjects the mock refuses with a 422 (nothing is filed). */
   captureRefuse: string[];
-  /** Subjects the mock answers 409 (the key was used before). */
+  /** Subjects the mock answers 409 idempotency_key_reused (nothing was written). */
   captureConflict: string[];
   /** Rows per /index page; 0 means all in one page. */
   pageSize: number;
@@ -426,7 +426,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         const subject = body.subject ?? '';
         state.captureLog.push({ subject, key });
         if (state.captureRefuse.includes(subject)) return json(route, 422, { error: 'bad_subject' });
-        if (state.captureConflict.includes(subject)) return json(route, 409, { error: 'key_reused' });
+        if (state.captureConflict.includes(subject)) return json(route, 409, { error: 'idempotency_key_reused' });
         const had = state.captured.get(key);
         if (had) return json(route, 200, { ok: true, replayed: true, created: [] });
         const id = `FT-${900 + state.captured.size}`;
