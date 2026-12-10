@@ -317,6 +317,23 @@ verify_on_start = true     # replay the whole hash chain at start
 # password_file = \"/etc/flynnos/mqtt-password\"   # chown flynnos, chmod 600
 # topic_prefix = \"flynnos/arcade\"
 # discovery_prefix = \"homeassistant\"
+
+# The Portal's Home tiles read these Home Assistant entities, and only these
+# (off while enabled is false; nothing shows until entities are listed).
+# Read-only: one WebSocket, subscribe only. The token is never written here:
+# token_file names a file that holds a long-lived token of a non-admin Home
+# Assistant user, owned by the service user (flynnos) and mode 0600. The port
+# has no default (the Yellow serves on 80).
+# [ha_read]
+# enabled = false
+# host = \"ha.example\"
+# port = 80
+# token_file = \"/etc/flynnos/ha-read-token\"   # chown flynnos, chmod 600
+#
+# [[ha_read.tile]]
+# id = \"power\"
+# label = \"Power\"
+# entities = [\"sensor.battery_percent\", { id = \"sensor.solar_power\", label = \"Solar\" }]
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -344,6 +361,9 @@ pub struct Config {
     pub ssh: SshSettings,
     /// `[ha_export]`: the Home Assistant status publisher. Off by default.
     pub ha_export: flynnos_ha_export::HaExport,
+    /// `[ha_read]`: the Home Assistant read path for the Portal tiles. Off
+    /// by default, and nothing shows until entities are allowlisted.
+    pub ha_read: flynnos_ha_read::HaRead,
     /// `[sextant]`: orientation (docs/design: sessions, gate, signed card).
     pub sextant: Sextant,
     /// `[records]`: checkpoints, rule scopes, who may update imports.
@@ -387,6 +407,7 @@ impl Default for Config {
             targets: flynnos_devices::health::seed_targets(),
             ssh: SshSettings::default(),
             ha_export: flynnos_ha_export::HaExport::default(),
+            ha_read: flynnos_ha_read::HaRead::default(),
             sextant: Sextant::default(),
             records: Records::default(),
         }
@@ -931,6 +952,15 @@ impl Config {
                     E::Invalid { key, want } => ConfigError::Invalid { key, want },
                 })?;
         }
+        if root.contains_key("ha_read") {
+            use flynnos_ha_read::config::ConfigError as E;
+            c.ha_read = flynnos_ha_read::config::parse(section(&mut root, "ha_read")?).map_err(
+                |e| match e {
+                    E::Unknown(k) => ConfigError::Unknown(k),
+                    E::Invalid { key, want } => ConfigError::Invalid { key, want },
+                },
+            )?;
+        }
         c.sextant = sextant(section(&mut root, "sextant")?)?;
         c.records = records(section(&mut root, "records")?)?;
 
@@ -996,6 +1026,13 @@ mod tests {
             } else if let Some(key) = k.strip_prefix("target[].") {
                 // checked by flynnos-devices (names the place, never `Unknown`)
                 format!("[[target]]\n{key} = 0.5")
+            } else if let Some(key) = k.strip_prefix("ha_read.tile[].") {
+                // everything else valid, so an unread key reaches the leftovers check
+                if key == "id" {
+                    "[[ha_read.tile]]\nid = 0.5".to_string()
+                } else {
+                    format!("[[ha_read.tile]]\nid = \"a\"\n{key} = 0.5")
+                }
             } else if let Some(key) = k.strip_prefix("remote.") {
                 format!("[remote]\npublic_url = \"https://m.example\"\n{key} = 0.5")
             } else {
@@ -1127,6 +1164,38 @@ mod tests {
     #[test]
     fn ha_export_keys_are_listed_for_gem() {
         for (k, help) in flynnos_ha_export::config::KEYS {
+            assert!(
+                KEYS.iter().any(|(kk, h)| kk == k && h == help),
+                "{k} is not in gem.rs KEYS with the same text"
+            );
+        }
+    }
+
+    #[test]
+    fn ha_read_is_off_by_default_and_parsed_when_present() {
+        let c = Config::parse("").unwrap();
+        assert!(!c.ha_read.enabled && c.ha_read.tiles.is_empty());
+        let c = Config::parse(
+            "[ha_read]\nenabled = true\nhost = \"ha.example\"\nport = 80\ntoken_file = \"/etc/t\"\n[[ha_read.tile]]\nid = \"power\"\nentities = [\"sensor.battery\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.ha_read.port, Some(80));
+        assert_eq!(c.ha_read.entity_ids(), vec!["sensor.battery"]);
+        assert_eq!(
+            Config::parse("[ha_read]\nnope = 1"),
+            Err(ConfigError::Unknown("ha_read.nope".into()))
+        );
+        // a token has no key here; only a file that holds it
+        assert!(matches!(
+            Config::parse("[ha_read]\ntoken = \"x\""),
+            Err(ConfigError::Unknown(_))
+        ));
+        assert!(Config::parse("ha_read = 1").is_err());
+    }
+
+    #[test]
+    fn ha_read_keys_are_listed_for_gem() {
+        for (k, help) in flynnos_ha_read::config::KEYS {
             assert!(
                 KEYS.iter().any(|(kk, h)| kk == k && h == help),
                 "{k} is not in gem.rs KEYS with the same text"

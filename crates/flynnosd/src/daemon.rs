@@ -41,6 +41,9 @@ pub struct Runtime {
     /// Portal sign-in, when `[portal] hosts` names a sign-in host. Shared by
     /// the Portal listener and the owner socket (which mints enrol links).
     pub portal_auth: Option<Arc<flynnos_portal_api::PortalAuth>>,
+    /// The Home tiles: the latest allowlisted Home Assistant values (empty
+    /// and "not configured" unless `[ha_read]` lists entities).
+    pub tiles: Arc<flynnos_ha_read::Tiles>,
 }
 
 /// How often the remote listener checks the config file for client changes.
@@ -64,6 +67,12 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     match crate::ha_export::start(rt, Arc::clone(&system)) {
         Ok(h) => handles.extend(h),
         Err(e) => logging::error("home assistant export off", &[("error", &e)]),
+    }
+    // Home Assistant read path for the Portal tiles: off unless `[ha_read]`
+    // is enabled with entities listed. The service runs on without it.
+    match crate::ha_read::start(rt) {
+        Ok(h) => handles.extend(h),
+        Err(e) => logging::error("home assistant read off", &[("error", &e)]),
     }
     match serve_mcp_socket(rt, Arc::clone(&system)) {
         Ok(h) => handles.push(h),
@@ -629,6 +638,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         local_root,
         sextant,
         portal_auth,
+        tiles: Arc::new(flynnos_ha_read::Tiles::new(&ctx.config.ha_read)),
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);

@@ -137,6 +137,8 @@ pub struct ApiState {
     pub(crate) commands: Arc<dyn Commands>,
     /// The item index behind `GET /api/v1/index` (`None`: 501 after the gate).
     pub(crate) index: Option<Arc<dyn crate::find::ItemIndex>>,
+    /// The Home tiles behind `GET /api/v1/tiles` (`None`: 501 after the gate).
+    pub(crate) tiles: Option<Arc<dyn crate::tiles::TileSource>>,
     hub: Arc<Hub>,
     build: BuildInfo,
     streams: Arc<Semaphore>,
@@ -161,6 +163,7 @@ impl ApiState {
             auth: None,
             commands: Arc::new(NoCommands),
             index: None,
+            tiles: None,
             hub,
             build,
             streams: Arc::new(Semaphore::new(MAX_STREAMS)),
@@ -192,6 +195,12 @@ impl ApiState {
     /// Where `GET /api/v1/index` reads the compact item index from.
     pub fn with_index(mut self, index: Arc<dyn crate::find::ItemIndex>) -> ApiState {
         self.index = Some(index);
+        self
+    }
+
+    /// Where `GET /api/v1/tiles` reads the Home tiles from.
+    pub fn with_tiles(mut self, tiles: Arc<dyn crate::tiles::TileSource>) -> ApiState {
+        self.tiles = Some(tiles);
         self
     }
 
@@ -240,6 +249,8 @@ pub fn router(state: ApiState) -> Router {
         // find and capture (stage 4): same gate, same page rules
         .route("/api/v1/index", any(crate::find::index))
         .route("/api/v1/capture", any(crate::find::capture))
+        // the Home tiles (stage 3): same gate, read only
+        .route("/api/v1/tiles", any(crate::tiles::tiles))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))

@@ -38,6 +38,9 @@ mod routes;
 mod serve;
 #[cfg(test)]
 mod test_support;
+mod tiles;
+#[cfg(test)]
+mod tiles_tests;
 
 pub use auth::{Audit, AuthError, Clock, PortalAuth, system_clock};
 pub use commands::{CommandReply, Commands, NoCommands};
@@ -50,6 +53,7 @@ pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice};
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
+pub use tiles::TileSource;
 
 /// The API version in every `health` and `build` answer.
 pub const API_VERSION: u32 = 1;

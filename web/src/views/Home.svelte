@@ -4,6 +4,7 @@
   // unless a real value moved (RL-16).
   import Empty from '../lib/Empty.svelte';
   import { buildId, status } from '../lib/status.svelte';
+  import Tiles from '../lib/Tiles.svelte'; // MOUNT POINT (Tiles, FT-261): see below
 
   const door = $derived(
     status.reach === 'up'
@@ -25,6 +26,8 @@
 <div class="home-grid">
   <div class="page">
     <h1>Home</h1>
+    <!-- MOUNT POINT (FT-261): the Home Assistant tiles row. Move it where Home wants it. -->
+    <Tiles />
     <ul class="tiles">
       <li class="tile" data-tone={door.tone}>
         <span class="label">The door</span>

@@ -1,0 +1,18 @@
+[package]
+name = "flynnos-ha-read"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Read-only Home Assistant feed for the Portal tiles: one WebSocket subscription limited to a config allowlist of entity ids, latest value only, labelled outside data. Sends nothing to Home Assistant except auth, subscribe_entities and ping."
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
+# Config parser, as in flynnosd: a generic table, no derive macros.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+
+[target.'cfg(unix)'.dependencies]
+# geteuid, for the token file's owner check; O_NONBLOCK for its open.
+libc = "0.2"
