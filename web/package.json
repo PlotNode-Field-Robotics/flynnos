@@ -15,6 +15,7 @@
     "lint": "eslint .",
     "size": "node scripts/size-report.mjs",
     "privacy": "node scripts/privacy-check.mjs",
+    "contrast": "node scripts/contrast-check.mjs",
     "serve:dist": "node scripts/serve-dist.mjs",
     "e2e": "playwright test"
   },

@@ -1,0 +1,160 @@
+import { expect, openShell, test } from './fixtures';
+
+// Appearance (FT-55): theme, text size and motion are chosen on More, kept in
+// this browser only, and applied before first paint on every screen. A CSP
+// violation (fixtures.ts) fails any of these tests, which is how the "no
+// inline script" rule is checked.
+
+const SCREENS = ['/', '/search', '/capture', '/assets', '/more', '/security'];
+const THEME_BG: Record<string, string> = {
+  'field-kit': 'rgb(14, 16, 20)',
+  'amber-bbs': 'rgb(12, 8, 3)',
+  'neon-tiling': 'rgb(9, 9, 18)',
+  daylight: 'rgb(246, 243, 236)',
+};
+
+const attr = (page: import('@playwright/test').Page, name: string) =>
+  page.evaluate((n) => document.documentElement.getAttribute(n), name);
+const bodyBg = (page: import('@playwright/test').Page) =>
+  page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+const rootPx = (page: import('@playwright/test').Page) =>
+  page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize));
+
+test('the default is Field Kit at the default size', async ({ page }) => {
+  await openShell(page, '/more');
+  expect(await attr(page, 'data-theme')).toBe('field-kit');
+  expect(await attr(page, 'data-size')).toBe('default');
+  expect(await bodyBg(page)).toBe(THEME_BG['field-kit']);
+  expect(await rootPx(page)).toBe(16);
+  const field = page.getByRole('button', { name: /Field Kit/ });
+  await expect(field).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('a theme choice sticks across reload and shows on every screen', async ({ page }) => {
+  await openShell(page, '/more');
+  for (const [id, name] of [
+    ['amber-bbs', /Amber BBS/],
+    ['neon-tiling', /Neon Tiling/],
+    ['daylight', /Daylight/],
+  ] as const) {
+    await page.getByRole('button', { name }).click();
+    await expect(page.getByRole('button', { name })).toHaveAttribute('aria-pressed', 'true');
+    expect(await attr(page, 'data-theme')).toBe(id);
+    expect(await bodyBg(page)).toBe(THEME_BG[id]);
+    await page.reload();
+    await expect(page.getByRole('main')).toBeVisible();
+    expect(await attr(page, 'data-theme')).toBe(id);
+    for (const path of SCREENS) {
+      await page.goto(path);
+      await expect(page.getByRole('main')).toBeVisible();
+      expect(await attr(page, 'data-theme'), path).toBe(id);
+      expect(await bodyBg(page), path).toBe(THEME_BG[id]);
+    }
+    await page.goto('/more');
+  }
+  // the browser-bar colour follows
+  await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#f6f3ec');
+  // and it is only on this device: it is in localStorage, nothing else
+  const stored = await page.evaluate(() => localStorage.getItem('flynnos.appearance'));
+  expect(JSON.parse(stored ?? '{}').theme).toBe('daylight');
+});
+
+test('the signed-out page wears the saved theme too', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('flynnos.appearance', JSON.stringify({ v: 1, theme: 'neon-tiling', size: 'large', motion: 'full' }));
+  });
+  await page.goto('/signin');
+  await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
+  expect(await attr(page, 'data-theme')).toBe('neon-tiling');
+  expect(await bodyBg(page)).toBe(THEME_BG['neon-tiling']);
+  expect(await rootPx(page)).toBeCloseTo(18.4, 1);
+});
+
+test('text size steps scale the whole page, persist, and keep the layout whole at the largest', async ({ page }) => {
+  await openShell(page, '/more');
+  const want: Record<string, number> = { small: 14.4, default: 16, large: 18.4, larger: 20.8, largest: 24 };
+  for (const [id, px] of Object.entries(want)) {
+    await page.locator(`[data-size-choice="${id}"]`).click();
+    expect(await attr(page, 'data-size')).toBe(id);
+    expect(await rootPx(page)).toBeCloseTo(px, 1);
+  }
+  // at the largest: reload keeps it, and no screen scrolls sideways
+  await page.reload();
+  expect(await attr(page, 'data-size')).toBe('largest');
+  await expect(page.locator('[data-size-choice="largest"]')).toHaveAttribute('aria-pressed', 'true');
+  for (const path of SCREENS) {
+    await page.goto(path);
+    await expect(page.getByRole('main')).toBeVisible();
+    expect(await rootPx(page), path).toBe(24);
+    const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    expect(wide, `${path} scrolls sideways at the largest size`).toBeLessThanOrEqual(1);
+  }
+  // the bottom bar (phone) still holds all five places inside the screen
+  const width = page.viewportSize()?.width ?? 0;
+  if (width < 900) {
+    const bar = page.getByRole('navigation', { name: 'Main (bottom bar)' });
+    for (const link of await bar.getByRole('link').all()) {
+      const box = await link.boundingBox();
+      expect(box).not.toBeNull();
+      expect((box?.x ?? -1) >= 0 && (box?.x ?? 0) + (box?.width ?? 0) <= width + 1).toBe(true);
+    }
+  }
+});
+
+test('the appearance controls are visible, named and at least 44 px', async ({ page }) => {
+  await openShell(page, '/more');
+  const section = page.getByRole('region', { name: 'Appearance' });
+  await expect(section).toBeVisible();
+  const buttons = await section.getByRole('button').all();
+  // 4 themes, 5 sizes, 2 motion settings
+  expect(buttons.length).toBe(11);
+  for (const b of buttons) {
+    await b.scrollIntoViewIfNeeded();
+    await expect(b).toBeVisible();
+    const box = await b.boundingBox();
+    expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
+    expect(box?.width ?? 0).toBeGreaterThanOrEqual(44);
+    expect((await b.innerText()).trim().length).toBeGreaterThan(0);
+  }
+});
+
+test('the saved look is on the page before the app starts (no flash)', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('flynnos.appearance', JSON.stringify({ v: 1, theme: 'amber-bbs', size: 'larger', motion: 'full' }));
+    // what <html> says at the first paint
+    new PerformanceObserver((list) => {
+      const w = window as unknown as { __atPaint?: string };
+      if (w.__atPaint === undefined && list.getEntries().length > 0) {
+        w.__atPaint = `${document.documentElement.getAttribute('data-theme')}/${document.documentElement.getAttribute('data-size')}`;
+      }
+    }).observe({ type: 'paint', buffered: true });
+  });
+  // the app's own script never runs: only public/theme-init.js can have set it
+  await page.route('**/_app/*.js', (route) => route.abort());
+  await page.goto('/');
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __atPaint?: string }).__atPaint)).toBe('amber-bbs/larger');
+  expect(await bodyBg(page)).toBe(THEME_BG['amber-bbs']);
+});
+
+test.describe('first visit follows the device, once', () => {
+  test.use({ colorScheme: 'light', reducedMotion: 'reduce' });
+
+  test('light scheme and reduced motion are the starting point, then the saved choice wins', async ({ page }) => {
+    await openShell(page, '/more');
+    expect(await attr(page, 'data-theme')).toBe('daylight');
+    expect(await attr(page, 'data-motion')).toBe('reduced');
+    // saved at once, so a later change of the device setting does not flip it
+    const stored = JSON.parse((await page.evaluate(() => localStorage.getItem('flynnos.appearance'))) ?? '{}');
+    expect(stored.theme).toBe('daylight');
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'no-preference' });
+    await page.reload();
+    await expect(page.getByRole('main')).toBeVisible();
+    expect(await attr(page, 'data-theme')).toBe('daylight');
+    expect(await attr(page, 'data-motion')).toBe('reduced');
+    // and the person can choose full motion on a device that asks for less
+    await page.locator('[data-motion-choice="full"]').click();
+    expect(await attr(page, 'data-motion')).toBe('full');
+    await page.reload();
+    expect(await attr(page, 'data-motion')).toBe('full');
+  });
+});

@@ -188,7 +188,7 @@
   .update {
     position: fixed;
     z-index: 30;
-    top: calc(var(--safe-t) + var(--sp-3) + 56px);
+    top: calc(var(--safe-t) + var(--sp-3) + 3.5rem);
     left: 50%;
     transform: translateX(-50%);
     display: flex;

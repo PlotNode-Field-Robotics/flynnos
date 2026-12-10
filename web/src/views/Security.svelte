@@ -313,7 +313,7 @@
     border: 1px solid var(--line-strong);
     background: var(--ink);
     color: var(--text);
-    font-size: 16px;
+    font-size: max(16px, 1rem);
   }
 
   .rows {
