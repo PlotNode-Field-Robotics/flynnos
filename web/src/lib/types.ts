@@ -129,6 +129,40 @@ export interface SecurityPage {
   tokens: TokenRow[];
 }
 
+/** One allowlisted Home Assistant entity inside a tile. */
+export interface TileEntity {
+  id: string;
+  label: string;
+  /** `ok`: fresh value; `stale`: last value, link not alive; `unavailable`/`unknown`: no value. */
+  status: 'ok' | 'stale' | 'unavailable' | 'unknown';
+  /** Home Assistant's state text; null unless `ok` or `stale`. */
+  state: string | null;
+  unit: string | null;
+  /** When Home Assistant last changed it (ms since the epoch), if known. */
+  changed_ms: number | null;
+}
+
+export interface TileRow {
+  id: string;
+  label: string;
+  /** `fresh`: link alive and a value; `stale`: grey, shows its age; `unknown`: no value. */
+  state: 'fresh' | 'stale' | 'unknown';
+  /** Seconds since Home Assistant was last heard, when stale. */
+  age_s: number | null;
+  entities: TileEntity[];
+}
+
+/** GET /api/v1/tiles (signed in). Values are outside data from Home Assistant. */
+export interface TilesResponse {
+  configured: boolean;
+  source: 'home_assistant';
+  provenance: 'outside';
+  link: 'off' | 'connecting' | 'up' | 'stale' | 'down';
+  now_ms: number;
+  heard_ms: number | null;
+  tiles: TileRow[];
+}
+
 // ---- /api/v1/home (crates/flynnos-portal-api, home.rs; data from flynnosd's portal_home.rs) ----
 
 export type Outcome = 'shipped' | 'decided' | 'opened' | 'stuck' | 'updated';

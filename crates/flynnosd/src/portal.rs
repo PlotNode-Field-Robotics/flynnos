@@ -320,6 +320,8 @@ pub fn start(
         stop.clone(),
     )
     .with_hosts(&cfg.hosts, cfg.listen.port());
+    // the Home tiles (stage 3), read from the Home Assistant reader's snapshot
+    state = state.with_tiles(Arc::new(crate::ha_read::TileView(Arc::clone(&rt.tiles))));
     // sign-in, when a host names it; otherwise DenyAll stays the gate
     if let Some(auth) = rt.portal_auth.as_ref() {
         state = state

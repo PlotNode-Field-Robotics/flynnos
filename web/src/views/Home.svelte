@@ -10,6 +10,7 @@
   import { ago, greeting } from '../lib/greeting';
   import { getDigest, getHealth, markCaughtUp, type LookBack } from '../lib/home';
   import { buildId, status } from '../lib/status.svelte';
+  import Tiles from '../lib/Tiles.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
   import type { DeviceHealth, DigestResponse, HealthStrip, Outcome } from '../lib/types';
 
@@ -204,6 +205,9 @@
   <div class="page">
     <h1>Home</h1>
     <p class="greeting" data-testid="greeting">{hello}</p>
+
+    <!-- Home Assistant tiles (FT-261): outside data, read only -->
+    <Tiles />
 
     <section aria-labelledby="h-digest" class="block">
       <h2 id="h-digest">Since you last looked</h2>

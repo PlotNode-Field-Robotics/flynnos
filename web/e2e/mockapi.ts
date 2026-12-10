@@ -36,6 +36,9 @@ export interface MockState {
   allowIds: string[];
   /** The allowCredentials of the last sign-in or re-check begin. */
   lastAllow: string[] | null;
+  /** The body and status GET /tiles answers with. */
+  tiles: unknown;
+  tilesStatus: number;
   /** What /api/v1/home answers (synthetic data). */
   home: HomeMock;
   /** The item index the mock serves (synthetic rows; `seq` is the ledger position of the last change). */
@@ -173,6 +176,17 @@ export function newState(over: Partial<MockState> = {}): MockState {
     discoverable: true,
     allowIds: [],
     lastAllow: null,
+    // nothing set up: the server's answer when [ha_read] lists no entity
+    tiles: {
+      configured: false,
+      source: 'home_assistant',
+      provenance: 'outside',
+      link: 'off',
+      now_ms: T0,
+      heard_ms: null,
+      tiles: [],
+    },
+    tilesStatus: 200,
     home: newHome(),
     epoch: 'e1',
     head: 10,
@@ -299,6 +313,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
     }
 
     switch (`${req.method()} ${path}`) {
+      case 'GET /tiles':
+        if (await deny()) return;
+        return json(route, state.tilesStatus, state.tiles);
       case 'GET /auth/security':
         if (await deny()) return;
         return json(route, 200, { passkeys: state.passkeys, sessions: state.sessions, tokens: state.tokens });

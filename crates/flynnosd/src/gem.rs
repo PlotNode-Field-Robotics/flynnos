@@ -463,4 +463,32 @@ pub const KEYS: &[(&str, &str)] = &[
         "ha_export.discovery_prefix",
         "string, default homeassistant; Home Assistant's MQTT discovery prefix",
     ),
+    (
+        "ha_read.enabled",
+        "true or false, default false; read allowlisted Home Assistant entities for the Portal tiles (read-only)",
+    ),
+    (
+        "ha_read.host",
+        "string, required when enabled; Home Assistant's host name or address (plain ws, LAN only)",
+    ),
+    (
+        "ha_read.port",
+        "integer 1 to 65535, required when enabled, no default; the port Home Assistant serves on (80 on the Yellow, 8123 elsewhere)",
+    ),
+    (
+        "ha_read.token_file",
+        "absolute path, required when enabled; a file holding only a long-lived token of a non-admin Home Assistant user, not readable by group or others",
+    ),
+    (
+        "ha_read.tile[].id",
+        "string, required: the tile's short id (a-z, 0-9, _ and -, up to 32); unique",
+    ),
+    (
+        "ha_read.tile[].label",
+        "string, default the id; the tile's title (up to 40 characters)",
+    ),
+    (
+        "ha_read.tile[].entities",
+        "list of Home Assistant entity ids (like sensor.battery_percent), each a string or { id, label }; the allowlist, at most 8 per tile and 64 in all; none listed = the tile shows nothing",
+    ),
 ];
