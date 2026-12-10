@@ -37,6 +37,7 @@
 //! listen = "127.0.0.1:8791"         # loopback only; the reverse proxy connects here
 //! web_dir = "/srv/flynnos-portal/current"  # optional: the web build in use (its build.json)
 //! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
+//! code_folder = "/work/repo"        # optional: the folder a ticket's Claude Code link opens in
 //!
 //! [sextant]                         # orientation: sessions, the freshness gate, the signed card
 //! gate = "warn"                     # off | warn | enforce (needs a restart)
@@ -222,6 +223,9 @@ pub struct Portal {
     /// The public host names the listener answers to besides the loopback
     /// names (lowercase, no port). Any other `Host` header is refused (421).
     pub hosts: Vec<String>,
+    /// The folder a ticket's "open in Claude Code" link starts the session in
+    /// (FT-196). Absent: the item answer carries no `code_link`.
+    pub code_folder: Option<String>,
 }
 
 pub use crate::gem::KEYS;
@@ -293,6 +297,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # listen = \"127.0.0.1:8791\"
 # web_dir = \"/srv/flynnos-portal/current\"   # optional: names the web build in use
 # hosts = [\"portal.example\"]               # Host names answered besides localhost
+# code_folder = \"/work/repo\"               # optional: where a ticket's Claude Code link opens
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
@@ -560,11 +565,21 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
         return Err(invalid("portal.hosts", want));
     }
     let hosts = hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect();
+    let code_folder = string(&mut t, "code_folder", "portal.code_folder")?;
+    if let Some(f) = &code_folder
+        && flynnos_items::code_link::code_link("FT-1", None, f).is_none()
+    {
+        return Err(invalid(
+            "portal.code_folder",
+            "an absolute folder path (no `..`, no hidden characters)",
+        ));
+    }
     no_leftovers(&t, "portal.")?;
     Ok(Portal {
         listen,
         web_dir,
         hosts,
+        code_folder,
     })
 }
 
@@ -1080,6 +1095,20 @@ mod tests {
         assert!(unknown(
             "[remote]\npublic_url = \"https://m.example\"\nno_such_key = 1"
         ));
+    }
+
+    #[test]
+    fn portal_code_folder_is_optional_and_must_be_a_safe_absolute_path() {
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"").unwrap();
+        assert_eq!(c.portal.unwrap().code_folder, None);
+        let c =
+            Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = \"/work/repo\"")
+                .unwrap();
+        assert_eq!(c.portal.unwrap().code_folder.as_deref(), Some("/work/repo"));
+        for bad in ["\"rel/dir\"", "\"/a/../b\"", "\"\"", "3"] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = {bad}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]
