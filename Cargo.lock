@@ -1130,6 +1130,7 @@ version = "0.1.0"
 dependencies = [
  "flynnos-copy",
  "libc",
+ "ring",
  "rustls",
  "serde_json",
  "toml",
@@ -1293,6 +1294,7 @@ dependencies = [
  "disc",
  "disc-sha256",
  "disc-store-file",
+ "flynnos-assets",
  "flynnos-auth",
  "flynnos-blobs",
  "flynnos-devices",
@@ -1306,6 +1308,7 @@ dependencies = [
  "flynnos-portal-api",
  "flynnos-preview",
  "flynnos-records",
+ "flynnos-recur",
  "flynnos-sextant",
  "flynnos-tickets",
  "flynnos-tron",
@@ -1469,6 +1472,7 @@ dependencies = [
  "flynnos-tickets",
  "flynnos-ui-core",
  "flynnosd",
+ "portal-drift",
  "portal-live",
  "skill-check",
 ]
@@ -2765,6 +2769,14 @@ dependencies = [
  "swash",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "portal-drift"
+version = "0.1.0"
+dependencies = [
+ "flynnosd",
+ "serde_json",
 ]
 
 [[package]]

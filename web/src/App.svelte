@@ -27,14 +27,18 @@
   import Approve from './views/Approve.svelte';
   import Capture from './views/Capture.svelte';
   import Enrol from './views/Enrol.svelte';
+  import Decisions from './views/Decisions.svelte';
   import Github from './views/Github.svelte';
   import Home from './views/Home.svelte';
+  import Loops from './views/Loops.svelte';
   import Item from './views/Item.svelte';
   import More from './views/More.svelte';
+  import Review from './views/Review.svelte';
   import Search from './views/Search.svelte';
   import Security from './views/Security.svelte';
   import SignIn from './views/SignIn.svelte';
   import Simple from './views/Simple.svelte';
+  import Work from './views/Work.svelte';
   import Views from './views/Views.svelte';
 
   onMount(() => {
@@ -223,10 +227,18 @@
       <More />
     {:else if route.view === 'security'}
       <Security />
+    {:else if route.view === 'work'}
+      <Work />
+    {:else if route.view === 'loops'}
+      <Loops />
+    {:else if route.view === 'decisions'}
+      <Decisions />
     {:else if route.view === 'github'}
       <Github />
     {:else if route.view === 'item'}
       <Item />
+    {:else if route.view === 'review'}
+      <Review />
     {:else if route.view === 'views'}
       <Views />
     {:else}

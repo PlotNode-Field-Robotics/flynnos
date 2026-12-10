@@ -20,7 +20,7 @@ export interface ItemField {
   prov?: Prov | null;
 }
 
-/** One attached file (PR #431's shape; the bytes are not in the answer). */
+/** One attached file (the bytes come from GET /api/v1/blob/{hash}, not the answer). */
 export interface ItemAttachment {
   link: string;
   /** 64 lowercase hex digits. */
@@ -148,6 +148,19 @@ export function getItem(id: string, signal?: AbortSignal): Promise<ItemResponse>
   return getJson<ItemResponse>(`/items/${encodeURIComponent(id)}`, signal);
 }
 
+/** The address of an attached file. The hash comes from the server and is plain hex. */
+export function blobHref(hash: string): string {
+  return `/api/v1/blob/${encodeURIComponent(hash)}`;
+}
+
+/** A byte count in plain words: "12 bytes", "3.4 KB", "2.0 MB". */
+export function sizeText(n: number): string {
+  if (n < 1024) return `${n} ${n === 1 ? 'byte' : 'bytes'}`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
 /** The tag that asks Claude to read an item's photos and PDFs. */
 export const READ_ME_TAG = 'read-me';
 
@@ -207,13 +220,6 @@ export const MARK: Record<ClaimMark, { word: string; means: string }> = {
   tested: { word: 'Tested', means: 'Tried and confirmed on the real equipment' },
   disputed: { word: 'Disputed', means: 'Sources or tests disagree about this' },
 };
-
-/** A file size in plain words. */
-export function sizeText(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
 
 export const WHAT: Record<string, string> = {
   created: 'Created',
