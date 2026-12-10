@@ -302,6 +302,8 @@ pub fn router(state: ApiState) -> Router {
         // the owner step-up (FT-466): a fresh passkey for one planned action
         .route("/api/v1/owner/begin", any(crate::owner::begin))
         .route("/api/v1/owner/finish", any(crate::owner::finish))
+        // photo to fact (stage 8): mark an item's photo or PDF for Claude
+        .route("/api/v1/items/{id}/read-me", any(crate::read_me::read_me))
         .route("/api/v1", any(gated_unknown))
         .route("/api/v1/{*rest}", any(api_rest))
         .route("/events", get(events))

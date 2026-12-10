@@ -51,6 +51,9 @@ mod item_tests;
 mod owner;
 #[cfg(test)]
 mod owner_tests;
+mod read_me;
+#[cfg(test)]
+mod read_me_tests;
 mod registry;
 #[cfg(test)]
 mod registry_tests;

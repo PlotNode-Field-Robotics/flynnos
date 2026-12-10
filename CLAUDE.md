@@ -42,7 +42,9 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Tests run on GitHub (Linux x86_64, Linux aarch64, macOS arm64). Locally,
+Tests run on GitHub (Linux x86_64 and aarch64 on every pull request; macOS arm64 on
+pushes to main and nightly, not on pull requests; a docs-only pull request skips
+the test legs). Locally,
 `cargo build`, `cargo fmt --check` and `cargo clippy` are enough. Commit
 `Cargo.lock` changes; CI uses `--locked`.
 
@@ -91,7 +93,7 @@ branch -> PR -> CI green -> one independent review -> merge.
 
 - Work on a branch; never push to `main`.
 - Open a PR linked to the Project. The one required check is `ci` (an aggregate
-  of fmt, clippy, tests on three platforms and cargo-deny).
+  of `checks` (fmt, cargo-deny, skill-check and the other small checks), clippy and the tests).
 - One independent review (a different agent or person than the author), then merge.
 - Background jobs (`virtual-arcade`, `nightly`) are never required checks. When
   one finds something it opens or updates an issue labelled `nightly`; triage
