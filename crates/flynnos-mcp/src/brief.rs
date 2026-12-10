@@ -24,7 +24,9 @@ use flynnos_sextant::card::{Card, CardInput, CardKey, CardSafe};
 use flynnos_sextant::footer::Safe;
 use flynnos_sextant::gate::GateMode;
 use flynnos_sextant::retract::{self, CheckState};
-use flynnos_sextant::rules::{NoRules, RuleRow, RuleSource, gather, rules_json, rules_v};
+use flynnos_sextant::rules::{
+    NoRules, RuleRow, RuleSource, RuleStrength, gather, rules_json, rules_v,
+};
 use flynnos_sextant::{AckResult, Ordered, RClass, Resolved, Retraction};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
@@ -83,6 +85,10 @@ pub struct BriefCfg {
     /// `(agent, scopes)`. Anyone not listed gets `["all"]`. A rule whose
     /// scope is a project id is added when that project is the `focus`.
     pub rule_scopes: Vec<(String, Vec<String>)>,
+    /// Which skills catalogue `skills/list` shows each principal (FT-171):
+    /// `(agent, "desk" | "worker")`. Anyone not listed (the phone, the
+    /// remote connector) gets none; `skills/get` still loads by URI.
+    pub skill_catalogues: Vec<(String, String)>,
     /// Open handoffs older than this many hours read as expired
     /// (`[records].handoff_expire_h`).
     pub handoff_expire_h: u64,
@@ -97,6 +103,9 @@ pub struct BriefCfg {
     /// Session handle to the model hash last sent to it (memory only: after a
     /// restart the model is simply sent again).
     model_sent: Arc<Mutex<HashMap<String, String>>>,
+    /// FT-442: session handle to the `rules_v` last sent in full (memory
+    /// only: after a restart the rules are simply sent again).
+    rules_sent: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Default for BriefCfg {
@@ -113,11 +122,13 @@ impl Default for BriefCfg {
             drift_quiet: flynnos_sextant::footer::DRIFT_QUIET,
             rules: Arc::new(NoRules),
             rule_scopes: default_rule_scopes(),
+            skill_catalogues: default_skill_catalogues(),
             handoff_expire_h: 72,
             card_key: None,
             keys: crate::keyid::KeyTable::default(),
             periscope_state: None,
             model_sent: Arc::default(),
+            rules_sent: Arc::default(),
         }
     }
 }
@@ -186,6 +197,21 @@ pub fn default_rule_scopes() -> Vec<(String, Vec<String>)> {
     v
 }
 
+/// The default skills catalogues: the desktop chats get the desk catalogue,
+/// the code surfaces (Claude Code, its hook, workers) the worker catalogue.
+pub fn default_skill_catalogues() -> Vec<(String, String)> {
+    [
+        ("code", "worker"),
+        ("desk-a", "desk"),
+        ("desk-b", "desk"),
+        ("hook", "worker"),
+        ("runner", "worker"),
+    ]
+    .into_iter()
+    .map(|(a, c)| (a.to_owned(), c.to_owned()))
+    .collect()
+}
+
 /// The rules of the daemon's own `card.json`: the live, owner-confirmed rule
 /// records of scope `all` (the file belongs to no surface in particular).
 pub fn card_file_rules(view: &View) -> Vec<RuleRow> {
@@ -205,6 +231,15 @@ pub fn scoped_rules(rows: Vec<RuleRow>, scopes: &[String], focus: Option<&str>) 
 }
 
 impl BriefCfg {
+    /// The skills catalogue `agent` is shown, if any.
+    pub fn catalogue_for(&self, agent: Option<&str>) -> Option<&str> {
+        let a = agent?;
+        self.skill_catalogues
+            .iter()
+            .find(|(n, _)| n == a)
+            .map(|(_, c)| c.as_str())
+    }
+
     /// The scopes `agent` gets (`["all"]` for anyone not listed).
     pub fn scopes_for(&self, agent: Option<&str>) -> Vec<String> {
         agent
@@ -318,6 +353,9 @@ struct Gathered {
     today: String,
     rules: Vec<RuleRow>,
     computed: retract::Computed,
+    /// Procedure loads told of a change by these retractions: (digest
+    /// loaded, digest current now).
+    proc_told: Vec<(String, Option<String>)>,
     you: Vec<Value>,
     others: Vec<Value>,
     needs: Vec<(String, Value)>,
@@ -534,6 +572,10 @@ where
         let mut open: Vec<Retraction> = Vec::new();
         if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
             retract::deliver(sx, sid, &g.computed, g.marker);
+            for (loaded, now) in &g.proc_told {
+                self.procedure_loads
+                    .told(sid, loaded, now.as_deref(), g.now);
+            }
             open = sx.open_retractions(sid);
         }
         let ack_open: Vec<Retraction> = open
@@ -677,8 +719,41 @@ where
                 )),
             );
         }
-        o.push("rules_v", json!(rules_v(&g.rules)));
-        o.push("rules", rules_json(&g.rules));
+        // FT-442: the full rules go once per session while `rules_v` is
+        // unchanged; a later brief (with `since`) lists only the safety-
+        // strength rules, which are never dropped. The card is unaffected.
+        let rv = rules_v(&g.rules);
+        let rules_unchanged = match (&sid, req.since) {
+            (Some(sid), Some(_)) if !is_new => cfg
+                .rules_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(sid)
+                .is_some_and(|h| *h == rv),
+            _ => false,
+        };
+        o.push("rules_v", json!(rv));
+        if rules_unchanged {
+            let safety: Vec<RuleRow> = g
+                .rules
+                .iter()
+                .filter(|r| r.strength() == RuleStrength::Safety)
+                .cloned()
+                .collect();
+            o.push("rules", rules_json(&safety));
+            o.push(
+                "rules_note",
+                json!(format!("rules unchanged, rules_v {rv}; safety rules only")),
+            );
+        } else {
+            if let Some(sid) = &sid {
+                cfg.rules_sent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(sid.clone(), rv.clone());
+            }
+            o.push("rules", rules_json(&g.rules));
+        }
         o.push("goal", json!(cfg.goal));
         o.push("marker", json!(marker_text));
         o.push("session", json!(sid));
@@ -1136,14 +1211,18 @@ where
         } else {
             format!("m:{floor}")
         };
+        // FT-412: `more` is a bool and `next_since` the marker, as in the log
+        // feeds. `more_call` is the old {tool, arguments} pointer, kept for
+        // one release.
         let mut changes = json!({"since": basis.map(marker_text), "total": total,
-            "shown": recent.len(), "recent": recent,
-            "more": if total > limit {
-                if lo == 0 { json!({"tool": "history", "arguments": {"limit": 50}}) }
-                else { json!({"tool": "history", "arguments": {"since": next_since, "limit": 50}}) }
-            } else { Value::Null }});
+            "shown": recent.len(), "recent": recent, "more": total > limit});
         if total > limit {
             changes["next_since"] = json!(next_since);
+            changes["more_call"] = if lo == 0 {
+                json!({"tool": "history", "arguments": {"limit": 50}})
+            } else {
+                json!({"tool": "history", "arguments": {"since": next_since, "limit": 50}})
+            };
         }
         let drift = (basis.is_some() && n_others as u64 >= self.brief_cfg.drift_quiet).then(|| {
             json!({"changes": n_others, "since": basis.map(marker_text),
@@ -1307,9 +1386,14 @@ where
             }
         }
 
-        let computed = match sid {
+        let mut computed = match sid {
             Some(s) => retract::compute(s, shown, v),
             None => retract::Computed::default(),
+        };
+        // a changed procedure is a retraction for whoever loaded it (FT-177)
+        let proc_told = match sid {
+            Some(s) => self.procedure_retractions(s, v, &mut computed),
+            None => Vec::new(),
         };
         let rules = self.rules_for(v, agent, focus_id.as_deref());
 
@@ -1321,6 +1405,7 @@ where
             today: self.cfg.time_zone.date(now),
             rules,
             computed,
+            proc_told,
             you,
             others,
             needs,

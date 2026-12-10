@@ -27,6 +27,10 @@ serde_json = "1"
 # for its base64url helper and the relying-party type.
 flynnos-auth = { path = "../flynnos-auth" }
 flynnos-webauthn = { path = "../flynnos-webauthn" }
+# Reason: the item index answer is gzip when the browser accepts it (a few
+# thousand titles shrink about five-fold); flate2 with the pure-Rust backend is
+# already in the tree through flynnos-blobs and flynnos-preview.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 # The software authenticator and the predictable Rng for the sign-in flow tests.

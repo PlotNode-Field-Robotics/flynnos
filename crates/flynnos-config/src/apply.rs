@@ -16,9 +16,11 @@
 
 use crate::model::{COMPONENTS, Component, Config, Problem, Table};
 use crate::plan::{self, Plan};
+use crate::record::{Change, FileChange, Recorder};
 use crate::store::{self, Generation, Lock, LockError, Pending, Store};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Where each generated file goes on this machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +109,12 @@ pub struct Opts {
     pub try_secs: Option<u32>,
     /// Unix seconds now (injected so tests need no sleep).
     pub now: i64,
+    /// Where the change is recorded before anything is written. With one,
+    /// `why` is required and a failed record means nothing is written.
+    pub recorder: Option<Arc<dyn Recorder>>,
+    /// Record after the change, best effort, and never block it (the deadman
+    /// revert: a revert must not wait for a ledger).
+    pub record_after: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -120,6 +128,8 @@ pub struct Outcome {
     /// Copies kept of what this replaced (the old flynnos.toml, a hand-edited
     /// generated file), so nothing is lost.
     pub saved: Vec<PathBuf>,
+    /// The ledger record's id, when the change was recorded.
+    pub record_id: Option<String>,
 }
 
 struct Desired {
@@ -285,6 +295,7 @@ fn commit_locked(
             written: vec![],
             try_deadline: None,
             saved: vec![],
+            record_id: None,
         });
     }
     if plan.needs_yes() && !o.approved {
@@ -296,16 +307,67 @@ fn commit_locked(
         ));
     }
 
-    // The deadman first: if we die half way, a revert is already owed.
     let number = store.next_number();
+    // RL-47: the ledger record comes first; no record, no write.
+    let change = |failed: Option<String>| Change {
+        kind: (if is_revert { "revert" } else { d.kind }).to_string(),
+        machine: env.machine.clone(),
+        author: env.author.clone(),
+        why: o.why.clone(),
+        generation: Some(number),
+        plan_hash: plan.hash.clone(),
+        files: plan
+            .files
+            .iter()
+            .map(|f| FileChange {
+                component: f.component.to_string(),
+                path: f.path.display().to_string(),
+                changed: f.changed,
+            })
+            .collect(),
+        settings: plan
+            .lines
+            .iter()
+            .map(|l| format!("{}.{} ({})", l.component, l.key, l.impact.label()))
+            .collect(),
+        rollback_of: d.rollback_of,
+        master_rewritten: write_master,
+        failed,
+    };
+    // after a failure past the first record, say so (best effort)
+    let say_failed = |what: &str| {
+        if let Some(r) = &o.recorder
+            && !o.record_after
+        {
+            let _ = r.record(&change(Some(what.to_string())));
+        }
+    };
+    let mut record_id = None;
+    if let Some(r) = o.recorder.as_ref().filter(|_| !o.record_after) {
+        if o.why.trim().is_empty() {
+            return Err(Error::Other(
+                "a recorded change needs a reason: add --why \"...\"; nothing was written".into(),
+            ));
+        }
+        record_id = Some(r.record(&change(None)).map_err(|e| {
+            Error::Other(format!(
+                "the ledger record failed: {e}; nothing was written"
+            ))
+        })?);
+    }
+
+    // The deadman first: if we die half way, a revert is already owed.
     let mut try_deadline = None;
     if let (Some(secs), Some(back)) = (o.try_secs, cur) {
         let deadline = o.now + i64::from(secs);
-        store.set_pending(&Pending {
+        if let Err(e) = store.set_pending(&Pending {
             generation: number,
             revert_to: back,
             deadline,
-        })?;
+        }) {
+            say_failed(&format!("the --try marker could not be written: {e}"));
+            return Err(e.into());
+        }
         try_deadline = Some(deadline);
     }
 
@@ -332,6 +394,9 @@ fn commit_locked(
                 if d.kind != "apply" || !same_as_gen {
                     saved.push(store.save_copy(&format!("{}.toml", f.component), b)?);
                 }
+            }
+            if let Some(b) = &before {
+                saved.push(store::keep_prev(&f.path, b)?);
             }
             store::write_atomic(&f.path, f.text.as_bytes(), f.new_mode)?;
             done.push((f.path.clone(), before));
@@ -363,6 +428,8 @@ fn commit_locked(
         if try_deadline.is_some() {
             store.clear_pending();
         }
+        // the first record said "applying"; say it did not finish
+        say_failed(&e.to_string());
         return Err(Error::Other(format!(
             "{e}; the earlier files were put back"
         )));
@@ -383,7 +450,10 @@ fn commit_locked(
         kind: kind.into(),
         machine: env.machine.clone(),
         author: env.author.clone(),
-        why: o.why.clone(),
+        why: match &record_id {
+            Some(id) => format!("{} [ledger {id}]", o.why),
+            None => o.why.clone(),
+        },
         rollback_of: d.rollback_of,
         plan_hash: plan.hash.clone(),
         master: d.master,
@@ -393,18 +463,33 @@ fn commit_locked(
             .map(|c| (c.name.to_string(), c.text.clone()))
             .collect(),
     };
-    store.record(&g)?;
+    if let Err(e) = store.record(&g) {
+        say_failed(&format!(
+            "the files were written but the generation could not be recorded: {e}"
+        ));
+        return Err(e.into());
+    }
+    if o.record_after
+        && let Some(r) = &o.recorder
+    {
+        match r.record(&change(None)) {
+            Ok(id) => record_id = Some(id),
+            Err(e) => eprintln!("flynnos: warning: the ledger record of this change failed: {e}"),
+        }
+    }
     Ok(Outcome {
         plan,
         generation: Some(number),
         written,
         try_deadline,
         saved,
+        record_id,
     })
 }
 
 /// Go back to the generation a waiting `--try` was made from (the caller
 /// holds the lock and has just read `p` under it), recorded as a `revert`.
+#[allow(clippy::too_many_arguments)]
 fn do_revert(
     env: &Env,
     store: &Store,
@@ -412,15 +497,36 @@ fn do_revert(
     p: &Pending,
     now: i64,
     why: String,
+    rec: Option<Arc<dyn Recorder>>,
+    force: bool,
 ) -> Result<Option<u32>, Error> {
     let g = store.load(p.revert_to)?;
     let d = from_generation(&g, "rollback")?;
-    let o = Opts {
+    let mut o = Opts {
         why,
         approved: true,
         now,
+        // revert-now records first; the deadman records after the fact and
+        // never blocks the way back
+        recorder: rec,
+        record_after: !force,
         ..Opts::default()
     };
+    if force && o.recorder.is_some() {
+        match commit_locked(env, store, lock, from_generation(&g, "rollback")?, &o, true) {
+            Err(Error::Other(m)) if m.contains("ledger record failed") => {
+                eprintln!(
+                    "flynnos: WARNING: {m}; going back WITHOUT a ledger record because the way back must not wait"
+                );
+                o.recorder = None;
+            }
+            other => {
+                let out = other?;
+                store.clear_pending();
+                return Ok(out.generation);
+            }
+        }
+    }
     let out = commit_locked(env, store, lock, d, &o, true)?;
     store.clear_pending();
     Ok(out.generation)
@@ -432,15 +538,40 @@ fn do_revert(
 /// or doubled watcher acts on the marker as it is now, never on an old one.
 /// `Err(Busy)` means try again.
 pub fn revert_due(env: &Env, now: i64) -> Result<Option<u32>, Error> {
-    revert_inner(env, now, false)
+    revert_inner(env, now, false, None)
+}
+
+/// `revert_due` that records the revert in the ledger after the fact
+/// (best effort, never blocking).
+pub fn revert_due_with(
+    env: &Env,
+    now: i64,
+    rec: Option<Arc<dyn Recorder>>,
+) -> Result<Option<u32>, Error> {
+    revert_inner(env, now, false, rec)
 }
 
 /// `flynnos revert-now`: abort a waiting `--try` and go back at once.
 pub fn revert_now(env: &Env, now: i64) -> Result<Option<u32>, Error> {
-    revert_inner(env, now, true)
+    revert_inner(env, now, true, None)
 }
 
-fn revert_inner(env: &Env, now: i64, force: bool) -> Result<Option<u32>, Error> {
+/// `revert_now` that records first, and goes back with a loud warning
+/// without a record only if the ledger service is down.
+pub fn revert_now_with(
+    env: &Env,
+    now: i64,
+    rec: Option<Arc<dyn Recorder>>,
+) -> Result<Option<u32>, Error> {
+    revert_inner(env, now, true, rec)
+}
+
+fn revert_inner(
+    env: &Env,
+    now: i64,
+    force: bool,
+    rec: Option<Arc<dyn Recorder>>,
+) -> Result<Option<u32>, Error> {
     let store = Store::new(&env.state_dir);
     let lock = store.lock_wait(2)?;
     let Some(p) = store.pending() else {
@@ -457,11 +588,16 @@ fn revert_inner(env: &Env, now: i64, force: bool) -> Result<Option<u32>, Error> 
     } else {
         format!("--try of generation {} ran out", p.generation)
     };
-    do_revert(env, &store, &lock, &p, now, why)
+    do_revert(env, &store, &lock, &p, now, why, rec, force)
 }
 
 /// `flynnos keep`: the `--try` stays. Too late if its time has run out.
 pub fn keep(env: &Env, now: i64) -> Result<u32, Error> {
+    keep_with(env, now, None)
+}
+
+/// `keep`; a too-late revert is recorded after the fact when `rec` is given.
+pub fn keep_with(env: &Env, now: i64, rec: Option<Arc<dyn Recorder>>) -> Result<u32, Error> {
     let store = Store::new(&env.state_dir);
     let lock = store.lock_wait(LOCK_WAIT_SECS)?;
     let Some(p) = store.pending() else {
@@ -475,6 +611,8 @@ pub fn keep(env: &Env, now: i64) -> Result<u32, Error> {
             &p,
             now,
             format!("--try of generation {} ran out", p.generation),
+            rec,
+            false,
         )?;
         return Err(Error::Other(format!(
             "too late: the --try ran out and went back (generation {})",
@@ -490,4 +628,16 @@ pub fn keep(env: &Env, now: i64) -> Result<u32, Error> {
 pub fn try_left(env: &Env, now: i64) -> Option<(u32, i64)> {
     let p = Store::new(&env.state_dir).pending()?;
     Some((p.generation, p.deadline - now))
+}
+
+/// The systemd units to restart after a change, when the caller asked for a
+/// restart: flynnosd if its file was written. (Reload needs nothing here:
+/// flynnosd notices `[remote.client]` edits by itself; the plan says which
+/// lines need a restart.)
+pub fn units_to_restart(written: &[PathBuf], targets: &Targets) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if written.contains(&targets.flynnosd) {
+        v.push("flynnosd.service");
+    }
+    v
 }
