@@ -450,6 +450,14 @@ mod tests {
         }
     }
 
+    /// An agent connection to upload with: writes need an agent identity.
+    fn uploader() -> Ident {
+        Ident::local(Some(flynnos_items::model::Actor {
+            agent: "desk-a".into(),
+            session: "desk-a-s1".into(),
+        }))
+    }
+
     impl T {
         fn run(&self, mode: &str, ops: Value, key: &str) -> CommandReply {
             let body = json!({"v": 1, "mode": mode, "ops": ops, "idempotency_key": key});
@@ -466,9 +474,12 @@ mod tests {
             let r = self
                 .cmds
                 .core
-                .call("upload", args.as_object().cloned(), &Ident::local(None));
+                .call("upload", args.as_object().cloned(), &uploader());
             let sc = r.structured_content.unwrap();
-            sc["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned()
+            sc["data"]["blobs"][0]["blob"]
+                .as_str()
+                .unwrap_or_else(|| panic!("upload refused: {sc}"))
+                .to_owned()
         }
 
         fn head(&self) -> Option<(u64, String)> {
