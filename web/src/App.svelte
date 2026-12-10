@@ -22,6 +22,7 @@
   } from './lib/status.svelte';
   import Enrol from './views/Enrol.svelte';
   import Home from './views/Home.svelte';
+  import Item from './views/Item.svelte';
   import More from './views/More.svelte';
   import Search from './views/Search.svelte';
   import Security from './views/Security.svelte';
@@ -159,6 +160,8 @@
       <More />
     {:else if route.view === 'security'}
       <Security />
+    {:else if route.view === 'item'}
+      <Item />
     {:else}
       <div class="lost">
         <h1>Not found</h1>

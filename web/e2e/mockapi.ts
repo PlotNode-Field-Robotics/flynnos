@@ -45,6 +45,10 @@ export interface MockState {
   epoch: string;
   head: number;
   items: MockItem[];
+  /** What GET /items/{id} answers, by id (synthetic); an id not here is a 404. */
+  detail: Record<string, unknown>;
+  /** Answer every /items call with a 500. */
+  itemFail: boolean;
   /** Captures received: idempotency key to the id given. */
   captured: Map<string, string>;
   /** Rows per /index page; 0 means all in one page. */
@@ -195,6 +199,53 @@ export function newState(over: Partial<MockState> = {}): MockState {
       { id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light', status: 'doing', tags: ['house'], updated: T0 + 86_400_000, v: 'v:1', seq: 4 },
       { id: 'CDX-1', kind: 'article', title: 'Synthetic generator manual notes', tags: ['generator'], updated: T0 + 2 * 86_400_000, v: 'v:1', seq: 5 },
     ],
+    detail: {
+      'FT-1': {
+        id: 'FT-1',
+        kind: 'task',
+        v: 'v:2',
+        title: 'Change the synthetic generator oil',
+        created: T0,
+        updated: T0 + 3_600_000,
+        closed: null,
+        provenance: { by: 'desk-a', prov: 'agent' },
+        fields: [
+          { name: 'title', type: 'text', value: 'Change the synthetic generator oil' },
+          { name: 'status', type: 'enum', value: 'open' },
+          // markup-looking text must show as text, never run
+          { name: 'body', type: 'text', value: 'Use <b>synthetic</b> oil <img src=x onerror="window.__pwned=1">' },
+          { name: 'tags', type: 'list', value: ['generator', 'maintenance'] },
+          { name: 'steps', type: 'checklist', value: [{ text: 'drain', done: true }, { text: 'refill', done: false }] },
+        ],
+        parent: { id: 'FT-9', kind: 'epic', title: 'Synthetic upkeep' },
+        children: [{ id: 'FT-3', kind: 'task', title: 'Buy synthetic filter' }],
+        links: [
+          { ty: 'blocks', dir: 'out', id: 'FT-2', kind: 'task', title: 'Replace the synthetic porch light' },
+          { ty: 'references', dir: 'out', ref: 'url:https://example.test/manual', external: true },
+        ],
+        history: [
+          { seq: 9, t: T0 + 3_600_000, by: 'flynn', prov: 'flynn', what: 'changed', fields: ['status'], why: [] },
+          { seq: 5, t: T0, by: 'desk-a', prov: 'agent', what: 'created', fields: [], why: ['Found in the synthetic manual'] },
+          { seq: 4, t: T0 - 1000, by: 'conn:synthetic', prov: 'outside', what: 'tagged', fields: ['tags'], why: [] },
+        ],
+      },
+      'FT-2': {
+        id: 'FT-2',
+        kind: 'task',
+        v: 'v:1',
+        title: 'Replace the synthetic porch light',
+        created: T0,
+        updated: T0,
+        closed: null,
+        provenance: { by: 'flynn', prov: 'flynn' },
+        fields: [{ name: 'title', type: 'text', value: 'Replace the synthetic porch light' }],
+        parent: null,
+        children: [],
+        links: [],
+        history: [],
+      },
+    },
+    itemFail: false,
     captured: new Map(),
     pageSize: 0,
     indexGate: null,
@@ -310,6 +361,15 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
     };
     if (req.method() === 'POST' && req.headers()['content-type'] !== 'application/json') {
       return json(route, 415, { error: 'json_only' });
+    }
+
+    if (req.method() === 'GET' && path.startsWith('/items/')) {
+      if (await deny()) return;
+      if (state.itemFail) return json(route, 500, { error: 'internal' });
+      const id = decodeURIComponent(path.slice('/items/'.length));
+      if (!/^[A-Z]{1,3}-[0-9]{1,12}$/.test(id)) return json(route, 400, { error: 'bad_id' });
+      const found = state.detail[id];
+      return found ? json(route, 200, found) : json(route, 404, { error: 'not_found' });
     }
 
     switch (`${req.method()} ${path}`) {

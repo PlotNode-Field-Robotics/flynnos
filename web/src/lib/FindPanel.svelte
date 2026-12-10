@@ -7,6 +7,7 @@
   import { isEnabled, actions, shortcutLabel, type ActionSpec } from './actions.svelte';
   import { ApiFailure, postJson } from './api';
   import { day, parseQuery, searchItems } from './find';
+  import { itemHref, openItem } from './router.svelte';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from './localIndex.svelte';
 
   let {
@@ -183,7 +184,11 @@
     {#if card}
       <section class="card" aria-label="Best match" data-find-card={card.id}>
         <div class="line">
-          <span class="id mono">{card.id}</span>
+          <a class="id mono" href={itemHref(card.id)} onclick={(e) => {
+            onrun?.();
+            openItem(e, card.id);
+          }}
+          data-find-open>{card.id}</a>
           <span class="chip">{card.kind}</span>
           {#if card.status}<span class="chip live">{card.status}</span>{/if}
         </div>
