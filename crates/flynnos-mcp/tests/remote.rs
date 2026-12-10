@@ -1188,6 +1188,15 @@ async fn the_scoped_profile_refuses_the_rest_even_when_sent() {
         let (h, sid) = (&h, &sid);
         async move { h.call(at, sid, name, args, &[]).await }
     };
+    // seed FT-1 through the door's own capture, and remember how it stands
+    let seed = call(
+        "apply",
+        json!({"ops":[{"op":"capture","title":"seed"}],"idempotency_key":"key-scoped-0009"}),
+    )
+    .await;
+    assert_eq!(seed["isError"], json!(false), "{seed}");
+    let before = call("get", json!({"ids":["FT-1"],"view":"full"})).await;
+    assert!(before.to_string().contains("FT-1"), "{before}");
     // tools off the list
     assert_not_on_this_door(&call("plan", json!({"ops":[{"op":"capture","title":"x"}]})).await);
     assert_not_on_this_door(
@@ -1219,6 +1228,11 @@ async fn the_scoped_profile_refuses_the_rest_even_when_sent() {
         json!([{"op":"device","device":"d","action":"a","args":{},"why":"w"}]),
         json!([{"op":"for_each","values":["FT-1"],"template":{"op":"close","id":"{value}"}}]),
         json!([{"op":"capture","title":"x"},{"op":"close","id":"FT-1"}]),
+        // a for_each inside a for_each, with a close at the bottom
+        json!([{"op":"for_each","values":["FT-1"],"template":{"op":"for_each","values":["FT-1"],"template":{"op":"close","id":"{value}"}}}]),
+        // ops that is not a list
+        json!({"op":"close","id":"FT-1"}),
+        json!("close"),
     ]
     .into_iter()
     .enumerate()
@@ -1237,9 +1251,12 @@ async fn the_scoped_profile_refuses_the_rest_even_when_sent() {
         )
         .await,
     );
-    // nothing was written by any of it
+    // nothing was written by any of it: FT-1 is exactly as it was (same
+    // version, same fields) and no second item appeared
+    let after = call("get", json!({"ids":["FT-1"],"view":"full"})).await;
+    assert_eq!(before, after, "FT-1 changed");
     let f = call("find", json!({"queries":[{"state":"any"}]})).await;
-    assert!(!f.to_string().contains("FT-1"), "{f}");
+    assert!(!f.to_string().contains("FT-2"), "{f}");
 }
 
 #[tokio::test]

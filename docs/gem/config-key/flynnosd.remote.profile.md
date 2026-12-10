@@ -18,6 +18,6 @@ public_url = "https://mcp.example"
 profile = "scoped"
 ```
 
-The profile is read when the service starts, so a change needs a restart. Change it with `flynnos apply` as `[service.remote] profile = "scoped"` (opening or changing remote access needs Flynn's yes, and the preview marks it `RESTART`); `flynnos rollback` puts it back. Any other value is an error that names the key.
+The profile is read when the service starts, so a change needs a restart. Change it with `flynnos apply` as `[service.remote] profile = "scoped"` (any `[service.remote]` change is marked `NEEDS-YES` in the preview, so it waits for Flynn's yes; the preview does not say RESTART, but the restart is still needed: flynnosd logs "remote.profile changed; restart to apply" if the file changes while it runs); `flynnos rollback` puts it back. Any other value is an error that names the key.
 
 Why: a remote session should be able to read and drop ideas into the inbox from a phone, while planning, claiming, uploading and every other write stay on the SSH door where the key is restricted and the actions are audited.
