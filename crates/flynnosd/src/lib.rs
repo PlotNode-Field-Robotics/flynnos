@@ -33,6 +33,7 @@ pub mod portal_item;
 pub mod previews;
 pub mod secrets;
 pub mod sextant;
+pub mod sshpolicy;
 pub mod store;
 pub mod up;
 pub mod verify;
