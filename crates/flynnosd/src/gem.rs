@@ -23,7 +23,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "verify",
         "verify",
-        "custody check, read-only: re-hash the DISC chain, check every blob against its sha256, compare the head with every witness; exit 0 ok, 1 on any mismatch",
+        "custody check, read-only: re-hash the DISC chain, check every blob against its sha256, check every signed checkpoint against the chain, compare the head with every witness; exit 0 ok, 1 on any mismatch",
     ),
     (
         "export",
@@ -356,6 +356,14 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "records.rule_scopes",
         "table of principal = list of scopes (all, code, pm or PJ-n), default desk-a/desk-b/phone all+pm, code/hook/runner all+code",
+    ),
+    (
+        "custody.origin",
+        "log name (signed-note key name: no spaces, no +, up to 200 characters, not starting with flynnos-card), default flynnos/disc: the origin line of every signed checkpoint and the name of its key",
+    ),
+    (
+        "custody.checkpoint_every",
+        "1..10000000 records, default 1000: a signed checkpoint every this many records, plus one a day regardless",
     ),
     (
         "device[].id",
