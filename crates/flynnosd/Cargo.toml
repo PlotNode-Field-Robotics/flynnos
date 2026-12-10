@@ -14,6 +14,8 @@ disc-store-file = { path = "../disc-store-file" }
 flynnos-platform = { path = "../flynnos-platform" }
 # The kernel: flynnosd opens the store through it and never writes itself.
 flynnos-items = { path = "../flynnos-items" }
+# The item page reads attachment links (a workspace crate, no new outside code).
+flynnos-links = { path = "../flynnos-links" }
 flynnos-tron = { path = "../flynnos-tron" }
 # I/O TOWER: the shared log feed (M-2). Its journald and usb adapters start
 # here when the machine has them.
@@ -69,5 +71,3 @@ flynnosd = { path = ".", features = ["test-owner-uid"] }
 flynnos-auth = { path = "../flynnos-auth", features = ["test-util"] }
 # The integration tests fill a ledger with item records before the daemon starts.
 flynnos-items = { path = "../flynnos-items", features = ["test-writer"] }
-# The item page tests build link records by hand (a workspace crate, no new dependency).
-flynnos-links = { path = "../flynnos-links" }
