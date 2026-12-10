@@ -80,6 +80,8 @@ fn the_surface_covers_every_kind_with_unique_paths() {
         "ui-lens",
         "config-key",
         "web-screen",
+        "mcp-prompt",
+        "mcp-resource",
     ] {
         assert!(all.iter().any(|i| i.kind == kind), "no {kind} items");
     }

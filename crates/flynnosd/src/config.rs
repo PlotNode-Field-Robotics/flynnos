@@ -23,6 +23,7 @@
 //! listen = "127.0.0.1:8790"         # loopback only
 //! public_url = "https://mcp.example"
 //! grant_max_days = 365              # absolute grant lifetime; 0 = none
+//! profile = "full"                  # full | scoped (reads, comment, capture only)
 //!
 //! [[remote.client]]                 # one per client app
 //! client_id = "https://…"           # the exact CIMD URL
@@ -37,6 +38,7 @@
 //! listen = "127.0.0.1:8791"         # loopback only; the reverse proxy connects here
 //! web_dir = "/srv/flynnos-portal/current"  # optional: the web build in use (its build.json)
 //! hosts = ["portal.example"]        # Host names answered besides localhost (the proxy passes the public name)
+//! code_folder = "/work/repo"        # optional: the folder a ticket's Claude Code link opens in
 //!
 //! [sextant]                         # orientation: sessions, the freshness gate, the signed card
 //! gate = "warn"                     # off | warn | enforce (needs a restart)
@@ -201,7 +203,21 @@ pub struct Remote {
     pub listen: SocketAddr,
     pub public_url: String,
     pub grant_max_days: u32,
+    /// What tools the remote door offers (`remote.profile`, FT-138).
+    pub profile: RemoteProfile,
     pub clients: Vec<ClientConfig>,
+}
+
+/// `remote.profile`: the tool set behind the remote door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RemoteProfile {
+    /// Every tool the grant's scopes allow (the behaviour before the key
+    /// existed, and the default).
+    #[default]
+    Full,
+    /// Reads, `comment` and `apply` with capture ops only; the rest is on
+    /// the SSH door.
+    Scoped,
 }
 
 impl Remote {
@@ -222,6 +238,9 @@ pub struct Portal {
     /// The public host names the listener answers to besides the loopback
     /// names (lowercase, no port). Any other `Host` header is refused (421).
     pub hosts: Vec<String>,
+    /// The folder a ticket's "open in Claude Code" link starts the session in
+    /// (FT-196). Absent: the item answer carries no `code_link`.
+    pub code_folder: Option<String>,
 }
 
 pub use crate::gem::KEYS;
@@ -258,6 +277,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # listen = \"127.0.0.1:8790\"          # loopback only; the tunnel connects here
 # public_url = \"https://mcp.example\"
 # grant_max_days = 365
+# profile = \"full\"                    # full | scoped: scoped offers reads, comment and capture only
 #
 # [up]                               # the Up checker (docs/design/plugins.md)
 # interval_s = 30                    # 30..60
@@ -293,6 +313,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # listen = \"127.0.0.1:8791\"
 # web_dir = \"/srv/flynnos-portal/current\"   # optional: names the web build in use
 # hosts = [\"portal.example\"]               # Host names answered besides localhost
+# code_folder = \"/work/repo\"               # optional: where a ticket's Claude Code link opens
 #
 # Records: the mechanical checkpoint and who may update imported decisions
 # (defaults shown). A session that wrote and was quiet this long gets one.
@@ -560,11 +581,21 @@ fn portal(mut t: toml::Table) -> Result<Portal, ConfigError> {
         return Err(invalid("portal.hosts", want));
     }
     let hosts = hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect();
+    let code_folder = string(&mut t, "code_folder", "portal.code_folder")?;
+    if let Some(f) = &code_folder
+        && flynnos_items::code_link::code_link("FT-1", None, f).is_none()
+    {
+        return Err(invalid(
+            "portal.code_folder",
+            "an absolute folder path (no `..`, no hidden characters)",
+        ));
+    }
     no_leftovers(&t, "portal.")?;
     Ok(Portal {
         listen,
         web_dir,
         hosts,
+        code_folder,
     })
 }
 
@@ -592,6 +623,11 @@ fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
             ));
         }
     };
+    let profile = match string(&mut t, "profile", "remote.profile")?.as_deref() {
+        None | Some("full") => RemoteProfile::Full,
+        Some("scoped") => RemoteProfile::Scoped,
+        Some(_) => return Err(invalid("remote.profile", "full or scoped")),
+    };
     let clients = match t.remove("client") {
         None => vec![],
         Some(toml::Value::Array(a)) => a
@@ -610,6 +646,7 @@ fn remote(mut t: toml::Table) -> Result<Remote, ConfigError> {
         listen,
         public_url,
         grant_max_days,
+        profile,
         clients,
     };
     r.engine()
@@ -1083,6 +1120,20 @@ mod tests {
     }
 
     #[test]
+    fn portal_code_folder_is_optional_and_must_be_a_safe_absolute_path() {
+        let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"").unwrap();
+        assert_eq!(c.portal.unwrap().code_folder, None);
+        let c =
+            Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = \"/work/repo\"")
+                .unwrap();
+        assert_eq!(c.portal.unwrap().code_folder.as_deref(), Some("/work/repo"));
+        for bad in ["\"rel/dir\"", "\"/a/../b\"", "\"\"", "3"] {
+            let text = format!("[portal]\nlisten = \"127.0.0.1:8791\"\ncode_folder = {bad}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn portal_is_off_when_absent_and_loopback_only() {
         assert_eq!(Config::parse("").unwrap().portal, None);
         let c = Config::parse("[portal]\nlisten = \"127.0.0.1:8791\"\nweb_dir = \"/w/current\"")
@@ -1412,6 +1463,23 @@ enabled = false
             e.client("https://cli.example/oauth/client.json").is_none(),
             "disabled"
         );
+    }
+
+    #[test]
+    fn remote_profile_defaults_to_full_and_takes_scoped() {
+        let with = |extra: &str| {
+            Config::parse(&REMOTE.replace("[remote]\n", &format!("[remote]\n{extra}\n")))
+        };
+        let profile = |extra: &str| with(extra).unwrap().remote.unwrap().profile;
+        assert_eq!(profile(""), RemoteProfile::Full);
+        assert_eq!(profile("profile = \"full\""), RemoteProfile::Full);
+        assert_eq!(profile("profile = \"scoped\""), RemoteProfile::Scoped);
+        for bad in ["profile = \"narrow\"", "profile = true", "profile = \"\""] {
+            assert!(
+                matches!(with(bad), Err(ConfigError::Invalid { .. })),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

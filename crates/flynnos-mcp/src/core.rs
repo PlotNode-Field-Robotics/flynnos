@@ -309,10 +309,7 @@ where
             brief_cfg: self.brief_cfg.clone(),
             // a client's own door narrows that client; a fresh client of a
             // narrowed core stays as narrow (its own plan list)
-            door_allow: self
-                .door_allow
-                .as_ref()
-                .map(|a| Arc::new(crate::hub::allow::DoorAllow::new(a.spec().clone()))),
+            door_allow: self.door_allow.as_ref().map(|a| Arc::new(a.renewed())),
             procedure_loads: Arc::clone(&self.procedure_loads),
         }
     }
@@ -321,6 +318,17 @@ where
     pub fn with_door_allow(mut self, spec: Option<crate::hub::allow::AllowSpec>) -> Self {
         if let Some(s) = spec {
             self.door_allow = Some(Arc::new(crate::hub::allow::DoorAllow::new(s)));
+        }
+        self
+    }
+
+    /// The scoped profile of the remote door (FT-138, F-061.2): reads,
+    /// `comment` and `apply` with capture ops only; everything else answers
+    /// `not_on_this_door` and points at the SSH door. `false` leaves the
+    /// door as it is.
+    pub fn with_remote_scoped(mut self, scoped: bool) -> Self {
+        if scoped {
+            self.door_allow = Some(Arc::new(crate::hub::allow::DoorAllow::remote_scoped()));
         }
         self
     }
@@ -446,6 +454,23 @@ where
         if let Some(a) = &self.door_allow
             && let Err(m) = a.check(name, args.as_ref())
         {
+            if a.ssh_elsewhere() {
+                // the scoped remote profile: say it is not on this door and
+                // point at the SSH door, where the full tool set lives
+                return error(
+                    "not_on_this_door",
+                    m,
+                    json!({
+                        "door": "remote",
+                        "door_allow": a.spec().to_json(),
+                        "legal_next": [{
+                            "door": "ssh",
+                            "why": "this is on the SSH door (flynnos-mcp over ssh): do it there, or ask the owner; on this door use brief, find, get, history, comment, or apply with capture ops only"
+                        }],
+                    }),
+                    &[],
+                );
+            }
             return error(
                 "not_permitted",
                 m,
@@ -550,7 +575,7 @@ where
         let Some(a) = &self.door_allow else {
             return Ok(());
         };
-        a.check_read(uri.starts_with(crate::gate::CARD_URI))
+        a.check_read(crate::wake::is_wake_uri(uri))
             .inspect_err(|_| self.note_refused("resources/read", who, "not_permitted"))
     }
 
@@ -1124,9 +1149,10 @@ pub(crate) fn size_of(v: &Value) -> usize {
     bytes(v)
 }
 
-/// The server instructions (sent at initialize; counted in the token budget).
+/// The server instructions: the fixed wake contract (sent at initialize;
+/// counted in the token budget). See [`crate::wake`].
 pub fn server_instructions() -> String {
-    "FlynnOS items. Loop: brief, find/get, plan, apply, wait. Every read returns v; send it back as expected_version. Claim before long work. Every write needs idempotency_key. plan and apply are INTERIM until the shared write engine lands. find: queries is a list of 1-10 (one is fine); text needs all words; count_only returns counts. filters: {field: value} or {field: {op: value}}; fields are item fields plus lane, ready, urgency, kind, parent, closed, claimed, blocked, has_children; ops eq ne in lt lte gt gte exists contains; updated takes ms or a home-zone date. plan: where {...} selects items (\"all\":true selects all; over 200 is too_many); for_each {values, template} repeats a template per value ({i}, {value}, {prev}); undo takes a receipt (\"rc-12\", within 15 min); max_bytes (default 24000) caps a read response. Errors carry legal_next. Call brief first; pass its session on every call. get warns on unknown fields.".into()
+    crate::wake::WAKE_CONTRACT.into()
 }
 
 fn now_ms() -> i64 {
