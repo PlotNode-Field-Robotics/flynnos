@@ -30,7 +30,7 @@
   }
 </script>
 
-<section class="tiles-row" aria-label="Home Assistant tiles">
+<section class="tiles-row" id="h-tiles" aria-label="Home Assistant tiles">
   {#if tiles.loading}
     <p class="quiet" role="status">Checking tiles</p>
   {:else if tiles.failed && !tiles.data}

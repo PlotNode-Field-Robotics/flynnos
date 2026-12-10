@@ -8,6 +8,7 @@
   import { registerActions } from '../lib/actions.svelte';
   import { sayError } from '../lib/auth';
   import { ago, greeting } from '../lib/greeting';
+  import Line from '../lib/Line.svelte';
   import { getDigest, getHealth, markCaughtUp, type LookBack } from '../lib/home';
   import { buildId, status } from '../lib/status.svelte';
   import Tiles from '../lib/Tiles.svelte';
@@ -205,6 +206,9 @@
   <div class="page">
     <h1>Home</h1>
     <p class="greeting" data-testid="greeting">{hello}</p>
+
+    <!-- The Line (FT-264): one sentence from templates and real values -->
+    <Line />
 
     <!-- Home Assistant tiles (FT-261): outside data, read only -->
     <Tiles />
