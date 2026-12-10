@@ -862,3 +862,51 @@ impl Portal {
         ))
     }
 }
+
+// ------------------------------------- extension authorize (F-064.5)
+
+/// The sign-in challenge binding for an extension authorize request: the
+/// request's digest, so the tap approves that request and no other (and a
+/// plain sign-in challenge, bound to "", cannot pass for one).
+fn ext_binding(digest: &str) -> String {
+    format!("ext-authorize:{digest}")
+}
+
+impl Portal {
+    /// Start the passkey step for an extension authorize request. Open to
+    /// anyone (the page is reached signed out), so it is a stateless
+    /// sign-in challenge: a stranger's begin stores nothing. Rate limited per
+    /// address like a sign-in.
+    pub fn begin_ext_authorize(
+        &mut self,
+        req: &super::ext::AuthorizeRequest,
+        rng: &dyn Rng,
+        now: i64,
+        addr: &str,
+    ) -> Result<Issued, PortalError> {
+        self.spend_addr(addr)?;
+        let mut nonce = [0u8; 16];
+        rng.fill(&mut nonce);
+        Ok(self
+            .signin
+            .issue(&nonce, Purpose::SignIn, &ext_binding(&req.digest()), now))
+    }
+
+    /// Check the passkey answer for `req`. On success returns the short id
+    /// of the passkey that approved it (the token records it, and dies with
+    /// it). A failure counts like a failed sign-in.
+    pub fn finish_ext_authorize(
+        &mut self,
+        st: &mut PortalState,
+        req: &super::ext::AuthorizeRequest,
+        a: &AssertionAnswer<'_>,
+        now: i64,
+        addr: &str,
+    ) -> Result<String, PortalError> {
+        self.spend_addr(addr)?;
+        match self.assert_with(st, a, Purpose::SignIn, &ext_binding(&req.digest()), now) {
+            Ok((i, _)) => Ok(st.passkeys[i].id.clone()),
+            Err(e) => Err(self.note_failure(e)),
+        }
+    }
+}

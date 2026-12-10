@@ -2,7 +2,7 @@
 //! response, for tests here and for the web CI to reuse later.
 //!
 //! "Token-shaped" means: one of our secret prefixes (`fos_at_`, `fos_rt_`,
-//! `fos_ac_`, `fos_ck_`, `fos_ps_`, `fos_el_`) followed by 20 or more
+//! `fos_ac_`, `fos_ck_`, `fos_ps_`, `fos_el_`, `fos_xt_`, `fos_xc_`) followed by 20 or more
 //! base64url characters; a `Bearer ` header value; a PEM header; or a run of
 //! 32 or more `[A-Za-z0-9_-]` characters that holds both a letter and a digit
 //! (hashes, base64 keys, API tokens). Long plain-word slugs do not count.
@@ -11,8 +11,8 @@
 
 use serde_json::Value;
 
-const PREFIXES: [&str; 6] = [
-    "fos_at_", "fos_rt_", "fos_ac_", "fos_ck_", "fos_ps_", "fos_el_",
+const PREFIXES: [&str; 8] = [
+    "fos_at_", "fos_rt_", "fos_ac_", "fos_ck_", "fos_ps_", "fos_el_", "fos_xt_", "fos_xc_",
 ];
 
 fn b64url(c: char) -> bool {
@@ -86,6 +86,8 @@ mod tests {
         assert!(token_shaped("-----BEGIN PRIVATE KEY-----"));
         assert!(token_shaped(&"0123456789abcdef".repeat(4)), "a hex hash");
         assert!(token_shaped("ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"));
+        assert!(token_shaped(&format!("fos_xt_{}", "x".repeat(43))));
+        assert!(token_shaped(&format!("fos_xc_{}", "y".repeat(43))));
     }
 
     #[test]

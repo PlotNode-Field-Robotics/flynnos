@@ -2,14 +2,14 @@
 id: place
 kind: item-kind
 summary: item kind `place`
-spec_hash: e204dda802beb5b9
+spec_hash: 15483bb5ed1aac45
 ---
 
 # place
 
 A place (`PL-n`) is where things are: Garage, Kitchen, Shed, a site. It is a simple shared list, not an asset.
 
-Fields: `name`, `type` (building, room, area, outdoor, vehicle, site) and an optional `geo` (sensitive: latitude, longitude, radius). Places nest with `parent` (a room in a building). Read the list with `get @places`; plain `find`s leave places out unless `kinds` names them.
+Fields: `name`, `type` (building, room, area, outdoor, vehicle, site) an optional `geo` (sensitive: latitude, longitude, radius) and `ha_id` (`floor:<id>` or `area:<id>`, set by the Home Assistant places import so it never runs twice). Places nest with `parent` (a room in a building). Read the list with `get @places`; plain `find`s leave places out unless `kinds` names them.
 
 Examples:
 - `{"op":"create","kind":"place","fields":{"name":"Garage","type":"building"}}`

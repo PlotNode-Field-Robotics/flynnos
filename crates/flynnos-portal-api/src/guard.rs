@@ -18,6 +18,9 @@
 //!   whole origin is compared, port included, so another service on the same
 //!   host name cannot write here. A request with neither header is refused:
 //!   the command route is for the Portal page, and agents use the MCP door.
+//!   The one exception is the browser extension's door (`/api/ext/v1/`):
+//!   it takes only a bearer token, never a cookie, and checks that any
+//!   `Origin` is a registered extension's (`ext_routes`).
 
 use axum::extract::{Request, State};
 use axum::middleware::Next;
@@ -136,7 +139,15 @@ pub(crate) async fn guard(
         return refuse(StatusCode::MISDIRECTED_REQUEST, "wrong_host");
     }
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if !safe && let Err(code) = p.write_ok(req.headers()) {
+    // the extension's door takes a bearer token only, which a browser never
+    // sends by itself; it checks its own origin rule (ext_routes). Every path
+    // under this prefix goes to an extension handler: never add a route that
+    // trusts the Portal cookie under `/api/ext/v1/`, it would skip this check.
+    let ext_door = req.uri().path().starts_with("/api/ext/v1/");
+    if !safe
+        && !ext_door
+        && let Err(code) = p.write_ok(req.headers())
+    {
         return refuse(StatusCode::FORBIDDEN, code);
     }
     next.run(req).await
