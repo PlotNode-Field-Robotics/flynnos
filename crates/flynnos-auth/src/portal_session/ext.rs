@@ -636,5 +636,4 @@ pub fn rows(st: &ExtState, now: i64) -> Vec<ExtTokenRow> {
 }
 
 #[cfg(test)]
-#[path = "ext_tests.rs"]
 mod tests;
