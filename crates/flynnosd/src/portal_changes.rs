@@ -482,7 +482,7 @@ mod tests {
         }
 
         fn create(&self, who: &Principal, subject: &str, key: &str) -> (String, String) {
-            let ops = json!([{"op": "capture", "title": subject}]);
+            let ops = json!([{"op": "capture", "subject": subject}]);
             match self.tron.apply_inline(who, &ops, key) {
                 Ok(Done::Applied(a)) => {
                     let id = display(a.committed.created[0].0);

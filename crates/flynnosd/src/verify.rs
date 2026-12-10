@@ -10,10 +10,12 @@
 //!    and hash to the name. Read without taking the blob store's lock, so it
 //!    runs beside the service.
 //! 3. **Witnesses.** The chain head is compared with every witness's latest
-//!    head. No witness exists yet (FT-201 and FT-203 build them), so
-//!    [`witnesses`] returns none and the report says "no witnesses yet". The
-//!    seam is the [`Witness`] trait and that one function: a new witness is a
-//!    new impl added to the list, with no change to the rest.
+//!    head, and a witness may check more against the whole chain
+//!    ([`Witness::audit`]). The first is the signed checkpoints under
+//!    `<data>/checkpoints` (FT-201, [`crate::custody::CheckpointWitness`]):
+//!    every one must verify and agree with the chain. The seam is the
+//!    [`Witness`] trait and [`witnesses`]: a new witness (FT-203) is a new
+//!    impl added to the list, with no change to the rest.
 //!
 //! Exit codes: 0 everything checked agrees, 1 any mismatch or any check that
 //! could not run. The report is a few plain lines.
@@ -47,12 +49,22 @@ pub trait Witness {
     fn name(&self) -> String;
     /// The latest head it holds; `Ok(None)` when it holds none yet.
     fn latest(&self) -> Result<Option<WitnessHead>, String>;
+    /// Anything else it finds wrong, checked against the whole replayed
+    /// chain (for example every stored checkpoint, not only the newest).
+    /// One line per problem; none by default.
+    fn audit(&self, _state: &State) -> Vec<String> {
+        Vec::new()
+    }
 }
 
-/// The witnesses that exist today: none. FT-201 (signed checkpoints) and
-/// FT-203 (the witness kinds) add theirs here.
-pub fn witnesses(_data_dir: &Path) -> Vec<Box<dyn Witness>> {
-    Vec::new()
+/// The witnesses that exist today: the signed checkpoints (FT-201). FT-203
+/// (the outside witness kinds) adds its own here.
+/// `card_key` names the card key in the secrets store: the key every
+/// checkpoint must be signed with.
+pub fn witnesses(data_dir: &Path, card_key: &str) -> Vec<Box<dyn Witness>> {
+    vec![Box::new(crate::custody::CheckpointWitness::open(
+        data_dir, card_key,
+    ))]
 }
 
 /// What one witness said about the head.
@@ -334,7 +346,17 @@ fn check_witnesses(state: &State, witnesses: &[Box<dyn Witness>], r: &mut Report
                 },
             },
         };
+        let mut whys = Vec::new();
         if let WitnessOutcome::Problem(why) = &out {
+            whys.push(why.clone());
+        }
+        whys.extend(w.audit(state));
+        let out = match (out, whys.first()) {
+            (WitnessOutcome::Problem(why), _) => WitnessOutcome::Problem(why),
+            (_, Some(first)) => WitnessOutcome::Problem(first.clone()),
+            (ok, None) => ok,
+        };
+        for why in whys {
             r.problems.push(format!("witness {name}: {why}"));
         }
         r.witnesses.push((name, out));
@@ -343,7 +365,7 @@ fn check_witnesses(state: &State, witnesses: &[Box<dyn Witness>], r: &mut Report
 
 /// The command: print the report, return the exit code.
 pub fn run(ctx: &Ctx) -> Result<u8, String> {
-    let ws = witnesses(&ctx.dirs.data);
+    let ws = witnesses(&ctx.dirs.data, &ctx.config.sextant.card_key);
     let report = verify(&ctx.dirs.data, &ws);
     print!("{}", report.render());
     Ok(report.exit_code())
@@ -433,17 +455,20 @@ mod tests {
     }
 
     #[test]
-    fn a_good_store_passes_and_says_no_witnesses_yet() {
+    fn a_good_store_passes_with_no_checkpoints_yet() {
         let dir = tmpdir("verify-ok");
         fill(&dir, 3);
         add_blob(&dir, b"synthetic attachment one");
         add_blob(&dir, b"synthetic attachment two");
-        let r = verify(&dir, &witnesses(&dir));
+        let r = verify(&dir, &witnesses(&dir, "sextant-card-key"));
         assert!(r.ok(), "{}", r.render());
         assert_eq!(r.exit_code(), 0);
         assert_eq!(r.blobs, Some((2, 2)));
         let text = r.render();
-        assert!(text.contains("no witnesses yet"), "{text}");
+        assert!(
+            text.contains("witness checkpoints: holds no head yet"),
+            "{text}"
+        );
         assert!(text.contains("result: ok"), "{text}");
         fs::remove_dir_all(&dir).unwrap();
     }
