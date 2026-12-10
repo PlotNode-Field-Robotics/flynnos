@@ -43,6 +43,9 @@ mod hub;
 mod item;
 #[cfg(test)]
 mod item_tests;
+mod registry;
+#[cfg(test)]
+mod registry_tests;
 mod routes;
 mod serve;
 #[cfg(test)]
@@ -66,6 +69,7 @@ pub use home::{CaughtUpError, DigestQuery, HomeSource, MAX_HOURS};
 pub use http::StatusCode;
 pub use hub::{Backlog, Hub, Notice};
 pub use item::{ItemAnswer, ItemSource};
+pub use registry::RegistrySource;
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use serve::{Limits, serve};
 pub use tiles::TileSource;
