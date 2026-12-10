@@ -13,7 +13,7 @@ Where each project stands and what is still owed, at `/loops` (More, then Checkp
 - **No project:** the last group holds loops and a checkpoint that name no project.
 - **Links:** every row goes to `/i/<ID>`, the permanent address of that record.
 - **Out of date:** if the server cannot be read, the page says so. It keeps the last answer greyed out and says when it was read, with a Try again button. If nothing was ever read, it shows nothing. It never shows a count or an age it did not get from the server.
-- **Left out on purpose:** text in a field the record marks sensitive is dropped, person records are never shown, and a loop about a person is left out whole.
+- **Left out on purpose:** text in a field the record marks sensitive is dropped, person records are never shown, and a loop about a person is left out whole. Any line, summary or loop text that contains a person's id (like PE-12) is dropped. A person named in plain words with no id cannot be caught mechanically, so keep names out of loop and checkpoint text.
 
 Example: a morning check. The shed project says "Walls are up, roof next", blocked on timber, with one loop open four days that the owner owes. Tap the loop to read it.
 

@@ -102,10 +102,33 @@ fn plain_list(v: &View, spec: &KindSpec, it: &ItemState, name: &str) -> Vec<Stri
         .filter_map(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .filter(|s| !parse_ref(s).is_some_and(|id| hidden(v, id)))
+        .filter(|s| !parse_ref(s).is_some_and(|id| hidden(v, id)) && !names_hidden(s))
         .take(MAX_LINES)
         .map(|s| clip(s, MAX_LINE))
         .collect()
+}
+
+/// The id prefixes of the kinds in [`HIDDEN_KINDS`] (person: PE).
+const HIDDEN_PREFIXES: [&str; 1] = [flynnos_records::kinds::PERSON_PREFIX];
+
+/// Does `s` hold a ref token of a hidden kind anywhere (`PE-12`, at a word
+/// boundary, any case)? Such text is dropped whole. A person named without
+/// an id cannot be caught mechanically.
+fn names_hidden(s: &str) -> bool {
+    let up = s.to_ascii_uppercase();
+    let b = up.as_bytes();
+    HIDDEN_PREFIXES.iter().any(|p| {
+        let pat = format!("{p}-");
+        up.match_indices(&pat).any(|(i, _)| {
+            let before = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+            before && b.get(i + pat.len()).is_some_and(u8::is_ascii_digit)
+        })
+    })
+}
+
+/// Plain text of a field with a hidden-kind ref token in it dropped.
+fn clean_str<'a>(spec: &KindSpec, it: &'a ItemState, name: &str) -> Option<&'a str> {
+    plain_str(spec, it, name).filter(|s| !names_hidden(s))
 }
 
 /// Is `id` a record of a kind that is never shown?
@@ -134,7 +157,7 @@ fn project_of(v: &View, id: u64) -> Option<u64> {
 fn checkpoint_json(v: &View, spec: &KindSpec, n: u64, it: &ItemState, count: usize) -> Value {
     json!({
         "id": display(n),
-        "summary": plain_str(spec, it, "summary").map(|s| clip(s, MAX_TEXT)),
+        "summary": clean_str(spec, it, "summary").map(|s| clip(s, MAX_TEXT)),
         "done": plain_list(v, spec, it, "done"),
         "decided": plain_list(v, spec, it, "decided"),
         "next": plain_list(v, spec, it, "next"),
@@ -149,15 +172,30 @@ fn checkpoint_json(v: &View, spec: &KindSpec, n: u64, it: &ItemState, count: usi
 /// One open loop as a row, or `None` when it must not be shown.
 fn loop_json(v: &View, spec: &KindSpec, n: u64, it: &ItemState, now: i64) -> Option<Value> {
     let item = plain_ref(spec, it, "item");
-    // a loop about a person is not shown at all (RL-53)
+    // a loop about a person is not shown at all (RL-53); nor is one whose
+    // item is set but cannot be read (a sensitive field may hold a person)
     if item.is_some_and(|id| hidden(v, id)) {
+        return None;
+    }
+    let unreadable = spec.field("item").is_some_and(|f| is_sensitive(&f.ty))
+        && it
+            .fields
+            .get("item")
+            .is_some_and(|x| !x.is_null() && x.as_str() != Some(""));
+    if unreadable {
+        return None;
+    }
+    // a loop whose own words carry a person's id is left out whole too
+    if names_hidden(plain_str(spec, it, "text").unwrap_or(""))
+        || names_hidden(plain_str(spec, it, "owes").unwrap_or(""))
+    {
         return None;
     }
     let item = item.filter(|id| shown(v, *id).is_some());
     Some(json!({
         "id": display(n),
-        "text": plain_str(spec, it, "text").map(|s| clip(s, MAX_TEXT)),
-        "owes": plain_str(spec, it, "owes").map(|s| clip(s, 80)),
+        "text": clean_str(spec, it, "text").map(|s| clip(s, MAX_TEXT)),
+        "owes": clean_str(spec, it, "owes").map(|s| clip(s, 80)),
         "item": item.map(display),
         "opened_ms": it.created.t,
         "age_ms": (now - it.created.t).max(0),
@@ -284,11 +322,14 @@ pub fn build(v: &View, schema: &dyn Schema, now: i64) -> Value {
         "checkpoint": cp_of(None),
         "loops": loops_of(None, &mut by_project),
     });
+    // loops of projects past the cap: counted, not listed
+    let loops_unlisted: usize = by_project.values().map(Vec::len).sum();
     let head = if v.any_entry { v.last_seq + 1 } else { 0 };
     json!({
         "now_ms": now,
         "head": head,
         "loops_total": loops_total,
+        "loops_unlisted": loops_unlisted,
         "projects_total": projects_total,
         "projects": rows,
         "no_project": none,
@@ -618,6 +659,7 @@ mod tests {
         assert!(!text.contains("send card to relative"));
         // the loop is left out whole, and is not counted
         assert_eq!(out["loops_total"], 4);
+        assert_eq!(out["loops_unlisted"], 0);
         // a checkpoint line naming a person record is dropped too
         let mut v = model();
         put(
@@ -633,10 +675,88 @@ mod tests {
         let next = pj(&out, "PJ-2")["checkpoint"]["next"].clone();
         assert_eq!(
             next,
-            json!(["see PE-1 later", "plain line"]),
-            "exact refs only"
+            json!(["plain line"]),
+            "a line with a person id anywhere is dropped"
         );
-        assert!(!out.to_string().contains("\"PE-1\""));
+        assert!(!out.to_string().contains("PE-1"));
+    }
+
+    #[test]
+    fn a_person_id_anywhere_in_text_drops_it_but_lookalikes_stay() {
+        assert!(names_hidden("see pe-12 later"));
+        assert!(names_hidden("(PE-3)"));
+        assert!(!names_hidden("SPEC-1 and PE-x and PE- and PEN-5"));
+        let mut v = model();
+        put(
+            &mut v,
+            "CP",
+            9,
+            "checkpoint",
+            900,
+            json!({"project": "PJ-2", "summary": "call PE-1 about it"}),
+            None,
+        );
+        put(
+            &mut v,
+            "OL",
+            7,
+            "open_loop",
+            NOW - 10,
+            json!({"text": "ask PE-1 for the key"}),
+            None,
+        );
+        put(
+            &mut v,
+            "OL",
+            8,
+            "open_loop",
+            NOW - 10,
+            json!({"text": "fine", "owes": "PE-1"}),
+            None,
+        );
+        put(
+            &mut v,
+            "OL",
+            9,
+            "open_loop",
+            NOW - 10,
+            json!({"text": "ok text", "owes": "owner"}),
+            None,
+        );
+        let out = build(&v, &schema(false, false), NOW);
+        assert!(pj(&out, "PJ-2")["checkpoint"]["summary"].is_null());
+        let t = out.to_string();
+        assert!(!t.contains("PE-1") && !t.contains("ask PE-1") && !t.contains("\"fine\""));
+        assert!(t.contains("ok text"));
+        assert_eq!(out["loops_total"], 5);
+    }
+
+    #[test]
+    fn a_loop_with_an_unreadable_item_is_treated_as_hidden() {
+        let mut sch = schema(false, false);
+        for k in &mut sch.0 {
+            for f in &mut k.fields {
+                if k.name == OPEN_LOOP && f.name == "item" {
+                    f.ty = FieldType::Sensitive(Box::new(f.ty.clone()));
+                }
+            }
+        }
+        let mut v = model();
+        put(
+            &mut v,
+            "OL",
+            7,
+            "open_loop",
+            NOW - 10,
+            json!({"text": "secret target loop", "item": "PE-1"}),
+            None,
+        );
+        let out = build(&v, &sch, NOW);
+        let t = out.to_string();
+        assert!(!t.contains("secret target loop"));
+        // every model loop that names an item is gone with it; those without stay
+        assert!(t.contains("check permit") && t.contains("water the plants"));
+        assert!(!t.contains("buy screws") && !t.contains("call supplier"));
     }
 
     #[test]
