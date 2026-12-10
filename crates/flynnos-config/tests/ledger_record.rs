@@ -363,8 +363,22 @@ fn a_linked_missing_or_user_controlled_data_dir_trusts_no_one() {
     // a missing dir or a link is refused whoever "root" is
     let me = flynnos_mcp::hub::euid();
     let top = t.path("");
-    assert_eq!(trusted_owner(&link, me, &top), None);
-    assert_eq!(trusted_owner(&t.path("missing"), me, &top), None);
+    assert_eq!(trusted_owner(&link, me, &top, &[me]), None);
+    assert_eq!(trusted_owner(&t.path("missing"), me, &top, &[me]), None);
+}
+
+#[test]
+fn passwd_uid_finds_only_the_named_user() {
+    use flynnos_config::record::passwd_uid;
+    let p = "root:x:0:0:root:/root:/bin/bash\nflynnos:x:991:991::/var/lib/flynnos:/usr/sbin/nologin\nflynnosx:x:5:5::/:/bin/sh\n";
+    assert_eq!(passwd_uid(p, "flynnos"), Some(991));
+    assert_eq!(passwd_uid(p, "root"), Some(0));
+    assert_eq!(passwd_uid(p, "flynno"), None);
+    assert_eq!(passwd_uid(p, "nobody"), None);
+    assert_eq!(
+        passwd_uid("flynnos:x:notanumber:1::/:/bin/sh", "flynnos"),
+        None
+    );
 }
 
 /// The ancestor rule, on a tree this test owns end to end (it plays root).
@@ -385,26 +399,29 @@ fn the_data_dirs_owner_is_trusted_only_under_root_controlled_folders() {
     mode(&lib, 0o755);
     mode(&data, 0o700);
     // root-controlled chain: the data dir's owner is trusted
-    assert_eq!(trusted_owner(&data, me, &top), Some(me));
+    assert_eq!(trusted_owner(&data, me, &top, &[me]), Some(me));
+    // a data dir owned by someone who is neither root nor the service user
+    // (like /home/u under root's /home): no one
+    assert_eq!(trusted_owner(&data, me, &top, &[me.wrapping_add(7)]), None);
     // a group-writable folder in the chain: no one
     mode(&lib, 0o775);
-    assert_eq!(trusted_owner(&data, me, &top), None);
+    assert_eq!(trusted_owner(&data, me, &top, &[me]), None);
     // world-writable top (like /tmp): no one
     mode(&lib, 0o755);
     mode(&top, 0o777);
-    assert_eq!(trusted_owner(&data, me, &top), None);
+    assert_eq!(trusted_owner(&data, me, &top, &[me]), None);
     mode(&top, 0o755);
     // a chain owned by someone other than "root": no one
-    assert_eq!(trusted_owner(&data, me.wrapping_add(1), &top), None);
+    assert_eq!(trusted_owner(&data, me.wrapping_add(1), &top, &[me]), None);
     // outside the top, or the top itself: no one
-    assert_eq!(trusted_owner(&top, me, &top), None);
-    assert_eq!(trusted_owner(&t.path("elsewhere"), me, &top), None);
+    assert_eq!(trusted_owner(&top, me, &top, &[me]), None);
+    assert_eq!(trusted_owner(&t.path("elsewhere"), me, &top, &[me]), None);
     // a link in the chain: no one
     let other = t.path("other");
     std::fs::create_dir_all(other.join("flynnos")).unwrap();
     std::os::unix::fs::symlink(&other, top.join("via")).unwrap();
     assert_eq!(
-        trusted_owner(&top.join("via").join("flynnos"), me, &top),
+        trusted_owner(&top.join("via").join("flynnos"), me, &top, &[me]),
         None
     );
 }

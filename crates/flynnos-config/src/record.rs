@@ -187,10 +187,16 @@ impl OwnerSocket {
     /// from `/` down is a real directory owned by root and not writable by
     /// group or others. Otherwise (a dir under someone's home, under /tmp,
     /// a link, missing) it trusts no one (u32::MAX) and the record fails
-    /// before anything is written. `/var/lib/flynnos` under root's 0755
-    /// `/var/lib` passes.
+    /// before anything is written. The data dir itself must belong to root
+    /// or the service user (from root's /etc/passwd), so a user's own folder
+    /// directly under a root-owned one (`/home/u`) is refused too.
+    /// `/var/lib/flynnos` (owned by the service user, under root's 0755
+    /// `/var/lib`) passes.
     pub fn new(data: PathBuf) -> OwnerSocket {
-        let owner_uid = trusted_owner(&data, 0, Path::new("/")).unwrap_or(u32::MAX);
+        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let mut owners = vec![0];
+        owners.extend(passwd_uid(&passwd, crate::bridge::SERVICE_USER));
+        let owner_uid = trusted_owner(&data, 0, Path::new("/"), &owners).unwrap_or(u32::MAX);
         OwnerSocket { data, owner_uid }
     }
 }
@@ -199,13 +205,14 @@ impl OwnerSocket {
 /// `top` (included) down is a real directory owned by `root_uid` and not
 /// group- or other-writable. `data` must be absolute and under `top`. Real
 /// use passes uid 0 and `/`; tests pass their own uid and a temp folder.
-pub fn trusted_owner(data: &Path, root_uid: u32, top: &Path) -> Option<u32> {
+/// The data dir's own owner must be one of `owners`.
+pub fn trusted_owner(data: &Path, root_uid: u32, top: &Path, owners: &[u32]) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     if !data.is_absolute() || !data.starts_with(top) || data == top {
         return None;
     }
     let me = std::fs::symlink_metadata(data).ok()?;
-    if !me.is_dir() {
+    if !me.is_dir() || !owners.contains(&me.uid()) {
         return None;
     }
     let mut cur = data.parent();
@@ -334,4 +341,13 @@ pub fn resolve_author(
         (None, Some(n)) => Ok(format!("{n} (as reported by sudo)")),
         (None, None) => Ok("root (login user unknown)".into()),
     }
+}
+
+/// The uid of `user` in a passwd file's text, if it is listed.
+pub fn passwd_uid(passwd: &str, user: &str) -> Option<u32> {
+    passwd.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next()? == user).then_some(())?;
+        f.nth(1)?.parse().ok()
+    })
 }
