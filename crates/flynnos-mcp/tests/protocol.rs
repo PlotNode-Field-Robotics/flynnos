@@ -1,7 +1,8 @@
 //! FT-170: the real binary over stdio speaks MCP 2026-07-28 (no handshake:
 //! `server/discover`, then every request carries its own `_meta`) and the
 //! older `initialize` handshake, and both declare the skills extension.
-//! The server never asks a client for elicitation. Synthetic data only.
+//! The server asks a client for elicitation only for a form (tests/forms.rs);
+//! none of these calls is one. Synthetic data only.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};

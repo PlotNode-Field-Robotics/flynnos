@@ -82,6 +82,15 @@ impl Principal {
         Self::make(agent, session, Role::Agent, Channel::Mcp)
     }
 
+    /// The MCP server's own handler, writing the one update that follows a
+    /// form its client answered yes (FT-207): role `agent_form`, an agent in
+    /// every gate, never the owner, and the only caller RC-015 lets write the
+    /// form label. Only the server's confirm handler calls this; no request,
+    /// op, Portal route or import can reach it.
+    pub fn mcp_form(agent: impl Into<String>, session: impl Into<String>) -> Self {
+        Self::make(agent, session, Role::FormAgent, Channel::Mcp)
+    }
+
     /// A person writing through a trusted app on the MCP server (the Mac
     /// app): recorded as role `human`, so the ledger tells it from an agent,
     /// but never the owner. Every op and rule gate treats it as an agent
