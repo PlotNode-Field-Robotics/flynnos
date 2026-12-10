@@ -22,6 +22,8 @@
     status,
     updateReady,
   } from './lib/status.svelte';
+  import LoadScreen from './lib/LoadScreen.svelte';
+  import { boot, startBoot } from './lib/boot.svelte';
   import Capture from './views/Capture.svelte';
   import Enrol from './views/Enrol.svelte';
   import ExtAuthorize from './views/ExtAuthorize.svelte';
@@ -48,6 +50,7 @@
       status.auth = 'signed_out';
       status.reach = 'up';
     });
+    const stopBoot = startBoot();
     void checkBuild();
     void checkSession();
     void startWorker();
@@ -55,6 +58,7 @@
     const stop = startShortcuts();
     return () => {
       setSignedOutHandler(undefined);
+      stopBoot();
       stop();
     };
   });
@@ -154,13 +158,21 @@
         status.lastSeq = n.seq;
         void syncIndex();
       },
-      closed: () => void checkSession(),
+      opened: () => (boot.stream = 'open'),
+      closed: () => {
+        boot.stream = 'closed';
+        void checkSession();
+      },
     });
   });
 
   const sheet = $derived(route.view === 'more' && (route.sheet === 'build' || route.sheet === 'install') ? route.sheet : null);
   const sheetTitle = $derived(sheet === 'build' ? 'This build' : 'Install on a device');
 </script>
+
+{#if boot.visible}
+  <LoadScreen />
+{/if}
 
 {#if open || !signedIn}
   <!-- no session: sign-in, enrol, the extension's authorize tap, or the door while the answer is pending -->
