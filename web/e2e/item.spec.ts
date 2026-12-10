@@ -54,7 +54,7 @@ test('connected items are links to their own pages', async ({ page }) => {
 });
 
 test('attached files are links to the download route: shown types open, others are saved', async ({ page }) => {
-  const state = await openShell(page, '/i/FT-1');
+  await openShell(page, '/i/FT-1');
   const rows = page.getByTestId('attachments').locator('li');
   await expect(rows).toHaveCount(2);
   // an image: opens in a new tab, never in this one
@@ -75,8 +75,10 @@ test('attached files are links to the download route: shown types open, others a
   const dl = await downloading;
   expect(dl.suggestedFilename()).toBe('parts list.zip');
   const path = await dl.path();
+  // a browser download never goes through page.route(), so these bytes
+  // can only have come from the stand-in server's route for this hash
+  // (scripts/serve-dist.mjs): the link points at the download route
   expect(readFileSync(path, 'utf8')).toBe('synthetic zip bytes');
-  expect(state.calls).toContain(`GET /blob/${ZIP_HASH}`);
   // the page is still the item page
   await expect(page).toHaveURL(/\/i\/FT-1$/);
 });
