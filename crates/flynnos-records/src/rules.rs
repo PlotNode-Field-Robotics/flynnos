@@ -1020,6 +1020,6 @@ mod tests {
         // RuleSet::add checks ids, says, fix and gem
         let mut set = flynnos_tron::clu::RuleSet::default();
         set.add(pack()).unwrap();
-        assert_eq!(set.rules().len(), 25);
+        assert_eq!(set.rules().len(), 26);
     }
 }

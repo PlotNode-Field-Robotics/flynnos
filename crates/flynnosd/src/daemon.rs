@@ -150,6 +150,7 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
                 &[("error", &e.to_string())],
             ),
         }
+        start_custody(rt, svc, &mut handles);
         match crate::checkpoint::spawn(
             Arc::clone(&rt.tron),
             Arc::clone(&svc.sextant),
@@ -164,6 +165,28 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         }
     }
     Ok(handles)
+}
+
+/// The signed custody checkpoints (FT-201), signed with the card key. Off,
+/// with a warning, when there is no card key; the service runs on.
+fn start_custody(rt: &Runtime, svc: &crate::sextant::Service, handles: &mut Vec<JoinHandle<()>>) {
+    let Some(key) = svc.key() else {
+        logging::warn(
+            "custody checkpoints off: no card key; run `flynnosd sextant keygen`",
+            &[],
+        );
+        return;
+    };
+    let c = &rt.config.custody;
+    let started = crate::custody::Writer::open(&rt.dirs.data, &c.origin, c.checkpoint_every, key)
+        .and_then(|w| {
+            crate::custody::spawn(rt.tron.reader(), w, rt.shutdown.clone())
+                .map_err(|e| e.to_string())
+        });
+    match started {
+        Ok(h) => handles.push(h),
+        Err(e) => logging::warn("custody checkpoints did not start", &[("error", &e)]),
+    }
 }
 
 /// MCP for local clients: the ledger's Unix socket (`flynnos_mcp::hub`),
